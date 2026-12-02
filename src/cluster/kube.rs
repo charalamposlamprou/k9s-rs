@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use anyhow::{Context as _, Result, anyhow};
+use anyhow::{Context as _, Result, anyhow, bail};
 use async_trait::async_trait;
 use futures::stream::{self, BoxStream};
 use futures::{AsyncBufReadExt, StreamExt, TryStreamExt, future};
@@ -77,9 +77,40 @@ impl KubeCluster {
     }
 }
 
+/// Why there's nothing to connect to, and how to fix it. A kubeconfig can
+/// list clusters and users but no contexts pairing them (kubectl can't
+/// connect then either).
+fn no_contexts(kubeconfig: &Kubeconfig) -> String {
+    let clusters: Vec<&str> = kubeconfig.clusters.iter().map(|c| c.name.as_str()).collect();
+    let mut msg = String::from("the kubeconfig has no contexts, so there's nothing to connect to");
+    if clusters.is_empty() {
+        msg.push_str(" (and no clusters either)");
+        return msg;
+    }
+    let users: Vec<&str> = kubeconfig.auth_infos.iter().map(|u| u.name.as_str()).collect();
+    let paired = clusters.iter().filter(|c| users.contains(c)).count();
+    msg.push_str(&format!(
+        ".\nIt lists {} cluster(s) and {} user(s); a context pairs one of each. Add one with:\n  \
+         kubectl config set-context NAME --cluster CLUSTER --user USER",
+        clusters.len(),
+        users.len()
+    ));
+    if paired > 0 {
+        msg.push_str(&format!(
+            "\n{paired} cluster(s) have a user of the same name; to add a context for each:\n  \
+             for c in $(kubectl config view -o jsonpath='{{.clusters[*].name}}'); do \
+             kubectl config set-context \"$c\" --cluster \"$c\" --user \"$c\"; done"
+        ));
+    }
+    msg
+}
+
 /// Picks the context (`wanted`, else the current one) and reads what the
 /// header shows from it. `server` is filled in by the caller.
 fn resolve_info(kubeconfig: &Kubeconfig, wanted: Option<&str>) -> Result<ClusterInfo> {
+    if kubeconfig.contexts.is_empty() {
+        bail!("{}", no_contexts(kubeconfig));
+    }
     let names = || kubeconfig.contexts.iter().map(|c| c.name.as_str()).collect::<Vec<_>>().join(", ");
     let name = wanted
         .or(kubeconfig.current_context.as_deref())
@@ -389,6 +420,20 @@ users:
         kc.current_context = None;
         let err = resolve_info(&kc, None).unwrap_err().to_string();
         assert!(err.contains("pass --context"), "{err}");
+    }
+
+    #[test]
+    fn no_contexts_explains_what_to_do() {
+        let mut kc = kubeconfig();
+        kc.contexts.clear();
+        kc.current_context = None;
+        let err = resolve_info(&kc, None).unwrap_err().to_string();
+        assert!(err.starts_with("the kubeconfig has no contexts"), "{err}");
+        assert!(err.contains("2 cluster(s) and 2 user(s)") && err.contains("kubectl config set-context"), "{err}");
+        assert!(!err.contains("same name"), "cluster-a/user-a don't match by name: {err}");
+        kc.auth_infos[0].name = "cluster-a".into();
+        let err = resolve_info(&kc, Some("x")).unwrap_err().to_string();
+        assert!(err.contains("1 cluster(s) have a user of the same name"), "{err}");
     }
 
     #[tokio::test]
