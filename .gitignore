@@ -1,0 +1,6 @@
+/target
+/.dev
+/.venv
+.DS_Store
+*.pem
+*.key

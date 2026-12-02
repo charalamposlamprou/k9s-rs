@@ -1,0 +1,346 @@
+# k9s-rs plan
+
+A keyboard-driven Kubernetes terminal UI in Rust. It's inspired by
+[k9s](https://github.com/derailed/k9s) and keeps the workflow k9s users know
+(`:` commands, `/` filter, single-key actions, `esc` to go back). It's a
+clean-room rewrite: no k9s code, config formats or visuals are copied.
+
+> **For a new session:** check the milestone table under [Status](#status) first, then the
+> open PRs (`gh pr list`). Each milestone section lists its exit criteria.
+
+## Status
+
+| # | Milestone | Status | PR |
+|---|---|---|---|
+| 0 | Plan + scaffold | done | #1 |
+| 1 | Scaffold: terminal lifecycle, CLI, logging, header, CI | not started | |
+| 2 | Discovery, `:` command mode, live generic table | not started | |
+| 3 | Per-kind columns, sort, filter, namespaces, 5k-pod performance | not started | |
+| 4 | Read actions: YAML, describe, logs, drill-down, `:ctx` | not started | |
+| 5 | Write actions: delete, edit, scale, restart, shell, `--readonly` → **MVP** | not started | |
+| 6 | Release pipeline (cargo-dist, Homebrew, tag-on-merge) | not started | |
+| 7+ | Post-MVP (see [After the MVP](#after-the-mvp)) | not started | |
+
+---
+
+## 1. Feature surface we're targeting
+
+From k9s's README and docs, grouped by when we build them:
+
+- **MVP:** `:` command mode with resource names, short names and aliases; `:ctx`, `:ns`
+  and `:q`; `/` filter (regex, `!` inverse); live resource tables for any kind,
+  including CRDs; header with cluster info; key-hint menu; breadcrumbs; `esc` back.
+  Actions: `l` logs, `s` shell, `d` describe, `y` YAML, `e` edit, `ctrl-d` delete,
+  and scale/restart on Deployments. Drill-down with `enter`. Number keys switch
+  namespaces. `--readonly`.
+- **After the MVP:** label filter (`/-l`), fuzzy filter (`/-f`); `:res ns`, `:res /name`
+  and `:res app=x` command arguments; `-`, `[`, `]` command history; marks (`space`) and
+  bulk delete; `ctrl-k` kill; port-forwards (`shift-f`, `f`); previous logs (`p`); attach (`a`);
+  jump to owner (`shift-j`); node cordon/drain; CronJob trigger; rollback; copy name;
+  wide columns; faults-only toggle (`ctrl-z`); user aliases, hotkeys, skins and plugins; xray
+  (relationship tree); pulses (cluster dashboard); HTTP benchmarks; screen dumps; mouse.
+- **Out of scope for now:** popeye (k9s's external cluster linter), node shell, GPU columns,
+  and k9s's config file formats. We'll have our own formats. We'll read k9s's files only
+  if you want that later.
+
+## 2. Stack
+
+| Concern | Choice | Note |
+|---|---|---|
+| UI | `ratatui` 0.30, `crossterm` 0.29 (`event-stream`) | Same as kseal |
+| API | `kube` 5 (`client`, `config`, `runtime`, `ws`, `rustls-tls`, `ring`, `oidc`, `http-proxy`), `k8s-openapi` 0.29 with **`v1_35`** | rustls keeps release binaries static, like kseal. `v1_35` only sets which typed structs exist. The client still talks to older and newer servers. |
+| Async | `tokio` (multi-thread), `futures` | |
+| CLI | `clap` 4 (derive, env) | |
+| YAML | **`serde-saphyr`, not `serde_yaml`** | ⚠️ Deviation. `serde_yaml` is deprecated and archived upstream (`0.9.34+deprecated`). kseal already uses `serde-saphyr`, so this keeps your crates consistent. |
+| Errors | `anyhow` (app), `thiserror` (client layer) | |
+| Logging | `tracing`, `tracing-subscriber`, `tracing-appender` | Logs go to a file only, never stdout |
+| Text matching | `regex` | |
+| Tests | `insta` (screen snapshots from ratatui's `TestBackend`), `tempfile` | |
+| Toolchain | edition 2024, MSRV 1.89 (kube 5's) | |
+
+## 3. Architecture
+
+### 3.1 Modules
+
+```
+src/
+  main.rs            clap CLI, logging init, panic hook, runtime start
+  lib.rs             re-exports so integration tests can reach modules
+  cli.rs             Args (--context, --namespace, --readonly, --kubeconfig, --log-file, --log-level, --command)
+  tui/
+    mod.rs           terminal enter/leave, suspend/resume, the event loop
+    event.rs         AppEvent enum, the input reader task, the tick task
+  app/
+    mod.rs           App state + update(event) -> Vec<Effect>   (pure, no I/O)
+    keymap.rs        (ViewKind, KeyEvent) -> Action             (pure, tested)
+    command.rs       ":" parsing + completion                   (pure, tested)
+    view.rs          view stack: Table | Text | Logs | Picker | Dialog
+    effect.rs        Effect enum (things the app asks the runtime to do)
+  cluster/
+    mod.rs           trait Cluster: the only door to Kubernetes
+    kube.rs          KubeCluster: the real implementation
+    fake.rs          FakeCluster: in-memory, scripted watch events (tests only)
+    discovery.rs     API discovery → ResourceRegistry, cached per context
+    watch.rs         watcher → row projector → debounced snapshots
+    logs.rs, exec.rs, edit.rs, describe.rs
+  model/
+    registry.rs      ResourceKind { gvk, plural, singular, short_names, namespaced, verbs }, alias index
+    row.rs           Row { uid, ns, name, cells: Box<[CompactStr]>, sort keys, created: i64, health }
+    columns/         ColumnSet per kind: pod, deploy, rs, sts, ds, svc, node, ns, cm, secret,
+                     job, cronjob, ingress, pvc, pv, event, crd, generic (+ CRD printer columns)
+    pod_status.rs    kubectl-compatible STATUS/READY/RESTARTS computation
+    age.rs           age formatting ("5d3h", "12m"), allocation-free
+    filter.rs        regex / inverse filter over rows
+    table.rs         TableModel: rows + filtered/sorted index + selection by uid
+  ui/
+    theme.rs         our own palette (no skins in the MVP)
+    header.rs, crumbs.rs, hints.rs, table.rs (custom widget), text.rs, logs.rs, prompt.rs, dialog.rs
+```
+
+### 3.2 Event loop and threading
+
+The **UI loop** runs on the main thread inside `runtime.block_on`. It owns the terminal and
+`App`, and it never awaits network I/O. Everything comes in on one
+`mpsc::UnboundedReceiver<AppEvent>`:
+
+```
+AppEvent::Input(crossterm::Event)          ← input task (crossterm EventStream)
+AppEvent::Tick                             ← 1 s interval (ages, header clock, spinners)
+AppEvent::Snapshot { view_id, TableDelta } ← watch tasks, debounced
+AppEvent::Discovery(ResourceRegistry)      ← discovery task
+AppEvent::Result(effect_id, Outcome)       ← one-shot effects (yaml, describe, delete, scale, …)
+AppEvent::LogLines { view_id, lines }      ← log stream task, batched
+```
+
+Each iteration does four things:
+
+1. Wait for one event.
+2. Drain everything else already queued, with no wait. A burst becomes one redraw.
+3. Call `App::update` for each event. It returns `Vec<Effect>`, and the executor spawns
+   those on tokio.
+4. Draw once, only if something changed (`App::dirty`).
+
+`App::update` is synchronous and pure, so key handling, command mode and view transitions
+can be tested without a terminal or a cluster. This is the Msg/Effect pattern kseal uses.
+
+**Suspend/resume** is needed for shell and `$EDITOR`. The input task is aborted first, so it
+stops reading stdin. Then: leave the alternate screen, turn off raw mode, run the child,
+re-enter the TUI, restart the input task, and do a full redraw. A guard type restores the
+TUI on drop, so an error inside the child path still restores it.
+
+**Panic and exit:** a panic hook calls `leave_tui()` before the previous hook prints, as in
+kseal. `q`, `:q` and `ctrl-c` return from the loop normally, and the runtime shuts down
+with a timeout so a hung request can't block exit.
+
+### 3.3 One generic resource view for every GVK
+
+There is a single `ResourceView`, parameterized by a `ResourceKind` from the registry. There
+are no per-kind view types.
+
+- **Discovery.** At startup and on every context switch, a background task runs API
+  discovery. It uses aggregated discovery (k8s ≥ 1.30) and falls back to per-group discovery.
+  The result becomes a `ResourceRegistry`: every listable GVK (built-ins, aggregated APIs
+  and CRDs) with its plural, singular, short names, scope and verbs. The registry is cached
+  on disk per context (`~/.cache/k9s-rs/<context>/discovery.json`, 10-minute TTL), so startup
+  and completion are instant. A built-in table of core kinds lets `:po` work before
+  discovery finishes.
+- **Aliases.** The alias index is built from discovery's short names plus our built-ins
+  (`po`, `deploy`/`dp`, `svc`, `ns`, `cm`, `secret`/`sec`, `node`/`no`, `rs`, `sts`, `ds`, `job`,
+  `cj`, `ing`, `pvc`, `pv`, `sa`, `ev`, `crd`, …), singulars and plurals. When two groups
+  claim a name, the core group wins, and `plural.group` always works (`:certificates.cert-manager.io`).
+- **Watching.** A view's watch task runs `kube::runtime::watcher` on `Api<DynamicObject>`
+  for the GVK, scoped to the namespace and label selector. It uses `default_backoff()`,
+  paged initial lists of 500, and streaming lists where the server supports them.
+- **Row projection.** Each object is turned into a compact `Row` *in the watch task*, using
+  the kind's `ColumnSet`. Pods get READY / STATUS / RESTARTS / IP / NODE / AGE. A CRD gets its
+  `additionalPrinterColumns`, evaluated with a small JSONPath subset. An unknown kind gets
+  NAME / AGE. The full JSON is then dropped. With 5k pods we keep about 5k small rows,
+  not about 50 MB of objects. YAML, describe and edit do a fresh GET when they open, so
+  they never show stale data.
+- **Debouncing.** The watch task applies events to its row map and sends a `TableDelta` to
+  the UI at most every 100 ms. It sends right away when the initial list completes. A
+  rollout that touches 500 pods becomes a handful of UI updates.
+- **The table model** (UI side) holds the rows and an index `Vec<u32>` that's filtered and
+  then sorted. It's recomputed only when the data, filter or sort changes, never per
+  frame. Selection is tracked by uid, so the cursor stays on its row while rows move.
+- **Rendering.** A custom table widget writes straight into ratatui's `Buffer`, only for
+  the visible window. Each frame takes `&str` from cells that were formatted in advance,
+  and ages are formatted into a stack buffer, so a frame allocates nothing per row.
+  Column widths are cached and recomputed per delta, not per frame.
+
+### 3.4 The cluster trait
+
+```rust
+#[async_trait] // or boxed futures; decided at scaffold
+pub trait Cluster: Send + Sync + 'static {
+    fn info(&self) -> ClusterInfo; // context, cluster, user, server version
+    async fn discover(&self) -> Result<ResourceRegistry>;
+    fn watch(&self, kind: &ResourceKind, scope: Scope) -> BoxStream<'static, WatchEvent>;
+    async fn get(&self, kind: &ResourceKind, ns: Option<&str>, name: &str) -> Result<DynamicObject>;
+    async fn delete(&self, kind: &ResourceKind, ns: Option<&str>, name: &str, opts: DeleteOpts) -> Result<()>;
+    async fn replace(&self, kind: &ResourceKind, obj: DynamicObject) -> Result<DynamicObject>;
+    async fn scale(&self, kind: &ResourceKind, ns: &str, name: &str, replicas: i32) -> Result<()>;
+    async fn restart(&self, kind: &ResourceKind, ns: &str, name: &str) -> Result<()>;
+    fn logs(&self, target: LogTarget, opts: LogOpts) -> BoxStream<'static, Result<Bytes>>;
+    async fn exec(&self, target: ExecTarget, cmd: Vec<String>) -> Result<AttachedProcess>;
+    async fn events_for(&self, uid: &str, ns: Option<&str>) -> Result<Vec<Event>>;
+}
+```
+
+`FakeCluster` scripts watch events and canned objects, so view tests run in CI with no
+cluster. The real `KubeCluster` is covered by the kind-based checks (§5.3).
+
+### 3.5 Actions in the MVP
+
+| Key | Where | What |
+|---|---|---|
+| `:` | anywhere | Command prompt. `tab`/`→` accepts the completion. Completion lists kinds and aliases, then namespace or context names as the second word. |
+| `/` | tables, text, logs | Filter. Regex (case-insensitive) if it compiles, substring otherwise. `!x` inverts. |
+| `esc` | | Clear the filter, then pop the view stack |
+| `0`–`9` | tables | `0` = all namespaces. `1`–`9` = recently used namespaces, shown in the hint bar. |
+| `shift-n/a/s/p` | tables | Sort by name/age/status/namespace. Pressing again reverses the order. |
+| `enter` | | ns → pods in it. deploy/sts/ds/rs/job → its pods (by the selector). pod → containers. container → logs. ctx → switch. Other kinds → YAML. |
+| `y` / `d` | | YAML / describe, opened fresh in a scrollable text view with `/` search |
+| `l` | pod, container | Logs: follow on, tail 200. `t` timestamps, `w` wrap, `f` follow, `g`/`G` top/bottom. Ring buffer of 10k lines. Multi-container pods ask which container. |
+| `s` | pod, container | Shell: exec `/bin/sh -c "command -v bash >/dev/null && exec bash \|\| exec sh"` with a TTY, after suspending the TUI |
+| `s` | deploy, sts | Scale: number prompt, then confirm |
+| `r` | deploy, sts, ds | Restart (`kubectl.kubernetes.io/restartedAt` template annotation, the same one kubectl uses, so the two interoperate), with confirmation |
+| `e` | any | Edit: writes YAML to a temp file and opens `$KUBE_EDITOR`/`$EDITOR`/`vi`. Saves with `replace` and the original resourceVersion, so a conflict is caught. On error the editor reopens with the error as a comment, as kubectl does. No change means no write. |
+| `ctrl-d` | any | Delete. The dialog names the object and starts on **Cancel**. |
+| `:ctx` | | Context picker. Switching rebuilds the client, reruns discovery and restarts the watches. |
+| `?` | | Help overlay with the keys for the current view |
+| `q`, `ctrl-c`, `:q` | | Quit (`q` only when no prompt is open) |
+
+**Secrets:** the table shows TYPE / DATA (a count) / AGE. YAML and describe show `data` and
+`stringData` values as `••••••`. `x` in the Secret YAML view reveals the decoded values,
+and only after a confirmation. They're never decoded in logs, tracing output, or edit
+temp files beyond what the user opens. Edit is the exception: it has to show the real
+base64 to be usable, so the temp file is created with `0600` and deleted right after.
+
+**`--readonly`** (also a per-context setting later): the keymap doesn't bind the write
+actions (delete, edit, scale, restart, shell), the hint bar hides them, and the
+`KubeCluster` methods return an error as a second line of defense.
+
+**Look:** our own name and palette, not k9s's cyan/orange-on-black. We use the terminal's
+default background, a teal accent, amber for warnings, red for failures and dim grey for
+completed rows. There's a one-line header strip (`ctx │ cluster │ user │ k8s v1.xx │ k9s-rs vX`),
+a framed title with `kind(ns)[count]` and the filter, breadcrumbs, and a bottom hint bar
+with the current view's keys.
+
+### 3.6 Files and logging
+
+- Logs: `$XDG_STATE_HOME/k9s-rs/k9s-rs.log` (default `~/.local/state/k9s-rs/`). Override with
+  `--log-file`, level with `--log-level`/`K9SRS_LOG`. The default level is `info`, and object
+  bodies are never logged.
+- Config (post-MVP): `$XDG_CONFIG_HOME/k9s-rs/` (`config.yaml`, `aliases.yaml`, `hotkeys.yaml`,
+  `plugins.yaml`, `skins/`). XDG paths are used on macOS too, as most CLI tools do.
+- State: per-context recent namespaces and the last view, kept in `$XDG_STATE_HOME/k9s-rs/`.
+
+## 4. Performance budget
+
+- 5,000 pods across 50 namespaces. The first table appears within about 1.5 s of the list
+  arriving on kind. Keypress-to-frame stays under 16 ms while 500 pods churn. Steady-state
+  CPU is under 2% when idle.
+- How we check it: an ignored-by-default test pushes 5k synthetic pods and a burst of 1k
+  updates through `FakeCluster` and asserts the update/render timings. On kind, the seed
+  script creates 5k pods that stay Pending: a `nodeSelector` no node matches. etcd holds
+  them, but kind doesn't run them. Then the pty driver measures the time to the first
+  table and the latency of `/` filtering.
+
+## 5. Engineering
+
+### 5.1 Workflow
+- One branch per milestone (or less), PR to `main`, squash merge. `main` is protected.
+- Each PR description has: what changed, the tests added, **what I ran against kind and what
+  the screens showed** (pyte screen captures pasted in), and what's still missing.
+- README and this file's status table are updated in the same PR as the feature.
+
+### 5.2 Tests (TDD where it pays off)
+- Pure unit tests: `pod_status` (Pending, ContainerCreating, Init:1/3, CrashLoopBackOff,
+  Completed, Terminating, Evicted, …), `age`, column formatting per kind, `filter`, `keymap`,
+  `command` parsing and completion, and `TableModel` sort/filter/selection stability.
+- App tests: `App` + `FakeCluster` + `TestBackend`, with screens snapshotted by `insta`
+  (drill-down, filter, namespace switch, the delete dialog, the readonly hint bar).
+- CI (`.github/workflows/ci.yml`, `pull_request` + `workflow_dispatch` only): `cargo fmt --check`,
+  `cargo clippy --all-targets --locked -- -D warnings`, `cargo test --locked`, on
+  `ubuntu-latest` and `macos-latest`. It's kseal's layout without Windows and Go. A
+  `dist plan` job comes with milestone 6.
+
+### 5.3 Against a real cluster
+- `scripts/dev-cluster.sh up|down|seed`: one kind cluster, `k9srs-dev`, with **its own
+  kubeconfig** (`./.dev/kubeconfig`, gitignored), so `~/.kube/config` is never touched. It
+  refuses to touch a cluster it didn't create, like kseal's e2e script. `seed` creates
+  namespaces, Deployments, a CrashLoop pod, a Job, a multi-container pod, a Secret, a
+  ConfigMap and a CRD with a few instances. `seed --scale 5000` adds the Pending pods.
+- `scripts/tui_drive.py`: runs the binary in a pty at a given size, sends key sequences,
+  waits for text to appear, and prints pyte's screen. It gets its own venv via `uv`
+  (`pyte` isn't installed system-wide here). Committed, so every PR can reuse it.
+
+## 6. Milestones
+
+Each one is a PR (or a few), and each ends with its exit criteria checked against kind.
+
+### M1: Scaffold
+Cargo project (`k9s-rs` binary), clap CLI, file logging, panic-safe terminal lifecycle, the
+event loop skeleton, the `Cluster` trait with `KubeCluster::connect(context)`, and a header
+showing context, cluster, user and server version. `q`/`ctrl-c` quit. CI workflow,
+`rustfmt.toml`/`clippy.toml` (kseal's style: `max_width = 120`), `scripts/tui_drive.py`,
+`scripts/dev-cluster.sh`.
+**Exit:** on kind, the header shows the right context and version. A forced panic leaves a
+sane terminal (checked with pyte plus `stty -a`). CI is green.
+
+### M2: Discovery, command mode, live generic table
+Registry, aliases, disk cache, `:` prompt with completion (including CRDs), generic
+NAME/NAMESPACE/AGE table backed by a watcher with the debounced projector, view stack,
+crumbs, `esc`.
+**Exit:** `:po`, `:deploy`, `:crd`, and `:<a seeded CRD's short name>` all list live on kind.
+Scaling a deployment with kubectl updates the table without a refresh.
+
+### M3: Columns, sort, filter, namespaces, performance
+Column sets for the core kinds and CRD printer columns, `pod_status`, sort keys, `/` filter,
+`0`–`9` namespaces, row coloring by health, and the perf checks from §4.
+**Exit:** the numbers in §4 hold with 5k seeded pods.
+
+### M4: Read actions and contexts
+YAML (masked Secrets), describe (our own format, with a specialized pods/deploy/node
+section, a generic object section, and events), logs view, drill-down
+(deploy → pods → containers → logs, and ns → pods), `:ctx`/`:ns`, `?` help.
+**Exit:** every read path exercised on kind. Switching between two kind contexts works.
+
+### M5: Write actions, readonly → **MVP**
+Delete with a confirmation, edit, scale, restart, shell (suspend/resume, resize), and
+`--readonly`.
+**Exit:** each action is checked on kind, and after each one the terminal state is verified
+with pyte. With `--readonly`, none of the write keys do anything.
+
+### M6: Release pipeline (**needs your OK**: it's outward-facing)
+cargo-dist + Homebrew formula in this repo + `tag-on-merge.yml`, copied from kseal's setup
+(labels `release:patch|minor|major|skip`). Until then, every PR is labelled `release:skip`.
+
+## After the MVP
+
+7. **Filters and navigation:** `/-l` label selector (re-watches server-side), `/-f` fuzzy,
+   `:res ns`, `:res app=x`, `-`/`[`/`]` history, marks and bulk delete, `ctrl-k` kill, copy
+   name, `ctrl-w` wide, `ctrl-z` faults.
+8. **More actions:** port-forward and the port-forward list, previous logs, attach, jump to
+   owner, node cordon/uncordon/drain, CronJob trigger, Deployment rollback, ReplicaSets
+   from a Deployment.
+9. **Config:** `config.yaml`, user aliases, hotkeys, skins (our own schema), per-context
+   readonly and favorite namespaces.
+10. **Xray:** a tree view of ownership and references (Deployment → RS → Pod → containers,
+    ConfigMaps, Secrets, PVCs, ServiceAccount), with live updates.
+11. **Pulses:** a cluster dashboard (counts and health per kind, plus CPU/mem from
+    metrics-server when it's there), sparklines.
+12. **Plugins:** our own `plugins.yaml` (scope by kind, key, command, args, `$NAMESPACE`,
+    `$NAME`, `$CONTEXT`…, confirmation, a `dangerous` flag that readonly honours).
+13. **Benchmarks:** a built-in HTTP load generator over a port-forward, instead of
+    depending on `hey`.
+
+## 7. Decisions (resolved 2026-12-02)
+
+1. **Binary name:** `k9s-rs`.
+2. **Shell:** native kube `ws` exec, so `kubectl` isn't needed. Fall back to `kubectl exec -it` only if resize proves flaky.
+3. **Describe:** native, in our own format.
+4. **YAML crate:** `serde-saphyr` (§2).
+5. **Checkout:** `~/orca/k9s-rs`.
+6. **Scaffold:** `main` is protected, so everything (the scaffold too) goes through PRs.
