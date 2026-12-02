@@ -14,6 +14,47 @@ Inspired by [k9s](https://github.com/derailed/k9s). This is an independent rewri
 - Snappy with thousands of pods
 - Safe by default: confirmations for destructive actions and a `--readonly` mode
 
+## Usage
+
+```sh
+k9s-rs                        # current kubeconfig context
+k9s-rs --context kind-dev -n shop
+k9s-rs --readonly             # no action can change the cluster
+```
+
+| Flag | |
+|---|---|
+| `--context NAME` | kubeconfig context (default: the current one) |
+| `-n, --namespace NS` | namespace to start in |
+| `--kubeconfig PATH` | kubeconfig file (default: `$KUBECONFIG`, then `~/.kube/config`) |
+| `--readonly` | disable every action that changes the cluster |
+| `--log-file PATH` | default: `$XDG_STATE_HOME/k9s-rs/k9s-rs.log` (`~/.local/state/k9s-rs/`) |
+| `--log-level FILTER` | `info` by default; also `K9SRS_LOG` |
+
+Logs never go to the terminal.
+
+| Key | |
+|---|---|
+| `q`, `ctrl-c` | quit |
+
+## Development
+
+```sh
+cargo test
+cargo clippy --all-targets -- -D warnings
+
+# A throwaway KinD cluster with its own kubeconfig (~/.kube/config is untouched)
+scripts/dev-cluster.sh up && scripts/dev-cluster.sh seed
+cargo run -- --kubeconfig .dev/kubeconfig
+scripts/dev-cluster.sh down
+
+# Drive the TUI headless and print the screen (needs uv)
+uv run --with pyte scripts/tui_drive.py -s 'wait:k8s v1' -s screen -s 'keys:q' -s exit \
+  -- target/debug/k9s-rs --kubeconfig .dev/kubeconfig
+```
+
+The plan and milestone status are in [docs/PLAN.md](docs/PLAN.md).
+
 ## Built with
 
 [ratatui](https://ratatui.rs), [kube-rs](https://kube.rs), [tokio](https://tokio.rs)

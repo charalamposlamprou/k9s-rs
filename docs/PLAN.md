@@ -13,7 +13,7 @@ clean-room rewrite: no k9s code, config formats or visuals are copied.
 | # | Milestone | Status | PR |
 |---|---|---|---|
 | 0 | Plan + scaffold | done | #1 |
-| 1 | Scaffold: terminal lifecycle, CLI, logging, header, CI | not started | |
+| 1 | Scaffold: terminal lifecycle, CLI, logging, header, CI | in review | #2 |
 | 2 | Discovery, `:` command mode, live generic table | not started | |
 | 3 | Per-kind columns, sort, filter, namespaces, 5k-pod performance | not started | |
 | 4 | Read actions: YAML, describe, logs, drill-down, `:ctx` | not started | |
@@ -272,6 +272,10 @@ with the current view's keys.
   refuses to touch a cluster it didn't create, like kseal's e2e script. `seed` creates
   namespaces, Deployments, a CrashLoop pod, a Job, a multi-container pod, a Secret, a
   ConfigMap and a CRD with a few instances. `seed --scale 5000` adds the Pending pods.
+- Notes from M1: kind's default node image is v1.33.1. If image pulls hang on macOS, Docker
+  Desktop's credential helper is waiting on the keychain; `DOCKER_CONFIG=$(mktemp -d)` works
+  around it. `K9SRS_TEST_PANIC=1` makes the binary panic after its first frame, to check the
+  terminal is restored. Don't edit a shell script while it's running: bash reads it as it goes.
 - `scripts/tui_drive.py`: runs the binary in a pty at a given size, sends key sequences,
   waits for text to appear, and prints pyte's screen. It gets its own venv via `uv`
   (`pyte` isn't installed system-wide here). Committed, so every PR can reuse it.
