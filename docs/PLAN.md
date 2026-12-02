@@ -17,8 +17,8 @@ clean-room rewrite: no k9s code, config formats or visuals are copied.
 | 2 | Discovery, `:` command mode, live generic table | done | #3 |
 | 3 | Per-kind columns, sort, filter, namespaces, 5k-pod performance | done | #4 |
 | 4 | Read actions: YAML, describe, logs, drill-down, `:ctx` | done | #5 |
-| 5 | Write actions: delete, edit, scale, restart, shell, `--readonly` → **MVP** | in review | #6 |
-| 6 | Release pipeline (cargo-dist, Homebrew, tag-on-merge) | not started | |
+| 5 | Write actions: delete, edit, scale, restart, shell, `--readonly` → **MVP** | done | #6 |
+| 6 | Release pipeline (cargo-dist, Homebrew, tag-on-merge) | done (first release v0.1.0) | #7 |
 | 7+ | Post-MVP (see [After the MVP](#after-the-mvp)) | not started | |
 
 ---
@@ -250,7 +250,10 @@ with the current view's keys.
 ## 5. Engineering
 
 ### 5.1 Workflow
-- One branch per milestone (or less), PR to `main`, squash merge. `main` is protected.
+- One branch per milestone (or less), PR to `main`, squash merge. `main` is unprotected (like
+  kseal) so the release bot can push the version bump and the formula; GitHub doesn't let a
+  personal repo exempt the Actions bot from branch rules. Never push to `main` by hand.
+- Every merge cuts a release. Label a PR `release:skip` (docs, CI) or `release:minor`/`major`.
 - Each PR description has: what changed, the tests added, **what I ran against kind and what
   the screens showed** (pyte screen captures pasted in), and what's still missing.
 - README and this file's status table are updated in the same PR as the feature.
@@ -340,9 +343,12 @@ Delete with a confirmation, edit, scale, restart, shell (suspend/resume, resize)
 **Exit:** each action is checked on kind, and after each one the terminal state is verified
 with pyte. With `--readonly`, none of the write keys do anything.
 
-### M6: Release pipeline (**needs your OK**: it's outward-facing)
+### M6: Release pipeline (approved: "install it the same way as kseal")
 cargo-dist + Homebrew formula in this repo + `tag-on-merge.yml`, copied from kseal's setup
-(labels `release:patch|minor|major|skip`). Until then, every PR is labelled `release:skip`.
+(labels `release:patch|minor|major|skip`). Targets: macOS arm64/x86_64, Linux x86_64 (gnu,
+musl) and arm64 (musl); no Windows (Unix terminal APIs). macOS builds run on `macos-15`:
+GitHub retired `macos-14` (kseal's `dist-workspace.toml` still pins it, so kseal's next release
+will fail its macOS builds until it's changed the same way).
 
 ## After the MVP
 
@@ -370,4 +376,5 @@ cargo-dist + Homebrew formula in this repo + `tag-on-merge.yml`, copied from kse
 3. **Describe:** native, in our own format.
 4. **YAML crate:** `serde-saphyr` (§2).
 5. **Checkout:** `~/orca/k9s-rs`.
-6. **Scaffold:** `main` is protected, so everything (the scaffold too) goes through PRs.
+6. **Scaffold and releases:** everything goes through PRs. `main` was protected at first;
+   for the release bot it's now unprotected, as kseal's is (your call, 2026-12-02).

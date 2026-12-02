@@ -14,6 +14,32 @@ Inspired by [k9s](https://github.com/derailed/k9s). This is an independent rewri
 - Snappy with thousands of pods
 - Safe by default: confirmations for destructive actions and a `--readonly` mode
 
+## Install
+
+**Homebrew** (macOS, Linux)
+
+```sh
+brew tap charalamposlamprou/k9s-rs https://github.com/charalamposlamprou/k9s-rs
+brew trust charalamposlamprou/k9s-rs     # Homebrew asks once for third-party taps
+brew install k9s-rs
+```
+
+**Shell installer** (macOS, Linux)
+
+```sh
+curl --proto '=https' --tlsv1.2 -LsSf https://github.com/charalamposlamprou/k9s-rs/releases/latest/download/k9s-rs-installer.sh | sh
+```
+
+**From source**
+
+```sh
+cargo install --locked --git https://github.com/charalamposlamprou/k9s-rs
+```
+
+Release binaries are static (rustls, no OpenSSL) for macOS (Apple Silicon and
+Intel) and Linux (x86_64 and arm64). Windows isn't supported: the shell and
+editor hand-off use Unix terminal APIs.
+
 ## Usage
 
 ```sh
@@ -78,6 +104,15 @@ uv run --with pyte scripts/tui_drive.py -s 'wait:k8s v1' -s screen -s 'keys:q' -
 ```
 
 The plan and milestone status are in [docs/PLAN.md](docs/PLAN.md).
+
+## Releasing
+
+Every PR merged into `main` cuts a release. `tag-on-merge.yml` bumps the
+version (patch by default; label the PR `release:minor` or `release:major`,
+or `release:skip` to merge without releasing), pushes the `vX.Y.Z` tag and
+dispatches `release.yml` (cargo-dist), which builds every target and publishes
+the GitHub release and the shell installer. `publish-homebrew.yml` then commits
+the updated formula to `Formula/` in this repo.
 
 ## Built with
 
