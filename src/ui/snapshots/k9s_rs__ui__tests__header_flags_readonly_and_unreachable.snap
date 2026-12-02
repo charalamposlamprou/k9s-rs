@@ -1,0 +1,12 @@
+---
+source: src/ui/mod.rs
+expression: render(&app)
+---
+" k9s-rs  READONLY  ctx kind-dev │ cluster kind-dev │ k8s unreachable │ ns default            vX.Y.Z "
+"╭ overview ────────────────────────────────────────────────────────────────────────────────────────╮"
+"│   server  https://127.0.0.1:6443/                                                                │"
+"│namespace  default                                                                                │"
+"│    error  connection refused                                                                     │"
+"│                                                                                                  │"
+"╰──────────────────────────────────────────────────────────────────────────────────────────────────╯"
+" <q> quit                                                                                           "
