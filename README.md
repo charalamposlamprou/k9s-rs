@@ -35,7 +35,13 @@ Logs never go to the terminal.
 
 | Key | |
 |---|---|
+| `:` | command: a resource (`:po`, `:deploy kube-system`, `:svc all`, any CRD by name or short name), or `:q`. `tab` completes |
+| `j`/`k`, `↑`/`↓`, `pgup`/`pgdn`, `g`/`G` | move |
+| `esc` | back |
 | `q`, `ctrl-c` | quit |
+
+Tables update live (Kubernetes watches, no polling). Discovery is cached in
+`$XDG_CACHE_HOME/k9s-rs/<context>/`, so CRDs complete from the first keypress.
 
 ## Development
 

@@ -1,0 +1,7 @@
+//! Data the views show, kept apart from both the cluster and the terminal.
+
+pub mod age;
+pub mod columns;
+pub mod registry;
+pub mod row;
+pub mod table;

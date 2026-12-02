@@ -1,10 +1,15 @@
 //! The only door to Kubernetes. Views talk to a [`Cluster`], so they can be
 //! tested against [`fake::FakeCluster`].
 
+pub mod cache;
 pub mod fake;
 pub mod kube;
 
+use ::kube::core::DynamicObject;
 use async_trait::async_trait;
+use futures::stream::BoxStream;
+
+use crate::model::registry::ResourceKind;
 
 /// What the header shows about the connection, taken from the kubeconfig.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,12 +47,39 @@ pub fn error_chain(err: &dyn std::error::Error) -> String {
     out
 }
 
+/// What a watch covers.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WatchParams {
+    /// `None` is all namespaces (and is ignored for cluster-scoped kinds).
+    pub namespace: Option<String>,
+    pub label_selector: Option<String>,
+}
+
+/// kube's watcher events, minus its type parameter, plus errors (the
+/// watcher retries those itself, with backoff).
+#[derive(Debug, Clone)]
+pub enum WatchEvent {
+    /// A (re)list started; what follows until `InitDone` replaces everything.
+    Init,
+    InitApply(DynamicObject),
+    InitDone,
+    Apply(DynamicObject),
+    Delete(DynamicObject),
+    Error(String),
+}
+
 #[async_trait]
 pub trait Cluster: Send + Sync + 'static {
     fn info(&self) -> &ClusterInfo;
 
     /// The API server's version, e.g. "v1.35.0".
     async fn server_version(&self) -> Result<String, ClusterError>;
+
+    /// Every resource kind the server serves, CRDs included.
+    async fn discover(&self) -> Result<Vec<ResourceKind>, ClusterError>;
+
+    /// A never-ending stream of changes to the objects of `kind`.
+    fn watch(&self, kind: &ResourceKind, params: &WatchParams) -> BoxStream<'static, WatchEvent>;
 }
 
 #[cfg(test)]

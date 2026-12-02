@@ -1,0 +1,14 @@
+---
+source: src/ui/tests.rs
+expression: render(&mut app)
+---
+" k9s-rs  ctx kind-dev │ cluster kind-dev │ user kind-dev │ k8s … │ ns all                    vX.Y.Z "
+"╭ pods(all)[2] ────────────────────────────────────────────────────────────────────────────────────╮"
+"│NAMESPACE      NAME↑          AGE                                                                 │"
+"│kube-system    coredns-abc    24h                                                                 │"
+"│shop           web-1          45s                                                                 │"
+"│                                                                                                  │"
+"│                                                                                                  │"
+"╰──────────────────────────────────────────────────────────────────────────────────────────────────╯"
+" pods(all)                                                                                          "
+" <:> command  <j/k> move  <q> quit                                                                  "

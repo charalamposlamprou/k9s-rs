@@ -3,6 +3,8 @@
 
 use ratatui::style::{Color, Modifier, Style};
 
+use crate::model::row::Health;
+
 pub const ACCENT: Color = Color::Indexed(37); // teal
 pub const WARN: Color = Color::Indexed(214); // amber
 pub const ERROR: Color = Color::Indexed(167); // soft red
@@ -38,4 +40,33 @@ pub fn warn() -> Style {
 
 pub fn error() -> Style {
     Style::new().fg(ERROR)
+}
+
+pub fn count() -> Style {
+    Style::new().fg(WARN)
+}
+
+pub fn header() -> Style {
+    Style::new().fg(DIM).add_modifier(Modifier::BOLD)
+}
+
+pub fn sort_arrow() -> Style {
+    Style::new().fg(ACCENT)
+}
+
+pub fn selected() -> Style {
+    Style::new().fg(Color::Black).bg(ACCENT)
+}
+
+pub fn health(h: Health) -> Style {
+    match h {
+        Health::Ok => Style::new(),
+        Health::Warn => Style::new().fg(WARN),
+        Health::Error => Style::new().fg(ERROR),
+        Health::Done => Style::new().fg(DIM),
+    }
+}
+
+pub fn ghost() -> Style {
+    Style::new().fg(DIM)
 }

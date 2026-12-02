@@ -13,8 +13,8 @@ clean-room rewrite: no k9s code, config formats or visuals are copied.
 | # | Milestone | Status | PR |
 |---|---|---|---|
 | 0 | Plan + scaffold | done | #1 |
-| 1 | Scaffold: terminal lifecycle, CLI, logging, header, CI | in review | #2 |
-| 2 | Discovery, `:` command mode, live generic table | not started | |
+| 1 | Scaffold: terminal lifecycle, CLI, logging, header, CI | done | #2 |
+| 2 | Discovery, `:` command mode, live generic table | in review | #3 |
 | 3 | Per-kind columns, sort, filter, namespaces, 5k-pod performance | not started | |
 | 4 | Read actions: YAML, describe, logs, drill-down, `:ctx` | not started | |
 | 5 | Write actions: delete, edit, scale, restart, shell, `--readonly` → **MVP** | not started | |
@@ -272,6 +272,10 @@ with the current view's keys.
   refuses to touch a cluster it didn't create, like kseal's e2e script. `seed` creates
   namespaces, Deployments, a CrashLoop pod, a Job, a multi-container pod, a Secret, a
   ConfigMap and a CRD with a few instances. `seed --scale 5000` adds the Pending pods.
+- Notes from M2: discovery is kube's aggregated endpoint (2 requests, 61 kinds in ~17 ms on
+  kind), falling back to per-group discovery. The debounce is trailing-edge: the first change
+  arms a 100 ms deadline and everything until then goes out as one snapshot. Snapshots are
+  `Vec<Arc<Row>>`, so a 5k-row snapshot costs 5k refcount bumps, not 5k row clones.
 - Notes from M1: kind's default node image is v1.33.1. If image pulls hang on macOS, Docker
   Desktop's credential helper is waiting on the keychain; `DOCKER_CONFIG=$(mktemp -d)` works
   around it. `K9SRS_TEST_PANIC=1` makes the binary panic after its first frame, to check the
