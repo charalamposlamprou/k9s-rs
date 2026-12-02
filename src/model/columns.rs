@@ -1,7 +1,24 @@
 //! Which columns a kind shows, and how an object becomes a [`Row`].
+//!
+//! Core kinds get the columns `kubectl get` shows. CRDs get their
+//! `additionalPrinterColumns`. Anything else gets NAME and AGE.
 
+use std::collections::BTreeMap;
+
+use k8s_openapi::api::apps::v1::{DaemonSet, Deployment, ReplicaSet, StatefulSet};
+use k8s_openapi::api::batch::v1::{CronJob, Job};
+use k8s_openapi::api::core::v1::{
+    ConfigMap, Event, Namespace, Node, PersistentVolume, PersistentVolumeClaim, Pod, Secret, Service,
+};
+use k8s_openapi::api::networking::v1::Ingress;
+use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time;
+use k8s_openapi::jiff::Timestamp;
 use kube::core::DynamicObject;
+use serde::de::DeserializeOwned;
 
+use super::jsonpath::JsonPath;
+use super::pod_status;
 use super::registry::ResourceKind;
 use super::row::{Health, Row};
 
@@ -10,7 +27,8 @@ pub enum ColKind {
     Text,
     /// Sorted numerically, right-aligned.
     Number,
-    /// Drawn from [`Row::created`]; the cell itself is empty.
+    /// A time, drawn as an age. The cell holds Unix seconds, or is empty
+    /// for the object's creation time.
     Age,
 }
 
@@ -18,17 +36,55 @@ pub enum ColKind {
 pub struct Column {
     pub name: String,
     pub kind: ColKind,
+    /// Hidden first when the table doesn't fit (kubectl's `-o wide` ones).
+    pub optional: bool,
 }
 
 impl Column {
-    fn new(name: &str, kind: ColKind) -> Self {
-        Self { name: name.into(), kind }
+    pub fn new(name: &str, kind: ColKind) -> Self {
+        Self { name: name.into(), kind, optional: false }
     }
+}
+
+/// Columns kubectl only shows with `-o wide`.
+const OPTIONAL: &[&str] = &["IP", "NODE", "INTERNAL-IP", "VOLUME", "ACCESS MODES", "ADDRESS", "PORTS", "CLAIM"];
+
+/// A CRD's `additionalPrinterColumns` entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrinterColumn {
+    pub name: String,
+    /// "string", "integer", "number", "boolean" or "date".
+    pub type_: String,
+    pub json_path: String,
+    pub priority: i32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Builtin {
+    Pod,
+    Deployment,
+    StatefulSet,
+    DaemonSet,
+    ReplicaSet,
+    Service,
+    Node,
+    Namespace,
+    ConfigMap,
+    Secret,
+    Job,
+    CronJob,
+    Ingress,
+    Pvc,
+    Pv,
+    Event,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Projector {
     Generic,
+    Builtin(Builtin),
+    /// One path per column; `None` for the creation-time AGE column.
+    Printer(Vec<Option<JsonPath>>),
 }
 
 /// The columns after NAMESPACE and NAME, which every table has.
@@ -38,9 +94,125 @@ pub struct ColumnSet {
     projector: Projector,
 }
 
+use ColKind::{Age, Number, Text};
+
+fn cols(spec: &[(&str, ColKind)]) -> Vec<Column> {
+    spec.iter().map(|(n, k)| Column { optional: OPTIONAL.contains(n), ..Column::new(n, *k) }).collect()
+}
+
 impl ColumnSet {
-    pub fn for_kind(_kind: &ResourceKind) -> Self {
-        Self { columns: vec![Column::new("AGE", ColKind::Age)], projector: Projector::Generic }
+    pub fn for_kind(kind: &ResourceKind) -> Self {
+        let builtin = match (kind.group.as_str(), kind.plural.as_str()) {
+            ("", "pods") => Builtin::Pod,
+            ("apps", "deployments") => Builtin::Deployment,
+            ("apps", "statefulsets") => Builtin::StatefulSet,
+            ("apps", "daemonsets") => Builtin::DaemonSet,
+            ("apps", "replicasets") => Builtin::ReplicaSet,
+            ("", "services") => Builtin::Service,
+            ("", "nodes") => Builtin::Node,
+            ("", "namespaces") => Builtin::Namespace,
+            ("", "configmaps") => Builtin::ConfigMap,
+            ("", "secrets") => Builtin::Secret,
+            ("batch", "jobs") => Builtin::Job,
+            ("batch", "cronjobs") => Builtin::CronJob,
+            ("networking.k8s.io", "ingresses") => Builtin::Ingress,
+            ("", "persistentvolumeclaims") => Builtin::Pvc,
+            ("", "persistentvolumes") => Builtin::Pv,
+            ("", "events") => Builtin::Event,
+            _ => return Self { columns: cols(&[("AGE", Age)]), projector: Projector::Generic },
+        };
+        let columns = cols(match builtin {
+            Builtin::Pod => {
+                &[("READY", Text), ("STATUS", Text), ("RESTARTS", Number), ("IP", Text), ("NODE", Text), ("AGE", Age)]
+            }
+            Builtin::Deployment => &[("READY", Text), ("UP-TO-DATE", Number), ("AVAILABLE", Number), ("AGE", Age)],
+            Builtin::StatefulSet => &[("READY", Text), ("AGE", Age)],
+            Builtin::DaemonSet => &[
+                ("DESIRED", Number),
+                ("CURRENT", Number),
+                ("READY", Number),
+                ("UP-TO-DATE", Number),
+                ("AVAILABLE", Number),
+                ("AGE", Age),
+            ],
+            Builtin::ReplicaSet => &[("DESIRED", Number), ("CURRENT", Number), ("READY", Number), ("AGE", Age)],
+            Builtin::Service => {
+                &[("TYPE", Text), ("CLUSTER-IP", Text), ("EXTERNAL-IP", Text), ("PORT(S)", Text), ("AGE", Age)]
+            }
+            Builtin::Node => {
+                &[("STATUS", Text), ("ROLES", Text), ("VERSION", Text), ("INTERNAL-IP", Text), ("AGE", Age)]
+            }
+            Builtin::Namespace => &[("STATUS", Text), ("AGE", Age)],
+            Builtin::ConfigMap => &[("DATA", Number), ("AGE", Age)],
+            Builtin::Secret => &[("TYPE", Text), ("DATA", Number), ("AGE", Age)],
+            Builtin::Job => &[("STATUS", Text), ("COMPLETIONS", Text), ("AGE", Age)],
+            Builtin::CronJob => {
+                &[("SCHEDULE", Text), ("SUSPEND", Text), ("ACTIVE", Number), ("LAST SCHEDULE", Age), ("AGE", Age)]
+            }
+            Builtin::Ingress => &[("CLASS", Text), ("HOSTS", Text), ("ADDRESS", Text), ("PORTS", Text), ("AGE", Age)],
+            Builtin::Pvc => &[
+                ("STATUS", Text),
+                ("VOLUME", Text),
+                ("CAPACITY", Text),
+                ("ACCESS MODES", Text),
+                ("STORAGECLASS", Text),
+                ("AGE", Age),
+            ],
+            Builtin::Pv => &[
+                ("CAPACITY", Text),
+                ("ACCESS MODES", Text),
+                ("RECLAIM POLICY", Text),
+                ("STATUS", Text),
+                ("CLAIM", Text),
+                ("STORAGECLASS", Text),
+                ("AGE", Age),
+            ],
+            Builtin::Event => {
+                &[("LAST SEEN", Age), ("TYPE", Text), ("REASON", Text), ("OBJECT", Text), ("MESSAGE", Text)]
+            }
+        });
+        Self { columns, projector: Projector::Builtin(builtin) }
+    }
+
+    /// A CRD's printer columns. Wide-only ones (priority > 0) and paths we
+    /// can't evaluate are left out; AGE is added if the CRD has none.
+    pub fn from_printer_columns(printer: &[PrinterColumn]) -> Self {
+        let mut columns = Vec::new();
+        let mut paths = Vec::new();
+        for p in printer.iter().filter(|p| p.priority == 0) {
+            let path = p.json_path.trim();
+            if path == ".metadata.name" || path == ".metadata.namespace" {
+                continue;
+            }
+            let kind = match p.type_.as_str() {
+                "date" => Age,
+                "integer" | "number" => Number,
+                _ => Text,
+            };
+            if kind == Age && path == ".metadata.creationTimestamp" {
+                columns.push(Column::new(&p.name.to_uppercase(), Age));
+                paths.push(None);
+                continue;
+            }
+            match JsonPath::parse(path) {
+                Ok(jp) => {
+                    columns.push(Column::new(&p.name.to_uppercase(), kind));
+                    paths.push(Some(jp));
+                }
+                Err(e) => tracing::debug!("skipping printer column {}: {e}", p.name),
+            }
+        }
+        if !columns.iter().any(|c| c.kind == Age && c.name == "AGE") {
+            columns.push(Column::new("AGE", Age));
+            paths.push(None);
+        }
+        Self { columns, projector: Projector::Printer(paths) }
+    }
+
+    /// No kind-specific columns: worth asking whether it's a CRD with
+    /// printer columns.
+    pub fn is_generic(&self) -> bool {
+        self.projector == Projector::Generic
     }
 
     pub fn project(&self, obj: &DynamicObject) -> Row {
@@ -50,35 +222,336 @@ impl ColumnSet {
         let key = meta.uid.clone().unwrap_or_else(|| format!("{namespace}/{name}"));
         let created = meta.creation_timestamp.as_ref().map(|t| t.0.as_second());
         let labels = meta.labels.iter().flatten().map(|(k, v)| (k.clone(), v.clone())).collect();
-        let (cells, health) = match self.projector {
-            Projector::Generic => (vec![String::new()], Health::Ok),
+        let (mut cells, health) = match &self.projector {
+            Projector::Generic => (Vec::new(), Health::Ok),
+            Projector::Builtin(b) => builtin_cells(*b, obj),
+            Projector::Printer(paths) => {
+                let value = serde_json::to_value(obj).unwrap_or_default();
+                let cells = paths
+                    .iter()
+                    .zip(&self.columns)
+                    .map(|(p, c)| match (p, c.kind) {
+                        (None, _) => String::new(),
+                        (Some(p), Age) => {
+                            p.eval(&value).first().and_then(|v| v.as_str()).map(time_cell).unwrap_or_default()
+                        }
+                        (Some(p), _) => p.text(&value),
+                    })
+                    .collect();
+                (cells, Health::Ok)
+            }
         };
+        cells.resize(self.columns.len(), String::new());
         Row { key, namespace, name, cells: cells.into(), created, health, labels }
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::model::registry::Registry;
-    use serde_json::json;
+/// An RFC 3339 time as an Age cell (Unix seconds).
+fn time_cell(s: &str) -> String {
+    s.parse::<Timestamp>().map(|t| t.as_second().to_string()).unwrap_or_default()
+}
 
-    pub fn object(value: serde_json::Value) -> DynamicObject {
-        serde_json::from_value(value).unwrap()
-    }
+fn time(t: Option<&Time>) -> String {
+    t.map(|t| t.0.as_second().to_string()).unwrap_or_default()
+}
 
-    #[test]
-    fn generic_row_from_metadata() {
-        let kind = Registry::builtin().lookup("cm").unwrap().clone();
-        let cols = ColumnSet::for_kind(&kind);
-        let row = cols.project(&object(json!({
-            "apiVersion": "v1", "kind": "ConfigMap",
-            "metadata": {"name": "cfg", "namespace": "shop", "uid": "u1",
-                         "creationTimestamp": "2026-01-01T00:00:00Z", "labels": {"app": "web"}}
-        })));
-        assert_eq!((row.key.as_str(), row.namespace.as_str(), row.name.as_str()), ("u1", "shop", "cfg"));
-        assert_eq!(row.created, Some(1767225600));
-        assert_eq!(&*row.labels, &[("app".to_string(), "web".to_string())]);
-        assert_eq!(row.cells.len(), cols.columns.len());
+fn typed<K: DeserializeOwned>(obj: &DynamicObject) -> Option<K> {
+    serde_json::to_value(obj).ok().and_then(|v| serde_json::from_value(v).ok())
+}
+
+fn or_none(s: String) -> String {
+    if s.is_empty() { "<none>".into() } else { s }
+}
+
+fn quantity(q: Option<&Quantity>) -> String {
+    q.map(|q| q.0.clone()).unwrap_or_default()
+}
+
+fn access_modes(modes: Option<&Vec<String>>) -> String {
+    let short = |m: &str| {
+        match m {
+            "ReadWriteOnce" => "RWO",
+            "ReadOnlyMany" => "ROX",
+            "ReadWriteMany" => "RWX",
+            "ReadWriteOncePod" => "RWOP",
+            other => other,
+        }
+        .to_owned()
+    };
+    modes.map(|m| m.iter().map(|m| short(m)).collect::<Vec<_>>().join(",")).unwrap_or_default()
+}
+
+fn replicas_health(ready: i32, desired: i32) -> Health {
+    if ready >= desired { Health::Ok } else { Health::Warn }
+}
+
+fn builtin_cells(b: Builtin, obj: &DynamicObject) -> (Vec<String>, Health) {
+    let n = |i: Option<i32>| i.unwrap_or(0).to_string();
+    match b {
+        Builtin::Pod => {
+            let Some(pod) = typed::<Pod>(obj) else { return (Vec::new(), Health::Warn) };
+            let s = pod_status::summarize(&pod);
+            let status = pod.status.as_ref();
+            let ip = status.and_then(|s| s.pod_ip.clone()).unwrap_or_default();
+            let node = pod.spec.as_ref().and_then(|s| s.node_name.clone()).unwrap_or_default();
+            (vec![s.ready, s.status, s.restarts.to_string(), or_none(ip), or_none(node), String::new()], s.health)
+        }
+        Builtin::Deployment => {
+            let Some(d) = typed::<Deployment>(obj) else { return (Vec::new(), Health::Warn) };
+            let desired = d.spec.as_ref().and_then(|s| s.replicas).unwrap_or(1);
+            let st = d.status.unwrap_or_default();
+            let ready = st.ready_replicas.unwrap_or(0);
+            (
+                vec![format!("{ready}/{desired}"), n(st.updated_replicas), n(st.available_replicas), String::new()],
+                replicas_health(ready, desired),
+            )
+        }
+        Builtin::StatefulSet => {
+            let Some(s) = typed::<StatefulSet>(obj) else { return (Vec::new(), Health::Warn) };
+            let desired = s.spec.as_ref().and_then(|s| s.replicas).unwrap_or(1);
+            let ready = s.status.and_then(|s| s.ready_replicas).unwrap_or(0);
+            (vec![format!("{ready}/{desired}"), String::new()], replicas_health(ready, desired))
+        }
+        Builtin::DaemonSet => {
+            let Some(d) = typed::<DaemonSet>(obj) else { return (Vec::new(), Health::Warn) };
+            let s = d.status.unwrap_or_default();
+            let cells = vec![
+                s.desired_number_scheduled.to_string(),
+                s.current_number_scheduled.to_string(),
+                s.number_ready.to_string(),
+                n(s.updated_number_scheduled),
+                n(s.number_available),
+                String::new(),
+            ];
+            (cells, replicas_health(s.number_ready, s.desired_number_scheduled))
+        }
+        Builtin::ReplicaSet => {
+            let Some(r) = typed::<ReplicaSet>(obj) else { return (Vec::new(), Health::Warn) };
+            let desired = r.spec.as_ref().and_then(|s| s.replicas).unwrap_or(1);
+            let s = r.status.unwrap_or_default();
+            let ready = s.ready_replicas.unwrap_or(0);
+            let health = if desired == 0 { Health::Done } else { replicas_health(ready, desired) };
+            (vec![desired.to_string(), s.replicas.to_string(), ready.to_string(), String::new()], health)
+        }
+        Builtin::Service => {
+            let Some(svc) = typed::<Service>(obj) else { return (Vec::new(), Health::Ok) };
+            let spec = svc.spec.unwrap_or_default();
+            let type_ = spec.type_.clone().unwrap_or_else(|| "ClusterIP".into());
+            let mut external: Vec<String> = svc
+                .status
+                .and_then(|s| s.load_balancer)
+                .and_then(|lb| lb.ingress)
+                .into_iter()
+                .flatten()
+                .filter_map(|i| i.ip.or(i.hostname))
+                .collect();
+            external.extend(spec.external_ips.clone().unwrap_or_default());
+            if type_ == "ExternalName" {
+                external.extend(spec.external_name.clone());
+            }
+            let external = if external.is_empty() && type_ == "LoadBalancer" {
+                "<pending>".into()
+            } else {
+                or_none(external.join(","))
+            };
+            let ports = spec
+                .ports
+                .unwrap_or_default()
+                .iter()
+                .map(|p| {
+                    let proto = p.protocol.as_deref().unwrap_or("TCP");
+                    match p.node_port {
+                        Some(np) => format!("{}:{np}/{proto}", p.port),
+                        None => format!("{}/{proto}", p.port),
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            (
+                vec![type_, or_none(spec.cluster_ip.unwrap_or_default()), external, or_none(ports), String::new()],
+                Health::Ok,
+            )
+        }
+        Builtin::Node => {
+            let Some(node) = typed::<Node>(obj) else { return (Vec::new(), Health::Warn) };
+            let status = node.status.unwrap_or_default();
+            let ready = status.conditions.iter().flatten().find(|c| c.type_ == "Ready").map(|c| c.status == "True");
+            let mut text = match ready {
+                Some(true) => "Ready".to_owned(),
+                Some(false) => "NotReady".to_owned(),
+                None => "Unknown".to_owned(),
+            };
+            let unschedulable = node.spec.and_then(|s| s.unschedulable).unwrap_or(false);
+            if unschedulable {
+                text.push_str(",SchedulingDisabled");
+            }
+            let health = match (ready, unschedulable) {
+                (Some(true), false) => Health::Ok,
+                (Some(true), true) => Health::Warn,
+                _ => Health::Error,
+            };
+            let roles: Vec<&str> = node
+                .metadata
+                .labels
+                .iter()
+                .flatten()
+                .filter_map(|(k, _)| k.strip_prefix("node-role.kubernetes.io/"))
+                .collect();
+            let version = status.node_info.as_ref().map(|i| i.kubelet_version.clone()).unwrap_or_default();
+            let ip = status
+                .addresses
+                .iter()
+                .flatten()
+                .find(|a| a.type_ == "InternalIP")
+                .map(|a| a.address.clone())
+                .unwrap_or_default();
+            (vec![text, or_none(roles.join(",")), version, or_none(ip), String::new()], health)
+        }
+        Builtin::Namespace => {
+            let phase = typed::<Namespace>(obj).and_then(|n| n.status).and_then(|s| s.phase).unwrap_or_default();
+            let health = if phase == "Active" { Health::Ok } else { Health::Warn };
+            (vec![phase, String::new()], health)
+        }
+        Builtin::ConfigMap => {
+            let cm = typed::<ConfigMap>(obj).unwrap_or_default();
+            let count = cm.data.map_or(0, |d| d.len()) + cm.binary_data.map_or(0, |d| d.len());
+            (vec![count.to_string(), String::new()], Health::Ok)
+        }
+        Builtin::Secret => {
+            // Only the count of keys; values never leave the API object.
+            let s = typed::<Secret>(obj).unwrap_or_default();
+            let count = s.data.map_or(0, |d| d.len()) + s.string_data.map_or(0, |d| d.len());
+            (vec![s.type_.unwrap_or_else(|| "Opaque".into()), count.to_string(), String::new()], Health::Ok)
+        }
+        Builtin::Job => {
+            let Some(job) = typed::<Job>(obj) else { return (Vec::new(), Health::Warn) };
+            let completions = job.spec.as_ref().and_then(|s| s.completions);
+            let suspended = job.spec.as_ref().and_then(|s| s.suspend).unwrap_or(false);
+            let s = job.status.unwrap_or_default();
+            let cond = |t: &str| s.conditions.iter().flatten().any(|c| c.type_ == t && c.status == "True");
+            let (status, health) = if cond("Complete") {
+                ("Complete", Health::Done)
+            } else if cond("Failed") {
+                ("Failed", Health::Error)
+            } else if suspended {
+                ("Suspended", Health::Warn)
+            } else {
+                ("Running", Health::Ok)
+            };
+            let done = s.succeeded.unwrap_or(0);
+            let comp = match completions {
+                Some(c) => format!("{done}/{c}"),
+                None => format!("{done}/1"),
+            };
+            (vec![status.into(), comp, String::new()], health)
+        }
+        Builtin::CronJob => {
+            let Some(cj) = typed::<CronJob>(obj) else { return (Vec::new(), Health::Ok) };
+            let spec = cj.spec.unwrap_or_default();
+            let status = cj.status.unwrap_or_default();
+            let suspended = spec.suspend.unwrap_or(false);
+            let active = status.active.map_or(0, |a| a.len());
+            let cells = vec![
+                spec.schedule,
+                suspended.to_string(),
+                active.to_string(),
+                time(status.last_schedule_time.as_ref()),
+                String::new(),
+            ];
+            (cells, if suspended { Health::Done } else { Health::Ok })
+        }
+        Builtin::Ingress => {
+            let Some(ing) = typed::<Ingress>(obj) else { return (Vec::new(), Health::Ok) };
+            let spec = ing.spec.unwrap_or_default();
+            let hosts: Vec<String> = spec.rules.iter().flatten().filter_map(|r| r.host.clone()).collect();
+            let address: Vec<String> = ing
+                .status
+                .and_then(|s| s.load_balancer)
+                .and_then(|lb| lb.ingress)
+                .into_iter()
+                .flatten()
+                .filter_map(|i| i.ip.or(i.hostname))
+                .collect();
+            let ports = if spec.tls.as_ref().is_some_and(|t| !t.is_empty()) { "80, 443" } else { "80" };
+            let hosts = if hosts.is_empty() { "*".into() } else { hosts.join(",") };
+            let class = or_none(spec.ingress_class_name.unwrap_or_default());
+            (vec![class, hosts, address.join(","), ports.into(), String::new()], Health::Ok)
+        }
+        Builtin::Pvc => {
+            let Some(pvc) = typed::<PersistentVolumeClaim>(obj) else { return (Vec::new(), Health::Warn) };
+            let spec = pvc.spec.unwrap_or_default();
+            let status = pvc.status.unwrap_or_default();
+            let phase = status.phase.clone().unwrap_or_default();
+            let capacity: BTreeMap<String, Quantity> = status.capacity.unwrap_or_default();
+            let health = match phase.as_str() {
+                "Bound" => Health::Ok,
+                "Lost" => Health::Error,
+                _ => Health::Warn,
+            };
+            let cells = vec![
+                phase,
+                spec.volume_name.unwrap_or_default(),
+                quantity(capacity.get("storage")),
+                access_modes(status.access_modes.as_ref()),
+                spec.storage_class_name.unwrap_or_default(),
+                String::new(),
+            ];
+            (cells, health)
+        }
+        Builtin::Pv => {
+            let Some(pv) = typed::<PersistentVolume>(obj) else { return (Vec::new(), Health::Warn) };
+            let spec = pv.spec.unwrap_or_default();
+            let phase = pv.status.and_then(|s| s.phase).unwrap_or_default();
+            let claim = spec
+                .claim_ref
+                .as_ref()
+                .map(|c| format!("{}/{}", c.namespace.as_deref().unwrap_or(""), c.name.as_deref().unwrap_or("")))
+                .unwrap_or_default();
+            let health = match phase.as_str() {
+                "Bound" | "Available" => Health::Ok,
+                "Released" => Health::Done,
+                _ => Health::Error,
+            };
+            let cells = vec![
+                quantity(spec.capacity.as_ref().and_then(|c| c.get("storage"))),
+                access_modes(spec.access_modes.as_ref()),
+                spec.persistent_volume_reclaim_policy.unwrap_or_default(),
+                phase,
+                claim,
+                spec.storage_class_name.unwrap_or_default(),
+                String::new(),
+            ];
+            (cells, health)
+        }
+        Builtin::Event => {
+            let Some(ev) = typed::<Event>(obj) else { return (Vec::new(), Health::Ok) };
+            let last = ev
+                .last_timestamp
+                .as_ref()
+                .map(|t| t.0.as_second())
+                .or_else(|| ev.event_time.as_ref().map(|t| t.0.as_second()))
+                .or_else(|| ev.metadata.creation_timestamp.as_ref().map(|t| t.0.as_second()));
+            let type_ = ev.type_.unwrap_or_default();
+            let health = if type_ == "Warning" { Health::Warn } else { Health::Ok };
+            let object = format!(
+                "{}/{}",
+                ev.involved_object.kind.as_deref().unwrap_or("").to_lowercase(),
+                ev.involved_object.name.as_deref().unwrap_or("")
+            );
+            let message = ev.message.unwrap_or_default().replace('\n', " ");
+            (
+                vec![
+                    last.map(|t| t.to_string()).unwrap_or_default(),
+                    type_,
+                    ev.reason.unwrap_or_default(),
+                    object,
+                    message,
+                ],
+                health,
+            )
+        }
     }
 }
+
+#[cfg(test)]
+mod tests;

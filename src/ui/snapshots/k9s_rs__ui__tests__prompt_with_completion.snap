@@ -5,7 +5,7 @@ expression: render(&mut app)
 " k9s-rs  ctx kind-dev │ cluster kind-dev │ user kind-dev │ k8s … │ ns shop                   vX.Y.Z "
 " :deploy    deployment  deployments                                                                 "
 "╭ pods(shop)[…] ───────────────────────────────────────────────────────────────────────────────────╮"
-"│NAME↑   AGE                                                                                       │"
+"│NAME↑   READY    STATUS      RESTARTS  IP    NODE    AGE                                          │"
 "│                                                                                                  │"
 "│                                                                                                  │"
 "│                                                                                                  │"

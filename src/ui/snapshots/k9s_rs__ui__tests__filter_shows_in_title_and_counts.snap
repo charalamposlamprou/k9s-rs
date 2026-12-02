@@ -1,0 +1,14 @@
+---
+source: src/ui/tests.rs
+expression: render(&mut app)
+---
+" k9s-rs  ctx kind-dev │ cluster kind-dev │ user kind-dev │ k8s … │ ns shop                   vX.Y.Z "
+"╭ pods(shop)[2/3] </web> ──────────────────────────────────────────────────────────────────────────╮"
+"│NAME↑       READY    STATUS                RESTARTS  IP          NODE      AGE                    │"
+"│web-1       1/1      Running                      0  10.0.0.0    node-a    45s                    │"
+"│web-2       1/1      Running                      1  10.0.0.1    node-a    45s                    │"
+"│                                                                                                  │"
+"│                                                                                                  │"
+"╰──────────────────────────────────────────────────────────────────────────────────────────────────╯"
+" pods(shop)                                                                                         "
+" <:> command  </> filter  <esc> clear filter  <0> all  <1> shop  <2> default  <3> kube-system  <q> q"

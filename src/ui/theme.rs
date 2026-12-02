@@ -70,3 +70,7 @@ pub fn health(h: Health) -> Style {
 pub fn ghost() -> Style {
     Style::new().fg(DIM)
 }
+
+pub fn filter() -> Style {
+    Style::new().fg(ACCENT)
+}

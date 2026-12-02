@@ -4,11 +4,11 @@ expression: render(&mut app)
 ---
 " k9s-rs  ctx kind-dev │ cluster kind-dev │ user kind-dev │ k8s v1.35.0 │ ns shop             vX.Y.Z "
 "╭ pods(shop)[…] ───────────────────────────────────────────────────────────────────────────────────╮"
-"│NAME↑   AGE                                                                                       │"
+"│NAME↑   READY    STATUS      RESTARTS  IP    NODE    AGE                                          │"
 "│                                                                                                  │"
 "│                                                                                                  │"
 "│                                                                                                  │"
 "│                                                                                                  │"
 "╰──────────────────────────────────────────────────────────────────────────────────────────────────╯"
 " pods(shop)                                                                                         "
-" <:> command  <j/k> move  <q> quit                                                                  "
+" <:> command  </> filter  <0> all  <1> shop  <2> default  <3> kube-system  <q> quit                 "

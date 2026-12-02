@@ -15,8 +15,13 @@ use crate::model::table::SortKey;
 
 /// Space between columns.
 const GAP: u16 = 2;
-/// NAME is cut no shorter than this to fit other columns.
+/// NAME shrinks with the other columns down to this…
+const NAME_FLOOR: u16 = 32;
+/// …and, as a last resort, down to this.
 const MIN_NAME: u16 = 20;
+
+/// (header, width, kind, sort key, cell index or None for NAMESPACE/NAME, optional)
+type Col<'a> = (&'a str, u16, ColKind, SortKey, Option<usize>, bool);
 
 /// Draws `view` and returns how many rows fit, for paging.
 pub fn draw(buf: &mut Buffer, area: Rect, view: &mut TableView, now: i64) -> usize {
@@ -24,11 +29,19 @@ pub fn draw(buf: &mut Buffer, area: Rect, view: &mut TableView, now: i64) -> usi
     let height = area.height.saturating_sub(3) as usize;
     let offset = view.model.scroll(height);
     let model = &view.model;
-    let count = if model.loaded() { model.len().to_string() } else { "…".into() };
-    let title = Line::from(vec![
+    let count = match (model.loaded(), model.filter()) {
+        (false, _) => "…".to_owned(),
+        (true, Some(_)) => format!("{}/{}", model.len(), model.total()),
+        (true, None) => model.len().to_string(),
+    };
+    let mut title = vec![
         Span::styled(format!(" {}", view.title()), theme::title()),
         Span::styled(format!("[{count}] "), theme::count()),
-    ]);
+    ];
+    if let Some(f) = model.filter() {
+        title.push(Span::styled(format!("</{}> ", f.raw), theme::filter()));
+    }
+    let title = Line::from(title);
     let block = Block::bordered().border_type(BorderType::Rounded).border_style(theme::border()).title(title);
     let inner = block.inner(area);
     block.render(area, buf);
@@ -40,28 +53,58 @@ pub fn draw(buf: &mut Buffer, area: Rect, view: &mut TableView, now: i64) -> usi
     let cols = &model.columns.columns;
     let widths = model.widths();
     let sort = model.sort();
-    // (header, width, kind, sort key, cell index); cell index None = ns/name.
-    let mut layout: Vec<(&str, u16, ColKind, SortKey, Option<usize>)> = Vec::with_capacity(cols.len() + 2);
+    let mut layout: Vec<Col> = Vec::with_capacity(cols.len() + 2);
     if show_ns {
-        layout.push(("NAMESPACE", widths[0] as u16, ColKind::Text, SortKey::Namespace, None));
+        layout.push(("NAMESPACE", widths[0] as u16, ColKind::Text, SortKey::Namespace, None, false));
     }
-    layout.push(("NAME", widths[1] as u16, ColKind::Text, SortKey::Name, None));
+    layout.push(("NAME", widths[1] as u16, ColKind::Text, SortKey::Name, None, false));
     for (i, c) in cols.iter().enumerate() {
-        layout.push((c.name.as_str(), widths[i + 2] as u16, c.kind, SortKey::Column(i), Some(i)));
+        layout.push((c.name.as_str(), widths[i + 2] as u16, c.kind, SortKey::Column(i), Some(i), c.optional));
     }
-    // NAME keeps its natural width, and gives way (down to MIN_NAME) when
-    // the columns don't fit.
+    // Too wide? In order: hide optional columns (from the right), shrink
+    // the widest of NAME (not below NAME_FLOOR) and the text columns (not
+    // below their header), hide other non-time columns from the right, and
+    // last, cut NAME down to MIN_NAME. Numbers and times are never cut.
     let name_col = usize::from(show_ns);
-    let total: u16 = layout.iter().map(|c| c.1 + GAP).sum();
-    if total > inner.width {
-        let natural = layout[name_col].1;
-        let floor = natural.min(MIN_NAME);
-        layout[name_col].1 = natural.saturating_sub(total - inner.width).max(floor);
+    let mut overflow = layout.iter().map(|c| c.1 + GAP).sum::<u16>().saturating_sub(inner.width + GAP);
+    let hide = |layout: &mut Vec<Col>, overflow: &mut u16, pick: &dyn Fn(&Col) -> bool| {
+        for i in (name_col + 1..layout.len()).rev() {
+            if *overflow == 0 {
+                break;
+            }
+            if layout[i].1 > 0 && pick(&layout[i]) {
+                *overflow = overflow.saturating_sub(layout[i].1 + GAP);
+                layout[i].1 = 0;
+            }
+        }
+    };
+    hide(&mut layout, &mut overflow, &|c| c.5);
+    let name_floor = layout[name_col].1.min(NAME_FLOOR);
+    while overflow > 0 {
+        let widest = layout
+            .iter()
+            .enumerate()
+            .filter(|(i, c)| match *i {
+                i if i == name_col => c.1 > name_floor,
+                _ => c.1 > 0 && c.2 == ColKind::Text && c.1 > c.0.len() as u16 + 1,
+            })
+            .max_by_key(|(_, c)| c.1)
+            .map(|(i, _)| i);
+        let Some(i) = widest else { break };
+        layout[i].1 -= 1;
+        overflow -= 1;
+    }
+    hide(&mut layout, &mut overflow, &|c| c.2 != ColKind::Age);
+    if overflow > 0 {
+        layout[name_col].1 = layout[name_col].1.saturating_sub(overflow).max(MIN_NAME);
     }
 
     // Header.
     let mut x = inner.x;
-    for (name, w, kind, key, _) in &layout {
+    for (name, w, kind, key, _, _) in &layout {
+        if *w == 0 {
+            continue;
+        }
         let w = (*w).min(inner.right().saturating_sub(x));
         if w == 0 {
             break;
@@ -83,7 +126,8 @@ pub fn draw(buf: &mut Buffer, area: Rect, view: &mut TableView, now: i64) -> usi
             buf.set_stringn(inner.x, y, err, inner.width as usize, theme::error());
         }
     } else if model.loaded() && model.is_empty() && inner.height > 1 {
-        buf.set_stringn(inner.x, inner.y + 1, "no resources", inner.width as usize, theme::label());
+        let what = if model.filter().is_some() { "nothing matches the filter" } else { "no resources" };
+        buf.set_stringn(inner.x, inner.y + 1, what, inner.width as usize, theme::label());
     }
     for (line, pos) in (offset..model.len().min(offset + height)).enumerate() {
         let Some(row) = model.row(pos) else { break };
@@ -94,7 +138,10 @@ pub fn draw(buf: &mut Buffer, area: Rect, view: &mut TableView, now: i64) -> usi
             buf.set_style(Rect::new(inner.x, y, inner.width, 1), style);
         }
         let mut x = inner.x;
-        for (i, (_, w, kind, _, cell)) in layout.iter().enumerate() {
+        for (i, (_, w, kind, _, cell, _)) in layout.iter().enumerate() {
+            if *w == 0 {
+                continue;
+            }
             let w = (*w).min(inner.right().saturating_sub(x));
             if w == 0 {
                 break;
@@ -102,7 +149,7 @@ pub fn draw(buf: &mut Buffer, area: Rect, view: &mut TableView, now: i64) -> usi
             let text: &str = match cell {
                 None if show_ns && i == 0 => &row.namespace,
                 None => &row.name,
-                Some(_) if *kind == ColKind::Age => row.created.map_or("", |t| age::format(t, now, &mut age_buf)),
+                Some(c) if *kind == ColKind::Age => row.time(*c).map_or("", |t| age::format(t, now, &mut age_buf)),
                 Some(c) => row.cells.get(*c).map_or("", String::as_str),
             };
             let start = if *kind == ColKind::Number { x + w.saturating_sub(text.chars().count() as u16) } else { x };

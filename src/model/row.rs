@@ -30,4 +30,15 @@ pub struct Row {
     pub labels: Box<[(String, String)]>,
 }
 
+impl Row {
+    /// The time an Age column shows: the cell's Unix seconds, or the
+    /// creation time when the cell is empty.
+    pub fn time(&self, cell: usize) -> Option<i64> {
+        match self.cells.get(cell).map(String::as_str) {
+            None | Some("") => self.created,
+            Some(s) => s.parse().ok(),
+        }
+    }
+}
+
 pub type RowRef = Arc<Row>;

@@ -3,8 +3,18 @@
 use super::command::KEYWORDS;
 use crate::model::registry::Registry;
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum PromptKind {
+    /// `:`, with completion.
+    #[default]
+    Command,
+    /// `/`, applied as you type.
+    Filter,
+}
+
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Prompt {
+    pub kind: PromptKind,
     pub input: String,
     pub suggestions: Vec<String>,
     pub pick: usize,
@@ -15,6 +25,10 @@ impl Prompt {
         let mut p = Self::default();
         p.suggest(registry);
         p
+    }
+
+    pub fn filter(initial: &str) -> Self {
+        Self { kind: PromptKind::Filter, input: initial.to_owned(), ..Self::default() }
     }
 
     /// What the picked suggestion adds to the input, drawn dimmed after it.
@@ -74,7 +88,7 @@ impl Prompt {
     fn suggest(&mut self, registry: &Registry) {
         self.pick = 0;
         self.suggestions.clear();
-        if self.input.is_empty() || self.input.contains(char::is_whitespace) {
+        if self.kind == PromptKind::Filter || self.input.is_empty() || self.input.contains(char::is_whitespace) {
             return;
         }
         let lower = self.input.to_lowercase();
@@ -157,6 +171,15 @@ mod tests {
         assert_eq!(p.suggestions[0], "po");
         p.clear(&r);
         assert!(p.input.is_empty() && p.suggestions.is_empty());
+    }
+
+    #[test]
+    fn filters_never_suggest() {
+        let r = Registry::builtin();
+        let mut p = Prompt::filter("");
+        p.push('p', &r);
+        assert!(p.suggestions.is_empty());
+        assert_eq!(p.input, "p");
     }
 
     #[test]

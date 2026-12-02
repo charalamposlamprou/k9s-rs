@@ -3,7 +3,7 @@ use std::sync::Arc;
 use super::*;
 use crate::app::{AppEvent, ServerVersion};
 use crate::cluster::fake::FakeCluster;
-use crate::model::row::Row;
+use crate::model::row::{Health, Row};
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -32,13 +32,25 @@ fn app(ns: &str, readonly: bool) -> App {
 fn pods(app: &mut App, pods: &[(&str, &str, i64)]) {
     let rows = pods
         .iter()
-        .map(|(ns, name, age)| {
+        .enumerate()
+        .map(|(i, (ns, name, age))| {
+            let (status, health) =
+                if name.contains("crash") { ("CrashLoopBackOff", Health::Error) } else { ("Running", Health::Ok) };
+            let cells: Vec<String> = vec![
+                "1/1".into(),
+                status.into(),
+                (i % 3).to_string(),
+                format!("10.0.0.{i}"),
+                "node-a".into(),
+                String::new(),
+            ];
             Arc::new(Row {
                 key: format!("{ns}/{name}"),
                 namespace: ns.to_string(),
                 name: name.to_string(),
-                cells: vec![String::new()].into(),
+                cells: cells.into(),
                 created: Some(T0 + 25 * 3600 - age),
+                health,
                 ..Row::default()
             })
         })
@@ -129,4 +141,35 @@ fn only_visible_rows_are_drawn_and_cursor_scrolls_into_view() {
     let screen = render(&mut app);
     assert!(screen.contains("pod-499") && !screen.contains("pod-000"), "{screen}");
     assert_eq!(app.page, 4);
+}
+
+#[test]
+fn filter_shows_in_title_and_counts() {
+    let mut app = app("shop", false);
+    pods(&mut app, &[("shop", "web-1", 45), ("shop", "web-2", 45), ("shop", "db-crash", 600)]);
+    keys(&mut app, "/web");
+    let screen = render(&mut app);
+    assert!(screen.contains("pods(shop)[2/3] </web>"), "{screen}");
+    assert!(screen.contains(" /web"), "the prompt line: {screen}");
+    keys(&mut app, "\n");
+    insta::assert_snapshot!(render(&mut app));
+}
+
+#[test]
+fn hints_list_namespaces() {
+    let mut app = app("shop", false);
+    let screen = render_at(&mut app, 120, 6);
+    let hints = screen.lines().last().unwrap();
+    assert!(hints.contains("<0> all") && hints.contains("<1> shop") && hints.contains("<2> default"), "{hints}");
+}
+
+#[test]
+fn narrow_terminal_shrinks_other_columns_before_name() {
+    let mut app = app("shop", false);
+    keys(&mut app, ":po all\n");
+    pods(&mut app, &[("load-07", "pending-869d7449dc-2abcd", 45), ("load-07", "pending-869d7449dc-2wxyz", 45)]);
+    let screen = render_at(&mut app, 80, 8);
+    assert!(screen.contains("pending-869d7449dc-2abcd") && screen.contains("pending-869d7449dc-2wxyz"), "{screen}");
+    assert!(screen.contains("AGE"), "AGE still fits: {screen}");
+    assert!(screen.contains("STATUS") && !screen.contains("NODE"), "optional columns go first: {screen}");
 }

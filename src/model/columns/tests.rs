@@ -1,0 +1,202 @@
+use super::*;
+use crate::model::registry::Registry;
+use serde_json::json;
+
+fn object(value: serde_json::Value) -> DynamicObject {
+    serde_json::from_value(value).unwrap()
+}
+
+fn row(kind: &str, value: serde_json::Value) -> Row {
+    let kind = Registry::builtin().lookup(kind).unwrap().clone();
+    let cols = ColumnSet::for_kind(&kind);
+    let row = cols.project(&object(value));
+    assert_eq!(row.cells.len(), cols.columns.len(), "one cell per column");
+    row
+}
+
+fn cells(r: &Row) -> Vec<&str> {
+    r.cells.iter().map(String::as_str).collect()
+}
+
+#[test]
+fn generic_row_from_metadata() {
+    let kind = Registry::builtin().lookup("sa").unwrap().clone();
+    let cols = ColumnSet::for_kind(&kind);
+    assert!(cols.is_generic());
+    let row = cols.project(&object(json!({
+        "apiVersion": "v1", "kind": "ServiceAccount",
+        "metadata": {"name": "sa", "namespace": "shop", "uid": "u1",
+                     "creationTimestamp": "2026-01-01T00:00:00Z", "labels": {"app": "web"}}
+    })));
+    assert_eq!((row.key.as_str(), row.namespace.as_str(), row.name.as_str()), ("u1", "shop", "sa"));
+    assert_eq!(row.created, Some(1767225600));
+    assert_eq!(&*row.labels, &[("app".to_string(), "web".to_string())]);
+    assert_eq!(cells(&row), vec![""]);
+}
+
+#[test]
+fn pod() {
+    let r = row(
+        "po",
+        json!({
+            "apiVersion": "v1", "kind": "Pod", "metadata": {"name": "web-1", "namespace": "shop"},
+            "spec": {"nodeName": "node-a", "containers": [{"name": "a"}]},
+            "status": {"phase": "Running", "podIP": "10.0.0.7", "containerStatuses": [
+                {"name": "a", "ready": true, "restartCount": 2, "image": "x", "imageID": "", "state": {"running": {}}}]}
+        }),
+    );
+    assert_eq!(cells(&r), vec!["1/1", "Running", "2", "10.0.0.7", "node-a", ""]);
+    assert_eq!(r.health, Health::Ok);
+}
+
+#[test]
+fn deployment_not_ready_is_a_warning() {
+    let r = row(
+        "deploy",
+        json!({
+            "apiVersion": "apps/v1", "kind": "Deployment", "metadata": {"name": "web"},
+            "spec": {"replicas": 3, "selector": {}, "template": {}},
+            "status": {"readyReplicas": 1, "updatedReplicas": 3, "availableReplicas": 1}
+        }),
+    );
+    assert_eq!(cells(&r), vec!["1/3", "3", "1", ""]);
+    assert_eq!(r.health, Health::Warn);
+}
+
+#[test]
+fn service() {
+    let r = row(
+        "svc",
+        json!({
+            "apiVersion": "v1", "kind": "Service", "metadata": {"name": "web"},
+            "spec": {"type": "NodePort", "clusterIP": "10.96.0.10",
+                     "ports": [{"port": 80, "nodePort": 30080}, {"port": 53, "protocol": "UDP"}]}
+        }),
+    );
+    assert_eq!(cells(&r), vec!["NodePort", "10.96.0.10", "<none>", "80:30080/TCP,53/UDP", ""]);
+    let lb = row(
+        "svc",
+        json!({
+            "apiVersion": "v1", "kind": "Service", "metadata": {"name": "lb"},
+            "spec": {"type": "LoadBalancer", "clusterIP": "10.96.0.11", "ports": [{"port": 443}]}
+        }),
+    );
+    assert_eq!(lb.cells[2], "<pending>");
+}
+
+#[test]
+fn node() {
+    let r = row(
+        "no",
+        json!({
+            "apiVersion": "v1", "kind": "Node",
+            "metadata": {"name": "cp", "labels": {"node-role.kubernetes.io/control-plane": ""}},
+            "spec": {"unschedulable": true},
+            "status": {"conditions": [{"type": "Ready", "status": "True"}],
+                       "nodeInfo": {"kubeletVersion": "v1.33.1", "architecture": "", "bootID": "", "containerRuntimeVersion": "",
+                                    "kernelVersion": "", "kubeProxyVersion": "", "machineID": "", "operatingSystem": "",
+                                    "osImage": "", "systemUUID": ""},
+                       "addresses": [{"type": "InternalIP", "address": "172.18.0.2"}]}
+        }),
+    );
+    assert_eq!(cells(&r), vec!["Ready,SchedulingDisabled", "control-plane", "v1.33.1", "172.18.0.2", ""]);
+    assert_eq!(r.health, Health::Warn);
+}
+
+#[test]
+fn secret_shows_only_a_count() {
+    let r = row(
+        "secret",
+        json!({
+            "apiVersion": "v1", "kind": "Secret", "metadata": {"name": "db"},
+            "type": "Opaque", "data": {"password": "aHVudGVyMg==", "user": "YWRtaW4="}
+        }),
+    );
+    assert_eq!(cells(&r), vec!["Opaque", "2", ""]);
+    assert!(!format!("{r:?}").contains("aHVudGVyMg"), "no value in the row");
+}
+
+#[test]
+fn job_and_cronjob() {
+    let r = row(
+        "job",
+        json!({
+            "apiVersion": "batch/v1", "kind": "Job", "metadata": {"name": "j"},
+            "spec": {"completions": 1, "template": {}},
+            "status": {"succeeded": 1, "conditions": [{"type": "Complete", "status": "True"}]}
+        }),
+    );
+    assert_eq!((cells(&r), r.health), (vec!["Complete", "1/1", ""], Health::Done));
+    let r = row(
+        "cj",
+        json!({
+            "apiVersion": "batch/v1", "kind": "CronJob", "metadata": {"name": "c"},
+            "spec": {"schedule": "*/5 * * * *", "jobTemplate": {}},
+            "status": {"lastScheduleTime": "2026-01-01T00:00:00Z"}
+        }),
+    );
+    assert_eq!(cells(&r), vec!["*/5 * * * *", "false", "0", "1767225600", ""]);
+}
+
+#[test]
+fn pvc_and_event() {
+    let r = row(
+        "pvc",
+        json!({
+            "apiVersion": "v1", "kind": "PersistentVolumeClaim", "metadata": {"name": "data"},
+            "spec": {"volumeName": "pv-1", "storageClassName": "standard"},
+            "status": {"phase": "Bound", "accessModes": ["ReadWriteOnce"], "capacity": {"storage": "1Gi"}}
+        }),
+    );
+    assert_eq!(cells(&r), vec!["Bound", "pv-1", "1Gi", "RWO", "standard", ""]);
+    let r = row(
+        "ev",
+        json!({
+            "apiVersion": "v1", "kind": "Event", "metadata": {"name": "e"},
+            "involvedObject": {"kind": "Pod", "name": "web-1"},
+            "type": "Warning", "reason": "BackOff", "message": "Back-off\nrestarting",
+            "lastTimestamp": "2026-01-01T00:00:00Z"
+        }),
+    );
+    assert_eq!(cells(&r), vec!["1767225600", "Warning", "BackOff", "pod/web-1", "Back-off restarting"]);
+    assert_eq!(r.health, Health::Warn);
+}
+
+#[test]
+fn crd_printer_columns() {
+    let pc = |name: &str, type_: &str, path: &str, priority| PrinterColumn {
+        name: name.into(),
+        type_: type_.into(),
+        json_path: path.into(),
+        priority,
+    };
+    let cols = ColumnSet::from_printer_columns(&[
+        pc("Spec", "string", ".spec.cronSpec", 0),
+        pc("Replicas", "integer", ".spec.replicas", 0),
+        pc("Image", "string", ".spec.image", 1),
+        pc("Ready", "string", r#".status.conditions[?(@.type=="Ready")].status"#, 0),
+        pc("Synced", "date", ".status.lastSync", 0),
+        pc("Age", "date", ".metadata.creationTimestamp", 0),
+    ]);
+    let names: Vec<_> = cols.columns.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, vec!["SPEC", "REPLICAS", "READY", "SYNCED", "AGE"]);
+    assert_eq!(cols.columns[1].kind, ColKind::Number);
+    let row = cols.project(&object(json!({
+        "apiVersion": "stable.example.com/v1", "kind": "CronTab",
+        "metadata": {"name": "c", "creationTimestamp": "2026-01-01T00:00:00Z"},
+        "spec": {"cronSpec": "0 1 * * *", "replicas": 2, "image": "busybox"},
+        "status": {"lastSync": "2026-01-01T00:00:00Z", "conditions": [{"type": "Ready", "status": "True"}]}
+    })));
+    assert_eq!(cells(&row), vec!["0 1 * * *", "2", "True", "1767225600", ""]);
+}
+
+#[test]
+fn printer_columns_without_age_get_one() {
+    let cols = ColumnSet::from_printer_columns(&[PrinterColumn {
+        name: "Phase".into(),
+        type_: "string".into(),
+        json_path: ".status.phase".into(),
+        priority: 0,
+    }]);
+    assert_eq!(cols.columns.last().unwrap().name, "AGE");
+}
