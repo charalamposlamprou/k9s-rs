@@ -1,0 +1,318 @@
+//! What can be on the view stack.
+
+use std::collections::VecDeque;
+
+use regex::{Regex, RegexBuilder};
+
+use super::ViewId;
+use crate::cluster::LogTarget;
+use crate::model::filter::Filter;
+use crate::model::registry::ResourceKind;
+use crate::model::table::TableModel;
+
+/// What a table shows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TableMode {
+    /// Objects of its kind.
+    Resource,
+    /// One row per container of a pod.
+    Containers { pod: String },
+    /// The kubeconfig's contexts.
+    Contexts,
+}
+
+pub struct TableView {
+    pub id: ViewId,
+    pub kind: ResourceKind,
+    pub mode: TableMode,
+    /// `None` is all namespaces; always `None` for cluster-scoped kinds.
+    pub namespace: Option<String>,
+    pub selector: Option<String>,
+    /// What this was opened from, e.g. "deployment/web".
+    pub parent: Option<String>,
+    pub model: TableModel,
+    /// The watch's last error, cleared by the next snapshot.
+    pub error: Option<String>,
+}
+
+impl TableView {
+    /// "pods(shop) deployment/web", for crumbs.
+    pub fn title(&self) -> String {
+        match &self.parent {
+            Some(p) => format!("{} {p}", self.base_title()),
+            None => self.base_title(),
+        }
+    }
+
+    /// "pods(shop)", "pods(all)", "nodes", "containers(shop/web-1)".
+    pub fn base_title(&self) -> String {
+        match (&self.mode, &self.namespace, self.kind.namespaced) {
+            (TableMode::Contexts, ..) => "contexts".to_owned(),
+            (TableMode::Containers { pod }, ns, _) => format!("containers({}/{pod})", ns.as_deref().unwrap_or("")),
+            (_, _, false) => self.kind.plural.clone(),
+            (_, Some(ns), true) => format!("{}({ns})", self.kind.plural),
+            (_, None, true) => format!("{}(all)", self.kind.plural),
+        }
+    }
+
+    pub fn shows_namespace(&self) -> bool {
+        self.mode == TableMode::Resource && self.kind.namespaced && self.namespace.is_none()
+    }
+}
+
+/// An object, as YAML and describe need it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObjectRef {
+    pub kind: ResourceKind,
+    pub namespace: Option<String>,
+    pub name: String,
+}
+
+impl ObjectRef {
+    /// "secret shop/db", "node kind-control-plane".
+    pub fn label(&self) -> String {
+        match &self.namespace {
+            Some(ns) => format!("{} {ns}/{}", self.kind.singular, self.name),
+            None => format!("{} {}", self.kind.singular, self.name),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextKind {
+    Yaml { reveal: bool },
+    Describe,
+}
+
+/// `/` in a text view: matches are highlighted, `n`/`N` jump between them.
+#[derive(Debug, Clone)]
+pub struct Search {
+    pub raw: String,
+    pub re: Regex,
+    /// Line numbers with a match.
+    pub matches: Vec<usize>,
+    pub current: usize,
+}
+
+impl Search {
+    pub fn new(raw: &str, lines: &[String]) -> Option<Self> {
+        if raw.is_empty() {
+            return None;
+        }
+        let re = RegexBuilder::new(raw)
+            .case_insensitive(true)
+            .build()
+            .or_else(|_| RegexBuilder::new(&regex::escape(raw)).case_insensitive(true).build())
+            .ok()?;
+        let matches = lines.iter().enumerate().filter(|(_, l)| re.is_match(l)).map(|(i, _)| i).collect();
+        Some(Self { raw: raw.to_owned(), re, matches, current: 0 })
+    }
+}
+
+pub struct TextView {
+    pub id: ViewId,
+    pub target: ObjectRef,
+    pub what: TextKind,
+    pub lines: Vec<String>,
+    pub loading: bool,
+    pub error: Option<String>,
+    /// First line shown.
+    pub top: usize,
+    /// Lines that fit, from the last frame.
+    pub height: usize,
+    pub wrap: bool,
+    pub search: Option<Search>,
+    /// Bring the current match into view on the next frame, once the
+    /// height is known.
+    pub reveal_match: bool,
+}
+
+impl TextView {
+    pub fn title(&self) -> String {
+        let what = match self.what {
+            TextKind::Yaml { reveal: false } => "yaml",
+            TextKind::Yaml { reveal: true } => "yaml, decoded",
+            TextKind::Describe => "describe",
+        };
+        format!("{what} {}", self.target.label().split_once(' ').map_or("", |(_, n)| n))
+    }
+
+    pub fn scroll(&mut self, delta: isize) {
+        let max = self.lines.len().saturating_sub(self.height.max(1));
+        self.top = (self.top as isize + delta).clamp(0, max as isize) as usize;
+    }
+
+    pub fn set_search(&mut self, raw: &str) {
+        self.search = Search::new(raw, &self.lines);
+        self.jump(0);
+    }
+
+    /// Moves to the next (`1`) or previous (`-1`) match, or the current one (`0`).
+    pub fn jump(&mut self, dir: isize) {
+        let Some(s) = &mut self.search else { return };
+        if s.matches.is_empty() {
+            return;
+        }
+        let n = s.matches.len() as isize;
+        s.current = ((s.current as isize + dir).rem_euclid(n)) as usize;
+        self.reveal_match = true;
+        self.show_match();
+    }
+
+    /// Scrolls so the current match is on screen, a third of the way down.
+    pub fn show_match(&mut self) {
+        let Some(line) = self.search.as_ref().and_then(|s| s.matches.get(s.current)).copied() else { return };
+        if line < self.top || line >= self.top + self.height.max(1) {
+            self.top = line.saturating_sub(self.height / 3);
+            self.scroll(0);
+        }
+    }
+}
+
+/// Lines a log view keeps; older ones are dropped.
+pub const LOG_LINES: usize = 10_000;
+
+pub struct LogView {
+    pub id: ViewId,
+    pub target: LogTarget,
+    pub previous: bool,
+    pub lines: VecDeque<String>,
+    /// Stick to the newest line.
+    pub follow: bool,
+    pub timestamps: bool,
+    pub wrap: bool,
+    pub filter: Option<Filter>,
+    /// First line shown (into the filtered lines) when not following.
+    pub top: usize,
+    pub height: usize,
+    /// Set when the stream stops: `None` if it simply ended.
+    pub ended: Option<Option<String>>,
+}
+
+impl LogView {
+    pub fn title(&self) -> String {
+        let t = &self.target;
+        let container = t.container.as_deref().map(|c| format!(":{c}")).unwrap_or_default();
+        let prev = if self.previous { " (previous)" } else { "" };
+        format!("logs {}/{}{container}{prev}", t.namespace, t.pod)
+    }
+
+    pub fn push(&mut self, lines: Vec<String>) {
+        self.lines.extend(lines);
+        let excess = self.lines.len().saturating_sub(LOG_LINES);
+        if excess > 0 {
+            self.lines.drain(..excess);
+            self.top = self.top.saturating_sub(excess);
+        }
+    }
+
+    /// The text after the timestamp kubelet puts in front.
+    pub fn message(line: &str) -> &str {
+        match line.split_once(' ') {
+            Some((ts, rest)) if ts.len() >= 20 && ts.as_bytes()[4] == b'-' && ts.ends_with('Z') => rest,
+            _ => line,
+        }
+    }
+
+    pub fn visible(&self, line: &str) -> bool {
+        self.filter.as_ref().is_none_or(|f| f.is_match(Self::message(line)))
+    }
+}
+
+pub enum View {
+    Table(TableView),
+    Text(TextView),
+    Logs(LogView),
+}
+
+impl View {
+    pub fn id(&self) -> ViewId {
+        match self {
+            View::Table(t) => t.id,
+            View::Text(t) => t.id,
+            View::Logs(l) => l.id,
+        }
+    }
+
+    pub fn title(&self) -> String {
+        match self {
+            View::Table(t) => t.title(),
+            View::Text(t) => t.title(),
+            View::Logs(l) => l.title(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn text(lines: &[&str], height: usize) -> TextView {
+        TextView {
+            id: 1,
+            target: ObjectRef {
+                kind: crate::model::registry::Registry::builtin().lookup("cm").unwrap().clone(),
+                namespace: Some("shop".into()),
+                name: "c".into(),
+            },
+            what: TextKind::Describe,
+            lines: lines.iter().map(|s| s.to_string()).collect(),
+            loading: false,
+            error: None,
+            top: 0,
+            height,
+            wrap: false,
+            search: None,
+            reveal_match: false,
+        }
+    }
+
+    #[test]
+    fn search_finds_and_cycles_matches() {
+        let lines: Vec<String> =
+            (0..100).map(|i| if i % 30 == 0 { format!("hit {i}") } else { format!("line {i}") }).collect();
+        let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let mut t = text(&refs, 10);
+        t.set_search("HIT");
+        assert_eq!(t.search.as_ref().unwrap().matches, vec![0, 30, 60, 90]);
+        t.jump(1);
+        assert!(t.top <= 30 && 30 < t.top + 10, "match 30 visible, top {}", t.top);
+        t.jump(-1);
+        t.jump(-1);
+        assert_eq!(t.search.as_ref().unwrap().current, 3, "wraps around");
+        t.set_search("");
+        assert!(t.search.is_none());
+    }
+
+    #[test]
+    fn scroll_is_clamped() {
+        let mut t = text(&["a"; 30], 10);
+        t.scroll(100);
+        assert_eq!(t.top, 20);
+        t.scroll(-100);
+        assert_eq!(t.top, 0);
+    }
+
+    #[test]
+    fn log_lines_are_capped_and_timestamps_stripped() {
+        let mut l = LogView {
+            id: 1,
+            target: LogTarget { namespace: "shop".into(), pod: "p".into(), container: None },
+            previous: false,
+            lines: VecDeque::new(),
+            follow: true,
+            timestamps: false,
+            wrap: false,
+            filter: None,
+            top: 0,
+            height: 10,
+            ended: None,
+        };
+        l.push((0..LOG_LINES + 5).map(|i| format!("2026-01-01T00:00:00.123456789Z line {i}")).collect());
+        assert_eq!(l.lines.len(), LOG_LINES);
+        assert_eq!(LogView::message(&l.lines[0]), "line 5");
+        assert_eq!(LogView::message("no timestamp here"), "no timestamp here");
+        l.filter = Filter::new("line 9999$");
+        assert_eq!(l.lines.iter().filter(|x| l.visible(x)).count(), 1);
+    }
+}

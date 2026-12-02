@@ -10,9 +10,10 @@ use futures::stream::{self, BoxStream};
 use kube::core::DynamicObject;
 use tokio::sync::broadcast;
 
-use super::{Cluster, ClusterError, ClusterInfo, WatchEvent, WatchParams};
+use super::{Cluster, ClusterError, ClusterInfo, LogOpts, LogTarget, WatchEvent, WatchParams};
 use crate::model::columns::PrinterColumn;
 use crate::model::registry::{Registry, ResourceKind};
+use k8s_openapi::api::core::v1::Event;
 
 pub struct FakeCluster {
     pub info: ClusterInfo,
@@ -20,6 +21,9 @@ pub struct FakeCluster {
     pub kinds: Vec<ResourceKind>,
     /// By `plural.group`.
     pub printer_columns: HashMap<String, Vec<PrinterColumn>>,
+    /// Log lines by "namespace/pod/container".
+    pub log_lines: HashMap<String, Vec<String>>,
+    pub events: Vec<Event>,
     /// By plural.
     objects: Mutex<HashMap<String, Vec<DynamicObject>>>,
     live: broadcast::Sender<(String, WatchEvent)>,
@@ -32,6 +36,8 @@ impl FakeCluster {
             version: Ok("v1.35.0".into()),
             kinds: Registry::builtin().kinds().to_vec(),
             printer_columns: HashMap::new(),
+            log_lines: HashMap::new(),
+            events: Vec::new(),
             objects: Mutex::default(),
             live: broadcast::channel(1024).0,
         }
@@ -46,6 +52,11 @@ impl FakeCluster {
             namespace: "default".into(),
             server: "https://127.0.0.1:6443/".into(),
         }
+    }
+
+    /// The two contexts `contexts()` returns.
+    pub fn contexts_list(&self) -> Vec<ClusterInfo> {
+        Cluster::contexts(self)
     }
 
     /// Objects every new watch on `plural` lists first.
@@ -81,6 +92,40 @@ impl Cluster for FakeCluster {
 
     async fn discover(&self) -> Result<Vec<ResourceKind>, ClusterError> {
         Ok(self.kinds.clone())
+    }
+
+    fn contexts(&self) -> Vec<ClusterInfo> {
+        let other = ClusterInfo { context: "kind-other".into(), cluster: "kind-other".into(), ..Self::info() };
+        vec![Self::info(), other]
+    }
+
+    async fn get(
+        &self,
+        kind: &ResourceKind,
+        namespace: Option<&str>,
+        name: &str,
+    ) -> Result<DynamicObject, ClusterError> {
+        let objects = self.objects.lock().unwrap();
+        objects
+            .get(&kind.plural)
+            .into_iter()
+            .flatten()
+            .find(|o| {
+                o.metadata.name.as_deref() == Some(name)
+                    && (namespace.is_none() || o.metadata.namespace.as_deref() == namespace)
+            })
+            .cloned()
+            .ok_or_else(|| ClusterError::Other(format!("{} {name:?} not found", kind.plural)))
+    }
+
+    async fn events_for(&self, _namespace: Option<&str>, uid: &str) -> Result<Vec<Event>, ClusterError> {
+        Ok(self.events.iter().filter(|e| e.involved_object.uid.as_deref() == Some(uid)).cloned().collect())
+    }
+
+    fn logs(&self, target: &LogTarget, _opts: LogOpts) -> BoxStream<'static, Result<String, String>> {
+        let key = format!("{}/{}/{}", target.namespace, target.pod, target.container.as_deref().unwrap_or(""));
+        let lines = self.log_lines.get(&key).cloned().unwrap_or_default();
+        stream::iter(lines.into_iter().map(Ok)).boxed()
     }
 
     async fn printer_columns(&self, kind: &ResourceKind) -> Result<Option<Vec<PrinterColumn>>, ClusterError> {

@@ -35,9 +35,12 @@ pub fn draw(buf: &mut Buffer, area: Rect, view: &mut TableView, now: i64) -> usi
         (true, None) => model.len().to_string(),
     };
     let mut title = vec![
-        Span::styled(format!(" {}", view.title()), theme::title()),
+        Span::styled(format!(" {}", view.base_title()), theme::title()),
         Span::styled(format!("[{count}] "), theme::count()),
     ];
+    if let Some(p) = &view.parent {
+        title.push(Span::styled(format!("{p} "), theme::label()));
+    }
     if let Some(f) = model.filter() {
         title.push(Span::styled(format!("</{}> ", f.raw), theme::filter()));
     }

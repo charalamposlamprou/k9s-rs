@@ -8,10 +8,11 @@ use std::collections::BTreeMap;
 use k8s_openapi::api::apps::v1::{DaemonSet, Deployment, ReplicaSet, StatefulSet};
 use k8s_openapi::api::batch::v1::{CronJob, Job};
 use k8s_openapi::api::core::v1::{
-    ConfigMap, Event, Namespace, Node, PersistentVolume, PersistentVolumeClaim, Pod, Secret, Service,
+    ConfigMap, ContainerStatus, Event, Namespace, Node, PersistentVolume, PersistentVolumeClaim, Pod, Secret, Service,
 };
 use k8s_openapi::api::networking::v1::Ingress;
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::LabelSelector;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time;
 use k8s_openapi::jiff::Timestamp;
 use kube::core::DynamicObject;
@@ -77,10 +78,14 @@ enum Builtin {
     Pvc,
     Pv,
     Event,
+    /// One row per container of a pod.
+    Containers,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Projector {
+    /// Rows are made by the app, not from objects (contexts).
+    None,
     Generic,
     Builtin(Builtin),
     /// One path per column; `None` for the creation-time AGE column.
@@ -170,8 +175,29 @@ impl ColumnSet {
             Builtin::Event => {
                 &[("LAST SEEN", Age), ("TYPE", Text), ("REASON", Text), ("OBJECT", Text), ("MESSAGE", Text)]
             }
+            Builtin::Containers => unreachable!("built by ColumnSet::containers"),
         });
         Self { columns, projector: Projector::Builtin(builtin) }
+    }
+
+    /// A pod's containers, one row each.
+    pub fn containers() -> Self {
+        Self {
+            columns: cols(&[
+                ("TYPE", Text),
+                ("IMAGE", Text),
+                ("READY", Text),
+                ("STATE", Text),
+                ("RESTARTS", Number),
+                ("AGE", Age),
+            ]),
+            projector: Projector::Builtin(Builtin::Containers),
+        }
+    }
+
+    /// Columns for rows the app makes itself.
+    pub fn fixed(names: &[&str]) -> Self {
+        Self { columns: names.iter().map(|n| Column::new(n, Text)).collect(), projector: Projector::None }
     }
 
     /// A CRD's printer columns. Wide-only ones (priority > 0) and paths we
@@ -215,6 +241,15 @@ impl ColumnSet {
         self.projector == Projector::Generic
     }
 
+    /// The rows for one object: one, except for containers.
+    pub fn rows(&self, obj: &DynamicObject) -> Vec<Row> {
+        match self.projector {
+            Projector::Builtin(Builtin::Containers) => container_rows(obj),
+            Projector::None => Vec::new(),
+            _ => vec![self.project(obj)],
+        }
+    }
+
     pub fn project(&self, obj: &DynamicObject) -> Row {
         let meta = &obj.metadata;
         let namespace = meta.namespace.clone().unwrap_or_default();
@@ -223,7 +258,7 @@ impl ColumnSet {
         let created = meta.creation_timestamp.as_ref().map(|t| t.0.as_second());
         let labels = meta.labels.iter().flatten().map(|(k, v)| (k.clone(), v.clone())).collect();
         let (mut cells, health) = match &self.projector {
-            Projector::Generic => (Vec::new(), Health::Ok),
+            Projector::Generic | Projector::None => (Vec::new(), Health::Ok),
             Projector::Builtin(b) => builtin_cells(*b, obj),
             Projector::Printer(paths) => {
                 let value = serde_json::to_value(obj).unwrap_or_default();
@@ -242,8 +277,117 @@ impl ColumnSet {
             }
         };
         cells.resize(self.columns.len(), String::new());
-        Row { key, namespace, name, cells: cells.into(), created, health, labels }
+        let (selector, containers) = match &self.projector {
+            Projector::Builtin(b) => (selector(*b, obj), container_names(*b, obj)),
+            _ => (None, Box::default()),
+        };
+        Row { key, namespace, name, cells: cells.into(), created, health, labels, selector, containers }
     }
+}
+
+/// `matchLabels` and `matchExpressions` as a label selector string.
+pub fn selector_string(sel: &LabelSelector) -> Option<String> {
+    let mut parts: Vec<String> = sel.match_labels.iter().flatten().map(|(k, v)| format!("{k}={v}")).collect();
+    for e in sel.match_expressions.iter().flatten() {
+        let values = e.values.clone().unwrap_or_default().join(",");
+        parts.push(match e.operator.as_str() {
+            "In" => format!("{} in ({values})", e.key),
+            "NotIn" => format!("{} notin ({values})", e.key),
+            "Exists" => e.key.clone(),
+            "DoesNotExist" => format!("!{}", e.key),
+            _ => continue,
+        });
+    }
+    (!parts.is_empty()).then(|| parts.join(","))
+}
+
+fn selector(b: Builtin, obj: &DynamicObject) -> Option<String> {
+    let spec = obj.data.get("spec")?;
+    match b {
+        Builtin::Deployment | Builtin::StatefulSet | Builtin::DaemonSet | Builtin::ReplicaSet | Builtin::Job => {
+            let sel: LabelSelector = serde_json::from_value(spec.get("selector")?.clone()).ok()?;
+            selector_string(&sel)
+        }
+        Builtin::Service => {
+            let map: BTreeMap<String, String> = serde_json::from_value(spec.get("selector")?.clone()).ok()?;
+            let parts: Vec<String> = map.iter().map(|(k, v)| format!("{k}={v}")).collect();
+            (!parts.is_empty()).then(|| parts.join(","))
+        }
+        _ => None,
+    }
+}
+
+fn container_names(b: Builtin, obj: &DynamicObject) -> Box<[String]> {
+    if b != Builtin::Pod {
+        return Box::default();
+    }
+    let names = |field: &str| {
+        obj.data["spec"][field]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|c| c["name"].as_str().map(str::to_owned))
+            .collect::<Vec<_>>()
+    };
+    let mut all = names("initContainers");
+    all.extend(names("containers"));
+    all.into()
+}
+
+fn container_rows(obj: &DynamicObject) -> Vec<Row> {
+    let Some(pod) = typed::<Pod>(obj) else { return Vec::new() };
+    let uid = pod.metadata.uid.clone().unwrap_or_default();
+    let ns = pod.metadata.namespace.clone().unwrap_or_default();
+    let spec = pod.spec.unwrap_or_default();
+    let status = pod.status.unwrap_or_default();
+    let statuses: Vec<ContainerStatus> = status
+        .init_container_statuses
+        .unwrap_or_default()
+        .into_iter()
+        .chain(status.container_statuses.unwrap_or_default())
+        .collect();
+    let init = spec.init_containers.unwrap_or_default().into_iter().map(|c| (c, true));
+    let main = spec.containers.into_iter().map(|c| (c, false));
+    init.chain(main)
+        .map(|(c, is_init)| {
+            let cs = statuses.iter().find(|s| s.name == c.name);
+            let state = cs.and_then(|s| s.state.as_ref());
+            let (text, started, health) = if let Some(r) = state.and_then(|s| s.running.as_ref()) {
+                let ready = cs.is_some_and(|s| s.ready);
+                ("Running".to_owned(), r.started_at.as_ref(), if ready { Health::Ok } else { Health::Warn })
+            } else if let Some(w) = state.and_then(|s| s.waiting.as_ref()) {
+                let reason = w.reason.clone().unwrap_or_else(|| "Waiting".into());
+                let health = if reason == "ContainerCreating" || reason == "PodInitializing" {
+                    Health::Warn
+                } else {
+                    Health::Error
+                };
+                (reason, None, health)
+            } else if let Some(t) = state.and_then(|s| s.terminated.as_ref()) {
+                let reason = t.reason.clone().unwrap_or_else(|| format!("ExitCode:{}", t.exit_code));
+                (reason, t.started_at.as_ref(), if t.exit_code == 0 { Health::Done } else { Health::Error })
+            } else {
+                ("Pending".to_owned(), None, Health::Warn)
+            };
+            let cells = vec![
+                if is_init { "init" } else { "main" }.to_owned(),
+                c.image.clone().unwrap_or_default(),
+                cs.is_some_and(|s| s.ready).to_string(),
+                text,
+                cs.map_or(0, |s| s.restart_count).to_string(),
+                time(started),
+            ];
+            Row {
+                key: format!("{uid}/{}", c.name),
+                namespace: ns.clone(),
+                name: c.name.clone(),
+                cells: cells.into(),
+                created: None,
+                health,
+                ..Row::default()
+            }
+        })
+        .collect()
 }
 
 /// An RFC 3339 time as an Age cell (Unix seconds).
@@ -523,6 +667,7 @@ fn builtin_cells(b: Builtin, obj: &DynamicObject) -> (Vec<String>, Health) {
             ];
             (cells, health)
         }
+        Builtin::Containers => (Vec::new(), Health::Ok),
         Builtin::Event => {
             let Some(ev) = typed::<Event>(obj) else { return (Vec::new(), Health::Ok) };
             let last = ev

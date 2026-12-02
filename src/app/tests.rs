@@ -29,7 +29,7 @@ fn type_str(app: &mut App, s: &str) -> Vec<Effect> {
 fn top_table(app: &App) -> &TableView {
     match app.top() {
         Some(View::Table(t)) => t,
-        None => panic!("no view"),
+        _ => panic!("no table on top"),
     }
 }
 
@@ -201,9 +201,235 @@ fn watch_errors_show_until_the_next_snapshot() {
     assert_eq!(top_table(&app).error, None);
 }
 
+fn row_with(name: &str, ns: &str, f: impl FnOnce(&mut Row)) -> RowRef {
+    let mut r = Row { key: format!("{ns}/{name}"), name: name.into(), namespace: ns.into(), ..Row::default() };
+    f(&mut r);
+    Arc::new(r)
+}
+
+fn set_rows(app: &mut App, rows: Vec<RowRef>) {
+    let id = top_table(app).id;
+    app.update(AppEvent::Rows { view: id, rows });
+}
+
+fn top(app: &App) -> &View {
+    app.top().expect("a view")
+}
+
 #[test]
-fn ctx_is_not_there_yet() {
+fn enter_on_a_deployment_opens_its_pods() {
     let mut app = app();
+    type_str(&mut app, ":deploy shop\n");
+    set_rows(&mut app, vec![row_with("web", "shop", |r| r.selector = Some("app=web".into()))]);
+    let effects = app.update(key(KeyCode::Enter));
+    let Effect::Watch { kind, params, .. } = &effects[0] else { panic!("{effects:?}") };
+    assert_eq!(kind.plural, "pods");
+    assert_eq!(params.label_selector.as_deref(), Some("app=web"));
+    assert_eq!(params.namespace.as_deref(), Some("shop"));
+    assert_eq!(top_table(&app).title(), "pods(shop) deployment/web");
+    assert_eq!(app.views.len(), 2);
+    // Namespace keys don't apply to a drilled-down list.
+    assert!(type_str(&mut app, "0").is_empty());
+    // esc goes back, stopping the child's watch.
+    let child = top_table(&app).id;
+    let effects = app.update(key(KeyCode::Esc));
+    assert!(matches!(effects[..], [Effect::Unwatch(id)] if id == child));
+    assert_eq!(top_table(&app).kind.plural, "deployments");
+}
+
+#[test]
+fn enter_on_pod_then_container_opens_containers_then_logs() {
+    let mut app = app();
+    set_rows(
+        &mut app,
+        vec![row_with("duo", "default", |r| r.containers = vec!["main".into(), "sidecar".into()].into())],
+    );
+    let effects = app.update(key(KeyCode::Enter));
+    let Effect::Watch { params, .. } = &effects[0] else { panic!("{effects:?}") };
+    assert_eq!(params.field_selector.as_deref(), Some("metadata.name=duo"));
+    assert_eq!(top_table(&app).title(), "containers(default/duo)");
+    set_rows(&mut app, vec![row_with("main", "default", |_| {}), row_with("sidecar", "default", |_| {})]);
+    type_str(&mut app, "j");
+    let effects = app.update(key(KeyCode::Enter));
+    let Effect::Logs { target, opts, .. } = &effects[0] else { panic!("{effects:?}") };
+    assert_eq!((target.pod.as_str(), target.container.as_deref()), ("duo", Some("sidecar")));
+    assert!(opts.follow && !opts.previous);
+    assert!(matches!(top(&app), View::Logs(_)));
+}
+
+#[test]
+fn enter_on_a_namespace_opens_its_pods_and_remembers_it() {
+    let mut app = app();
+    type_str(&mut app, ":ns\n");
+    set_rows(&mut app, vec![row_with("shop", "", |_| {})]);
+    let effects = app.update(key(KeyCode::Enter));
+    let Effect::Watch { params, .. } = &effects[0] else { panic!() };
+    assert_eq!(params.namespace.as_deref(), Some("shop"));
+    assert!(app.favorites.contains(&"shop".to_string()));
+}
+
+#[test]
+fn logs_of_a_multi_container_pod_ask_which_container() {
+    let mut app = app();
+    set_rows(
+        &mut app,
+        vec![row_with("duo", "default", |r| r.containers = vec!["main".into(), "sidecar".into()].into())],
+    );
+    assert!(type_str(&mut app, "l").is_empty());
+    let Some(Overlay::Pick(p)) = &app.overlay else { panic!("a picker") };
+    assert_eq!(p.items, vec!["main", "sidecar"]);
+    type_str(&mut app, "j");
+    let effects = app.update(key(KeyCode::Enter));
+    let Effect::Logs { target, .. } = &effects[0] else { panic!("{effects:?}") };
+    assert_eq!(target.container.as_deref(), Some("sidecar"));
+    assert!(app.overlay.is_none());
+}
+
+#[test]
+fn previous_logs_of_a_single_container_pod() {
+    let mut app = app();
+    set_rows(&mut app, vec![row_with("crashy", "default", |r| r.containers = vec!["app".into()].into())]);
+    let effects = type_str(&mut app, "p");
+    let Effect::Logs { target, opts, .. } = &effects[0] else { panic!("{effects:?}") };
+    assert_eq!(target.container.as_deref(), Some("app"));
+    assert!(opts.previous && !opts.follow);
+}
+
+#[test]
+fn yaml_and_describe_fetch_the_selected_object() {
+    let mut app = app();
+    set_rows(&mut app, vec![row_with("web-1", "default", |_| {})]);
+    let effects = type_str(&mut app, "y");
+    let Effect::Fetch { view, target, what } = &effects[0] else { panic!("{effects:?}") };
+    assert_eq!((target.name.as_str(), target.namespace.as_deref()), ("web-1", Some("default")));
+    assert_eq!(*what, TextKind::Yaml { reveal: false });
+    let view = *view;
+    app.update(AppEvent::Text { view, text: Ok("a: 1\nb: 2".into()) });
+    let View::Text(t) = top(&app) else { panic!() };
+    assert_eq!(t.lines, vec!["a: 1", "b: 2"]);
+    assert_eq!(t.title(), "yaml default/web-1");
+    app.update(key(KeyCode::Esc));
+    let effects = type_str(&mut app, "d");
+    assert!(matches!(effects[0], Effect::Fetch { what: TextKind::Describe, .. }));
+}
+
+#[test]
+fn revealing_a_secret_needs_confirmation_starting_on_cancel() {
+    let mut app = app();
+    type_str(&mut app, ":secret\n");
+    set_rows(&mut app, vec![row_with("db", "default", |_| {})]);
+    type_str(&mut app, "y");
+    let effects = type_str(&mut app, "x");
+    assert!(effects.is_empty());
+    let Some(Overlay::Confirm(c)) = &app.overlay else { panic!("a confirmation") };
+    assert!(!c.focus_yes);
+    // Enter on Cancel does nothing.
+    assert!(app.update(key(KeyCode::Enter)).is_empty());
+    assert!(app.overlay.is_none());
+    type_str(&mut app, "x");
+    app.update(key(KeyCode::Tab));
+    let effects = app.update(key(KeyCode::Enter));
+    assert!(matches!(effects[0], Effect::Fetch { what: TextKind::Yaml { reveal: true }, .. }), "{effects:?}");
+    // x again masks without asking.
+    let effects = type_str(&mut app, "x");
+    assert!(matches!(effects[0], Effect::Fetch { what: TextKind::Yaml { reveal: false }, .. }));
+    assert!(app.overlay.is_none());
+}
+
+#[test]
+fn reveal_only_applies_to_secrets() {
+    let mut app = app();
+    set_rows(&mut app, vec![row_with("web-1", "default", |_| {})]);
+    type_str(&mut app, "y");
+    assert!(type_str(&mut app, "x").is_empty());
+    assert!(app.overlay.is_none());
+}
+
+#[test]
+fn text_search_and_scroll() {
+    let mut app = app();
+    set_rows(&mut app, vec![row_with("web-1", "default", |_| {})]);
+    let effects = type_str(&mut app, "d");
+    let Effect::Fetch { view, .. } = effects[0] else { panic!() };
+    let text: String = (0..100).map(|i| format!("line {i}\n")).collect();
+    app.update(AppEvent::Text { view, text: Ok(text) });
+    type_str(&mut app, "/line 5\n");
+    let View::Text(t) = top(&app) else { panic!() };
+    assert_eq!(t.search.as_ref().unwrap().matches.len(), 11, "line 5, 50-59");
+    type_str(&mut app, "n");
+    let View::Text(t) = top(&app) else { panic!() };
+    assert!(t.top > 0, "jumped to line 50");
+    app.update(key(KeyCode::Esc));
+    let View::Text(t) = top(&app) else { panic!() };
+    assert!(t.search.is_none(), "esc clears the search first");
+}
+
+#[test]
+fn log_lines_follow_and_scrolling_up_stops_following() {
+    let mut app = app();
+    set_rows(&mut app, vec![row_with("web-1", "default", |r| r.containers = vec!["app".into()].into())]);
+    let effects = type_str(&mut app, "l");
+    let Effect::Logs { view, .. } = effects[0] else { panic!() };
+    app.update(AppEvent::LogLines { view, lines: (0..100).map(|i| format!("l{i}")).collect() });
+    let View::Logs(l) = top(&app) else { panic!() };
+    assert!(l.follow);
+    assert_eq!(l.lines.len(), 100);
+    type_str(&mut app, "k");
+    let View::Logs(l) = top(&app) else { panic!() };
+    assert!(!l.follow);
+    type_str(&mut app, "G");
+    let View::Logs(l) = top(&app) else { panic!() };
+    assert!(l.follow);
+    type_str(&mut app, "tw");
+    let View::Logs(l) = top(&app) else { panic!() };
+    assert!(l.timestamps && l.wrap);
+    app.update(AppEvent::LogEnded { view, error: Some("pod gone".into()) });
+    let View::Logs(l) = top(&app) else { panic!() };
+    assert_eq!(l.ended, Some(Some("pod gone".into())));
+}
+
+#[test]
+fn ctx_lists_contexts_and_enter_switches() {
+    let mut app = app();
+    app.contexts = FakeCluster::new().contexts_list();
     assert!(type_str(&mut app, ":ctx\n").is_empty());
-    assert!(!app.flash.as_ref().unwrap().error);
+    assert_eq!(top_table(&app).title(), "contexts");
+    assert_eq!(top_table(&app).model.len(), 2);
+    type_str(&mut app, "j");
+    let effects = app.update(key(KeyCode::Enter));
+    assert!(matches!(&effects[..], [Effect::SwitchContext(n)] if n == "kind-other"), "{effects:?}");
+    assert!(type_str(&mut app, ":ctx nope\n").is_empty());
+    assert!(app.flash.as_ref().unwrap().error);
+}
+
+#[test]
+fn context_switched_starts_over() {
+    let mut app = app();
+    type_str(&mut app, ":deploy shop\n");
+    let old = top_table(&app).id;
+    let other = ClusterInfo { context: "kind-other".into(), namespace: "infra".into(), ..FakeCluster::info() };
+    let effects = app.update(AppEvent::ContextSwitched { info: other, contexts: Vec::new() });
+    assert!(matches!(effects[0], Effect::Unwatch(id) if id == old));
+    assert!(effects.iter().any(|e| matches!(e, Effect::FetchServerVersion)));
+    assert!(effects.iter().any(|e| matches!(e, Effect::Watch { kind, params, .. }
+        if kind.plural == "pods" && params.namespace.as_deref() == Some("infra"))));
+    assert_eq!(app.info.context, "kind-other");
+    assert_eq!(app.views.len(), 1);
+}
+
+#[test]
+fn help_opens_and_closes() {
+    let mut app = app();
+    type_str(&mut app, "?");
+    assert_eq!(app.overlay, Some(Overlay::Help));
+    app.update(key(KeyCode::Esc));
+    assert!(app.overlay.is_none());
+}
+
+#[test]
+fn ctrl_c_quits_from_an_overlay_or_prompt() {
+    let mut app = app();
+    type_str(&mut app, "?");
+    app.update(AppEvent::Input(Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL))));
+    assert!(app.should_quit());
 }

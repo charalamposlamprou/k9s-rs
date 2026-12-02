@@ -8,6 +8,7 @@ pub mod kube;
 use ::kube::core::DynamicObject;
 use async_trait::async_trait;
 use futures::stream::BoxStream;
+use k8s_openapi::api::core::v1::Event;
 
 use crate::model::columns::PrinterColumn;
 use crate::model::registry::ResourceKind;
@@ -54,6 +55,24 @@ pub struct WatchParams {
     /// `None` is all namespaces (and is ignored for cluster-scoped kinds).
     pub namespace: Option<String>,
     pub label_selector: Option<String>,
+    pub field_selector: Option<String>,
+}
+
+/// Whose logs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogTarget {
+    pub namespace: String,
+    pub pod: String,
+    /// `None` for a single-container pod.
+    pub container: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LogOpts {
+    pub follow: bool,
+    pub tail_lines: Option<i64>,
+    /// The previous (crashed) container's logs.
+    pub previous: bool,
 }
 
 /// kube's watcher events, minus its type parameter, plus errors (the
@@ -78,6 +97,24 @@ pub trait Cluster: Send + Sync + 'static {
 
     /// Every resource kind the server serves, CRDs included.
     async fn discover(&self) -> Result<Vec<ResourceKind>, ClusterError>;
+
+    /// The kubeconfig's contexts; `server` may be empty.
+    fn contexts(&self) -> Vec<ClusterInfo>;
+
+    /// A fresh copy of one object.
+    async fn get(
+        &self,
+        kind: &ResourceKind,
+        namespace: Option<&str>,
+        name: &str,
+    ) -> Result<DynamicObject, ClusterError>;
+
+    /// Events about the object with this uid.
+    async fn events_for(&self, namespace: Option<&str>, uid: &str) -> Result<Vec<Event>, ClusterError>;
+
+    /// Log lines (with RFC 3339 timestamps in front), ending with an error
+    /// if the stream fails.
+    fn logs(&self, target: &LogTarget, opts: LogOpts) -> BoxStream<'static, Result<String, String>>;
 
     /// The printer columns of `kind`'s CRD at its version; `None` if it
     /// isn't a CRD.

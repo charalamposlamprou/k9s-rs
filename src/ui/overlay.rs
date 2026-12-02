@@ -1,0 +1,80 @@
+//! Confirmations, pickers and help, drawn over the view.
+
+use ratatui::Frame;
+use ratatui::layout::{Constraint, Flex, Layout, Rect};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, BorderType, Clear, Paragraph, Wrap};
+
+use super::theme;
+use crate::app::overlay::{Confirm, Overlay, Picker};
+
+pub fn draw(frame: &mut Frame, overlay: &Overlay, help: &[(&str, &str)]) {
+    match overlay {
+        Overlay::Confirm(c) => confirm(frame, c),
+        Overlay::Pick(p) => picker(frame, p),
+        Overlay::Help => help_box(frame, help),
+    }
+}
+
+fn centered(area: Rect, width: u16, height: u16) -> Rect {
+    let [r] = Layout::vertical([Constraint::Length(height.min(area.height))]).flex(Flex::Center).areas(area);
+    let [r] = Layout::horizontal([Constraint::Length(width.min(area.width))]).flex(Flex::Center).areas(r);
+    r
+}
+
+fn boxed(title: &str, danger: bool) -> Block<'_> {
+    Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(if danger { theme::warn() } else { theme::title() })
+        .title(Span::styled(format!(" {title} "), if danger { theme::warn() } else { theme::title() }))
+}
+
+fn confirm(frame: &mut Frame, c: &Confirm) {
+    let width = c.lines.iter().map(|l| l.chars().count()).max().unwrap_or(20).clamp(30, 76) as u16 + 4;
+    let area = centered(frame.area(), width, c.lines.len() as u16 + 5);
+    frame.render_widget(Clear, area);
+    // Brackets as well as color, so focus shows on any terminal.
+    let button = |label: &str, focused: bool| {
+        if focused {
+            Span::styled(format!("[ {label} ]"), theme::selected())
+        } else {
+            Span::styled(format!("  {label}  "), theme::label())
+        }
+    };
+    let mut lines: Vec<Line> = c.lines.iter().map(|l| Line::raw(l.as_str())).collect();
+    lines.push(Line::raw(""));
+    lines.push(
+        Line::from(vec![button("Cancel", !c.focus_yes), Span::raw("   "), button(&c.yes, c.focus_yes)]).centered(),
+    );
+    let p = Paragraph::new(lines).wrap(Wrap { trim: false }).block(boxed(&c.title, true));
+    frame.render_widget(p, area);
+}
+
+fn picker(frame: &mut Frame, p: &Picker) {
+    let width =
+        p.items.iter().map(|i| i.chars().count()).chain([p.title.chars().count()]).max().unwrap_or(20) as u16 + 6;
+    let area = centered(frame.area(), width, p.items.len() as u16 + 2);
+    frame.render_widget(Clear, area);
+    let lines: Vec<Line> = p
+        .items
+        .iter()
+        .enumerate()
+        .map(|(i, item)| {
+            let style = if i == p.selected { theme::selected() } else { Default::default() };
+            Line::styled(format!(" {item} "), style)
+        })
+        .collect();
+    frame.render_widget(Paragraph::new(lines).block(boxed(&p.title, false)), area);
+}
+
+fn help_box(frame: &mut Frame, help: &[(&str, &str)]) {
+    let key_w = help.iter().map(|(k, _)| k.chars().count()).max().unwrap_or(4);
+    let width = help.iter().map(|(_, d)| d.chars().count()).max().unwrap_or(20) + key_w + 6;
+    let area = centered(frame.area(), width as u16, help.len() as u16 + 2);
+    frame.render_widget(Clear, area);
+    let lines: Vec<Line> = help
+        .iter()
+        .map(|(k, d)| Line::from(vec![Span::styled(format!(" {k:>key_w$}  "), theme::key()), Span::raw(*d)]))
+        .collect();
+    frame.render_widget(Paragraph::new(lines).block(boxed("keys (esc to close)", false)), area);
+}

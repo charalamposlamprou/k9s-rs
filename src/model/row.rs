@@ -28,6 +28,10 @@ pub struct Row {
     pub created: Option<i64>,
     pub health: Health,
     pub labels: Box<[(String, String)]>,
+    /// For workloads and services: the label selector of their pods.
+    pub selector: Option<String>,
+    /// For pods: the container names, init containers first.
+    pub containers: Box<[String]>,
 }
 
 impl Row {

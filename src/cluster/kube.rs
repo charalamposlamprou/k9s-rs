@@ -4,15 +4,17 @@ use std::path::PathBuf;
 
 use anyhow::{Context as _, Result, anyhow};
 use async_trait::async_trait;
-use futures::stream::BoxStream;
-use futures::{StreamExt, future};
+use futures::stream::{self, BoxStream};
+use futures::{AsyncBufReadExt, StreamExt, TryStreamExt, future};
+use k8s_openapi::api::core::v1::{Event, Pod};
+use kube::api::{ListParams, LogParams};
 use kube::config::{Config, KubeConfigOptions, Kubeconfig};
 use kube::core::DynamicObject;
 use kube::core::discovery::v2::APIGroupDiscovery;
 use kube::runtime::{WatchStreamExt, watcher};
 use kube::{Api, Client};
 
-use super::{Cluster, ClusterError, ClusterInfo, WatchEvent, WatchParams, error_chain};
+use super::{Cluster, ClusterError, ClusterInfo, LogOpts, LogTarget, WatchEvent, WatchParams, error_chain};
 use crate::model::columns::PrinterColumn;
 use crate::model::registry::ResourceKind;
 use k8s_openapi::apiextensions_apiserver::pkg::apis::apiextensions::v1::CustomResourceDefinition;
@@ -25,6 +27,7 @@ pub struct ConnectOpts {
 
 pub struct KubeCluster {
     info: ClusterInfo,
+    contexts: Vec<ClusterInfo>,
     client: Client,
 }
 
@@ -37,11 +40,26 @@ impl KubeCluster {
             None => Kubeconfig::read()?,
         };
         let info = resolve_info(&kubeconfig, opts.context.as_deref())?;
+        let contexts = kubeconfig
+            .contexts
+            .iter()
+            .filter_map(|c| resolve_info(&kubeconfig, Some(&c.name)).ok())
+            .map(|mut i| {
+                i.server = kubeconfig
+                    .clusters
+                    .iter()
+                    .find(|c| c.name == i.cluster)
+                    .and_then(|c| c.cluster.as_ref())
+                    .and_then(|c| c.server.clone())
+                    .unwrap_or_default();
+                i
+            })
+            .collect();
         let options = KubeConfigOptions { context: Some(info.context.clone()), ..Default::default() };
         let config = Config::from_custom_kubeconfig(kubeconfig, &options).await?;
         let info = ClusterInfo { server: config.cluster_url.to_string(), ..info };
         let client = Client::try_from(config)?;
-        Ok(Self { info, client })
+        Ok(Self { info, contexts, client })
     }
 
     pub fn client(&self) -> &Client {
@@ -84,6 +102,47 @@ impl Cluster for KubeCluster {
         Ok(self.client.apiserver_version().await?.git_version)
     }
 
+    fn contexts(&self) -> Vec<ClusterInfo> {
+        self.contexts.clone()
+    }
+
+    async fn get(
+        &self,
+        kind: &ResourceKind,
+        namespace: Option<&str>,
+        name: &str,
+    ) -> Result<DynamicObject, ClusterError> {
+        Ok(self.dynamic_api(kind, namespace).get(name).await?)
+    }
+
+    async fn events_for(&self, namespace: Option<&str>, uid: &str) -> Result<Vec<Event>, ClusterError> {
+        let api: Api<Event> = match namespace {
+            Some(ns) => Api::namespaced(self.client.clone(), ns),
+            None => Api::all(self.client.clone()),
+        };
+        let lp = ListParams::default().fields(&format!("involvedObject.uid={uid}"));
+        Ok(api.list(&lp).await?.items)
+    }
+
+    fn logs(&self, target: &LogTarget, opts: LogOpts) -> BoxStream<'static, Result<String, String>> {
+        let api: Api<Pod> = Api::namespaced(self.client.clone(), &target.namespace);
+        let lp = LogParams {
+            container: target.container.clone(),
+            follow: opts.follow,
+            tail_lines: opts.tail_lines,
+            previous: opts.previous,
+            timestamps: true,
+            ..LogParams::default()
+        };
+        let pod = target.pod.clone();
+        stream::once(async move { api.log_stream(&pod, &lp).await })
+            .flat_map(|res| match res {
+                Ok(reader) => reader.lines().map_err(|e| e.to_string()).boxed(),
+                Err(e) => stream::once(future::ready(Err(error_chain(&e)))).boxed(),
+            })
+            .boxed()
+    }
+
     async fn discover(&self) -> Result<Vec<ResourceKind>, ClusterError> {
         // Aggregated discovery (k8s >= 1.30) is two requests for everything.
         let aggregated =
@@ -117,14 +176,13 @@ impl Cluster for KubeCluster {
     }
 
     fn watch(&self, kind: &ResourceKind, params: &WatchParams) -> BoxStream<'static, WatchEvent> {
-        let ar = kind.api_resource();
-        let api: Api<DynamicObject> = match (&params.namespace, kind.namespaced) {
-            (Some(ns), true) => Api::namespaced_with(self.client.clone(), ns, &ar),
-            _ => Api::all_with(self.client.clone(), &ar),
-        };
+        let api = self.dynamic_api(kind, params.namespace.as_deref());
         let mut config = watcher::Config::default().page_size(500);
         if let Some(selector) = &params.label_selector {
             config = config.labels(selector);
+        }
+        if let Some(selector) = &params.field_selector {
+            config = config.fields(selector);
         }
         watcher(api, config)
             .default_backoff()
@@ -141,6 +199,14 @@ impl Cluster for KubeCluster {
 }
 
 impl KubeCluster {
+    fn dynamic_api(&self, kind: &ResourceKind, namespace: Option<&str>) -> Api<DynamicObject> {
+        let ar = kind.api_resource();
+        match (namespace, kind.namespaced) {
+            (Some(ns), true) => Api::namespaced_with(self.client.clone(), ns, &ar),
+            _ => Api::all_with(self.client.clone(), &ar),
+        }
+    }
+
     /// Discovery for servers without the aggregated endpoint: one request
     /// per group, all at once.
     async fn discover_per_group(&self) -> Result<Vec<ResourceKind>, ClusterError> {

@@ -28,6 +28,10 @@ impl Filter {
         Some(Self { raw: raw.to_owned(), inverse, re })
     }
 
+    pub fn is_match(&self, text: &str) -> bool {
+        self.re.is_match(text) != self.inverse
+    }
+
     pub fn matches(&self, row: &Row) -> bool {
         let hit = self.re.is_match(&row.name)
             || self.re.is_match(&row.namespace)

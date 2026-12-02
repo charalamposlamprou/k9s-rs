@@ -1,0 +1,14 @@
+---
+source: src/ui/tests.rs
+expression: render(&mut app)
+---
+" k9s-rs  ctx kind-dev │ cluster kind-dev │ user kind-dev │ k8s … │ ns shop                   vX.Y.Z "
+"╭ logs shop/web-1 follow timestamps wrap ──────────────────────────────────────────────────────────╮"
+"│2026-01-01T00:00:46.000000000Z line 46                                                            │"
+"│2026-01-01T00:00:47.000000000Z line 47                                                            │"
+"│2026-01-01T00:00:48.000000000Z line 48                                                            │"
+"│2026-01-01T00:00:49.000000000Z line 49                                                            │"
+"│— end of log —                                                                                    │"
+"╰──────────────────────────────────────────────────────────────────────────────────────────────────╯"
+" pods(shop) › logs shop/web-1                                                                       "
+" <:> command  </> filter  <f> follow  <t> timestamps  <w> wrap  <esc> back  <?> help  <q> quit      "

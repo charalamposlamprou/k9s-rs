@@ -1,7 +1,10 @@
 //! Drawing. Reads [`App`]; the only things it writes back are the scroll
 //! position and page size, which depend on the terminal's size.
 
+pub mod logs;
+pub mod overlay;
 pub mod table;
+pub mod text;
 pub mod theme;
 
 use ratatui::Frame;
@@ -9,7 +12,7 @@ use ratatui::layout::{Alignment, Constraint, Layout, Position, Rect};
 use ratatui::text::{Line, Span};
 
 use crate::app::prompt::PromptKind;
-use crate::app::{App, ServerVersion, View};
+use crate::app::{App, ServerVersion, TableMode, TextKind, View};
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
     let prompt_h = u16::from(app.prompt.is_some());
@@ -26,12 +29,20 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         draw_prompt(frame, prompt, app);
     }
     let now = app.now;
-    if let Some(View::Table(t)) = app.top_mut() {
-        let page = table::draw(frame.buffer_mut(), body, t, now);
-        app.page = page;
+    match app.top_mut() {
+        Some(View::Table(t)) => {
+            let page = table::draw(frame.buffer_mut(), body, t, now);
+            app.page = page;
+        }
+        Some(View::Text(t)) => text::draw(frame.buffer_mut(), body, t),
+        Some(View::Logs(l)) => logs::draw(frame.buffer_mut(), body, l),
+        None => {}
     }
     draw_crumbs(frame, crumbs, app);
     draw_hints(frame, hints, &hints_for(app));
+    if let Some(o) = &app.overlay {
+        overlay::draw(frame, o, &help_for(app));
+    }
 }
 
 fn draw_header(frame: &mut Frame, area: Rect, app: &App) {
@@ -107,9 +118,8 @@ fn draw_crumbs(frame: &mut Frame, area: Rect, app: &App) {
         if i > 0 {
             spans.push(Span::styled(" › ", theme::border()));
         }
-        let View::Table(t) = v;
         let style = if i + 1 == app.views.len() { theme::title() } else { theme::label() };
-        spans.push(Span::styled(t.title(), style));
+        spans.push(Span::styled(v.title(), style));
     }
     frame.render_widget(Line::from(spans), area);
 }
@@ -123,20 +133,76 @@ fn hints_for(app: &App) -> Vec<(String, String)> {
         Some(PromptKind::Filter) => return vec![h("enter", "keep"), h("esc", "clear"), h("!x", "invert")],
         None => {}
     }
-    let mut hints = vec![h(":", "command"), h("/", "filter")];
-    let filtered = matches!(app.top(), Some(View::Table(t)) if t.model.filter().is_some());
-    if filtered || app.views.len() > 1 {
-        hints.push(h("esc", if filtered { "clear filter" } else { "back" }));
-    }
-    let namespaced = matches!(app.top(), Some(View::Table(t)) if t.kind.namespaced);
-    if namespaced {
-        hints.push(h("0", "all"));
-        for (i, ns) in app.favorites.iter().enumerate() {
-            hints.push(((i + 1).to_string(), ns.clone()));
+    let mut hints =
+        vec![h(":", "command"), h("/", if matches!(app.top(), Some(View::Text(_))) { "search" } else { "filter" })];
+    match app.top() {
+        Some(View::Table(t)) => {
+            let filtered = t.model.filter().is_some();
+            if filtered || app.views.len() > 1 {
+                hints.push(h("esc", if filtered { "clear filter" } else { "back" }));
+            }
+            match &t.mode {
+                TableMode::Contexts => hints.push(h("enter", "switch")),
+                TableMode::Containers { .. } => hints.extend([h("enter", "logs"), h("y", "yaml")]),
+                TableMode::Resource => {
+                    hints.extend([h("enter", "open"), h("y", "yaml"), h("d", "describe")]);
+                    if t.kind.is("", "pods") {
+                        hints.push(h("l", "logs"));
+                    }
+                    if t.kind.namespaced && t.parent.is_none() {
+                        hints.push(h("0", "all"));
+                        for (i, ns) in app.favorites.iter().enumerate() {
+                            hints.push(((i + 1).to_string(), ns.clone()));
+                        }
+                    }
+                }
+            }
         }
+        Some(View::Text(t)) => {
+            if t.search.is_some() {
+                hints.push(h("n/N", "next/prev"));
+            }
+            hints.extend([h("w", "wrap"), h("esc", if t.search.is_some() { "clear search" } else { "back" })]);
+            if t.target.kind.is("", "secrets") && matches!(t.what, TextKind::Yaml { .. }) {
+                hints.push(h("x", if matches!(t.what, TextKind::Yaml { reveal: true }) { "mask" } else { "reveal" }));
+            }
+        }
+        Some(View::Logs(l)) => {
+            hints.extend([h("f", "follow"), h("t", "timestamps"), h("w", "wrap")]);
+            hints.push(h("esc", if l.filter.is_some() { "clear filter" } else { "back" }));
+        }
+        None => {}
     }
-    hints.push(h("q", "quit"));
+    hints.extend([h("?", "help"), h("q", "quit")]);
     hints
+}
+
+/// Every key of the view on top, for `?`.
+pub fn help_for(app: &App) -> Vec<(&'static str, &'static str)> {
+    let mut keys = vec![
+        (":", "command: a resource (:po, :deploy ns, :svc all), :ctx, :q"),
+        ("/", "filter (search in YAML/describe); !x inverts"),
+        ("esc", "clear the filter, then back"),
+        ("j k ↑ ↓", "move"),
+        ("pgup pgdn ^b ^f", "page"),
+        ("g G", "top, bottom"),
+    ];
+    match app.top() {
+        Some(View::Table(_)) | None => keys.extend([
+            ("enter", "open: pods of a workload or namespace, containers of a pod, logs of a container"),
+            ("y", "YAML"),
+            ("d", "describe"),
+            ("l p", "logs, previous logs (pods and containers)"),
+            ("0 1-9", "all namespaces, a namespace from the hint bar"),
+            ("N A S P", "sort by name, age, status, namespace (again: reverse)"),
+        ]),
+        Some(View::Text(_)) => {
+            keys.extend([("n N", "next, previous match"), ("w", "wrap lines"), ("x", "reveal or mask a Secret")])
+        }
+        Some(View::Logs(_)) => keys.extend([("f", "follow (G too)"), ("t", "timestamps"), ("w", "wrap lines")]),
+    }
+    keys.extend([("?", "this help"), ("q ^c", "quit")]);
+    keys
 }
 
 fn draw_hints(frame: &mut Frame, area: Rect, hints: &[(String, String)]) {

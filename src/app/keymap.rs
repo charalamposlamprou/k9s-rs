@@ -1,5 +1,5 @@
-//! Keys to actions. Pure, so every binding is unit-tested. Text entry
-//! (the `:` prompt) is handled by the prompt itself, not here.
+//! Keys to actions, per view. Pure, so every binding is unit-tested. Text
+//! entry (the `:` and `/` prompts) is handled by the prompt itself.
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
@@ -7,6 +7,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 pub enum Action {
     Quit,
     Command,
+    Help,
     Back,
     Up,
     Down,
@@ -15,12 +16,25 @@ pub enum Action {
     Top,
     Bottom,
     Filter,
+    // Tables
     SortName,
     SortAge,
     SortStatus,
     SortNamespace,
     /// 0 is all namespaces, 1-9 the remembered ones.
     Namespace(u8),
+    Enter,
+    Yaml,
+    Describe,
+    Logs,
+    PreviousLogs,
+    // Text and logs
+    Next,
+    Prev,
+    Wrap,
+    Reveal,
+    Follow,
+    Timestamps,
 }
 
 fn plain(key: &KeyEvent) -> bool {
@@ -35,8 +49,8 @@ pub fn global(key: KeyEvent) -> Option<Action> {
     }
 }
 
-/// Bindings in a resource table.
-pub fn table(key: KeyEvent) -> Option<Action> {
+/// Bindings every view shares: quitting, `:`, help, moving around.
+fn common(key: KeyEvent) -> Option<Action> {
     if let Some(a) = global(key) {
         return Some(a);
     }
@@ -44,6 +58,8 @@ pub fn table(key: KeyEvent) -> Option<Action> {
     let action = match key.code {
         KeyCode::Char('q') if plain(&key) => Action::Quit,
         KeyCode::Char(':') if plain(&key) => Action::Command,
+        KeyCode::Char('?') if plain(&key) => Action::Help,
+        KeyCode::Char('/') if plain(&key) => Action::Filter,
         KeyCode::Esc => Action::Back,
         KeyCode::Up => Action::Up,
         KeyCode::Char('k') if plain(&key) => Action::Up,
@@ -57,12 +73,65 @@ pub fn table(key: KeyEvent) -> Option<Action> {
         KeyCode::Char('g') if plain(&key) => Action::Top,
         KeyCode::End => Action::Bottom,
         KeyCode::Char('G') if plain(&key) => Action::Bottom,
-        KeyCode::Char('/') if plain(&key) => Action::Filter,
-        KeyCode::Char('N') if plain(&key) => Action::SortName,
-        KeyCode::Char('A') if plain(&key) => Action::SortAge,
-        KeyCode::Char('S') if plain(&key) => Action::SortStatus,
-        KeyCode::Char('P') if plain(&key) => Action::SortNamespace,
-        KeyCode::Char(c @ '0'..='9') if plain(&key) => Action::Namespace(c as u8 - b'0'),
+        _ => return None,
+    };
+    Some(action)
+}
+
+/// Bindings in a resource table.
+pub fn table(key: KeyEvent) -> Option<Action> {
+    if let Some(a) = common(key) {
+        return Some(a);
+    }
+    if !plain(&key) {
+        return None;
+    }
+    let action = match key.code {
+        KeyCode::Enter => Action::Enter,
+        KeyCode::Char('y') => Action::Yaml,
+        KeyCode::Char('d') => Action::Describe,
+        KeyCode::Char('l') => Action::Logs,
+        KeyCode::Char('p') => Action::PreviousLogs,
+        KeyCode::Char('N') => Action::SortName,
+        KeyCode::Char('A') => Action::SortAge,
+        KeyCode::Char('S') => Action::SortStatus,
+        KeyCode::Char('P') => Action::SortNamespace,
+        KeyCode::Char(c @ '0'..='9') => Action::Namespace(c as u8 - b'0'),
+        _ => return None,
+    };
+    Some(action)
+}
+
+/// Bindings in YAML and describe.
+pub fn text(key: KeyEvent) -> Option<Action> {
+    if let Some(a) = common(key) {
+        return Some(a);
+    }
+    if !plain(&key) {
+        return None;
+    }
+    let action = match key.code {
+        KeyCode::Char('n') => Action::Next,
+        KeyCode::Char('N') => Action::Prev,
+        KeyCode::Char('w') => Action::Wrap,
+        KeyCode::Char('x') => Action::Reveal,
+        _ => return None,
+    };
+    Some(action)
+}
+
+/// Bindings in a log view.
+pub fn logs(key: KeyEvent) -> Option<Action> {
+    if let Some(a) = common(key) {
+        return Some(a);
+    }
+    if !plain(&key) {
+        return None;
+    }
+    let action = match key.code {
+        KeyCode::Char('f') => Action::Follow,
+        KeyCode::Char('t') => Action::Timestamps,
+        KeyCode::Char('w') => Action::Wrap,
         _ => return None,
     };
     Some(action)
@@ -76,45 +145,76 @@ mod tests {
         KeyEvent::new(code, KeyModifiers::NONE)
     }
 
-    fn ctrl(c: char) -> KeyEvent {
-        KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL)
+    fn c(ch: char) -> KeyEvent {
+        k(KeyCode::Char(ch))
+    }
+
+    fn ctrl(ch: char) -> KeyEvent {
+        KeyEvent::new(KeyCode::Char(ch), KeyModifiers::CONTROL)
+    }
+
+    fn shift(ch: char) -> KeyEvent {
+        KeyEvent::new(KeyCode::Char(ch), KeyModifiers::SHIFT)
     }
 
     #[test]
     fn quit_keys() {
-        assert_eq!(table(k(KeyCode::Char('q'))), Some(Action::Quit));
-        assert_eq!(table(ctrl('c')), Some(Action::Quit));
+        for map in [table, text, logs] {
+            assert_eq!(map(c('q')), Some(Action::Quit));
+            assert_eq!(map(ctrl('c')), Some(Action::Quit));
+        }
         assert_eq!(global(ctrl('c')), Some(Action::Quit));
-        assert_eq!(global(k(KeyCode::Char('q'))), None, "q types a q in the prompt");
+        assert_eq!(global(c('q')), None, "q types a q in the prompt");
     }
 
     #[test]
     fn modified_keys_are_not_plain_ones() {
         assert_eq!(table(ctrl('q')), None);
         assert_eq!(table(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::ALT)), None);
-        assert_eq!(table(k(KeyCode::Char('c'))), None);
+        assert_eq!(table(c('c')), None);
+        assert_eq!(table(ctrl('d')), None, "ctrl-d is delete, in M5");
+        assert_eq!(table(ctrl('1')), None);
     }
 
     #[test]
-    fn navigation() {
-        assert_eq!(table(k(KeyCode::Char('j'))), Some(Action::Down));
-        assert_eq!(table(k(KeyCode::Up)), Some(Action::Up));
-        assert_eq!(table(ctrl('f')), Some(Action::PageDown));
-        assert_eq!(table(KeyEvent::new(KeyCode::Char('G'), KeyModifiers::SHIFT)), Some(Action::Bottom));
-        assert_eq!(table(k(KeyCode::Char(':'))), Some(Action::Command));
-        assert_eq!(table(k(KeyCode::Esc)), Some(Action::Back));
+    fn navigation_everywhere() {
+        for map in [table, text, logs] {
+            assert_eq!(map(c('j')), Some(Action::Down));
+            assert_eq!(map(k(KeyCode::Up)), Some(Action::Up));
+            assert_eq!(map(ctrl('f')), Some(Action::PageDown));
+            assert_eq!(map(shift('G')), Some(Action::Bottom));
+            assert_eq!(map(c(':')), Some(Action::Command));
+            assert_eq!(map(c('/')), Some(Action::Filter));
+            assert_eq!(map(c('?')), Some(Action::Help));
+            assert_eq!(map(k(KeyCode::Esc)), Some(Action::Back));
+        }
     }
 
     #[test]
-    fn filter_sort_namespaces() {
-        let shift = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::SHIFT);
-        assert_eq!(table(k(KeyCode::Char('/'))), Some(Action::Filter));
+    fn table_keys() {
         assert_eq!(table(shift('N')), Some(Action::SortName));
         assert_eq!(table(shift('A')), Some(Action::SortAge));
         assert_eq!(table(shift('S')), Some(Action::SortStatus));
         assert_eq!(table(shift('P')), Some(Action::SortNamespace));
-        assert_eq!(table(k(KeyCode::Char('0'))), Some(Action::Namespace(0)));
-        assert_eq!(table(k(KeyCode::Char('7'))), Some(Action::Namespace(7)));
-        assert_eq!(table(ctrl('1')), None);
+        assert_eq!(table(c('0')), Some(Action::Namespace(0)));
+        assert_eq!(table(c('7')), Some(Action::Namespace(7)));
+        assert_eq!(table(k(KeyCode::Enter)), Some(Action::Enter));
+        assert_eq!(table(c('y')), Some(Action::Yaml));
+        assert_eq!(table(c('d')), Some(Action::Describe));
+        assert_eq!(table(c('l')), Some(Action::Logs));
+        assert_eq!(table(c('p')), Some(Action::PreviousLogs));
+    }
+
+    #[test]
+    fn text_and_log_keys() {
+        assert_eq!(text(c('n')), Some(Action::Next));
+        assert_eq!(text(shift('N')), Some(Action::Prev));
+        assert_eq!(text(c('x')), Some(Action::Reveal));
+        assert_eq!(text(c('w')), Some(Action::Wrap));
+        assert_eq!(logs(c('f')), Some(Action::Follow));
+        assert_eq!(logs(c('t')), Some(Action::Timestamps));
+        assert_eq!(logs(c('w')), Some(Action::Wrap));
+        assert_eq!(logs(c('x')), None);
+        assert_eq!(text(c('f')), None);
     }
 }

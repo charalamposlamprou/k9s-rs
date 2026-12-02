@@ -74,3 +74,15 @@ pub fn ghost() -> Style {
 pub fn filter() -> Style {
     Style::new().fg(ACCENT)
 }
+
+pub fn yaml_key() -> Style {
+    Style::new().fg(ACCENT)
+}
+
+pub fn match_other() -> Style {
+    Style::new().fg(Color::Black).bg(WARN)
+}
+
+pub fn match_current() -> Style {
+    Style::new().fg(Color::Black).bg(ACCENT).add_modifier(Modifier::BOLD)
+}
