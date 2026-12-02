@@ -35,11 +35,12 @@ install-path = "CARGO_HOME"
 # Whether to install an updater program
 install-updater = false
 
-# dist 0.30.0 defaults macOS builds to macos-13, an image GitHub has retired.
-# macos-14 is Apple Silicon and cross-builds x86_64-apple-darwin natively.
+# dist 0.30.0 defaults macOS builds to macos-13, and GitHub has retired both
+# macos-13 and macos-14. macos-15 is Apple Silicon and cross-builds
+# x86_64-apple-darwin natively.
 [dist.github-custom-runners]
-aarch64-apple-darwin = "macos-14"
-x86_64-apple-darwin = "macos-14"
+aarch64-apple-darwin = "macos-15"
+x86_64-apple-darwin = "macos-15"
 
 # The Homebrew job commits Formula/k9s-rs.rb to this repo, so it needs to push.
 [dist.github-custom-job-permissions]
