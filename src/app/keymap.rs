@@ -1,40 +1,94 @@
-//! Keys to actions. Pure, so every binding is unit-tested.
+//! Keys to actions. Pure, so every binding is unit-tested. Text entry
+//! (the `:` prompt) is handled by the prompt itself, not here.
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
     Quit,
+    Command,
+    Back,
+    Up,
+    Down,
+    PageUp,
+    PageDown,
+    Top,
+    Bottom,
 }
 
-/// Bindings that work in every view.
+fn plain(key: &KeyEvent) -> bool {
+    key.modifiers.difference(KeyModifiers::SHIFT).is_empty()
+}
+
+/// Bindings that work everywhere, even while typing.
 pub fn global(key: KeyEvent) -> Option<Action> {
-    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     match key.code {
-        KeyCode::Char('c') if ctrl => Some(Action::Quit),
-        KeyCode::Char('q') if key.modifiers.difference(KeyModifiers::SHIFT).is_empty() => Some(Action::Quit),
+        KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => Some(Action::Quit),
         _ => None,
     }
+}
+
+/// Bindings in a resource table.
+pub fn table(key: KeyEvent) -> Option<Action> {
+    if let Some(a) = global(key) {
+        return Some(a);
+    }
+    let ctrl = key.modifiers == KeyModifiers::CONTROL;
+    let action = match key.code {
+        KeyCode::Char('q') if plain(&key) => Action::Quit,
+        KeyCode::Char(':') if plain(&key) => Action::Command,
+        KeyCode::Esc => Action::Back,
+        KeyCode::Up => Action::Up,
+        KeyCode::Char('k') if plain(&key) => Action::Up,
+        KeyCode::Down => Action::Down,
+        KeyCode::Char('j') if plain(&key) => Action::Down,
+        KeyCode::PageUp => Action::PageUp,
+        KeyCode::Char('b') if ctrl => Action::PageUp,
+        KeyCode::PageDown => Action::PageDown,
+        KeyCode::Char('f') if ctrl => Action::PageDown,
+        KeyCode::Home => Action::Top,
+        KeyCode::Char('g') if plain(&key) => Action::Top,
+        KeyCode::End => Action::Bottom,
+        KeyCode::Char('G') if plain(&key) => Action::Bottom,
+        _ => return None,
+    };
+    Some(action)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn k(code: KeyCode, mods: KeyModifiers) -> KeyEvent {
-        KeyEvent::new(code, mods)
+    fn k(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn ctrl(c: char) -> KeyEvent {
+        KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL)
     }
 
     #[test]
     fn quit_keys() {
-        assert_eq!(global(k(KeyCode::Char('q'), KeyModifiers::NONE)), Some(Action::Quit));
-        assert_eq!(global(k(KeyCode::Char('c'), KeyModifiers::CONTROL)), Some(Action::Quit));
+        assert_eq!(table(k(KeyCode::Char('q'))), Some(Action::Quit));
+        assert_eq!(table(ctrl('c')), Some(Action::Quit));
+        assert_eq!(global(ctrl('c')), Some(Action::Quit));
+        assert_eq!(global(k(KeyCode::Char('q'))), None, "q types a q in the prompt");
     }
 
     #[test]
-    fn modified_q_and_plain_c_do_nothing() {
-        assert_eq!(global(k(KeyCode::Char('q'), KeyModifiers::CONTROL)), None);
-        assert_eq!(global(k(KeyCode::Char('q'), KeyModifiers::ALT)), None);
-        assert_eq!(global(k(KeyCode::Char('c'), KeyModifiers::NONE)), None);
+    fn modified_keys_are_not_plain_ones() {
+        assert_eq!(table(ctrl('q')), None);
+        assert_eq!(table(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::ALT)), None);
+        assert_eq!(table(k(KeyCode::Char('c'))), None);
+    }
+
+    #[test]
+    fn navigation() {
+        assert_eq!(table(k(KeyCode::Char('j'))), Some(Action::Down));
+        assert_eq!(table(k(KeyCode::Up)), Some(Action::Up));
+        assert_eq!(table(ctrl('f')), Some(Action::PageDown));
+        assert_eq!(table(KeyEvent::new(KeyCode::Char('G'), KeyModifiers::SHIFT)), Some(Action::Bottom));
+        assert_eq!(table(k(KeyCode::Char(':'))), Some(Action::Command));
+        assert_eq!(table(k(KeyCode::Esc)), Some(Action::Back));
     }
 }

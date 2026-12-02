@@ -4,6 +4,7 @@
 //! input, ticks and effect results all arrive on one channel. Each turn it
 //! drains whatever is queued, so a burst of events costs one redraw.
 
+use std::collections::HashMap;
 use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -20,9 +21,9 @@ use tokio::runtime::Runtime;
 use tokio::sync::mpsc::{self, UnboundedSender};
 use tokio::task::JoinHandle;
 
-use crate::app::{App, AppEvent, Effect};
-use crate::cluster::Cluster;
-use crate::ui;
+use crate::app::{App, AppEvent, Effect, ViewId};
+use crate::cluster::{Cluster, cache};
+use crate::{feed, ui};
 
 const TICK: Duration = Duration::from_secs(1);
 
@@ -76,7 +77,7 @@ async fn event_loop(term: &mut Term, cluster: Arc<dyn Cluster>, mut app: App) ->
     let (tx, mut rx) = mpsc::unbounded_channel();
     let input = spawn_input(tx.clone());
     let ticker = spawn_ticker(tx.clone());
-    let exec = Executor { cluster, tx };
+    let mut exec = Executor { cluster, tx, watches: HashMap::new() };
     // Test hook for the terminal-restore check in scripts/: panic once the
     // first frame is on screen.
     let panic_after_draw = std::env::var_os("K9SRS_TEST_PANIC").is_some();
@@ -87,7 +88,7 @@ async fn event_loop(term: &mut Term, cluster: Arc<dyn Cluster>, mut app: App) ->
     let mut res = Ok(());
     loop {
         if app.take_dirty() {
-            if let Err(e) = term.draw(|f| ui::draw(f, &app)) {
+            if let Err(e) = term.draw(|f| ui::draw(f, &mut app)) {
                 res = Err(e.into());
                 break;
             }
@@ -110,6 +111,7 @@ async fn event_loop(term: &mut Term, cluster: Arc<dyn Cluster>, mut app: App) ->
     }
     input.abort();
     ticker.abort();
+    exec.stop_all();
     res
 }
 
@@ -149,10 +151,11 @@ fn spawn_ticker(tx: UnboundedSender<AppEvent>) -> JoinHandle<()> {
 struct Executor {
     cluster: Arc<dyn Cluster>,
     tx: UnboundedSender<AppEvent>,
+    watches: HashMap<ViewId, JoinHandle<()>>,
 }
 
 impl Executor {
-    fn run(&self, effect: Effect) {
+    fn run(&mut self, effect: Effect) {
         let (cluster, tx) = (self.cluster.clone(), self.tx.clone());
         match effect {
             Effect::FetchServerVersion => {
@@ -164,6 +167,52 @@ impl Executor {
                     let _ = tx.send(AppEvent::ServerVersion(res));
                 });
             }
+            Effect::Discover => {
+                tokio::spawn(async move {
+                    let path = cache::discovery_path(&cluster.info().context);
+                    let cached = path.as_ref().and_then(cache::load);
+                    let had_cache = cached.is_some();
+                    if let Some(kinds) = cached {
+                        let _ = tx.send(AppEvent::Discovered { kinds, fresh: false });
+                    }
+                    let started = std::time::Instant::now();
+                    match cluster.discover().await {
+                        Ok(kinds) => {
+                            tracing::info!(kinds = kinds.len(), took = ?started.elapsed(), "discovery");
+                            if let Some(path) = &path {
+                                cache::save(path, &kinds);
+                            }
+                            let _ = tx.send(AppEvent::Discovered { kinds, fresh: true });
+                        }
+                        Err(e) => {
+                            tracing::warn!("discovery: {e}");
+                            // With a cache, completion still works; say nothing.
+                            if !had_cache {
+                                let _ = tx.send(AppEvent::DiscoveryFailed(e.to_string()));
+                            }
+                        }
+                    }
+                });
+            }
+            Effect::Watch { view, kind, params, columns } => {
+                tracing::debug!(view, kind = %kind.full_name(), ?params, "watch");
+                let events = cluster.watch(&kind, &params);
+                let handle = tokio::spawn(feed::run(view, events, columns, tx));
+                if let Some(old) = self.watches.insert(view, handle) {
+                    old.abort();
+                }
+            }
+            Effect::Unwatch(view) => {
+                if let Some(h) = self.watches.remove(&view) {
+                    h.abort();
+                }
+            }
+        }
+    }
+
+    fn stop_all(&mut self) {
+        for (_, h) in self.watches.drain() {
+            h.abort();
         }
     }
 }

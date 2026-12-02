@@ -4,10 +4,16 @@ use std::path::PathBuf;
 
 use anyhow::{Context as _, Result, anyhow};
 use async_trait::async_trait;
-use kube::Client;
+use futures::stream::BoxStream;
+use futures::{StreamExt, future};
 use kube::config::{Config, KubeConfigOptions, Kubeconfig};
+use kube::core::DynamicObject;
+use kube::core::discovery::v2::APIGroupDiscovery;
+use kube::runtime::{WatchStreamExt, watcher};
+use kube::{Api, Client};
 
-use super::{Cluster, ClusterError, ClusterInfo};
+use super::{Cluster, ClusterError, ClusterInfo, WatchEvent, WatchParams, error_chain};
+use crate::model::registry::ResourceKind;
 
 #[derive(Debug, Clone, Default)]
 pub struct ConnectOpts {
@@ -75,6 +81,110 @@ impl Cluster for KubeCluster {
     async fn server_version(&self) -> Result<String, ClusterError> {
         Ok(self.client.apiserver_version().await?.git_version)
     }
+
+    async fn discover(&self) -> Result<Vec<ResourceKind>, ClusterError> {
+        // Aggregated discovery (k8s >= 1.30) is two requests for everything.
+        let aggregated =
+            future::try_join(self.client.list_core_api_versions_aggregated(), self.client.list_api_groups_aggregated())
+                .await;
+        match aggregated {
+            Ok((core, groups)) => Ok(from_aggregated(core.items.iter().chain(&groups.items))),
+            Err(e) => {
+                tracing::info!("aggregated discovery unavailable, asking each group: {}", error_chain(&e));
+                self.discover_per_group().await
+            }
+        }
+    }
+
+    fn watch(&self, kind: &ResourceKind, params: &WatchParams) -> BoxStream<'static, WatchEvent> {
+        let ar = kind.api_resource();
+        let api: Api<DynamicObject> = match (&params.namespace, kind.namespaced) {
+            (Some(ns), true) => Api::namespaced_with(self.client.clone(), ns, &ar),
+            _ => Api::all_with(self.client.clone(), &ar),
+        };
+        let mut config = watcher::Config::default().page_size(500);
+        if let Some(selector) = &params.label_selector {
+            config = config.labels(selector);
+        }
+        watcher(api, config)
+            .default_backoff()
+            .map(|event| match event {
+                Ok(watcher::Event::Init) => WatchEvent::Init,
+                Ok(watcher::Event::InitApply(o)) => WatchEvent::InitApply(o),
+                Ok(watcher::Event::InitDone) => WatchEvent::InitDone,
+                Ok(watcher::Event::Apply(o)) => WatchEvent::Apply(o),
+                Ok(watcher::Event::Delete(o)) => WatchEvent::Delete(o),
+                Err(e) => WatchEvent::Error(error_chain(&e)),
+            })
+            .boxed()
+    }
+}
+
+impl KubeCluster {
+    /// Discovery for servers without the aggregated endpoint: one request
+    /// per group, all at once.
+    async fn discover_per_group(&self) -> Result<Vec<ResourceKind>, ClusterError> {
+        let client = &self.client;
+        let mut lists = vec![("v1".to_owned(), client.list_core_api_resources("v1").await?)];
+        let groups = client.list_api_groups().await?;
+        let versions = groups.groups.iter().filter_map(|g| g.preferred_version.as_ref().or(g.versions.first()));
+        let fetched = future::join_all(versions.map(|gv| async move {
+            (gv.group_version.clone(), client.list_api_group_resources(&gv.group_version).await)
+        }))
+        .await;
+        for (gv, res) in fetched {
+            match res {
+                Ok(list) => lists.push((gv, list)),
+                // One broken aggregated API (a common sight with
+                // metrics-server down) shouldn't hide everything else.
+                Err(e) => tracing::warn!("discovery of {gv} failed: {}", error_chain(&e)),
+            }
+        }
+        let mut kinds = Vec::new();
+        for (gv, list) in lists {
+            let (group, version) = gv.rsplit_once('/').unwrap_or(("", &gv));
+            for r in list.resources.into_iter().filter(|r| !r.name.contains('/')) {
+                kinds.push(ResourceKind {
+                    group: group.to_owned(),
+                    version: version.to_owned(),
+                    singular: if r.singular_name.is_empty() { r.kind.to_lowercase() } else { r.singular_name },
+                    kind: r.kind,
+                    plural: r.name,
+                    short_names: r.short_names.unwrap_or_default(),
+                    namespaced: r.namespaced,
+                    verbs: r.verbs,
+                });
+            }
+        }
+        Ok(kinds)
+    }
+}
+
+/// Each group's preferred (first) version's resources.
+fn from_aggregated<'a>(groups: impl Iterator<Item = &'a APIGroupDiscovery>) -> Vec<ResourceKind> {
+    let mut kinds = Vec::new();
+    for g in groups {
+        let group = g.metadata.as_ref().and_then(|m| m.name.clone()).unwrap_or_default();
+        let Some(v) = g.versions.first() else { continue };
+        let Some(version) = v.version.clone() else { continue };
+        for r in &v.resources {
+            let (Some(plural), Some(kind)) = (&r.resource, r.response_kind.as_ref().and_then(|k| k.kind.clone()))
+            else {
+                continue;
+            };
+            kinds.push(ResourceKind {
+                group: group.clone(),
+                version: version.clone(),
+                singular: r.singular_resource.clone().unwrap_or_else(|| kind.to_lowercase()),
+                kind,
+                plural: plural.clone(),
+                short_names: r.short_names.clone(),
+                namespaced: r.scope.as_deref() == Some("Namespaced"),
+                verbs: r.verbs.clone(),
+            });
+        }
+    }
+    kinds
 }
 
 #[cfg(test)]

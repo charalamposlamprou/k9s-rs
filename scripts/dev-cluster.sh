@@ -57,7 +57,45 @@ seed() {
   done
   "${k[@]}" -n shop create deployment web --image=nginx:1.27-alpine --replicas=3 --dry-run=client -o yaml | "${k[@]}" apply -f - >/dev/null
   "${k[@]}" -n shop create deployment api --image=busybox:1.36 --replicas=2 --dry-run=client -o yaml -- sh -c 'i=0; while true; do echo "api tick $i"; i=$((i+1)); sleep 2; done' | "${k[@]}" apply -f - >/dev/null
-  echo "dev-cluster: seeded namespaces shop, infra"
+  # A CRD with printer columns and a short name, and a few instances.
+  "${k[@]}" apply -f - >/dev/null <<'YAML'
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: crontabs.stable.example.com
+spec:
+  group: stable.example.com
+  scope: Namespaced
+  names: {plural: crontabs, singular: crontab, kind: CronTab, shortNames: [ct]}
+  versions:
+    - name: v1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          properties:
+            spec:
+              type: object
+              properties:
+                cronSpec: {type: string}
+                image: {type: string}
+                replicas: {type: integer}
+      additionalPrinterColumns:
+        - {name: Spec, type: string, jsonPath: .spec.cronSpec}
+        - {name: Replicas, type: integer, jsonPath: .spec.replicas}
+        - {name: Age, type: date, jsonPath: .metadata.creationTimestamp}
+YAML
+  "${k[@]}" wait --for condition=established crd/crontabs.stable.example.com --timeout=30s >/dev/null
+  for i in 1 2 3; do
+    "${k[@]}" apply -f - >/dev/null <<YAML
+apiVersion: stable.example.com/v1
+kind: CronTab
+metadata: {name: nightly-$i, namespace: shop}
+spec: {cronSpec: "0 $i * * *", image: busybox, replicas: $i}
+YAML
+  done
+  echo "dev-cluster: seeded namespaces shop, infra, and crontabs.stable.example.com"
 }
 
 down() {
