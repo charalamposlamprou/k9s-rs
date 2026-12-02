@@ -16,8 +16,8 @@ clean-room rewrite: no k9s code, config formats or visuals are copied.
 | 1 | Scaffold: terminal lifecycle, CLI, logging, header, CI | done | #2 |
 | 2 | Discovery, `:` command mode, live generic table | done | #3 |
 | 3 | Per-kind columns, sort, filter, namespaces, 5k-pod performance | done | #4 |
-| 4 | Read actions: YAML, describe, logs, drill-down, `:ctx` | in review | #5 |
-| 5 | Write actions: delete, edit, scale, restart, shell, `--readonly` → **MVP** | not started | |
+| 4 | Read actions: YAML, describe, logs, drill-down, `:ctx` | done | #5 |
+| 5 | Write actions: delete, edit, scale, restart, shell, `--readonly` → **MVP** | in review | #6 |
 | 6 | Release pipeline (cargo-dist, Homebrew, tag-on-merge) | not started | |
 | 7+ | Post-MVP (see [After the MVP](#after-the-mvp)) | not started | |
 
@@ -272,6 +272,14 @@ with the current view's keys.
   refuses to touch a cluster it didn't create, like kseal's e2e script. `seed` creates
   namespaces, Deployments, a CrashLoop pod, a Job, a multi-container pod, a Secret, a
   ConfigMap and a CRD with a few instances. `seed --scale 5000` adds the Pending pods.
+- Notes from M5: terminal input is read on a thread that polls every 50 ms and can be stopped and
+  joined. crossterm's async `EventStream` can't be stopped cleanly: its reader waits for one more
+  key after it's dropped, which would steal the first key typed into the editor or shell. The
+  shell pumps stdin through its own stoppable thread (libc `poll`), forwards SIGWINCH as resizes,
+  and runs `bash` if the image has it, else `sh`. Resuming rebuilds the ratatui `Terminal`
+  instead of calling `Terminal::clear`, which asks the terminal for the cursor position (DSR)
+  and fails on terminals that don't answer. Read-only is enforced twice: the app refuses the
+  keys, and `KubeCluster` refuses every write (`ClusterError::ReadOnly`).
 - Notes from M4: a second cluster for `:ctx` is `K9SRS_DEV_CLUSTER=k9srs-b scripts/dev-cluster.sh up`
   (same `.dev/kubeconfig`). A context switch starts over in that context's namespace. Secret
   YAML also masks `kubectl.kubernetes.io/last-applied-configuration`, which holds the values.

@@ -3,6 +3,11 @@
 //! The loop owns the terminal and the [`App`], and never awaits the network:
 //! input, ticks and effect results all arrive on one channel. Each turn it
 //! drains whatever is queued, so a burst of events costs one redraw.
+//!
+//! Editing and shells take the terminal over: the loop stops reading input,
+//! leaves the TUI, runs them, and comes back with a full redraw.
+
+mod suspend;
 
 use std::collections::HashMap;
 use std::io;
@@ -11,7 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::Result;
-use crossterm::event::EventStream;
+use crossterm::event;
 use crossterm::terminal::{self, EnterAlternateScreen, LeaveAlternateScreen};
 use crossterm::{cursor, execute};
 use futures::StreamExt;
@@ -63,6 +68,16 @@ fn leave_tui() -> io::Result<()> {
     r
 }
 
+/// Back from the editor or a shell: a fresh `Terminal` has an empty back
+/// buffer, so the next frame redraws everything. (`Terminal::clear` would
+/// ask the terminal where its cursor is, which not every terminal answers.)
+fn resume(term: &mut Term) -> io::Result<()> {
+    enter_tui()?;
+    execute!(io::stdout(), terminal::Clear(terminal::ClearType::All))?;
+    *term = Terminal::new(CrosstermBackend::new(io::stdout()))?;
+    Ok(())
+}
+
 /// Restores the terminal however [`run`] is left: return, `?` or unwind.
 struct TuiGuard;
 
@@ -89,9 +104,9 @@ pub fn run(rt: &Runtime, cluster: Arc<dyn Cluster>, connector: Connector, app: A
 
 async fn event_loop(term: &mut Term, cluster: Arc<dyn Cluster>, connector: Connector, mut app: App) -> Result<()> {
     let (tx, mut rx) = mpsc::unbounded_channel();
-    let input = spawn_input(tx.clone());
+    let mut input = Some(InputThread::start(tx.clone()));
     let ticker = spawn_ticker(tx.clone());
-    let mut exec = Executor { cluster, connector, switched: Arc::default(), tx, tasks: HashMap::new() };
+    let mut exec = Executor { cluster, connector, switched: Arc::default(), tx: tx.clone(), tasks: HashMap::new() };
     // Test hook for the terminal-restore check in scripts/: panic once the
     // first frame is on screen.
     let panic_after_draw = std::env::var_os("K9SRS_TEST_PANIC").is_some();
@@ -111,37 +126,88 @@ async fn event_loop(term: &mut Term, cluster: Arc<dyn Cluster>, connector: Conne
             }
         }
         let Some(event) = rx.recv().await else { break };
-        exec.handle(&mut app, event);
+        let mut takeovers = exec.handle(&mut app, event);
         while let Ok(event) = rx.try_recv() {
-            exec.handle(&mut app, event);
+            takeovers.extend(exec.handle(&mut app, event));
+        }
+        for effect in takeovers {
+            // Stop reading keys first, so none meant for the editor or the
+            // shell is taken by the TUI.
+            if let Some(i) = input.take() {
+                i.stop();
+            }
+            let _ = leave_tui();
+            let cluster = exec.cluster.clone();
+            let res = match effect {
+                Effect::Edit(target) => suspend::edit(&*cluster, &target).await,
+                Effect::Shell(target) => suspend::shell(&*cluster, &target).await,
+                _ => unreachable!("only takeovers"),
+            };
+            if let Err(e) = &res {
+                tracing::warn!("{e}");
+            }
+            if let Err(e) = resume(term) {
+                tracing::error!("restoring the TUI: {e}");
+                return Err(e.into());
+            }
+            input = Some(InputThread::start(tx.clone()));
+            for effect in exec.handle(&mut app, AppEvent::Resumed(res)) {
+                tracing::warn!("ignoring {effect:?} on resume");
+            }
         }
         if app.should_quit() {
             break;
         }
     }
-    input.abort();
+    if let Some(i) = input.take() {
+        i.stop();
+    }
     ticker.abort();
     exec.stop_all();
     res
 }
 
-fn spawn_input(tx: UnboundedSender<AppEvent>) -> JoinHandle<()> {
-    tokio::spawn(async move {
-        let mut events = EventStream::new();
-        while let Some(event) = events.next().await {
-            match event {
-                Ok(event) => {
-                    if tx.send(AppEvent::Input(event)).is_err() {
+/// Reads terminal input on a thread, polling so it can be stopped between
+/// keys. (crossterm's async EventStream can't be: its reader keeps waiting
+/// for one more key after it's dropped.)
+struct InputThread {
+    stop: Arc<AtomicBool>,
+    handle: std::thread::JoinHandle<()>,
+}
+
+impl InputThread {
+    fn start(tx: UnboundedSender<AppEvent>) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
+        let handle = std::thread::spawn(move || {
+            while !flag.load(Ordering::SeqCst) {
+                match event::poll(Duration::from_millis(50)) {
+                    Ok(false) => {}
+                    Ok(true) => match event::read() {
+                        Ok(ev) => {
+                            if tx.send(AppEvent::Input(ev)).is_err() {
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            tracing::error!("reading terminal input: {e}");
+                            break;
+                        }
+                    },
+                    Err(e) => {
+                        tracing::error!("polling terminal input: {e}");
                         break;
                     }
                 }
-                Err(e) => {
-                    tracing::error!("reading terminal input: {e}");
-                    break;
-                }
             }
-        }
-    })
+        });
+        Self { stop, handle }
+    }
+
+    fn stop(self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = self.handle.join();
+    }
 }
 
 fn spawn_ticker(tx: UnboundedSender<AppEvent>) -> JoinHandle<()> {
@@ -239,16 +305,24 @@ struct Executor {
 }
 
 impl Executor {
-    fn handle(&mut self, app: &mut App, event: AppEvent) {
+    /// Updates the app and runs its effects, except the ones that take the
+    /// terminal over, which are returned for the loop to run.
+    fn handle(&mut self, app: &mut App, event: AppEvent) -> Vec<Effect> {
         if matches!(event, AppEvent::ContextSwitched { .. }) {
             self.stop_all();
             if let Some(cluster) = self.switched.lock().expect("not poisoned").take() {
                 self.cluster = cluster;
             }
         }
+        let mut takeovers = Vec::new();
         for effect in app.update(event) {
-            self.run(effect);
+            if effect.takes_terminal() {
+                takeovers.push(effect);
+            } else {
+                self.run(effect);
+            }
         }
+        takeovers
     }
 
     fn run(&mut self, effect: Effect) {
@@ -334,6 +408,16 @@ impl Executor {
                 let handle = tokio::spawn(stream_logs(view, lines, tx));
                 self.track(view, handle);
             }
+            Effect::Delete(target) => self.change(format!("deleted {}", target.label()), async move {
+                cluster.delete(&target.kind, target.namespace.as_deref(), &target.name).await
+            }),
+            Effect::Scale(target, n) => self.change(format!("scaled {} to {n}", target.label()), async move {
+                cluster.scale(&target.kind, target.namespace.as_deref().unwrap_or_default(), &target.name, n).await
+            }),
+            Effect::Restart(target) => self.change(format!("restarting {}", target.label()), async move {
+                cluster.restart(&target.kind, target.namespace.as_deref().unwrap_or_default(), &target.name).await
+            }),
+            Effect::Edit(_) | Effect::Shell(_) => unreachable!("run by the event loop"),
             Effect::SwitchContext(name) => {
                 let (connector, switched) = (self.connector.clone(), self.switched.clone());
                 tokio::spawn(async move {
@@ -350,6 +434,27 @@ impl Executor {
                 });
             }
         }
+    }
+
+    /// Runs a change to the cluster and reports how it went.
+    fn change<F>(&self, done: String, fut: F)
+    where
+        F: std::future::Future<Output = Result<(), crate::cluster::ClusterError>> + Send + 'static,
+    {
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let res = match tokio::time::timeout(REQUEST_TIMEOUT, fut).await {
+                Ok(Ok(())) => Ok(done),
+                Ok(Err(e)) => Err(e.to_string()),
+                Err(_) => Err("timed out".into()),
+            };
+            if let Err(e) = &res {
+                tracing::warn!("{e}");
+            } else {
+                tracing::info!("{}", res.as_ref().unwrap());
+            }
+            let _ = tx.send(AppEvent::Done(res));
+        });
     }
 
     fn track(&mut self, view: ViewId, handle: JoinHandle<()>) {

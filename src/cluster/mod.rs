@@ -26,6 +26,8 @@ pub struct ClusterInfo {
 
 #[derive(Debug, thiserror::Error)]
 pub enum ClusterError {
+    #[error("read-only mode: nothing in the cluster can be changed")]
+    ReadOnly,
     #[error("{}", error_chain(.0))]
     Kube(#[from] ::kube::Error),
     #[error("{0}")]
@@ -115,6 +117,23 @@ pub trait Cluster: Send + Sync + 'static {
     /// Log lines (with RFC 3339 timestamps in front), ending with an error
     /// if the stream fails.
     fn logs(&self, target: &LogTarget, opts: LogOpts) -> BoxStream<'static, Result<String, String>>;
+
+    /// Deletes an object (dependents are deleted in the background).
+    async fn delete(&self, kind: &ResourceKind, namespace: Option<&str>, name: &str) -> Result<(), ClusterError>;
+
+    /// Replaces an object with an edited copy; its resourceVersion makes a
+    /// concurrent change fail instead of being overwritten.
+    async fn replace(&self, kind: &ResourceKind, obj: DynamicObject) -> Result<(), ClusterError>;
+
+    /// Sets replicas through the scale subresource.
+    async fn scale(&self, kind: &ResourceKind, namespace: &str, name: &str, replicas: i32) -> Result<(), ClusterError>;
+
+    /// Rolls a workload's pods, as `kubectl rollout restart` does.
+    async fn restart(&self, kind: &ResourceKind, namespace: &str, name: &str) -> Result<(), ClusterError>;
+
+    /// An interactive shell in a container, with a terminal of `size`
+    /// (columns, rows).
+    async fn shell(&self, target: &LogTarget, size: (u16, u16)) -> Result<::kube::api::AttachedProcess, ClusterError>;
 
     /// The printer columns of `kind`'s CRD at its version; `None` if it
     /// isn't a CRD.

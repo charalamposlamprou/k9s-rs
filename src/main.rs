@@ -21,15 +21,16 @@ fn main() -> Result<()> {
     }
 
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
-    let opts = ConnectOpts { kubeconfig: args.kubeconfig.clone(), context: args.context.clone() };
+    let opts =
+        ConnectOpts { kubeconfig: args.kubeconfig.clone(), context: args.context.clone(), readonly: args.readonly };
     let cluster = rt.block_on(KubeCluster::connect(opts)).context("loading kubeconfig")?;
     let namespace = args.namespace.clone().unwrap_or_else(|| cluster.info().namespace.clone());
     let mut app = App::new(cluster.info().clone(), namespace, args.readonly);
     app.contexts = cluster.contexts();
 
-    let kubeconfig = args.kubeconfig.clone();
+    let (kubeconfig, readonly) = (args.kubeconfig.clone(), args.readonly);
     let connector: tui::Connector = Arc::new(move |context| {
-        let opts = ConnectOpts { kubeconfig: kubeconfig.clone(), context: Some(context) };
+        let opts = ConnectOpts { kubeconfig: kubeconfig.clone(), context: Some(context), readonly };
         Box::pin(async move { Ok(Arc::new(KubeCluster::connect(opts).await?) as Arc<dyn Cluster>) })
     });
     let res = tui::run(&rt, Arc::new(cluster), connector, app);

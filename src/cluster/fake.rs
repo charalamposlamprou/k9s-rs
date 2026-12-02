@@ -24,6 +24,8 @@ pub struct FakeCluster {
     /// Log lines by "namespace/pod/container".
     pub log_lines: HashMap<String, Vec<String>>,
     pub events: Vec<Event>,
+    /// Every change asked of it, e.g. "delete pods shop/web-1".
+    pub changes: Mutex<Vec<String>>,
     /// By plural.
     objects: Mutex<HashMap<String, Vec<DynamicObject>>>,
     live: broadcast::Sender<(String, WatchEvent)>,
@@ -38,6 +40,7 @@ impl FakeCluster {
             printer_columns: HashMap::new(),
             log_lines: HashMap::new(),
             events: Vec::new(),
+            changes: Mutex::default(),
             objects: Mutex::default(),
             live: broadcast::channel(1024).0,
         }
@@ -52,6 +55,10 @@ impl FakeCluster {
             namespace: "default".into(),
             server: "https://127.0.0.1:6443/".into(),
         }
+    }
+
+    fn change(&self, what: String) {
+        self.changes.lock().unwrap().push(what);
     }
 
     /// The two contexts `contexts()` returns.
@@ -126,6 +133,30 @@ impl Cluster for FakeCluster {
         let key = format!("{}/{}/{}", target.namespace, target.pod, target.container.as_deref().unwrap_or(""));
         let lines = self.log_lines.get(&key).cloned().unwrap_or_default();
         stream::iter(lines.into_iter().map(Ok)).boxed()
+    }
+
+    async fn delete(&self, kind: &ResourceKind, namespace: Option<&str>, name: &str) -> Result<(), ClusterError> {
+        self.change(format!("delete {} {}/{name}", kind.plural, namespace.unwrap_or("")));
+        Ok(())
+    }
+
+    async fn replace(&self, kind: &ResourceKind, obj: DynamicObject) -> Result<(), ClusterError> {
+        self.change(format!("replace {} {}", kind.plural, obj.metadata.name.unwrap_or_default()));
+        Ok(())
+    }
+
+    async fn scale(&self, kind: &ResourceKind, namespace: &str, name: &str, replicas: i32) -> Result<(), ClusterError> {
+        self.change(format!("scale {} {namespace}/{name} {replicas}", kind.plural));
+        Ok(())
+    }
+
+    async fn restart(&self, kind: &ResourceKind, namespace: &str, name: &str) -> Result<(), ClusterError> {
+        self.change(format!("restart {} {namespace}/{name}", kind.plural));
+        Ok(())
+    }
+
+    async fn shell(&self, _target: &LogTarget, _size: (u16, u16)) -> Result<kube::api::AttachedProcess, ClusterError> {
+        Err(ClusterError::Other("the fake cluster has no shell".into()))
     }
 
     async fn printer_columns(&self, kind: &ResourceKind) -> Result<Option<Vec<PrinterColumn>>, ClusterError> {

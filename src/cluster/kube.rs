@@ -7,7 +7,9 @@ use async_trait::async_trait;
 use futures::stream::{self, BoxStream};
 use futures::{AsyncBufReadExt, StreamExt, TryStreamExt, future};
 use k8s_openapi::api::core::v1::{Event, Pod};
-use kube::api::{ListParams, LogParams};
+use kube::api::{
+    AttachParams, AttachedProcess, DeleteParams, ListParams, LogParams, Patch, PatchParams, PostParams, TerminalSize,
+};
 use kube::config::{Config, KubeConfigOptions, Kubeconfig};
 use kube::core::DynamicObject;
 use kube::core::discovery::v2::APIGroupDiscovery;
@@ -23,13 +25,21 @@ use k8s_openapi::apiextensions_apiserver::pkg::apis::apiextensions::v1::CustomRe
 pub struct ConnectOpts {
     pub kubeconfig: Option<PathBuf>,
     pub context: Option<String>,
+    /// Refuse every change, whatever the UI asks for.
+    pub readonly: bool,
 }
 
 pub struct KubeCluster {
     info: ClusterInfo,
     contexts: Vec<ClusterInfo>,
     client: Client,
+    readonly: bool,
 }
+
+/// What `kubectl rollout restart` sets on a pod template.
+const RESTARTED_AT: &str = "kubectl.kubernetes.io/restartedAt";
+/// bash if the image has it, else sh.
+const SHELL: &str = "command -v bash >/dev/null 2>&1 && exec bash || exec sh";
 
 impl KubeCluster {
     /// Builds a client for a kubeconfig context. Nothing is sent to the API
@@ -59,7 +69,7 @@ impl KubeCluster {
         let config = Config::from_custom_kubeconfig(kubeconfig, &options).await?;
         let info = ClusterInfo { server: config.cluster_url.to_string(), ..info };
         let client = Client::try_from(config)?;
-        Ok(Self { info, contexts, client })
+        Ok(Self { info, contexts, client, readonly: opts.readonly })
     }
 
     pub fn client(&self) -> &Client {
@@ -143,6 +153,54 @@ impl Cluster for KubeCluster {
             .boxed()
     }
 
+    async fn delete(&self, kind: &ResourceKind, namespace: Option<&str>, name: &str) -> Result<(), ClusterError> {
+        self.writable()?;
+        self.dynamic_api(kind, namespace).delete(name, &DeleteParams::background()).await?;
+        Ok(())
+    }
+
+    async fn replace(&self, kind: &ResourceKind, obj: DynamicObject) -> Result<(), ClusterError> {
+        self.writable()?;
+        let name = obj.metadata.name.clone().ok_or_else(|| ClusterError::Other("the object has no name".into()))?;
+        let api = self.dynamic_api(kind, obj.metadata.namespace.as_deref());
+        api.replace(&name, &PostParams::default(), &obj).await?;
+        Ok(())
+    }
+
+    async fn scale(&self, kind: &ResourceKind, namespace: &str, name: &str, replicas: i32) -> Result<(), ClusterError> {
+        self.writable()?;
+        let patch = serde_json::json!({ "spec": { "replicas": replicas } });
+        self.dynamic_api(kind, Some(namespace))
+            .patch_scale(name, &PatchParams::default(), &Patch::Merge(&patch))
+            .await?;
+        Ok(())
+    }
+
+    async fn restart(&self, kind: &ResourceKind, namespace: &str, name: &str) -> Result<(), ClusterError> {
+        self.writable()?;
+        let now = k8s_openapi::jiff::Timestamp::now().to_string();
+        let patch = serde_json::json!({
+            "spec": { "template": { "metadata": { "annotations": { RESTARTED_AT: now } } } }
+        });
+        self.dynamic_api(kind, Some(namespace)).patch(name, &PatchParams::default(), &Patch::Merge(&patch)).await?;
+        Ok(())
+    }
+
+    async fn shell(&self, target: &LogTarget, size: (u16, u16)) -> Result<AttachedProcess, ClusterError> {
+        self.writable()?;
+        let api: Api<Pod> = Api::namespaced(self.client.clone(), &target.namespace);
+        let mut ap = AttachParams::interactive_tty();
+        if let Some(c) = &target.container {
+            ap = ap.container(c);
+        }
+        let mut proc = api.exec(&target.pod, ["sh", "-c", SHELL], &ap).await?;
+        if let Some(mut tx) = proc.terminal_size() {
+            use futures::SinkExt;
+            let _ = tx.send(TerminalSize { width: size.0, height: size.1 }).await;
+        }
+        Ok(proc)
+    }
+
     async fn discover(&self) -> Result<Vec<ResourceKind>, ClusterError> {
         // Aggregated discovery (k8s >= 1.30) is two requests for everything.
         let aggregated =
@@ -199,6 +257,10 @@ impl Cluster for KubeCluster {
 }
 
 impl KubeCluster {
+    fn writable(&self) -> Result<(), ClusterError> {
+        if self.readonly { Err(ClusterError::ReadOnly) } else { Ok(()) }
+    }
+
     fn dynamic_api(&self, kind: &ResourceKind, namespace: Option<&str>) -> Api<DynamicObject> {
         let ar = kind.api_resource();
         match (namespace, kind.namespaced) {
@@ -335,8 +397,15 @@ users:
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("kubeconfig");
         std::fs::write(&path, KUBECONFIG).unwrap();
-        let c = KubeCluster::connect(ConnectOpts { kubeconfig: Some(path), context: Some("b".into()) }).await.unwrap();
+        let opts = ConnectOpts { kubeconfig: Some(path), context: Some("b".into()), readonly: true };
+        let c = KubeCluster::connect(opts).await.unwrap();
         assert_eq!(c.info().server, "https://b.example:6443/");
+        assert_eq!(c.contexts().len(), 2);
+        // Read-only refuses before anything is sent (the server isn't there).
+        let cm = crate::model::registry::Registry::builtin().lookup("cm").unwrap().clone();
+        assert!(matches!(c.delete(&cm, Some("shop"), "x").await, Err(ClusterError::ReadOnly)));
+        assert!(matches!(c.scale(&cm, "shop", "x", 1).await, Err(ClusterError::ReadOnly)));
+        assert!(matches!(c.restart(&cm, "shop", "x").await, Err(ClusterError::ReadOnly)));
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

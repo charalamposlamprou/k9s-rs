@@ -6,12 +6,13 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear, Paragraph, Wrap};
 
 use super::theme;
-use crate::app::overlay::{Confirm, Overlay, Picker};
+use crate::app::overlay::{Confirm, Input, Overlay, Picker};
 
 pub fn draw(frame: &mut Frame, overlay: &Overlay, help: &[(&str, &str)]) {
     match overlay {
         Overlay::Confirm(c) => confirm(frame, c),
         Overlay::Pick(p) => picker(frame, p),
+        Overlay::Input(i) => input(frame, i),
         Overlay::Help => help_box(frame, help),
     }
 }
@@ -77,4 +78,22 @@ fn help_box(frame: &mut Frame, help: &[(&str, &str)]) {
         .map(|(k, d)| Line::from(vec![Span::styled(format!(" {k:>key_w$}  "), theme::key()), Span::raw(*d)]))
         .collect();
     frame.render_widget(Paragraph::new(lines).block(boxed("keys (esc to close)", false)), area);
+}
+
+fn input(frame: &mut Frame, i: &Input) {
+    let width = i.title.chars().count().max(30) as u16 + 6;
+    let area = centered(frame.area(), width, 5);
+    frame.render_widget(Clear, area);
+    let lines = vec![
+        Line::from(vec![
+            Span::styled(format!("{}: ", i.label), theme::label()),
+            Span::styled(i.input.as_str(), theme::value()),
+        ]),
+        Line::styled("enter to continue, esc to cancel", theme::label()),
+    ];
+    let block = boxed(&i.title, false);
+    let inner = block.inner(area);
+    frame.render_widget(Paragraph::new(lines).block(block), area);
+    let x = inner.x + i.label.chars().count() as u16 + 2 + i.input.chars().count() as u16;
+    frame.set_cursor_position((x.min(inner.right().saturating_sub(1)), inner.y));
 }
