@@ -16,14 +16,14 @@ fn main() -> Result<()> {
     let log = logging::init(args.log_file.as_deref(), &args.log_level)?;
     tracing::info!(version = env!("CARGO_PKG_VERSION"), log = %log.path.display(), "starting");
 
-    if !io::stdout().is_terminal() || !io::stdin().is_terminal() {
-        bail!("k9s-rs needs an interactive terminal");
-    }
-
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     let opts =
         ConnectOpts { kubeconfig: args.kubeconfig.clone(), context: args.context.clone(), readonly: args.readonly };
     let cluster = rt.block_on(KubeCluster::connect(opts)).context("loading kubeconfig")?;
+    // After the kubeconfig, so its problems are reported even without one.
+    if !io::stdout().is_terminal() || !io::stdin().is_terminal() {
+        bail!("k9s-rs needs an interactive terminal");
+    }
     let namespace = args.namespace.clone().unwrap_or_else(|| cluster.info().namespace.clone());
     let mut app = App::new(cluster.info().clone(), namespace, args.readonly);
     app.contexts = cluster.contexts();
