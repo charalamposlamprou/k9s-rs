@@ -42,16 +42,18 @@ pub async fn run(
     columns: Arc<ColumnSet>,
     tx: UnboundedSender<AppEvent>,
 ) {
-    let mut rows: HashMap<String, RowRef> = HashMap::new();
+    // By object (uid); most objects make one row, a pod's containers several.
+    let mut rows: HashMap<String, Vec<RowRef>> = HashMap::new();
     // Rows of a (re)list in progress; they replace `rows` on InitDone.
-    let mut relist: Option<HashMap<String, RowRef>> = None;
+    let mut relist: Option<HashMap<String, Vec<RowRef>>> = None;
     let mut ready = false;
     // Set by the first change after a snapshot; everything that arrives
     // until then goes out together.
     let mut deadline: Option<Instant> = None;
 
-    let send = |rows: &HashMap<String, RowRef>| {
-        let snapshot: Vec<RowRef> = rows.values().cloned().collect();
+    let project = |obj: &DynamicObject| columns.rows(obj).into_iter().map(Arc::new).collect::<Vec<RowRef>>();
+    let send = |rows: &HashMap<String, Vec<RowRef>>| {
+        let snapshot: Vec<RowRef> = rows.values().flatten().cloned().collect();
         tx.send(AppEvent::Rows { view, rows: snapshot }).is_ok()
     };
 
@@ -64,8 +66,7 @@ pub async fn run(
                 match event {
                     WatchEvent::Init => relist = Some(HashMap::new()),
                     WatchEvent::InitApply(obj) => {
-                        let row = Arc::new(columns.project(&obj));
-                        relist.get_or_insert_with(HashMap::new).insert(row.key.clone(), row);
+                        relist.get_or_insert_with(HashMap::new).insert(key(&obj), project(&obj));
                     }
                     WatchEvent::InitDone => {
                         rows = relist.take().unwrap_or_default();
@@ -77,8 +78,7 @@ pub async fn run(
                         }
                     }
                     WatchEvent::Apply(obj) => {
-                        let row = Arc::new(columns.project(&obj));
-                        rows.insert(row.key.clone(), row);
+                        rows.insert(key(&obj), project(&obj));
                         changed(&mut deadline, ready);
                     }
                     WatchEvent::Delete(obj) => {

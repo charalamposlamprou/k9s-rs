@@ -10,5 +10,6 @@ pub mod cluster;
 pub mod feed;
 pub mod logging;
 pub mod model;
+pub mod render;
 pub mod tui;
 pub mod ui;

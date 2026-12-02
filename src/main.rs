@@ -24,9 +24,15 @@ fn main() -> Result<()> {
     let opts = ConnectOpts { kubeconfig: args.kubeconfig.clone(), context: args.context.clone() };
     let cluster = rt.block_on(KubeCluster::connect(opts)).context("loading kubeconfig")?;
     let namespace = args.namespace.clone().unwrap_or_else(|| cluster.info().namespace.clone());
-    let app = App::new(cluster.info().clone(), namespace, args.readonly);
+    let mut app = App::new(cluster.info().clone(), namespace, args.readonly);
+    app.contexts = cluster.contexts();
 
-    let res = tui::run(&rt, Arc::new(cluster), app);
+    let kubeconfig = args.kubeconfig.clone();
+    let connector: tui::Connector = Arc::new(move |context| {
+        let opts = ConnectOpts { kubeconfig: kubeconfig.clone(), context: Some(context) };
+        Box::pin(async move { Ok(Arc::new(KubeCluster::connect(opts).await?) as Arc<dyn Cluster>) })
+    });
+    let res = tui::run(&rt, Arc::new(cluster), connector, app);
     // Don't wait on a hung API request on the way out.
     rt.shutdown_timeout(Duration::from_millis(200));
     tracing::info!("exiting");

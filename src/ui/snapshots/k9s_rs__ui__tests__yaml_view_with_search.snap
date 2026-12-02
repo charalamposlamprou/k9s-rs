@@ -1,0 +1,14 @@
+---
+source: src/ui/tests.rs
+expression: render(&mut app)
+---
+" k9s-rs  ctx kind-dev │ cluster kind-dev │ user kind-dev │ k8s … │ ns shop                   vX.Y.Z "
+"╭ yaml shop/web-1 </node> 1/1 ─────────────────────────────────────────────────────────────────────╮"
+"│metadata:                                                                                         │"
+"│  name: web-1                                                                                     │"
+"│  namespace: shop                                                                                 │"
+"│spec:                                                                                             │"
+"│  nodeName: node-a                                                                                │"
+"╰──────────────────────────────────────────────────────────────────────────────────────────────────╯"
+" pods(shop) › yaml shop/web-1                                                                       "
+" <:> command  </> search  <n/N> next/prev  <w> wrap  <esc> clear search  <?> help  <q> quit         "

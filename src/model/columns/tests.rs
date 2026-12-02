@@ -200,3 +200,52 @@ fn printer_columns_without_age_get_one() {
     }]);
     assert_eq!(cols.columns.last().unwrap().name, "AGE");
 }
+
+#[test]
+fn workloads_and_services_carry_their_pod_selector() {
+    let r = row(
+        "deploy",
+        json!({
+            "apiVersion": "apps/v1", "kind": "Deployment", "metadata": {"name": "web"},
+            "spec": {"selector": {"matchLabels": {"app": "web"},
+                                  "matchExpressions": [{"key": "tier", "operator": "In", "values": ["a", "b"]}]},
+                     "template": {}}
+        }),
+    );
+    assert_eq!(r.selector.as_deref(), Some("app=web,tier in (a,b)"));
+    let r = row(
+        "svc",
+        json!({
+            "apiVersion": "v1", "kind": "Service", "metadata": {"name": "web"}, "spec": {"selector": {"app": "web"}}
+        }),
+    );
+    assert_eq!(r.selector.as_deref(), Some("app=web"));
+    let r = row("cm", json!({"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "c"}}));
+    assert_eq!(r.selector, None);
+}
+
+#[test]
+fn pods_list_their_containers_and_container_rows() {
+    let pod = json!({
+        "apiVersion": "v1", "kind": "Pod", "metadata": {"name": "duo", "namespace": "shop", "uid": "u"},
+        "spec": {"initContainers": [{"name": "setup", "image": "busybox"}],
+                 "containers": [{"name": "main", "image": "app:1"}, {"name": "sidecar", "image": "envoy"}]},
+        "status": {"phase": "Running",
+            "initContainerStatuses": [{"name": "setup", "ready": true, "restartCount": 0, "image": "x", "imageID": "",
+                                       "state": {"terminated": {"exitCode": 0, "reason": "Completed"}}}],
+            "containerStatuses": [
+                {"name": "main", "ready": true, "restartCount": 2, "image": "x", "imageID": "",
+                 "state": {"running": {"startedAt": "2026-01-01T00:00:00Z"}}},
+                {"name": "sidecar", "ready": false, "restartCount": 0, "image": "x", "imageID": "",
+                 "state": {"waiting": {"reason": "CrashLoopBackOff"}}}]}
+    });
+    let r = row("po", pod.clone());
+    assert_eq!(&*r.containers, &["setup".to_string(), "main".into(), "sidecar".into()]);
+
+    let rows = ColumnSet::containers().rows(&object(pod));
+    let view: Vec<(&str, Vec<&str>, Health)> = rows.iter().map(|r| (r.name.as_str(), cells(r), r.health)).collect();
+    assert_eq!(view[0], ("setup", vec!["init", "busybox", "true", "Completed", "0", ""], Health::Done));
+    assert_eq!(view[1], ("main", vec!["main", "app:1", "true", "Running", "2", "1767225600"], Health::Ok));
+    assert_eq!(view[2].2, Health::Error);
+    assert_eq!(rows[1].key, "u/main");
+}

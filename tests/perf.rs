@@ -64,7 +64,7 @@ fn five_thousand_pods() {
     app.update(AppEvent::Input(Event::Key(KeyEvent::new(KeyCode::Char('0'), KeyModifiers::NONE))));
     let id = match app.top() {
         Some(View::Table(t)) => t.id,
-        None => unreachable!(),
+        _ => unreachable!(),
     };
     time("apply a 5k-row snapshot (UI thread)", Duration::from_millis(30), || {
         app.update(AppEvent::Rows { view: id, rows: rows.clone() })
@@ -93,7 +93,7 @@ fn five_thousand_pods() {
     assert!(app.prompt.is_none());
     let shown = match app.top() {
         Some(View::Table(t)) => t.model.len(),
-        None => unreachable!(),
+        _ => unreachable!(),
     };
     assert_eq!(shown, 1000, "app-01000..app-01999");
 

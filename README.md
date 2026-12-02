@@ -35,7 +35,12 @@ Logs never go to the terminal.
 
 | Key | |
 |---|---|
-| `:` | command: a resource (`:po`, `:deploy kube-system`, `:svc all`, any CRD by name or short name), or `:q`. `tab` completes |
+| `:` | command: a resource (`:po`, `:deploy kube-system`, `:svc all`, any CRD by name or short name), `:ctx [name]`, or `:q`. `tab` completes |
+| `enter` | open: a workload's or service's pods, a namespace's pods, a pod's containers, a container's logs, a CRD's objects, a context |
+| `y` / `d` | YAML / describe (with events). `/` searches, `n`/`N` jump between matches, `w` wraps |
+| `x` | in a Secret's YAML: reveal the decoded values (asks first); again to mask |
+| `l` / `p` | logs / previous logs of a pod (asks which container) or container. In logs: `f` follow, `t` timestamps, `w` wrap, `/` filter |
+| `?` | every key of the current view |
 | `/` | filter rows as you type: a case-insensitive regex over name, namespace and columns; `/!x` inverts |
 | `0`…`9` | namespace: `0` all, `1`–`9` the ones shown in the hint bar |
 | `N` `A` `S` `P` (shift) | sort by name, age, status, namespace; again to reverse |
@@ -45,8 +50,11 @@ Logs never go to the terminal.
 
 Tables update live (Kubernetes watches, no polling) and show the columns
 `kubectl get` does; CRDs show their printer columns. Rows are colored by
-health: amber for progressing, red for failing, grey for finished. Secrets
-show only their type and key count. Tables stay fast with 5,000+ pods. Discovery is cached in
+health: amber for progressing, red for failing, grey for finished.
+
+Secrets are never shown decoded unless you ask: tables show their type and
+key count, YAML masks every value (and kubectl's last-applied copy of them),
+describe shows sizes, and `x` decodes only after a confirmation. Tables stay fast with 5,000+ pods. Discovery is cached in
 `$XDG_CACHE_HOME/k9s-rs/<context>/`, so CRDs complete from the first keypress.
 
 ## Development

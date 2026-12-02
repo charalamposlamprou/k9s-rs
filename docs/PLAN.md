@@ -15,8 +15,8 @@ clean-room rewrite: no k9s code, config formats or visuals are copied.
 | 0 | Plan + scaffold | done | #1 |
 | 1 | Scaffold: terminal lifecycle, CLI, logging, header, CI | done | #2 |
 | 2 | Discovery, `:` command mode, live generic table | done | #3 |
-| 3 | Per-kind columns, sort, filter, namespaces, 5k-pod performance | in review | #4 |
-| 4 | Read actions: YAML, describe, logs, drill-down, `:ctx` | not started | |
+| 3 | Per-kind columns, sort, filter, namespaces, 5k-pod performance | done | #4 |
+| 4 | Read actions: YAML, describe, logs, drill-down, `:ctx` | in review | #5 |
 | 5 | Write actions: delete, edit, scale, restart, shell, `--readonly` → **MVP** | not started | |
 | 6 | Release pipeline (cargo-dist, Homebrew, tag-on-merge) | not started | |
 | 7+ | Post-MVP (see [After the MVP](#after-the-mvp)) | not started | |
@@ -272,6 +272,11 @@ with the current view's keys.
   refuses to touch a cluster it didn't create, like kseal's e2e script. `seed` creates
   namespaces, Deployments, a CrashLoop pod, a Job, a multi-container pod, a Secret, a
   ConfigMap and a CRD with a few instances. `seed --scale 5000` adds the Pending pods.
+- Notes from M4: a second cluster for `:ctx` is `K9SRS_DEV_CLUSTER=k9srs-b scripts/dev-cluster.sh up`
+  (same `.dev/kubeconfig`). A context switch starts over in that context's namespace. Secret
+  YAML also masks `kubectl.kubernetes.io/last-applied-configuration`, which holds the values.
+  The containers view watches its one pod with a field selector and projects a row per
+  container (the feed keeps rows per object).
 - Notes from M3 (5,017 pods on kind, release build): `0` → full all-namespaces table in ~300 ms;
   filter keystrokes ~0.2 ms over 5k rows; a 200x60 frame 0.17 ms (`tests/perf.rs`, run with
   `cargo test --release --test perf -- --ignored --nocapture`). When a table is too wide:

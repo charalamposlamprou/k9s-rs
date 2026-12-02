@@ -57,7 +57,7 @@ fn pods(app: &mut App, pods: &[(&str, &str, i64)]) {
         .collect();
     let id = match app.top() {
         Some(View::Table(t)) => t.id,
-        None => panic!(),
+        _ => panic!(),
     };
     app.update(AppEvent::Rows { view: id, rows });
 }
@@ -125,7 +125,7 @@ fn loading_and_watch_error() {
     assert!(loading.contains("pods(shop)[…]"), "{loading}");
     let id = match app.top() {
         Some(View::Table(t)) => t.id,
-        None => panic!(),
+        _ => panic!(),
     };
     app.update(AppEvent::WatchError { view: id, error: "pods is forbidden".into() });
     assert!(render(&mut app).contains("pods is forbidden"));
@@ -172,4 +172,57 @@ fn narrow_terminal_shrinks_other_columns_before_name() {
     assert!(screen.contains("pending-869d7449dc-2abcd") && screen.contains("pending-869d7449dc-2wxyz"), "{screen}");
     assert!(screen.contains("AGE"), "AGE still fits: {screen}");
     assert!(screen.contains("STATUS") && !screen.contains("NODE"), "optional columns go first: {screen}");
+}
+
+fn press(app: &mut App, code: KeyCode) -> Vec<crate::app::Effect> {
+    app.update(AppEvent::Input(Event::Key(KeyEvent::new(code, KeyModifiers::NONE))))
+}
+
+#[test]
+fn yaml_view_with_search() {
+    let mut app = app("shop", false);
+    pods(&mut app, &[("shop", "web-1", 45)]);
+    let effects = press(&mut app, KeyCode::Char('y'));
+    let crate::app::Effect::Fetch { view, .. } = effects[0] else { panic!() };
+    let yaml = "apiVersion: v1\nkind: Pod\nmetadata:\n  name: web-1\n  namespace: shop\nspec:\n  nodeName: node-a\n";
+    app.update(AppEvent::Text { view, text: Ok(yaml.into()) });
+    keys(&mut app, "/node\n");
+    insta::assert_snapshot!(render(&mut app));
+}
+
+#[test]
+fn logs_follow_the_newest_lines() {
+    let mut app = app("shop", false);
+    pods(&mut app, &[("shop", "web-1", 45)]);
+    let effects = press(&mut app, KeyCode::Char('l'));
+    let crate::app::Effect::Logs { view, .. } = effects[0] else { panic!("{effects:?}") };
+    let lines = (0..50).map(|i| format!("2026-01-01T00:00:{:02}.000000000Z line {i}", i % 60)).collect();
+    app.update(AppEvent::LogLines { view, lines });
+    let screen = render(&mut app);
+    assert!(screen.contains("line 49") && !screen.contains("line 40 "), "{screen}");
+    assert!(!screen.contains("2026-01-01T"), "timestamps hidden by default: {screen}");
+    keys(&mut app, "t");
+    assert!(render(&mut app).contains("2026-01-01T00:00:49"));
+    app.update(AppEvent::LogEnded { view, error: None });
+    insta::assert_snapshot!(render(&mut app));
+}
+
+#[test]
+fn confirm_dialog_starts_on_cancel() {
+    let mut app = app("shop", false);
+    keys(&mut app, ":secret\n");
+    pods(&mut app, &[("shop", "db", 45)]);
+    keys(&mut app, "yx");
+    insta::assert_snapshot!(render_at(&mut app, 100, 14));
+}
+
+#[test]
+fn help_lists_the_views_keys() {
+    let mut app = app("shop", false);
+    keys(&mut app, "?");
+    let screen = render_at(&mut app, 120, 24);
+    assert!(
+        screen.contains("keys (esc to close)") && screen.contains("describe") && screen.contains("sort by name"),
+        "{screen}"
+    );
 }

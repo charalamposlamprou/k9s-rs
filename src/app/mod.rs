@@ -4,28 +4,36 @@
 
 pub mod command;
 pub mod keymap;
+pub mod overlay;
 pub mod prompt;
+pub mod views;
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
-use crate::cluster::{ClusterInfo, WatchParams};
+use crate::cluster::{ClusterInfo, LogOpts, LogTarget, WatchParams};
 use crate::model::age;
 use crate::model::columns::{ColKind, ColumnSet};
+use crate::model::filter::Filter;
 use crate::model::registry::{Registry, ResourceKind};
-use crate::model::row::RowRef;
+use crate::model::row::{Row, RowRef};
 use crate::model::table::{SortKey, TableModel};
 use command::{Command, NsArg};
 use keymap::Action;
+use overlay::{Confirm, Overlay, Pending, PickFor, Picker};
 use prompt::{Prompt, PromptKind};
+pub use views::{LogView, ObjectRef, TableMode, TableView, TextKind, TextView, View};
 
 pub type ViewId = u64;
 
 const FLASH_FOR: Duration = Duration::from_secs(5);
 /// Namespaces reachable with 1-9.
 const MAX_FAVORITES: usize = 9;
+/// Log lines asked for when a log view opens.
+const LOG_TAIL: i64 = 200;
 
 /// Everything the UI loop reacts to.
 #[derive(Debug)]
@@ -53,6 +61,24 @@ pub enum AppEvent {
         view: ViewId,
         error: String,
     },
+    /// YAML or describe output.
+    Text {
+        view: ViewId,
+        text: Result<String, String>,
+    },
+    LogLines {
+        view: ViewId,
+        lines: Vec<String>,
+    },
+    LogEnded {
+        view: ViewId,
+        error: Option<String>,
+    },
+    ContextSwitched {
+        info: ClusterInfo,
+        contexts: Vec<ClusterInfo>,
+    },
+    ContextFailed(String),
 }
 
 /// Work the app asks the runtime to do off the UI thread.
@@ -60,8 +86,25 @@ pub enum AppEvent {
 pub enum Effect {
     FetchServerVersion,
     Discover,
-    Watch { view: ViewId, kind: Box<ResourceKind>, params: WatchParams, columns: Arc<ColumnSet> },
+    Watch {
+        view: ViewId,
+        kind: Box<ResourceKind>,
+        params: WatchParams,
+        columns: Arc<ColumnSet>,
+    },
+    /// Stops whatever runs for the view: a watch or a log stream.
     Unwatch(ViewId),
+    Fetch {
+        view: ViewId,
+        target: Box<ObjectRef>,
+        what: TextKind,
+    },
+    Logs {
+        view: ViewId,
+        target: LogTarget,
+        opts: LogOpts,
+    },
+    SwitchContext(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,35 +112,6 @@ pub enum ServerVersion {
     Loading,
     Known(String),
     Failed(String),
-}
-
-pub struct TableView {
-    pub id: ViewId,
-    pub kind: ResourceKind,
-    /// `None` is all namespaces; always `None` for cluster-scoped kinds.
-    pub namespace: Option<String>,
-    pub model: TableModel,
-    /// The watch's last error, cleared by the next snapshot.
-    pub error: Option<String>,
-}
-
-impl TableView {
-    /// "pods(shop)", "pods(all)", "nodes".
-    pub fn title(&self) -> String {
-        match (&self.namespace, self.kind.namespaced) {
-            (_, false) => self.kind.plural.clone(),
-            (Some(ns), true) => format!("{}({ns})", self.kind.plural),
-            (None, true) => format!("{}(all)", self.kind.plural),
-        }
-    }
-
-    pub fn shows_namespace(&self) -> bool {
-        self.kind.namespaced && self.namespace.is_none()
-    }
-}
-
-pub enum View {
-    Table(TableView),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -109,6 +123,8 @@ pub struct Flash {
 
 pub struct App {
     pub info: ClusterInfo,
+    /// The kubeconfig's contexts, for `:ctx`.
+    pub contexts: Vec<ClusterInfo>,
     /// The namespace new views open in; `None` is all namespaces.
     pub namespace: Option<String>,
     pub readonly: bool,
@@ -116,6 +132,7 @@ pub struct App {
     pub registry: Registry,
     pub views: Vec<View>,
     pub prompt: Option<Prompt>,
+    pub overlay: Option<Overlay>,
     pub flash: Option<Flash>,
     /// Unix seconds, refreshed every tick; ages are drawn against it.
     pub now: i64,
@@ -132,12 +149,14 @@ impl App {
     pub fn new(info: ClusterInfo, namespace: String, readonly: bool) -> Self {
         let mut app = Self {
             info,
+            contexts: Vec::new(),
             namespace: Some(namespace.clone()),
             readonly,
             server_version: ServerVersion::Loading,
             registry: Registry::builtin(),
             views: Vec::new(),
             prompt: None,
+            overlay: None,
             flash: None,
             now: age::now(),
             page: 20,
@@ -181,10 +200,17 @@ impl App {
         match event {
             AppEvent::Input(Event::Key(key)) if key.kind != KeyEventKind::Release => {
                 self.dirty = true;
+                if keymap::global(key) == Some(Action::Quit) {
+                    self.quit = true;
+                    return Vec::new();
+                }
+                if self.overlay.is_some() {
+                    return self.overlay_key(key);
+                }
                 if self.prompt.is_some() {
                     return self.prompt_key(key);
                 }
-                return self.table_key(key);
+                return self.view_key(key);
             }
             AppEvent::Input(Event::Resize(..)) => self.dirty = true,
             AppEvent::Input(_) => {}
@@ -205,7 +231,9 @@ impl App {
             }
             AppEvent::Discovered { kinds, .. } => {
                 self.registry = Registry::new(kinds);
-                if let Some(p) = &mut self.prompt {
+                if let Some(p) = &mut self.prompt
+                    && p.kind == PromptKind::Command
+                {
                     let input = std::mem::take(&mut p.input);
                     *p = Prompt::new(&self.registry);
                     input.chars().for_each(|c| p.push(c, &self.registry));
@@ -234,6 +262,38 @@ impl App {
                     self.dirty = true;
                 }
             }
+            AppEvent::Text { view, text } => {
+                if let Some(View::Text(t)) = self.views.iter_mut().find(|v| v.id() == view) {
+                    t.loading = false;
+                    match text {
+                        Ok(s) => {
+                            t.lines = s.lines().map(str::to_owned).collect();
+                            t.error = None;
+                            let raw = t.search.as_ref().map(|s| s.raw.clone());
+                            if let Some(raw) = raw {
+                                t.set_search(&raw);
+                            }
+                            t.scroll(0);
+                        }
+                        Err(e) => t.error = Some(e),
+                    }
+                    self.dirty = true;
+                }
+            }
+            AppEvent::LogLines { view, lines } => {
+                if let Some(View::Logs(l)) = self.views.iter_mut().find(|v| v.id() == view) {
+                    l.push(lines);
+                    self.dirty = true;
+                }
+            }
+            AppEvent::LogEnded { view, error } => {
+                if let Some(View::Logs(l)) = self.views.iter_mut().find(|v| v.id() == view) {
+                    l.ended = Some(error);
+                    self.dirty = true;
+                }
+            }
+            AppEvent::ContextSwitched { info, contexts } => return self.context_switched(info, contexts),
+            AppEvent::ContextFailed(e) => self.flash_error(format!("switching context: {e}")),
         }
         Vec::new()
     }
@@ -257,6 +317,12 @@ impl App {
         self.dirty = true;
     }
 
+    fn next_id(&mut self) -> ViewId {
+        let id = self.next_view;
+        self.next_view += 1;
+        id
+    }
+
     fn table_by_id(&mut self, id: ViewId) -> Option<&mut TableView> {
         self.views.iter_mut().find_map(|v| match v {
             View::Table(t) if t.id == id => Some(t),
@@ -267,17 +333,38 @@ impl App {
     fn top_table(&mut self) -> Option<&mut TableView> {
         match self.views.last_mut() {
             Some(View::Table(t)) => Some(t),
-            None => None,
+            _ => None,
         }
     }
 
-    fn table_key(&mut self, key: KeyEvent) -> Vec<Effect> {
-        let Some(action) = keymap::table(key) else { return Vec::new() };
-        let page = self.page.max(1) as isize;
-        let model = self.top_table().map(|t| &mut t.model);
+    // ---- keys -------------------------------------------------------------
+
+    fn view_key(&mut self, key: KeyEvent) -> Vec<Effect> {
+        let action = match self.top() {
+            Some(View::Table(_)) | None => keymap::table(key),
+            Some(View::Text(_)) => keymap::text(key),
+            Some(View::Logs(_)) => keymap::logs(key),
+        };
+        let Some(action) = action else { return Vec::new() };
         match action {
             Action::Quit => self.quit = true,
             Action::Command => self.prompt = Some(Prompt::new(&self.registry)),
+            Action::Help => self.overlay = Some(Overlay::Help),
+            _ => {
+                return match self.top() {
+                    Some(View::Table(_)) | None => self.table_action(action),
+                    Some(View::Text(_)) => self.text_action(action),
+                    Some(View::Logs(_)) => self.logs_action(action),
+                };
+            }
+        }
+        Vec::new()
+    }
+
+    fn table_action(&mut self, action: Action) -> Vec<Effect> {
+        let page = self.page.max(1) as isize;
+        let model = self.top_table().map(|t| &mut t.model);
+        match action {
             Action::Back => {
                 if let Some(m) = model.filter(|m| m.filter().is_some()) {
                     m.set_filter("");
@@ -285,6 +372,12 @@ impl App {
                     return self.back();
                 }
             }
+            Action::Up => model.into_iter().for_each(|m| m.move_by(-1)),
+            Action::Down => model.into_iter().for_each(|m| m.move_by(1)),
+            Action::PageUp => model.into_iter().for_each(|m| m.move_by(-page)),
+            Action::PageDown => model.into_iter().for_each(|m| m.move_by(page)),
+            Action::Top => model.into_iter().for_each(|m| m.move_to(0)),
+            Action::Bottom => model.into_iter().for_each(TableModel::move_to_end),
             Action::Filter => {
                 let current = model.and_then(|m| m.filter()).map(|f| f.raw.clone()).unwrap_or_default();
                 self.prompt = Some(Prompt::filter(&current));
@@ -301,7 +394,7 @@ impl App {
                         // The creation-time AGE column, else the first time column.
                         m.column("AGE").or_else(|| m.columns.columns.iter().position(|c| c.kind == ColKind::Age))
                     } else {
-                        m.column("STATUS")
+                        m.column("STATUS").or_else(|| m.column("STATE"))
                     };
                     match col {
                         Some(c) => m.sort_by(SortKey::Column(c)),
@@ -310,21 +403,175 @@ impl App {
                 }
             }
             Action::Namespace(n) => return self.switch_namespace(n),
-            Action::Up => model.into_iter().for_each(|m| m.move_by(-1)),
-            Action::Down => model.into_iter().for_each(|m| m.move_by(1)),
-            Action::PageUp => model.into_iter().for_each(|m| m.move_by(-page)),
-            Action::PageDown => model.into_iter().for_each(|m| m.move_by(page)),
-            Action::Top => model.into_iter().for_each(|m| m.move_to(0)),
-            Action::Bottom => model.into_iter().for_each(TableModel::move_to_end),
+            Action::Enter => return self.enter(),
+            Action::Yaml => return self.open_text(TextKind::Yaml { reveal: false }),
+            Action::Describe => return self.open_text(TextKind::Describe),
+            Action::Logs => return self.logs_for_selection(false),
+            Action::PreviousLogs => return self.logs_for_selection(true),
+            _ => {}
         }
         Vec::new()
     }
 
-    fn prompt_key(&mut self, key: KeyEvent) -> Vec<Effect> {
-        if keymap::global(key) == Some(Action::Quit) {
-            self.quit = true;
-            return Vec::new();
+    fn text_action(&mut self, action: Action) -> Vec<Effect> {
+        let Some(View::Text(t)) = self.views.last_mut() else { return Vec::new() };
+        let page = t.height.max(1) as isize;
+        match action {
+            Action::Back => {
+                if t.search.is_some() {
+                    t.search = None;
+                } else {
+                    return self.back();
+                }
+            }
+            Action::Up => t.scroll(-1),
+            Action::Down => t.scroll(1),
+            Action::PageUp => t.scroll(-page),
+            Action::PageDown => t.scroll(page),
+            Action::Top => t.top = 0,
+            Action::Bottom => t.scroll(isize::MAX / 2),
+            Action::Wrap => t.wrap = !t.wrap,
+            Action::Next => t.jump(1),
+            Action::Prev => t.jump(-1),
+            Action::Filter => {
+                let current = t.search.as_ref().map(|s| s.raw.clone()).unwrap_or_default();
+                self.prompt = Some(Prompt::filter(&current));
+            }
+            Action::Reveal => {
+                let is_secret = t.target.kind.is("", "secrets");
+                match t.what {
+                    TextKind::Yaml { reveal: false } if is_secret => {
+                        let (id, label) = (t.id, t.target.label());
+                        self.overlay = Some(Overlay::Confirm(Confirm {
+                            title: "Reveal secret".into(),
+                            lines: vec![
+                                format!("Show the decoded values of {label}?"),
+                                "They stay on screen until you leave this view.".into(),
+                            ],
+                            yes: "Reveal".into(),
+                            focus_yes: false,
+                            action: Pending::Reveal { view: id },
+                        }));
+                    }
+                    TextKind::Yaml { reveal: true } => {
+                        t.what = TextKind::Yaml { reveal: false };
+                        return vec![self.refetch()];
+                    }
+                    _ => self.flash_info("x reveals a Secret's values in its YAML"),
+                }
+            }
+            _ => {}
         }
+        Vec::new()
+    }
+
+    fn logs_action(&mut self, action: Action) -> Vec<Effect> {
+        let Some(View::Logs(l)) = self.views.last_mut() else { return Vec::new() };
+        let page = l.height.max(1) as isize;
+        let visible = l.lines.iter().filter(|x| l.visible(x)).count();
+        let last_top = visible.saturating_sub(l.height.max(1));
+        let scroll = |l: &mut LogView, delta: isize| {
+            let from = if l.follow { last_top } else { l.top };
+            l.top = (from as isize + delta).clamp(0, last_top as isize) as usize;
+            // Scrolling to the end resumes following, as a terminal does.
+            l.follow = delta > 0 && l.top == last_top;
+        };
+        match action {
+            Action::Back => {
+                if l.filter.is_some() {
+                    l.filter = None;
+                } else {
+                    return self.back();
+                }
+            }
+            Action::Up => scroll(l, -1),
+            Action::Down => scroll(l, 1),
+            Action::PageUp => scroll(l, -page),
+            Action::PageDown => scroll(l, page),
+            Action::Top => {
+                l.follow = false;
+                l.top = 0;
+            }
+            Action::Bottom => l.follow = true,
+            Action::Follow => {
+                l.follow = !l.follow;
+                if !l.follow {
+                    l.top = last_top;
+                }
+            }
+            Action::Timestamps => l.timestamps = !l.timestamps,
+            Action::Wrap => l.wrap = !l.wrap,
+            Action::Filter => {
+                let current = l.filter.as_ref().map(|f| f.raw.clone()).unwrap_or_default();
+                self.prompt = Some(Prompt::filter(&current));
+            }
+            _ => {}
+        }
+        Vec::new()
+    }
+
+    fn overlay_key(&mut self, key: KeyEvent) -> Vec<Effect> {
+        let Some(overlay) = self.overlay.as_mut() else { return Vec::new() };
+        match overlay {
+            Overlay::Help => {
+                if matches!(key.code, KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q') | KeyCode::Enter) {
+                    self.overlay = None;
+                }
+            }
+            Overlay::Confirm(c) => match key.code {
+                KeyCode::Esc | KeyCode::Char('n') => self.overlay = None,
+                KeyCode::Tab | KeyCode::BackTab | KeyCode::Left | KeyCode::Right | KeyCode::Char('h' | 'l') => {
+                    c.focus_yes = !c.focus_yes;
+                }
+                KeyCode::Enter => {
+                    let Some(Overlay::Confirm(c)) = self.overlay.take() else { return Vec::new() };
+                    if c.focus_yes {
+                        return self.confirmed(c.action);
+                    }
+                }
+                _ => {}
+            },
+            Overlay::Pick(p) => match key.code {
+                KeyCode::Esc => self.overlay = None,
+                KeyCode::Up | KeyCode::Char('k') => p.selected = p.selected.saturating_sub(1),
+                KeyCode::Down | KeyCode::Char('j') => {
+                    p.selected = (p.selected + 1).min(p.items.len().saturating_sub(1))
+                }
+                KeyCode::Enter => {
+                    let Some(Overlay::Pick(p)) = self.overlay.take() else { return Vec::new() };
+                    if let Some(item) = p.items.get(p.selected).cloned() {
+                        return self.picked(p.action, item);
+                    }
+                }
+                _ => {}
+            },
+        }
+        Vec::new()
+    }
+
+    fn confirmed(&mut self, action: Pending) -> Vec<Effect> {
+        match action {
+            Pending::Reveal { view } => {
+                if let Some(View::Text(t)) = self.views.last_mut()
+                    && t.id == view
+                {
+                    t.what = TextKind::Yaml { reveal: true };
+                    return vec![self.refetch()];
+                }
+                Vec::new()
+            }
+        }
+    }
+
+    fn picked(&mut self, action: PickFor, item: String) -> Vec<Effect> {
+        match action {
+            PickFor::Logs { namespace, pod, previous } => {
+                self.open_logs(LogTarget { namespace, pod, container: Some(item) }, previous)
+            }
+        }
+    }
+
+    fn prompt_key(&mut self, key: KeyEvent) -> Vec<Effect> {
         let Some(p) = self.prompt.as_mut() else { return Vec::new() };
         if p.kind == PromptKind::Filter {
             return self.filter_key(key);
@@ -351,7 +598,7 @@ impl App {
         Vec::new()
     }
 
-    /// Typing in `/`: the table follows every keystroke. `esc` drops the
+    /// Typing in `/`: the view follows every keystroke. `esc` drops the
     /// filter, `enter` keeps it.
     fn filter_key(&mut self, key: KeyEvent) -> Vec<Effect> {
         let Some(p) = self.prompt.as_mut() else { return Vec::new() };
@@ -359,11 +606,8 @@ impl App {
         let reg = &self.registry;
         match key.code {
             KeyCode::Esc => {
-                p.clear(reg);
                 self.prompt = None;
-                if let Some(t) = self.top_table() {
-                    t.model.set_filter("");
-                }
+                self.apply_filter("");
                 return Vec::new();
             }
             KeyCode::Enter => {
@@ -381,36 +625,24 @@ impl App {
             _ => return Vec::new(),
         }
         let input = p.input.clone();
-        if let Some(t) = self.top_table() {
-            t.model.set_filter(&input);
-        }
+        self.apply_filter(&input);
         Vec::new()
     }
 
-    /// `0`: all namespaces; `1`-`9`: a remembered one. The table on top is
-    /// reopened in it.
-    fn switch_namespace(&mut self, n: u8) -> Vec<Effect> {
-        let ns = match n {
-            0 => None,
-            n => match self.favorites.get(n as usize - 1) {
-                Some(ns) => Some(ns.clone()),
-                None => return Vec::new(),
-            },
-        };
-        self.namespace = ns;
-        let Some(View::Table(t)) = self.views.last() else { return Vec::new() };
-        if !t.kind.namespaced || t.namespace == self.namespace {
-            return Vec::new();
+    fn apply_filter(&mut self, raw: &str) {
+        match self.views.last_mut() {
+            Some(View::Table(t)) => t.model.set_filter(raw),
+            Some(View::Text(t)) => t.set_search(raw),
+            Some(View::Logs(l)) => {
+                l.filter = Filter::new(raw);
+                l.top = 0;
+                l.follow = true;
+            }
+            None => {}
         }
-        let kind = t.kind.clone();
-        let filter = t.model.filter().map(|f| f.raw.clone());
-        let old = self.views.pop().map(|v| Effect::Unwatch(view_id(&v)));
-        let watch = self.push_table(kind);
-        if let (Some(f), Some(t)) = (filter, self.top_table()) {
-            t.model.set_filter(&f);
-        }
-        old.into_iter().chain([watch]).collect()
     }
+
+    // ---- commands and navigation ------------------------------------------
 
     /// Runs a `:` command line.
     pub fn run(&mut self, input: &str) -> Vec<Effect> {
@@ -420,10 +652,8 @@ impl App {
                 self.quit = true;
                 Vec::new()
             }
-            Ok(Some(Command::Context(_))) => {
-                self.flash_info("switching contexts isn't available yet");
-                Vec::new()
-            }
+            Ok(Some(Command::Context(None))) => self.open_contexts(),
+            Ok(Some(Command::Context(Some(name)))) => self.switch_context(&name),
             Ok(Some(Command::Resource { name, namespace })) => match self.open(&name, namespace) {
                 Ok(effects) => effects,
                 Err(e) => {
@@ -438,6 +668,11 @@ impl App {
         }
     }
 
+    fn stop_all(&mut self) -> Vec<Effect> {
+        self.overlay = None;
+        self.views.drain(..).map(|v| Effect::Unwatch(v.id())).collect()
+    }
+
     /// Replaces the view stack with a table of `name`.
     fn open(&mut self, name: &str, namespace: Option<NsArg>) -> Result<Vec<Effect>, String> {
         let kind = self.registry.lookup(name).cloned().ok_or_else(|| format!("unknown resource {name:?}"))?;
@@ -449,34 +684,303 @@ impl App {
             }
             None => {}
         }
-        let mut effects: Vec<Effect> = self.views.drain(..).map(|v| Effect::Unwatch(view_id(&v))).collect();
-        effects.push(self.push_table(kind));
+        let mut effects = self.stop_all();
+        let ns = self.namespace.clone();
+        effects.push(self.push_table(kind, ns, None, None));
         Ok(effects)
     }
 
-    fn push_table(&mut self, kind: ResourceKind) -> Effect {
-        let id = self.next_view;
-        self.next_view += 1;
-        let namespace = if kind.namespaced { self.namespace.clone() } else { None };
+    /// Pushes a watched table of `kind`.
+    fn push_table(
+        &mut self,
+        kind: ResourceKind,
+        namespace: Option<String>,
+        selector: Option<String>,
+        parent: Option<String>,
+    ) -> Effect {
+        let namespace = if kind.namespaced { namespace } else { None };
         let columns = Arc::new(ColumnSet::for_kind(&kind));
-        let params = WatchParams { namespace: namespace.clone(), label_selector: None };
-        let effect = Effect::Watch { view: id, kind: Box::new(kind.clone()), params, columns: columns.clone() };
-        self.views.push(View::Table(TableView { id, kind, namespace, model: TableModel::new(columns), error: None }));
+        let params =
+            WatchParams { namespace: namespace.clone(), label_selector: selector.clone(), field_selector: None };
+        self.push_watched(kind, TableMode::Resource, params, columns, selector, parent)
+    }
+
+    fn push_watched(
+        &mut self,
+        kind: ResourceKind,
+        mode: TableMode,
+        params: WatchParams,
+        columns: Arc<ColumnSet>,
+        selector: Option<String>,
+        parent: Option<String>,
+    ) -> Effect {
+        let id = self.next_id();
+        let effect =
+            Effect::Watch { view: id, kind: Box::new(kind.clone()), params: params.clone(), columns: columns.clone() };
+        self.views.push(View::Table(TableView {
+            id,
+            kind,
+            mode,
+            namespace: params.namespace,
+            selector,
+            parent,
+            model: TableModel::new(columns),
+            error: None,
+        }));
         effect
     }
 
     fn back(&mut self) -> Vec<Effect> {
         if self.views.len() > 1 {
             let v = self.views.pop().expect("checked");
-            return vec![Effect::Unwatch(view_id(&v))];
+            return vec![Effect::Unwatch(v.id())];
         }
         Vec::new()
     }
-}
 
-fn view_id(v: &View) -> ViewId {
-    match v {
-        View::Table(t) => t.id,
+    /// `0`: all namespaces; `1`-`9`: a remembered one. The table on top is
+    /// reopened in it.
+    fn switch_namespace(&mut self, n: u8) -> Vec<Effect> {
+        let ns = match n {
+            0 => None,
+            n => match self.favorites.get(n as usize - 1) {
+                Some(ns) => Some(ns.clone()),
+                None => return Vec::new(),
+            },
+        };
+        let Some(View::Table(t)) = self.views.last() else { return Vec::new() };
+        if t.mode != TableMode::Resource || t.parent.is_some() {
+            self.flash_info("switch namespaces from a resource list");
+            return Vec::new();
+        }
+        self.namespace = ns;
+        if !t.kind.namespaced || t.namespace == self.namespace {
+            return Vec::new();
+        }
+        let kind = t.kind.clone();
+        let filter = t.model.filter().map(|f| f.raw.clone());
+        let old = self.views.pop().map(|v| Effect::Unwatch(v.id()));
+        let ns = self.namespace.clone();
+        let watch = self.push_table(kind, ns, None, None);
+        if let (Some(f), Some(t)) = (filter, self.top_table()) {
+            t.model.set_filter(&f);
+        }
+        old.into_iter().chain([watch]).collect()
+    }
+
+    fn selected(&self) -> Option<(&TableView, RowRef)> {
+        match self.views.last() {
+            Some(View::Table(t)) => t.model.selected().map(|r| (t, r.clone())),
+            _ => None,
+        }
+    }
+
+    /// `enter`: one level down from the selected row.
+    fn enter(&mut self) -> Vec<Effect> {
+        let Some((t, row)) = self.selected() else { return Vec::new() };
+        let (kind, mode) = (t.kind.clone(), t.mode.clone());
+        match mode {
+            TableMode::Contexts => self.switch_context(&row.name),
+            TableMode::Containers { pod } => self.open_logs(
+                LogTarget { namespace: row.namespace.clone(), pod, container: Some(row.name.clone()) },
+                false,
+            ),
+            TableMode::Resource if kind.is("", "namespaces") => {
+                self.remember_namespace(&row.name);
+                self.namespace = Some(row.name.clone());
+                let pods = self.registry.lookup("pods").cloned().expect("builtin");
+                vec![self.push_table(pods, Some(row.name.clone()), None, None)]
+            }
+            TableMode::Resource if kind.is("apiextensions.k8s.io", "customresourcedefinitions") => {
+                match self.registry.lookup(&row.name).cloned() {
+                    Some(k) => {
+                        let ns = self.namespace.clone();
+                        vec![self.push_table(k, ns, None, None)]
+                    }
+                    None => {
+                        self.flash_error(format!("{} isn't served (yet)", row.name));
+                        Vec::new()
+                    }
+                }
+            }
+            TableMode::Resource if kind.is("", "pods") => self.open_containers(&row),
+            TableMode::Resource if row.selector.is_some() => {
+                let pods = self.registry.lookup("pods").cloned().expect("builtin");
+                let parent = format!("{}/{}", kind.singular, row.name);
+                let ns = (!row.namespace.is_empty()).then(|| row.namespace.clone());
+                vec![self.push_table(pods, ns, row.selector.clone(), Some(parent))]
+            }
+            TableMode::Resource => self.open_text(TextKind::Yaml { reveal: false }),
+        }
+    }
+
+    fn open_containers(&mut self, pod: &Row) -> Vec<Effect> {
+        let kind = self.registry.lookup("pods").cloned().expect("builtin");
+        let params = WatchParams {
+            namespace: Some(pod.namespace.clone()),
+            label_selector: None,
+            field_selector: Some(format!("metadata.name={}", pod.name)),
+        };
+        let mode = TableMode::Containers { pod: pod.name.clone() };
+        vec![self.push_watched(kind, mode, params, Arc::new(ColumnSet::containers()), None, None)]
+    }
+
+    fn open_text(&mut self, what: TextKind) -> Vec<Effect> {
+        let Some((t, row)) = self.selected() else { return Vec::new() };
+        let target = match &t.mode {
+            TableMode::Resource => ObjectRef {
+                kind: t.kind.clone(),
+                namespace: (!row.namespace.is_empty()).then(|| row.namespace.clone()),
+                name: row.name.clone(),
+            },
+            // A container's YAML is its pod's.
+            TableMode::Containers { pod } => {
+                ObjectRef { kind: t.kind.clone(), namespace: Some(row.namespace.clone()), name: pod.clone() }
+            }
+            TableMode::Contexts => return Vec::new(),
+        };
+        let id = self.next_id();
+        self.views.push(View::Text(TextView {
+            id,
+            target: target.clone(),
+            what,
+            lines: Vec::new(),
+            loading: true,
+            error: None,
+            top: 0,
+            height: 20,
+            wrap: false,
+            search: None,
+            reveal_match: false,
+        }));
+        vec![Effect::Fetch { view: id, target: Box::new(target), what }]
+    }
+
+    fn refetch(&mut self) -> Effect {
+        let Some(View::Text(t)) = self.views.last_mut() else { unreachable!("called on a text view") };
+        t.loading = true;
+        Effect::Fetch { view: t.id, target: Box::new(t.target.clone()), what: t.what }
+    }
+
+    fn logs_for_selection(&mut self, previous: bool) -> Vec<Effect> {
+        let Some((t, row)) = self.selected() else { return Vec::new() };
+        match t.mode.clone() {
+            TableMode::Containers { pod } => self.open_logs(
+                LogTarget { namespace: row.namespace.clone(), pod, container: Some(row.name.clone()) },
+                previous,
+            ),
+            TableMode::Resource if t.kind.is("", "pods") => match row.containers.len() {
+                0 | 1 => self.open_logs(
+                    LogTarget {
+                        namespace: row.namespace.clone(),
+                        pod: row.name.clone(),
+                        container: row.containers.first().cloned(),
+                    },
+                    previous,
+                ),
+                _ => {
+                    self.overlay = Some(Overlay::Pick(Picker {
+                        title: format!("Logs of {}: which container?", row.name),
+                        items: row.containers.to_vec(),
+                        selected: 0,
+                        action: PickFor::Logs { namespace: row.namespace.clone(), pod: row.name.clone(), previous },
+                    }));
+                    Vec::new()
+                }
+            },
+            _ => {
+                self.flash_info("logs are for pods and containers");
+                Vec::new()
+            }
+        }
+    }
+
+    fn open_logs(&mut self, target: LogTarget, previous: bool) -> Vec<Effect> {
+        let id = self.next_id();
+        self.views.push(View::Logs(LogView {
+            id,
+            target: target.clone(),
+            previous,
+            lines: VecDeque::new(),
+            follow: true,
+            timestamps: false,
+            wrap: false,
+            filter: None,
+            top: 0,
+            height: 20,
+            ended: None,
+        }));
+        let opts = LogOpts { follow: !previous, tail_lines: Some(LOG_TAIL), previous };
+        vec![Effect::Logs { view: id, target, opts }]
+    }
+
+    fn open_contexts(&mut self) -> Vec<Effect> {
+        let kind = ResourceKind {
+            group: String::new(),
+            version: String::new(),
+            kind: "Context".into(),
+            plural: "contexts".into(),
+            singular: "context".into(),
+            short_names: Vec::new(),
+            namespaced: false,
+            verbs: Vec::new(),
+        };
+        let columns = Arc::new(ColumnSet::fixed(&["CURRENT", "CLUSTER", "USER", "NAMESPACE", "SERVER"]));
+        let rows = self
+            .contexts
+            .iter()
+            .map(|c| {
+                let current = if c.context == self.info.context { "*" } else { "" };
+                Arc::new(Row {
+                    key: c.context.clone(),
+                    name: c.context.clone(),
+                    cells: vec![
+                        current.into(),
+                        c.cluster.clone(),
+                        c.user.clone(),
+                        c.namespace.clone(),
+                        c.server.clone(),
+                    ]
+                    .into(),
+                    ..Row::default()
+                })
+            })
+            .collect();
+        let mut model = TableModel::new(columns);
+        model.set_rows(rows);
+        let id = self.next_id();
+        self.views.push(View::Table(TableView {
+            id,
+            kind,
+            mode: TableMode::Contexts,
+            namespace: None,
+            selector: None,
+            parent: None,
+            model,
+            error: None,
+        }));
+        Vec::new()
+    }
+
+    fn switch_context(&mut self, name: &str) -> Vec<Effect> {
+        if !self.contexts.is_empty() && !self.contexts.iter().any(|c| c.context == name) {
+            self.flash_error(format!("no context named {name:?}"));
+            return Vec::new();
+        }
+        self.flash_info(format!("switching to {name}…"));
+        vec![Effect::SwitchContext(name.to_owned())]
+    }
+
+    /// A new cluster: everything starts over, as at launch.
+    fn context_switched(&mut self, info: ClusterInfo, contexts: Vec<ClusterInfo>) -> Vec<Effect> {
+        let mut effects = self.stop_all();
+        let readonly = self.readonly;
+        let namespace = info.namespace.clone();
+        *self = App::new(info, namespace, readonly);
+        self.contexts = contexts;
+        self.flash_info(format!("switched to {}", self.info.context));
+        effects.extend(self.start());
+        effects
     }
 }
 

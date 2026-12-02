@@ -1,0 +1,90 @@
+//! A log view. Only the lines that fit are laid out; with wrapping on,
+//! lines are measured from the bottom up while following.
+
+use ratatui::buffer::Buffer;
+use ratatui::layout::Rect;
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, BorderType, Paragraph, Widget, Wrap};
+
+use super::theme;
+use crate::app::LogView;
+
+pub fn draw(buf: &mut Buffer, area: Rect, view: &mut LogView) {
+    let flag = |on: bool, name: &'static str| {
+        Span::styled(format!("{name} "), if on { theme::filter() } else { theme::label() })
+    };
+    let mut title = vec![
+        Span::styled(format!(" {} ", view.title()), theme::title()),
+        flag(view.follow, "follow"),
+        flag(view.timestamps, "timestamps"),
+        flag(view.wrap, "wrap"),
+    ];
+    if let Some(f) = &view.filter {
+        title.push(Span::styled(format!("</{}> ", f.raw), theme::filter()));
+    }
+    let block =
+        Block::bordered().border_type(BorderType::Rounded).border_style(theme::border()).title(Line::from(title));
+    let inner = block.inner(area);
+    block.render(area, buf);
+    let height = inner.height as usize;
+    view.height = height;
+    if height == 0 {
+        return;
+    }
+
+    let visible: Vec<&str> = view.lines.iter().filter(|l| view.visible(l)).map(String::as_str).collect();
+    let end_note = view.ended.as_ref().map(|e| match e {
+        Some(err) => (format!("— stream ended: {err} —"), theme::error()),
+        None => ("— end of log —".to_owned(), theme::label()),
+    });
+    let room = height - usize::from(end_note.is_some());
+    let width = inner.width.max(1) as usize;
+    let rows = |l: &str| if view.wrap { l.chars().count().max(1).div_ceil(width) } else { 1 };
+
+    let start = if view.follow {
+        // From the bottom up, as many as fit.
+        let (mut start, mut used) = (visible.len(), 0);
+        while start > 0 && used + rows(text(visible[start - 1], view.timestamps)) <= room {
+            start -= 1;
+            used += rows(text(visible[start], view.timestamps));
+        }
+        view.top = start;
+        start
+    } else {
+        view.top.min(visible.len().saturating_sub(1))
+    };
+
+    if visible.is_empty() && view.ended.is_none() {
+        let what = if view.filter.is_some() { "no line matches the filter" } else { "waiting for logs…" };
+        buf.set_stringn(inner.x, inner.y, what, inner.width as usize, theme::label());
+        return;
+    }
+    let mut lines: Vec<Line> = visible[start..]
+        .iter()
+        .take(room)
+        .map(|l| {
+            if view.timestamps {
+                match l.split_once(' ') {
+                    Some((ts, rest)) if LogView::message(l) == rest => {
+                        Line::from(vec![Span::styled(ts, theme::label()), Span::raw(" "), Span::raw(rest)])
+                    }
+                    _ => Line::raw(*l),
+                }
+            } else {
+                Line::raw(LogView::message(l))
+            }
+        })
+        .collect();
+    if let Some((note, style)) = end_note {
+        lines.push(Line::styled(note, style));
+    }
+    let mut p = Paragraph::new(lines);
+    if view.wrap {
+        p = p.wrap(Wrap { trim: false });
+    }
+    p.render(inner, buf);
+}
+
+fn text(line: &str, timestamps: bool) -> &str {
+    if timestamps { line } else { LogView::message(line) }
+}
