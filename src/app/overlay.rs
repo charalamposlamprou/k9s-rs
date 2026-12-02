@@ -1,12 +1,18 @@
 //! Things drawn over the view: confirmations, pickers, help.
 
 use super::ViewId;
+use super::views::ObjectRef;
 
 /// What happens when a confirmation is accepted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Pending {
     /// Show a Secret's values decoded.
-    Reveal { view: ViewId },
+    Reveal {
+        view: ViewId,
+    },
+    Delete(ObjectRef),
+    Scale(ObjectRef, i32),
+    Restart(ObjectRef),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,6 +30,17 @@ pub struct Confirm {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PickFor {
     Logs { namespace: String, pod: String, previous: bool },
+    Shell { namespace: String, pod: String },
+}
+
+/// A one-line text box: the number of replicas to scale to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Input {
+    pub title: String,
+    pub label: String,
+    pub input: String,
+    pub target: ObjectRef,
+    pub current: Option<i32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,5 +55,6 @@ pub struct Picker {
 pub enum Overlay {
     Confirm(Confirm),
     Pick(Picker),
+    Input(Input),
     Help,
 }

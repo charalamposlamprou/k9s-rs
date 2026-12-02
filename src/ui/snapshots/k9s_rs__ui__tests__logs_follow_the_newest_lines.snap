@@ -11,4 +11,4 @@ expression: render(&mut app)
 "│— end of log —                                                                                    │"
 "╰──────────────────────────────────────────────────────────────────────────────────────────────────╯"
 " pods(shop) › logs shop/web-1                                                                       "
-" <:> command  </> filter  <f> follow  <t> timestamps  <w> wrap  <esc> back  <?> help  <q> quit      "
+" <:> command  <?> help  </> filter  <f> follow  <t> timestamps  <w> wrap  <esc> back  <q> quit      "

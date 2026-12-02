@@ -23,7 +23,7 @@ use crate::model::row::{Row, RowRef};
 use crate::model::table::{SortKey, TableModel};
 use command::{Command, NsArg};
 use keymap::Action;
-use overlay::{Confirm, Overlay, Pending, PickFor, Picker};
+use overlay::{Confirm, Input, Overlay, Pending, PickFor, Picker};
 use prompt::{Prompt, PromptKind};
 pub use views::{LogView, ObjectRef, TableMode, TableView, TextKind, TextView, View};
 
@@ -79,6 +79,11 @@ pub enum AppEvent {
         contexts: Vec<ClusterInfo>,
     },
     ContextFailed(String),
+    /// A change to the cluster went through (a message for the user) or
+    /// didn't.
+    Done(Result<String, String>),
+    /// Back from a shell or the editor.
+    Resumed(Result<String, String>),
 }
 
 /// Work the app asks the runtime to do off the UI thread.
@@ -105,6 +110,19 @@ pub enum Effect {
         opts: LogOpts,
     },
     SwitchContext(String),
+    Delete(Box<ObjectRef>),
+    Scale(Box<ObjectRef>, i32),
+    Restart(Box<ObjectRef>),
+    /// These two take over the terminal: the TUI is suspended meanwhile.
+    Edit(Box<ObjectRef>),
+    Shell(LogTarget),
+}
+
+impl Effect {
+    /// Runs with the TUI suspended, on the UI thread.
+    pub fn takes_terminal(&self) -> bool {
+        matches!(self, Effect::Edit(_) | Effect::Shell(_))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -294,6 +312,11 @@ impl App {
             }
             AppEvent::ContextSwitched { info, contexts } => return self.context_switched(info, contexts),
             AppEvent::ContextFailed(e) => self.flash_error(format!("switching context: {e}")),
+            AppEvent::Done(res) | AppEvent::Resumed(res) => match res {
+                Ok(msg) if !msg.is_empty() => self.flash_info(msg),
+                Ok(_) => self.dirty = true,
+                Err(e) => self.flash_error(e),
+            },
         }
         Vec::new()
     }
@@ -408,9 +431,104 @@ impl App {
             Action::Describe => return self.open_text(TextKind::Describe),
             Action::Logs => return self.logs_for_selection(false),
             Action::PreviousLogs => return self.logs_for_selection(true),
+            Action::Delete | Action::Edit | Action::ShellOrScale | Action::Restart => return self.write_action(action),
             _ => {}
         }
         Vec::new()
+    }
+
+    /// Delete, edit, shell, scale, restart: never in read-only mode, and the
+    /// destructive ones only after a confirmation.
+    fn write_action(&mut self, action: Action) -> Vec<Effect> {
+        if self.readonly {
+            self.flash_error("read-only mode: changes are disabled");
+            return Vec::new();
+        }
+        let Some((t, row)) = self.selected() else { return Vec::new() };
+        let (kind, mode) = (t.kind.clone(), t.mode.clone());
+        let ns = (!row.namespace.is_empty()).then(|| row.namespace.clone());
+        let target = match &mode {
+            TableMode::Resource => ObjectRef { kind: kind.clone(), namespace: ns.clone(), name: row.name.clone() },
+            TableMode::Containers { pod } => ObjectRef { kind: kind.clone(), namespace: ns.clone(), name: pod.clone() },
+            TableMode::Contexts => return Vec::new(),
+        };
+        let workload = |k: &ResourceKind| {
+            k.group == "apps" && ["deployments", "statefulsets", "replicasets"].contains(&k.plural.as_str())
+        };
+        match action {
+            Action::Delete => {
+                if let TableMode::Containers { .. } = mode {
+                    self.flash_info("a container can't be deleted on its own; delete its pod");
+                    return Vec::new();
+                }
+                if !kind.can("delete") {
+                    self.flash_error(format!("{} can't be deleted", kind.plural));
+                    return Vec::new();
+                }
+                let mut lines = vec![format!("Delete {}?", target.label())];
+                if kind.is("", "namespaces") {
+                    lines.push("Everything in the namespace is deleted with it.".into());
+                }
+                self.confirm("Delete", lines, "Delete", Pending::Delete(target));
+            }
+            Action::Edit => return vec![Effect::Edit(Box::new(target))],
+            Action::Restart => {
+                if !(kind.group == "apps"
+                    && ["deployments", "statefulsets", "daemonsets"].contains(&kind.plural.as_str()))
+                {
+                    self.flash_info("r restarts deployments, statefulsets and daemonsets");
+                    return Vec::new();
+                }
+                let lines = vec![format!("Restart {}?", target.label()), "Its pods are replaced by new ones.".into()];
+                self.confirm("Restart", lines, "Restart", Pending::Restart(target));
+            }
+            Action::ShellOrScale if kind.is("", "pods") => {
+                let namespace = row.namespace.clone();
+                return match &mode {
+                    TableMode::Containers { pod } => {
+                        vec![Effect::Shell(LogTarget {
+                            namespace,
+                            pod: pod.clone(),
+                            container: Some(row.name.clone()),
+                        })]
+                    }
+                    _ if row.containers.len() > 1 => {
+                        self.overlay = Some(Overlay::Pick(Picker {
+                            title: format!("Shell in {}: which container?", row.name),
+                            items: row.containers.to_vec(),
+                            selected: 0,
+                            action: PickFor::Shell { namespace, pod: row.name.clone() },
+                        }));
+                        Vec::new()
+                    }
+                    _ => vec![Effect::Shell(LogTarget {
+                        namespace,
+                        pod: row.name.clone(),
+                        container: row.containers.first().cloned(),
+                    })],
+                };
+            }
+            Action::ShellOrScale if workload(&kind) => {
+                let current = current_replicas(&kind, &row, &t.model);
+                self.overlay = Some(Overlay::Input(Input {
+                    title: format!("Scale {}", target.label()),
+                    label: "replicas".into(),
+                    input: current.map(|c| c.to_string()).unwrap_or_default(),
+                    target,
+                    current,
+                }));
+            }
+            Action::ShellOrScale => {
+                self.flash_info("s opens a shell in a pod, or scales a deployment, statefulset or replicaset")
+            }
+            _ => {}
+        }
+        Vec::new()
+    }
+
+    fn confirm(&mut self, title: &str, lines: Vec<String>, yes: &str, action: Pending) {
+        self.overlay =
+            Some(Overlay::Confirm(Confirm { title: title.into(), lines, yes: yes.into(), focus_yes: false, action }));
     }
 
     fn text_action(&mut self, action: Action) -> Vec<Effect> {
@@ -436,6 +554,13 @@ impl App {
             Action::Filter => {
                 let current = t.search.as_ref().map(|s| s.raw.clone()).unwrap_or_default();
                 self.prompt = Some(Prompt::filter(&current));
+            }
+            Action::Edit => {
+                if self.readonly {
+                    self.flash_error("read-only mode: changes are disabled");
+                    return Vec::new();
+                }
+                return vec![Effect::Edit(Box::new(t.target.clone()))];
             }
             Action::Reveal => {
                 let is_secret = t.target.kind.is("", "secrets");
@@ -531,6 +656,31 @@ impl App {
                 }
                 _ => {}
             },
+            Overlay::Input(i) => match key.code {
+                KeyCode::Esc => self.overlay = None,
+                KeyCode::Backspace => {
+                    i.input.pop();
+                }
+                KeyCode::Char(c) if c.is_ascii_digit() && i.input.len() < 6 => i.input.push(c),
+                KeyCode::Enter => {
+                    let Some(Overlay::Input(i)) = self.overlay.take() else { return Vec::new() };
+                    match i.input.parse::<i32>() {
+                        Ok(n) if Some(n) == i.current => {
+                            self.flash_info(format!("{} already has {n} replicas", i.target.label()))
+                        }
+                        Ok(n) => {
+                            let from = i.current.map(|c| format!(" from {c}")).unwrap_or_default();
+                            let mut lines = vec![format!("Scale {}{from} to {n} replicas?", i.target.label())];
+                            if n == 0 {
+                                lines.push("Zero stops every pod.".into());
+                            }
+                            self.confirm("Scale", lines, "Scale", Pending::Scale(i.target, n));
+                        }
+                        Err(_) => self.flash_error("replicas must be a number"),
+                    }
+                }
+                _ => {}
+            },
             Overlay::Pick(p) => match key.code {
                 KeyCode::Esc => self.overlay = None,
                 KeyCode::Up | KeyCode::Char('k') => p.selected = p.selected.saturating_sub(1),
@@ -551,6 +701,9 @@ impl App {
 
     fn confirmed(&mut self, action: Pending) -> Vec<Effect> {
         match action {
+            Pending::Delete(target) => vec![Effect::Delete(Box::new(target))],
+            Pending::Scale(target, n) => vec![Effect::Scale(Box::new(target), n)],
+            Pending::Restart(target) => vec![Effect::Restart(Box::new(target))],
             Pending::Reveal { view } => {
                 if let Some(View::Text(t)) = self.views.last_mut()
                     && t.id == view
@@ -567,6 +720,9 @@ impl App {
         match action {
             PickFor::Logs { namespace, pod, previous } => {
                 self.open_logs(LogTarget { namespace, pod, container: Some(item) }, previous)
+            }
+            PickFor::Shell { namespace, pod } => {
+                vec![Effect::Shell(LogTarget { namespace, pod, container: Some(item) })]
             }
         }
     }
@@ -982,6 +1138,15 @@ impl App {
         effects.extend(self.start());
         effects
     }
+}
+
+/// A workload's desired replicas, from its row: READY "1/3" for
+/// deployments and statefulsets, DESIRED for replicasets.
+fn current_replicas(kind: &ResourceKind, row: &Row, model: &TableModel) -> Option<i32> {
+    if kind.plural == "replicasets" {
+        return row.cells.get(model.column("DESIRED")?)?.parse().ok();
+    }
+    row.cells.get(model.column("READY")?)?.split_once('/')?.1.parse().ok()
 }
 
 #[cfg(test)]

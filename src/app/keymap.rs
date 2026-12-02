@@ -28,6 +28,11 @@ pub enum Action {
     Describe,
     Logs,
     PreviousLogs,
+    Delete,
+    Edit,
+    /// Shell into a pod or container, or scale a workload.
+    ShellOrScale,
+    Restart,
     // Text and logs
     Next,
     Prev,
@@ -83,6 +88,9 @@ pub fn table(key: KeyEvent) -> Option<Action> {
     if let Some(a) = common(key) {
         return Some(a);
     }
+    if key.modifiers == KeyModifiers::CONTROL && key.code == KeyCode::Char('d') {
+        return Some(Action::Delete);
+    }
     if !plain(&key) {
         return None;
     }
@@ -92,6 +100,9 @@ pub fn table(key: KeyEvent) -> Option<Action> {
         KeyCode::Char('d') => Action::Describe,
         KeyCode::Char('l') => Action::Logs,
         KeyCode::Char('p') => Action::PreviousLogs,
+        KeyCode::Char('e') => Action::Edit,
+        KeyCode::Char('s') => Action::ShellOrScale,
+        KeyCode::Char('r') => Action::Restart,
         KeyCode::Char('N') => Action::SortName,
         KeyCode::Char('A') => Action::SortAge,
         KeyCode::Char('S') => Action::SortStatus,
@@ -115,6 +126,7 @@ pub fn text(key: KeyEvent) -> Option<Action> {
         KeyCode::Char('N') => Action::Prev,
         KeyCode::Char('w') => Action::Wrap,
         KeyCode::Char('x') => Action::Reveal,
+        KeyCode::Char('e') => Action::Edit,
         _ => return None,
     };
     Some(action)
@@ -172,7 +184,6 @@ mod tests {
         assert_eq!(table(ctrl('q')), None);
         assert_eq!(table(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::ALT)), None);
         assert_eq!(table(c('c')), None);
-        assert_eq!(table(ctrl('d')), None, "ctrl-d is delete, in M5");
         assert_eq!(table(ctrl('1')), None);
     }
 
@@ -203,6 +214,12 @@ mod tests {
         assert_eq!(table(c('d')), Some(Action::Describe));
         assert_eq!(table(c('l')), Some(Action::Logs));
         assert_eq!(table(c('p')), Some(Action::PreviousLogs));
+        assert_eq!(table(ctrl('d')), Some(Action::Delete));
+        assert_eq!(table(c('d')), Some(Action::Describe), "plain d is describe");
+        assert_eq!(table(c('e')), Some(Action::Edit));
+        assert_eq!(table(c('s')), Some(Action::ShellOrScale));
+        assert_eq!(table(c('r')), Some(Action::Restart));
+        assert_eq!(logs(ctrl('d')), None, "no delete from logs");
     }
 
     #[test]

@@ -11,4 +11,4 @@ expression: render(&mut app)
 "│  nodeName: node-a                                                                                │"
 "╰──────────────────────────────────────────────────────────────────────────────────────────────────╯"
 " pods(shop) › yaml shop/web-1                                                                       "
-" <:> command  </> search  <n/N> next/prev  <w> wrap  <esc> clear search  <?> help  <q> quit         "
+" <:> command  <?> help  </> search  <n/N> next/prev  <w> wrap  <esc> clear search  <q> quit         "

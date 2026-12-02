@@ -433,3 +433,154 @@ fn ctrl_c_quits_from_an_overlay_or_prompt() {
     app.update(AppEvent::Input(Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL))));
     assert!(app.should_quit());
 }
+
+fn readonly_app() -> App {
+    let mut app = App::new(FakeCluster::info(), "default".into(), true);
+    app.start();
+    app
+}
+
+fn ctrl(c: char) -> AppEvent {
+    AppEvent::Input(Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL)))
+}
+
+fn confirm_yes(app: &mut App) -> Vec<Effect> {
+    let Some(Overlay::Confirm(c)) = &app.overlay else { panic!("expected a confirmation, got {:?}", app.overlay) };
+    assert!(!c.focus_yes, "confirmations start on Cancel");
+    app.update(key(KeyCode::Right));
+    app.update(key(KeyCode::Enter))
+}
+
+#[test]
+fn delete_asks_first_and_cancel_is_the_default() {
+    let mut app = app();
+    set_rows(&mut app, vec![row_with("web-1", "default", |_| {})]);
+    assert!(app.update(ctrl('d')).is_empty());
+    let Some(Overlay::Confirm(c)) = &app.overlay else { panic!() };
+    assert_eq!(c.lines[0], "Delete pod default/web-1?");
+    // Enter right away hits Cancel.
+    assert!(app.update(key(KeyCode::Enter)).is_empty());
+    assert!(app.overlay.is_none());
+    // Esc cancels too.
+    app.update(ctrl('d'));
+    assert!(app.update(key(KeyCode::Esc)).is_empty());
+    app.update(ctrl('d'));
+    let effects = confirm_yes(&mut app);
+    let [Effect::Delete(t)] = &effects[..] else { panic!("{effects:?}") };
+    assert_eq!((t.name.as_str(), t.namespace.as_deref()), ("web-1", Some("default")));
+}
+
+#[test]
+fn deleting_a_namespace_warns_about_its_contents() {
+    let mut app = app();
+    type_str(&mut app, ":ns\n");
+    set_rows(&mut app, vec![row_with("shop", "", |_| {})]);
+    app.update(ctrl('d'));
+    let Some(Overlay::Confirm(c)) = &app.overlay else { panic!() };
+    assert!(c.lines.iter().any(|l| l.contains("Everything in the namespace")), "{:?}", c.lines);
+    let effects = confirm_yes(&mut app);
+    let [Effect::Delete(t)] = &effects[..] else { panic!() };
+    assert_eq!(t.namespace, None);
+}
+
+#[test]
+fn scale_asks_for_replicas_then_confirms() {
+    let mut app = app();
+    type_str(&mut app, ":deploy shop\n");
+    let mut row = Row { key: "w".into(), name: "web".into(), namespace: "shop".into(), ..Row::default() };
+    row.cells = vec!["2/3".into(), "3".into(), "2".into(), String::new()].into();
+    set_rows(&mut app, vec![Arc::new(row)]);
+    type_str(&mut app, "s");
+    let Some(Overlay::Input(i)) = &app.overlay else { panic!("{:?}", app.overlay) };
+    assert_eq!((i.input.as_str(), i.current), ("3", Some(3)));
+    app.update(key(KeyCode::Backspace));
+    type_str(&mut app, "x5");
+    let Some(Overlay::Input(i)) = &app.overlay else { panic!() };
+    assert_eq!(i.input, "5", "only digits");
+    app.update(key(KeyCode::Enter));
+    let Some(Overlay::Confirm(c)) = &app.overlay else { panic!() };
+    assert_eq!(c.lines[0], "Scale deployment shop/web from 3 to 5 replicas?");
+    let effects = confirm_yes(&mut app);
+    assert!(matches!(&effects[..], [Effect::Scale(t, 5)] if t.name == "web"), "{effects:?}");
+}
+
+#[test]
+fn scaling_to_the_same_count_does_nothing() {
+    let mut app = app();
+    type_str(&mut app, ":deploy shop\n");
+    let mut row = Row { key: "w".into(), name: "web".into(), namespace: "shop".into(), ..Row::default() };
+    row.cells = vec!["3/3".into(), "3".into(), "3".into(), String::new()].into();
+    set_rows(&mut app, vec![Arc::new(row)]);
+    type_str(&mut app, "s");
+    assert!(app.update(key(KeyCode::Enter)).is_empty());
+    assert!(app.overlay.is_none());
+}
+
+#[test]
+fn restart_only_for_workloads() {
+    let mut app = app();
+    type_str(&mut app, ":deploy shop\n");
+    set_rows(&mut app, vec![row_with("web", "shop", |_| {})]);
+    type_str(&mut app, "r");
+    let effects = confirm_yes(&mut app);
+    assert!(matches!(&effects[..], [Effect::Restart(t)] if t.label() == "deployment shop/web"), "{effects:?}");
+    type_str(&mut app, ":cm shop\n");
+    set_rows(&mut app, vec![row_with("c", "shop", |_| {})]);
+    assert!(type_str(&mut app, "r").is_empty());
+    assert!(app.overlay.is_none());
+}
+
+#[test]
+fn s_on_a_pod_opens_a_shell_asking_which_container() {
+    let mut app = app();
+    set_rows(&mut app, vec![row_with("web-1", "default", |r| r.containers = vec!["app".into()].into())]);
+    let effects = type_str(&mut app, "s");
+    let [Effect::Shell(t)] = &effects[..] else { panic!("{effects:?}") };
+    assert_eq!((t.pod.as_str(), t.container.as_deref()), ("web-1", Some("app")));
+    assert!(effects[0].takes_terminal());
+
+    set_rows(
+        &mut app,
+        vec![row_with("duo", "default", |r| r.containers = vec!["main".into(), "sidecar".into()].into())],
+    );
+    assert!(type_str(&mut app, "s").is_empty());
+    type_str(&mut app, "j");
+    let effects = app.update(key(KeyCode::Enter));
+    assert!(matches!(&effects[..], [Effect::Shell(t)] if t.container.as_deref() == Some("sidecar")), "{effects:?}");
+}
+
+#[test]
+fn e_edits_the_selected_object_or_the_one_shown() {
+    let mut app = app();
+    set_rows(&mut app, vec![row_with("web-1", "default", |_| {})]);
+    let effects = type_str(&mut app, "e");
+    assert!(matches!(&effects[..], [Effect::Edit(t)] if t.name == "web-1"));
+    assert!(effects[0].takes_terminal());
+    type_str(&mut app, "y");
+    let effects = type_str(&mut app, "e");
+    assert!(matches!(&effects[..], [Effect::Edit(t)] if t.name == "web-1"), "from the YAML view too");
+}
+
+#[test]
+fn readonly_refuses_every_change() {
+    let mut app = readonly_app();
+    set_rows(&mut app, vec![row_with("web-1", "default", |r| r.containers = vec!["app".into()].into())]);
+    assert!(app.update(ctrl('d')).is_empty());
+    for k in ["e", "s", "r"] {
+        assert!(type_str(&mut app, k).is_empty(), "{k}");
+    }
+    assert!(app.overlay.is_none());
+    assert!(app.flash.as_ref().unwrap().text.contains("read-only"));
+    // Reading still works.
+    assert!(matches!(type_str(&mut app, "y")[..], [Effect::Fetch { .. }]));
+    assert!(type_str(&mut app, "e").is_empty(), "no edit from YAML either");
+}
+
+#[test]
+fn results_are_flashed() {
+    let mut app = app();
+    app.update(AppEvent::Done(Ok("deleted pod default/web-1".into())));
+    assert_eq!(app.flash.as_ref().map(|f| (f.text.as_str(), f.error)), Some(("deleted pod default/web-1", false)));
+    app.update(AppEvent::Resumed(Err("edit cancelled; the last attempt failed: conflict".into())));
+    assert!(app.flash.as_ref().unwrap().error);
+}

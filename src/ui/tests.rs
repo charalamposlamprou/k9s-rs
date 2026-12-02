@@ -159,8 +159,9 @@ fn filter_shows_in_title_and_counts() {
 fn hints_list_namespaces() {
     let mut app = app("shop", false);
     let screen = render_at(&mut app, 120, 6);
-    let hints = screen.lines().last().unwrap();
-    assert!(hints.contains("<0> all") && hints.contains("<1> shop") && hints.contains("<2> default"), "{hints}");
+    let crumbs = screen.lines().rev().nth(1).unwrap();
+    assert!(crumbs.contains("pods(shop)"), "{crumbs}");
+    assert!(crumbs.contains("<0> all") && crumbs.contains("<1> shop") && crumbs.contains("<2> default"), "{crumbs}");
 }
 
 #[test]
@@ -225,4 +226,33 @@ fn help_lists_the_views_keys() {
         screen.contains("keys (esc to close)") && screen.contains("describe") && screen.contains("sort by name"),
         "{screen}"
     );
+}
+
+#[test]
+fn readonly_hides_write_keys() {
+    let mut app = app("shop", true);
+    let screen = render_at(&mut app, 160, 6);
+    let hints = screen.lines().last().unwrap();
+    assert!(hints.contains("<y> yaml") && !hints.contains("delete") && !hints.contains("edit"), "{hints}");
+    let mut app = app_rw();
+    let hints = render_at(&mut app, 160, 6).lines().last().unwrap().to_owned();
+    assert!(hints.contains("<^d> delete") && hints.contains("<s> shell"), "{hints}");
+}
+
+fn app_rw() -> App {
+    app("shop", false)
+}
+
+#[test]
+fn every_view_offers_help() {
+    let mut app = app("shop", false);
+    pods(&mut app, &[("shop", "web-1", 45)]);
+    for k in ["", "y", "\u{1b}l"] {
+        for c in k.chars() {
+            let code = if c == '\u{1b}' { KeyCode::Esc } else { KeyCode::Char(c) };
+            app.update(AppEvent::Input(Event::Key(KeyEvent::new(code, KeyModifiers::NONE))));
+        }
+        let hints = render_at(&mut app, 100, 6).lines().last().unwrap().to_owned();
+        assert!(hints.contains("<?> help"), "after {k:?}: {hints}");
+    }
 }

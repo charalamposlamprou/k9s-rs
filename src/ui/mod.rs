@@ -107,7 +107,31 @@ fn draw_prompt(frame: &mut Frame, area: Rect, app: &App) {
     frame.set_cursor_position(Position::new(x.min(area.right().saturating_sub(1)), area.y));
 }
 
+/// The namespace keys, when they apply: "<0> all <1> shop <2> default".
+fn namespace_keys(app: &App) -> Option<Line<'static>> {
+    let Some(View::Table(t)) = app.top() else { return None };
+    if t.mode != TableMode::Resource || !t.kind.namespaced || t.parent.is_some() || app.prompt.is_some() {
+        return None;
+    }
+    let mut spans = vec![Span::styled("<0>", theme::key()), Span::styled(" all ", theme::label())];
+    for (i, ns) in app.favorites.iter().enumerate() {
+        let current = app.namespace.as_deref() == Some(ns.as_str());
+        spans.push(Span::styled(format!(" <{}>", i + 1), theme::key()));
+        spans.push(Span::styled(format!(" {ns} "), if current { theme::value() } else { theme::label() }));
+    }
+    Some(Line::from(spans))
+}
+
 fn draw_crumbs(frame: &mut Frame, area: Rect, app: &App) {
+    let area = match namespace_keys(app) {
+        Some(keys) => {
+            let w = keys.width() as u16;
+            let [left, right] = Layout::horizontal([Constraint::Min(0), Constraint::Length(w)]).areas(area);
+            frame.render_widget(keys, right);
+            left
+        }
+        None => area,
+    };
     if let Some(f) = &app.flash {
         let style = if f.error { theme::error() } else { theme::warn() };
         frame.render_widget(Line::styled(format!(" {}", f.text), style), area);
@@ -133,8 +157,9 @@ fn hints_for(app: &App) -> Vec<(String, String)> {
         Some(PromptKind::Filter) => return vec![h("enter", "keep"), h("esc", "clear"), h("!x", "invert")],
         None => {}
     }
-    let mut hints =
-        vec![h(":", "command"), h("/", if matches!(app.top(), Some(View::Text(_))) { "search" } else { "filter" })];
+    // `?` early: when the bar is cut short, help still shows the rest.
+    let search = if matches!(app.top(), Some(View::Text(_))) { "search" } else { "filter" };
+    let mut hints = vec![h(":", "command"), h("?", "help"), h("/", search)];
     match app.top() {
         Some(View::Table(t)) => {
             let filtered = t.model.filter().is_some();
@@ -143,16 +168,26 @@ fn hints_for(app: &App) -> Vec<(String, String)> {
             }
             match &t.mode {
                 TableMode::Contexts => hints.push(h("enter", "switch")),
-                TableMode::Containers { .. } => hints.extend([h("enter", "logs"), h("y", "yaml")]),
+                TableMode::Containers { .. } => {
+                    hints.extend([h("enter", "logs"), h("y", "yaml")]);
+                    if !app.readonly {
+                        hints.push(h("s", "shell"));
+                    }
+                }
                 TableMode::Resource => {
                     hints.extend([h("enter", "open"), h("y", "yaml"), h("d", "describe")]);
                     if t.kind.is("", "pods") {
                         hints.push(h("l", "logs"));
                     }
-                    if t.kind.namespaced && t.parent.is_none() {
-                        hints.push(h("0", "all"));
-                        for (i, ns) in app.favorites.iter().enumerate() {
-                            hints.push(((i + 1).to_string(), ns.clone()));
+                    if !app.readonly {
+                        hints.extend([h("e", "edit"), h("^d", "delete")]);
+                        if t.kind.is("", "pods") {
+                            hints.push(h("s", "shell"));
+                        } else if t.kind.group == "apps" && t.kind.plural != "daemonsets" {
+                            hints.push(h("s", "scale"));
+                        }
+                        if t.kind.group == "apps" && t.kind.plural != "replicasets" {
+                            hints.push(h("r", "restart"));
                         }
                     }
                 }
@@ -173,7 +208,7 @@ fn hints_for(app: &App) -> Vec<(String, String)> {
         }
         None => {}
     }
-    hints.extend([h("?", "help"), h("q", "quit")]);
+    hints.push(h("q", "quit"));
     hints
 }
 
@@ -196,6 +231,22 @@ pub fn help_for(app: &App) -> Vec<(&'static str, &'static str)> {
             ("0 1-9", "all namespaces, a namespace from the hint bar"),
             ("N A S P", "sort by name, age, status, namespace (again: reverse)"),
         ]),
+        _ => {}
+    }
+    if !app.readonly {
+        match app.top() {
+            Some(View::Table(_)) | None => keys.extend([
+                ("e", "edit in $KUBE_EDITOR / $EDITOR"),
+                ("^d", "delete (asks first)"),
+                ("s", "shell in a pod or container; scale a deployment, statefulset, replicaset"),
+                ("r", "restart a deployment, statefulset, daemonset (asks first)"),
+            ]),
+            Some(View::Text(_)) => keys.push(("e", "edit")),
+            _ => {}
+        }
+    }
+    match app.top() {
+        Some(View::Table(_)) | None => {}
         Some(View::Text(_)) => {
             keys.extend([("n N", "next, previous match"), ("w", "wrap lines"), ("x", "reveal or mask a Secret")])
         }

@@ -4,7 +4,7 @@ A fast, keyboard-driven terminal UI for Kubernetes, written in Rust.
 
 Inspired by [k9s](https://github.com/derailed/k9s). This is an independent rewrite of the idea, not a port of its code.
 
-> **Status:** early development. Nothing to install yet.
+> **Status:** MVP. Feedback and issues welcome.
 
 ## Goals
 
@@ -27,7 +27,7 @@ k9s-rs --readonly             # no action can change the cluster
 | `--context NAME` | kubeconfig context (default: the current one) |
 | `-n, --namespace NS` | namespace to start in |
 | `--kubeconfig PATH` | kubeconfig file (default: `$KUBECONFIG`, then `~/.kube/config`) |
-| `--readonly` | disable every action that changes the cluster |
+| `--readonly` | disable every action that changes the cluster: the keys are gone and the client refuses too |
 | `--log-file PATH` | default: `$XDG_STATE_HOME/k9s-rs/k9s-rs.log` (`~/.local/state/k9s-rs/`) |
 | `--log-level FILTER` | `info` by default; also `K9SRS_LOG` |
 
@@ -40,6 +40,10 @@ Logs never go to the terminal.
 | `y` / `d` | YAML / describe (with events). `/` searches, `n`/`N` jump between matches, `w` wraps |
 | `x` | in a Secret's YAML: reveal the decoded values (asks first); again to mask |
 | `l` / `p` | logs / previous logs of a pod (asks which container) or container. In logs: `f` follow, `t` timestamps, `w` wrap, `/` filter |
+| `ctrl-d` | delete (asks first; the dialog starts on Cancel) |
+| `e` | edit in `$KUBE_EDITOR` / `$EDITOR` / `vi`; a rejected change reopens the editor with the error, as `kubectl edit` does |
+| `s` | shell into a pod (asks which container) or container; or scale a deployment, statefulset, replicaset (asks for the count, then confirms) |
+| `r` | restart a deployment, statefulset, daemonset (asks first) |
 | `?` | every key of the current view |
 | `/` | filter rows as you type: a case-insensitive regex over name, namespace and columns; `/!x` inverts |
 | `0`…`9` | namespace: `0` all, `1`–`9` the ones shown in the hint bar |
