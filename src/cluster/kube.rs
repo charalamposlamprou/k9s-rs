@@ -13,7 +13,9 @@ use kube::runtime::{WatchStreamExt, watcher};
 use kube::{Api, Client};
 
 use super::{Cluster, ClusterError, ClusterInfo, WatchEvent, WatchParams, error_chain};
+use crate::model::columns::PrinterColumn;
 use crate::model::registry::ResourceKind;
+use k8s_openapi::apiextensions_apiserver::pkg::apis::apiextensions::v1::CustomResourceDefinition;
 
 #[derive(Debug, Clone, Default)]
 pub struct ConnectOpts {
@@ -94,6 +96,24 @@ impl Cluster for KubeCluster {
                 self.discover_per_group().await
             }
         }
+    }
+
+    async fn printer_columns(&self, kind: &ResourceKind) -> Result<Option<Vec<PrinterColumn>>, ClusterError> {
+        let api: Api<CustomResourceDefinition> = Api::all(self.client.clone());
+        let Some(crd) = api.get_opt(&kind.full_name()).await? else { return Ok(None) };
+        let version = crd.spec.versions.into_iter().find(|v| v.name == kind.version);
+        Ok(version.map(|v| {
+            v.additional_printer_columns
+                .unwrap_or_default()
+                .into_iter()
+                .map(|c| PrinterColumn {
+                    name: c.name,
+                    type_: c.type_,
+                    json_path: c.json_path,
+                    priority: c.priority.unwrap_or(0),
+                })
+                .collect()
+        }))
     }
 
     fn watch(&self, kind: &ResourceKind, params: &WatchParams) -> BoxStream<'static, WatchEvent> {

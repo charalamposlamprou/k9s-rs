@@ -23,9 +23,13 @@ use tokio::task::JoinHandle;
 
 use crate::app::{App, AppEvent, Effect, ViewId};
 use crate::cluster::{Cluster, cache};
+use crate::model::columns::ColumnSet;
+use crate::model::registry::ResourceKind;
 use crate::{feed, ui};
 
 const TICK: Duration = Duration::from_secs(1);
+/// Don't hold a CRD's table back for long waiting on its columns.
+const CRD_TIMEOUT: Duration = Duration::from_secs(3);
 
 type Term = Terminal<CrosstermBackend<io::Stdout>>;
 
@@ -147,6 +151,37 @@ fn spawn_ticker(tx: UnboundedSender<AppEvent>) -> JoinHandle<()> {
     })
 }
 
+/// For a kind without its own columns that may be a CRD, its printer
+/// columns, which the UI is told about before any rows arrive.
+async fn crd_columns(
+    cluster: &dyn Cluster,
+    kind: &ResourceKind,
+    view: ViewId,
+    columns: Arc<ColumnSet>,
+    tx: &UnboundedSender<AppEvent>,
+) -> Arc<ColumnSet> {
+    // CRD groups always contain a dot; core and apps never do.
+    if !columns.is_generic() || !kind.group.contains('.') {
+        return columns;
+    }
+    match tokio::time::timeout(CRD_TIMEOUT, cluster.printer_columns(kind)).await {
+        Ok(Ok(Some(printer))) if !printer.is_empty() => {
+            let columns = Arc::new(ColumnSet::from_printer_columns(&printer));
+            let _ = tx.send(AppEvent::Columns { view, columns: columns.clone() });
+            columns
+        }
+        Ok(Ok(_)) => columns,
+        Ok(Err(e)) => {
+            tracing::debug!("printer columns of {}: {e}", kind.full_name());
+            columns
+        }
+        Err(_) => {
+            tracing::warn!("printer columns of {}: timed out", kind.full_name());
+            columns
+        }
+    }
+}
+
 /// Carries out [`Effect`]s on the runtime and posts their results back.
 struct Executor {
     cluster: Arc<dyn Cluster>,
@@ -196,8 +231,11 @@ impl Executor {
             }
             Effect::Watch { view, kind, params, columns } => {
                 tracing::debug!(view, kind = %kind.full_name(), ?params, "watch");
-                let events = cluster.watch(&kind, &params);
-                let handle = tokio::spawn(feed::run(view, events, columns, tx));
+                let handle = tokio::spawn(async move {
+                    let columns = crd_columns(&*cluster, &kind, view, columns, &tx).await;
+                    let events = cluster.watch(&kind, &params);
+                    feed::run(view, events, columns, tx).await
+                });
                 if let Some(old) = self.watches.insert(view, handle) {
                     old.abort();
                 }

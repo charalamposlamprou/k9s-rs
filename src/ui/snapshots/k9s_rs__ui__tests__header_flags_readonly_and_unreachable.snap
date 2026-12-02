@@ -4,11 +4,11 @@ expression: render(&mut app)
 ---
 " k9s-rs  READONLY  ctx kind-dev │ cluster kind-dev │ k8s unreachable │ ns default            vX.Y.Z "
 "╭ pods(default)[…] ────────────────────────────────────────────────────────────────────────────────╮"
-"│NAME↑   AGE                                                                                       │"
+"│NAME↑   READY    STATUS      RESTARTS  IP    NODE    AGE                                          │"
 "│                                                                                                  │"
 "│                                                                                                  │"
 "│                                                                                                  │"
 "│                                                                                                  │"
 "╰──────────────────────────────────────────────────────────────────────────────────────────────────╯"
 " pods(default)                                                                                      "
-" <:> command  <j/k> move  <q> quit                                                                  "
+" <:> command  </> filter  <0> all  <1> default  <2> kube-system  <q> quit                           "

@@ -23,6 +23,7 @@ import fcntl
 import os
 import re
 import select
+import signal
 import struct
 import subprocess
 import sys
@@ -84,6 +85,16 @@ class Session:
                 return
             self.raw += data
             self.stream.feed(data)
+
+    def settle(self, quiet=0.15, limit=3.0):
+        """Reads until the program has written nothing for `quiet` seconds,
+        so a screen is never captured halfway through a frame."""
+        end = time.monotonic() + limit
+        while time.monotonic() < end:
+            before = len(self.raw)
+            self.pump(quiet)
+            if len(self.raw) == before:
+                return
 
     def text(self):
         return "\n".join(self.screen.display)
@@ -161,6 +172,8 @@ def main():
                     ok = False
                     break
                 print(f"✓ {step} ({took * 1000:.0f} ms)")
+                # The text is there; let the rest of that frame land.
+                s.settle(quiet=0.05)
             elif kind == "keys":
                 s.send(arg)
                 print(f"→ keys {arg}")
@@ -169,7 +182,7 @@ def main():
                 while time.monotonic() < end:
                     s.pump(0.05)
             elif kind == "screen":
-                s.pump(0.2)
+                s.settle()
                 s.print_screen(arg or "screen")
             elif kind == "exit":
                 deadline = time.monotonic() + a.timeout
@@ -187,9 +200,12 @@ def main():
             else:
                 sys.exit(f"tui_drive: unknown step {step!r}")
     finally:
-        if s.proc.poll() is None:
-            s.proc.kill()
-            s.proc.wait()
+        # The wrapper shell leads its own session: take the program with it.
+        try:
+            os.killpg(s.proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        s.proc.wait()
     # Anything printed after leaving the TUI (errors, panics) shows up here.
     raw = bytes(s.raw)
     if b"\x1b[?1049h" in raw:

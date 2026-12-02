@@ -1,0 +1,106 @@
+//! Timings for 5,000 pods across 50 namespaces, the budget in docs/PLAN.md.
+//! Ignored by default; run in release mode:
+//!
+//!     cargo test --release --test perf -- --ignored --nocapture
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+use k9s_rs::app::{App, AppEvent, View};
+use k9s_rs::cluster::fake::FakeCluster;
+use k9s_rs::model::columns::ColumnSet;
+use k9s_rs::model::registry::Registry;
+use k9s_rs::model::row::RowRef;
+use kube::core::DynamicObject;
+use ratatui::Terminal;
+use ratatui::backend::TestBackend;
+use serde_json::json;
+
+const PODS: usize = 5_000;
+
+fn pod(i: usize) -> DynamicObject {
+    serde_json::from_value(json!({
+        "apiVersion": "v1", "kind": "Pod",
+        "metadata": {"name": format!("app-{i:05}-7f9c6d5b8-x2k4p"), "namespace": format!("load-{:02}", i % 50),
+                     "uid": format!("uid-{i}"), "creationTimestamp": "2026-01-01T00:00:00Z",
+                     "labels": {"app": format!("app-{}", i % 100), "pod-template-hash": "7f9c6d5b8"}},
+        "spec": {"nodeName": "node-a", "containers": [{"name": "app", "image": "nginx:1.27"}, {"name": "sidecar", "image": "envoy"}]},
+        "status": {"phase": "Running", "podIP": format!("10.0.{}.{}", i / 250, i % 250), "containerStatuses": [
+            {"name": "app", "ready": true, "restartCount": i % 4, "image": "x", "imageID": "", "state": {"running": {}}},
+            {"name": "sidecar", "ready": !i.is_multiple_of(10), "restartCount": 0, "image": "x", "imageID": "", "state": {"running": {}}}
+        ]}
+    }))
+    .unwrap()
+}
+
+fn time<T>(what: &str, budget: Duration, f: impl FnOnce() -> T) -> T {
+    let start = Instant::now();
+    let out = f();
+    let took = start.elapsed();
+    println!("{what:<44} {:>9.2} ms  (budget {} ms)", took.as_secs_f64() * 1e3, budget.as_millis());
+    assert!(took <= budget, "{what} took {took:?}, over its {budget:?} budget");
+    out
+}
+
+fn key(c: char) -> AppEvent {
+    AppEvent::Input(Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)))
+}
+
+#[test]
+#[ignore]
+fn five_thousand_pods() {
+    let objects: Vec<_> = (0..PODS).map(pod).collect();
+    let kind = Registry::builtin().lookup("po").unwrap().clone();
+    let cols = ColumnSet::for_kind(&kind);
+
+    // In the feed task, off the UI thread.
+    let rows: Vec<RowRef> = time("project 5k pods into rows (feed task)", Duration::from_millis(400), || {
+        objects.iter().map(|o| Arc::new(cols.project(o))).collect()
+    });
+
+    let mut app = App::new(FakeCluster::info(), "default".into(), false);
+    app.start();
+    app.update(AppEvent::Input(Event::Key(KeyEvent::new(KeyCode::Char('0'), KeyModifiers::NONE))));
+    let id = match app.top() {
+        Some(View::Table(t)) => t.id,
+        None => unreachable!(),
+    };
+    time("apply a 5k-row snapshot (UI thread)", Duration::from_millis(30), || {
+        app.update(AppEvent::Rows { view: id, rows: rows.clone() })
+    });
+
+    let mut term = Terminal::new(TestBackend::new(200, 60)).unwrap();
+    term.draw(|f| k9s_rs::ui::draw(f, &mut app)).unwrap();
+    let frames = 100;
+    let per_frame = time("draw 100 frames, 200x60 (UI thread)", Duration::from_millis(16 * frames), || {
+        let start = Instant::now();
+        for _ in 0..frames {
+            term.draw(|f| k9s_rs::ui::draw(f, &mut app)).unwrap();
+        }
+        start.elapsed() / frames as u32
+    });
+    println!("{:<44} {:>9.2} ms", "  per frame", per_frame.as_secs_f64() * 1e3);
+    assert!(per_frame < Duration::from_millis(4), "a frame took {per_frame:?}");
+
+    app.update(key('/'));
+    time("filter keystrokes '/app-01' over 5k rows", Duration::from_millis(16 * 7), || {
+        for c in "app-01".chars() {
+            app.update(key(c));
+        }
+    });
+    app.update(AppEvent::Input(Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))));
+    assert!(app.prompt.is_none());
+    let shown = match app.top() {
+        Some(View::Table(t)) => t.model.len(),
+        None => unreachable!(),
+    };
+    assert_eq!(shown, 1000, "app-01000..app-01999");
+
+    time("sort 5k rows by STATUS", Duration::from_millis(16), || app.update(key('S')));
+    time("move cursor 1000 rows", Duration::from_millis(16), || {
+        for _ in 0..1000 {
+            app.update(key('j'));
+        }
+    });
+}

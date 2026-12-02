@@ -113,14 +113,14 @@ mod tests {
 
     fn cm(name: &str) -> DynamicObject {
         serde_json::from_value(json!({
-            "apiVersion": "v1", "kind": "ConfigMap",
+            "apiVersion": "v1", "kind": "ServiceAccount",
             "metadata": {"name": name, "namespace": "shop", "uid": format!("uid-{name}")}
         }))
         .unwrap()
     }
 
     fn columns() -> Arc<ColumnSet> {
-        Arc::new(ColumnSet::for_kind(Registry::builtin().lookup("cm").unwrap()))
+        Arc::new(ColumnSet::for_kind(Registry::builtin().lookup("sa").unwrap()))
     }
 
     fn names(ev: AppEvent) -> Vec<String> {

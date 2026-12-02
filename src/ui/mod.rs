@@ -8,6 +8,7 @@ use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Layout, Position, Rect};
 use ratatui::text::{Line, Span};
 
+use crate::app::prompt::PromptKind;
 use crate::app::{App, ServerVersion, View};
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
@@ -79,8 +80,9 @@ fn header_line(app: &App, width: usize) -> Line<'static> {
 
 fn draw_prompt(frame: &mut Frame, area: Rect, app: &App) {
     let Some(p) = &app.prompt else { return };
+    let sigil = if p.kind == PromptKind::Filter { " /" } else { " :" };
     let mut spans = vec![
-        Span::styled(" :", theme::key()),
+        Span::styled(sigil, theme::key()),
         Span::styled(p.input.clone(), theme::value()),
         Span::styled(p.ghost().to_owned(), theme::ghost()),
     ];
@@ -112,19 +114,32 @@ fn draw_crumbs(frame: &mut Frame, area: Rect, app: &App) {
     frame.render_widget(Line::from(spans), area);
 }
 
-fn hints_for(app: &App) -> Vec<(&'static str, &'static str)> {
-    if app.prompt.is_some() {
-        return vec![("enter", "run"), ("tab", "complete"), ("↑↓", "suggestions"), ("esc", "cancel")];
+fn hints_for(app: &App) -> Vec<(String, String)> {
+    let h = |k: &str, w: &str| (k.to_owned(), w.to_owned());
+    match app.prompt.as_ref().map(|p| p.kind) {
+        Some(PromptKind::Command) => {
+            return vec![h("enter", "run"), h("tab", "complete"), h("↑↓", "suggestions"), h("esc", "cancel")];
+        }
+        Some(PromptKind::Filter) => return vec![h("enter", "keep"), h("esc", "clear"), h("!x", "invert")],
+        None => {}
     }
-    let mut h = vec![(":", "command"), ("j/k", "move")];
-    if app.views.len() > 1 {
-        h.push(("esc", "back"));
+    let mut hints = vec![h(":", "command"), h("/", "filter")];
+    let filtered = matches!(app.top(), Some(View::Table(t)) if t.model.filter().is_some());
+    if filtered || app.views.len() > 1 {
+        hints.push(h("esc", if filtered { "clear filter" } else { "back" }));
     }
-    h.push(("q", "quit"));
-    h
+    let namespaced = matches!(app.top(), Some(View::Table(t)) if t.kind.namespaced);
+    if namespaced {
+        hints.push(h("0", "all"));
+        for (i, ns) in app.favorites.iter().enumerate() {
+            hints.push(((i + 1).to_string(), ns.clone()));
+        }
+    }
+    hints.push(h("q", "quit"));
+    hints
 }
 
-fn draw_hints(frame: &mut Frame, area: Rect, hints: &[(&'static str, &'static str)]) {
+fn draw_hints(frame: &mut Frame, area: Rect, hints: &[(String, String)]) {
     let mut spans = Vec::with_capacity(hints.len() * 2);
     for (key, what) in hints {
         spans.push(Span::styled(format!(" <{key}>"), theme::key()));

@@ -9,6 +9,7 @@ use ::kube::core::DynamicObject;
 use async_trait::async_trait;
 use futures::stream::BoxStream;
 
+use crate::model::columns::PrinterColumn;
 use crate::model::registry::ResourceKind;
 
 /// What the header shows about the connection, taken from the kubeconfig.
@@ -77,6 +78,10 @@ pub trait Cluster: Send + Sync + 'static {
 
     /// Every resource kind the server serves, CRDs included.
     async fn discover(&self) -> Result<Vec<ResourceKind>, ClusterError>;
+
+    /// The printer columns of `kind`'s CRD at its version; `None` if it
+    /// isn't a CRD.
+    async fn printer_columns(&self, kind: &ResourceKind) -> Result<Option<Vec<PrinterColumn>>, ClusterError>;
 
     /// A never-ending stream of changes to the objects of `kind`.
     fn watch(&self, kind: &ResourceKind, params: &WatchParams) -> BoxStream<'static, WatchEvent>;

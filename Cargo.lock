@@ -1349,6 +1349,7 @@ dependencies = [
  "k8s-openapi",
  "kube",
  "ratatui",
+ "regex",
  "serde",
  "serde_json",
  "thiserror 2.0.21",

@@ -14,8 +14,8 @@ clean-room rewrite: no k9s code, config formats or visuals are copied.
 |---|---|---|---|
 | 0 | Plan + scaffold | done | #1 |
 | 1 | Scaffold: terminal lifecycle, CLI, logging, header, CI | done | #2 |
-| 2 | Discovery, `:` command mode, live generic table | in review | #3 |
-| 3 | Per-kind columns, sort, filter, namespaces, 5k-pod performance | not started | |
+| 2 | Discovery, `:` command mode, live generic table | done | #3 |
+| 3 | Per-kind columns, sort, filter, namespaces, 5k-pod performance | in review | #4 |
 | 4 | Read actions: YAML, describe, logs, drill-down, `:ctx` | not started | |
 | 5 | Write actions: delete, edit, scale, restart, shell, `--readonly` → **MVP** | not started | |
 | 6 | Release pipeline (cargo-dist, Homebrew, tag-on-merge) | not started | |
@@ -272,6 +272,12 @@ with the current view's keys.
   refuses to touch a cluster it didn't create, like kseal's e2e script. `seed` creates
   namespaces, Deployments, a CrashLoop pod, a Job, a multi-container pod, a Secret, a
   ConfigMap and a CRD with a few instances. `seed --scale 5000` adds the Pending pods.
+- Notes from M3 (5,017 pods on kind, release build): `0` → full all-namespaces table in ~300 ms;
+  filter keystrokes ~0.2 ms over 5k rows; a 200x60 frame 0.17 ms (`tests/perf.rs`, run with
+  `cargo test --release --test perf -- --ignored --nocapture`). When a table is too wide:
+  optional (kubectl `-o wide`) columns hide first, then the widest text columns shrink (NAME not
+  below 32), then other columns hide, NAME is cut last. `scripts/dev-cluster.sh load 5000`
+  creates Pending pods that only live in etcd.
 - Notes from M2: discovery is kube's aggregated endpoint (2 requests, 61 kinds in ~17 ms on
   kind), falling back to per-group discovery. The debounce is trailing-edge: the first change
   arms a 100 ms deadline and everything until then goes out as one snapshot. Snapshots are

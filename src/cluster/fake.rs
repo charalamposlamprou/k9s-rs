@@ -11,12 +11,15 @@ use kube::core::DynamicObject;
 use tokio::sync::broadcast;
 
 use super::{Cluster, ClusterError, ClusterInfo, WatchEvent, WatchParams};
+use crate::model::columns::PrinterColumn;
 use crate::model::registry::{Registry, ResourceKind};
 
 pub struct FakeCluster {
     pub info: ClusterInfo,
     pub version: Result<String, String>,
     pub kinds: Vec<ResourceKind>,
+    /// By `plural.group`.
+    pub printer_columns: HashMap<String, Vec<PrinterColumn>>,
     /// By plural.
     objects: Mutex<HashMap<String, Vec<DynamicObject>>>,
     live: broadcast::Sender<(String, WatchEvent)>,
@@ -28,6 +31,7 @@ impl FakeCluster {
             info: Self::info(),
             version: Ok("v1.35.0".into()),
             kinds: Registry::builtin().kinds().to_vec(),
+            printer_columns: HashMap::new(),
             objects: Mutex::default(),
             live: broadcast::channel(1024).0,
         }
@@ -77,6 +81,10 @@ impl Cluster for FakeCluster {
 
     async fn discover(&self) -> Result<Vec<ResourceKind>, ClusterError> {
         Ok(self.kinds.clone())
+    }
+
+    async fn printer_columns(&self, kind: &ResourceKind) -> Result<Option<Vec<PrinterColumn>>, ClusterError> {
+        Ok(self.printer_columns.get(&kind.full_name()).cloned())
     }
 
     fn watch(&self, kind: &ResourceKind, params: &WatchParams) -> BoxStream<'static, WatchEvent> {

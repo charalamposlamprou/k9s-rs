@@ -36,11 +36,17 @@ Logs never go to the terminal.
 | Key | |
 |---|---|
 | `:` | command: a resource (`:po`, `:deploy kube-system`, `:svc all`, any CRD by name or short name), or `:q`. `tab` completes |
+| `/` | filter rows as you type: a case-insensitive regex over name, namespace and columns; `/!x` inverts |
+| `0`…`9` | namespace: `0` all, `1`–`9` the ones shown in the hint bar |
+| `N` `A` `S` `P` (shift) | sort by name, age, status, namespace; again to reverse |
 | `j`/`k`, `↑`/`↓`, `pgup`/`pgdn`, `g`/`G` | move |
-| `esc` | back |
+| `esc` | clear the filter, then back |
 | `q`, `ctrl-c` | quit |
 
-Tables update live (Kubernetes watches, no polling). Discovery is cached in
+Tables update live (Kubernetes watches, no polling) and show the columns
+`kubectl get` does; CRDs show their printer columns. Rows are colored by
+health: amber for progressing, red for failing, grey for finished. Secrets
+show only their type and key count. Tables stay fast with 5,000+ pods. Discovery is cached in
 `$XDG_CACHE_HOME/k9s-rs/<context>/`, so CRDs complete from the first keypress.
 
 ## Development

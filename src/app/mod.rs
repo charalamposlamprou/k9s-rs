@@ -13,17 +13,19 @@ use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use crate::cluster::{ClusterInfo, WatchParams};
 use crate::model::age;
-use crate::model::columns::ColumnSet;
+use crate::model::columns::{ColKind, ColumnSet};
 use crate::model::registry::{Registry, ResourceKind};
 use crate::model::row::RowRef;
-use crate::model::table::TableModel;
+use crate::model::table::{SortKey, TableModel};
 use command::{Command, NsArg};
 use keymap::Action;
-use prompt::Prompt;
+use prompt::{Prompt, PromptKind};
 
 pub type ViewId = u64;
 
 const FLASH_FOR: Duration = Duration::from_secs(5);
+/// Namespaces reachable with 1-9.
+const MAX_FAVORITES: usize = 9;
 
 /// Everything the UI loop reacts to.
 #[derive(Debug)]
@@ -41,6 +43,11 @@ pub enum AppEvent {
     Rows {
         view: ViewId,
         rows: Vec<RowRef>,
+    },
+    /// A CRD's printer columns, found before its watch started.
+    Columns {
+        view: ViewId,
+        columns: Arc<ColumnSet>,
     },
     WatchError {
         view: ViewId,
@@ -114,6 +121,8 @@ pub struct App {
     pub now: i64,
     /// Rows the table showed in the last frame, for page up/down.
     pub page: usize,
+    /// Namespaces for 1-9, in the order they were first used.
+    pub favorites: Vec<String>,
     next_view: ViewId,
     quit: bool,
     dirty: bool,
@@ -121,9 +130,9 @@ pub struct App {
 
 impl App {
     pub fn new(info: ClusterInfo, namespace: String, readonly: bool) -> Self {
-        Self {
+        let mut app = Self {
             info,
-            namespace: Some(namespace),
+            namespace: Some(namespace.clone()),
             readonly,
             server_version: ServerVersion::Loading,
             registry: Registry::builtin(),
@@ -132,9 +141,23 @@ impl App {
             flash: None,
             now: age::now(),
             page: 20,
+            favorites: Vec::new(),
             next_view: 1,
             quit: false,
             dirty: true,
+        };
+        for ns in [namespace.as_str(), "default", "kube-system"] {
+            app.remember_namespace(ns);
+        }
+        app
+    }
+
+    fn remember_namespace(&mut self, ns: &str) {
+        if !self.favorites.iter().any(|f| f == ns) {
+            self.favorites.push(ns.to_owned());
+            if self.favorites.len() > MAX_FAVORITES {
+                self.favorites.remove(0);
+            }
         }
     }
 
@@ -197,6 +220,14 @@ impl App {
                     self.dirty = true;
                 }
             }
+            AppEvent::Columns { view, columns } => {
+                if let Some(t) = self.table_by_id(view) {
+                    let filter = t.model.filter().map(|f| f.raw.clone());
+                    t.model = TableModel::new(columns);
+                    t.model.set_filter(filter.as_deref().unwrap_or(""));
+                    self.dirty = true;
+                }
+            }
             AppEvent::WatchError { view, error } => {
                 if let Some(t) = self.table_by_id(view) {
                     t.error = Some(error);
@@ -247,7 +278,38 @@ impl App {
         match action {
             Action::Quit => self.quit = true,
             Action::Command => self.prompt = Some(Prompt::new(&self.registry)),
-            Action::Back => return self.back(),
+            Action::Back => {
+                if let Some(m) = model.filter(|m| m.filter().is_some()) {
+                    m.set_filter("");
+                } else {
+                    return self.back();
+                }
+            }
+            Action::Filter => {
+                let current = model.and_then(|m| m.filter()).map(|f| f.raw.clone()).unwrap_or_default();
+                self.prompt = Some(Prompt::filter(&current));
+            }
+            Action::SortName => model.into_iter().for_each(|m| m.sort_by(SortKey::Name)),
+            Action::SortNamespace => {
+                if let Some(t) = self.top_table().filter(|t| t.shows_namespace()) {
+                    t.model.sort_by(SortKey::Namespace);
+                }
+            }
+            Action::SortAge | Action::SortStatus => {
+                if let Some(m) = model {
+                    let col = if action == Action::SortAge {
+                        // The creation-time AGE column, else the first time column.
+                        m.column("AGE").or_else(|| m.columns.columns.iter().position(|c| c.kind == ColKind::Age))
+                    } else {
+                        m.column("STATUS")
+                    };
+                    match col {
+                        Some(c) => m.sort_by(SortKey::Column(c)),
+                        None => self.flash_info("no such column here"),
+                    }
+                }
+            }
+            Action::Namespace(n) => return self.switch_namespace(n),
             Action::Up => model.into_iter().for_each(|m| m.move_by(-1)),
             Action::Down => model.into_iter().for_each(|m| m.move_by(1)),
             Action::PageUp => model.into_iter().for_each(|m| m.move_by(-page)),
@@ -264,6 +326,9 @@ impl App {
             return Vec::new();
         }
         let Some(p) = self.prompt.as_mut() else { return Vec::new() };
+        if p.kind == PromptKind::Filter {
+            return self.filter_key(key);
+        }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let reg = &self.registry;
         match key.code {
@@ -284,6 +349,67 @@ impl App {
             _ => {}
         }
         Vec::new()
+    }
+
+    /// Typing in `/`: the table follows every keystroke. `esc` drops the
+    /// filter, `enter` keeps it.
+    fn filter_key(&mut self, key: KeyEvent) -> Vec<Effect> {
+        let Some(p) = self.prompt.as_mut() else { return Vec::new() };
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let reg = &self.registry;
+        match key.code {
+            KeyCode::Esc => {
+                p.clear(reg);
+                self.prompt = None;
+                if let Some(t) = self.top_table() {
+                    t.model.set_filter("");
+                }
+                return Vec::new();
+            }
+            KeyCode::Enter => {
+                self.prompt = None;
+                return Vec::new();
+            }
+            KeyCode::Backspace if p.input.is_empty() => {
+                self.prompt = None;
+                return Vec::new();
+            }
+            KeyCode::Backspace => p.backspace(reg),
+            KeyCode::Char('u') if ctrl => p.clear(reg),
+            KeyCode::Char('w') if ctrl => p.delete_word(reg),
+            KeyCode::Char(c) if !ctrl => p.push(c, reg),
+            _ => return Vec::new(),
+        }
+        let input = p.input.clone();
+        if let Some(t) = self.top_table() {
+            t.model.set_filter(&input);
+        }
+        Vec::new()
+    }
+
+    /// `0`: all namespaces; `1`-`9`: a remembered one. The table on top is
+    /// reopened in it.
+    fn switch_namespace(&mut self, n: u8) -> Vec<Effect> {
+        let ns = match n {
+            0 => None,
+            n => match self.favorites.get(n as usize - 1) {
+                Some(ns) => Some(ns.clone()),
+                None => return Vec::new(),
+            },
+        };
+        self.namespace = ns;
+        let Some(View::Table(t)) = self.views.last() else { return Vec::new() };
+        if !t.kind.namespaced || t.namespace == self.namespace {
+            return Vec::new();
+        }
+        let kind = t.kind.clone();
+        let filter = t.model.filter().map(|f| f.raw.clone());
+        let old = self.views.pop().map(|v| Effect::Unwatch(view_id(&v)));
+        let watch = self.push_table(kind);
+        if let (Some(f), Some(t)) = (filter, self.top_table()) {
+            t.model.set_filter(&f);
+        }
+        old.into_iter().chain([watch]).collect()
     }
 
     /// Runs a `:` command line.
@@ -317,7 +443,10 @@ impl App {
         let kind = self.registry.lookup(name).cloned().ok_or_else(|| format!("unknown resource {name:?}"))?;
         match namespace {
             Some(NsArg::All) => self.namespace = None,
-            Some(NsArg::Named(ns)) => self.namespace = Some(ns),
+            Some(NsArg::Named(ns)) => {
+                self.remember_namespace(&ns);
+                self.namespace = Some(ns);
+            }
             None => {}
         }
         let mut effects: Vec<Effect> = self.views.drain(..).map(|v| Effect::Unwatch(view_id(&v))).collect();

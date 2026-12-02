@@ -14,6 +14,13 @@ pub enum Action {
     PageDown,
     Top,
     Bottom,
+    Filter,
+    SortName,
+    SortAge,
+    SortStatus,
+    SortNamespace,
+    /// 0 is all namespaces, 1-9 the remembered ones.
+    Namespace(u8),
 }
 
 fn plain(key: &KeyEvent) -> bool {
@@ -50,6 +57,12 @@ pub fn table(key: KeyEvent) -> Option<Action> {
         KeyCode::Char('g') if plain(&key) => Action::Top,
         KeyCode::End => Action::Bottom,
         KeyCode::Char('G') if plain(&key) => Action::Bottom,
+        KeyCode::Char('/') if plain(&key) => Action::Filter,
+        KeyCode::Char('N') if plain(&key) => Action::SortName,
+        KeyCode::Char('A') if plain(&key) => Action::SortAge,
+        KeyCode::Char('S') if plain(&key) => Action::SortStatus,
+        KeyCode::Char('P') if plain(&key) => Action::SortNamespace,
+        KeyCode::Char(c @ '0'..='9') if plain(&key) => Action::Namespace(c as u8 - b'0'),
         _ => return None,
     };
     Some(action)
@@ -90,5 +103,18 @@ mod tests {
         assert_eq!(table(KeyEvent::new(KeyCode::Char('G'), KeyModifiers::SHIFT)), Some(Action::Bottom));
         assert_eq!(table(k(KeyCode::Char(':'))), Some(Action::Command));
         assert_eq!(table(k(KeyCode::Esc)), Some(Action::Back));
+    }
+
+    #[test]
+    fn filter_sort_namespaces() {
+        let shift = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::SHIFT);
+        assert_eq!(table(k(KeyCode::Char('/'))), Some(Action::Filter));
+        assert_eq!(table(shift('N')), Some(Action::SortName));
+        assert_eq!(table(shift('A')), Some(Action::SortAge));
+        assert_eq!(table(shift('S')), Some(Action::SortStatus));
+        assert_eq!(table(shift('P')), Some(Action::SortNamespace));
+        assert_eq!(table(k(KeyCode::Char('0'))), Some(Action::Namespace(0)));
+        assert_eq!(table(k(KeyCode::Char('7'))), Some(Action::Namespace(7)));
+        assert_eq!(table(ctrl('1')), None);
     }
 }

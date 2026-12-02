@@ -3,6 +3,8 @@
 #
 #   scripts/dev-cluster.sh up      create the cluster (idempotent)
 #   scripts/dev-cluster.sh seed    create test workloads (idempotent)
+#   scripts/dev-cluster.sh load N  N Pending pods across 50 namespaces (load-00…)
+#   scripts/dev-cluster.sh unload  remove them
 #   scripts/dev-cluster.sh down    delete the cluster
 #   scripts/dev-cluster.sh env     print `export KUBECONFIG=…`
 #
@@ -57,6 +59,26 @@ seed() {
   done
   "${k[@]}" -n shop create deployment web --image=nginx:1.27-alpine --replicas=3 --dry-run=client -o yaml | "${k[@]}" apply -f - >/dev/null
   "${k[@]}" -n shop create deployment api --image=busybox:1.36 --replicas=2 --dry-run=client -o yaml -- sh -c 'i=0; while true; do echo "api tick $i"; i=$((i+1)); sleep 2; done' | "${k[@]}" apply -f - >/dev/null
+  # Something failing, something finished, something with two containers.
+  "${k[@]}" -n shop create deployment crashy --image=busybox:1.36 --dry-run=client -o yaml -- sh -c 'echo starting; sleep 3; echo boom >&2; exit 1' | "${k[@]}" apply -f - >/dev/null
+  "${k[@]}" -n shop delete job once --ignore-not-found >/dev/null
+  "${k[@]}" -n shop create job once --image=busybox:1.36 -- sh -c 'echo done' >/dev/null
+  "${k[@]}" apply -f - >/dev/null <<'YAML'
+apiVersion: v1
+kind: Pod
+metadata: {name: duo, namespace: shop, labels: {app: duo}}
+spec:
+  containers:
+    - name: main
+      image: busybox:1.36
+      command: [sh, -c, 'i=0; while true; do echo "main line $i"; i=$((i+1)); sleep 1; done']
+    - name: sidecar
+      image: busybox:1.36
+      command: [sh, -c, 'while true; do echo "sidecar heartbeat"; sleep 5; done']
+YAML
+  "${k[@]}" -n shop create secret generic db --from-literal=user=admin --from-literal=password=hunter2 --dry-run=client -o yaml | "${k[@]}" apply -f - >/dev/null
+  "${k[@]}" -n shop create configmap web-config --from-literal=mode=dev --dry-run=client -o yaml | "${k[@]}" apply -f - >/dev/null
+
   # A CRD with printer columns and a short name, and a few instances.
   "${k[@]}" apply -f - >/dev/null <<'YAML'
 apiVersion: apiextensions.k8s.io/v1
@@ -98,6 +120,48 @@ YAML
   echo "dev-cluster: seeded namespaces shop, infra, and crontabs.stable.example.com"
 }
 
+# Pending pods are cheap: they only live in etcd, since no node matches
+# their nodeSelector.
+load() {
+  need kubectl
+  [ -f "$MARK" ] || { echo "dev-cluster: run 'up' first" >&2; exit 2; }
+  local n="${1:?usage: load N}" per=$(( ${1} / 50 )) k=(kubectl --context "$CTX")
+  for i in $(seq -w 0 49); do
+    cat <<YAML
+---
+apiVersion: v1
+kind: Namespace
+metadata: {name: load-$i}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: pending, namespace: load-$i}
+spec:
+  replicas: $per
+  selector: {matchLabels: {app: pending}}
+  template:
+    metadata: {labels: {app: pending}}
+    spec:
+      nodeSelector: {k9srs.dev/nowhere: "true"}
+      containers: [{name: pause, image: registry.k8s.io/pause:3.10}]
+YAML
+  done | "${k[@]}" apply -f - >/dev/null
+  echo "dev-cluster: waiting for $n pods…"
+  local have=0
+  for _ in $(seq 1 120); do
+    have=$("${k[@]}" get pods -A -l app=pending --no-headers 2>/dev/null | wc -l | tr -d ' ')
+    [ "$have" -ge "$n" ] && break
+    sleep 2
+  done
+  echo "dev-cluster: $have pending pods in load-00..load-49"
+}
+
+unload() {
+  need kubectl
+  kubectl --context "$CTX" delete ns $(seq -f 'load-%02g' 0 49) --ignore-not-found --wait=false >/dev/null
+  echo "dev-cluster: deleting load-00..load-49"
+}
+
 down() {
   need kind
   if ! exists; then echo "dev-cluster: $NAME isn't running"; rm -f "$MARK"; return; fi
@@ -109,7 +173,9 @@ down() {
 case "${1:-}" in
   up) up ;;
   seed) seed ;;
+  load) load "${2:-}" ;;
+  unload) unload ;;
   down) down ;;
   env) echo "export KUBECONFIG=$KUBECONFIG" ;;
-  *) sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+  *) sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac

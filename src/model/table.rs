@@ -6,6 +6,7 @@
 use std::sync::Arc;
 
 use super::columns::{ColKind, ColumnSet};
+use super::filter::Filter;
 use super::row::RowRef;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,6 +32,7 @@ pub struct TableModel {
     /// Indexes into `rows`, in display order.
     order: Vec<u32>,
     sort: Sort,
+    filter: Option<Filter>,
     cursor: usize,
     selected: Option<String>,
     offset: usize,
@@ -46,6 +48,7 @@ impl TableModel {
             rows: Vec::new(),
             order: Vec::new(),
             sort: Sort { key: SortKey::Name, desc: false },
+            filter: None,
             cursor: 0,
             selected: None,
             offset: 0,
@@ -87,6 +90,24 @@ impl TableModel {
     pub fn sort_by(&mut self, key: SortKey) {
         self.sort = if self.sort.key == key { Sort { key, desc: !self.sort.desc } } else { Sort { key, desc: false } };
         self.reorder();
+    }
+
+    pub fn filter(&self) -> Option<&Filter> {
+        self.filter.as_ref()
+    }
+
+    /// Filters the rows; an empty string clears the filter.
+    pub fn set_filter(&mut self, raw: &str) {
+        let filter = Filter::new(raw);
+        if filter != self.filter {
+            self.filter = filter;
+            self.reorder();
+        }
+    }
+
+    /// The column to sort by for a header name, e.g. "STATUS".
+    pub fn column(&self, name: &str) -> Option<usize> {
+        self.columns.columns.iter().position(|c| c.name == name)
     }
 
     pub fn widths(&self) -> &[usize] {
@@ -163,7 +184,11 @@ impl TableModel {
 
     fn reorder(&mut self) {
         let (rows, cols, sort) = (&self.rows, &self.columns.columns, self.sort);
-        self.order = (0..rows.len() as u32).collect();
+        self.order.clear();
+        match &self.filter {
+            Some(f) => self.order.extend((0..rows.len() as u32).filter(|&i| f.matches(&rows[i as usize]))),
+            None => self.order.extend(0..rows.len() as u32),
+        }
         self.order.sort_unstable_by(|&a, &b| {
             let (a, b) = (&rows[a as usize], &rows[b as usize]);
             let primary = match sort.key {
@@ -171,7 +196,7 @@ impl TableModel {
                 SortKey::Name => a.name.cmp(&b.name),
                 SortKey::Column(i) => match cols.get(i).map(|c| c.kind) {
                     // Ascending age: youngest, i.e. most recently created, first.
-                    Some(ColKind::Age) => b.created.cmp(&a.created),
+                    Some(ColKind::Age) => b.time(i).cmp(&a.time(i)),
                     Some(ColKind::Number) => number(&a.cells[i]).cmp(&number(&b.cells[i])),
                     _ => a.cells.get(i).cmp(&b.cells.get(i)),
                 },
@@ -197,7 +222,7 @@ fn number(cell: &str) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::columns::{Column, ColumnSet};
+    use crate::model::columns::ColumnSet;
     use crate::model::row::Row;
 
     pub fn row(ns: &str, name: &str, created: i64) -> RowRef {
@@ -212,7 +237,7 @@ mod tests {
     }
 
     fn model(rows: Vec<RowRef>) -> TableModel {
-        let kind = crate::model::registry::Registry::builtin().lookup("cm").unwrap().clone();
+        let kind = crate::model::registry::Registry::builtin().lookup("sa").unwrap().clone();
         let mut m = TableModel::new(Arc::new(ColumnSet::for_kind(&kind)));
         m.set_rows(rows);
         m
@@ -272,6 +297,21 @@ mod tests {
     }
 
     #[test]
+    fn filter_hides_rows_and_keeps_selection() {
+        let mut m = model(vec![row("a", "web-1", 1), row("a", "web-2", 1), row("a", "db-0", 1)]);
+        m.move_to(2);
+        assert_eq!(m.selected().unwrap().name, "web-2");
+        m.set_filter("web");
+        assert_eq!(names(&m), vec!["web-1", "web-2"]);
+        assert_eq!(m.selected().unwrap().name, "web-2");
+        assert_eq!(m.total(), 3);
+        m.set_filter("");
+        assert_eq!(m.len(), 3);
+        m.set_filter("zzz");
+        assert!(m.is_empty() && m.selected().is_none());
+    }
+
+    #[test]
     fn widths_fit_content() {
         let m = model(vec![row("kube-system", "coredns-abc", 1)]);
         assert_eq!(&m.widths()[..2], &["kube-system".len() + 2, "coredns-abc".len() + 2]);
@@ -282,6 +322,5 @@ mod tests {
         assert!(number("10") > number("9"));
         assert_eq!(number("3 (5m ago)"), 3);
         assert_eq!(number("<none>"), -1);
-        let _ = Column { name: "X".into(), kind: ColKind::Number };
     }
 }
