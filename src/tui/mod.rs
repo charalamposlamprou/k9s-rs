@@ -29,8 +29,10 @@ use tokio::task::JoinHandle;
 
 use crate::app::{App, AppEvent, Effect, TextKind, ViewId};
 use crate::cluster::{Cluster, cache};
+use crate::explain_gather::gather;
 use crate::model::age;
 use crate::model::columns::ColumnSet;
+use crate::model::explain::explain;
 use crate::model::registry::ResourceKind;
 use crate::render;
 use crate::{feed, ui};
@@ -381,6 +383,19 @@ impl Executor {
             }
             Effect::Logs { view, target, opts } => {
                 let handle = tokio::spawn(logstream::stream_logs(view, cluster, target, opts, tx));
+                self.track(view, handle);
+            }
+            Effect::Explain { view, target, kinds } => {
+                let handle = tokio::spawn(async move {
+                    let report = tokio::time::timeout(REQUEST_TIMEOUT, async {
+                        let input = gather(&*cluster, &kinds.registry(), &target, age::now()).await?;
+                        Ok(explain(&input))
+                    })
+                    .await
+                    .unwrap_or_else(|_| Err("timed out".into()));
+                    let _ = tx.send(AppEvent::Explained { view, report });
+                });
+                // Tracked, so leaving the view or switching context stops it.
                 self.track(view, handle);
             }
             Effect::Delete(target) => self.change(format!("deleted {}", target.label()), async move {

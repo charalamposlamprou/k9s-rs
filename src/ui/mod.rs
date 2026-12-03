@@ -1,6 +1,7 @@
 //! Drawing. Reads [`App`]; the only things it writes back are the scroll
 //! position and page size, which depend on the terminal's size.
 
+pub mod explain;
 pub mod logs;
 pub mod overlay;
 pub mod table;
@@ -37,6 +38,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         }
         Some(View::Text(t)) => text::draw(frame.buffer_mut(), body, t),
         Some(View::Logs(l)) => logs::draw(frame.buffer_mut(), body, l),
+        Some(View::Explain(e)) => explain::draw(frame.buffer_mut(), body, e),
         None => {
             if let Some(name) = app.waiting_for() {
                 let line = Line::styled(crate::app::waiting_text(name), theme::label());
@@ -181,7 +183,10 @@ fn hints_for(app: &App) -> Vec<(String, String)> {
     }
     // `?` early: when the bar is cut short, help still shows the rest.
     let search = if matches!(app.top(), Some(View::Text(_))) { "search" } else { "filter" };
-    let mut hints = vec![h(":", "command"), h("?", "help"), h("/", search)];
+    let mut hints = vec![h(":", "command"), h("?", "help")];
+    if !matches!(app.top(), Some(View::Explain(_))) {
+        hints.push(h("/", search));
+    }
     match app.top() {
         Some(View::Table(t)) => {
             let (filtered, faults) = (t.model.filter().is_some(), t.model.faults_only());
@@ -200,13 +205,13 @@ fn hints_for(app: &App) -> Vec<(String, String)> {
             match &t.mode {
                 TableMode::Contexts => hints.push(h("enter", "switch")),
                 TableMode::Containers { .. } => {
-                    hints.extend([h("enter", "logs"), h("y", "yaml")]);
+                    hints.extend([h("enter", "logs"), h("y", "yaml"), h("X", "explain")]);
                     if !app.readonly {
                         hints.push(h("s", "shell"));
                     }
                 }
                 TableMode::Resource => {
-                    hints.extend([h("enter", "open"), h("y", "yaml"), h("d", "describe")]);
+                    hints.extend([h("enter", "open"), h("y", "yaml"), h("d", "describe"), h("X", "explain")]);
                     if t.kind.is("", "pods") {
                         hints.push(h("l", "logs"));
                     }
@@ -237,6 +242,14 @@ fn hints_for(app: &App) -> Vec<(String, String)> {
             hints.extend([h("f", "follow"), h("t", "timestamps"), h("w", "wrap")]);
             hints.push(h("esc", if l.filter.is_some() { "clear filter" } else { "back" }));
         }
+        Some(View::Explain(_)) => hints.extend([
+            h("enter", "describe"),
+            h("l", "logs"),
+            h("E", "events"),
+            h("r", "refresh"),
+            h("w", "wrap"),
+            h("esc", "back"),
+        ]),
         None => {}
     }
     if matches!(app.top(), Some(View::Table(_))) {
@@ -261,6 +274,7 @@ pub fn help_for(app: &App) -> Vec<(&'static str, &'static str)> {
             ("enter", "open: pods of a workload or namespace, containers of a pod, logs of a container"),
             ("y", "YAML"),
             ("d", "describe"),
+            ("X", "explain: what is wrong with the object, worst first"),
             ("l p", "logs, previous logs (pods and containers)"),
             ("^z", "show only rows that need attention"),
             ("0 1-9", "all namespaces, a namespace from the hint bar"),
@@ -286,6 +300,13 @@ pub fn help_for(app: &App) -> Vec<(&'static str, &'static str)> {
             keys.extend([("n N", "next, previous match"), ("w", "wrap lines"), ("x", "reveal or mask a Secret")])
         }
         Some(View::Logs(_)) => keys.extend([("f", "follow (G too)"), ("t", "timestamps"), ("w", "wrap lines")]),
+        Some(View::Explain(_)) => keys.extend([
+            ("enter", "describe the object a finding points at"),
+            ("l", "logs (the previous ones for a crash loop)"),
+            ("E", "events behind a finding"),
+            ("r", "refresh the report"),
+            ("w", "wrap the details"),
+        ]),
     }
     keys.extend([("?", "this help"), ("q ^c", "quit")]);
     keys

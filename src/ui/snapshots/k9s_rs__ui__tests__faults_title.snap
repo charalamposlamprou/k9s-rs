@@ -11,4 +11,4 @@ expression: screen
 "│                                                                                                  │"
 "╰──────────────────────────────────────────────────────────────────────────────────────────────────╯"
 " pods(shop)                                         <0> all  <1> shop  <2> default  <3> kube-system "
-" <:> command  <?> help  </> filter  <esc> clear faults  <enter> open  <y> yaml  <d> describe  <l> lo"
+" <:> command  <?> help  </> filter  <esc> clear faults  <enter> open  <y> yaml  <d> describe  <X> ex"

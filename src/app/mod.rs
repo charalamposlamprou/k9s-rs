@@ -3,6 +3,7 @@
 //! results come back as further [`AppEvent`]s.
 
 pub mod command;
+mod explain;
 pub mod keymap;
 pub mod overlay;
 pub mod prompt;
@@ -15,9 +16,11 @@ use std::time::{Duration, Instant};
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use crate::cluster::{ClusterInfo, LogOpts, LogTarget, WatchParams};
+use crate::explain_gather::ExplainKinds;
 use crate::feed::WatchHealth;
 use crate::model::age;
 use crate::model::columns::{ColKind, ColumnSet};
+use crate::model::explain::Finding;
 use crate::model::filter::Filter;
 use crate::model::registry::{Registry, ResourceKind};
 use crate::model::row::{Row, RowRef};
@@ -26,7 +29,7 @@ use command::{Command, NsArg};
 use keymap::Action;
 use overlay::{Confirm, Input, Overlay, Pending, PickFor, Picker};
 use prompt::{Prompt, PromptKind};
-pub use views::{LogView, ObjectRef, TableMode, TableView, TextKind, TextView, View};
+pub use views::{ExplainView, LogView, ObjectRef, TableMode, TableView, TextKind, TextView, View};
 
 pub type ViewId = u64;
 
@@ -79,6 +82,11 @@ pub enum AppEvent {
         view: ViewId,
         error: Option<String>,
     },
+    /// What gathering and judging an object came to.
+    Explained {
+        view: ViewId,
+        report: Result<Vec<Finding>, String>,
+    },
     /// The log stream dropped and was reopened.
     LogResumed {
         view: ViewId,
@@ -117,6 +125,12 @@ pub enum Effect {
         view: ViewId,
         target: LogTarget,
         opts: LogOpts,
+    },
+    /// Gathers what `target` needs to be explained and reports the findings.
+    Explain {
+        view: ViewId,
+        target: Box<ObjectRef>,
+        kinds: Box<ExplainKinds>,
     },
     SwitchContext(String),
     Delete(Box<ObjectRef>),
@@ -397,6 +411,7 @@ impl App {
                     self.dirty = true;
                 }
             }
+            AppEvent::Explained { view, report } => self.explained(view, report),
             AppEvent::LogLines { view, lines } => {
                 if let Some(View::Logs(l)) = self.views.iter_mut().find(|v| v.id() == view) {
                     l.push(lines);
@@ -472,6 +487,7 @@ impl App {
             Some(View::Table(_)) | None => keymap::table(key),
             Some(View::Text(_)) => keymap::text(key),
             Some(View::Logs(_)) => keymap::logs(key),
+            Some(View::Explain(_)) => keymap::explain(key),
         };
         let Some(action) = action else { return Vec::new() };
         match action {
@@ -483,6 +499,7 @@ impl App {
                     Some(View::Table(_)) | None => self.table_action(action),
                     Some(View::Text(_)) => self.text_action(action),
                     Some(View::Logs(_)) => self.logs_action(action),
+                    Some(View::Explain(_)) => self.explain_action(action),
                 };
             }
         }
@@ -543,6 +560,7 @@ impl App {
             Action::Describe => return self.open_text(TextKind::Describe),
             Action::Logs => return self.logs_for_selection(false),
             Action::PreviousLogs => return self.logs_for_selection(true),
+            Action::Explain => return self.open_explain(),
             Action::Delete | Action::Edit | Action::ShellOrScale | Action::Restart => return self.write_action(action),
             _ => {}
         }
@@ -906,7 +924,7 @@ impl App {
                 l.top = 0;
                 l.follow = true;
             }
-            None => {}
+            Some(View::Explain(_)) | None => {}
         }
     }
 
@@ -1115,6 +1133,11 @@ impl App {
             }
             TableMode::Contexts => return Vec::new(),
         };
+        self.push_text(target, what)
+    }
+
+    /// Pushes a YAML or describe view of `target`, loading.
+    fn push_text(&mut self, target: ObjectRef, what: TextKind) -> Vec<Effect> {
         let id = self.next_id();
         self.views.push(View::Text(TextView {
             id,

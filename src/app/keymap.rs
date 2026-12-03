@@ -35,6 +35,8 @@ pub enum Action {
     /// Shell into a pod or container, or scale a workload.
     ShellOrScale,
     Restart,
+    /// What is wrong with the object.
+    Explain,
     // Text and logs
     Next,
     Prev,
@@ -42,6 +44,9 @@ pub enum Action {
     Reveal,
     Follow,
     Timestamps,
+    // Explain
+    Events,
+    Refresh,
 }
 
 fn plain(key: &KeyEvent) -> bool {
@@ -108,6 +113,7 @@ pub fn table(key: KeyEvent) -> Option<Action> {
         KeyCode::Char('e') => Action::Edit,
         KeyCode::Char('s') => Action::ShellOrScale,
         KeyCode::Char('r') => Action::Restart,
+        KeyCode::Char('X') => Action::Explain,
         KeyCode::Char('N') => Action::SortName,
         KeyCode::Char('A') => Action::SortAge,
         KeyCode::Char('S') => Action::SortStatus,
@@ -154,6 +160,25 @@ pub fn logs(key: KeyEvent) -> Option<Action> {
     Some(action)
 }
 
+/// Bindings in an explain view.
+pub fn explain(key: KeyEvent) -> Option<Action> {
+    if let Some(a) = common(key) {
+        return Some(a);
+    }
+    if !plain(&key) {
+        return None;
+    }
+    let action = match key.code {
+        KeyCode::Enter => Action::Enter,
+        KeyCode::Char('l') => Action::Logs,
+        KeyCode::Char('E') => Action::Events,
+        KeyCode::Char('r') => Action::Refresh,
+        KeyCode::Char('w') => Action::Wrap,
+        _ => return None,
+    };
+    Some(action)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -176,7 +201,7 @@ mod tests {
 
     #[test]
     fn quit_keys() {
-        for map in [table, text, logs] {
+        for map in [table, text, logs, explain] {
             assert_eq!(map(c('q')), Some(Action::Quit));
             assert_eq!(map(ctrl('c')), Some(Action::Quit));
         }
@@ -227,6 +252,21 @@ mod tests {
         assert_eq!(table(c('s')), Some(Action::ShellOrScale));
         assert_eq!(table(c('r')), Some(Action::Restart));
         assert_eq!(logs(ctrl('d')), None, "no delete from logs");
+    }
+
+    #[test]
+    fn explain_keys() {
+        assert_eq!(table(shift('X')), Some(Action::Explain));
+        assert_eq!(text(shift('X')), None);
+        assert_eq!(explain(k(KeyCode::Enter)), Some(Action::Enter));
+        assert_eq!(explain(c('l')), Some(Action::Logs));
+        assert_eq!(explain(shift('E')), Some(Action::Events));
+        assert_eq!(explain(c('r')), Some(Action::Refresh));
+        assert_eq!(explain(c('w')), Some(Action::Wrap));
+        assert_eq!(explain(c('j')), Some(Action::Down));
+        assert_eq!(explain(c('q')), Some(Action::Quit));
+        assert_eq!(explain(c('y')), None);
+        assert_eq!(explain(ctrl('d')), None, "nothing to delete here");
     }
 
     #[test]

@@ -59,6 +59,16 @@ impl Cluster for Disconnected {
         none()
     }
 
+    async fn list(
+        &self,
+        _: &ResourceKind,
+        _: Option<&str>,
+        _: Option<&str>,
+        _: Option<&str>,
+    ) -> Result<Vec<DynamicObject>, ClusterError> {
+        none()
+    }
+
     async fn events_for(&self, _: Option<&str>, _: &str) -> Result<Vec<Event>, ClusterError> {
         none()
     }
@@ -106,6 +116,8 @@ mod tests {
         assert_eq!(c.contexts().len(), 1);
         assert_eq!(c.server_version().await.unwrap_err().to_string(), "no context selected");
         assert!(c.discover().await.is_err());
+        let pods = crate::model::registry::Registry::builtin().lookup("po").unwrap().clone();
+        assert!(c.list(&pods, None, None, None).await.is_err());
         let w =
             c.watch(&crate::model::registry::Registry::builtin().lookup("po").unwrap().clone(), &Default::default());
         let mut w = w;

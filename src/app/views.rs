@@ -7,6 +7,7 @@ use regex::{Regex, RegexBuilder};
 use super::ViewId;
 use crate::cluster::LogTarget;
 use crate::feed::WatchHealth;
+use crate::model::explain::Finding;
 use crate::model::filter::Filter;
 use crate::model::registry::ResourceKind;
 use crate::model::table::TableModel;
@@ -234,10 +235,64 @@ impl LogView {
     }
 }
 
+/// What is wrong with an object, worst first.
+pub struct ExplainView {
+    pub id: ViewId,
+    pub target: ObjectRef,
+    pub findings: Vec<Finding>,
+    pub selected: usize,
+    /// A report is on its way; the old findings stay until it arrives.
+    pub loading: bool,
+    /// Why the last report failed; the findings are cleared with it.
+    pub error: Option<String>,
+    /// First finding shown.
+    pub top: usize,
+    /// Lines that fit, from the last frame.
+    pub height: usize,
+    /// Wrap the details instead of clipping them to one line.
+    pub wrap: bool,
+}
+
+impl ExplainView {
+    pub fn new(id: ViewId, target: ObjectRef) -> Self {
+        Self {
+            id,
+            target,
+            findings: Vec::new(),
+            selected: 0,
+            loading: true,
+            error: None,
+            top: 0,
+            height: 20,
+            wrap: false,
+        }
+    }
+
+    /// "explain deployment/web".
+    pub fn title(&self) -> String {
+        format!("explain {}/{}", self.target.kind.singular, self.target.name)
+    }
+
+    pub fn selected_finding(&self) -> Option<&Finding> {
+        self.findings.get(self.selected)
+    }
+
+    pub fn move_by(&mut self, delta: isize) {
+        let last = self.findings.len().saturating_sub(1) as isize;
+        self.selected = (self.selected as isize + delta).clamp(0, last) as usize;
+    }
+
+    /// Findings per page for page up/down: each takes a few lines.
+    pub fn page(&self) -> isize {
+        (self.height / 3).max(1) as isize
+    }
+}
+
 pub enum View {
     Table(TableView),
     Text(TextView),
     Logs(LogView),
+    Explain(ExplainView),
 }
 
 impl View {
@@ -246,6 +301,7 @@ impl View {
             View::Table(t) => t.id,
             View::Text(t) => t.id,
             View::Logs(l) => l.id,
+            View::Explain(e) => e.id,
         }
     }
 
@@ -254,6 +310,7 @@ impl View {
             View::Table(t) => t.title(),
             View::Text(t) => t.title(),
             View::Logs(l) => l.title(),
+            View::Explain(e) => e.title(),
         }
     }
 }

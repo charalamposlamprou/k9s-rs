@@ -411,3 +411,101 @@ fn no_view_yet_draws_the_frame_without_a_body() {
     assert!(out.lines().nth(1).unwrap().contains("waiting for discovery to find \"ct\"…"), "body text: {out}");
     insta::assert_snapshot!(out);
 }
+
+fn explain_app(findings: Vec<crate::model::explain::Finding>) -> App {
+    use crate::app::Effect;
+    let mut app = app("shop", false);
+    pods(&mut app, &[("shop", "web-crash", 45)]);
+    let effects = press(&mut app, KeyCode::Char('X'));
+    let Effect::Explain { view, .. } = effects[0] else { panic!("{effects:?}") };
+    app.update(AppEvent::Explained { view, report: Ok(findings) });
+    app
+}
+
+fn findings() -> Vec<crate::model::explain::Finding> {
+    use crate::model::explain::{Evidence, Finding, Severity};
+    let f = |severity, title: &str, detail: &str| Finding {
+        severity,
+        title: title.into(),
+        detail: detail.into(),
+        evidence: Evidence::None,
+    };
+    vec![
+        f(
+            Severity::Error,
+            "app: CrashLoopBackOff",
+            "back-off 5m0s restarting failed container=app pod=web-crash_shop; the container exited with code 1 after starting up",
+        ),
+        f(Severity::Warn, "readiness probe failing", "Readiness probe failed: HTTP probe failed with statuscode: 503"),
+        f(Severity::Info, "image pulled", ""),
+    ]
+}
+
+#[test]
+fn explain_view() {
+    let mut app = explain_app(findings());
+    keys(&mut app, "w");
+    insta::assert_snapshot!(render_at(&mut app, 70, 14));
+}
+
+#[test]
+fn explain_view_clips_details_to_one_line() {
+    let mut app = explain_app(findings());
+    keys(&mut app, "j");
+    insta::assert_snapshot!(render_at(&mut app, 70, 12));
+}
+
+#[test]
+fn explain_view_loading_and_failed() {
+    let mut app = app("shop", false);
+    pods(&mut app, &[("shop", "web-1", 45)]);
+    let effects = press(&mut app, KeyCode::Char('X'));
+    let crate::app::Effect::Explain { view, .. } = effects[0] else { panic!("{effects:?}") };
+    let screen = render_at(&mut app, 70, 8);
+    assert!(screen.contains("explain pod/web-1") && screen.contains("loading…"), "{screen}");
+    app.update(AppEvent::Explained { view, report: Err("pods \"web-1\" not found".into()) });
+    let screen = render_at(&mut app, 70, 8);
+    assert!(screen.contains("pods \"web-1\" not found") && !screen.contains("loading"), "{screen}");
+}
+
+#[test]
+fn explain_view_scrolls_to_keep_the_selection_visible() {
+    let mut app = explain_app(findings());
+    keys(&mut app, "w");
+    // Only two lines fit: the selection must stay on screen.
+    keys(&mut app, "G");
+    let screen = render_at(&mut app, 70, 8);
+    assert!(screen.contains("image pulled") && !screen.contains("CrashLoopBackOff"), "{screen}");
+    keys(&mut app, "g");
+    assert!(render_at(&mut app, 70, 8).contains("CrashLoopBackOff"));
+}
+
+#[test]
+fn explain_hints_and_help() {
+    let mut app = explain_app(findings());
+    let hints = render_at(&mut app, 120, 8).lines().last().unwrap().to_owned();
+    for want in ["<enter> describe", "<l> logs", "<E> events", "<r> refresh", "<w> wrap", "<esc> back"] {
+        assert!(hints.contains(want), "{want} in {hints}");
+    }
+    keys(&mut app, "?");
+    let screen = render_at(&mut app, 120, 30);
+    assert!(screen.contains("refresh the report") && screen.contains("events behind a finding"), "{screen}");
+    let mut app = app_rw();
+    pods(&mut app, &[("shop", "web-1", 45)]);
+    let hints = render_at(&mut app, 160, 6).lines().last().unwrap().to_owned();
+    assert!(hints.contains("<d> describe  <X> explain"), "{hints}");
+}
+
+#[test]
+fn explain_view_highlights_the_selected_title() {
+    let mut app = explain_app(findings());
+    keys(&mut app, "j");
+    let mut term = Terminal::new(TestBackend::new(70, 12)).unwrap();
+    term.draw(|f| draw(f, &mut app)).unwrap();
+    let buf = term.backend().buffer();
+    // Rows: header, border, then finding 1 (2 lines), finding 2 title.
+    let bg = |y: u16| buf[(10, y)].bg;
+    assert_eq!(bg(4), crate::ui::theme::selected().bg.unwrap(), "the second finding's title");
+    assert_ne!(bg(2), bg(4));
+    assert_ne!(bg(5), bg(4), "its detail is not highlighted");
+}

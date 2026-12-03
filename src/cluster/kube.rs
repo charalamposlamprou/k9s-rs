@@ -227,6 +227,23 @@ impl Cluster for KubeCluster {
         Ok(self.dynamic_api(kind, namespace).get(name).await?)
     }
 
+    async fn list(
+        &self,
+        kind: &ResourceKind,
+        namespace: Option<&str>,
+        label_selector: Option<&str>,
+        field_selector: Option<&str>,
+    ) -> Result<Vec<DynamicObject>, ClusterError> {
+        let mut lp = ListParams::default();
+        if let Some(l) = label_selector {
+            lp = lp.labels(l);
+        }
+        if let Some(f) = field_selector {
+            lp = lp.fields(f);
+        }
+        Ok(self.dynamic_api(kind, namespace).list(&lp).await?.items)
+    }
+
     async fn events_for(&self, namespace: Option<&str>, uid: &str) -> Result<Vec<Event>, ClusterError> {
         let api: Api<Event> = match namespace {
             Some(ns) => Api::namespaced(self.client.clone(), ns),

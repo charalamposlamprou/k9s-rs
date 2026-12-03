@@ -1,0 +1,161 @@
+//! The explain view's keys, and opening it (and an events table) from
+//! elsewhere.
+
+use std::sync::Arc;
+
+use super::keymap::Action;
+use super::{App, Effect, ExplainView, LogTarget, ObjectRef, TableMode, TextKind, View, ViewId, WatchParams};
+use crate::explain_gather::ExplainKinds;
+use crate::model::columns::ColumnSet;
+use crate::model::explain::{Evidence, Finding};
+use crate::model::registry::Registry;
+use crate::model::table::SortKey;
+
+impl App {
+    /// `X`: explains the selected object (a container's pod, in a
+    /// container table). Read-only, so allowed in `--readonly`.
+    pub(super) fn open_explain(&mut self) -> Vec<Effect> {
+        let Some((t, row)) = self.selected() else { return Vec::new() };
+        let namespace = (!row.namespace.is_empty()).then(|| row.namespace.clone());
+        let target = match &t.mode {
+            TableMode::Resource => ObjectRef { kind: t.kind.clone(), namespace, name: row.name.clone() },
+            TableMode::Containers { pod } => ObjectRef { kind: t.kind.clone(), namespace, name: pod.clone() },
+            TableMode::Contexts => return Vec::new(),
+        };
+        let id = self.next_id();
+        self.views.push(View::Explain(ExplainView::new(id, target.clone())));
+        vec![self.explain_effect(id, target)]
+    }
+
+    fn explain_effect(&self, view: ViewId, target: ObjectRef) -> Effect {
+        Effect::Explain { view, target: Box::new(target), kinds: Box::new(ExplainKinds::from_registry(&self.registry)) }
+    }
+
+    /// A report arrived: it replaces the findings, or, if gathering failed,
+    /// is shown as the error in their place (stale findings would mislead,
+    /// e.g. about an object that was deleted meanwhile).
+    pub(super) fn explained(&mut self, view: ViewId, report: Result<Vec<Finding>, String>) {
+        let Some(View::Explain(e)) = self.views.iter_mut().find(|v| v.id() == view) else { return };
+        e.loading = false;
+        match report {
+            Ok(findings) => {
+                e.findings = findings;
+                e.error = None;
+            }
+            Err(msg) => {
+                e.findings.clear();
+                e.error = Some(msg);
+            }
+        }
+        e.move_by(0);
+        self.dirty = true;
+    }
+
+    pub(super) fn explain_action(&mut self, action: Action) -> Vec<Effect> {
+        let Some(View::Explain(e)) = self.views.last_mut() else { return Vec::new() };
+        let page = e.page();
+        match action {
+            Action::Back => return self.back(),
+            Action::Up => e.move_by(-1),
+            Action::Down => e.move_by(1),
+            Action::PageUp => e.move_by(-page),
+            Action::PageDown => e.move_by(page),
+            Action::Top => e.selected = 0,
+            Action::Bottom => e.move_by(isize::MAX / 2),
+            Action::Wrap => e.wrap = !e.wrap,
+            Action::Refresh => {
+                // The old findings stay until the new report arrives.
+                e.loading = true;
+                let (id, target) = (e.id, e.target.clone());
+                return vec![self.explain_effect(id, target)];
+            }
+            Action::Enter | Action::Logs | Action::Events => {
+                let Some(evidence) = e.selected_finding().map(|f| f.evidence.clone()) else { return Vec::new() };
+                return match action {
+                    Action::Enter => self.describe_evidence(&evidence),
+                    Action::Logs => self.logs_of_evidence(&evidence),
+                    _ => self.events_of_evidence(&evidence),
+                };
+            }
+            _ => {}
+        }
+        Vec::new()
+    }
+
+    /// The object a finding points at: a container's is its pod.
+    fn evidence_target(&self, evidence: &Evidence) -> Option<ObjectRef> {
+        let (plural, namespace, name) = match evidence {
+            Evidence::Object { kind, namespace, name } => (kind.as_str(), namespace.clone(), name.clone()),
+            Evidence::Container { namespace, pod, .. } => ("pods", Some(namespace.clone()), pod.clone()),
+            Evidence::None | Evidence::Events { .. } => return None,
+        };
+        let kind = self.registry.lookup(plural)?.clone();
+        Some(ObjectRef { kind, namespace, name })
+    }
+
+    fn describe_evidence(&mut self, evidence: &Evidence) -> Vec<Effect> {
+        match self.evidence_target(evidence) {
+            Some(target) => self.push_text(target, TextKind::Describe),
+            None => {
+                self.flash_info("nothing to describe for this finding");
+                Vec::new()
+            }
+        }
+    }
+
+    fn logs_of_evidence(&mut self, evidence: &Evidence) -> Vec<Effect> {
+        match evidence {
+            Evidence::Container { namespace, pod, container, previous } => self.open_logs(
+                LogTarget { namespace: namespace.clone(), pod: pod.clone(), container: Some(container.clone()) },
+                *previous,
+            ),
+            // Which container isn't known here: the API server picks the
+            // only one, or names the choices in its error.
+            Evidence::Object { kind, namespace, name } if kind == "pods" => self.open_logs(
+                LogTarget { namespace: namespace.clone().unwrap_or_default(), pod: name.clone(), container: None },
+                false,
+            ),
+            _ => {
+                self.flash_info("logs are for pods and containers");
+                Vec::new()
+            }
+        }
+    }
+
+    fn events_of_evidence(&mut self, evidence: &Evidence) -> Vec<Effect> {
+        match evidence {
+            Evidence::Events { namespace, uid, label } => {
+                self.open_events(namespace.clone(), uid.clone(), label.clone())
+            }
+            // Only an uid selects events, and these don't carry one.
+            _ => {
+                self.flash_info("no events link for this finding");
+                Vec::new()
+            }
+        }
+    }
+
+    /// Pushes a watched table of the events about the object with `uid`,
+    /// most recently seen first. `label` names it, e.g. "pod web-1".
+    pub fn open_events(&mut self, namespace: Option<String>, uid: String, label: String) -> Vec<Effect> {
+        let kind = self
+            .registry
+            .lookup("events")
+            .cloned()
+            .unwrap_or_else(|| Registry::builtin().lookup("events").cloned().expect("builtin"));
+        let columns = Arc::new(ColumnSet::for_kind(&kind));
+        let params = WatchParams {
+            namespace: namespace.filter(|_| kind.namespaced),
+            label_selector: None,
+            field_selector: Some(format!("involvedObject.uid={uid}")),
+        };
+        let effect =
+            self.push_watched(kind, TableMode::Resource, params, columns, None, Some(format!("events of {label}")));
+        if let Some(t) = self.top_table()
+            && let Some(c) = t.model.column("LAST SEEN")
+        {
+            t.model.sort_by(SortKey::Column(c));
+        }
+        vec![effect]
+    }
+}
