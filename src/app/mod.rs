@@ -366,8 +366,10 @@ impl App {
             AppEvent::Columns { view, columns } => {
                 if let Some(t) = self.table_by_id(view) {
                     let filter = t.model.filter().map(|f| f.raw.clone());
+                    let faults = t.model.faults_only();
                     t.model = TableModel::new(columns);
                     t.model.set_filter(filter.as_deref().unwrap_or(""));
+                    t.model.set_faults_only(faults);
                     self.dirty = true;
                 }
             }
@@ -507,6 +509,11 @@ impl App {
             Action::Filter => {
                 let current = model.and_then(|m| m.filter()).map(|f| f.raw.clone()).unwrap_or_default();
                 self.prompt = Some(Prompt::filter(&current));
+            }
+            Action::Faults => {
+                if let Some(m) = model {
+                    m.set_faults_only(!m.faults_only());
+                }
             }
             Action::SortName => model.into_iter().for_each(|m| m.sort_by(SortKey::Name)),
             Action::SortNamespace => {
@@ -1022,11 +1029,15 @@ impl App {
         }
         let kind = t.kind.clone();
         let filter = t.model.filter().map(|f| f.raw.clone());
+        let faults = t.model.faults_only();
         let old = self.views.pop().map(|v| Effect::Unwatch(v.id()));
         let ns = self.namespace.clone();
         let watch = self.push_table(kind, ns, None, None);
         if let (Some(f), Some(t)) = (filter, self.top_table()) {
             t.model.set_filter(&f);
+        }
+        if let Some(t) = self.top_table() {
+            t.model.set_faults_only(faults);
         }
         old.into_iter().chain([watch]).collect()
     }

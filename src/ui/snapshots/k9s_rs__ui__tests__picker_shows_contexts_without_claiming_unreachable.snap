@@ -11,4 +11,4 @@ expression: render(&mut app)
 "│                                                                                                  │"
 "╰──────────────────────────────────────────────────────────────────────────────────────────────────╯"
 " no context named "x"                                                                               "
-" <:> command  <?> help  </> filter  <enter> switch  <q> quit                                        "
+" <:> command  <?> help  </> filter  <^z> faults  <enter> switch  <q> quit                           "

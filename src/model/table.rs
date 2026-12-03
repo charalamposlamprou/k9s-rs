@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use super::columns::{ColKind, ColumnSet};
 use super::filter::Filter;
-use super::row::RowRef;
+use super::row::{Health, RowRef};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SortKey {
@@ -33,6 +33,8 @@ pub struct TableModel {
     order: Vec<u32>,
     sort: Sort,
     filter: Option<Filter>,
+    /// Only rows that need attention (Warn or Error).
+    faults_only: bool,
     cursor: usize,
     selected: Option<String>,
     offset: usize,
@@ -49,6 +51,7 @@ impl TableModel {
             order: Vec::new(),
             sort: Sort { key: SortKey::Name, desc: false },
             filter: None,
+            faults_only: false,
             cursor: 0,
             selected: None,
             offset: 0,
@@ -101,6 +104,18 @@ impl TableModel {
         let filter = Filter::new(raw);
         if filter != self.filter {
             self.filter = filter;
+            self.reorder();
+        }
+    }
+
+    pub fn faults_only(&self) -> bool {
+        self.faults_only
+    }
+
+    /// Shows only rows that are Warn or Error; composes with the filter.
+    pub fn set_faults_only(&mut self, on: bool) {
+        if on != self.faults_only {
+            self.faults_only = on;
             self.reorder();
         }
     }
@@ -185,10 +200,12 @@ impl TableModel {
     fn reorder(&mut self) {
         let (rows, cols, sort) = (&self.rows, &self.columns.columns, self.sort);
         self.order.clear();
-        match &self.filter {
-            Some(f) => self.order.extend((0..rows.len() as u32).filter(|&i| f.matches(&rows[i as usize]))),
-            None => self.order.extend(0..rows.len() as u32),
-        }
+        let (filter, faults_only) = (&self.filter, self.faults_only);
+        self.order.extend((0..rows.len() as u32).filter(|&i| {
+            let r = &rows[i as usize];
+            (!faults_only || matches!(r.health, Health::Warn | Health::Error))
+                && filter.as_ref().is_none_or(|f| f.matches(r))
+        }));
         self.order.sort_unstable_by(|&a, &b| {
             let (a, b) = (&rows[a as usize], &rows[b as usize]);
             let primary = match sort.key {
@@ -236,6 +253,15 @@ mod tests {
         })
     }
 
+    impl Row {
+        fn with(mut self, name: &str) -> Row {
+            self.key = name.into();
+            self.name = name.into();
+            self.cells = vec![String::new()].into();
+            self
+        }
+    }
+
     fn model(rows: Vec<RowRef>) -> TableModel {
         let kind = crate::model::registry::Registry::builtin().lookup("sa").unwrap().clone();
         let mut m = TableModel::new(Arc::new(ColumnSet::for_kind(&kind)));
@@ -245,6 +271,41 @@ mod tests {
 
     fn names(m: &TableModel) -> Vec<&str> {
         (0..m.len()).map(|i| m.row(i).unwrap().name.as_str()).collect()
+    }
+
+    fn health_row(name: &str, health: crate::model::row::Health) -> RowRef {
+        Arc::new(Row { health, ..Row::default() }.with(name))
+    }
+
+    #[test]
+    fn faults_only_keeps_warn_and_error_rows() {
+        use crate::model::row::Health::*;
+        let mut m = model(vec![
+            health_row("a-ok", Ok),
+            health_row("b-warn", Warn),
+            health_row("c-done", Done),
+            health_row("d-err", Error),
+        ]);
+        m.move_to(3);
+        m.set_faults_only(true);
+        assert!(m.faults_only());
+        assert_eq!(names(&m), vec!["b-warn", "d-err"]);
+        assert_eq!(m.total(), 4);
+        assert_eq!(m.selected().unwrap().name, "d-err", "selection follows the key");
+        m.set_faults_only(false);
+        assert_eq!(m.len(), 4);
+        assert_eq!(m.selected().unwrap().name, "d-err");
+    }
+
+    #[test]
+    fn faults_compose_with_the_filter() {
+        use crate::model::row::Health::*;
+        let mut m = model(vec![health_row("web-ok", Ok), health_row("web-err", Error), health_row("db-err", Error)]);
+        m.set_faults_only(true);
+        m.set_filter("web");
+        assert_eq!(names(&m), vec!["web-err"]);
+        m.set_filter("");
+        assert_eq!(names(&m), vec!["db-err", "web-err"]);
     }
 
     #[test]

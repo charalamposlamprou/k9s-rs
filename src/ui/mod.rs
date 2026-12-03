@@ -184,6 +184,7 @@ fn hints_for(app: &App) -> Vec<(String, String)> {
     let mut hints = vec![h(":", "command"), h("?", "help"), h("/", search)];
     match app.top() {
         Some(View::Table(t)) => {
+            hints.push(h("^z", "faults"));
             let filtered = t.model.filter().is_some();
             if filtered || app.views.len() > 1 {
                 hints.push(h("esc", if filtered { "clear filter" } else { "back" }));
@@ -250,6 +251,7 @@ pub fn help_for(app: &App) -> Vec<(&'static str, &'static str)> {
             ("y", "YAML"),
             ("d", "describe"),
             ("l p", "logs, previous logs (pods and containers)"),
+            ("^z", "show only rows that need attention"),
             ("0 1-9", "all namespaces, a namespace from the hint bar"),
             ("N A S P", "sort by name, age, status, namespace (again: reverse)"),
         ]),

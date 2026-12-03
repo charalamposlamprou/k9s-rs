@@ -260,6 +260,31 @@ fn filter_shows_in_title_and_counts() {
 }
 
 #[test]
+fn faults_title() {
+    let mut app = app("shop", false);
+    pods(&mut app, &[("shop", "web-1", 45), ("shop", "web-2", 45), ("shop", "db-crash", 600)]);
+    let before = render(&mut app);
+    assert!(before.contains("pods(shop)[3]"), "{before}");
+    app.update(AppEvent::Input(Event::Key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::CONTROL))));
+    let screen = render(&mut app);
+    assert!(screen.contains("pods(shop)[1/3] [faults]"), "{screen}");
+    insta::assert_snapshot!(screen);
+    keys(&mut app, "/web");
+    keys(&mut app, "\n");
+    let screen = render(&mut app);
+    assert!(screen.contains("nothing matches the filter"), "{screen}");
+}
+
+#[test]
+fn no_faults_says_so() {
+    let mut app = app("shop", false);
+    pods(&mut app, &[("shop", "web-1", 45)]);
+    app.update(AppEvent::Input(Event::Key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::CONTROL))));
+    let screen = render(&mut app);
+    assert!(screen.contains("no faults"), "{screen}");
+}
+
+#[test]
 fn hints_list_namespaces() {
     let mut app = app("shop", false);
     let screen = render_at(&mut app, 120, 6);

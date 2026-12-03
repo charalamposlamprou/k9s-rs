@@ -29,6 +29,8 @@ pub enum Action {
     Logs,
     PreviousLogs,
     Delete,
+    /// Show only rows that need attention.
+    Faults,
     Edit,
     /// Shell into a pod or container, or scale a workload.
     ShellOrScale,
@@ -90,6 +92,9 @@ pub fn table(key: KeyEvent) -> Option<Action> {
     }
     if key.modifiers == KeyModifiers::CONTROL && key.code == KeyCode::Char('d') {
         return Some(Action::Delete);
+    }
+    if key.modifiers == KeyModifiers::CONTROL && key.code == KeyCode::Char('z') {
+        return Some(Action::Faults);
     }
     if !plain(&key) {
         return None;
@@ -215,6 +220,8 @@ mod tests {
         assert_eq!(table(c('l')), Some(Action::Logs));
         assert_eq!(table(c('p')), Some(Action::PreviousLogs));
         assert_eq!(table(ctrl('d')), Some(Action::Delete));
+        assert_eq!(table(ctrl('z')), Some(Action::Faults), "ctrl_z_is_faults");
+        assert_eq!(logs(ctrl('z')), None);
         assert_eq!(table(c('d')), Some(Action::Describe), "plain d is describe");
         assert_eq!(table(c('e')), Some(Action::Edit));
         assert_eq!(table(c('s')), Some(Action::ShellOrScale));
