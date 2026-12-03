@@ -986,7 +986,7 @@ impl App {
 
     /// Runs a `:` command line.
     pub fn run(&mut self, input: &str) -> Vec<Effect> {
-        self.run_line(input, true)
+        self.run_line(input, true).0
     }
 
     /// Records `line` as the newest history entry: what followed the current
@@ -1008,11 +1008,23 @@ impl App {
     /// Moves to history entry `to` and reopens it, without recording.
     fn replay(&mut self, to: usize) -> Vec<Effect> {
         let Some(line) = self.history.get(to).cloned() else { return Vec::new() };
-        self.history_pos = to;
-        self.run_line(&line, false)
+        // The position only moves if the view did.
+        let (effects, opened) = self.run_line(&line, false);
+        if opened {
+            self.history_pos = to;
+        }
+        effects
+    }
+
+    /// History keys act on resource tables only, not the contexts picker or a pod's containers.
+    fn history_allowed(&mut self) -> bool {
+        self.top_table().is_some_and(|t| matches!(t.mode, TableMode::Resource))
     }
 
     fn history_back(&mut self) -> Vec<Effect> {
+        if !self.history_allowed() {
+            return Vec::new();
+        }
         match self.history_pos.checked_sub(1) {
             Some(to) => self.replay(to),
             None => Vec::new(),
@@ -1020,55 +1032,67 @@ impl App {
     }
 
     fn history_forward(&mut self) -> Vec<Effect> {
+        if !self.history_allowed() {
+            return Vec::new();
+        }
         self.replay(self.history_pos + 1)
     }
 
     /// Like `cd -`: from the newest entry to the one before, and from any
     /// other entry on to the next, so pressing it twice returns.
     fn history_toggle(&mut self) -> Vec<Effect> {
-        if self.history.len() < 2 {
+        if self.history.len() < 2 || !self.history_allowed() {
             return Vec::new();
         }
         if self.history_pos + 1 >= self.history.len() { self.history_back() } else { self.history_forward() }
     }
 
-    fn run_line(&mut self, input: &str, record: bool) -> Vec<Effect> {
+    /// Runs a command line; the flag says a resource view was opened.
+    fn run_line(&mut self, input: &str, record: bool) -> (Vec<Effect>, bool) {
         match command::parse(input) {
-            Ok(None) => Vec::new(),
+            Ok(None) => (Vec::new(), false),
             Ok(Some(Command::Quit)) => {
                 self.quit = true;
-                Vec::new()
+                (Vec::new(), false)
             }
             Ok(Some(Command::Explain)) => {
                 if self.selected().is_none() {
                     self.flash_error("nothing selected");
-                    return Vec::new();
+                    return (Vec::new(), false);
                 }
-                self.open_explain()
+                (self.open_explain(), false)
             }
-            Ok(Some(Command::Context(None))) => self.open_contexts(),
-            Ok(Some(Command::Context(Some(name)))) => self.switch_context(&name),
+            Ok(Some(Command::Context(None))) => (self.open_contexts(), false),
+            Ok(Some(Command::Context(Some(name)))) => (self.switch_context(&name), false),
             Ok(Some(Command::Resource { .. })) if self.server_version == ServerVersion::NoContext => {
                 self.flash_error("pick a context first");
-                Vec::new()
+                (Vec::new(), false)
             }
             Ok(Some(Command::Resource { name, namespace, filter, labels })) => {
+                let implicit_ns = namespace.is_none() && self.registry.lookup(&name).is_some_and(|k| k.namespaced);
                 match self.open(&name, namespace, filter, labels) {
                     Ok(effects) => {
                         if record {
-                            self.record(input);
+                            // Store the namespace the view opened in, so a replay
+                            // doesn't depend on where the user is by then.
+                            let mut line = input.trim().to_owned();
+                            if implicit_ns {
+                                line.push(' ');
+                                line.push_str(self.namespace.as_deref().unwrap_or("all"));
+                            }
+                            self.record(&line);
                         }
-                        effects
+                        (effects, true)
                     }
                     Err(e) => {
                         self.flash_error(e);
-                        Vec::new()
+                        (Vec::new(), false)
                     }
                 }
             }
             Err(e) => {
                 self.flash_error(e);
-                Vec::new()
+                (Vec::new(), false)
             }
         }
     }

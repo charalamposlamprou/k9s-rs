@@ -1366,7 +1366,7 @@ fn consecutive_duplicates_are_stored_once() {
     a.run("  svc all ");
     a.run("cm");
     a.run("svc all");
-    assert_eq!(a.history, ["svc all", "cm", "svc all"]);
+    assert_eq!(a.history, ["svc all", "cm all", "svc all"]);
 }
 
 #[test]
@@ -1392,4 +1392,41 @@ fn only_successful_resource_commands_are_recorded() {
     assert!(a.history.is_empty());
     a.run("q");
     assert!(a.history.is_empty());
+}
+
+#[test]
+fn history_remembers_the_namespace_it_opened_in() {
+    let mut a = App::new(FakeCluster::info(), "shop".into(), false);
+    a.start();
+    a.run("po");
+    a.run("nodes");
+    a.run("po all");
+    assert_eq!(a.history, ["po shop", "nodes", "po all"]);
+    a.update(key(KeyCode::Char('3')));
+    a.run("svc");
+    assert_eq!(a.history.last().unwrap(), "svc kube-system");
+    assert_eq!(titles_after(&mut a, "[["), "nodes");
+    assert_eq!(titles_after(&mut a, "["), "pods(shop)");
+}
+
+#[test]
+fn history_position_stays_when_a_replay_fails() {
+    let mut a = three_commands();
+    assert_eq!(a.history_pos, 2);
+    a.server_version = ServerVersion::NoContext;
+    assert!(a.update(key(KeyCode::Char('['))).is_empty());
+    assert_eq!(a.history_pos, 2, "the view did not change, neither does the position");
+    assert!(a.flash.is_some());
+}
+
+#[test]
+fn history_keys_do_nothing_in_the_contexts_picker() {
+    let mut a = three_commands();
+    a.run("ctx");
+    assert_eq!(top_table(&a).title(), "contexts");
+    for c in "[]-".chars() {
+        a.update(key(KeyCode::Char(c)));
+        assert_eq!(top_table(&a).title(), "contexts", "{c}");
+    }
+    assert_eq!(a.history_pos, 2);
 }
