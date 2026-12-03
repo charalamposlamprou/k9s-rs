@@ -38,9 +38,11 @@ pub enum WatchHealth {
 /// Whether a watch error means nothing answered, rather than the server
 /// refusing (a namespace-scoped user's `-A` is forbidden, not unreachable).
 fn is_transport_failure(error: &str) -> bool {
-    const ANSWERS: [&str; 7] = ["forbidden", "unauthorized", "401", "403", "404", "notfound", "not found"];
+    const ANSWERS: [&str; 4] = ["forbidden", "unauthorized", "notfound", "not found"];
     let lower = error.to_lowercase();
-    !ANSWERS.iter().any(|a| lower.contains(a))
+    // Status codes count only as whole numbers, not inside a port like :50403.
+    let status = lower.split(|c: char| !c.is_ascii_digit()).any(|n| matches!(n, "401" | "403" | "404"));
+    !status && !ANSWERS.iter().any(|a| lower.contains(a))
 }
 
 pub const DEBOUNCE: Duration = Duration::from_millis(100);
@@ -216,6 +218,14 @@ mod tests {
         for e in ["pods is forbidden: User \"x\" cannot list", "Unauthorized", "ApiError: 404", "NotFound", "403"] {
             assert!(!is_transport_failure(e), "{e}");
         }
+    }
+
+    #[test]
+    fn a_port_number_is_not_a_status_code() {
+        assert!(is_transport_failure("tcp connect error: 10.0.0.1:50403: connection refused"));
+        assert!(is_transport_failure("dial 127.0.0.1:4040 refused"));
+        assert!(!is_transport_failure("HTTP status 403"));
+        assert!(!is_transport_failure("ApiError: 404, reason"));
     }
 
     #[tokio::test(start_paused = true)]

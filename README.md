@@ -108,8 +108,8 @@ health: amber for progressing, red for failing, grey for finished.
 When the API server stops answering, the table keeps its last rows, dimmed,
 and the title shows `⟳ reconnecting <age>`; the header says `unreachable` once
 every watch has failed to reach the server. A refusal (a forbidden namespace)
-shows the error but isn't called unreachable. Watches retry every 1 to 5
-seconds and the rows go live again as soon as the server is back.
+shows the error but isn't called unreachable. Watches retry with a growing
+delay of up to about 10 seconds and the rows go live again as soon as the server is back.
 
 Logs follow through the same trouble: if the stream drops, it reopens where it
 left off and marks the gap with `— reconnected —`. It ends when the pod is gone
