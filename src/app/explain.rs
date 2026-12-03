@@ -27,6 +27,26 @@ impl App {
         vec![self.explain_effect(id, target)]
     }
 
+    /// `E` on a table row: the events whose involvedObject is the selected
+    /// object (a container row: its pod). Row keys are uids; the `ns/name`
+    /// fallback (no uid) cannot be selected on.
+    pub(super) fn events_for_selection(&mut self) -> Vec<Effect> {
+        let Some((t, row)) = self.selected() else { return Vec::new() };
+        let namespace = (!row.namespace.is_empty()).then(|| row.namespace.clone());
+        let (uid, label) = match &t.mode {
+            TableMode::Resource => (row.key.clone(), format!("{}/{}", t.kind.singular, row.name)),
+            TableMode::Containers { pod } => {
+                (row.key.split('/').next().unwrap_or_default().to_string(), format!("pod/{pod}"))
+            }
+            TableMode::Contexts => return Vec::new(),
+        };
+        if uid.is_empty() || uid.contains('/') {
+            self.flash_error("no uid for this object");
+            return Vec::new();
+        }
+        self.open_events(namespace, uid, label)
+    }
+
     fn explain_effect(&self, view: ViewId, target: ObjectRef) -> Effect {
         Effect::Explain { view, target: Box::new(target), kinds: Box::new(ExplainKinds::from_registry(&self.registry)) }
     }

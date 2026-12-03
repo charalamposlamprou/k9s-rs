@@ -1088,3 +1088,42 @@ fn details_wrap_by_default_and_w_clips() {
     type_str(&mut app, "w");
     assert!(!explain_view(&app).wrap);
 }
+
+#[test]
+fn e_opens_events_for_the_selected_row() {
+    let mut app = app();
+    set_rows(&mut app, vec![row_with("web-1", "shop", |r| r.key = "uid-1".into())]);
+    let effects = type_str(&mut app, "E");
+    let Effect::Watch { params, .. } = &effects[0] else { panic!("{effects:?}") };
+    assert_eq!(params.field_selector.as_deref(), Some("involvedObject.uid=uid-1"));
+    assert_eq!(params.namespace.as_deref(), Some("shop"));
+    assert_eq!(top_table(&app).title(), "events(shop) events of pod/web-1");
+}
+
+#[test]
+fn e_on_a_container_row_opens_the_pods_events() {
+    let mut app = app();
+    set_rows(
+        &mut app,
+        vec![row_with("web-1", "shop", |r| {
+            r.key = "uid-1".into();
+            r.containers = vec!["app".into()].into();
+        })],
+    );
+    type_str(&mut app, "\n");
+    set_rows(&mut app, vec![row_with("app", "shop", |r| r.key = "uid-1/app".into())]);
+    let effects = type_str(&mut app, "E");
+    let Effect::Watch { params, .. } = &effects[0] else { panic!("{effects:?}") };
+    assert_eq!(params.field_selector.as_deref(), Some("involvedObject.uid=uid-1"));
+    assert!(top_table(&app).title().ends_with("events of pod/web-1"));
+}
+
+#[test]
+fn e_without_a_uid_flashes() {
+    let mut app = app();
+    set_rows(&mut app, vec![row_with("web-1", "shop", |_| {})]);
+    let effects = type_str(&mut app, "E");
+    assert!(effects.is_empty());
+    let f = app.flash.as_ref().unwrap();
+    assert!(f.error && f.text.contains("no uid for this object"));
+}

@@ -114,6 +114,7 @@ pub fn table(key: KeyEvent) -> Option<Action> {
         KeyCode::Char('s') => Action::ShellOrScale,
         KeyCode::Char('r') => Action::Restart,
         KeyCode::Char('X') => Action::Explain,
+        KeyCode::Char('E') => Action::Events,
         KeyCode::Char('N') => Action::SortName,
         KeyCode::Char('A') => Action::SortAge,
         KeyCode::Char('S') => Action::SortStatus,
@@ -257,6 +258,7 @@ mod tests {
     #[test]
     fn explain_keys() {
         assert_eq!(table(shift('X')), Some(Action::Explain));
+        assert_eq!(table(shift('E')), Some(Action::Events));
         assert_eq!(text(shift('X')), None);
         assert_eq!(explain(k(KeyCode::Enter)), Some(Action::Enter));
         assert_eq!(explain(c('l')), Some(Action::Logs));

@@ -211,7 +211,13 @@ fn hints_for(app: &App) -> Vec<(String, String)> {
                     }
                 }
                 TableMode::Resource => {
-                    hints.extend([h("enter", "open"), h("y", "yaml"), h("d", "describe"), h("X", "explain")]);
+                    hints.extend([
+                        h("enter", "open"),
+                        h("y", "yaml"),
+                        h("d", "describe"),
+                        h("X", "explain"),
+                        h("E", "events"),
+                    ]);
                     if t.kind.is("", "pods") {
                         hints.push(h("l", "logs"));
                     }
@@ -275,6 +281,7 @@ pub fn help_for(app: &App) -> Vec<(&'static str, &'static str)> {
             ("y", "YAML"),
             ("d", "describe"),
             ("X", "explain: what is wrong with the object, worst first"),
+            ("E", "events of the selected object"),
             ("l p", "logs, previous logs (pods and containers)"),
             ("^z", "show only rows that need attention"),
             ("0 1-9", "all namespaces, a namespace from the hint bar"),

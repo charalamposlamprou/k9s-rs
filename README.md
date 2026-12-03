@@ -89,6 +89,8 @@ Logs never go to the terminal.
 | `y` / `d` | YAML / describe (with events). `/` searches, `n`/`N` jump between matches, `w` wraps |
 | `x` | in a Secret's YAML: reveal the decoded values (asks first); again to mask |
 | `l` / `p` | logs / previous logs of a pod (asks which container) or container. In logs: `f` follow, `t` timestamps, `w` wrap, `/` filter |
+| `X` | explain: what is wrong with the object, worst first (pods, workloads, services, nodes, PVCs: status, events, probes, containers, endpoints). `enter` shows the evidence, `l` the logs, `E` the events, `r` refreshes, `w` wraps |
+| `E` | events of the selected object (a container row: of its pod), newest first |
 | `ctrl-z` | faults only: hide rows that are not warning or failing; again to show all. Combines with `/` |
 | `ctrl-d` | delete (asks first; the dialog starts on Cancel) |
 | `e` | edit in `$KUBE_EDITOR` / `$EDITOR` / `vi`; a rejected change reopens the editor with the error, as `kubectl edit` does |
