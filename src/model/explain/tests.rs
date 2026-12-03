@@ -1,0 +1,517 @@
+use super::*;
+use serde_json::{Value, json};
+
+const NOW: i64 = 1_800_000_000;
+
+fn ts(offset: i64) -> String {
+    k8s_openapi::jiff::Timestamp::from_second(NOW + offset).unwrap().to_string()
+}
+
+fn obj(v: Value) -> DynamicObject {
+    serde_json::from_value(v).unwrap()
+}
+
+fn pod(v: Value) -> Pod {
+    serde_json::from_value(v).unwrap()
+}
+
+fn event(v: Value) -> Event {
+    serde_json::from_value(v).unwrap()
+}
+
+fn input(target: Value) -> ExplainInput {
+    ExplainInput { target: obj(target), pods: vec![], children: vec![], events: vec![], now: NOW }
+}
+
+fn pod_json(name: &str, status: Value) -> Value {
+    json!({"apiVersion": "v1", "kind": "Pod",
+        "metadata": {"name": name, "namespace": "shop", "uid": format!("uid-{name}"), "creationTimestamp": ts(-9999)},
+        "spec": {"containers": [{"name": "web", "image": "x"}]},
+        "status": status})
+}
+
+fn pod_target(name: &str, status: Value) -> ExplainInput {
+    input(pod_json(name, status))
+}
+
+fn pod_evidence(name: &str) -> Evidence {
+    Evidence::Object { kind: "pods".into(), namespace: Some("shop".into()), name: name.into() }
+}
+
+fn container_evidence(name: &str, previous: bool) -> Evidence {
+    Evidence::Container { namespace: "shop".into(), pod: name.into(), container: "web".into(), previous }
+}
+
+fn warning(reason: &str, message: &str, last: Option<i64>, count: Option<i32>) -> Value {
+    let mut e = json!({"metadata": {"name": format!("e-{reason}"), "namespace": "shop", "creationTimestamp": ts(-9000)},
+        "type": "Warning", "reason": reason, "message": message,
+        "involvedObject": {"kind": "Pod", "name": "web-1", "namespace": "shop", "uid": "uid-web-1"}});
+    if let Some(l) = last {
+        e["lastTimestamp"] = json!(ts(l));
+    }
+    if let Some(c) = count {
+        e["count"] = json!(c);
+    }
+    e
+}
+
+fn first(input: &ExplainInput) -> Finding {
+    explain(input).into_iter().next().expect("never empty")
+}
+
+#[test]
+fn healthy_pod_has_one_info_finding() {
+    let i = pod_target(
+        "web-1",
+        json!({"phase": "Running",
+            "conditions": [{"type": "Ready", "status": "True"}],
+            "containerStatuses": [{"name": "web", "ready": true, "restartCount": 0, "image": "x", "imageID": "",
+                "state": {"running": {"startedAt": ts(-500)}}}]}),
+    );
+    let f = explain(&i);
+    assert_eq!(
+        f,
+        vec![Finding {
+            severity: Severity::Info,
+            title: "No problems found".into(),
+            detail: String::new(),
+            evidence: Evidence::None
+        }]
+    );
+}
+
+#[test]
+fn unschedulable_pod() {
+    let i = pod_target(
+        "web-1",
+        json!({"phase": "Pending", "conditions": [{"type": "PodScheduled", "status": "False",
+            "reason": "Unschedulable", "message": "0/3 nodes are available: insufficient cpu."}]}),
+    );
+    let f = first(&i);
+    assert_eq!(f.severity, Severity::Error);
+    assert!(f.title.contains("can't be scheduled"), "{}", f.title);
+    assert_eq!(f.detail, "0/3 nodes are available: insufficient cpu.");
+    assert_eq!(f.evidence, pod_evidence("web-1"));
+}
+
+#[test]
+fn image_pull_backoff() {
+    let i = pod_target(
+        "web-1",
+        json!({"phase": "Pending", "containerStatuses": [{"name": "web", "ready": false, "restartCount": 0,
+            "image": "x", "imageID": "",
+            "state": {"waiting": {"reason": "ImagePullBackOff", "message": "Back-off pulling image \"x\""}}}]}),
+    );
+    let f = first(&i);
+    assert_eq!(f.severity, Severity::Error);
+    assert!(f.title.contains("image can't be pulled"), "{}", f.title);
+    assert_eq!(f.detail, "Back-off pulling image \"x\"");
+    assert_eq!(f.evidence, container_evidence("web-1", false));
+}
+
+#[test]
+fn err_image_pull() {
+    let i = pod_target(
+        "web-1",
+        json!({"phase": "Pending", "containerStatuses": [{"name": "web", "ready": false, "restartCount": 0,
+            "image": "x", "imageID": "",
+            "state": {"waiting": {"reason": "ErrImagePull", "message": "denied"}}}]}),
+    );
+    assert!(first(&i).title.contains("image can't be pulled"));
+}
+
+fn crash(reason: &str, exit: i32) -> ExplainInput {
+    pod_target(
+        "web-1",
+        json!({"phase": "Running", "containerStatuses": [{"name": "web", "ready": false, "restartCount": 5,
+            "image": "x", "imageID": "",
+            "state": {"waiting": {"reason": "CrashLoopBackOff", "message": "back-off 5m0s restarting failed container"}},
+            "lastState": {"terminated": {"exitCode": exit, "reason": reason, "message": "boom"}}}]}),
+    )
+}
+
+#[test]
+fn crash_loop_reports_exit_code() {
+    let f = first(&crash("Error", 1));
+    assert_eq!(f.severity, Severity::Error);
+    assert!(f.title.contains("crash loop"), "{}", f.title);
+    assert!(f.detail.contains("exit code 1"), "{}", f.detail);
+    assert!(f.detail.contains("boom"), "{}", f.detail);
+    assert_eq!(f.evidence, container_evidence("web-1", true));
+}
+
+#[test]
+fn oom_killed_is_out_of_memory() {
+    let f = first(&crash("OOMKilled", 137));
+    assert_eq!(f.severity, Severity::Error);
+    assert!(f.title.contains("out of memory"), "{}", f.title);
+    assert!(f.detail.contains("137"), "{}", f.detail);
+    assert_eq!(f.evidence, container_evidence("web-1", true));
+}
+
+#[test]
+fn create_container_config_error() {
+    let i = pod_target(
+        "web-1",
+        json!({"phase": "Pending", "containerStatuses": [{"name": "web", "ready": false, "restartCount": 0,
+            "image": "x", "imageID": "",
+            "state": {"waiting": {"reason": "CreateContainerConfigError", "message": "secret \"db\" not found"}}}]}),
+    );
+    let f = first(&i);
+    assert_eq!(f.severity, Severity::Error);
+    assert_eq!(f.detail, "secret \"db\" not found");
+    assert_eq!(f.evidence, container_evidence("web-1", false));
+}
+
+#[test]
+fn running_not_ready_with_unhealthy_events() {
+    let mut i = pod_target(
+        "web-1",
+        json!({"phase": "Running", "conditions": [{"type": "Ready", "status": "False"}],
+            "containerStatuses": [{"name": "web", "ready": false, "restartCount": 0, "image": "x", "imageID": "",
+                "state": {"running": {"startedAt": ts(-500)}}}]}),
+    );
+    i.events = vec![event(warning("Unhealthy", "Readiness probe failed: 503", Some(-30), Some(4)))];
+    let f = first(&i);
+    assert_eq!(f.severity, Severity::Warn);
+    assert!(f.title.contains("readiness probe failing"), "{}", f.title);
+    assert_eq!(f.detail, "Readiness probe failed: 503");
+    assert_eq!(f.evidence, container_evidence("web-1", false));
+}
+
+#[test]
+fn failing_init_container() {
+    let mut p = pod_json(
+        "web-1",
+        json!({"phase": "Pending", "initContainerStatuses": [{"name": "migrate", "ready": false, "restartCount": 3,
+            "image": "x", "imageID": "",
+            "state": {"terminated": {"exitCode": 2, "reason": "Error", "message": "db unreachable"}}}]}),
+    );
+    p["spec"]["initContainers"] = json!([{"name": "migrate", "image": "x"}]);
+    let f = first(&input(p));
+    assert_eq!(f.severity, Severity::Error);
+    assert!(f.title.contains("init container migrate failing"), "{}", f.title);
+    assert!(f.detail.contains("db unreachable"), "{}", f.detail);
+    assert_eq!(
+        f.evidence,
+        Evidence::Container {
+            namespace: "shop".into(),
+            pod: "web-1".into(),
+            container: "migrate".into(),
+            previous: false
+        }
+    );
+}
+
+#[test]
+fn evicted_pod() {
+    let i = pod_target(
+        "web-1",
+        json!({"phase": "Failed", "reason": "Evicted", "message": "The node was low on resource: memory."}),
+    );
+    let f = first(&i);
+    assert_eq!(f.severity, Severity::Error);
+    assert!(f.title.contains("evicted"), "{}", f.title);
+    assert_eq!(f.detail, "The node was low on resource: memory.");
+    assert_eq!(f.evidence, pod_evidence("web-1"));
+}
+
+#[test]
+fn stuck_terminating_pod() {
+    let mut p = pod_json("web-1", json!({"phase": "Running"}));
+    p["metadata"]["deletionTimestamp"] = json!(ts(-120));
+    let f = first(&input(p.clone()));
+    assert_eq!(f.severity, Severity::Warn);
+    assert!(f.title.contains("stuck terminating"), "{}", f.title);
+    assert_eq!(f.evidence, pod_evidence("web-1"));
+
+    // Still within the grace window: not stuck yet.
+    p["metadata"]["deletionTimestamp"] = json!(ts(-10));
+    assert_eq!(first(&input(p)).title, "No problems found");
+}
+
+fn deploy(status: Value) -> Value {
+    json!({"apiVersion": "apps/v1", "kind": "Deployment",
+        "metadata": {"name": "web", "namespace": "shop", "uid": "uid-web", "creationTimestamp": ts(-9999)},
+        "spec": {"replicas": 3, "selector": {"matchLabels": {"a": "b"}}, "template": {"spec": {"containers": []}}},
+        "status": status})
+}
+
+#[test]
+fn deployment_rollout_stuck_then_pod_findings() {
+    let mut i = input(deploy(json!({"replicas": 3, "unavailableReplicas": 2, "conditions": [
+        {"type": "Progressing", "status": "False", "reason": "ProgressDeadlineExceeded",
+         "message": "ReplicaSet \"web-2\" has timed out progressing."}]})));
+    i.pods = vec![pod(pod_json(
+        "web-2-abc",
+        json!({"phase": "Pending", "containerStatuses": [{"name": "web", "ready": false, "restartCount": 0,
+            "image": "x", "imageID": "", "state": {"waiting": {"reason": "ImagePullBackOff", "message": "nope"}}}]}),
+    ))];
+    let f = explain(&i);
+    assert_eq!(f[0].severity, Severity::Error);
+    assert!(f[0].title.contains("rollout stuck"));
+    assert_eq!(f[0].detail, "ReplicaSet \"web-2\" has timed out progressing.");
+    assert_eq!(
+        f[0].evidence,
+        Evidence::Object { kind: "deployments".into(), namespace: Some("shop".into()), name: "web".into() }
+    );
+    assert!(f.iter().any(|x| x.severity == Severity::Warn && x.title.contains("2 of 3 replicas unavailable")));
+    let pod_f = f.iter().find(|x| x.title.contains("image can't be pulled")).unwrap();
+    assert_eq!(pod_f.evidence, container_evidence("web-2-abc", false));
+    assert!(pod_f.title.contains("web-2-abc"), "workload findings name the pod: {}", pod_f.title);
+    // Ranked: errors before warnings.
+    assert!(f.windows(2).all(|w| w[0].severity <= w[1].severity));
+}
+
+#[test]
+fn deployment_scaled_to_zero_is_healthy() {
+    let mut d = deploy(json!({"replicas": 0}));
+    d["spec"]["replicas"] = json!(0);
+    let f = explain(&input(d));
+    assert_eq!(f.len(), 1);
+    assert_eq!(f[0].title, "No problems found");
+}
+
+#[test]
+fn deployment_scaled_to_zero_still_reports_rollout() {
+    let mut d = deploy(json!({"replicas": 0, "conditions": [
+        {"type": "Progressing", "status": "False", "reason": "ProgressDeadlineExceeded", "message": "late"}]}));
+    d["spec"]["replicas"] = json!(0);
+    let f = explain(&input(d));
+    assert_eq!(f.len(), 1);
+    assert!(f[0].title.contains("rollout stuck"));
+}
+
+#[test]
+fn statefulset_unavailable_replicas() {
+    let f = first(&input(json!({"apiVersion": "apps/v1", "kind": "StatefulSet",
+        "metadata": {"name": "db", "namespace": "shop"},
+        "spec": {"replicas": 3}, "status": {"replicas": 3, "readyReplicas": 1}})));
+    assert_eq!(f.severity, Severity::Warn);
+    assert!(f.title.contains("2 of 3 replicas unavailable"), "{}", f.title);
+    assert_eq!(
+        f.evidence,
+        Evidence::Object { kind: "statefulsets".into(), namespace: Some("shop".into()), name: "db".into() }
+    );
+}
+
+#[test]
+fn daemonset_unavailable() {
+    let f = first(&input(json!({"apiVersion": "apps/v1", "kind": "DaemonSet",
+        "metadata": {"name": "agent", "namespace": "kube-system"},
+        "status": {"desiredNumberScheduled": 5, "numberReady": 3, "numberUnavailable": 2,
+            "currentNumberScheduled": 5, "numberMisscheduled": 0}})));
+    assert_eq!(f.severity, Severity::Warn);
+    assert!(f.title.contains("2 of 5 replicas unavailable"), "{}", f.title);
+    assert_eq!(
+        f.evidence,
+        Evidence::Object { kind: "daemonsets".into(), namespace: Some("kube-system".into()), name: "agent".into() }
+    );
+}
+
+#[test]
+fn replicaset_unavailable() {
+    let f = first(&input(json!({"apiVersion": "apps/v1", "kind": "ReplicaSet",
+        "metadata": {"name": "web-1", "namespace": "shop"},
+        "spec": {"replicas": 2, "selector": {"matchLabels": {}}}, "status": {"replicas": 2, "readyReplicas": 1}})));
+    assert_eq!(f.severity, Severity::Warn);
+    assert!(f.title.contains("1 of 2 replicas unavailable"), "{}", f.title);
+}
+
+fn job(name: &str, created: i64, failed: bool) -> Value {
+    let conditions = if failed {
+        json!([{"type": "Failed", "status": "True", "reason": "BackoffLimitExceeded",
+            "message": "Job has reached the specified backoff limit"}])
+    } else {
+        json!([])
+    };
+    json!({"apiVersion": "batch/v1", "kind": "Job",
+        "metadata": {"name": name, "namespace": "shop", "creationTimestamp": ts(created)},
+        "spec": {"template": {"spec": {"containers": []}}}, "status": {"conditions": conditions}})
+}
+
+#[test]
+fn failed_job() {
+    let f = first(&input(job("etl", -100, true)));
+    assert_eq!(f.severity, Severity::Error);
+    assert!(f.title.contains("job failed"), "{}", f.title);
+    assert_eq!(f.detail, "Job has reached the specified backoff limit");
+    assert_eq!(
+        f.evidence,
+        Evidence::Object { kind: "jobs".into(), namespace: Some("shop".into()), name: "etl".into() }
+    );
+}
+
+fn cronjob(suspend: bool) -> Value {
+    json!({"apiVersion": "batch/v1", "kind": "CronJob",
+        "metadata": {"name": "nightly", "namespace": "shop"},
+        "spec": {"schedule": "* * * * *", "suspend": suspend,
+            "jobTemplate": {"spec": {"template": {"spec": {"containers": []}}}}}})
+}
+
+#[test]
+fn cronjob_newest_child_failed() {
+    let mut i = input(cronjob(false));
+    // Newest failed, older succeeded; supplied out of order.
+    i.children = vec![obj(job("nightly-1", -5000, false)), obj(job("nightly-2", -100, true))];
+    let f = first(&i);
+    assert_eq!(f.severity, Severity::Error);
+    assert_eq!(
+        f.evidence,
+        Evidence::Object { kind: "jobs".into(), namespace: Some("shop".into()), name: "nightly-2".into() }
+    );
+
+    // Newest succeeded: the older failure no longer matters.
+    i.children = vec![obj(job("nightly-1", -5000, true)), obj(job("nightly-2", -100, false))];
+    assert_eq!(first(&i).title, "No problems found");
+}
+
+#[test]
+fn suspended_cronjob_is_info() {
+    let f = explain(&input(cronjob(true)));
+    assert_eq!(f.len(), 1);
+    assert_eq!(f[0].severity, Severity::Info);
+    assert_eq!(f[0].title, "suspended");
+}
+
+fn pvc(class: Option<&str>) -> Value {
+    let mut v = json!({"apiVersion": "v1", "kind": "PersistentVolumeClaim",
+        "metadata": {"name": "data", "namespace": "shop", "uid": "uid-data"},
+        "spec": {"accessModes": ["ReadWriteOnce"]}, "status": {"phase": "Pending"}});
+    if let Some(c) = class {
+        v["spec"]["storageClassName"] = json!(c);
+    }
+    v
+}
+
+#[test]
+fn pending_pvc_without_storage_class() {
+    let f = first(&input(pvc(None)));
+    assert_eq!(f.severity, Severity::Error);
+    assert!(f.title.contains("no StorageClass"), "{}", f.title);
+    assert_eq!(
+        f.evidence,
+        Evidence::Object { kind: "persistentvolumeclaims".into(), namespace: Some("shop".into()), name: "data".into() }
+    );
+}
+
+#[test]
+fn pending_pvc_with_provisioning_failed_event() {
+    let mut i = input(pvc(Some("fast")));
+    let mut e = warning("ProvisioningFailed", "storageclass \"fast\" not found", Some(-60), None);
+    e["involvedObject"] =
+        json!({"kind": "PersistentVolumeClaim", "name": "data", "namespace": "shop", "uid": "uid-data"});
+    i.events = vec![event(e)];
+    let f = first(&i);
+    assert_eq!(f.severity, Severity::Error);
+    assert_eq!(f.detail, "storageclass \"fast\" not found");
+}
+
+fn node(extra: Value, conditions: Value) -> Value {
+    let mut v = json!({"apiVersion": "v1", "kind": "Node", "metadata": {"name": "n1", "uid": "uid-n1"},
+        "spec": {}, "status": {"conditions": conditions}});
+    if let Some(m) = extra.as_object() {
+        for (k, val) in m {
+            v["spec"][k] = val.clone();
+        }
+    }
+    v
+}
+
+fn node_evidence() -> Evidence {
+    Evidence::Object { kind: "nodes".into(), namespace: None, name: "n1".into() }
+}
+
+#[test]
+fn node_not_ready() {
+    let f = first(&input(node(
+        json!({}),
+        json!([{"type": "Ready", "status": "Unknown", "message": "Kubelet stopped posting node status."}]),
+    )));
+    assert_eq!(f.severity, Severity::Error);
+    assert!(f.title.contains("node not ready"), "{}", f.title);
+    assert_eq!(f.detail, "Kubelet stopped posting node status.");
+    assert_eq!(f.evidence, node_evidence());
+}
+
+#[test]
+fn node_pressure_is_warn() {
+    let f = first(&input(node(
+        json!({}),
+        json!([{"type": "Ready", "status": "True"},
+            {"type": "DiskPressure", "status": "True", "message": "kubelet has disk pressure"}]),
+    )));
+    assert_eq!(f.severity, Severity::Warn);
+    assert!(f.title.to_lowercase().contains("disk pressure"), "{}", f.title);
+    assert_eq!(f.detail, "kubelet has disk pressure");
+    assert_eq!(f.evidence, node_evidence());
+}
+
+#[test]
+fn cordoned_node_is_info() {
+    let f = explain(&input(node(json!({"unschedulable": true}), json!([{"type": "Ready", "status": "True"}]))));
+    assert_eq!(f.len(), 1);
+    assert_eq!(f[0].severity, Severity::Info);
+    assert_eq!(f[0].title, "cordoned");
+}
+
+fn configmap() -> Value {
+    json!({"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "cfg", "namespace": "shop"}})
+}
+
+#[test]
+fn recent_warning_events_grouped_by_reason() {
+    let mut i = input(configmap());
+    i.events = vec![
+        event(warning("BackOff", "older message", Some(-300), Some(3))),
+        event(warning("BackOff", "latest message", Some(-60), None)),
+        event(warning("FailedMount", "mount failed", Some(-100), Some(2))),
+        // Older than an hour: ignored.
+        event(warning("Stale", "ancient", Some(-7200), Some(9))),
+        // Not a warning: ignored.
+        event(json!({"metadata": {"name": "n"}, "type": "Normal", "reason": "Pulled", "message": "ok",
+            "lastTimestamp": ts(-10), "involvedObject": {"kind": "Pod", "name": "web-1"}})),
+    ];
+    let f = explain(&i);
+    assert_eq!(f.len(), 2);
+    assert_eq!(f[0].severity, Severity::Warn);
+    assert_eq!(f[0].title, "BackOff ×4");
+    assert_eq!(f[0].detail, "latest message");
+    assert_eq!(
+        f[0].evidence,
+        Evidence::Events { namespace: Some("shop".into()), uid: "uid-web-1".into(), label: "pod/web-1".into() }
+    );
+    assert_eq!(f[1].title, "FailedMount ×2");
+}
+
+#[test]
+fn event_time_falls_back_to_creation_timestamp() {
+    let mut i = input(configmap());
+    let mut recent = warning("Recent", "m", None, None);
+    recent["metadata"]["creationTimestamp"] = json!(ts(-60));
+    let mut old = warning("Old", "m", None, None);
+    old["metadata"]["creationTimestamp"] = json!(ts(-5000));
+    i.events = vec![event(recent), event(old)];
+    let f = explain(&i);
+    assert_eq!(f.len(), 1);
+    assert_eq!(f[0].title, "Recent ×1");
+}
+
+#[test]
+fn event_time_prefers_event_time_over_creation() {
+    let mut i = input(configmap());
+    let mut e = warning("Series", "m", None, None);
+    e["eventTime"] = json!(ts(-30).replace('Z', ".000000Z"));
+    e["metadata"]["creationTimestamp"] = json!(ts(-9000));
+    i.events = vec![event(e)];
+    assert_eq!(first(&i).title, "Series ×1");
+}
+
+#[test]
+fn configmap_without_events_is_healthy() {
+    let f = explain(&input(configmap()));
+    assert_eq!(f.len(), 1);
+    assert_eq!(f[0].severity, Severity::Info);
+    assert_eq!(f[0].title, "No problems found");
+    assert_eq!(f[0].evidence, Evidence::None);
+}

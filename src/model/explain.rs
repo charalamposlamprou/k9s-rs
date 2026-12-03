@@ -1,0 +1,469 @@
+//! Rule-based triage: what is wrong with an object, worst first.
+
+use std::collections::HashMap;
+
+use k8s_openapi::api::apps::v1::{DaemonSet, Deployment, ReplicaSet, StatefulSet};
+use k8s_openapi::api::batch::v1::{CronJob, Job};
+use k8s_openapi::api::core::v1::{ContainerStatus, Event, Node, PersistentVolumeClaim, Pod};
+use kube::core::DynamicObject;
+use serde::de::DeserializeOwned;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Severity {
+    Error,
+    Warn,
+    Info,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Evidence {
+    None,
+    Object { kind: String, namespace: Option<String>, name: String },
+    Container { namespace: String, pod: String, container: String, previous: bool },
+    Events { namespace: Option<String>, uid: String, label: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Finding {
+    pub severity: Severity,
+    pub title: String,
+    pub detail: String,
+    pub evidence: Evidence,
+}
+
+pub struct ExplainInput {
+    pub target: DynamicObject,
+    pub pods: Vec<Pod>,
+    pub children: Vec<DynamicObject>,
+    pub events: Vec<Event>,
+    pub now: i64,
+}
+
+/// Warning events older than this no longer say anything about now.
+const EVENT_WINDOW: i64 = 3600;
+/// `deletionTimestamp` already includes the grace period; this much longer means a hung finalizer or kubelet.
+const TERMINATING_SLACK: i64 = 60;
+
+/// What is wrong with `input.target`, worst first. Never empty: a healthy
+/// object yields a single `No problems found`.
+pub fn explain(input: &ExplainInput) -> Vec<Finding> {
+    let t = &input.target;
+    let kind = t.types.as_ref().map_or("", |t| t.kind.as_str());
+    let mut out = match kind {
+        "Pod" => typed::<Pod>(t).map(|p| pod_findings(&p, &input.events, input.now, "")).unwrap_or_default(),
+        "Deployment" => typed::<Deployment>(t).map(|d| deployment(&d, t)).unwrap_or_default(),
+        "StatefulSet" => typed::<StatefulSet>(t).map(|s| statefulset(&s, t)).unwrap_or_default(),
+        "ReplicaSet" => typed::<ReplicaSet>(t).map(|r| replicaset(&r, t)).unwrap_or_default(),
+        "DaemonSet" => typed::<DaemonSet>(t).map(|d| daemonset(&d, t)).unwrap_or_default(),
+        "Job" => typed::<Job>(t).map(|j| job(&j, t)).unwrap_or_default(),
+        "CronJob" => typed::<CronJob>(t).map(|c| cronjob(&c, &input.children)).unwrap_or_default(),
+        "PersistentVolumeClaim" => {
+            typed::<PersistentVolumeClaim>(t).map(|p| pvc(&p, t, &input.events)).unwrap_or_default()
+        }
+        "Node" => typed::<Node>(t).map(|n| node(&n, t)).unwrap_or_default(),
+        _ => Vec::new(),
+    };
+    // A workload's own pods; a pod target is already covered above.
+    if kind != "Pod" && kind != "CronJob" {
+        for p in &input.pods {
+            let label = format!("{}: ", p.metadata.name.as_deref().unwrap_or("?"));
+            out.extend(pod_findings(p, &input.events, input.now, &label));
+        }
+    }
+    out.extend(warning_events(&input.events, input.now));
+    if out.is_empty() {
+        out.push(finding(Severity::Info, "No problems found", "", Evidence::None));
+    }
+    // Stable: rule order survives within a severity.
+    out.sort_by_key(|f| f.severity);
+    out
+}
+
+fn typed<K: DeserializeOwned>(obj: &DynamicObject) -> Option<K> {
+    serde_json::to_value(obj).ok().and_then(|v| serde_json::from_value(v).ok())
+}
+
+fn finding(severity: Severity, title: impl Into<String>, detail: impl Into<String>, evidence: Evidence) -> Finding {
+    Finding { severity, title: title.into(), detail: detail.into(), evidence }
+}
+
+/// Evidence pointing at the explained object itself, with a plural resource name.
+fn object_evidence(kind: &str, obj: &DynamicObject) -> Evidence {
+    Evidence::Object {
+        kind: kind.into(),
+        namespace: obj.metadata.namespace.clone(),
+        name: obj.metadata.name.clone().unwrap_or_default(),
+    }
+}
+
+// --- pods ---------------------------------------------------------------
+
+/// `label` prefixes titles ("web-1: ") when the pod is not the explained object.
+fn pod_findings(pod: &Pod, events: &[Event], now: i64, label: &str) -> Vec<Finding> {
+    let name = pod.metadata.name.clone().unwrap_or_default();
+    let ns = pod.metadata.namespace.clone().unwrap_or_default();
+    let this = Evidence::Object { kind: "pods".into(), namespace: pod.metadata.namespace.clone(), name: name.clone() };
+    let container = |c: &str, previous: bool| Evidence::Container {
+        namespace: ns.clone(),
+        pod: name.clone(),
+        container: c.into(),
+        previous,
+    };
+    let status = pod.status.as_ref();
+    let mut out = Vec::new();
+
+    if let Some(s) = status
+        && s.reason.as_deref() == Some("Evicted")
+    {
+        out.push(finding(
+            Severity::Error,
+            format!("{label}evicted"),
+            s.message.clone().unwrap_or_default(),
+            this.clone(),
+        ));
+    }
+    if let Some(c) = status
+        .and_then(|s| s.conditions.as_ref())
+        .and_then(|cs| cs.iter().find(|c| c.type_ == "PodScheduled" && c.status == "False"))
+        && c.reason.as_deref() == Some("Unschedulable")
+    {
+        let title = format!("{label}can't be scheduled");
+        out.push(finding(Severity::Error, title, c.message.clone().unwrap_or_default(), this.clone()));
+    }
+    if let Some(del) = pod.metadata.deletion_timestamp.as_ref()
+        && now > del.0.as_second() + TERMINATING_SLACK
+    {
+        let detail =
+            "The pod is still present well past its grace period; a finalizer or the kubelet is not finishing.";
+        out.push(finding(Severity::Warn, format!("{label}stuck terminating"), detail, this.clone()));
+    }
+
+    let init: &[ContainerStatus] = status.and_then(|s| s.init_container_statuses.as_deref()).unwrap_or_default();
+    for cs in init {
+        if let Some((detail, previous)) = init_failure(cs) {
+            let title = format!("{label}init container {} failing", cs.name);
+            out.push(finding(Severity::Error, title, detail, container(&cs.name, previous)));
+        }
+    }
+
+    let statuses: &[ContainerStatus] = status.and_then(|s| s.container_statuses.as_deref()).unwrap_or_default();
+    for cs in statuses {
+        out.extend(container_finding(cs, label, &container));
+    }
+
+    // Running but not serving: the probe events say why.
+    if let Some(cs) = statuses.iter().find(|c| !c.ready && c.state.as_ref().is_some_and(|s| s.running.is_some())) {
+        let probe = events
+            .iter()
+            .filter(|e| about_pod(e, pod) && e.reason.as_deref() == Some("Unhealthy"))
+            .filter(|e| e.message.as_deref().is_some_and(|m| m.contains("Readiness probe")))
+            .max_by_key(|e| event_time(e));
+        let (title, detail) = match probe {
+            Some(e) => ("readiness probe failing", e.message.clone().unwrap_or_default()),
+            None => ("not ready", String::new()),
+        };
+        out.push(finding(Severity::Warn, format!("{label}{title}"), detail, container(&cs.name, false)));
+    }
+    out
+}
+
+/// Why an init container is failing and whether its logs live in the previous instance.
+fn init_failure(cs: &ContainerStatus) -> Option<(String, bool)> {
+    let state = cs.state.as_ref()?;
+    if let Some(t) = state.terminated.as_ref().filter(|t| t.exit_code != 0) {
+        let msg = t.message.clone().filter(|m| !m.is_empty());
+        let detail = match msg {
+            Some(m) => format!("exited with code {}: {m}", t.exit_code),
+            None => format!("exited with code {}", t.exit_code),
+        };
+        return Some((detail, false));
+    }
+    let w = state.waiting.as_ref()?;
+    let bad = matches!(
+        w.reason.as_deref(),
+        Some(
+            "CrashLoopBackOff"
+                | "ErrImagePull"
+                | "ImagePullBackOff"
+                | "InvalidImageName"
+                | "CreateContainerConfigError"
+        )
+    );
+    bad.then(|| {
+        let detail = w.message.clone().or_else(|| w.reason.clone()).unwrap_or_default();
+        (detail, cs.last_state.as_ref().is_some_and(|l| l.terminated.is_some()))
+    })
+}
+
+fn container_finding(cs: &ContainerStatus, label: &str, evidence: &dyn Fn(&str, bool) -> Evidence) -> Option<Finding> {
+    let name = &cs.name;
+    let state = cs.state.as_ref();
+    let waiting = state.and_then(|s| s.waiting.as_ref());
+    let last = cs.last_state.as_ref().and_then(|s| s.terminated.as_ref());
+    let current = state.and_then(|s| s.terminated.as_ref());
+    let waiting_message = || waiting.and_then(|w| w.message.clone().or_else(|| w.reason.clone())).unwrap_or_default();
+
+    let oom = current
+        .filter(|t| t.reason.as_deref() == Some("OOMKilled"))
+        .map(|t| (t, false))
+        .or_else(|| last.filter(|t| t.reason.as_deref() == Some("OOMKilled") && waiting.is_some()).map(|t| (t, true)));
+    if let Some((t, previous)) = oom {
+        let detail = format!("container {name} was OOMKilled (exit code {}); raise its memory limit", t.exit_code);
+        return Some(finding(
+            Severity::Error,
+            format!("{label}{name}: out of memory"),
+            detail,
+            evidence(name, previous),
+        ));
+    }
+    match waiting?.reason.as_deref()? {
+        "CrashLoopBackOff" => {
+            let detail = match last {
+                Some(t) => {
+                    let msg = t.message.clone().filter(|m| !m.is_empty());
+                    let base = format!("container {name} last exited with exit code {}", t.exit_code);
+                    match msg {
+                        Some(m) => format!("{base}: {m}"),
+                        None => base,
+                    }
+                }
+                None => waiting_message(),
+            };
+            Some(finding(Severity::Error, format!("{label}{name}: crash loop"), detail, evidence(name, last.is_some())))
+        }
+        "ErrImagePull" | "ImagePullBackOff" | "InvalidImageName" => {
+            let title = format!("{label}{name}: image can't be pulled");
+            Some(finding(Severity::Error, title, waiting_message(), evidence(name, false)))
+        }
+        "CreateContainerConfigError" | "CreateContainerError" => {
+            let title = format!("{label}{name}: container config error");
+            Some(finding(Severity::Error, title, waiting_message(), evidence(name, false)))
+        }
+        _ => None,
+    }
+}
+
+fn about_pod(e: &Event, pod: &Pod) -> bool {
+    let o = &e.involved_object;
+    match (o.uid.as_deref(), pod.metadata.uid.as_deref()) {
+        (Some(a), Some(b)) => a == b,
+        _ => o.name == pod.metadata.name,
+    }
+}
+
+// --- workloads ----------------------------------------------------------
+
+fn rollout_stuck(
+    conditions: Option<&[k8s_openapi::api::apps::v1::DeploymentCondition]>,
+    evidence: &Evidence,
+) -> Vec<Finding> {
+    let mut out = Vec::new();
+    for c in conditions.unwrap_or_default() {
+        if c.type_ == "Progressing" && c.status == "False" && c.reason.as_deref() == Some("ProgressDeadlineExceeded") {
+            out.push(finding(
+                Severity::Error,
+                "rollout stuck",
+                c.message.clone().unwrap_or_default(),
+                evidence.clone(),
+            ));
+        }
+        if c.type_ == "ReplicaFailure" && c.status == "True" {
+            out.push(finding(
+                Severity::Error,
+                "replicas can't be created",
+                c.message.clone().unwrap_or_default(),
+                evidence.clone(),
+            ));
+        }
+    }
+    out
+}
+
+fn unavailable(n: i32, of: i32, evidence: &Evidence) -> Option<Finding> {
+    (n > 0).then(|| finding(Severity::Warn, format!("{n} of {of} replicas unavailable"), "", evidence.clone()))
+}
+
+fn deployment(d: &Deployment, t: &DynamicObject) -> Vec<Finding> {
+    let ev = object_evidence("deployments", t);
+    let status = d.status.as_ref();
+    let mut out = rollout_stuck(status.and_then(|s| s.conditions.as_deref()), &ev);
+    let want = d.spec.as_ref().and_then(|s| s.replicas).unwrap_or(1);
+    out.extend(unavailable(status.and_then(|s| s.unavailable_replicas).unwrap_or(0), want, &ev));
+    out
+}
+
+fn statefulset(s: &StatefulSet, t: &DynamicObject) -> Vec<Finding> {
+    let want = s.spec.as_ref().and_then(|s| s.replicas).unwrap_or(1);
+    let ready = s.status.as_ref().and_then(|s| s.ready_replicas).unwrap_or(0);
+    unavailable((want - ready).max(0), want, &object_evidence("statefulsets", t)).into_iter().collect()
+}
+
+fn replicaset(r: &ReplicaSet, t: &DynamicObject) -> Vec<Finding> {
+    let want = r.spec.as_ref().and_then(|s| s.replicas).unwrap_or(1);
+    let ready = r.status.as_ref().map_or(0, |s| s.ready_replicas.unwrap_or(0));
+    unavailable((want - ready).max(0), want, &object_evidence("replicasets", t)).into_iter().collect()
+}
+
+fn daemonset(d: &DaemonSet, t: &DynamicObject) -> Vec<Finding> {
+    let Some(s) = d.status.as_ref() else { return Vec::new() };
+    let n = s.number_unavailable.unwrap_or((s.desired_number_scheduled - s.number_ready).max(0));
+    unavailable(n, s.desired_number_scheduled, &object_evidence("daemonsets", t)).into_iter().collect()
+}
+
+fn failed_condition(j: &Job) -> Option<&k8s_openapi::api::batch::v1::JobCondition> {
+    j.status.as_ref()?.conditions.as_ref()?.iter().find(|c| c.type_ == "Failed" && c.status == "True")
+}
+
+fn job(j: &Job, t: &DynamicObject) -> Vec<Finding> {
+    let Some(c) = failed_condition(j) else { return Vec::new() };
+    let title = match c.reason.as_deref() {
+        Some(r) if !r.is_empty() => format!("job failed ({r})"),
+        _ => "job failed".into(),
+    };
+    vec![finding(Severity::Error, title, c.message.clone().unwrap_or_default(), object_evidence("jobs", t))]
+}
+
+fn cronjob(c: &CronJob, children: &[DynamicObject]) -> Vec<Finding> {
+    let mut out = Vec::new();
+    if c.spec.as_ref().and_then(|s| s.suspend) == Some(true) {
+        out.push(finding(
+            Severity::Info,
+            "suspended",
+            "No new Jobs are created while spec.suspend is true.",
+            Evidence::None,
+        ));
+    }
+    // Only the newest run says whether the schedule works now.
+    let newest = children.iter().max_by_key(|o| o.metadata.creation_timestamp.as_ref().map(|t| t.0.as_second()));
+    if let Some(obj) = newest
+        && let Some(j) = typed::<Job>(obj)
+        && let Some(cond) = failed_condition(&j)
+    {
+        out.insert(
+            0,
+            finding(
+                Severity::Error,
+                "last job failed",
+                cond.message.clone().unwrap_or_default(),
+                object_evidence("jobs", obj),
+            ),
+        );
+    }
+    out
+}
+
+// --- storage and nodes ----------------------------------------------------
+
+fn pvc(p: &PersistentVolumeClaim, t: &DynamicObject, events: &[Event]) -> Vec<Finding> {
+    let ev = object_evidence("persistentvolumeclaims", t);
+    let phase = p.status.as_ref().and_then(|s| s.phase.as_deref());
+    let mut out = Vec::new();
+    match phase {
+        Some("Pending") => {
+            let failed = events
+                .iter()
+                .filter(|e| e.reason.as_deref() == Some("ProvisioningFailed"))
+                .max_by_key(|e| event_time(e));
+            if let Some(e) = failed {
+                out.push(finding(
+                    Severity::Error,
+                    "provisioning failed",
+                    e.message.clone().unwrap_or_default(),
+                    events_evidence(e),
+                ));
+            }
+            let spec = p.spec.as_ref();
+            let unbound = spec.is_none_or(|s| s.volume_name.is_none());
+            if unbound && spec.is_none_or(|s| s.storage_class_name.is_none()) {
+                let detail =
+                    "The claim names no storageClassName and the cluster has no default StorageClass to fill one in.";
+                out.push(finding(Severity::Error, "no StorageClass", detail, ev));
+            }
+        }
+        Some("Lost") => {
+            out.push(finding(Severity::Error, "volume lost", "The bound PersistentVolume no longer exists.", ev))
+        }
+        _ => {}
+    }
+    out
+}
+
+fn node(n: &Node, t: &DynamicObject) -> Vec<Finding> {
+    let ev = object_evidence("nodes", t);
+    let conditions = n.status.as_ref().and_then(|s| s.conditions.as_deref()).unwrap_or_default();
+    let mut out = Vec::new();
+    if let Some(c) = conditions.iter().find(|c| c.type_ == "Ready" && c.status != "True") {
+        let detail = c.message.clone().unwrap_or_else(|| format!("Ready is {}", c.status));
+        out.push(finding(Severity::Error, "node not ready", detail, ev.clone()));
+    }
+    for c in conditions.iter().filter(|c| c.status == "True") {
+        let title = match c.type_.as_str() {
+            "MemoryPressure" => "memory pressure",
+            "DiskPressure" => "disk pressure",
+            "PIDPressure" => "PID pressure",
+            _ => continue,
+        };
+        out.push(finding(Severity::Warn, title, c.message.clone().unwrap_or_default(), ev.clone()));
+    }
+    if n.spec.as_ref().and_then(|s| s.unschedulable) == Some(true) {
+        out.push(finding(Severity::Info, "cordoned", "New pods are not scheduled here until it is uncordoned.", ev));
+    }
+    out
+}
+
+// --- events -----------------------------------------------------------------
+
+/// When an event last happened: lastTimestamp, else eventTime, else creation.
+fn event_time(e: &Event) -> Option<i64> {
+    e.last_timestamp
+        .as_ref()
+        .map(|t| t.0.as_second())
+        .or_else(|| e.event_time.as_ref().map(|t| t.0.as_second()))
+        .or_else(|| e.metadata.creation_timestamp.as_ref().map(|t| t.0.as_second()))
+}
+
+fn events_evidence(e: &Event) -> Evidence {
+    let o = &e.involved_object;
+    Evidence::Events {
+        namespace: o.namespace.clone(),
+        uid: o.uid.clone().unwrap_or_default(),
+        label: format!("{}/{}", o.kind.as_deref().unwrap_or("object").to_lowercase(), o.name.as_deref().unwrap_or("?")),
+    }
+}
+
+/// Recent Warning events, one finding per reason with the occurrences summed.
+fn warning_events(events: &[Event], now: i64) -> Vec<Finding> {
+    let mut groups: HashMap<&str, (i64, &Event)> = HashMap::new();
+    let mut counts: HashMap<&str, i64> = HashMap::new();
+    let mut order = Vec::new();
+    for e in events.iter().filter(|e| e.type_.as_deref() == Some("Warning")) {
+        let Some(at) = event_time(e).filter(|t| *t >= now - EVENT_WINDOW) else { continue };
+        let reason = e.reason.as_deref().unwrap_or("Warning");
+        *counts.entry(reason).or_default() += i64::from(e.count.unwrap_or(1).max(1));
+        match groups.get_mut(reason) {
+            Some(g) if g.0 >= at => {}
+            Some(g) => *g = (at, e),
+            None => {
+                order.push(reason);
+                groups.insert(reason, (at, e));
+            }
+        }
+    }
+    // Most recent first.
+    order.sort_by_key(|r| std::cmp::Reverse(groups[r].0));
+    order
+        .into_iter()
+        .map(|r| {
+            let (_, e) = groups[r];
+            finding(
+                Severity::Warn,
+                format!("{r} ×{}", counts[r]),
+                e.message.clone().unwrap_or_default(),
+                events_evidence(e),
+            )
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests;

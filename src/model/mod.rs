@@ -2,6 +2,7 @@
 
 pub mod age;
 pub mod columns;
+pub mod explain;
 pub mod filter;
 pub mod jsonpath;
 pub mod pod_status;
