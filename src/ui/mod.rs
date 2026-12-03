@@ -327,6 +327,8 @@ pub fn help_for(app: &App) -> Vec<(&'static str, &'static str)> {
             ("X", "explain: what is wrong with the object, worst first"),
             ("E", "events of the selected object"),
             ("l p", "logs, previous logs (pods and containers)"),
+            ("[ ]", "back, forward through the commands you typed"),
+            ("-", "previous command"),
             ("^z", "show only rows that need attention"),
             ("0 1-9", "all namespaces, a namespace from the hint bar"),
             ("N A S P", "sort by name, age, status, namespace (again: reverse)"),

@@ -37,6 +37,11 @@ pub enum Action {
     Restart,
     /// What is wrong with the object.
     Explain,
+    /// Back, forward through the commands typed at `:`.
+    HistoryBack,
+    HistoryForward,
+    /// The previous command, like `cd -`.
+    HistoryToggle,
     // Text and logs
     Next,
     Prev,
@@ -115,6 +120,9 @@ pub fn table(key: KeyEvent) -> Option<Action> {
         KeyCode::Char('r') => Action::Restart,
         KeyCode::Char('X') => Action::Explain,
         KeyCode::Char('E') => Action::Events,
+        KeyCode::Char('[') => Action::HistoryBack,
+        KeyCode::Char(']') => Action::HistoryForward,
+        KeyCode::Char('-') => Action::HistoryToggle,
         KeyCode::Char('N') => Action::SortName,
         KeyCode::Char('A') => Action::SortAge,
         KeyCode::Char('S') => Action::SortStatus,
@@ -253,6 +261,15 @@ mod tests {
         assert_eq!(table(c('s')), Some(Action::ShellOrScale));
         assert_eq!(table(c('r')), Some(Action::Restart));
         assert_eq!(logs(ctrl('d')), None, "no delete from logs");
+    }
+
+    #[test]
+    fn history_keys() {
+        assert_eq!(table(c('[')), Some(Action::HistoryBack));
+        assert_eq!(table(c(']')), Some(Action::HistoryForward));
+        assert_eq!(table(c('-')), Some(Action::HistoryToggle));
+        assert_eq!(text(c('-')), None);
+        assert_eq!(logs(c('[')), None);
     }
 
     #[test]

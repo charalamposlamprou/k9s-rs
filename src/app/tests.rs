@@ -1299,3 +1299,97 @@ fn command_with_two_namespaces_flashes_an_error_and_keeps_the_view() {
     assert_eq!(top_table(&app).id, id);
     assert!(app.flash.is_some());
 }
+
+fn titles_after(app: &mut App, keys: &str) -> String {
+    for c in keys.chars() {
+        app.update(key(KeyCode::Char(c)));
+    }
+    top_table(app).title()
+}
+
+fn three_commands() -> App {
+    let mut a = app();
+    for line in ["deploy kube-system", "svc all", "cm shop"] {
+        a.run(line);
+    }
+    a
+}
+
+#[test]
+fn history_back_and_forward_reopen_commands() {
+    let mut a = three_commands();
+    assert_eq!(a.history, ["deploy kube-system", "svc all", "cm shop"]);
+    assert_eq!(titles_after(&mut a, "["), "services(all)");
+    assert_eq!(titles_after(&mut a, "["), "deployments(kube-system)");
+    assert_eq!(titles_after(&mut a, "["), "deployments(kube-system)", "start: nothing");
+    assert_eq!(titles_after(&mut a, "]"), "services(all)");
+    assert_eq!(titles_after(&mut a, "]"), "configmaps(shop)");
+    assert_eq!(titles_after(&mut a, "]"), "configmaps(shop)", "end: nothing");
+    assert_eq!(a.history.len(), 3, "replays are not recorded");
+}
+
+#[test]
+fn new_command_after_going_back_truncates_forward() {
+    let mut a = three_commands();
+    titles_after(&mut a, "[[");
+    a.run("po all");
+    assert_eq!(a.history, ["deploy kube-system", "po all"]);
+    assert_eq!(titles_after(&mut a, "]"), "pods(all)");
+    assert_eq!(titles_after(&mut a, "["), "deployments(kube-system)");
+}
+
+#[test]
+fn history_toggle_swaps_the_last_two() {
+    let mut a = three_commands();
+    assert_eq!(titles_after(&mut a, "-"), "services(all)");
+    assert_eq!(titles_after(&mut a, "-"), "configmaps(shop)");
+    assert_eq!(titles_after(&mut a, "-"), "services(all)");
+    assert_eq!(a.history.len(), 3);
+}
+
+#[test]
+fn history_toggle_needs_two_entries() {
+    let mut a = app();
+    a.update(key(KeyCode::Char('-')));
+    assert!(a.flash.is_none());
+    a.run("svc all");
+    let title = top_table(&a).title();
+    assert!(a.update(key(KeyCode::Char('-'))).is_empty());
+    assert_eq!(top_table(&a).title(), title);
+    assert!(a.flash.is_none());
+}
+
+#[test]
+fn consecutive_duplicates_are_stored_once() {
+    let mut a = app();
+    a.run("svc all");
+    a.run("  svc all ");
+    a.run("cm");
+    a.run("svc all");
+    assert_eq!(a.history, ["svc all", "cm", "svc all"]);
+}
+
+#[test]
+fn history_is_capped_at_fifty() {
+    let mut a = app();
+    for i in 0..60 {
+        a.run(&format!("po ns{i}"));
+    }
+    assert_eq!(a.history.len(), 50);
+    assert_eq!(a.history[0], "po ns10");
+    assert_eq!(a.history[49], "po ns59");
+    assert_eq!(a.history_pos, 49);
+}
+
+#[test]
+fn only_successful_resource_commands_are_recorded() {
+    let mut a = app();
+    a.run("ctx");
+    a.run("explain");
+    a.run("nosuchthing");
+    a.run("po a b");
+    a.run("");
+    assert!(a.history.is_empty());
+    a.run("q");
+    assert!(a.history.is_empty());
+}

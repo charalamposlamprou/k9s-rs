@@ -27,15 +27,33 @@ pub enum Command {
 /// Words `:` completes besides resource names.
 pub const KEYWORDS: &[&str] = &["ctx", "context", "contexts", "q", "quit", "explain"];
 
-/// Splits on whitespace, but spaces inside parentheses do not split, and
-/// `key in (a, b)` is one token (`key in (a,b)`).
-fn tokenize(input: &str) -> Vec<String> {
+/// Splits on whitespace, except inside the parentheses of `key in (a, b)` /
+/// `key notin (a, b)` (with or without a space before the `(`), which are
+/// one token (`key in (a,b)`) with the whitespace removed. Any other
+/// parenthesis is an ordinary character.
+fn tokenize(input: &str) -> Result<Vec<String>, String> {
     let mut words: Vec<String> = Vec::new();
     let (mut depth, mut cur) = (0usize, String::new());
     for c in input.chars() {
         match c {
-            '(' => {
+            '(' if depth > 0 => {
                 depth += 1;
+                cur.push(c);
+            }
+            '(' => {
+                // A set group follows `key in` / `key notin`, the key not being a filter.
+                let (op, key) = if cur.is_empty() {
+                    let n = words.len();
+                    (n.checked_sub(1).map(|i| words[i].as_str()), n.checked_sub(2).map(|i| words[i].as_str()))
+                } else {
+                    (Some(cur.as_str()), words.last().map(String::as_str))
+                };
+                if matches!(op, Some("in" | "notin")) && key.is_some_and(|k| !k.starts_with('/')) {
+                    if !cur.is_empty() {
+                        words.push(std::mem::take(&mut cur));
+                    }
+                    depth = 1;
+                }
                 cur.push(c);
             }
             ')' => {
@@ -51,6 +69,9 @@ fn tokenize(input: &str) -> Vec<String> {
             c => cur.push(c),
         }
     }
+    if depth > 0 {
+        return Err("unbalanced parentheses".into());
+    }
     if !cur.is_empty() {
         words.push(cur);
     }
@@ -59,6 +80,7 @@ fn tokenize(input: &str) -> Vec<String> {
     let mut i = 0;
     while i < words.len() {
         let op = matches!(words.get(i + 1).map(String::as_str), Some("in" | "notin"))
+            && !words[i].starts_with('/')
             && words.get(i + 2).is_some_and(|w| w.starts_with('('));
         if op {
             out.push(format!("{} {} {}", words[i], words[i + 1], words[i + 2]));
@@ -68,7 +90,7 @@ fn tokenize(input: &str) -> Vec<String> {
             i += 1;
         }
     }
-    out
+    Ok(out)
 }
 
 fn is_selector(token: &str) -> bool {
@@ -114,7 +136,7 @@ fn resource(name: String, args: &[String]) -> Result<Command, String> {
 }
 
 pub fn parse(input: &str) -> Result<Option<Command>, String> {
-    let tokens = tokenize(input);
+    let tokens = tokenize(input)?;
     let Some((first, rest)) = tokens.split_first() else { return Ok(None) };
     let first = first.to_lowercase();
     let unexpected = |extra: &[String]| match extra.first() {
@@ -179,6 +201,28 @@ mod tests {
         assert_eq!(parse("po env in (a,b)"), full(None, None, Some("env in (a,b)")));
         assert_eq!(parse("po env in (a, b) shop"), full(Some(NsArg::Named("shop".into())), None, Some("env in (a,b)")));
         assert_eq!(parse("po /x env notin (a, b)"), full(None, Some("x"), Some("env notin (a,b)")));
+    }
+
+    #[test]
+    fn unbalanced_parentheses_are_an_error() {
+        assert_eq!(parse("po env in (a, b").unwrap_err(), "unbalanced parentheses");
+        assert_eq!(parse("po env in(a,b /x").unwrap_err(), "unbalanced parentheses");
+    }
+
+    #[test]
+    fn filters_keep_their_whitespace_and_parentheses() {
+        assert!(parse("po /a (b c)").unwrap_err().contains("two namespaces"), "spaces still split outside a set");
+        assert_eq!(parse("po /a(b"), full(None, Some("a(b"), None));
+        assert_eq!(parse("po /a(b) shop"), full(Some(NsArg::Named("shop".into())), Some("a(b)"), None));
+    }
+
+    #[test]
+    fn set_selectors_without_a_space_before_the_parenthesis() {
+        assert_eq!(parse("po env in(a, b)"), full(None, None, Some("env in (a,b)")));
+        assert_eq!(
+            parse("po env notin(a,b) shop"),
+            full(Some(NsArg::Named("shop".into())), None, Some("env notin (a,b)"))
+        );
     }
 
     #[test]

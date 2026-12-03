@@ -36,6 +36,7 @@ pub type ViewId = u64;
 const FLASH_FOR: Duration = Duration::from_secs(5);
 /// Namespaces reachable with 1-9.
 const MAX_FAVORITES: usize = 9;
+const MAX_HISTORY: usize = 50;
 /// Log lines asked for when a log view opens.
 const LOG_TAIL: i64 = 200;
 
@@ -188,6 +189,10 @@ pub struct App {
     pub prompt: Option<Prompt>,
     pub overlay: Option<Overlay>,
     pub flash: Option<Flash>,
+    /// Resource commands typed at `:`, oldest first, for `[`, `]` and `-`.
+    pub history: Vec<String>,
+    /// The entry showing now; a new command truncates what follows it.
+    pub history_pos: usize,
     /// Unix seconds, refreshed every tick; ages are drawn against it.
     pub now: i64,
     /// Rows the table showed in the last frame, for page up/down.
@@ -219,6 +224,8 @@ impl App {
             prompt: None,
             overlay: None,
             flash: None,
+            history: Vec::new(),
+            history_pos: 0,
             now: age::now(),
             page: 20,
             favorites: Vec::new(),
@@ -563,6 +570,9 @@ impl App {
             Action::Logs => return self.logs_for_selection(false),
             Action::PreviousLogs => return self.logs_for_selection(true),
             Action::Explain => return self.open_explain(),
+            Action::HistoryBack => return self.history_back(),
+            Action::HistoryForward => return self.history_forward(),
+            Action::HistoryToggle => return self.history_toggle(),
             Action::Events => return self.events_for_selection(),
             Action::Delete | Action::Edit | Action::ShellOrScale | Action::Restart => return self.write_action(action),
             _ => {}
@@ -976,6 +986,53 @@ impl App {
 
     /// Runs a `:` command line.
     pub fn run(&mut self, input: &str) -> Vec<Effect> {
+        self.run_line(input, true)
+    }
+
+    /// Records `line` as the newest history entry: what followed the current
+    /// entry is dropped, a repeat of it is not stored twice.
+    fn record(&mut self, line: &str) {
+        let line = line.trim();
+        if !self.history.is_empty() {
+            self.history.truncate(self.history_pos + 1);
+        }
+        if self.history.last().map(String::as_str) != Some(line) {
+            self.history.push(line.to_owned());
+            if self.history.len() > MAX_HISTORY {
+                self.history.remove(0);
+            }
+        }
+        self.history_pos = self.history.len() - 1;
+    }
+
+    /// Moves to history entry `to` and reopens it, without recording.
+    fn replay(&mut self, to: usize) -> Vec<Effect> {
+        let Some(line) = self.history.get(to).cloned() else { return Vec::new() };
+        self.history_pos = to;
+        self.run_line(&line, false)
+    }
+
+    fn history_back(&mut self) -> Vec<Effect> {
+        match self.history_pos.checked_sub(1) {
+            Some(to) => self.replay(to),
+            None => Vec::new(),
+        }
+    }
+
+    fn history_forward(&mut self) -> Vec<Effect> {
+        self.replay(self.history_pos + 1)
+    }
+
+    /// Like `cd -`: from the newest entry to the one before, and from any
+    /// other entry on to the next, so pressing it twice returns.
+    fn history_toggle(&mut self) -> Vec<Effect> {
+        if self.history.len() < 2 {
+            return Vec::new();
+        }
+        if self.history_pos + 1 >= self.history.len() { self.history_back() } else { self.history_forward() }
+    }
+
+    fn run_line(&mut self, input: &str, record: bool) -> Vec<Effect> {
         match command::parse(input) {
             Ok(None) => Vec::new(),
             Ok(Some(Command::Quit)) => {
@@ -997,7 +1054,12 @@ impl App {
             }
             Ok(Some(Command::Resource { name, namespace, filter, labels })) => {
                 match self.open(&name, namespace, filter, labels) {
-                    Ok(effects) => effects,
+                    Ok(effects) => {
+                        if record {
+                            self.record(input);
+                        }
+                        effects
+                    }
                     Err(e) => {
                         self.flash_error(e);
                         Vec::new()
