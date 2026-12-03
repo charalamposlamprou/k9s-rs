@@ -63,7 +63,9 @@ pub fn draw(buf: &mut Buffer, area: Rect, view: &mut LogView) {
         .iter()
         .take(room)
         .map(|l| {
-            if view.timestamps {
+            if LogView::is_mark(l) {
+                Line::styled("— reconnected —", theme::label())
+            } else if view.timestamps {
                 match l.split_once(' ') {
                     Some((ts, rest)) if LogView::message(l) == rest => {
                         Line::from(vec![Span::styled(ts, theme::label()), Span::raw(" "), Span::raw(rest)])

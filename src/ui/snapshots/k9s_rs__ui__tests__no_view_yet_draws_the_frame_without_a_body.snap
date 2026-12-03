@@ -1,0 +1,14 @@
+---
+source: src/ui/tests.rs
+expression: render(&mut app)
+---
+" k9s-rs  ctx kind-dev │ cluster kind-dev │ user kind-dev │ k8s … │ ns shop                   vX.Y.Z "
+"waiting for discovery to find "ct"…                                                                 "
+"                                                                                                    "
+"                                                                                                    "
+"                                                                                                    "
+"                                                                                                    "
+"                                                                                                    "
+"                                                                                                    "
+" waiting for discovery to find "ct"…                                                                "
+" <:> command  <?> help  </> filter  <q> quit                                                        "

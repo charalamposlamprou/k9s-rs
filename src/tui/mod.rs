@@ -7,6 +7,7 @@
 //! Editing and shells take the terminal over: the loop stops reading input,
 //! leaves the TUI, runs them, and comes back with a full redraw.
 
+mod logstream;
 mod suspend;
 
 use std::collections::HashMap;
@@ -19,7 +20,6 @@ use anyhow::Result;
 use crossterm::event;
 use crossterm::terminal::{self, EnterAlternateScreen, LeaveAlternateScreen};
 use crossterm::{cursor, execute};
-use futures::StreamExt;
 use futures::future::BoxFuture;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
@@ -36,8 +36,8 @@ use crate::render;
 use crate::{feed, ui};
 
 const TICK: Duration = Duration::from_secs(1);
-/// Log lines are handed to the UI in batches at most this often.
-const LOG_BATCH: Duration = Duration::from_millis(50);
+/// How often an unreachable server is asked for its version again.
+const VERSION_RETRY: Duration = Duration::from_secs(5);
 /// Bound one-shot requests, so a hung API server can't leave a view loading.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -106,7 +106,8 @@ async fn event_loop(term: &mut Term, cluster: Arc<dyn Cluster>, connector: Conne
     let (tx, mut rx) = mpsc::unbounded_channel();
     let mut input = Some(InputThread::start(tx.clone()));
     let ticker = spawn_ticker(tx.clone());
-    let mut exec = Executor { cluster, connector, switched: Arc::default(), tx: tx.clone(), tasks: HashMap::new() };
+    let mut exec =
+        Executor { cluster, connector, switched: Arc::default(), tx: tx.clone(), tasks: HashMap::new(), version: None };
     // Test hook for the terminal-restore check in scripts/: panic once the
     // first frame is on screen.
     let panic_after_draw = std::env::var_os("K9SRS_TEST_PANIC").is_some();
@@ -223,42 +224,19 @@ fn spawn_ticker(tx: UnboundedSender<AppEvent>) -> JoinHandle<()> {
     })
 }
 
-/// Forwards log lines in batches, so a chatty pod costs a redraw per batch,
-/// not per line.
-async fn stream_logs(
-    view: ViewId,
-    mut lines: futures::stream::BoxStream<'static, Result<String, String>>,
-    tx: UnboundedSender<AppEvent>,
-) {
-    let mut batch = Vec::new();
-    let mut deadline: Option<tokio::time::Instant> = None;
+/// Asks for the server version until it answers, so the header recovers
+/// by itself; every failure is reported on the way.
+async fn fetch_version(cluster: Arc<dyn Cluster>, tx: UnboundedSender<AppEvent>, retry: Duration) {
     loop {
-        let flush_at = deadline.unwrap_or_else(tokio::time::Instant::now);
-        tokio::select! {
-            biased;
-            line = lines.next() => match line {
-                Some(Ok(l)) => {
-                    batch.push(l);
-                    deadline.get_or_insert_with(|| tokio::time::Instant::now() + LOG_BATCH);
-                }
-                Some(Err(e)) => {
-                    let _ = tx.send(AppEvent::LogLines { view, lines: std::mem::take(&mut batch) });
-                    let _ = tx.send(AppEvent::LogEnded { view, error: Some(e) });
-                    return;
-                }
-                None => {
-                    let _ = tx.send(AppEvent::LogLines { view, lines: std::mem::take(&mut batch) });
-                    let _ = tx.send(AppEvent::LogEnded { view, error: None });
-                    return;
-                }
-            },
-            _ = tokio::time::sleep_until(flush_at), if deadline.is_some() => {
-                deadline = None;
-                if tx.send(AppEvent::LogLines { view, lines: std::mem::take(&mut batch) }).is_err() {
-                    return;
-                }
-            }
+        let res = cluster.server_version().await.map_err(|e| {
+            tracing::warn!("server version: {e}");
+            e.to_string()
+        });
+        let done = res.is_ok();
+        if tx.send(AppEvent::ServerVersion(res)).is_err() || done {
+            return;
         }
+        tokio::time::sleep(retry).await;
     }
 }
 
@@ -302,6 +280,8 @@ struct Executor {
     tx: UnboundedSender<AppEvent>,
     /// What runs for each view: a watch or a log stream.
     tasks: HashMap<ViewId, JoinHandle<()>>,
+    /// The server version fetch of the current cluster.
+    version: Option<JoinHandle<()>>,
 }
 
 impl Executor {
@@ -329,13 +309,10 @@ impl Executor {
         let (cluster, tx) = (self.cluster.clone(), self.tx.clone());
         match effect {
             Effect::FetchServerVersion => {
-                tokio::spawn(async move {
-                    let res = cluster.server_version().await.map_err(|e| {
-                        tracing::warn!("server version: {e}");
-                        e.to_string()
-                    });
-                    let _ = tx.send(AppEvent::ServerVersion(res));
-                });
+                // Tracked, so a context switch silences the old cluster's.
+                if let Some(old) = self.version.replace(tokio::spawn(fetch_version(cluster, tx, VERSION_RETRY))) {
+                    old.abort();
+                }
             }
             Effect::Discover => {
                 tokio::spawn(async move {
@@ -356,10 +333,9 @@ impl Executor {
                         }
                         Err(e) => {
                             tracing::warn!("discovery: {e}");
-                            // With a cache, completion still works; say nothing.
-                            if !had_cache {
-                                let _ = tx.send(AppEvent::DiscoveryFailed(e.to_string()));
-                            }
+                            // With a cache, completion still works: no flash, but a
+                            // start resource it lacks still needs resolving.
+                            let _ = tx.send(AppEvent::DiscoveryFailed { error: e.to_string(), quiet: had_cache });
                         }
                     }
                 });
@@ -404,8 +380,7 @@ impl Executor {
                 });
             }
             Effect::Logs { view, target, opts } => {
-                let lines = cluster.logs(&target, opts);
-                let handle = tokio::spawn(stream_logs(view, lines, tx));
+                let handle = tokio::spawn(logstream::stream_logs(view, cluster, target, opts, tx));
                 self.track(view, handle);
             }
             Effect::Delete(target) => self.change(format!("deleted {}", target.label()), async move {
@@ -467,5 +442,29 @@ impl Executor {
         for (_, h) in self.tasks.drain() {
             h.abort();
         }
+        if let Some(h) = self.version.take() {
+            h.abort();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cluster::fake::FakeCluster;
+
+    #[tokio::test(start_paused = true)]
+    async fn fetch_version_retries_until_the_server_answers() {
+        let cluster = FakeCluster::new();
+        cluster.version_script.lock().unwrap().extend([Err("refused".to_owned()), Ok("v1.36.0".to_owned())]);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let start = tokio::time::Instant::now();
+        let handle = tokio::spawn(fetch_version(Arc::new(cluster), tx, VERSION_RETRY));
+        assert!(matches!(rx.recv().await, Some(AppEvent::ServerVersion(Err(e))) if e.contains("refused")));
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        assert!(matches!(rx.recv().await, Some(AppEvent::ServerVersion(Ok(v))) if v == "v1.36.0"));
+        assert_eq!(start.elapsed(), Duration::from_secs(5));
+        handle.await.unwrap();
+        assert!(rx.recv().await.is_none(), "stops after Ok");
     }
 }

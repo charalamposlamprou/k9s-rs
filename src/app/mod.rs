@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use crate::cluster::{ClusterInfo, LogOpts, LogTarget, WatchParams};
+use crate::feed::WatchHealth;
 use crate::model::age;
 use crate::model::columns::{ColKind, ColumnSet};
 use crate::model::filter::Filter;
@@ -47,7 +48,11 @@ pub enum AppEvent {
         kinds: Vec<ResourceKind>,
         fresh: bool,
     },
-    DiscoveryFailed(String),
+    /// `quiet`: a cached registry is serving completion, so don't flash.
+    DiscoveryFailed {
+        error: String,
+        quiet: bool,
+    },
     Rows {
         view: ViewId,
         rows: Vec<RowRef>,
@@ -57,9 +62,9 @@ pub enum AppEvent {
         view: ViewId,
         columns: Arc<ColumnSet>,
     },
-    WatchError {
+    WatchHealth {
         view: ViewId,
-        error: String,
+        health: WatchHealth,
     },
     /// YAML or describe output.
     Text {
@@ -73,6 +78,10 @@ pub enum AppEvent {
     LogEnded {
         view: ViewId,
         error: Option<String>,
+    },
+    /// The log stream dropped and was reopened.
+    LogResumed {
+        view: ViewId,
     },
     ContextSwitched {
         info: ClusterInfo,
@@ -130,6 +139,8 @@ pub enum ServerVersion {
     Loading,
     Known(String),
     Failed(String),
+    /// No context is selected yet, so there's no server to ask.
+    NoContext,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -137,6 +148,17 @@ pub struct Flash {
     pub text: String,
     pub error: bool,
     until: Instant,
+}
+
+/// What the command line asked to open first.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StartView {
+    /// Any resource name or alias; `None` is pods.
+    pub resource: Option<String>,
+    /// `-n`; applied to the first context picked from a picker start.
+    pub namespace: Option<String>,
+    /// `-A`.
+    pub all_namespaces: bool,
 }
 
 pub struct App {
@@ -158,6 +180,13 @@ pub struct App {
     pub page: usize,
     /// Namespaces for 1-9, in the order they were first used.
     pub favorites: Vec<String>,
+    /// Opened by `start()`; a picker start keeps it for the first context.
+    pub start_view: StartView,
+    /// A start resource discovery hasn't (yet) told us about.
+    pending_start: Option<String>,
+    /// Set by a picker start: the next `ContextSwitched` is the first
+    /// connection and gets `start_view`.
+    first_context: bool,
     next_view: ViewId,
     quit: bool,
     dirty: bool,
@@ -179,12 +208,29 @@ impl App {
             now: age::now(),
             page: 20,
             favorites: Vec::new(),
+            start_view: StartView::default(),
+            pending_start: None,
+            first_context: false,
             next_view: 1,
             quit: false,
             dirty: true,
         };
         for ns in [namespace.as_str(), "default", "kube-system"] {
             app.remember_namespace(ns);
+        }
+        app
+    }
+
+    /// Launches without a cluster, on the contexts table; picking one
+    /// connects ([`Effect::SwitchContext`]). `reason` says why we're asking.
+    pub fn picker(contexts: Vec<ClusterInfo>, readonly: bool, reason: Option<String>) -> Self {
+        let mut app = Self::new(crate::cluster::disconnected::placeholder_info(), "default".into(), readonly);
+        app.server_version = ServerVersion::NoContext;
+        app.first_context = true;
+        app.contexts = contexts;
+        app.open_contexts();
+        if let Some(reason) = reason {
+            app.flash_info(reason);
         }
         app
     }
@@ -201,9 +247,39 @@ impl App {
     /// The effects to run once, before the first event: pods in the start
     /// namespace, as k9s users expect.
     pub fn start(&mut self) -> Vec<Effect> {
+        // The picker is already showing; nothing can reach a cluster yet.
+        if self.server_version == ServerVersion::NoContext {
+            return Vec::new();
+        }
         let mut effects = vec![Effect::FetchServerVersion, Effect::Discover];
-        effects.extend(self.open("pods", None).unwrap_or_default());
+        let name = self.start_view.resource.clone().unwrap_or_else(|| "pods".into());
+        if self.registry.lookup(&name).is_some() {
+            effects.extend(self.open_start(&name));
+        } else {
+            // A CRD's name: discovery may know it.
+            self.flash_info(waiting_text(&name));
+            self.pending_start = Some(name);
+        }
         effects
+    }
+
+    fn open_start(&mut self, name: &str) -> Vec<Effect> {
+        let ns = self.start_view.all_namespaces.then_some(NsArg::All);
+        self.open(name, ns).unwrap_or_default()
+    }
+
+    /// Opens a start view discovery was holding back, unless the user has
+    /// already opened something meanwhile.
+    fn open_pending_start(&mut self, name: &str) -> Vec<Effect> {
+        if self.flash.as_ref().is_some_and(|f| f.text.starts_with(WAITING)) {
+            self.flash = None;
+        }
+        if self.views.is_empty() { self.open_start(name) } else { Vec::new() }
+    }
+
+    /// The start resource discovery hasn't found yet, while nothing is open.
+    pub fn waiting_for(&self) -> Option<&str> {
+        self.pending_start.as_deref().filter(|_| self.views.is_empty())
     }
 
     pub fn top(&self) -> Option<&View> {
@@ -247,8 +323,19 @@ impl App {
                 };
                 self.dirty = true;
             }
-            AppEvent::Discovered { kinds, .. } => {
+            AppEvent::Discovered { kinds, fresh } => {
                 self.registry = Registry::new(kinds);
+                let mut effects = Vec::new();
+                if let Some(name) = self.pending_start.clone() {
+                    if self.registry.lookup(&name).is_some() {
+                        self.pending_start = None;
+                        effects = self.open_pending_start(&name);
+                    } else if fresh {
+                        self.pending_start = None;
+                        effects = self.open_pending_start("pods");
+                        self.flash_error(format!("unknown resource {name:?}"));
+                    }
+                }
                 if let Some(p) = &mut self.prompt
                     && p.kind == PromptKind::Command
                 {
@@ -257,12 +344,22 @@ impl App {
                     input.chars().for_each(|c| p.push(c, &self.registry));
                 }
                 self.dirty = true;
+                return effects;
             }
-            AppEvent::DiscoveryFailed(e) => self.flash_error(format!("discovery failed: {e}")),
+            AppEvent::DiscoveryFailed { error, quiet } => {
+                // Nothing will resolve the start resource now, cached
+                // registry or not.
+                let effects =
+                    if self.pending_start.take().is_some() { self.open_pending_start("pods") } else { Vec::new() };
+                if !quiet {
+                    self.flash_error(format!("discovery failed: {error}"));
+                }
+                self.dirty = true;
+                return effects;
+            }
             AppEvent::Rows { view, rows } => {
                 if let Some(t) = self.table_by_id(view) {
                     t.model.set_rows(rows);
-                    t.error = None;
                     self.dirty = true;
                 }
             }
@@ -274,9 +371,9 @@ impl App {
                     self.dirty = true;
                 }
             }
-            AppEvent::WatchError { view, error } => {
+            AppEvent::WatchHealth { view, health } => {
                 if let Some(t) = self.table_by_id(view) {
-                    t.error = Some(error);
+                    t.health = health;
                     self.dirty = true;
                 }
             }
@@ -301,6 +398,12 @@ impl App {
             AppEvent::LogLines { view, lines } => {
                 if let Some(View::Logs(l)) = self.views.iter_mut().find(|v| v.id() == view) {
                     l.push(lines);
+                    self.dirty = true;
+                }
+            }
+            AppEvent::LogResumed { view } => {
+                if let Some(View::Logs(l)) = self.views.iter_mut().find(|v| v.id() == view) {
+                    l.push(vec![LogView::MARK.to_owned()]);
                     self.dirty = true;
                 }
             }
@@ -810,6 +913,10 @@ impl App {
             }
             Ok(Some(Command::Context(None))) => self.open_contexts(),
             Ok(Some(Command::Context(Some(name)))) => self.switch_context(&name),
+            Ok(Some(Command::Resource { .. })) if self.server_version == ServerVersion::NoContext => {
+                self.flash_error("pick a context first");
+                Vec::new()
+            }
             Ok(Some(Command::Resource { name, namespace })) => match self.open(&name, namespace) {
                 Ok(effects) => effects,
                 Err(e) => {
@@ -881,7 +988,7 @@ impl App {
             selector,
             parent,
             model: TableModel::new(columns),
-            error: None,
+            health: WatchHealth::Live,
         }));
         effect
     }
@@ -1066,7 +1173,7 @@ impl App {
             height: 20,
             ended: None,
         }));
-        let opts = LogOpts { follow: !previous, tail_lines: Some(LOG_TAIL), previous };
+        let opts = LogOpts { follow: !previous, tail_lines: Some(LOG_TAIL), previous, since_time: None };
         vec![Effect::Logs { view: id, target, opts }]
     }
 
@@ -1113,7 +1220,7 @@ impl App {
             selector: None,
             parent: None,
             model,
-            error: None,
+            health: WatchHealth::Live,
         }));
         Vec::new()
     }
@@ -1131,8 +1238,16 @@ impl App {
     fn context_switched(&mut self, info: ClusterInfo, contexts: Vec<ClusterInfo>) -> Vec<Effect> {
         let mut effects = self.stop_all();
         let readonly = self.readonly;
-        let namespace = info.namespace.clone();
+        // Ids stay unique across clusters, so a late event from the old
+        // one can't land on a new view.
+        let next_view = self.next_view;
+        // Only the first context picked from a picker start gets the
+        // command line's view; later switches open pods.
+        let start_view = if self.first_context { std::mem::take(&mut self.start_view) } else { StartView::default() };
+        let namespace = start_view.namespace.clone().unwrap_or_else(|| info.namespace.clone());
         *self = App::new(info, namespace, readonly);
+        self.next_view = next_view;
+        self.start_view = start_view;
         self.contexts = contexts;
         self.flash_info(format!("switched to {}", self.info.context));
         effects.extend(self.start());
@@ -1147,6 +1262,12 @@ fn current_replicas(kind: &ResourceKind, row: &Row, model: &TableModel) -> Optio
         return row.cells.get(model.column("DESIRED")?)?.parse().ok();
     }
     row.cells.get(model.column("READY")?)?.split_once('/')?.1.parse().ok()
+}
+
+const WAITING: &str = "waiting for discovery to find";
+
+pub fn waiting_text(name: &str) -> String {
+    format!("{WAITING} {name:?}…")
 }
 
 #[cfg(test)]

@@ -1,7 +1,7 @@
 //! An in-memory [`Cluster`] for tests: canned objects, plus live events
 //! pushed with [`FakeCluster::push`].
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 
 use async_trait::async_trait;
@@ -15,14 +15,24 @@ use crate::model::columns::PrinterColumn;
 use crate::model::registry::{Registry, ResourceKind};
 use k8s_openapi::api::core::v1::Event;
 
+/// What one `logs()` call yields.
+pub type LogSession = Vec<Result<String, String>>;
+
 pub struct FakeCluster {
     pub info: ClusterInfo,
     pub version: Result<String, String>,
+    /// Answers handed out first, one per `server_version()` call.
+    pub version_script: Mutex<VecDeque<Result<String, String>>>,
     pub kinds: Vec<ResourceKind>,
     /// By `plural.group`.
     pub printer_columns: HashMap<String, Vec<PrinterColumn>>,
     /// Log lines by "namespace/pod/container".
     pub log_lines: HashMap<String, Vec<String>>,
+    /// Scripted sessions by the same key, one popped per `logs()` call;
+    /// when a key has some, they win over `log_lines`.
+    pub log_sessions: Mutex<HashMap<String, VecDeque<LogSession>>>,
+    /// The options of every `logs()` call.
+    pub log_calls: Mutex<Vec<LogOpts>>,
     pub events: Vec<Event>,
     /// Every change asked of it, e.g. "delete pods shop/web-1".
     pub changes: Mutex<Vec<String>>,
@@ -36,9 +46,12 @@ impl FakeCluster {
         Self {
             info: Self::info(),
             version: Ok("v1.35.0".into()),
+            version_script: Mutex::default(),
             kinds: Registry::builtin().kinds().to_vec(),
             printer_columns: HashMap::new(),
             log_lines: HashMap::new(),
+            log_sessions: Mutex::default(),
+            log_calls: Mutex::default(),
             events: Vec::new(),
             changes: Mutex::default(),
             objects: Mutex::default(),
@@ -94,7 +107,8 @@ impl Cluster for FakeCluster {
     }
 
     async fn server_version(&self) -> Result<String, ClusterError> {
-        self.version.clone().map_err(ClusterError::Other)
+        let scripted = self.version_script.lock().unwrap().pop_front();
+        scripted.unwrap_or_else(|| self.version.clone()).map_err(ClusterError::Other)
     }
 
     async fn discover(&self) -> Result<Vec<ResourceKind>, ClusterError> {
@@ -129,8 +143,12 @@ impl Cluster for FakeCluster {
         Ok(self.events.iter().filter(|e| e.involved_object.uid.as_deref() == Some(uid)).cloned().collect())
     }
 
-    fn logs(&self, target: &LogTarget, _opts: LogOpts) -> BoxStream<'static, Result<String, String>> {
+    fn logs(&self, target: &LogTarget, opts: LogOpts) -> BoxStream<'static, Result<String, String>> {
         let key = format!("{}/{}/{}", target.namespace, target.pod, target.container.as_deref().unwrap_or(""));
+        self.log_calls.lock().unwrap().push(opts);
+        if let Some(session) = self.log_sessions.lock().unwrap().get_mut(&key).and_then(VecDeque::pop_front) {
+            return stream::iter(session).boxed();
+        }
         let lines = self.log_lines.get(&key).cloned().unwrap_or_default();
         stream::iter(lines.into_iter().map(Ok)).boxed()
     }

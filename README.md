@@ -46,10 +46,33 @@ editor hand-off use Unix terminal APIs.
 k9s-rs                        # current kubeconfig context
 k9s-rs --context kind-dev -n shop
 k9s-rs --readonly             # no action can change the cluster
+k9s-rs deploy -A              # open deployments, in all namespaces
+k9s-rs ctx                    # pick a context first
+k9s-rs completion zsh > ~/.zfunc/_k9s-rs
+```
+
+`[RESOURCE]` is any name or alias `:` accepts, a CRD's short name included
+(it waits for discovery to find those).
+
+With no usable current context (none set, or it isn't in the kubeconfig), or
+with `k9s-rs ctx`, k9s-rs starts on the contexts table and says why; `enter`
+connects. `ctx --context NAME` says so when `NAME` doesn't exist, and a
+context that can't be used (an empty entry, say) is reported with its error.
+If connecting to one fails, the picker stays up so you can try another. Until
+one is picked, resource commands are refused.
+
+Completions, for `zsh`, `bash`, `fish`, `elvish` or `powershell`:
+
+```sh
+k9s-rs completion zsh > ~/.zfunc/_k9s-rs        # with ~/.zfunc in $fpath, before compinit
+k9s-rs completion bash > ~/.local/share/bash-completion/completions/k9s-rs
+k9s-rs completion fish > ~/.config/fish/completions/k9s-rs.fish
 ```
 
 | Flag | |
 |---|---|
+| `[RESOURCE]` | the view to open first (default: pods), e.g. `deploy`, `svc`, `ct` |
+| `-A, --all-namespaces` | start in all namespaces (conflicts with `-n`) |
 | `--context NAME` | kubeconfig context (default: the current one) |
 | `-n, --namespace NS` | namespace to start in |
 | `--kubeconfig PATH` | kubeconfig file (default: `$KUBECONFIG`, then `~/.kube/config`) |
@@ -81,6 +104,16 @@ Logs never go to the terminal.
 Tables update live (Kubernetes watches, no polling) and show the columns
 `kubectl get` does; CRDs show their printer columns. Rows are colored by
 health: amber for progressing, red for failing, grey for finished.
+
+When the API server stops answering, the table keeps its last rows, dimmed,
+and the title shows `⟳ reconnecting <age>`; the header says `unreachable` once
+every watch has failed to reach the server. A refusal (a forbidden namespace)
+shows the error but isn't called unreachable. Watches retry every 1 to 5
+seconds and the rows go live again as soon as the server is back.
+
+Logs follow through the same trouble: if the stream drops, it reopens where it
+left off and marks the gap with `— reconnected —`. It ends when the pod is gone
+or finished, or when that container has terminated and the pod won't restart it.
 
 Secrets are never shown decoded unless you ask: tables show their type and
 key count, YAML masks every value (and kubectl's last-applied copy of them),

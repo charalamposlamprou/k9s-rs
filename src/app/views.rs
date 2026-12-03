@@ -6,6 +6,7 @@ use regex::{Regex, RegexBuilder};
 
 use super::ViewId;
 use crate::cluster::LogTarget;
+use crate::feed::WatchHealth;
 use crate::model::filter::Filter;
 use crate::model::registry::ResourceKind;
 use crate::model::table::TableModel;
@@ -31,8 +32,7 @@ pub struct TableView {
     /// What this was opened from, e.g. "deployment/web".
     pub parent: Option<String>,
     pub model: TableModel,
-    /// The watch's last error, cleared by the next snapshot.
-    pub error: Option<String>,
+    pub health: WatchHealth,
 }
 
 impl TableView {
@@ -208,14 +208,29 @@ impl LogView {
 
     /// The text after the timestamp kubelet puts in front.
     pub fn message(line: &str) -> &str {
+        match Self::timestamp(line) {
+            Some(ts) => &line[ts.len() + 1..],
+            None => line,
+        }
+    }
+
+    /// Stands in for the lines lost while the stream was down.
+    pub const MARK: &'static str = "\u{1}reconnected";
+
+    pub fn is_mark(line: &str) -> bool {
+        line == Self::MARK
+    }
+
+    /// The timestamp kubelet put in front of a line, if it did.
+    pub fn timestamp(line: &str) -> Option<&str> {
         match line.split_once(' ') {
-            Some((ts, rest)) if ts.len() >= 20 && ts.as_bytes()[4] == b'-' && ts.ends_with('Z') => rest,
-            _ => line,
+            Some((ts, _)) if ts.len() >= 20 && ts.as_bytes()[4] == b'-' && ts.ends_with('Z') => Some(ts),
+            _ => None,
         }
     }
 
     pub fn visible(&self, line: &str) -> bool {
-        self.filter.as_ref().is_none_or(|f| f.is_match(Self::message(line)))
+        Self::is_mark(line) || self.filter.as_ref().is_none_or(|f| f.is_match(Self::message(line)))
     }
 }
 
@@ -314,5 +329,26 @@ mod tests {
         assert_eq!(LogView::message("no timestamp here"), "no timestamp here");
         l.filter = Filter::new("line 9999$");
         assert_eq!(l.lines.iter().filter(|x| l.visible(x)).count(), 1);
+    }
+
+    #[test]
+    fn log_marker_is_not_filtered_out() {
+        let mut l = LogView {
+            id: 1,
+            target: LogTarget { namespace: "shop".into(), pod: "p".into(), container: None },
+            previous: false,
+            lines: VecDeque::new(),
+            follow: true,
+            timestamps: false,
+            wrap: false,
+            filter: Filter::new("nothing matches this"),
+            top: 0,
+            height: 10,
+            ended: None,
+        };
+        l.push(vec!["2026-01-01T00:00:00.123456789Z a line".into(), LogView::MARK.into()]);
+        let shown: Vec<_> = l.lines.iter().filter(|x| l.visible(x)).collect();
+        assert_eq!(shown.len(), 1);
+        assert!(LogView::is_mark(shown[0]));
     }
 }

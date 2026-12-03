@@ -192,13 +192,16 @@ fn rows_go_to_their_view_and_keys_move_the_cursor() {
 }
 
 #[test]
-fn watch_errors_show_until_the_next_snapshot() {
+fn reconnecting_keeps_rows_and_sets_health() {
     let mut app = app();
     let id = top_table(&app).id;
-    app.update(AppEvent::WatchError { view: id, error: "forbidden".into() });
-    assert_eq!(top_table(&app).error.as_deref(), Some("forbidden"));
     app.update(AppEvent::Rows { view: id, rows: rows(&["a"]) });
-    assert_eq!(top_table(&app).error, None);
+    let health = WatchHealth::Reconnecting { since: 100, error: "forbidden".into(), unreachable: false };
+    app.update(AppEvent::WatchHealth { view: id, health: health.clone() });
+    assert_eq!(top_table(&app).health, health);
+    assert_eq!(top_table(&app).model.len(), 1, "stale rows stay");
+    app.update(AppEvent::WatchHealth { view: id, health: WatchHealth::Live });
+    assert_eq!(top_table(&app).health, WatchHealth::Live);
 }
 
 fn row_with(name: &str, ns: &str, f: impl FnOnce(&mut Row)) -> RowRef {
@@ -583,4 +586,225 @@ fn results_are_flashed() {
     assert_eq!(app.flash.as_ref().map(|f| (f.text.as_str(), f.error)), Some(("deleted pod default/web-1", false)));
     app.update(AppEvent::Resumed(Err("edit cancelled; the last attempt failed: conflict".into())));
     assert!(app.flash.as_ref().unwrap().error);
+}
+
+#[test]
+fn picker_start_then_switch() {
+    let mut app = App::picker(FakeCluster::new().contexts_list(), false, Some("no context named \"x\"".into()));
+    assert!(app.start().is_empty());
+    assert_eq!(top_table(&app).title(), "contexts");
+    assert_eq!(top_table(&app).model.len(), 2);
+    let flash = app.flash.as_ref().unwrap();
+    assert!(!flash.error && flash.text.contains("no context named"), "{flash:?}");
+    // Esc doesn't pop the only view.
+    app.update(key(KeyCode::Esc));
+    assert_eq!(app.views.len(), 1);
+    type_str(&mut app, "j");
+    let effects = app.update(key(KeyCode::Enter));
+    assert!(matches!(&effects[..], [Effect::SwitchContext(n)] if n == "kind-other"), "{effects:?}");
+    let other = ClusterInfo { context: "kind-other".into(), namespace: "infra".into(), ..FakeCluster::info() };
+    let effects = app.update(AppEvent::ContextSwitched { info: other, contexts: FakeCluster::new().contexts_list() });
+    assert!(effects.iter().any(|e| matches!(e, Effect::FetchServerVersion)));
+    assert!(effects.iter().any(|e| matches!(e, Effect::Watch { kind, .. } if kind.plural == "pods")));
+    assert_eq!(app.info.context, "kind-other");
+    assert_eq!(top_table(&app).title(), "pods(infra)");
+}
+
+#[test]
+fn picker_quits_on_q() {
+    let mut app = App::picker(FakeCluster::new().contexts_list(), false, None);
+    app.start();
+    assert!(app.flash.is_none());
+    type_str(&mut app, "q");
+    assert!(app.should_quit());
+}
+
+fn with_crontab() -> Vec<ResourceKind> {
+    let mut kinds = Registry::builtin().kinds().to_vec();
+    let mut ct = kinds[0].clone();
+    (ct.group, ct.kind, ct.plural, ct.singular, ct.short_names) =
+        ("stable.example.com".into(), "CronTab".into(), "crontabs".into(), "crontab".into(), vec!["ct".into()]);
+    kinds.push(ct);
+    kinds
+}
+
+fn started(resource: Option<&str>, all_namespaces: bool) -> (App, Vec<Effect>) {
+    let mut app = App::new(FakeCluster::info(), "shop".into(), false);
+    app.start_view = StartView { resource: resource.map(Into::into), namespace: None, all_namespaces };
+    let effects = app.start();
+    (app, effects)
+}
+
+#[test]
+fn start_opens_the_requested_view() {
+    let (app, effects) = started(Some("deploy"), false);
+    assert!(matches!(&effects[2], Effect::Watch { kind, params, .. }
+        if kind.plural == "deployments" && params.namespace.as_deref() == Some("shop")));
+    assert_eq!(top_table(&app).title(), "deployments(shop)");
+    let (app, effects) = started(Some("deploy"), true);
+    assert!(matches!(&effects[2], Effect::Watch { params, .. } if params.namespace.is_none()));
+    assert_eq!(top_table(&app).title(), "deployments(all)");
+    let (app, _) = started(None, true);
+    assert_eq!(top_table(&app).title(), "pods(all)");
+}
+
+#[test]
+fn unknown_start_resource_waits_for_discovery() {
+    let (mut app, effects) = started(Some("ct"), true);
+    assert_eq!(effects.len(), 2, "only version + discovery: {effects:?}");
+    assert!(app.views.is_empty());
+    let flash = app.flash.as_ref().unwrap();
+    assert!(!flash.error && flash.text.contains("\"ct\""), "{flash:?}");
+    // The disk cache doesn't know it: keep waiting.
+    let effects = app.update(AppEvent::Discovered { kinds: Registry::builtin().kinds().to_vec(), fresh: false });
+    assert!(effects.is_empty() && app.views.is_empty());
+    // Fresh discovery does.
+    let effects = app.update(AppEvent::Discovered { kinds: with_crontab(), fresh: true });
+    assert!(
+        matches!(&effects[..], [Effect::Watch { kind, params, .. }]
+        if kind.group == "stable.example.com" && params.namespace.is_none()),
+        "{effects:?}"
+    );
+    // Done: later discoveries don't reopen anything.
+    assert!(app.update(AppEvent::Discovered { kinds: with_crontab(), fresh: true }).is_empty());
+    assert_eq!(app.views.len(), 1);
+}
+
+#[test]
+fn start_resource_found_in_the_cache_opens_at_once() {
+    let (mut app, _) = started(Some("ct"), false);
+    let effects = app.update(AppEvent::Discovered { kinds: with_crontab(), fresh: false });
+    assert!(matches!(&effects[..], [Effect::Watch { kind, .. }] if kind.plural == "crontabs"), "{effects:?}");
+}
+
+#[test]
+fn start_resource_still_unknown_after_fresh_discovery_opens_pods() {
+    let (mut app, _) = started(Some("nope"), false);
+    let effects = app.update(AppEvent::Discovered { kinds: Registry::builtin().kinds().to_vec(), fresh: true });
+    assert!(matches!(&effects[..], [Effect::Watch { kind, .. }] if kind.plural == "pods"), "{effects:?}");
+    let flash = app.flash.as_ref().unwrap();
+    assert!(flash.error && flash.text.contains("unknown resource \"nope\""), "{flash:?}");
+}
+
+#[test]
+fn picker_start_applies_the_start_view_to_the_first_context_only() {
+    let mut app = App::picker(FakeCluster::new().contexts_list(), false, None);
+    app.start_view =
+        StartView { resource: Some("deploy".into()), namespace: Some("shop".into()), all_namespaces: false };
+    app.start();
+    let info = |ns: &str| ClusterInfo { context: "kind-other".into(), namespace: ns.into(), ..FakeCluster::info() };
+    app.update(AppEvent::ContextSwitched { info: info("infra"), contexts: Vec::new() });
+    assert_eq!(top_table(&app).title(), "deployments(shop)");
+    // A later :ctx switch opens pods in the new context's namespace.
+    app.update(AppEvent::ContextSwitched { info: info("infra"), contexts: Vec::new() });
+    assert_eq!(top_table(&app).title(), "pods(infra)");
+}
+
+#[test]
+fn picker_start_with_all_namespaces() {
+    let mut app = App::picker(FakeCluster::new().contexts_list(), false, None);
+    app.start_view = StartView { resource: None, namespace: None, all_namespaces: true };
+    app.start();
+    let other = ClusterInfo { context: "kind-other".into(), namespace: "infra".into(), ..FakeCluster::info() };
+    app.update(AppEvent::ContextSwitched { info: other, contexts: Vec::new() });
+    assert_eq!(top_table(&app).title(), "pods(all)");
+}
+
+#[test]
+fn discovery_failure_opens_pods_instead_of_waiting_forever() {
+    let (mut app, _) = started(Some("ct"), true);
+    let effects = app.update(AppEvent::DiscoveryFailed { error: "boom".into(), quiet: false });
+    assert!(
+        matches!(&effects[..], [Effect::Watch { kind, params, .. }]
+        if kind.plural == "pods" && params.namespace.is_none()),
+        "{effects:?}"
+    );
+    let flash = app.flash.as_ref().unwrap();
+    assert!(flash.error && flash.text.contains("discovery failed"), "{flash:?}");
+    // Nothing pending any more.
+    assert!(app.update(AppEvent::Discovered { kinds: with_crontab(), fresh: true }).is_empty());
+    assert_eq!(top_table(&app).title(), "pods(all)");
+}
+
+#[test]
+fn pending_start_never_replaces_what_the_user_opened() {
+    for resolve in [
+        AppEvent::Discovered { kinds: with_crontab(), fresh: true },
+        AppEvent::Discovered { kinds: Registry::builtin().kinds().to_vec(), fresh: true },
+        AppEvent::DiscoveryFailed { error: "boom".into(), quiet: false },
+    ] {
+        let (mut app, _) = started(Some("ct"), false);
+        type_str(&mut app, ":deploy\n");
+        let effects = app.update(resolve);
+        assert!(!effects.iter().any(|e| matches!(e, Effect::Watch { .. })), "{effects:?}");
+        assert_eq!(app.views.len(), 1);
+        assert_eq!(top_table(&app).title(), "deployments(shop)");
+        // Dropped, not retried.
+        assert!(app.update(AppEvent::Discovered { kinds: with_crontab(), fresh: true }).is_empty());
+    }
+}
+
+#[test]
+fn quiet_discovery_failure_still_resolves_the_start_without_flashing() {
+    let (mut app, _) = started(Some("ct"), false);
+    // The cache didn't know "ct" either.
+    app.update(AppEvent::Discovered { kinds: Registry::builtin().kinds().to_vec(), fresh: false });
+    assert!(app.views.is_empty());
+    let effects = app.update(AppEvent::DiscoveryFailed { error: "boom".into(), quiet: true });
+    assert!(matches!(&effects[..], [Effect::Watch { kind, .. }] if kind.plural == "pods"), "{effects:?}");
+    assert_eq!(top_table(&app).title(), "pods(shop)");
+    assert!(app.flash.is_none(), "{:?}", app.flash);
+}
+
+#[test]
+fn the_waiting_flash_goes_when_the_start_view_opens() {
+    let (mut app, _) = started(Some("ct"), false);
+    assert!(app.flash.as_ref().unwrap().text.contains("waiting for discovery"));
+    assert_eq!(app.waiting_for(), Some("ct"));
+    app.update(AppEvent::Discovered { kinds: with_crontab(), fresh: true });
+    assert!(app.flash.is_none(), "{:?}", app.flash);
+    assert_eq!(app.waiting_for(), None);
+}
+
+#[test]
+fn view_ids_stay_unique_across_a_context_switch() {
+    let (mut app, _) = started(None, false);
+    let old = top_table(&app).id;
+    app.update(AppEvent::ContextSwitched { info: FakeCluster::info(), contexts: Vec::new() });
+    let new = top_table(&app).id;
+    assert!(new > old, "{new} vs {old}");
+    // A stale event for the old view reaches nothing.
+    let stale = vec![std::sync::Arc::new(crate::model::row::Row { name: "ghost".into(), ..Default::default() })];
+    app.update(AppEvent::Rows { view: old, rows: stale });
+    assert_eq!(top_table(&app).model.len(), 0);
+}
+
+#[test]
+fn the_picker_refuses_resource_commands_but_not_ctx_or_quit() {
+    let mut app = App::picker(FakeCluster::new().contexts_list(), false, None);
+    app.start();
+    assert!(app.update(AppEvent::Tick).is_empty());
+    type_str(&mut app, ":pods\n");
+    assert_eq!(app.views.len(), 1);
+    let flash = app.flash.as_ref().unwrap();
+    assert!(flash.error && flash.text == "pick a context first", "{flash:?}");
+    type_str(&mut app, ":ctx\n");
+    assert_eq!(top_table(&app).title(), "contexts");
+    type_str(&mut app, ":q\n");
+    assert!(app.should_quit());
+}
+
+#[test]
+fn the_picker_stays_usable_after_a_failed_switch() {
+    let mut app = App::picker(FakeCluster::new().contexts_list(), false, None);
+    app.start();
+    type_str(&mut app, "j");
+    let effects = app.update(key(KeyCode::Enter));
+    assert!(matches!(&effects[..], [Effect::SwitchContext(_)]));
+    app.update(AppEvent::ContextFailed("connection refused".into()));
+    assert!(app.flash.as_ref().unwrap().error);
+    assert_eq!(top_table(&app).title(), "contexts");
+    type_str(&mut app, "k");
+    let effects = app.update(key(KeyCode::Enter));
+    assert!(matches!(&effects[..], [Effect::SwitchContext(n)] if n == "kind-dev"), "{effects:?}");
 }

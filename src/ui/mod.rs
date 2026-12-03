@@ -13,6 +13,7 @@ use ratatui::text::{Line, Span};
 
 use crate::app::prompt::PromptKind;
 use crate::app::{App, ServerVersion, TableMode, TextKind, View};
+use crate::feed::WatchHealth;
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
     let prompt_h = u16::from(app.prompt.is_some());
@@ -36,7 +37,12 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         }
         Some(View::Text(t)) => text::draw(frame.buffer_mut(), body, t),
         Some(View::Logs(l)) => logs::draw(frame.buffer_mut(), body, l),
-        None => {}
+        None => {
+            if let Some(name) = app.waiting_for() {
+                let line = Line::styled(crate::app::waiting_text(name), theme::label());
+                frame.render_widget(line, Rect { height: body.height.min(1), ..body });
+            }
+        }
     }
     draw_crumbs(frame, crumbs, app);
     draw_hints(frame, hints, &hints_for(app));
@@ -56,10 +62,26 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &App) {
 /// cluster) until the rest fit in `width`.
 fn header_line(app: &App, width: usize) -> Line<'static> {
     let info = &app.info;
+    // Every watch retrying means the cluster is gone, even if the version
+    // answered once.
+    // Only transport failures count (a 403 means it answered), and the
+    // contexts table is never watched.
+    let mut tables = app
+        .views
+        .iter()
+        .filter_map(|v| match v {
+            View::Table(t) if t.mode != TableMode::Contexts => Some(t),
+            _ => None,
+        })
+        .peekable();
+    let all_reconnecting = tables.peek().is_some()
+        && tables.all(|t| matches!(t.health, WatchHealth::Reconnecting { unreachable: true, .. }));
     let version = match &app.server_version {
+        _ if all_reconnecting => Span::styled("unreachable", theme::error()),
         ServerVersion::Loading => Span::styled("…", theme::label()),
         ServerVersion::Known(v) => Span::styled(v.clone(), theme::value()),
         ServerVersion::Failed(_) => Span::styled("unreachable", theme::error()),
+        ServerVersion::NoContext => Span::styled("—", theme::label()),
     };
     let ns = app.namespace.clone().unwrap_or_else(|| "all".into());
     // (label, value, priority: lower is dropped first)
@@ -77,7 +99,7 @@ fn header_line(app: &App, width: usize) -> Line<'static> {
             spans.push(Span::styled("READONLY", theme::warn()));
             spans.push(Span::raw("  "));
         }
-        for (label, value, _) in fields.iter().filter(|f| f.2 >= min_priority) {
+        for (label, value, _) in fields.iter().filter(|f| f.2 >= min_priority && f.1.width() > 0) {
             spans.push(Span::styled(*label, theme::label()));
             spans.push(Span::raw(" "));
             spans.push(value.clone());

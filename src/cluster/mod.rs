@@ -2,6 +2,7 @@
 //! tested against [`fake::FakeCluster`].
 
 pub mod cache;
+pub mod disconnected;
 pub mod fake;
 pub mod kube;
 
@@ -69,12 +70,15 @@ pub struct LogTarget {
     pub container: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LogOpts {
     pub follow: bool,
     pub tail_lines: Option<i64>,
     /// The previous (crashed) container's logs.
     pub previous: bool,
+    /// Only lines from this instant on (RFC 3339, as kubelet stamps them);
+    /// how a dropped stream is picked up again.
+    pub since_time: Option<String>,
 }
 
 /// kube's watcher events, minus its type parameter, plus errors (the

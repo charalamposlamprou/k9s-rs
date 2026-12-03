@@ -3,6 +3,7 @@ use std::sync::Arc;
 use super::*;
 use crate::app::{AppEvent, ServerVersion};
 use crate::cluster::fake::FakeCluster;
+use crate::feed::WatchHealth;
 use crate::model::row::{Health, Row};
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Terminal;
@@ -84,6 +85,13 @@ fn header_flags_readonly_and_unreachable() {
 }
 
 #[test]
+fn picker_shows_contexts_without_claiming_unreachable() {
+    let mut app = App::picker(FakeCluster::new().contexts_list(), false, Some("no context named \"x\"".into()));
+    app.start();
+    insta::assert_snapshot!(render(&mut app));
+}
+
+#[test]
 fn narrow_header_drops_user_then_cluster() {
     let mut app = app("shop", false);
     app.server_version = ServerVersion::Known("v1.35.0".into());
@@ -127,8 +135,104 @@ fn loading_and_watch_error() {
         Some(View::Table(t)) => t.id,
         _ => panic!(),
     };
-    app.update(AppEvent::WatchError { view: id, error: "pods is forbidden".into() });
+    let health =
+        WatchHealth::Reconnecting { since: app.now - 5, error: "pods is forbidden".into(), unreachable: false };
+    app.update(AppEvent::WatchHealth { view: id, health });
     assert!(render(&mut app).contains("pods is forbidden"));
+}
+
+#[test]
+fn reconnecting_badge() {
+    let mut app = app("shop", false);
+    pods(&mut app, &[("shop", "web-1", 45), ("shop", "api-7f9c", 3 * 86400)]);
+    let id = match app.top() {
+        Some(View::Table(t)) => t.id,
+        _ => panic!(),
+    };
+    let health =
+        WatchHealth::Reconnecting { since: app.now - 12, error: "connection refused".into(), unreachable: true };
+    app.update(AppEvent::WatchHealth { view: id, health });
+    let out = render(&mut app);
+    assert!(out.contains("⟳ reconnecting 12s"), "{out}");
+    assert!(out.contains("web-1"), "rows stay");
+    insta::assert_snapshot!(out);
+}
+
+#[test]
+fn header_unreachable_when_all_views_reconnecting() {
+    let mut app = app("shop", false);
+    app.server_version = ServerVersion::Known("v1.35.0".into());
+    assert!(render(&mut app).contains("v1.35.0"));
+    let id = match app.top() {
+        Some(View::Table(t)) => t.id,
+        _ => panic!(),
+    };
+    let health = WatchHealth::Reconnecting { since: app.now - 3, error: "refused".into(), unreachable: true };
+    app.update(AppEvent::WatchHealth { view: id, health });
+    let out = render(&mut app);
+    assert!(out.lines().next().unwrap().contains("k8s unreachable"), "{out}");
+}
+
+fn table_id(app: &App, mode_is_contexts: bool) -> crate::app::ViewId {
+    app.views
+        .iter()
+        .find_map(|v| match v {
+            View::Table(t) if (t.mode == TableMode::Contexts) == mode_is_contexts => Some(t.id),
+            _ => None,
+        })
+        .unwrap()
+}
+
+#[test]
+fn header_is_not_unreachable_when_the_server_answered_no() {
+    let mut app = app("shop", false);
+    app.server_version = ServerVersion::Known("v1.35.0".into());
+    let id = table_id(&app, false);
+    let health =
+        WatchHealth::Reconnecting { since: app.now - 3, error: "pods is forbidden".into(), unreachable: false };
+    app.update(AppEvent::WatchHealth { view: id, health });
+    let out = render(&mut app);
+    let header = out.lines().next().unwrap();
+    assert!(header.contains("v1.35.0") && !header.contains("unreachable"), "{out}");
+}
+
+#[test]
+fn a_contexts_table_on_the_stack_does_not_hide_unreachable() {
+    let mut app = app("shop", false);
+    app.contexts = FakeCluster::new().contexts_list();
+    app.server_version = ServerVersion::Known("v1.35.0".into());
+    keys(&mut app, ":ctx\n");
+    let id = table_id(&app, false);
+    let health = WatchHealth::Reconnecting { since: app.now - 3, error: "refused".into(), unreachable: true };
+    app.update(AppEvent::WatchHealth { view: id, health });
+    assert!(app.views.iter().any(|v| matches!(v, View::Table(t) if t.mode == TableMode::Contexts)));
+    assert!(render(&mut app).lines().next().unwrap().contains("k8s unreachable"));
+}
+
+#[test]
+fn rows_are_dimmed_while_reconnecting() {
+    let mut app = app("shop", false);
+    pods(&mut app, &[("shop", "web-1", 45), ("shop", "api-7f9c", 3 * 86400)]);
+    // The row under the cursor keeps its colors; look at the other one.
+    let cell_of = |app: &mut App, name: &str| {
+        let mut term = Terminal::new(TestBackend::new(100, 10)).unwrap();
+        term.draw(|f| draw(f, app)).unwrap();
+        let buf = term.backend().buffer().clone();
+        let (x, y) = (0..buf.area.height)
+            .flat_map(|y| (0..buf.area.width).map(move |x| (x, y)))
+            .find(|&(x, y)| (0..name.len() as u16).all(|i| buf[(x + i, y)].symbol() == &name[i as usize..=i as usize]))
+            .expect(name);
+        let c = &buf[(x, y)];
+        (c.style().add_modifier, c.fg)
+    };
+    let (live_mod, _) = cell_of(&mut app, "web-1");
+    assert!(!live_mod.contains(ratatui::style::Modifier::DIM));
+    let id = table_id(&app, false);
+    let health = WatchHealth::Reconnecting { since: app.now - 3, error: "refused".into(), unreachable: true };
+    app.update(AppEvent::WatchHealth { view: id, health });
+    let (dim_mod, dim_fg) = cell_of(&mut app, "web-1");
+    assert!(dim_mod.contains(ratatui::style::Modifier::DIM), "{dim_mod:?}");
+    assert_eq!(dim_fg, theme::label().fg.unwrap());
 }
 
 #[test]
@@ -209,6 +313,21 @@ fn logs_follow_the_newest_lines() {
 }
 
 #[test]
+fn logs_show_a_marker_where_the_stream_was_reopened() {
+    let mut app = app("shop", false);
+    pods(&mut app, &[("shop", "web-1", 45)]);
+    let effects = press(&mut app, KeyCode::Char('l'));
+    let crate::app::Effect::Logs { view, .. } = effects[0] else { panic!("{effects:?}") };
+    app.update(AppEvent::LogLines { view, lines: vec!["2026-01-01T00:00:01.000000000Z before".into()] });
+    app.update(AppEvent::LogResumed { view });
+    app.update(AppEvent::LogLines { view, lines: vec!["2026-01-01T00:00:02.000000000Z after".into()] });
+    let screen = render(&mut app);
+    assert!(screen.contains("— reconnected —") && !screen.contains('\u{1}'), "{screen}");
+    keys(&mut app, "t");
+    assert!(render(&mut app).contains("— reconnected —"));
+}
+
+#[test]
 fn confirm_dialog_starts_on_cancel() {
     let mut app = app("shop", false);
     keys(&mut app, ":secret\n");
@@ -255,4 +374,15 @@ fn every_view_offers_help() {
         let hints = render_at(&mut app, 100, 6).lines().last().unwrap().to_owned();
         assert!(hints.contains("<?> help"), "after {k:?}: {hints}");
     }
+}
+
+#[test]
+fn no_view_yet_draws_the_frame_without_a_body() {
+    let mut app = App::new(FakeCluster::info(), "shop".into(), false);
+    app.start_view.resource = Some("ct".into());
+    app.start();
+    assert!(app.views.is_empty());
+    let out = render(&mut app);
+    assert!(out.lines().nth(1).unwrap().contains("waiting for discovery to find \"ct\"…"), "body text: {out}");
+    insta::assert_snapshot!(out);
 }

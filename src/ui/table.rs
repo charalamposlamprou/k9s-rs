@@ -4,11 +4,13 @@
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
+use ratatui::style::Modifier;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Widget};
 
 use super::theme;
 use crate::app::TableView;
+use crate::feed::WatchHealth;
 use crate::model::age::{self, AgeBuf};
 use crate::model::columns::ColKind;
 use crate::model::table::SortKey;
@@ -34,6 +36,7 @@ pub fn draw(buf: &mut Buffer, area: Rect, view: &mut TableView, now: i64) -> usi
         (true, Some(_)) => format!("{}/{}", model.len(), model.total()),
         (true, None) => model.len().to_string(),
     };
+    let mut age_buf = AgeBuf::default();
     let mut title = vec![
         Span::styled(format!(" {}", view.base_title()), theme::title()),
         Span::styled(format!("[{count}] "), theme::count()),
@@ -43,6 +46,11 @@ pub fn draw(buf: &mut Buffer, area: Rect, view: &mut TableView, now: i64) -> usi
     }
     if let Some(f) = model.filter() {
         title.push(Span::styled(format!("</{}> ", f.raw), theme::filter()));
+    }
+    // Rows stay up while the watch retries, so say they may be stale.
+    let reconnecting = matches!(view.health, WatchHealth::Reconnecting { .. });
+    if let WatchHealth::Reconnecting { since, .. } = &view.health {
+        title.push(Span::styled(format!("⟳ reconnecting {} ", age::format(*since, now, &mut age_buf)), theme::warn()));
     }
     let title = Line::from(title);
     let block = Block::bordered().border_type(BorderType::Rounded).border_style(theme::border()).title(title);
@@ -122,11 +130,9 @@ pub fn draw(buf: &mut Buffer, area: Rect, view: &mut TableView, now: i64) -> usi
     }
 
     let cursor = model.cursor();
-    let mut age_buf = AgeBuf::default();
-    if let Some(err) = &view.error {
-        let y = inner.y + 1;
-        if inner.height > 1 && model.is_empty() {
-            buf.set_stringn(inner.x, y, err, inner.width as usize, theme::error());
+    if let (WatchHealth::Reconnecting { error, .. }, true) = (&view.health, model.is_empty()) {
+        if inner.height > 1 {
+            buf.set_stringn(inner.x, inner.y + 1, error, inner.width as usize, theme::error());
         }
     } else if model.loaded() && model.is_empty() && inner.height > 1 {
         let what = if model.filter().is_some() { "nothing matches the filter" } else { "no resources" };
@@ -136,7 +142,12 @@ pub fn draw(buf: &mut Buffer, area: Rect, view: &mut TableView, now: i64) -> usi
         let Some(row) = model.row(pos) else { break };
         let y = inner.y + 1 + line as u16;
         let selected = pos == cursor;
-        let style = if selected { theme::selected() } else { theme::health(row.health) };
+        let mut style = if selected { theme::selected() } else { theme::health(row.health) };
+        if reconnecting {
+            // Dimmed, but a selection keeps its colors.
+            style =
+                if selected { style.add_modifier(Modifier::DIM) } else { theme::label().add_modifier(Modifier::DIM) };
+        }
         if selected {
             buf.set_style(Rect::new(inner.x, y, inner.width, 1), style);
         }
