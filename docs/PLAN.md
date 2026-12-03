@@ -19,7 +19,7 @@ clean-room rewrite: no k9s code, config formats or visuals are copied.
 | 4 | Read actions: YAML, describe, logs, drill-down, `:ctx` | done | #5 |
 | 5 | Write actions: delete, edit, scale, restart, shell, `--readonly` → **MVP** | done | #6 |
 | 6 | Release pipeline (cargo-dist, Homebrew, tag-on-merge) | done (first release v0.1.0) | #7 |
-| 7 | Trust the screen: live/stale badge, auto-resume, context picker at startup, CLI | in progress | |
+| 7 | Trust the screen: live/stale badge, auto-resume, context picker at startup, CLI | done | #9 |
 | 8 | Triage: `ctrl-z` faults, `X` explain, `E` events | not started | |
 | 9 | Find things faster: `/-l`, `/-f`, command args, history, jump to owner, copy | not started | |
 | 10 | Bulk and node operations: marks, bulk delete, kill, cordon/drain, trigger, rollback | not started | |
@@ -386,6 +386,11 @@ streams don't come back, and a kubeconfig without a usable context is a hard err
 - **CLI.** `k9s-rs [RESOURCE]` opens that view (any alias; a CRD name waits for discovery),
   `-A/--all-namespaces` (conflicts with `-n`), `k9s-rs completion <bash|zsh|fish|elvish|powershell>`
   via `clap_complete`.
+- **Notes (done, #9):** watches use a capped backoff (1 s → 5 s, jitter, ≤ 10 s; kube's default
+  waited up to ~60 s). The header's `unreachable` needs transport failures on every watched view
+  (403/404 don't count). Log resume ends for gone/finished pods and terminated containers that
+  won't restart. View ids carry over `:ctx` switches. Measured on kind: badge ~3 s after
+  `docker stop`, cleared ~10 s after `/readyz`.
 - **Exit:** on kind, `docker stop` of the control plane flips the badge within 10 s, `docker
   start` clears it and the pods table and an open log view resume with no keypress (the log
   marker shows, no duplicate lines); a kubeconfig with contexts but no current one opens the
