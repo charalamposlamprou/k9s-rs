@@ -3,6 +3,7 @@ use std::sync::Arc;
 use super::*;
 use crate::app::{AppEvent, ServerVersion};
 use crate::cluster::fake::FakeCluster;
+use crate::feed::WatchHealth;
 use crate::model::row::{Health, Row};
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Terminal;
@@ -127,8 +128,40 @@ fn loading_and_watch_error() {
         Some(View::Table(t)) => t.id,
         _ => panic!(),
     };
-    app.update(AppEvent::WatchError { view: id, error: "pods is forbidden".into() });
+    let health = WatchHealth::Reconnecting { since: app.now - 5, error: "pods is forbidden".into() };
+    app.update(AppEvent::WatchHealth { view: id, health });
     assert!(render(&mut app).contains("pods is forbidden"));
+}
+
+#[test]
+fn reconnecting_badge() {
+    let mut app = app("shop", false);
+    pods(&mut app, &[("shop", "web-1", 45), ("shop", "api-7f9c", 3 * 86400)]);
+    let id = match app.top() {
+        Some(View::Table(t)) => t.id,
+        _ => panic!(),
+    };
+    let health = WatchHealth::Reconnecting { since: app.now - 12, error: "connection refused".into() };
+    app.update(AppEvent::WatchHealth { view: id, health });
+    let out = render(&mut app);
+    assert!(out.contains("⟳ reconnecting 12s"), "{out}");
+    assert!(out.contains("web-1"), "rows stay");
+    insta::assert_snapshot!(out);
+}
+
+#[test]
+fn header_unreachable_when_all_views_reconnecting() {
+    let mut app = app("shop", false);
+    app.server_version = ServerVersion::Known("v1.35.0".into());
+    assert!(render(&mut app).contains("v1.35.0"));
+    let id = match app.top() {
+        Some(View::Table(t)) => t.id,
+        _ => panic!(),
+    };
+    let health = WatchHealth::Reconnecting { since: app.now - 3, error: "refused".into() };
+    app.update(AppEvent::WatchHealth { view: id, health });
+    let out = render(&mut app);
+    assert!(out.lines().next().unwrap().contains("k8s unreachable"), "{out}");
 }
 
 #[test]

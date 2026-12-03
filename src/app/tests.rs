@@ -192,13 +192,16 @@ fn rows_go_to_their_view_and_keys_move_the_cursor() {
 }
 
 #[test]
-fn watch_errors_show_until_the_next_snapshot() {
+fn reconnecting_keeps_rows_and_sets_health() {
     let mut app = app();
     let id = top_table(&app).id;
-    app.update(AppEvent::WatchError { view: id, error: "forbidden".into() });
-    assert_eq!(top_table(&app).error.as_deref(), Some("forbidden"));
     app.update(AppEvent::Rows { view: id, rows: rows(&["a"]) });
-    assert_eq!(top_table(&app).error, None);
+    let health = WatchHealth::Reconnecting { since: 100, error: "forbidden".into() };
+    app.update(AppEvent::WatchHealth { view: id, health: health.clone() });
+    assert_eq!(top_table(&app).health, health);
+    assert_eq!(top_table(&app).model.len(), 1, "stale rows stay");
+    app.update(AppEvent::WatchHealth { view: id, health: WatchHealth::Live });
+    assert_eq!(top_table(&app).health, WatchHealth::Live);
 }
 
 fn row_with(name: &str, ns: &str, f: impl FnOnce(&mut Row)) -> RowRef {

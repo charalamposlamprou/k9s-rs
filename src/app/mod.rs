@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use crate::cluster::{ClusterInfo, LogOpts, LogTarget, WatchParams};
+use crate::feed::WatchHealth;
 use crate::model::age;
 use crate::model::columns::{ColKind, ColumnSet};
 use crate::model::filter::Filter;
@@ -57,9 +58,9 @@ pub enum AppEvent {
         view: ViewId,
         columns: Arc<ColumnSet>,
     },
-    WatchError {
+    WatchHealth {
         view: ViewId,
-        error: String,
+        health: WatchHealth,
     },
     /// YAML or describe output.
     Text {
@@ -262,7 +263,6 @@ impl App {
             AppEvent::Rows { view, rows } => {
                 if let Some(t) = self.table_by_id(view) {
                     t.model.set_rows(rows);
-                    t.error = None;
                     self.dirty = true;
                 }
             }
@@ -274,9 +274,9 @@ impl App {
                     self.dirty = true;
                 }
             }
-            AppEvent::WatchError { view, error } => {
+            AppEvent::WatchHealth { view, health } => {
                 if let Some(t) = self.table_by_id(view) {
-                    t.error = Some(error);
+                    t.health = health;
                     self.dirty = true;
                 }
             }
@@ -881,7 +881,7 @@ impl App {
             selector,
             parent,
             model: TableModel::new(columns),
-            error: None,
+            health: WatchHealth::Live,
         }));
         effect
     }
@@ -1113,7 +1113,7 @@ impl App {
             selector: None,
             parent: None,
             model,
-            error: None,
+            health: WatchHealth::Live,
         }));
         Vec::new()
     }

@@ -13,6 +13,7 @@ use ratatui::text::{Line, Span};
 
 use crate::app::prompt::PromptKind;
 use crate::app::{App, ServerVersion, TableMode, TextKind, View};
+use crate::feed::WatchHealth;
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
     let prompt_h = u16::from(app.prompt.is_some());
@@ -56,7 +57,13 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &App) {
 /// cluster) until the rest fit in `width`.
 fn header_line(app: &App, width: usize) -> Line<'static> {
     let info = &app.info;
+    // Every watch retrying means the cluster is gone, even if the version
+    // answered once.
+    let mut tables = app.views.iter().filter_map(|v| if let View::Table(t) = v { Some(t) } else { None }).peekable();
+    let all_reconnecting =
+        tables.peek().is_some() && tables.all(|t| matches!(t.health, WatchHealth::Reconnecting { .. }));
     let version = match &app.server_version {
+        _ if all_reconnecting => Span::styled("unreachable", theme::error()),
         ServerVersion::Loading => Span::styled("…", theme::label()),
         ServerVersion::Known(v) => Span::styled(v.clone(), theme::value()),
         ServerVersion::Failed(_) => Span::styled("unreachable", theme::error()),

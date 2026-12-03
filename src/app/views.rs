@@ -6,6 +6,7 @@ use regex::{Regex, RegexBuilder};
 
 use super::ViewId;
 use crate::cluster::LogTarget;
+use crate::feed::WatchHealth;
 use crate::model::filter::Filter;
 use crate::model::registry::ResourceKind;
 use crate::model::table::TableModel;
@@ -31,8 +32,7 @@ pub struct TableView {
     /// What this was opened from, e.g. "deployment/web".
     pub parent: Option<String>,
     pub model: TableModel,
-    /// The watch's last error, cleared by the next snapshot.
-    pub error: Option<String>,
+    pub health: WatchHealth,
 }
 
 impl TableView {
