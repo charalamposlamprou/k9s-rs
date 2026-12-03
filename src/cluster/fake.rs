@@ -21,6 +21,8 @@ pub type LogSession = Vec<Result<String, String>>;
 pub struct FakeCluster {
     pub info: ClusterInfo,
     pub version: Result<String, String>,
+    /// Answers handed out first, one per `server_version()` call.
+    pub version_script: Mutex<VecDeque<Result<String, String>>>,
     pub kinds: Vec<ResourceKind>,
     /// By `plural.group`.
     pub printer_columns: HashMap<String, Vec<PrinterColumn>>,
@@ -44,6 +46,7 @@ impl FakeCluster {
         Self {
             info: Self::info(),
             version: Ok("v1.35.0".into()),
+            version_script: Mutex::default(),
             kinds: Registry::builtin().kinds().to_vec(),
             printer_columns: HashMap::new(),
             log_lines: HashMap::new(),
@@ -104,7 +107,8 @@ impl Cluster for FakeCluster {
     }
 
     async fn server_version(&self) -> Result<String, ClusterError> {
-        self.version.clone().map_err(ClusterError::Other)
+        let scripted = self.version_script.lock().unwrap().pop_front();
+        scripted.unwrap_or_else(|| self.version.clone()).map_err(ClusterError::Other)
     }
 
     async fn discover(&self) -> Result<Vec<ResourceKind>, ClusterError> {

@@ -106,7 +106,8 @@ async fn event_loop(term: &mut Term, cluster: Arc<dyn Cluster>, connector: Conne
     let (tx, mut rx) = mpsc::unbounded_channel();
     let mut input = Some(InputThread::start(tx.clone()));
     let ticker = spawn_ticker(tx.clone());
-    let mut exec = Executor { cluster, connector, switched: Arc::default(), tx: tx.clone(), tasks: HashMap::new() };
+    let mut exec =
+        Executor { cluster, connector, switched: Arc::default(), tx: tx.clone(), tasks: HashMap::new(), version: None };
     // Test hook for the terminal-restore check in scripts/: panic once the
     // first frame is on screen.
     let panic_after_draw = std::env::var_os("K9SRS_TEST_PANIC").is_some();
@@ -223,6 +224,22 @@ fn spawn_ticker(tx: UnboundedSender<AppEvent>) -> JoinHandle<()> {
     })
 }
 
+/// Asks for the server version until it answers, so the header recovers
+/// by itself; every failure is reported on the way.
+async fn fetch_version(cluster: Arc<dyn Cluster>, tx: UnboundedSender<AppEvent>, retry: Duration) {
+    loop {
+        let res = cluster.server_version().await.map_err(|e| {
+            tracing::warn!("server version: {e}");
+            e.to_string()
+        });
+        let done = res.is_ok();
+        if tx.send(AppEvent::ServerVersion(res)).is_err() || done {
+            return;
+        }
+        tokio::time::sleep(retry).await;
+    }
+}
+
 /// For a kind without its own columns that may be a CRD, its printer
 /// columns, which the UI is told about before any rows arrive.
 async fn crd_columns(
@@ -263,6 +280,8 @@ struct Executor {
     tx: UnboundedSender<AppEvent>,
     /// What runs for each view: a watch or a log stream.
     tasks: HashMap<ViewId, JoinHandle<()>>,
+    /// The server version fetch of the current cluster.
+    version: Option<JoinHandle<()>>,
 }
 
 impl Executor {
@@ -290,20 +309,10 @@ impl Executor {
         let (cluster, tx) = (self.cluster.clone(), self.tx.clone());
         match effect {
             Effect::FetchServerVersion => {
-                tokio::spawn(async move {
-                    // Until it answers, so the header recovers by itself.
-                    loop {
-                        let res = cluster.server_version().await.map_err(|e| {
-                            tracing::warn!("server version: {e}");
-                            e.to_string()
-                        });
-                        let done = res.is_ok();
-                        if tx.send(AppEvent::ServerVersion(res)).is_err() || done {
-                            break;
-                        }
-                        tokio::time::sleep(VERSION_RETRY).await;
-                    }
-                });
+                // Tracked, so a context switch silences the old cluster's.
+                if let Some(old) = self.version.replace(tokio::spawn(fetch_version(cluster, tx, VERSION_RETRY))) {
+                    old.abort();
+                }
             }
             Effect::Discover => {
                 tokio::spawn(async move {
@@ -434,5 +443,29 @@ impl Executor {
         for (_, h) in self.tasks.drain() {
             h.abort();
         }
+        if let Some(h) = self.version.take() {
+            h.abort();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cluster::fake::FakeCluster;
+
+    #[tokio::test(start_paused = true)]
+    async fn fetch_version_retries_until_the_server_answers() {
+        let cluster = FakeCluster::new();
+        cluster.version_script.lock().unwrap().extend([Err("refused".to_owned()), Ok("v1.36.0".to_owned())]);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let start = tokio::time::Instant::now();
+        let handle = tokio::spawn(fetch_version(Arc::new(cluster), tx, VERSION_RETRY));
+        assert!(matches!(rx.recv().await, Some(AppEvent::ServerVersion(Err(e))) if e.contains("refused")));
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        assert!(matches!(rx.recv().await, Some(AppEvent::ServerVersion(Ok(v))) if v == "v1.36.0"));
+        assert_eq!(start.elapsed(), Duration::from_secs(5));
+        handle.await.unwrap();
+        assert!(rx.recv().await.is_none(), "stops after Ok");
     }
 }

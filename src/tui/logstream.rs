@@ -9,6 +9,7 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use crate::app::{AppEvent, LogView, ViewId};
 use crate::cluster::{Cluster, LogOpts, LogTarget};
+use crate::model::registry::Registry;
 
 const LOG_BATCH: Duration = Duration::from_millis(50);
 const BACKOFF_START: Duration = Duration::from_secs(1);
@@ -39,6 +40,26 @@ fn is_not_found(error: &str) -> bool {
     e.contains("notfound") || e.contains("not found")
 }
 
+enum PodState {
+    Gone(String),
+    Finished,
+    Running,
+}
+
+/// Whether the pod is still there and may log more. When it can't be
+/// asked, assume it is.
+async fn pod_state(cluster: &dyn Cluster, target: &LogTarget) -> PodState {
+    let pods = Registry::builtin().lookup("pods").cloned().expect("builtin");
+    match cluster.get(&pods, Some(&target.namespace), &target.pod).await {
+        Ok(pod) => match pod.data.pointer("/status/phase").and_then(|p| p.as_str()) {
+            Some("Succeeded" | "Failed") => PodState::Finished,
+            _ => PodState::Running,
+        },
+        Err(e) if is_not_found(&e.to_string()) => PodState::Gone(e.to_string()),
+        Err(_) => PodState::Running,
+    }
+}
+
 /// Forwards log lines in batches, so a chatty pod costs a redraw per batch,
 /// not per line. A followed stream that drops is reopened after a backoff,
 /// from the last line seen, with a marker where the gap is.
@@ -53,6 +74,8 @@ pub async fn stream_logs(
     let mut last: Option<String> = None;
     let mut backoff = BACKOFF_START;
     let mut first = true;
+    // Lines shown at the last timestamp: a replay may start anywhere in them.
+    let mut at_last: Vec<String> = Vec::new();
     loop {
         let mut session_opts = opts.clone();
         if let Some(ts) = last.as_deref().and_then(line_timestamp) {
@@ -63,6 +86,7 @@ pub async fn stream_logs(
         let reopened = !first;
         first = false;
         let mut marked = !reopened;
+        let mut replaying = reopened;
         let mut delivered = false;
         let mut batch: Vec<String> = Vec::new();
         let mut deadline: Option<tokio::time::Instant> = None;
@@ -72,8 +96,13 @@ pub async fn stream_logs(
                 biased;
                 line = lines.next() => match line {
                     Some(Ok(l)) => {
-                        if already_shown(&l, last.as_deref()) {
-                            continue;
+                        if replaying {
+                            let ts = line_timestamp(&l);
+                            let same_ts = ts.is_some() && ts == last.as_deref().and_then(line_timestamp);
+                            if already_shown(&l, last.as_deref()) || (same_ts && at_last.contains(&l)) {
+                                continue;
+                            }
+                            replaying = false;
                         }
                         if !marked {
                             marked = true;
@@ -82,7 +111,11 @@ pub async fn stream_logs(
                             }
                         }
                         delivered = true;
-                        if line_timestamp(&l).is_some() {
+                        if let Some(ts) = line_timestamp(&l) {
+                            if last.as_deref().and_then(line_timestamp) != Some(ts) {
+                                at_last.clear();
+                            }
+                            at_last.push(l.clone());
                             last = Some(l.clone());
                         }
                         batch.push(l);
@@ -105,6 +138,20 @@ pub async fn stream_logs(
         if !resumable || error.as_deref().is_some_and(is_not_found) {
             let _ = tx.send(AppEvent::LogEnded { view, error });
             return;
+        }
+        if error.is_none() {
+            // A clean end may be the pod finishing, not the stream dropping.
+            match pod_state(&*cluster, &target).await {
+                PodState::Gone(e) => {
+                    let _ = tx.send(AppEvent::LogEnded { view, error: Some(e) });
+                    return;
+                }
+                PodState::Finished => {
+                    let _ = tx.send(AppEvent::LogEnded { view, error: None });
+                    return;
+                }
+                PodState::Running => {}
+            }
         }
         if let Some(e) = &error {
             tracing::debug!("log stream of {} dropped: {e}", target.pod);
@@ -158,7 +205,14 @@ mod tests {
         LogOpts { follow: true, tail_lines: Some(100), previous: false, since_time: None }
     }
 
+    /// Scripted sessions, and a pod that is still running.
     fn cluster(sessions: Vec<Vec<Result<String, String>>>) -> Arc<FakeCluster> {
+        let c = scripted(sessions);
+        c.insert("pods", pod_in_phase("Running"));
+        c
+    }
+
+    fn scripted(sessions: Vec<Vec<Result<String, String>>>) -> Arc<FakeCluster> {
         let c = FakeCluster::new();
         c.log_sessions.lock().unwrap().insert("shop/web/app".into(), sessions.into());
         Arc::new(c)
@@ -192,6 +246,50 @@ mod tests {
         assert_eq!(calls[0], follow());
         assert_eq!(calls[1].since_time.as_deref(), Some("2026-01-01T00:00:02.000000000Z"));
         assert_eq!(calls[1].tail_lines, None);
+    }
+
+    const L2B: &str = "2026-01-01T00:00:02.000000000Z two b";
+
+    #[tokio::test(start_paused = true)]
+    async fn stream_logs_does_not_repeat_lines_sharing_a_timestamp() {
+        let c = cluster(vec![
+            vec![Ok(L1.into()), Ok(L2.into()), Ok(L2B.into())],
+            vec![Ok(L2.into()), Ok(L2B.into()), Ok(L3.into())],
+        ]);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let handle = tokio::spawn(stream_logs(1, c, target(), follow(), tx));
+        let got = collect(&mut rx, 5).await;
+        handle.abort();
+        assert_eq!(got, ["one", "two", "two b", "RESUMED", "three"]);
+    }
+
+    fn pod_in_phase(phase: &str) -> kube::api::DynamicObject {
+        serde_json::from_value(serde_json::json!({
+            "apiVersion": "v1", "kind": "Pod",
+            "metadata": {"name": "web", "namespace": "shop"},
+            "status": {"phase": phase}
+        }))
+        .unwrap()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stream_logs_ends_when_the_pod_has_finished() {
+        let c = scripted(vec![vec![Ok(L1.into())], vec![Ok(L2.into())]]);
+        c.insert("pods", pod_in_phase("Succeeded"));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        stream_logs(1, c.clone(), target(), follow(), tx).await;
+        assert_eq!(collect(&mut rx, 2).await, ["one", "ENDED None"]);
+        assert_eq!(c.log_calls.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stream_logs_ends_with_an_error_when_the_pod_is_gone() {
+        let c = scripted(vec![vec![Ok(L1.into())], vec![Ok(L2.into())]]);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        stream_logs(1, c.clone(), target(), follow(), tx).await;
+        let got = collect(&mut rx, 2).await;
+        assert!(got[1].starts_with("ENDED Some("), "{got:?}");
+        assert_eq!(c.log_calls.lock().unwrap().len(), 1);
     }
 
     #[tokio::test(start_paused = true)]
