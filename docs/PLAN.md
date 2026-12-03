@@ -20,7 +20,7 @@ clean-room rewrite: no k9s code, config formats or visuals are copied.
 | 5 | Write actions: delete, edit, scale, restart, shell, `--readonly` → **MVP** | done | #6 |
 | 6 | Release pipeline (cargo-dist, Homebrew, tag-on-merge) | done (first release v0.1.0) | #7 |
 | 7 | Trust the screen: live/stale badge, auto-resume, context picker at startup, CLI | done | #9 |
-| 8 | Triage: `ctrl-z` faults, `X` explain, `E` events | not started | |
+| 8 | Triage: `ctrl-z` faults, `X` explain, `E` events | in progress | |
 | 9 | Find things faster: `/-l`, `/-f`, command args, history, jump to owner, copy | not started | |
 | 10 | Bulk and node operations: marks, bulk delete, kill, cordon/drain, trigger, rollback | not started | |
 | 11 | Port-forwards: `shift-f`, background forwards, `:pf` | not started | |
