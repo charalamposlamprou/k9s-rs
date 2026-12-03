@@ -84,7 +84,7 @@ Logs never go to the terminal.
 
 | Key | |
 |---|---|
-| `:` | command: a resource (`:po`, `:deploy kube-system`, `:svc all`, any CRD by name or short name), `:ctx [name]`, or `:q`. `tab` completes |
+| `:` | command: a resource (`:po`, `:deploy kube-system`, `:svc all`, any CRD by name or short name; add a `/filter` and/or a label selector in any order: `:po shop /web app=web,tier!=db`, `:po -A env in (a,b)`), `:ctx [name]`, or `:q`. `tab` completes |
 | `enter` | open: a workload's or service's pods, a namespace's pods, a pod's containers, a container's logs, a CRD's objects, a context |
 | `y` / `d` | YAML / describe (with events). `/` searches, `n`/`N` jump between matches, `w` wraps |
 | `x` | in a Secret's YAML: reveal the decoded values (asks first); again to mask |

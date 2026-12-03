@@ -279,7 +279,7 @@ impl App {
 
     fn open_start(&mut self, name: &str) -> Vec<Effect> {
         let ns = self.start_view.all_namespaces.then_some(NsArg::All);
-        self.open(name, ns).unwrap_or_default()
+        self.open(name, ns, None, None).unwrap_or_default()
     }
 
     /// Opens a start view discovery was holding back, unless the user has
@@ -927,7 +927,7 @@ impl App {
         let input = p.input.clone();
         // `-l` waits for enter: the server does the filtering, and a half
         // typed selector would restart the watch on every key.
-        let option_so_far = !input.is_empty() && ["-l ", "-f "].iter().any(|o| o.starts_with(&input));
+        let option_so_far = !input.is_empty() && "-l ".starts_with(input.as_str());
         if label_input(&self.views, &input).is_none() && !option_so_far {
             self.apply_filter(&input);
         }
@@ -995,13 +995,15 @@ impl App {
                 self.flash_error("pick a context first");
                 Vec::new()
             }
-            Ok(Some(Command::Resource { name, namespace })) => match self.open(&name, namespace) {
-                Ok(effects) => effects,
-                Err(e) => {
-                    self.flash_error(e);
-                    Vec::new()
+            Ok(Some(Command::Resource { name, namespace, filter, labels })) => {
+                match self.open(&name, namespace, filter, labels) {
+                    Ok(effects) => effects,
+                    Err(e) => {
+                        self.flash_error(e);
+                        Vec::new()
+                    }
                 }
-            },
+            }
             Err(e) => {
                 self.flash_error(e);
                 Vec::new()
@@ -1015,7 +1017,13 @@ impl App {
     }
 
     /// Replaces the view stack with a table of `name`.
-    fn open(&mut self, name: &str, namespace: Option<NsArg>) -> Result<Vec<Effect>, String> {
+    fn open(
+        &mut self,
+        name: &str,
+        namespace: Option<NsArg>,
+        filter: Option<String>,
+        labels: Option<String>,
+    ) -> Result<Vec<Effect>, String> {
         let kind = self.registry.lookup(name).cloned().ok_or_else(|| format!("unknown resource {name:?}"))?;
         match namespace {
             Some(NsArg::All) => self.namespace = None,
@@ -1027,7 +1035,13 @@ impl App {
         }
         let mut effects = self.stop_all();
         let ns = self.namespace.clone();
-        effects.push(self.push_table(kind, ns, None, None));
+        effects.push(self.push_table(kind, ns, labels.clone(), None));
+        if let Some(t) = self.top_table() {
+            // The selector is the user's, not a drill-down's: it lives in `label_filter`.
+            t.selector = None;
+            t.label_filter = labels;
+            t.model.set_filter(filter.as_deref().unwrap_or(""));
+        }
         Ok(effects)
     }
 

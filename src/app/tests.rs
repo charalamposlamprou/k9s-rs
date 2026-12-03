@@ -1263,3 +1263,39 @@ fn fuzzy_filter_applies_live() {
     type_str(&mut app, "/-f wb1");
     assert_eq!(top_table(&app).model.len(), 1);
 }
+
+#[test]
+fn backspacing_an_option_prefix_clears_the_live_filter() {
+    let mut app = app();
+    set_rows(&mut app, vec![row_with("web", "shop", |_| {}), row_with("db", "shop", |_| {})]);
+    type_str(&mut app, "/-f web");
+    assert_eq!(top_table(&app).model.len(), 1, "`-f web` filters fuzzily");
+    for _ in 0..3 {
+        app.update(key(KeyCode::Backspace));
+    }
+    assert_eq!(top_table(&app).model.len(), 2, "`-f ` clears the filter");
+}
+
+#[test]
+fn command_with_filter_and_labels_opens_a_filtered_relabelled_view() {
+    let mut app = app();
+    let effects = type_str(&mut app, ":po shop /web app=web\n");
+    assert!(matches!(effects[0], Effect::Unwatch(_)), "{effects:?}");
+    let params = watch_params(&effects);
+    assert_eq!(params.namespace.as_deref(), Some("shop"));
+    assert_eq!(params.label_selector.as_deref(), Some("app=web"));
+    let t = top_table(&app);
+    assert_eq!(t.label_filter.as_deref(), Some("app=web"));
+    assert!(t.selector.is_none());
+    assert_eq!(t.model.filter().map(|f| f.raw.as_str()), Some("web"));
+    assert_eq!(app.views.len(), 1);
+}
+
+#[test]
+fn command_with_two_namespaces_flashes_an_error_and_keeps_the_view() {
+    let mut app = app();
+    let id = top_table(&app).id;
+    assert!(type_str(&mut app, ":po a b\n").is_empty());
+    assert_eq!(top_table(&app).id, id);
+    assert!(app.flash.is_some());
+}
