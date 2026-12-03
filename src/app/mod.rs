@@ -29,13 +29,14 @@ use command::{Command, NsArg};
 use keymap::Action;
 use overlay::{Confirm, Input, Overlay, Pending, PickFor, Picker};
 use prompt::{Prompt, PromptKind};
-pub use views::{ExplainView, LogView, ObjectRef, TableMode, TableView, TextKind, TextView, View};
+pub use views::{ExplainView, LogView, ObjectRef, TableMode, TableView, TextKind, TextView, View, combined_selector};
 
 pub type ViewId = u64;
 
 const FLASH_FOR: Duration = Duration::from_secs(5);
 /// Namespaces reachable with 1-9.
 const MAX_FAVORITES: usize = 9;
+const MAX_HISTORY: usize = 50;
 /// Log lines asked for when a log view opens.
 const LOG_TAIL: i64 = 200;
 
@@ -139,6 +140,8 @@ pub enum Effect {
     /// These two take over the terminal: the TUI is suspended meanwhile.
     Edit(Box<ObjectRef>),
     Shell(LogTarget),
+    /// Puts text on the clipboard; reports the result as [`AppEvent::Done`].
+    Copy(String),
 }
 
 impl Effect {
@@ -188,6 +191,10 @@ pub struct App {
     pub prompt: Option<Prompt>,
     pub overlay: Option<Overlay>,
     pub flash: Option<Flash>,
+    /// Resource commands typed at `:`, oldest first, for `[`, `]` and `-`.
+    pub history: Vec<String>,
+    /// The entry showing now; a new command truncates what follows it.
+    pub history_pos: usize,
     /// Unix seconds, refreshed every tick; ages are drawn against it.
     pub now: i64,
     /// Rows the table showed in the last frame, for page up/down.
@@ -219,6 +226,8 @@ impl App {
             prompt: None,
             overlay: None,
             flash: None,
+            history: Vec::new(),
+            history_pos: 0,
             now: age::now(),
             page: 20,
             favorites: Vec::new(),
@@ -279,7 +288,7 @@ impl App {
 
     fn open_start(&mut self, name: &str) -> Vec<Effect> {
         let ns = self.start_view.all_namespaces.then_some(NsArg::All);
-        self.open(name, ns).unwrap_or_default()
+        self.open(name, ns, None, None).unwrap_or_default()
     }
 
     /// Opens a start view discovery was holding back, unless the user has
@@ -513,6 +522,8 @@ impl App {
             Action::Back => {
                 if let Some(m) = model.filter(|m| m.filter().is_some()) {
                     m.set_filter("");
+                } else if self.top_table().is_some_and(|t| t.label_filter.is_some()) {
+                    return self.set_label_filter(None);
                 } else if let Some(m) = self.top_table().map(|t| &mut t.model).filter(|m| m.faults_only()) {
                     m.set_faults_only(false);
                 } else {
@@ -561,7 +572,12 @@ impl App {
             Action::Logs => return self.logs_for_selection(false),
             Action::PreviousLogs => return self.logs_for_selection(true),
             Action::Explain => return self.open_explain(),
+            Action::HistoryBack => return self.history_back(),
+            Action::HistoryForward => return self.history_forward(),
+            Action::HistoryToggle => return self.history_toggle(),
             Action::Events => return self.events_for_selection(),
+            Action::JumpToOwner => return self.jump_to_owner(),
+            Action::Copy => return self.selected().map(|(_, r)| Effect::Copy(r.name.clone())).into_iter().collect(),
             Action::Delete | Action::Edit | Action::ShellOrScale | Action::Restart => return self.write_action(action),
             _ => {}
         }
@@ -893,13 +909,24 @@ impl App {
         let reg = &self.registry;
         match key.code {
             KeyCode::Esc => {
+                // A `-l` is not live, so just put back the row filter typing may have disturbed.
+                let label = label_input(&self.views, &p.input).is_some();
+                let before = p.before.clone();
                 self.prompt = None;
-                self.apply_filter("");
+                self.apply_filter(if label { &before } else { "" });
                 return Vec::new();
             }
             KeyCode::Enter => {
+                let (input, before) = (p.input.clone(), p.before.clone());
                 self.prompt = None;
-                return Vec::new();
+                return match label_input(&self.views, &input) {
+                    Some(selector) => {
+                        // Typing may have left a stray row filter behind.
+                        self.apply_filter(&before);
+                        self.set_label_filter(selector)
+                    }
+                    None => Vec::new(),
+                };
             }
             KeyCode::Backspace if p.input.is_empty() => {
                 self.prompt = None;
@@ -912,8 +939,38 @@ impl App {
             _ => return Vec::new(),
         }
         let input = p.input.clone();
-        self.apply_filter(&input);
+        // `-l` waits for enter: the server does the filtering, and a half
+        // typed selector would restart the watch on every key.
+        let option_so_far = !input.is_empty() && "-l ".starts_with(input.as_str());
+        if label_input(&self.views, &input).is_none() && !option_so_far {
+            self.apply_filter(&input);
+        }
         Vec::new()
+    }
+
+    /// Reopens the table on top with `label` as its label filter: the same
+    /// view, row filter and faults, a new watch.
+    fn set_label_filter(&mut self, label: Option<String>) -> Vec<Effect> {
+        let Some(View::Table(t)) = self.views.last() else { return Vec::new() };
+        let (kind, namespace, parent) = (t.kind.clone(), t.namespace.clone(), t.parent.clone());
+        let selector = t.selector.clone();
+        let filter = t.model.filter().map(|f| f.raw.clone());
+        let (faults, sort) = (t.model.faults_only(), t.model.sort());
+        let old = self.views.pop().map(|v| Effect::Unwatch(v.id()));
+        let columns = Arc::new(ColumnSet::for_kind(&kind));
+        let params = WatchParams {
+            namespace,
+            label_selector: combined_selector(selector.as_deref(), label.as_deref()),
+            field_selector: None,
+        };
+        let watch = self.push_watched(kind, TableMode::Resource, params, columns, selector, parent);
+        if let Some(t) = self.top_table() {
+            t.label_filter = label;
+            t.model.set_filter(filter.as_deref().unwrap_or(""));
+            t.model.set_faults_only(faults);
+            t.model.set_sort(sort);
+        }
+        old.into_iter().chain([watch]).collect()
     }
 
     fn apply_filter(&mut self, raw: &str) {
@@ -933,35 +990,113 @@ impl App {
 
     /// Runs a `:` command line.
     pub fn run(&mut self, input: &str) -> Vec<Effect> {
+        self.run_line(input, true).0
+    }
+
+    /// Records `line` as the newest history entry: what followed the current
+    /// entry is dropped, a repeat of it is not stored twice.
+    fn record(&mut self, line: &str) {
+        let line = line.trim();
+        if !self.history.is_empty() {
+            self.history.truncate(self.history_pos + 1);
+        }
+        if self.history.last().map(String::as_str) != Some(line) {
+            self.history.push(line.to_owned());
+            if self.history.len() > MAX_HISTORY {
+                self.history.remove(0);
+            }
+        }
+        self.history_pos = self.history.len() - 1;
+    }
+
+    /// Moves to history entry `to` and reopens it, without recording.
+    fn replay(&mut self, to: usize) -> Vec<Effect> {
+        let Some(line) = self.history.get(to).cloned() else { return Vec::new() };
+        // The position only moves if the view did.
+        let (effects, opened) = self.run_line(&line, false);
+        if opened {
+            self.history_pos = to;
+        }
+        effects
+    }
+
+    /// History keys act on resource tables only, not the contexts picker or a pod's containers.
+    fn history_allowed(&mut self) -> bool {
+        self.top_table().is_some_and(|t| matches!(t.mode, TableMode::Resource))
+    }
+
+    fn history_back(&mut self) -> Vec<Effect> {
+        if !self.history_allowed() {
+            return Vec::new();
+        }
+        match self.history_pos.checked_sub(1) {
+            Some(to) => self.replay(to),
+            None => Vec::new(),
+        }
+    }
+
+    fn history_forward(&mut self) -> Vec<Effect> {
+        if !self.history_allowed() {
+            return Vec::new();
+        }
+        self.replay(self.history_pos + 1)
+    }
+
+    /// Like `cd -`: from the newest entry to the one before, and from any
+    /// other entry on to the next, so pressing it twice returns.
+    fn history_toggle(&mut self) -> Vec<Effect> {
+        if self.history.len() < 2 || !self.history_allowed() {
+            return Vec::new();
+        }
+        if self.history_pos + 1 >= self.history.len() { self.history_back() } else { self.history_forward() }
+    }
+
+    /// Runs a command line; the flag says a resource view was opened.
+    fn run_line(&mut self, input: &str, record: bool) -> (Vec<Effect>, bool) {
         match command::parse(input) {
-            Ok(None) => Vec::new(),
+            Ok(None) => (Vec::new(), false),
             Ok(Some(Command::Quit)) => {
                 self.quit = true;
-                Vec::new()
+                (Vec::new(), false)
             }
             Ok(Some(Command::Explain)) => {
                 if self.selected().is_none() {
                     self.flash_error("nothing selected");
-                    return Vec::new();
+                    return (Vec::new(), false);
                 }
-                self.open_explain()
+                (self.open_explain(), false)
             }
-            Ok(Some(Command::Context(None))) => self.open_contexts(),
-            Ok(Some(Command::Context(Some(name)))) => self.switch_context(&name),
+            Ok(Some(Command::Context(None))) => (self.open_contexts(), false),
+            Ok(Some(Command::Context(Some(name)))) => (self.switch_context(&name), false),
             Ok(Some(Command::Resource { .. })) if self.server_version == ServerVersion::NoContext => {
                 self.flash_error("pick a context first");
-                Vec::new()
+                (Vec::new(), false)
             }
-            Ok(Some(Command::Resource { name, namespace })) => match self.open(&name, namespace) {
-                Ok(effects) => effects,
-                Err(e) => {
-                    self.flash_error(e);
-                    Vec::new()
+            Ok(Some(Command::Resource { name, namespace, filter, labels })) => {
+                let implicit_ns = namespace.is_none() && self.registry.lookup(&name).is_some_and(|k| k.namespaced);
+                match self.open(&name, namespace, filter, labels) {
+                    Ok(effects) => {
+                        if record {
+                            // Store the namespace the view opened in, so a replay
+                            // doesn't depend on where the user is by then.
+                            let mut line = input.trim().to_owned();
+                            if implicit_ns {
+                                line.push(' ');
+                                line.push_str(self.namespace.as_deref().unwrap_or("all"));
+                            }
+                            self.record(&line);
+                        }
+                        (effects, true)
+                    }
+                    Err(e) => {
+                        self.flash_error(e);
+                        (Vec::new(), false)
+                    }
                 }
-            },
+            }
             Err(e) => {
                 self.flash_error(e);
-                Vec::new()
+                (Vec::new(), false)
             }
         }
     }
@@ -972,7 +1107,13 @@ impl App {
     }
 
     /// Replaces the view stack with a table of `name`.
-    fn open(&mut self, name: &str, namespace: Option<NsArg>) -> Result<Vec<Effect>, String> {
+    fn open(
+        &mut self,
+        name: &str,
+        namespace: Option<NsArg>,
+        filter: Option<String>,
+        labels: Option<String>,
+    ) -> Result<Vec<Effect>, String> {
         let kind = self.registry.lookup(name).cloned().ok_or_else(|| format!("unknown resource {name:?}"))?;
         match namespace {
             Some(NsArg::All) => self.namespace = None,
@@ -984,7 +1125,13 @@ impl App {
         }
         let mut effects = self.stop_all();
         let ns = self.namespace.clone();
-        effects.push(self.push_table(kind, ns, None, None));
+        effects.push(self.push_table(kind, ns, labels.clone(), None));
+        if let Some(t) = self.top_table() {
+            // The selector is the user's, not a drill-down's: it lives in `label_filter`.
+            t.selector = None;
+            t.label_filter = labels;
+            t.model.set_filter(filter.as_deref().unwrap_or(""));
+        }
         Ok(effects)
     }
 
@@ -1021,6 +1168,7 @@ impl App {
             mode,
             namespace: params.namespace,
             selector,
+            label_filter: None,
             parent,
             model: TableModel::new(columns),
             health: WatchHealth::Live,
@@ -1075,6 +1223,35 @@ impl App {
             Some(View::Table(t)) => t.model.selected().map(|r| (t, r.clone())),
             _ => None,
         }
+    }
+
+    /// `J`: the table of the controller that owns the selected object, with
+    /// its row selected by a filter.
+    fn jump_to_owner(&mut self) -> Vec<Effect> {
+        let Some((t, row)) = self.selected() else { return Vec::new() };
+        match t.mode {
+            TableMode::Resource => {}
+            TableMode::Containers { .. } => {
+                self.flash_info("select the pod to jump to its owner");
+                return Vec::new();
+            }
+            TableMode::Contexts => return Vec::new(),
+        }
+        let Some(owner) = &row.owner else {
+            self.flash_info("no owner");
+            return Vec::new();
+        };
+        let group = owner.api_version.rsplit_once('/').map_or("", |(g, _)| g);
+        let Some(kind) = self.registry.lookup_kind(group, &owner.kind).cloned() else {
+            self.flash_error(format!("{} isn't served by this cluster", owner.kind));
+            return Vec::new();
+        };
+        let ns = (!row.namespace.is_empty()).then(|| row.namespace.clone());
+        let effect = self.push_table(kind, ns, None, None);
+        if let Some(t) = self.top_table() {
+            t.model.set_filter(&format!("^{}$", regex::escape(&owner.name)));
+        }
+        vec![effect]
     }
 
     /// `enter`: one level down from the selected row.
@@ -1267,6 +1444,7 @@ impl App {
             mode: TableMode::Contexts,
             namespace: None,
             selector: None,
+            label_filter: None,
             parent: None,
             model,
             health: WatchHealth::Live,
@@ -1317,6 +1495,20 @@ const WAITING: &str = "waiting for discovery to find";
 
 pub fn waiting_text(name: &str) -> String {
     format!("{WAITING} {name:?}…")
+}
+
+/// `-l selector` typed in `/` over a resource list: the selector, empty
+/// for none. `None` for anything else.
+fn label_input(views: &[View], input: &str) -> Option<Option<String>> {
+    let rest = input.strip_prefix("-l")?;
+    if !rest.is_empty() && !rest.starts_with(' ') {
+        return None;
+    }
+    let Some(View::Table(t)) = views.last() else { return None };
+    if t.mode != TableMode::Resource {
+        return None;
+    }
+    Some(Some(rest.trim().to_owned()).filter(|s| !s.is_empty()))
 }
 
 #[cfg(test)]

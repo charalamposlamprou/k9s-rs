@@ -84,20 +84,23 @@ Logs never go to the terminal.
 
 | Key | |
 |---|---|
-| `:` | command: a resource (`:po`, `:deploy kube-system`, `:svc all`, any CRD by name or short name), `:ctx [name]`, or `:q`. `tab` completes |
+| `:` | command: a resource (`:po`, `:deploy kube-system`, `:svc all`, any CRD by name or short name; add a `/filter` and/or a label selector in any order: `:po shop /web app=web,tier!=db`, `:po -A env in (a,b)`), `:ctx [name]`, or `:q`. `tab` completes |
 | `enter` | open: a workload's or service's pods, a namespace's pods, a pod's containers, a container's logs, a CRD's objects, a context |
 | `y` / `d` | YAML / describe (with events). `/` searches, `n`/`N` jump between matches, `w` wraps |
 | `x` | in a Secret's YAML: reveal the decoded values (asks first); again to mask |
 | `l` / `p` | logs / previous logs of a pod (asks which container) or container. In logs: `f` follow, `t` timestamps, `w` wrap, `/` filter |
 | `X` | explain: what is wrong with the object, worst first (pods; deployments, statefulsets, daemonsets, replicasets; jobs, cronjobs; PVCs; nodes; recent Warning events for anything else). `enter` shows the evidence, `l` the logs, `E` the events, `r` refreshes, `w` wraps |
+| `[` / `]` / `-` | back / forward through the resource commands you typed at `:` (up to 50, repeats stored once); `-` jumps to the previous command and again to return |
 | `E` | events of the selected object (a container row: of its pod), newest first |
+| `J` | jump to the controller that owns the selected object (pod to replicaset, replicaset to deployment), filtered to it; `esc` comes back |
+| `c` | copy the selected name to the clipboard (`pbcopy`, `wl-copy`, `xclip` or `xsel`; else the terminal's OSC 52, and the name is in the message either way) |
 | `ctrl-z` | faults only: hide rows that are not warning or failing; again to show all. Combines with `/` |
 | `ctrl-d` | delete (asks first; the dialog starts on Cancel) |
 | `e` | edit in `$KUBE_EDITOR` / `$EDITOR` / `vi`; a rejected change reopens the editor with the error, as `kubectl edit` does |
 | `s` | shell into a pod (asks which container) or container; or scale a deployment, statefulset, replicaset (asks for the count, then confirms) |
 | `r` | restart a deployment, statefulset, daemonset (asks first) |
 | `?` | every key of the current view |
-| `/` | filter rows as you type: a case-insensitive regex over name, namespace and columns; `/!x` inverts |
+| `/` | filter rows as you type: a case-insensitive regex over name, namespace and columns; `/!x` inverts. `/-f text` matches names fuzzily (letters in order); `/-l app=web` filters by label selector on the server (on enter; `esc` clears it) |
 | `0`…`9` | namespace: `0` all, `1`–`9` the ones shown in the hint bar |
 | `N` `A` `S` `P` (shift) | sort by name, age, status, namespace; again to reverse |
 | `j`/`k`, `↑`/`↓`, `pgup`/`pgdn`, `g`/`G` | move |

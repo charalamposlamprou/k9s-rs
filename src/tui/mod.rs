@@ -7,6 +7,7 @@
 //! Editing and shells take the terminal over: the loop stops reading input,
 //! leaves the TUI, runs them, and comes back with a full redraw.
 
+mod clipboard;
 mod logstream;
 mod suspend;
 
@@ -407,6 +408,13 @@ impl Executor {
             Effect::Restart(target) => self.change(format!("restarting {}", target.label()), async move {
                 cluster.restart(&target.kind, target.namespace.as_deref().unwrap_or_default(), &target.name).await
             }),
+            Effect::Copy(text) => {
+                let _ = tx.send(AppEvent::Done(match clipboard::copy(&text) {
+                    Ok("osc52") => Ok(format!("copied {text} (via the terminal)")),
+                    Ok(_) => Ok(format!("copied {text}")),
+                    Err(e) => Err(format!("copy failed: {e}: {text}")),
+                }));
+            }
             Effect::Edit(_) | Effect::Shell(_) => unreachable!("run by the event loop"),
             Effect::SwitchContext(name) => {
                 let (connector, switched) = (self.connector.clone(), self.switched.clone());

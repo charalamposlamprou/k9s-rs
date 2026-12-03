@@ -32,6 +32,16 @@ pub struct Row {
     pub selector: Option<String>,
     /// For pods: the container names, init containers first.
     pub containers: Box<[String]>,
+    /// The controller that owns the object, if any.
+    pub owner: Option<OwnerRef>,
+}
+
+/// An `ownerReferences` entry with `controller: true`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnerRef {
+    pub api_version: String,
+    pub kind: String,
+    pub name: String,
 }
 
 impl Row {

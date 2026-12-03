@@ -1156,3 +1156,359 @@ fn an_events_finding_without_an_uid_flashes_instead_of_watching_everything() {
     assert_eq!(app.flash.as_ref().unwrap().text, "no events link for this finding");
     assert!(matches!(top(&app), View::Explain(_)));
 }
+
+fn ctrl_u(app: &mut App) {
+    app.update(AppEvent::Input(Event::Key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL))));
+}
+
+fn watch_params(effects: &[Effect]) -> &WatchParams {
+    match effects.last() {
+        Some(Effect::Watch { params, .. }) => params,
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn label_filter_rewatches_with_the_selector_on_enter() {
+    let mut app = app();
+    set_rows(&mut app, vec![row_with("web", "shop", |_| {}), row_with("db", "shop", |_| {})]);
+    let old = top_table(&app).id;
+    type_str(&mut app, "/-l app=web");
+    assert_eq!(top_table(&app).model.len(), 2, "not applied while typing");
+    assert!(top_table(&app).model.filter().is_none());
+    let effects = app.update(key(KeyCode::Enter));
+    assert!(matches!(effects[0], Effect::Unwatch(id) if id == old), "{effects:?}");
+    let Effect::Watch { kind, params, .. } = &effects[1] else { panic!("{effects:?}") };
+    assert_eq!(kind.plural, "pods");
+    assert_eq!(params.label_selector.as_deref(), Some("app=web"));
+    assert_eq!(params.namespace.as_deref(), Some("default"));
+    assert_eq!(top_table(&app).label_filter.as_deref(), Some("app=web"));
+    assert_eq!(app.views.len(), 1);
+}
+
+#[test]
+fn label_filter_keeps_the_row_filter_and_faults() {
+    let mut app = app();
+    type_str(&mut app, "/web\n");
+    app.update(AppEvent::Input(Event::Key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::CONTROL))));
+    type_str(&mut app, "/");
+    ctrl_u(&mut app);
+    type_str(&mut app, "-l app=web\n");
+    assert_eq!(top_table(&app).model.filter().map(|f| f.raw.as_str()), Some("web"));
+    assert!(top_table(&app).model.faults_only());
+    assert_eq!(top_table(&app).label_filter.as_deref(), Some("app=web"));
+}
+
+#[test]
+fn label_filter_esc_in_the_prompt_changes_nothing() {
+    let mut app = app();
+    type_str(&mut app, "/-l app=web");
+    assert!(app.update(key(KeyCode::Esc)).is_empty());
+    assert!(app.prompt.is_none());
+    assert!(top_table(&app).label_filter.is_none());
+}
+
+#[test]
+fn label_filter_is_anded_with_a_drill_selector() {
+    let mut app = app();
+    type_str(&mut app, ":deploy shop\n");
+    set_rows(&mut app, vec![row_with("web", "shop", |r| r.selector = Some("app=web".into()))]);
+    app.update(key(KeyCode::Enter));
+    let effects = type_str(&mut app, "/-l tier=fe\n");
+    assert_eq!(watch_params(&effects).label_selector.as_deref(), Some("app=web,tier=fe"));
+    assert_eq!(top_table(&app).selector.as_deref(), Some("app=web"));
+    assert_eq!(top_table(&app).title(), "pods(shop) deployment/web");
+    assert_eq!(app.views.len(), 2);
+    // Clearing restores the drill selector alone.
+    let effects = app.update(key(KeyCode::Esc));
+    assert_eq!(watch_params(&effects).label_selector.as_deref(), Some("app=web"));
+    assert!(top_table(&app).label_filter.is_none());
+    assert_eq!(app.views.len(), 2, "still drilled down");
+}
+
+#[test]
+fn esc_drops_the_label_filter_after_the_row_filter() {
+    let mut app = app();
+    let ctrl_z = || AppEvent::Input(Event::Key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::CONTROL)));
+    app.update(ctrl_z());
+    type_str(&mut app, "/web\n/");
+    ctrl_u(&mut app);
+    type_str(&mut app, "-l app=web\n");
+    type_str(&mut app, "/web\n");
+    assert!(app.update(key(KeyCode::Esc)).is_empty());
+    assert!(top_table(&app).model.filter().is_none(), "row filter first");
+    assert!(top_table(&app).label_filter.is_some());
+    let effects = app.update(key(KeyCode::Esc));
+    assert!(matches!(effects[0], Effect::Unwatch(_)), "{effects:?}");
+    assert_eq!(watch_params(&effects).label_selector, None);
+    assert!(top_table(&app).label_filter.is_none());
+    assert!(top_table(&app).model.faults_only(), "faults survive the re-watch");
+    app.update(key(KeyCode::Esc));
+    assert!(!top_table(&app).model.faults_only());
+}
+
+#[test]
+fn an_empty_label_selector_clears_the_label_filter() {
+    let mut app = app();
+    type_str(&mut app, "/-l app=web\n");
+    let effects = type_str(&mut app, "/-l \n");
+    assert_eq!(watch_params(&effects).label_selector, None);
+    assert!(top_table(&app).label_filter.is_none());
+}
+
+#[test]
+fn fuzzy_filter_applies_live() {
+    let mut app = app();
+    set_rows(&mut app, vec![row_with("web-1", "shop", |_| {}), row_with("db-0", "shop", |_| {})]);
+    type_str(&mut app, "/-f wb1");
+    assert_eq!(top_table(&app).model.len(), 1);
+}
+
+#[test]
+fn backspacing_an_option_prefix_clears_the_live_filter() {
+    let mut app = app();
+    set_rows(&mut app, vec![row_with("web", "shop", |_| {}), row_with("db", "shop", |_| {})]);
+    type_str(&mut app, "/-f web");
+    assert_eq!(top_table(&app).model.len(), 1, "`-f web` filters fuzzily");
+    for _ in 0..3 {
+        app.update(key(KeyCode::Backspace));
+    }
+    assert_eq!(top_table(&app).model.len(), 2, "`-f ` clears the filter");
+}
+
+#[test]
+fn command_with_filter_and_labels_opens_a_filtered_relabelled_view() {
+    let mut app = app();
+    let effects = type_str(&mut app, ":po shop /web app=web\n");
+    assert!(matches!(effects[0], Effect::Unwatch(_)), "{effects:?}");
+    let params = watch_params(&effects);
+    assert_eq!(params.namespace.as_deref(), Some("shop"));
+    assert_eq!(params.label_selector.as_deref(), Some("app=web"));
+    let t = top_table(&app);
+    assert_eq!(t.label_filter.as_deref(), Some("app=web"));
+    assert!(t.selector.is_none());
+    assert_eq!(t.model.filter().map(|f| f.raw.as_str()), Some("web"));
+    assert_eq!(app.views.len(), 1);
+}
+
+#[test]
+fn command_with_two_namespaces_flashes_an_error_and_keeps_the_view() {
+    let mut app = app();
+    let id = top_table(&app).id;
+    assert!(type_str(&mut app, ":po a b\n").is_empty());
+    assert_eq!(top_table(&app).id, id);
+    assert!(app.flash.is_some());
+}
+
+fn titles_after(app: &mut App, keys: &str) -> String {
+    for c in keys.chars() {
+        app.update(key(KeyCode::Char(c)));
+    }
+    top_table(app).title()
+}
+
+fn three_commands() -> App {
+    let mut a = app();
+    for line in ["deploy kube-system", "svc all", "cm shop"] {
+        a.run(line);
+    }
+    a
+}
+
+#[test]
+fn history_back_and_forward_reopen_commands() {
+    let mut a = three_commands();
+    assert_eq!(a.history, ["deploy kube-system", "svc all", "cm shop"]);
+    assert_eq!(titles_after(&mut a, "["), "services(all)");
+    assert_eq!(titles_after(&mut a, "["), "deployments(kube-system)");
+    assert_eq!(titles_after(&mut a, "["), "deployments(kube-system)", "start: nothing");
+    assert_eq!(titles_after(&mut a, "]"), "services(all)");
+    assert_eq!(titles_after(&mut a, "]"), "configmaps(shop)");
+    assert_eq!(titles_after(&mut a, "]"), "configmaps(shop)", "end: nothing");
+    assert_eq!(a.history.len(), 3, "replays are not recorded");
+}
+
+#[test]
+fn new_command_after_going_back_truncates_forward() {
+    let mut a = three_commands();
+    titles_after(&mut a, "[[");
+    a.run("po all");
+    assert_eq!(a.history, ["deploy kube-system", "po all"]);
+    assert_eq!(titles_after(&mut a, "]"), "pods(all)");
+    assert_eq!(titles_after(&mut a, "["), "deployments(kube-system)");
+}
+
+#[test]
+fn history_toggle_swaps_the_last_two() {
+    let mut a = three_commands();
+    assert_eq!(titles_after(&mut a, "-"), "services(all)");
+    assert_eq!(titles_after(&mut a, "-"), "configmaps(shop)");
+    assert_eq!(titles_after(&mut a, "-"), "services(all)");
+    assert_eq!(a.history.len(), 3);
+}
+
+#[test]
+fn history_toggle_needs_two_entries() {
+    let mut a = app();
+    a.update(key(KeyCode::Char('-')));
+    assert!(a.flash.is_none());
+    a.run("svc all");
+    let title = top_table(&a).title();
+    assert!(a.update(key(KeyCode::Char('-'))).is_empty());
+    assert_eq!(top_table(&a).title(), title);
+    assert!(a.flash.is_none());
+}
+
+#[test]
+fn consecutive_duplicates_are_stored_once() {
+    let mut a = app();
+    a.run("svc all");
+    a.run("  svc all ");
+    a.run("cm");
+    a.run("svc all");
+    assert_eq!(a.history, ["svc all", "cm all", "svc all"]);
+}
+
+#[test]
+fn history_is_capped_at_fifty() {
+    let mut a = app();
+    for i in 0..60 {
+        a.run(&format!("po ns{i}"));
+    }
+    assert_eq!(a.history.len(), 50);
+    assert_eq!(a.history[0], "po ns10");
+    assert_eq!(a.history[49], "po ns59");
+    assert_eq!(a.history_pos, 49);
+}
+
+#[test]
+fn only_successful_resource_commands_are_recorded() {
+    let mut a = app();
+    a.run("ctx");
+    a.run("explain");
+    a.run("nosuchthing");
+    a.run("po a b");
+    a.run("");
+    assert!(a.history.is_empty());
+    a.run("q");
+    assert!(a.history.is_empty());
+}
+
+#[test]
+fn history_remembers_the_namespace_it_opened_in() {
+    let mut a = App::new(FakeCluster::info(), "shop".into(), false);
+    a.start();
+    a.run("po");
+    a.run("nodes");
+    a.run("po all");
+    assert_eq!(a.history, ["po shop", "nodes", "po all"]);
+    a.update(key(KeyCode::Char('3')));
+    a.run("svc");
+    assert_eq!(a.history.last().unwrap(), "svc kube-system");
+    assert_eq!(titles_after(&mut a, "[["), "nodes");
+    assert_eq!(titles_after(&mut a, "["), "pods(shop)");
+}
+
+#[test]
+fn history_position_stays_when_a_replay_fails() {
+    let mut a = three_commands();
+    assert_eq!(a.history_pos, 2);
+    a.server_version = ServerVersion::NoContext;
+    assert!(a.update(key(KeyCode::Char('['))).is_empty());
+    assert_eq!(a.history_pos, 2, "the view did not change, neither does the position");
+    assert!(a.flash.is_some());
+}
+
+#[test]
+fn history_keys_do_nothing_in_the_contexts_picker() {
+    let mut a = three_commands();
+    a.run("ctx");
+    assert_eq!(top_table(&a).title(), "contexts");
+    for c in "[]-".chars() {
+        a.update(key(KeyCode::Char(c)));
+        assert_eq!(top_table(&a).title(), "contexts", "{c}");
+    }
+    assert_eq!(a.history_pos, 2);
+}
+
+fn owned_pod(owner: Option<(&str, &str, &str)>) -> RowRef {
+    Arc::new(Row {
+        key: "u".into(),
+        namespace: "shop".into(),
+        name: "web-5d-x1".into(),
+        cells: vec![String::new()].into(),
+        owner: owner.map(|(a, k, n)| crate::model::row::OwnerRef {
+            api_version: a.into(),
+            kind: k.into(),
+            name: n.into(),
+        }),
+        ..Row::default()
+    })
+}
+
+fn app_with_row(row: RowRef) -> App {
+    let mut app = app();
+    let id = top_table(&app).id;
+    app.update(AppEvent::Rows { view: id, rows: vec![row] });
+    app
+}
+
+#[test]
+fn j_jumps_to_the_controller_owner_filtered_to_its_name() {
+    let mut app = app_with_row(owned_pod(Some(("apps/v1", "ReplicaSet", "web.5d"))));
+    let effects = type_str(&mut app, "J");
+    let Effect::Watch { kind, params, .. } = &effects[0] else { panic!("{effects:?}") };
+    assert_eq!(kind.plural, "replicasets");
+    assert_eq!(params.namespace.as_deref(), Some("shop"));
+    assert_eq!(app.views.len(), 2, "pushed, so esc comes back");
+    assert_eq!(top_table(&app).model.filter().unwrap().raw, r"^web\.5d$");
+    app.update(key(KeyCode::Esc));
+    app.update(key(KeyCode::Esc));
+    assert_eq!(app.views.len(), 1);
+}
+
+#[test]
+fn j_without_an_owner_flashes() {
+    let mut app = app_with_row(owned_pod(None));
+    let effects = type_str(&mut app, "J");
+    assert!(effects.is_empty());
+    assert_eq!(app.views.len(), 1);
+    assert_eq!(app.flash.as_ref().unwrap().text, "no owner");
+}
+
+#[test]
+fn j_with_an_unserved_owner_kind_flashes() {
+    let mut app = app_with_row(owned_pod(Some(("stable.example.com/v1", "CronTab", "ct"))));
+    let effects = type_str(&mut app, "J");
+    assert!(effects.is_empty());
+    assert_eq!(app.views.len(), 1);
+    assert_eq!(app.flash.as_ref().unwrap().text, "CronTab isn't served by this cluster");
+}
+
+#[test]
+fn j_on_a_container_row_asks_for_the_pod() {
+    let mut app = app_with_row(owned_pod(Some(("apps/v1", "ReplicaSet", "web"))));
+    let effects = type_str(&mut app, "\n");
+    assert!(matches!(effects[0], Effect::Watch { .. }));
+    let id = top_table(&app).id;
+    app.update(AppEvent::Rows { view: id, rows: rows(&["app"]) });
+    let effects = type_str(&mut app, "J");
+    assert!(effects.is_empty());
+    assert_eq!(app.flash.as_ref().unwrap().text, "select the pod to jump to its owner");
+}
+
+#[test]
+fn c_copies_the_selected_name() {
+    let mut app = app_with_row(owned_pod(None));
+    let effects = type_str(&mut app, "c");
+    assert!(matches!(&effects[..], [Effect::Copy(n)] if n == "web-5d-x1"), "{effects:?}");
+    assert!(!Effect::Copy(String::new()).takes_terminal());
+    app.update(AppEvent::Done(Ok("copied web-5d-x1".into())));
+    assert_eq!(app.flash.as_ref().unwrap().text, "copied web-5d-x1");
+}
+
+#[test]
+fn c_with_nothing_selected_does_nothing() {
+    let mut app = app();
+    assert!(type_str(&mut app, "c").is_empty());
+}

@@ -147,6 +147,11 @@ impl Registry {
         self.names.get(&name.to_lowercase()).map(|&i| &self.kinds[i])
     }
 
+    /// The kind served for an object's `kind` and API group (`""` for core).
+    pub fn lookup_kind(&self, group: &str, kind: &str) -> Option<&ResourceKind> {
+        self.kinds.iter().find(|k| k.group == group && k.kind == kind)
+    }
+
     /// Names starting with `prefix`: short ones first, then alphabetical;
     /// `plural.group` names only once the prefix has a dot or nothing else
     /// matches.
@@ -221,6 +226,15 @@ mod tests {
         k.verbs = vec!["create".into()];
         let r = Registry::new(vec![k]);
         assert!(r.kinds().is_empty());
+    }
+
+    #[test]
+    fn lookup_kind_is_by_group_and_kind() {
+        let r = Registry::builtin();
+        assert_eq!(r.lookup_kind("apps", "ReplicaSet").unwrap().plural, "replicasets");
+        assert_eq!(r.lookup_kind("", "Pod").unwrap().plural, "pods");
+        assert!(r.lookup_kind("", "ReplicaSet").is_none());
+        assert!(r.lookup_kind("apps", "Nope").is_none());
     }
 
     #[test]

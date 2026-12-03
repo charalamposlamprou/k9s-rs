@@ -95,6 +95,13 @@ impl TableModel {
         self.reorder();
     }
 
+    pub fn set_sort(&mut self, sort: Sort) {
+        if sort != self.sort {
+            self.sort = sort;
+            self.reorder();
+        }
+    }
+
     pub fn filter(&self) -> Option<&Filter> {
         self.filter.as_ref()
     }

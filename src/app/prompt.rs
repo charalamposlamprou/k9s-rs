@@ -18,6 +18,8 @@ pub struct Prompt {
     pub input: String,
     pub suggestions: Vec<String>,
     pub pick: usize,
+    /// A filter prompt: the row filter the view had when it opened.
+    pub before: String,
 }
 
 impl Prompt {
@@ -28,7 +30,7 @@ impl Prompt {
     }
 
     pub fn filter(initial: &str) -> Self {
-        Self { kind: PromptKind::Filter, input: initial.to_owned(), ..Self::default() }
+        Self { kind: PromptKind::Filter, input: initial.to_owned(), before: initial.to_owned(), ..Self::default() }
     }
 
     /// What the picked suggestion adds to the input, drawn dimmed after it.

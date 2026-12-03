@@ -21,7 +21,7 @@ use serde::de::DeserializeOwned;
 use super::jsonpath::JsonPath;
 use super::pod_status;
 use super::registry::ResourceKind;
-use super::row::{Health, Row};
+use super::row::{Health, OwnerRef, Row};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ColKind {
@@ -281,7 +281,12 @@ impl ColumnSet {
             Projector::Builtin(b) => (selector(*b, obj), container_names(*b, obj)),
             _ => (None, Box::default()),
         };
-        Row { key, namespace, name, cells: cells.into(), created, health, labels, selector, containers }
+        let owner = meta.owner_references.iter().flatten().find(|o| o.controller == Some(true)).map(|o| OwnerRef {
+            api_version: o.api_version.clone(),
+            kind: o.kind.clone(),
+            name: o.name.clone(),
+        });
+        Row { key, namespace, name, cells: cells.into(), created, health, labels, selector, containers, owner }
     }
 }
 
