@@ -29,6 +29,13 @@ pub enum Action {
     Logs,
     PreviousLogs,
     Delete,
+    /// Delete with a grace period of 0.
+    Kill,
+    /// Mark the row and move down.
+    Mark,
+    /// Mark from the last marked row to the cursor.
+    MarkRange,
+    ClearMarks,
     /// Show only rows that need attention.
     Faults,
     Edit,
@@ -107,6 +114,17 @@ pub fn table(key: KeyEvent) -> Option<Action> {
     if key.modifiers == KeyModifiers::CONTROL && key.code == KeyCode::Char('d') {
         return Some(Action::Delete);
     }
+    if key.modifiers == KeyModifiers::CONTROL && key.code == KeyCode::Char('k') {
+        return Some(Action::Kill);
+    }
+    // Terminals send ctrl-space as NUL (crossterm: Null, or space with ctrl).
+    if key.code == KeyCode::Null || (key.modifiers == KeyModifiers::CONTROL && key.code == KeyCode::Char(' ')) {
+        return Some(Action::MarkRange);
+    }
+    // ctrl-\ is 0x1c, which some terminals report as ctrl-4.
+    if key.modifiers == KeyModifiers::CONTROL && matches!(key.code, KeyCode::Char('\\') | KeyCode::Char('4')) {
+        return Some(Action::ClearMarks);
+    }
     if key.modifiers == KeyModifiers::CONTROL && key.code == KeyCode::Char('z') {
         return Some(Action::Faults);
     }
@@ -115,6 +133,7 @@ pub fn table(key: KeyEvent) -> Option<Action> {
     }
     let action = match key.code {
         KeyCode::Enter => Action::Enter,
+        KeyCode::Char(' ') => Action::Mark,
         KeyCode::Char('y') => Action::Yaml,
         KeyCode::Char('d') => Action::Describe,
         KeyCode::Char('l') => Action::Logs,
@@ -264,6 +283,12 @@ mod tests {
         assert_eq!(text(shift('J')), None);
         assert_eq!(text(c('c')), None);
         assert_eq!(table(ctrl('d')), Some(Action::Delete));
+        assert_eq!(table(ctrl('k')), Some(Action::Kill));
+        assert_eq!(table(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE)), Some(Action::Mark));
+        assert_eq!(table(KeyEvent::new(KeyCode::Null, KeyModifiers::NONE)), Some(Action::MarkRange), "NUL");
+        assert_eq!(table(ctrl(' ')), Some(Action::MarkRange));
+        assert_eq!(table(ctrl('\\')), Some(Action::ClearMarks));
+        assert_eq!(table(ctrl('4')), Some(Action::ClearMarks), "0x1c");
         assert_eq!(table(ctrl('z')), Some(Action::Faults), "ctrl_z_is_faults");
         assert_eq!(logs(ctrl('z')), None);
         assert_eq!(table(c('d')), Some(Action::Describe), "plain d is describe");

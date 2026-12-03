@@ -2,4 +2,4 @@
 source: src/ui/tests.rs
 expression: screen.lines().last().unwrap()
 ---
-" <:> command  <?> help  </> filter  <enter> open  <y> yaml  <d> describe  <X> explain  <E> events  <c> copy  <J> owner  <l> logs  <e> edit  <^d> delete  <s> shell  <^z> faults  <q> quit               "
+" <:> command  <?> help  </> filter  <enter> open  <y> yaml  <d> describe  <X> explain  <E> events  <c> copy  <J> owner  <space> mark  <l> logs  <e> edit  <^d> delete  <^k> kill  <s> shell  <q> quit   "

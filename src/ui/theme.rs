@@ -42,6 +42,11 @@ pub fn error() -> Style {
     Style::new().fg(ERROR)
 }
 
+/// The mark gutter and the `[n marked]` title.
+pub fn marker() -> Style {
+    Style::new().fg(ACCENT).add_modifier(Modifier::BOLD)
+}
+
 pub fn count() -> Style {
     Style::new().fg(WARN)
 }

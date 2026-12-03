@@ -9,7 +9,8 @@ use futures::stream::{self, BoxStream};
 use futures::{AsyncBufReadExt, StreamExt, TryStreamExt, future};
 use k8s_openapi::api::core::v1::{Event, Pod};
 use kube::api::{
-    AttachParams, AttachedProcess, DeleteParams, ListParams, LogParams, Patch, PatchParams, PostParams, TerminalSize,
+    AttachParams, AttachedProcess, DeleteParams, ListParams, LogParams, Patch, PatchParams, PostParams,
+    PropagationPolicy, TerminalSize,
 };
 use kube::config::{Config, KubeConfigOptions, Kubeconfig};
 use kube::core::DynamicObject;
@@ -273,9 +274,24 @@ impl Cluster for KubeCluster {
             .boxed()
     }
 
-    async fn delete(&self, kind: &ResourceKind, namespace: Option<&str>, name: &str) -> Result<(), ClusterError> {
+    async fn delete(
+        &self,
+        kind: &ResourceKind,
+        namespace: Option<&str>,
+        name: &str,
+        force: bool,
+    ) -> Result<(), ClusterError> {
         self.writable()?;
-        self.dynamic_api(kind, namespace).delete(name, &DeleteParams::background()).await?;
+        let params = if force {
+            DeleteParams {
+                grace_period_seconds: Some(0),
+                propagation_policy: Some(PropagationPolicy::Background),
+                ..DeleteParams::default()
+            }
+        } else {
+            DeleteParams::background()
+        };
+        self.dynamic_api(kind, namespace).delete(name, &params).await?;
         Ok(())
     }
 
@@ -641,7 +657,8 @@ users:
         assert_eq!(c.contexts().len(), 2);
         // Read-only refuses before anything is sent (the server isn't there).
         let cm = crate::model::registry::Registry::builtin().lookup("cm").unwrap().clone();
-        assert!(matches!(c.delete(&cm, Some("shop"), "x").await, Err(ClusterError::ReadOnly)));
+        assert!(matches!(c.delete(&cm, Some("shop"), "x", false).await, Err(ClusterError::ReadOnly)));
+        assert!(matches!(c.delete(&cm, Some("shop"), "x", true).await, Err(ClusterError::ReadOnly)));
         assert!(matches!(c.scale(&cm, "shop", "x", 1).await, Err(ClusterError::ReadOnly)));
         assert!(matches!(c.restart(&cm, "shop", "x").await, Err(ClusterError::ReadOnly)));
         std::fs::remove_dir_all(dir).unwrap();

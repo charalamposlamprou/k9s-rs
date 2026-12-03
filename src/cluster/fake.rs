@@ -36,6 +36,8 @@ pub struct FakeCluster {
     pub events: Vec<Event>,
     /// Every change asked of it, e.g. "delete pods shop/web-1".
     pub changes: Mutex<Vec<String>>,
+    /// Names whose deletion fails.
+    pub failing_deletes: Vec<String>,
     /// By plural.
     objects: Mutex<HashMap<String, Vec<DynamicObject>>>,
     live: broadcast::Sender<(String, WatchEvent)>,
@@ -54,6 +56,7 @@ impl FakeCluster {
             log_calls: Mutex::default(),
             events: Vec::new(),
             changes: Mutex::default(),
+            failing_deletes: Vec::new(),
             objects: Mutex::default(),
             live: broadcast::channel(1024).0,
         }
@@ -195,8 +198,18 @@ impl Cluster for FakeCluster {
         stream::iter(lines.into_iter().map(Ok)).boxed()
     }
 
-    async fn delete(&self, kind: &ResourceKind, namespace: Option<&str>, name: &str) -> Result<(), ClusterError> {
-        self.change(format!("delete {} {}/{name}", kind.plural, namespace.unwrap_or("")));
+    async fn delete(
+        &self,
+        kind: &ResourceKind,
+        namespace: Option<&str>,
+        name: &str,
+        force: bool,
+    ) -> Result<(), ClusterError> {
+        if self.failing_deletes.iter().any(|n| n == name) {
+            return Err(ClusterError::Other(format!("{name} is protected")));
+        }
+        let verb = if force { "kill" } else { "delete" };
+        self.change(format!("{verb} {} {}/{name}", kind.plural, namespace.unwrap_or("")));
         Ok(())
     }
 

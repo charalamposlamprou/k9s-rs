@@ -77,7 +77,7 @@ impl Cluster for Disconnected {
         stream::pending().boxed()
     }
 
-    async fn delete(&self, _: &ResourceKind, _: Option<&str>, _: &str) -> Result<(), ClusterError> {
+    async fn delete(&self, _: &ResourceKind, _: Option<&str>, _: &str, _: bool) -> Result<(), ClusterError> {
         none()
     }
 

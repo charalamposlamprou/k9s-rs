@@ -262,12 +262,13 @@ fn hints_for(app: &App) -> Vec<Hint> {
                         hp("E", "events", LOW),
                         hp("c", "copy", LOW),
                         hp("J", "owner", LOW),
+                        hp("space", "mark", LOW),
                     ]);
                     if t.kind.is("", "pods") {
                         hints.push(h("l", "logs"));
                     }
                     if !app.readonly {
-                        hints.extend([h("e", "edit"), h("^d", "delete")]);
+                        hints.extend([h("e", "edit"), h("^d", "delete"), h("^k", "kill")]);
                         if t.kind.is("", "pods") {
                             hints.push(h("s", "shell"));
                         } else if t.kind.group == "apps" && t.kind.plural != "daemonsets" {
@@ -334,6 +335,7 @@ pub fn help_for(app: &App) -> Vec<(&'static str, &'static str)> {
             ("l p", "logs, previous logs (pods and containers)"),
             ("[ ]", "back, forward through the commands you typed"),
             ("-", "the view you were on before"),
+            ("space", "mark the row and move down; ^space marks a range, ^\\ clears the marks"),
             ("^z", "show only rows that need attention"),
             ("0 1-9", "all namespaces, a namespace from the hint bar"),
             ("N A S P", "sort by name, age, status, namespace (again: reverse)"),
@@ -344,7 +346,8 @@ pub fn help_for(app: &App) -> Vec<(&'static str, &'static str)> {
         match app.top() {
             Some(View::Table(_)) | None => keys.extend([
                 ("e", "edit in $KUBE_EDITOR / $EDITOR"),
-                ("^d", "delete (asks first)"),
+                ("^d", "delete the marked rows, or the selected one (asks first)"),
+                ("^k", "kill: delete with grace period 0 (asks first)"),
                 ("s", "shell in a pod or container; scale a deployment, statefulset, replicaset"),
                 ("r", "restart a deployment, statefulset, daemonset (asks first)"),
             ]),

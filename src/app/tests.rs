@@ -488,8 +488,108 @@ fn delete_asks_first_and_cancel_is_the_default() {
     assert!(app.update(key(KeyCode::Esc)).is_empty());
     app.update(ctrl('d'));
     let effects = confirm_yes(&mut app);
-    let [Effect::Delete(t)] = &effects[..] else { panic!("{effects:?}") };
+    let [Effect::DeleteMany { targets, force: false }] = &effects[..] else { panic!("{effects:?}") };
+    let [t] = &targets[..] else { panic!() };
     assert_eq!((t.name.as_str(), t.namespace.as_deref()), ("web-1", Some("default")));
+}
+
+fn space(app: &mut App) {
+    app.update(key(KeyCode::Char(' ')));
+}
+
+fn pod_rows(n: usize) -> Vec<RowRef> {
+    (0..n).map(|i| row_with(&format!("p{i}"), "shop", |_| {})).collect()
+}
+
+fn confirm_lines(app: &App) -> Vec<String> {
+    let Some(Overlay::Confirm(c)) = &app.overlay else { panic!("expected a confirmation, got {:?}", app.overlay) };
+    c.lines.clone()
+}
+
+#[test]
+fn space_marks_and_ctrl_d_deletes_the_marked_rows() {
+    let mut app = app();
+    set_rows(&mut app, pod_rows(8));
+    for _ in 0..3 {
+        space(&mut app);
+    }
+    assert_eq!(top_table(&app).model.marked_count(), 3);
+    assert_eq!(top_table(&app).model.cursor(), 3, "space moves down");
+    app.update(ctrl('d'));
+    assert_eq!(confirm_lines(&app), vec!["Delete 3 pods?", "shop/p0", "shop/p1", "shop/p2"]);
+    let effects = confirm_yes(&mut app);
+    let [Effect::DeleteMany { targets, force: false }] = &effects[..] else { panic!("{effects:?}") };
+    assert_eq!(targets.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["p0", "p1", "p2"]);
+    assert_eq!(top_table(&app).model.marked_count(), 0, "marks are spent");
+}
+
+#[test]
+fn a_bulk_confirmation_lists_five_and_counts_the_rest() {
+    let mut app = app();
+    set_rows(&mut app, pod_rows(8));
+    app.update(AppEvent::Input(Event::Key(KeyEvent::new(KeyCode::Null, KeyModifiers::NONE))));
+    assert_eq!(top_table(&app).model.marked_count(), 1, "ctrl-space without an anchor marks the row");
+    app.update(key(KeyCode::Char('G')));
+    app.update(AppEvent::Input(Event::Key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL))));
+    assert_eq!(top_table(&app).model.marked_count(), 8);
+    app.update(ctrl('k'));
+    let lines = confirm_lines(&app);
+    assert_eq!(lines[0], "Kill 8 pods? (grace period 0)");
+    assert_eq!(lines.len(), 1 + 5 + 1);
+    assert_eq!(lines[6], "…and 3 more");
+    let effects = confirm_yes(&mut app);
+    let [Effect::DeleteMany { targets, force: true }] = &effects[..] else { panic!("{effects:?}") };
+    assert_eq!(targets.len(), 8);
+}
+
+#[test]
+fn ctrl_backslash_and_ctrl_4_clear_the_marks() {
+    let mut app = app();
+    set_rows(&mut app, pod_rows(3));
+    space(&mut app);
+    app.update(ctrl('\\'));
+    assert_eq!(top_table(&app).model.marked_count(), 0);
+    space(&mut app);
+    app.update(ctrl('4'));
+    assert_eq!(top_table(&app).model.marked_count(), 0);
+}
+
+#[test]
+fn marked_rows_that_disappear_are_not_deleted() {
+    let mut app = app();
+    set_rows(&mut app, pod_rows(3));
+    space(&mut app);
+    space(&mut app);
+    set_rows(&mut app, pod_rows(3)[1..].to_vec());
+    app.update(ctrl('d'));
+    assert_eq!(confirm_lines(&app)[0], "Delete pod shop/p1?", "one left, so the single wording");
+}
+
+#[test]
+fn kill_without_marks_asks_about_the_selected_pod() {
+    let mut app = app();
+    set_rows(&mut app, vec![row_with("x", "shop", |_| {})]);
+    app.update(ctrl('k'));
+    assert_eq!(confirm_lines(&app), vec!["Kill pod shop/x? (grace period 0)"]);
+    assert!(app.update(key(KeyCode::Enter)).is_empty(), "starts on Cancel");
+    app.update(ctrl('k'));
+    let effects = confirm_yes(&mut app);
+    let [Effect::DeleteMany { targets, force: true }] = &effects[..] else { panic!("{effects:?}") };
+    assert_eq!(targets.len(), 1);
+}
+
+#[test]
+fn readonly_refuses_delete_and_kill() {
+    let mut app = App::new(crate::cluster::fake::FakeCluster::info(), "default".into(), true);
+    app.start();
+    set_rows(&mut app, pod_rows(2));
+    space(&mut app);
+    for k in ['d', 'k'] {
+        assert!(app.update(ctrl(k)).is_empty());
+        assert!(app.overlay.is_none());
+        assert_eq!(app.flash.as_ref().unwrap().text, "read-only mode: changes are disabled");
+        app.flash = None;
+    }
 }
 
 #[test]
@@ -501,8 +601,8 @@ fn deleting_a_namespace_warns_about_its_contents() {
     let Some(Overlay::Confirm(c)) = &app.overlay else { panic!() };
     assert!(c.lines.iter().any(|l| l.contains("Everything in the namespace")), "{:?}", c.lines);
     let effects = confirm_yes(&mut app);
-    let [Effect::Delete(t)] = &effects[..] else { panic!() };
-    assert_eq!(t.namespace, None);
+    let [Effect::DeleteMany { targets, .. }] = &effects[..] else { panic!() };
+    assert_eq!(targets[0].namespace, None);
 }
 
 #[test]

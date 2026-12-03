@@ -37,6 +37,8 @@ const FLASH_FOR: Duration = Duration::from_secs(5);
 /// Namespaces reachable with 1-9.
 const MAX_FAVORITES: usize = 9;
 const MAX_HISTORY: usize = 50;
+/// Objects a bulk confirmation names before "…and N more".
+const MAX_LISTED: usize = 5;
 /// Log lines asked for when a log view opens.
 const LOG_TAIL: i64 = 200;
 
@@ -136,7 +138,12 @@ pub enum Effect {
         kinds: Box<ExplainKinds>,
     },
     SwitchContext(String),
-    Delete(Box<ObjectRef>),
+    /// Deletes (or, with `force`, kills) every target; one summary comes
+    /// back as [`AppEvent::Done`].
+    DeleteMany {
+        targets: Vec<ObjectRef>,
+        force: bool,
+    },
     Scale(Box<ObjectRef>, i32),
     Restart(Box<ObjectRef>),
     /// These two take over the terminal: the TUI is suspended meanwhile.
@@ -403,7 +410,8 @@ impl App {
                 if let Some(t) = self.table_by_id(view) {
                     let filter = t.model.filter().map(|f| f.raw.clone());
                     let faults = t.model.faults_only();
-                    t.model = TableModel::new(columns);
+                    let mut old = std::mem::replace(&mut t.model, TableModel::new(columns));
+                    t.model.inherit_marks(&mut old);
                     t.model.set_filter(filter.as_deref().unwrap_or(""));
                     t.model.set_faults_only(faults);
                     self.dirty = true;
@@ -592,7 +600,12 @@ impl App {
             Action::Events => return self.events_for_selection(),
             Action::JumpToOwner => return self.jump_to_owner(),
             Action::Copy => return self.selected().map(|(_, r)| Effect::Copy(r.name.clone())).into_iter().collect(),
-            Action::Delete | Action::Edit | Action::ShellOrScale | Action::Restart => return self.write_action(action),
+            Action::Mark => model.into_iter().for_each(TableModel::toggle_mark),
+            Action::MarkRange => model.into_iter().for_each(TableModel::mark_range),
+            Action::ClearMarks => model.into_iter().for_each(TableModel::clear_marks),
+            Action::Delete | Action::Kill | Action::Edit | Action::ShellOrScale | Action::Restart => {
+                return self.write_action(action);
+            }
             _ => {}
         }
         Vec::new()
@@ -617,7 +630,9 @@ impl App {
             k.group == "apps" && ["deployments", "statefulsets", "replicasets"].contains(&k.plural.as_str())
         };
         match action {
-            Action::Delete => {
+            Action::Delete | Action::Kill => {
+                let force = action == Action::Kill;
+                let verb = if force { "Kill" } else { "Delete" };
                 if let TableMode::Containers { .. } = mode {
                     self.flash_info("a container can't be deleted on its own; delete its pod");
                     return Vec::new();
@@ -626,11 +641,37 @@ impl App {
                     self.flash_error(format!("{} can't be deleted", kind.plural));
                     return Vec::new();
                 }
-                let mut lines = vec![format!("Delete {}?", target.label())];
+                let marked = self.selected().map(|(t, _)| t.model.marked_rows()).unwrap_or_default();
+                let targets: Vec<ObjectRef> = if marked.is_empty() {
+                    vec![target]
+                } else {
+                    marked
+                        .iter()
+                        .map(|r| ObjectRef {
+                            kind: kind.clone(),
+                            namespace: (!r.namespace.is_empty()).then(|| r.namespace.clone()),
+                            name: r.name.clone(),
+                        })
+                        .collect()
+                };
+                let grace = if force { " (grace period 0)" } else { "" };
+                let mut lines = if let [one] = &targets[..] {
+                    vec![format!("{verb} {}?{grace}", one.label())]
+                } else {
+                    let mut lines = vec![format!("{verb} {} {}?{grace}", targets.len(), kind.plural)];
+                    lines.extend(targets.iter().take(MAX_LISTED).map(|t| match &t.namespace {
+                        Some(ns) => format!("{ns}/{}", t.name),
+                        None => t.name.clone(),
+                    }));
+                    if targets.len() > MAX_LISTED {
+                        lines.push(format!("…and {} more", targets.len() - MAX_LISTED));
+                    }
+                    lines
+                };
                 if kind.is("", "namespaces") {
                     lines.push("Everything in the namespace is deleted with it.".into());
                 }
-                self.confirm("Delete", lines, "Delete", Pending::Delete(target));
+                self.confirm(verb, lines, verb, Pending::DeleteMany { targets, force });
             }
             Action::Edit => return vec![Effect::Edit(Box::new(target))],
             Action::Restart => {
@@ -862,7 +903,13 @@ impl App {
 
     fn confirmed(&mut self, action: Pending) -> Vec<Effect> {
         match action {
-            Pending::Delete(target) => vec![Effect::Delete(Box::new(target))],
+            Pending::DeleteMany { targets, force } => {
+                if let Some(t) = self.top_table() {
+                    // What was asked for is done or failed; start clean.
+                    t.model.clear_marks();
+                }
+                vec![Effect::DeleteMany { targets, force }]
+            }
             Pending::Scale(target, n) => vec![Effect::Scale(Box::new(target), n)],
             Pending::Restart(target) => vec![Effect::Restart(Box::new(target))],
             Pending::Reveal { view } => {

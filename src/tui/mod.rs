@@ -22,12 +22,14 @@ use crossterm::event;
 use crossterm::terminal::{self, EnterAlternateScreen, LeaveAlternateScreen};
 use crossterm::{cursor, execute};
 use futures::future::BoxFuture;
+use futures::{FutureExt, StreamExt};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc::{self, UnboundedSender};
 use tokio::task::JoinHandle;
 
+use crate::app::views::ObjectRef;
 use crate::app::{App, AppEvent, Effect, TextKind, ViewId};
 use crate::cluster::{Cluster, cache};
 use crate::explain_gather::gather;
@@ -407,9 +409,19 @@ impl Executor {
                 // Tracked, so leaving the view or switching context stops it.
                 self.track(view, handle);
             }
-            Effect::Delete(target) => self.change(format!("deleted {}", target.label()), async move {
-                cluster.delete(&target.kind, target.namespace.as_deref(), &target.name).await
-            }),
+            Effect::DeleteMany { targets, force } => {
+                let tx = tx.clone();
+                tokio::spawn(async move {
+                    let res = tokio::time::timeout(REQUEST_TIMEOUT, delete_many(cluster, targets, force))
+                        .await
+                        .unwrap_or_else(|_| Err("timed out".into()));
+                    match &res {
+                        Ok(s) => tracing::info!("{s}"),
+                        Err(e) => tracing::warn!("{e}"),
+                    }
+                    let _ = tx.send(AppEvent::Done(res));
+                });
+            }
             Effect::Scale(target, n) => self.change(format!("scaled {} to {n}", target.label()), async move {
                 cluster.scale(&target.kind, target.namespace.as_deref().unwrap_or_default(), &target.name, n).await
             }),
@@ -487,10 +499,77 @@ impl Executor {
     }
 }
 
+/// Deletes (or kills) every target, up to 8 at a time, and summarizes:
+/// "deleted 3 pods", or "deleted 4 of 5 pods: <first error>" when some failed
+/// (an error, so it is flashed red).
+async fn delete_many(cluster: Arc<dyn Cluster>, targets: Vec<ObjectRef>, force: bool) -> Result<String, String> {
+    let total = targets.len();
+    let what = targets.first().map_or("objects", |t| t.kind.plural.as_str()).to_owned();
+    let single = (total == 1).then(|| targets[0].label());
+    let calls: Vec<BoxFuture<'static, Result<(), String>>> = targets
+        .into_iter()
+        .map(|t| {
+            let cluster = cluster.clone();
+            let call = async move {
+                cluster
+                    .delete(&t.kind, t.namespace.as_deref(), &t.name, force)
+                    .await
+                    .map_err(|e| format!("{}: {e}", t.name))
+            };
+            FutureExt::boxed(call)
+        })
+        .collect();
+    let results: Vec<Result<(), String>> = futures::stream::iter(calls).buffered(8).collect().await;
+    let ok = results.iter().filter(|r| r.is_ok()).count();
+    let first_error = results.into_iter().find_map(Result::err);
+    let verb = if force { "killed" } else { "deleted" };
+    match (first_error, single) {
+        (None, Some(one)) => Ok(format!("{verb} {one}")),
+        (None, None) => Ok(format!("{verb} {ok} {what}")),
+        (Some(e), Some(_)) => Err(e),
+        (Some(e), None) => Err(format!("{verb} {ok} of {total} {what}: {e}")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::cluster::fake::FakeCluster;
+
+    fn target(name: &str) -> ObjectRef {
+        let kind = crate::model::registry::Registry::builtin().lookup("po").unwrap().clone();
+        ObjectRef { kind, namespace: Some("shop".into()), name: name.into() }
+    }
+
+    #[tokio::test]
+    async fn bulk_delete_summarizes() {
+        let cluster = Arc::new(FakeCluster::new());
+        let targets: Vec<_> = ["a", "b", "c"].map(target).into();
+        assert_eq!(delete_many(cluster.clone(), targets.clone(), false).await, Ok("deleted 3 pods".into()));
+        assert_eq!(delete_many(cluster.clone(), targets.clone(), true).await, Ok("killed 3 pods".into()));
+        assert_eq!(delete_many(cluster.clone(), targets[..1].to_vec(), true).await, Ok("killed pod shop/a".into()));
+        let changes = cluster.changes.lock().unwrap().clone();
+        assert_eq!(changes.len(), 7);
+        assert_eq!(changes[0], "delete pods shop/a");
+        assert_eq!(changes[3], "kill pods shop/a");
+    }
+
+    #[tokio::test]
+    async fn bulk_delete_reports_the_first_error_and_counts_the_rest() {
+        let mut cluster = FakeCluster::new();
+        cluster.failing_deletes = vec!["p3".into()];
+        let cluster = Arc::new(cluster);
+        let targets: Vec<_> = ["p1", "p2", "p3", "p4", "p5"].map(target).into();
+        assert_eq!(
+            delete_many(cluster.clone(), targets.clone(), false).await,
+            Err("deleted 4 of 5 pods: p3: p3 is protected".into())
+        );
+        assert_eq!(cluster.changes.lock().unwrap().len(), 4);
+        assert_eq!(
+            delete_many(cluster.clone(), targets[2..3].to_vec(), false).await,
+            Err("p3: p3 is protected".into())
+        );
+    }
 
     #[tokio::test(start_paused = true)]
     async fn fetch_version_retries_until_the_server_answers() {

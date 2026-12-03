@@ -112,6 +112,15 @@ fn pod_table_with_selection() {
 }
 
 #[test]
+fn marked_rows_get_a_gutter_and_the_title_counts_them() {
+    let mut app = app("shop", false);
+    pods(&mut app, &[("shop", "web-1", 45), ("shop", "api-7f9c", 3 * 86400), ("shop", "db-0", 5 * 3600 + 120)]);
+    keys(&mut app, " ");
+    keys(&mut app, " ");
+    insta::assert_snapshot!(render(&mut app));
+}
+
+#[test]
 fn all_namespaces_adds_the_namespace_column() {
     let mut app = app("shop", false);
     keys(&mut app, ":po all\n");
@@ -377,10 +386,13 @@ fn readonly_hides_write_keys() {
     let mut app = app("shop", true);
     let screen = render_at(&mut app, 160, 6);
     let hints = screen.lines().last().unwrap();
-    assert!(hints.contains("<y> yaml") && !hints.contains("delete") && !hints.contains("edit"), "{hints}");
+    assert!(
+        hints.contains("<y> yaml") && !hints.contains("delete") && !hints.contains("kill") && !hints.contains("edit"),
+        "{hints}"
+    );
     let mut app = app_rw();
     let hints = render_at(&mut app, 160, 6).lines().last().unwrap().to_owned();
-    assert!(hints.contains("<^d> delete") && hints.contains("<s> shell"), "{hints}");
+    assert!(hints.contains("<^d> delete") && hints.contains("<^k> kill") && hints.contains("<s> shell"), "{hints}");
 }
 
 fn app_rw() -> App {

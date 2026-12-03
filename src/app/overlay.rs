@@ -10,7 +10,11 @@ pub enum Pending {
     Reveal {
         view: ViewId,
     },
-    Delete(ObjectRef),
+    /// `force` is a kill: grace period 0.
+    DeleteMany {
+        targets: Vec<ObjectRef>,
+        force: bool,
+    },
     Scale(ObjectRef, i32),
     Restart(ObjectRef),
 }

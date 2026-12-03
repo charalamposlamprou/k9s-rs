@@ -132,8 +132,15 @@ pub trait Cluster: Send + Sync + 'static {
     /// if the stream fails.
     fn logs(&self, target: &LogTarget, opts: LogOpts) -> BoxStream<'static, Result<String, String>>;
 
-    /// Deletes an object (dependents are deleted in the background).
-    async fn delete(&self, kind: &ResourceKind, namespace: Option<&str>, name: &str) -> Result<(), ClusterError>;
+    /// Deletes an object (dependents are deleted in the background). `force`
+    /// is a kill: a grace period of 0.
+    async fn delete(
+        &self,
+        kind: &ResourceKind,
+        namespace: Option<&str>,
+        name: &str,
+        force: bool,
+    ) -> Result<(), ClusterError>;
 
     /// Replaces an object with an edited copy; its resourceVersion makes a
     /// concurrent change fail instead of being overwritten.
