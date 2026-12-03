@@ -102,6 +102,8 @@ pub enum AppEvent {
     Done(Result<String, String>),
     /// Back from a shell or the editor.
     Resumed(Result<String, String>),
+    /// The clipboard command failed or stalled: the runtime tries OSC 52.
+    CopyFallback(String),
 }
 
 /// Work the app asks the runtime to do off the UI thread.
@@ -441,6 +443,7 @@ impl App {
             }
             AppEvent::ContextSwitched { info, contexts } => return self.context_switched(info, contexts),
             AppEvent::ContextFailed(e) => self.flash_error(format!("switching context: {e}")),
+            AppEvent::CopyFallback(_) => {}
             AppEvent::Done(res) | AppEvent::Resumed(res) => match res {
                 Ok(msg) if !msg.is_empty() => self.flash_info(msg),
                 Ok(_) => self.dirty = true,

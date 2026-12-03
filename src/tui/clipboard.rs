@@ -3,6 +3,7 @@
 
 use std::io::Write;
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -24,41 +25,59 @@ fn on_path(name: &str) -> bool {
     std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(name).is_file()))
 }
 
-/// The OSC 52 sequence that sets the terminal's clipboard.
-fn osc52(text: &str) -> String {
-    format!("\x1b]52;c;{}\x07", STANDARD.encode(text))
+/// The clipboard command installed here, with its arguments.
+pub fn installed_tool() -> Option<(&'static str, &'static [&'static str])> {
+    let available: Vec<&str> = TOOLS.iter().map(|(n, _)| *n).filter(|n| on_path(n)).collect();
+    let tool = pick_clipboard(&available)?;
+    TOOLS.iter().find(|(n, _)| *n == tool).copied()
 }
 
-fn pipe(tool: &str, args: &[&str], text: &str) -> Result<(), String> {
-    let mut child = Command::new(tool)
+/// The OSC 52 sequence that sets the terminal's clipboard; inside tmux it
+/// goes through DCS passthrough, with the escapes doubled.
+pub fn osc52(text: &str, tmux: bool) -> String {
+    let osc = format!("\x1b]52;c;{}\x07", STANDARD.encode(text));
+    if tmux { format!("\x1bPtmux;{}\x1b\\", osc.replace('\x1b', "\x1b\x1b")) } else { osc }
+}
+
+/// Runs `cmd` with `input` on stdin; kills it if it takes longer than
+/// `timeout`.
+pub fn run_with_timeout(cmd: &str, args: &[&str], input: &str, timeout: Duration) -> Result<(), String> {
+    let mut child = Command::new(cmd)
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .map_err(|e| format!("{tool}: {e}"))?;
-    let written = child.stdin.take().map(|mut s| s.write_all(text.as_bytes()));
-    let status = child.wait().map_err(|e| format!("{tool}: {e}"))?;
-    match (written, status.success()) {
-        (Some(Err(e)), _) => Err(format!("{tool}: {e}")),
-        (_, false) => Err(format!("{tool} failed")),
-        _ => Ok(()),
+        .map_err(|e| format!("{cmd}: {e}"))?;
+    // Written from a thread: a command that doesn't read can't block us.
+    let stdin = child.stdin.take();
+    let input = input.as_bytes().to_vec();
+    std::thread::spawn(move || {
+        if let Some(mut s) = stdin {
+            let _ = s.write_all(&input);
+        }
+    });
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait().map_err(|e| format!("{cmd}: {e}"))? {
+            Some(status) if status.success() => return Ok(()),
+            Some(_) => return Err(format!("{cmd} failed")),
+            None if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("{cmd} timed out"));
+            }
+            None => std::thread::sleep(Duration::from_millis(10)),
+        }
     }
 }
 
-/// Copies `text`; returns the method used: a command's name, or `osc52`
-/// (which the terminal may ignore).
-pub fn copy(text: &str) -> Result<&'static str, String> {
-    let available: Vec<&str> = TOOLS.iter().map(|(n, _)| *n).filter(|n| on_path(n)).collect();
-    if let Some(tool) = pick_clipboard(&available) {
-        let args = TOOLS.iter().find(|(n, _)| *n == tool).map_or(&[][..], |(_, a)| a);
-        if pipe(tool, args, text).is_ok() {
-            return Ok(tool);
-        }
-    }
+/// Writes the OSC 52 sequence to the terminal. Call it from the thread that
+/// draws, between frames.
+pub fn write_osc52(text: &str) -> Result<(), String> {
+    let tmux = std::env::var_os("TMUX").is_some_and(|v| !v.is_empty());
     let mut out = std::io::stdout();
-    out.write_all(osc52(text).as_bytes()).and_then(|()| out.flush()).map_err(|e| e.to_string())?;
-    Ok("osc52")
+    out.write_all(osc52(text, tmux).as_bytes()).and_then(|()| out.flush()).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -75,6 +94,26 @@ mod tests {
 
     #[test]
     fn osc52_is_base64_between_escape_and_bel() {
-        assert_eq!(osc52("hi"), "\x1b]52;c;aGk=\x07");
+        assert_eq!(osc52("hi", false), "\x1b]52;c;aGk=\x07");
+    }
+
+    #[test]
+    fn osc52_in_tmux_is_wrapped_with_doubled_escapes() {
+        assert_eq!(osc52("hi", true), "\x1bPtmux;\x1b\x1b]52;c;aGk=\x07\x1b\\");
+    }
+
+    #[test]
+    fn a_stalled_command_is_killed_at_the_timeout() {
+        let start = Instant::now();
+        let r = run_with_timeout("sleep", &["5"], "x", Duration::from_millis(200));
+        assert_eq!(r, Err("sleep timed out".into()));
+        assert!(start.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn a_command_that_finishes_is_ok_and_a_failing_one_is_not() {
+        assert_eq!(run_with_timeout("cat", &[], "hi", Duration::from_secs(2)), Ok(()));
+        assert!(run_with_timeout("false", &[], "", Duration::from_secs(2)).is_err());
+        assert!(run_with_timeout("no-such-clipboard", &[], "", Duration::from_secs(2)).is_err());
     }
 }

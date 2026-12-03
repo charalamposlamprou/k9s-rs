@@ -297,6 +297,14 @@ impl Executor {
                 self.cluster = cluster;
             }
         }
+        if let AppEvent::CopyFallback(text) = &event {
+            // On the loop thread, between frames.
+            let _ = self.tx.send(AppEvent::Done(match clipboard::write_osc52(text) {
+                Ok(()) => Ok(format!("sent {text} to the terminal clipboard")),
+                Err(e) => Err(format!("copy failed: {e}: {text}")),
+            }));
+            return Vec::new();
+        }
         let mut takeovers = Vec::new();
         for effect in app.update(event) {
             if effect.takes_terminal() {
@@ -408,13 +416,21 @@ impl Executor {
             Effect::Restart(target) => self.change(format!("restarting {}", target.label()), async move {
                 cluster.restart(&target.kind, target.namespace.as_deref().unwrap_or_default(), &target.name).await
             }),
-            Effect::Copy(text) => {
-                let _ = tx.send(AppEvent::Done(match clipboard::copy(&text) {
-                    Ok("osc52") => Ok(format!("copied {text} (via the terminal)")),
-                    Ok(_) => Ok(format!("copied {text}")),
-                    Err(e) => Err(format!("copy failed: {e}: {text}")),
-                }));
-            }
+            Effect::Copy(text) => match clipboard::installed_tool() {
+                // A stalled command must not freeze the UI: run it off the loop.
+                Some((cmd, args)) => {
+                    tokio::task::spawn_blocking(move || {
+                        let done = clipboard::run_with_timeout(cmd, args, &text, Duration::from_secs(2));
+                        let _ = tx.send(match done {
+                            Ok(()) => AppEvent::Done(Ok(format!("copied {text}"))),
+                            Err(_) => AppEvent::CopyFallback(text),
+                        });
+                    });
+                }
+                None => {
+                    let _ = tx.send(AppEvent::CopyFallback(text));
+                }
+            },
             Effect::Edit(_) | Effect::Shell(_) => unreachable!("run by the event loop"),
             Effect::SwitchContext(name) => {
                 let (connector, switched) = (self.connector.clone(), self.switched.clone());
