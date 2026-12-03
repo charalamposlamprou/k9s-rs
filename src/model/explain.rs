@@ -1,6 +1,6 @@
 //! Rule-based triage: what is wrong with an object, worst first.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use k8s_openapi::api::apps::v1::{DaemonSet, Deployment, ReplicaSet, StatefulSet};
 use k8s_openapi::api::batch::v1::{CronJob, Job};
@@ -49,8 +49,12 @@ const TERMINATING_SLACK: i64 = 60;
 pub fn explain(input: &ExplainInput) -> Vec<Finding> {
     let t = &input.target;
     let kind = t.types.as_ref().map_or("", |t| t.kind.as_str());
+    // (object uid or name, reason) pairs a specific finding already explains.
+    let mut consumed = Consumed::new();
     let mut out = match kind {
-        "Pod" => typed::<Pod>(t).map(|p| pod_findings(&p, &input.events, input.now, "")).unwrap_or_default(),
+        "Pod" => {
+            typed::<Pod>(t).map(|p| pod_findings(&p, &input.events, input.now, "", &mut consumed)).unwrap_or_default()
+        }
         "Deployment" => typed::<Deployment>(t).map(|d| deployment(&d, t)).unwrap_or_default(),
         "StatefulSet" => typed::<StatefulSet>(t).map(|s| statefulset(&s, t)).unwrap_or_default(),
         "ReplicaSet" => typed::<ReplicaSet>(t).map(|r| replicaset(&r, t)).unwrap_or_default(),
@@ -58,7 +62,7 @@ pub fn explain(input: &ExplainInput) -> Vec<Finding> {
         "Job" => typed::<Job>(t).map(|j| job(&j, t)).unwrap_or_default(),
         "CronJob" => typed::<CronJob>(t).map(|c| cronjob(&c, &input.children)).unwrap_or_default(),
         "PersistentVolumeClaim" => {
-            typed::<PersistentVolumeClaim>(t).map(|p| pvc(&p, t, &input.events)).unwrap_or_default()
+            typed::<PersistentVolumeClaim>(t).map(|p| pvc(&p, t, &input.events, &mut consumed)).unwrap_or_default()
         }
         "Node" => typed::<Node>(t).map(|n| node(&n, t)).unwrap_or_default(),
         _ => Vec::new(),
@@ -67,10 +71,10 @@ pub fn explain(input: &ExplainInput) -> Vec<Finding> {
     if kind != "Pod" && kind != "CronJob" {
         for p in &input.pods {
             let label = format!("{}: ", p.metadata.name.as_deref().unwrap_or("?"));
-            out.extend(pod_findings(p, &input.events, input.now, &label));
+            out.extend(pod_findings(p, &input.events, input.now, &label, &mut consumed));
         }
     }
-    out.extend(warning_events(&input.events, input.now));
+    out.extend(warning_events(&input.events, input.now, &consumed));
     if out.is_empty() {
         out.push(finding(Severity::Info, "No problems found", "", Evidence::None));
     }
@@ -78,6 +82,9 @@ pub fn explain(input: &ExplainInput) -> Vec<Finding> {
     out.sort_by_key(|f| f.severity);
     out
 }
+
+/// Event reasons that a specific finding already covers, per involved object.
+type Consumed = HashSet<(String, &'static str)>;
 
 fn typed<K: DeserializeOwned>(obj: &DynamicObject) -> Option<K> {
     serde_json::to_value(obj).ok().and_then(|v| serde_json::from_value(v).ok())
@@ -99,7 +106,7 @@ fn object_evidence(kind: &str, obj: &DynamicObject) -> Evidence {
 // --- pods ---------------------------------------------------------------
 
 /// `label` prefixes titles ("web-1: ") when the pod is not the explained object.
-fn pod_findings(pod: &Pod, events: &[Event], now: i64, label: &str) -> Vec<Finding> {
+fn pod_findings(pod: &Pod, events: &[Event], now: i64, label: &str, consumed: &mut Consumed) -> Vec<Finding> {
     let name = pod.metadata.name.clone().unwrap_or_default();
     let ns = pod.metadata.namespace.clone().unwrap_or_default();
     let this = Evidence::Object { kind: "pods".into(), namespace: pod.metadata.namespace.clone(), name: name.clone() };
@@ -111,10 +118,19 @@ fn pod_findings(pod: &Pod, events: &[Event], now: i64, label: &str) -> Vec<Findi
     };
     let status = pod.status.as_ref();
     let mut out = Vec::new();
+    let mut consume = |reasons: &[&'static str]| {
+        for r in reasons {
+            consumed.insert((name.clone(), *r));
+            if let Some(uid) = pod.metadata.uid.clone() {
+                consumed.insert((uid, *r));
+            }
+        }
+    };
 
     if let Some(s) = status
         && s.reason.as_deref() == Some("Evicted")
     {
+        consume(&["Evicted"]);
         out.push(finding(
             Severity::Error,
             format!("{label}evicted"),
@@ -127,6 +143,7 @@ fn pod_findings(pod: &Pod, events: &[Event], now: i64, label: &str) -> Vec<Findi
         .and_then(|cs| cs.iter().find(|c| c.type_ == "PodScheduled" && c.status == "False"))
         && c.reason.as_deref() == Some("Unschedulable")
     {
+        consume(&["FailedScheduling"]);
         let title = format!("{label}can't be scheduled");
         out.push(finding(Severity::Error, title, c.message.clone().unwrap_or_default(), this.clone()));
     }
@@ -141,6 +158,7 @@ fn pod_findings(pod: &Pod, events: &[Event], now: i64, label: &str) -> Vec<Findi
     let init: &[ContainerStatus] = status.and_then(|s| s.init_container_statuses.as_deref()).unwrap_or_default();
     for cs in init {
         if let Some((detail, previous)) = init_failure(cs) {
+            consume(&["BackOff", "Failed"]);
             let title = format!("{label}init container {} failing", cs.name);
             out.push(finding(Severity::Error, title, detail, container(&cs.name, previous)));
         }
@@ -148,21 +166,44 @@ fn pod_findings(pod: &Pod, events: &[Event], now: i64, label: &str) -> Vec<Findi
 
     let statuses: &[ContainerStatus] = status.and_then(|s| s.container_statuses.as_deref()).unwrap_or_default();
     for cs in statuses {
-        out.extend(container_finding(cs, label, &container));
+        if let Some(f) = container_finding(cs, label, &container) {
+            consume(&["BackOff", "Failed", "ErrImagePull"]);
+            out.push(f);
+        }
     }
 
-    // Running but not serving: the probe events say why.
-    if let Some(cs) = statuses.iter().find(|c| !c.ready && c.state.as_ref().is_some_and(|s| s.running.is_some())) {
-        let probe = events
+    // Probe failures come from `Unhealthy` events; only recent ones describe now.
+    let probe = |what: &str| {
+        events
             .iter()
             .filter(|e| about_pod(e, pod) && e.reason.as_deref() == Some("Unhealthy"))
-            .filter(|e| e.message.as_deref().is_some_and(|m| m.contains("Readiness probe")))
-            .max_by_key(|e| event_time(e));
-        let (title, detail) = match probe {
-            Some(e) => ("readiness probe failing", e.message.clone().unwrap_or_default()),
+            .filter(|e| event_time(e).is_some_and(|t| t >= now - EVENT_WINDOW))
+            .filter(|e| e.message.as_deref().is_some_and(|m| m.contains(what)))
+            .max_by_key(|e| event_time(e))
+    };
+    // Running but not serving.
+    if let Some(cs) = statuses.iter().find(|c| !c.ready && c.state.as_ref().is_some_and(|s| s.running.is_some())) {
+        let (title, detail) = match probe("Readiness probe") {
+            Some(e) => {
+                consume(&["Unhealthy"]);
+                ("readiness probe failing", e.message.clone().unwrap_or_default())
+            }
             None => ("not ready", String::new()),
         };
         out.push(finding(Severity::Warn, format!("{label}{title}"), detail, container(&cs.name, false)));
+    }
+    if let Some(e) = probe("Liveness probe") {
+        consume(&["Unhealthy"]);
+        // The message does not name the container; the event's fieldPath does.
+        let named =
+            e.involved_object.field_path.as_deref().and_then(|f| f.strip_prefix("spec.containers{")?.strip_suffix('}'));
+        let evidence = named.map_or_else(|| this.clone(), |c| container(c, false));
+        out.push(finding(
+            Severity::Warn,
+            format!("{label}liveness probe failing"),
+            e.message.clone().unwrap_or_default(),
+            evidence,
+        ));
     }
     out
 }
@@ -215,6 +256,21 @@ fn container_finding(cs: &ContainerStatus, label: &str, evidence: &dyn Fn(&str, 
             detail,
             evidence(name, previous),
         ));
+    }
+    if let Some(t) = current.filter(|t| t.exit_code != 0) {
+        let reason = t.reason.clone().filter(|r| !r.is_empty());
+        let title = match &reason {
+            Some(r) => format!("{label}{name}: failed ({r})"),
+            None => format!("{label}{name}: exited with code {}", t.exit_code),
+        };
+        let mut detail = format!("exit code {}", t.exit_code);
+        if let Some(r) = &reason {
+            detail.push_str(&format!(", reason {r}"));
+        }
+        if let Some(m) = t.message.as_deref().filter(|m| !m.is_empty()) {
+            detail.push_str(&format!(": {m}"));
+        }
+        return Some(finding(Severity::Error, title, detail, evidence(name, false)));
     }
     match waiting?.reason.as_deref()? {
         "CrashLoopBackOff" => {
@@ -354,7 +410,7 @@ fn cronjob(c: &CronJob, children: &[DynamicObject]) -> Vec<Finding> {
 
 // --- storage and nodes ----------------------------------------------------
 
-fn pvc(p: &PersistentVolumeClaim, t: &DynamicObject, events: &[Event]) -> Vec<Finding> {
+fn pvc(p: &PersistentVolumeClaim, t: &DynamicObject, events: &[Event], consumed: &mut Consumed) -> Vec<Finding> {
     let ev = object_evidence("persistentvolumeclaims", t);
     let phase = p.status.as_ref().and_then(|s| s.phase.as_deref());
     let mut out = Vec::new();
@@ -365,6 +421,10 @@ fn pvc(p: &PersistentVolumeClaim, t: &DynamicObject, events: &[Event]) -> Vec<Fi
                 .filter(|e| e.reason.as_deref() == Some("ProvisioningFailed"))
                 .max_by_key(|e| event_time(e));
             if let Some(e) = failed {
+                consumed.insert((t.metadata.name.clone().unwrap_or_default(), "ProvisioningFailed"));
+                if let Some(uid) = &t.metadata.uid {
+                    consumed.insert((uid.clone(), "ProvisioningFailed"));
+                }
                 out.push(finding(
                     Severity::Error,
                     "provisioning failed",
@@ -432,11 +492,18 @@ fn events_evidence(e: &Event) -> Evidence {
 }
 
 /// Recent Warning events, one finding per reason with the occurrences summed.
-fn warning_events(events: &[Event], now: i64) -> Vec<Finding> {
+fn warning_events(events: &[Event], now: i64, consumed: &Consumed) -> Vec<Finding> {
     let mut groups: HashMap<&str, (i64, &Event)> = HashMap::new();
     let mut counts: HashMap<&str, i64> = HashMap::new();
     let mut order = Vec::new();
-    for e in events.iter().filter(|e| e.type_.as_deref() == Some("Warning")) {
+    let explained = |e: &Event| {
+        let o = &e.involved_object;
+        let reason = e.reason.as_deref().unwrap_or("Warning");
+        consumed
+            .iter()
+            .any(|(key, r)| *r == reason && (o.uid.as_deref() == Some(key) || o.name.as_deref() == Some(key)))
+    };
+    for e in events.iter().filter(|e| e.type_.as_deref() == Some("Warning") && !explained(e)) {
         let Some(at) = event_time(e).filter(|t| *t >= now - EVENT_WINDOW) else { continue };
         let reason = e.reason.as_deref().unwrap_or("Warning");
         *counts.entry(reason).or_default() += i64::from(e.count.unwrap_or(1).max(1));

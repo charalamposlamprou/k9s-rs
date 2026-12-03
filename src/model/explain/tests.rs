@@ -515,3 +515,127 @@ fn configmap_without_events_is_healthy() {
     assert_eq!(f[0].title, "No problems found");
     assert_eq!(f[0].evidence, Evidence::None);
 }
+
+fn running_unready(name: &str) -> ExplainInput {
+    pod_target(
+        name,
+        json!({"phase": "Running", "conditions": [{"type": "Ready", "status": "False"}],
+            "containerStatuses": [{"name": "web", "ready": false, "restartCount": 0, "image": "x", "imageID": "",
+                "state": {"running": {"startedAt": ts(-500)}}}]}),
+    )
+}
+
+#[test]
+fn liveness_probe_failing_is_warn_on_the_named_container() {
+    let mut i = pod_target(
+        "web-1",
+        json!({"phase": "Running", "containerStatuses": [{"name": "web", "ready": true, "restartCount": 2,
+            "image": "x", "imageID": "", "state": {"running": {"startedAt": ts(-50)}}}]}),
+    );
+    let mut e = warning("Unhealthy", "Liveness probe failed: HTTP probe failed with statuscode: 500", Some(-30), None);
+    e["involvedObject"]["fieldPath"] = json!("spec.containers{web}");
+    i.events = vec![event(e)];
+    let f = explain(&i);
+    assert_eq!(f.len(), 1, "{f:?}");
+    assert_eq!(f[0].severity, Severity::Warn);
+    assert!(f[0].title.contains("liveness probe failing"));
+    assert!(f[0].detail.contains("statuscode: 500"));
+    assert_eq!(f[0].evidence, container_evidence("web-1", false));
+}
+
+#[test]
+fn liveness_failure_ranks_below_crash_loop() {
+    let mut i = crash("Error", 1);
+    i.events = vec![event(warning("Unhealthy", "Liveness probe failed: timeout", Some(-30), None))];
+    let f = explain(&i);
+    assert_eq!(f[0].severity, Severity::Error);
+    assert!(f[0].title.contains("crash loop"));
+    assert!(f.iter().any(|x| x.severity == Severity::Warn && x.title.contains("liveness probe failing")));
+}
+
+#[test]
+fn terminated_main_container_nonzero_exit() {
+    let i = pod_target(
+        "web-1",
+        json!({"phase": "Failed", "containerStatuses": [{"name": "web", "ready": false, "restartCount": 0,
+            "image": "x", "imageID": "",
+            "state": {"terminated": {"exitCode": 1, "reason": "Error", "message": "bad input"}}}]}),
+    );
+    let f = first(&i);
+    assert_eq!(f.severity, Severity::Error);
+    assert!(f.title.contains("web") && f.title.contains("failed (Error)"), "{}", f.title);
+    assert!(f.detail.contains("exit code 1") && f.detail.contains("bad input"), "{}", f.detail);
+    assert_eq!(f.evidence, container_evidence("web-1", false));
+}
+
+#[test]
+fn terminated_container_without_reason_reports_exit_code() {
+    let i = pod_target(
+        "web-1",
+        json!({"phase": "Failed", "containerStatuses": [{"name": "web", "ready": false, "restartCount": 0,
+            "image": "x", "imageID": "", "state": {"terminated": {"exitCode": 3}}}]}),
+    );
+    assert!(first(&i).title.contains("exited with code 3"));
+}
+
+#[test]
+fn job_pod_failed_before_job_condition() {
+    let mut i = input(job("etl", -100, false));
+    i.pods = vec![pod(pod_json(
+        "etl-abc",
+        json!({"phase": "Failed", "containerStatuses": [{"name": "web", "ready": false, "restartCount": 0,
+            "image": "x", "imageID": "",
+            "state": {"terminated": {"exitCode": 1, "reason": "Error", "message": "boom"}}}]}),
+    ))];
+    let f = first(&i);
+    assert_eq!(f.severity, Severity::Error);
+    assert!(f.title.contains("etl-abc"), "{}", f.title);
+    assert_eq!(f.evidence, container_evidence("etl-abc", false));
+}
+
+#[test]
+fn crash_loop_suppresses_backoff_events() {
+    let mut i = crash("Error", 1);
+    i.events = vec![
+        event(warning("BackOff", "Back-off restarting failed container", Some(-30), Some(8))),
+        event(warning("FailedMount", "mount failed", Some(-30), None)),
+    ];
+    let f = explain(&i);
+    assert!(f[0].title.contains("crash loop"));
+    assert!(!f.iter().any(|x| x.title.starts_with("BackOff")), "{f:?}");
+    assert!(f.iter().any(|x| x.title == "FailedMount ×1"), "unrelated events stay");
+}
+
+#[test]
+fn scheduling_and_readiness_events_are_not_repeated() {
+    let mut i = pod_target(
+        "web-1",
+        json!({"phase": "Pending", "conditions": [{"type": "PodScheduled", "status": "False",
+            "reason": "Unschedulable", "message": "no nodes"}]}),
+    );
+    i.events = vec![event(warning("FailedScheduling", "no nodes", Some(-30), None))];
+    assert_eq!(explain(&i).len(), 1);
+
+    let mut i = running_unready("web-1");
+    i.events = vec![event(warning("Unhealthy", "Readiness probe failed: 503", Some(-30), None))];
+    assert_eq!(explain(&i).len(), 1);
+}
+
+#[test]
+fn provisioning_failed_event_not_repeated_for_pvc() {
+    let mut i = input(pvc(Some("fast")));
+    let mut e = warning("ProvisioningFailed", "nope", Some(-60), None);
+    e["involvedObject"] =
+        json!({"kind": "PersistentVolumeClaim", "name": "data", "namespace": "shop", "uid": "uid-data"});
+    i.events = vec![event(e)];
+    assert_eq!(explain(&i).len(), 1);
+}
+
+#[test]
+fn old_probe_event_is_ignored_for_readiness() {
+    let mut i = running_unready("web-1");
+    i.events = vec![event(warning("Unhealthy", "Readiness probe failed: 503", Some(-7200), None))];
+    let f = first(&i);
+    assert!(f.title.contains("not ready") && !f.title.contains("probe"), "{}", f.title);
+    assert_eq!(f.detail, "");
+}
