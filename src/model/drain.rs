@@ -1,0 +1,108 @@
+//! Which pods a drain evicts, and what it leaves alone.
+
+use k8s_openapi::api::core::v1::Pod;
+
+/// What draining a node does.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DrainPlan {
+    /// (namespace, name) of every pod to evict.
+    pub evict: Vec<(String, String)>,
+    /// Skipped: managed by a DaemonSet, which would put them right back.
+    pub daemonset: usize,
+    /// Skipped: static (mirror) pods, which the kubelet owns.
+    pub mirror: usize,
+    /// Among `evict`: pods with an emptyDir volume, whose data is lost.
+    pub emptydir: usize,
+    /// Among `evict`: pods with no controller, which nothing recreates.
+    pub unmanaged: usize,
+}
+
+const MIRROR: &str = "kubernetes.io/config.mirror";
+
+/// Plans the drain of a node from the pods running on it. Finished pods
+/// (Succeeded, Failed) are neither evicted nor counted.
+pub fn drain_plan(pods: &[Pod]) -> DrainPlan {
+    let mut plan = DrainPlan::default();
+    for pod in pods {
+        let phase = pod.status.as_ref().and_then(|s| s.phase.as_deref());
+        if matches!(phase, Some("Succeeded" | "Failed")) {
+            continue;
+        }
+        let owners = pod.metadata.owner_references.as_deref().unwrap_or_default();
+        if owners.iter().any(|o| o.kind == "DaemonSet") {
+            plan.daemonset += 1;
+            continue;
+        }
+        if pod.metadata.annotations.as_ref().is_some_and(|a| a.contains_key(MIRROR)) {
+            plan.mirror += 1;
+            continue;
+        }
+        let emptydir = pod.spec.as_ref().is_some_and(|s| s.volumes.iter().flatten().any(|v| v.empty_dir.is_some()));
+        plan.emptydir += usize::from(emptydir);
+        plan.unmanaged += usize::from(!owners.iter().any(|o| o.controller == Some(true)));
+        plan.evict
+            .push((pod.metadata.namespace.clone().unwrap_or_default(), pod.metadata.name.clone().unwrap_or_default()));
+    }
+    plan
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn pod(v: serde_json::Value) -> Pod {
+        let mut base = json!({"apiVersion": "v1", "kind": "Pod", "metadata": {"name": "p", "namespace": "shop"}});
+        for (k, val) in v.as_object().unwrap() {
+            if k == "metadata" {
+                for (mk, mv) in val.as_object().unwrap() {
+                    base["metadata"][mk] = mv.clone();
+                }
+            } else {
+                base[k] = val.clone();
+            }
+        }
+        serde_json::from_value(base).unwrap()
+    }
+
+    fn owned(kind: &str, controller: bool) -> serde_json::Value {
+        json!({"metadata": {"ownerReferences": [{"apiVersion": "apps/v1", "kind": kind, "name": "o", "uid": "u", "controller": controller}]}})
+    }
+
+    #[test]
+    fn evicts_ordinary_pods() {
+        let plan = drain_plan(&[pod(owned("ReplicaSet", true))]);
+        assert_eq!(plan, DrainPlan { evict: vec![("shop".into(), "p".into())], ..DrainPlan::default() });
+    }
+
+    #[test]
+    fn skips_daemonset_mirror_and_finished_pods() {
+        let ds = pod(owned("DaemonSet", true));
+        let mirror = pod(json!({"metadata": {"annotations": {"kubernetes.io/config.mirror": "abc"}}}));
+        let done = pod(json!({"status": {"phase": "Succeeded"}}));
+        let failed = pod(json!({"status": {"phase": "Failed"}}));
+        let plan = drain_plan(&[ds.clone(), ds, mirror, done, failed]);
+        assert_eq!(plan, DrainPlan { daemonset: 2, mirror: 1, ..DrainPlan::default() });
+    }
+
+    #[test]
+    fn counts_emptydir_and_unmanaged_pods_among_those_evicted() {
+        let scratch = pod(
+            json!({"spec": {"containers": [], "volumes": [{"name": "v", "emptyDir": {}}]}, "metadata": owned("ReplicaSet", true)["metadata"]}),
+        );
+        let bare = pod(json!({}));
+        let non_controller = pod(owned("Foo", false));
+        let secret_vol = pod(
+            json!({"spec": {"containers": [], "volumes": [{"name": "v", "secret": {"secretName": "s"}}]}, "metadata": owned("ReplicaSet", true)["metadata"]}),
+        );
+        let plan = drain_plan(&[scratch, bare, non_controller, secret_vol]);
+        assert_eq!((plan.evict.len(), plan.emptydir, plan.unmanaged), (4, 1, 2));
+    }
+
+    #[test]
+    fn a_node_of_only_daemonset_pods_evicts_nothing() {
+        let plan = drain_plan(&[pod(owned("DaemonSet", true))]);
+        assert!(plan.evict.is_empty());
+        assert_eq!(plan.daemonset, 1);
+    }
+}

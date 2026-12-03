@@ -639,3 +639,13 @@ fn help_describes_the_command_arguments_and_the_dash_key() {
     }
     assert_eq!(help.iter().find(|(k, _)| *k == "-").expect("-").1, "the view you were on before");
 }
+
+#[test]
+fn nodes_offer_cordon_and_drain_unless_read_only() {
+    for (readonly, shown) in [(false, true), (true, false)] {
+        let mut app = app("shop", readonly);
+        keys(&mut app, ":no\n");
+        let hints = render_at(&mut app, 200, 6).lines().last().unwrap().to_owned();
+        assert_eq!(hints.contains("<u> cordon") && hints.contains("<r> drain"), shown, "{hints}");
+    }
+}

@@ -31,6 +31,9 @@ pub enum ClusterError {
     ReadOnly,
     #[error("{}", error_chain(.0))]
     Kube(#[from] ::kube::Error),
+    /// An eviction a disruption budget refuses for now (HTTP 429).
+    #[error("{0}")]
+    Blocked(String),
     #[error("{0}")]
     Other(String),
 }
@@ -151,6 +154,14 @@ pub trait Cluster: Send + Sync + 'static {
 
     /// Rolls a workload's pods, as `kubectl rollout restart` does.
     async fn restart(&self, kind: &ResourceKind, namespace: &str, name: &str) -> Result<(), ClusterError>;
+
+    /// Marks a node unschedulable (`on`) or schedulable again.
+    async fn cordon(&self, node: &str, on: bool) -> Result<(), ClusterError>;
+
+    /// Evicts a pod through the eviction API, which honors disruption
+    /// budgets; a refusal for now is [`ClusterError::Blocked`]. A pod that is
+    /// already gone counts as evicted.
+    async fn evict(&self, namespace: &str, pod: &str) -> Result<(), ClusterError>;
 
     /// An interactive shell in a container, with a terminal of `size`
     /// (columns, rows).

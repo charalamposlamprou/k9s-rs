@@ -274,6 +274,9 @@ fn hints_for(app: &App) -> Vec<Hint> {
                         } else if t.kind.group == "apps" && t.kind.plural != "daemonsets" {
                             hints.push(hp("s", "scale", LOW));
                         }
+                        if t.kind.is("", "nodes") {
+                            hints.extend([hp("u", "cordon", MEDIUM), hp("r", "drain", MEDIUM)]);
+                        }
                         if t.kind.group == "apps" && t.kind.plural != "replicasets" {
                             hints.push(hp("r", "restart", LOW));
                         }
@@ -349,7 +352,8 @@ pub fn help_for(app: &App) -> Vec<(&'static str, &'static str)> {
                 ("^d", "delete the marked rows, or the selected one (asks first)"),
                 ("^k", "kill: delete with grace period 0 (asks first)"),
                 ("s", "shell in a pod or container; scale a deployment, statefulset, replicaset"),
-                ("r", "restart a deployment, statefulset, daemonset (asks first)"),
+                ("r", "restart a deployment, statefulset, daemonset; drain a node (asks first)"),
+                ("u", "cordon or uncordon a node (asks first)"),
             ]),
             Some(View::Text(_)) => keys.push(("e", "edit")),
             _ => {}

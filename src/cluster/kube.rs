@@ -7,9 +7,9 @@ use anyhow::{Context as _, Result, anyhow, bail};
 use async_trait::async_trait;
 use futures::stream::{self, BoxStream};
 use futures::{AsyncBufReadExt, StreamExt, TryStreamExt, future};
-use k8s_openapi::api::core::v1::{Event, Pod};
+use k8s_openapi::api::core::v1::{Event, Node, Pod};
 use kube::api::{
-    AttachParams, AttachedProcess, DeleteParams, ListParams, LogParams, Patch, PatchParams, PostParams,
+    AttachParams, AttachedProcess, DeleteParams, EvictParams, ListParams, LogParams, Patch, PatchParams, PostParams,
     PropagationPolicy, TerminalSize,
 };
 use kube::config::{Config, KubeConfigOptions, Kubeconfig};
@@ -320,6 +320,27 @@ impl Cluster for KubeCluster {
         });
         self.dynamic_api(kind, Some(namespace)).patch(name, &PatchParams::default(), &Patch::Merge(&patch)).await?;
         Ok(())
+    }
+
+    async fn cordon(&self, node: &str, on: bool) -> Result<(), ClusterError> {
+        self.writable()?;
+        let api: Api<Node> = Api::all(self.client.clone());
+        let patch = serde_json::json!({ "spec": { "unschedulable": on } });
+        api.patch(node, &PatchParams::default(), &Patch::Merge(&patch)).await?;
+        Ok(())
+    }
+
+    async fn evict(&self, namespace: &str, pod: &str) -> Result<(), ClusterError> {
+        self.writable()?;
+        let api: Api<Pod> = Api::namespaced(self.client.clone(), namespace);
+        match api.evict(pod, &EvictParams::default()).await {
+            Ok(_) => Ok(()),
+            Err(::kube::Error::Api(status)) if status.code == 429 => {
+                Err(ClusterError::Blocked(format!("{namespace}/{pod}: {}", status.message)))
+            }
+            Err(::kube::Error::Api(status)) if status.code == 404 => Ok(()),
+            Err(e) => Err(e.into()),
+        }
     }
 
     async fn shell(&self, target: &LogTarget, size: (u16, u16)) -> Result<AttachedProcess, ClusterError> {
@@ -661,6 +682,8 @@ users:
         assert!(matches!(c.delete(&cm, Some("shop"), "x", true).await, Err(ClusterError::ReadOnly)));
         assert!(matches!(c.scale(&cm, "shop", "x", 1).await, Err(ClusterError::ReadOnly)));
         assert!(matches!(c.restart(&cm, "shop", "x").await, Err(ClusterError::ReadOnly)));
+        assert!(matches!(c.cordon("n1", true).await, Err(ClusterError::ReadOnly)));
+        assert!(matches!(c.evict("shop", "x").await, Err(ClusterError::ReadOnly)));
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

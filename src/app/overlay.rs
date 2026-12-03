@@ -2,6 +2,7 @@
 
 use super::ViewId;
 use super::views::ObjectRef;
+use crate::model::drain::DrainPlan;
 
 /// What happens when a confirmation is accepted.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -14,6 +15,14 @@ pub enum Pending {
     DeleteMany {
         targets: Vec<ObjectRef>,
         force: bool,
+    },
+    Cordon {
+        node: String,
+        on: bool,
+    },
+    Drain {
+        node: String,
+        plan: DrainPlan,
     },
     Scale(ObjectRef, i32),
     Restart(ObjectRef),

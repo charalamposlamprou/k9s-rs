@@ -31,14 +31,16 @@ use tokio::task::JoinHandle;
 
 use crate::app::views::ObjectRef;
 use crate::app::{App, AppEvent, Effect, TextKind, ViewId};
-use crate::cluster::{Cluster, cache};
+use crate::cluster::{Cluster, ClusterError, cache};
 use crate::explain_gather::gather;
 use crate::model::age;
 use crate::model::columns::ColumnSet;
+use crate::model::drain::{DrainPlan, drain_plan};
 use crate::model::explain::explain;
 use crate::model::registry::ResourceKind;
 use crate::render;
 use crate::{feed, ui};
+use k8s_openapi::api::core::v1::Pod;
 
 const TICK: Duration = Duration::from_secs(1);
 /// How often an unreachable server is asked for its version again.
@@ -428,6 +430,28 @@ impl Executor {
             Effect::Restart(target) => self.change(format!("restarting {}", target.label()), async move {
                 cluster.restart(&target.kind, target.namespace.as_deref().unwrap_or_default(), &target.name).await
             }),
+            Effect::Cordon { node, on } => {
+                let done = format!("{} {node}", if on { "cordoned" } else { "uncordoned" });
+                self.change(done, async move { cluster.cordon(&node, on).await })
+            }
+            Effect::PlanDrain { node, pods_kind } => {
+                tokio::spawn(async move {
+                    let plan = tokio::time::timeout(REQUEST_TIMEOUT, plan_drain(&*cluster, &pods_kind, &node))
+                        .await
+                        .unwrap_or_else(|_| Err("timed out".into()));
+                    let _ = tx.send(AppEvent::DrainPlanned { node, plan });
+                });
+            }
+            Effect::Drain { node, plan } => {
+                tokio::spawn(async move {
+                    let res = drain_node(cluster, &node, plan, DRAIN_GIVE_UP, DRAIN_RETRY).await;
+                    match &res {
+                        Ok(s) => tracing::info!("{s}"),
+                        Err(e) => tracing::warn!("{e}"),
+                    }
+                    let _ = tx.send(AppEvent::Done(res));
+                });
+            }
             Effect::Copy(text) => match clipboard::installed_tool() {
                 // A stalled command must not freeze the UI: run it off the loop.
                 Some((cmd, args)) => {
@@ -496,6 +520,71 @@ impl Executor {
         if let Some(h) = self.version.take() {
             h.abort();
         }
+    }
+}
+
+/// Evictions refused by a disruption budget are retried this often...
+const DRAIN_RETRY: Duration = Duration::from_secs(2);
+/// ...until this long after the drain started.
+const DRAIN_GIVE_UP: Duration = Duration::from_secs(60);
+/// Evictions in flight at once.
+const DRAIN_PARALLEL: usize = 5;
+
+/// The pods on `node` and what draining it does to them.
+async fn plan_drain(cluster: &dyn Cluster, pods_kind: &ResourceKind, node: &str) -> Result<DrainPlan, String> {
+    let objects =
+        cluster.list(pods_kind, None, None, Some(&format!("spec.nodeName={node}"))).await.map_err(|e| e.to_string())?;
+    let pods: Vec<Pod> = objects
+        .iter()
+        .filter_map(|o| serde_json::to_value(o).ok().and_then(|v| serde_json::from_value(v).ok()))
+        .collect();
+    Ok(drain_plan(&pods))
+}
+
+/// Cordons `node`, then evicts the planned pods, `DRAIN_PARALLEL` at a
+/// time. An eviction a disruption budget refuses is retried every `retry`
+/// until `give_up` after the start. Cordoning failing is an error; so is any
+/// other failed eviction.
+async fn drain_node(
+    cluster: Arc<dyn Cluster>,
+    node: &str,
+    plan: DrainPlan,
+    give_up: Duration,
+    retry: Duration,
+) -> Result<String, String> {
+    cluster.cordon(node, true).await.map_err(|e| format!("cordoning {node}: {e}"))?;
+    let deadline = tokio::time::Instant::now() + give_up;
+    let calls: Vec<BoxFuture<'static, Result<bool, String>>> = plan
+        .evict
+        .into_iter()
+        .map(|(ns, name)| {
+            let cluster = cluster.clone();
+            let call = async move {
+                loop {
+                    match cluster.evict(&ns, &name).await {
+                        Ok(()) => return Ok(true),
+                        Err(ClusterError::Blocked(_)) if tokio::time::Instant::now() + retry <= deadline => {
+                            tokio::time::sleep(retry).await;
+                        }
+                        Err(ClusterError::Blocked(_)) => return Ok(false),
+                        Err(e) => return Err(format!("{ns}/{name}: {e}")),
+                    }
+                }
+            };
+            FutureExt::boxed(call)
+        })
+        .collect();
+    let results: Vec<Result<bool, String>> = futures::stream::iter(calls).buffered(DRAIN_PARALLEL).collect().await;
+    let evicted = results.iter().filter(|r| matches!(r, Ok(true))).count();
+    let blocked = results.iter().filter(|r| matches!(r, Ok(false))).count();
+    let failed = results.iter().filter(|r| r.is_err()).count();
+    let mut msg = format!("drained {node}: evicted {evicted}");
+    if blocked > 0 {
+        msg.push_str(&format!(", {blocked} still blocked by a disruption budget"));
+    }
+    match results.into_iter().find_map(Result::err) {
+        Some(first) => Err(format!("{msg}, {failed} failed: {first}")),
+        None => Ok(msg),
     }
 }
 
@@ -569,6 +658,62 @@ mod tests {
             delete_many(cluster.clone(), targets[2..3].to_vec(), false).await,
             Err("p3: p3 is protected".into())
         );
+    }
+
+    fn plan(pods: &[&str]) -> DrainPlan {
+        DrainPlan { evict: pods.iter().map(|p| ("shop".to_owned(), (*p).to_owned())).collect(), ..DrainPlan::default() }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn drain_cordons_evicts_and_gives_up_on_a_blocked_pod_after_the_deadline() {
+        let cluster = FakeCluster::new();
+        cluster.evict_blocked.lock().unwrap().insert("shop/stuck".into(), usize::MAX);
+        cluster.evict_blocked.lock().unwrap().insert("shop/slow".into(), 2);
+        let cluster = Arc::new(cluster);
+        let start = tokio::time::Instant::now();
+        let res = drain_node(cluster.clone(), "n1", plan(&["a", "slow", "stuck"]), DRAIN_GIVE_UP, DRAIN_RETRY).await;
+        assert_eq!(res, Ok("drained n1: evicted 2, 1 still blocked by a disruption budget".into()));
+        assert_eq!(start.elapsed(), Duration::from_secs(60));
+        let changes = cluster.changes.lock().unwrap().clone();
+        assert_eq!(changes[0], "cordon nodes n1 on");
+        assert!(changes.contains(&"evict pods shop/a".to_owned()));
+        assert!(changes.contains(&"evict pods shop/slow".to_owned()), "retried until it went through");
+        assert!(!changes.iter().any(|c| c.contains("stuck")));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn drain_of_a_node_with_nothing_to_evict_only_cordons() {
+        let cluster = Arc::new(FakeCluster::new());
+        let res =
+            drain_node(cluster.clone(), "n1", DrainPlan { daemonset: 3, ..plan(&[]) }, DRAIN_GIVE_UP, DRAIN_RETRY)
+                .await;
+        assert_eq!(res, Ok("drained n1: evicted 0".into()));
+        assert_eq!(*cluster.changes.lock().unwrap(), ["cordon nodes n1 on"]);
+    }
+
+    #[tokio::test]
+    async fn plan_drain_lists_the_pods_on_the_node() {
+        let cluster = FakeCluster::new();
+        let pod = |name: &str, node: &str| {
+            serde_json::from_value(serde_json::json!({
+                "apiVersion": "v1", "kind": "Pod",
+                "metadata": {"name": name, "namespace": "shop"},
+                "spec": {"nodeName": node, "containers": []}
+            }))
+            .unwrap()
+        };
+        cluster.insert("pods", pod("here", "n1"));
+        cluster.insert("pods", pod("elsewhere", "n2"));
+        let kind = crate::model::registry::Registry::builtin().lookup("po").unwrap().clone();
+        let plan = plan_drain(&cluster, &kind, "n1").await.unwrap();
+        assert_eq!(plan.evict, [("shop".to_owned(), "here".to_owned())]);
+    }
+
+    #[tokio::test]
+    async fn drain_reports_a_failed_cordon() {
+        let cluster = Arc::new(crate::cluster::disconnected::Disconnected::new(Vec::new()));
+        let res = drain_node(cluster, "n1", plan(&["a"]), DRAIN_GIVE_UP, DRAIN_RETRY).await;
+        assert_eq!(res, Err("cordoning n1: no context selected".into()));
     }
 
     #[tokio::test(start_paused = true)]

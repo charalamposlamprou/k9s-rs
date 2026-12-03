@@ -2,6 +2,7 @@
 
 pub mod age;
 pub mod columns;
+pub mod drain;
 pub mod explain;
 pub mod filter;
 pub mod jsonpath;

@@ -1756,3 +1756,137 @@ fn an_invalid_label_selector_shows_the_error_and_esc_drops_it() {
     assert!(top_table(&app).label_filter.is_none());
     assert_eq!(top_table(&app).health, WatchHealth::Live);
 }
+
+fn node_row(name: &str, status: &str) -> RowRef {
+    let mut app = App::new(FakeCluster::info(), "default".into(), false);
+    app.start();
+    type_str(&mut app, ":no\n");
+    let col = top_table(&app).model.column("STATUS").expect("a STATUS column");
+    let mut cells = vec![String::new(); top_table(&app).model.columns.columns.len()];
+    cells[col] = status.into();
+    row_with(name, "", |r| r.cells = cells.into())
+}
+
+fn nodes_app(status: &str) -> App {
+    let mut app = app();
+    type_str(&mut app, ":no\n");
+    set_rows(&mut app, vec![node_row("n1", status)]);
+    app
+}
+
+#[test]
+fn u_cordons_a_schedulable_node_after_confirming() {
+    let mut app = nodes_app("Ready");
+    assert!(type_str(&mut app, "u").is_empty());
+    let Some(Overlay::Confirm(c)) = &app.overlay else { panic!("{:?}", app.overlay) };
+    assert_eq!(c.lines[0], "Cordon node n1?");
+    let effects = confirm_yes(&mut app);
+    let [Effect::Cordon { node, on: true }] = &effects[..] else { panic!("{effects:?}") };
+    assert_eq!(node, "n1");
+}
+
+#[test]
+fn u_uncordons_a_cordoned_node() {
+    let mut app = nodes_app("Ready,SchedulingDisabled");
+    type_str(&mut app, "u");
+    let Some(Overlay::Confirm(c)) = &app.overlay else { panic!() };
+    assert_eq!(c.lines[0], "Uncordon node n1?");
+    let effects = confirm_yes(&mut app);
+    assert!(matches!(&effects[..], [Effect::Cordon { on: false, .. }]));
+}
+
+#[test]
+fn u_is_for_nodes_and_never_in_read_only_mode() {
+    let mut app = app();
+    set_rows(&mut app, vec![row_with("web-1", "default", |_| {})]);
+    assert!(type_str(&mut app, "u").is_empty());
+    assert!(app.overlay.is_none());
+    let mut ro = App::new(FakeCluster::info(), "default".into(), true);
+    ro.start();
+    type_str(&mut ro, ":no\n");
+    set_rows(&mut ro, vec![node_row("n1", "Ready")]);
+    type_str(&mut ro, "ur");
+    assert!(ro.overlay.is_none());
+    assert_eq!(ro.flash.as_ref().unwrap().text, "read-only mode: changes are disabled");
+}
+
+#[test]
+fn r_on_a_node_plans_a_drain_and_the_confirmation_lists_the_plan() {
+    let mut app = nodes_app("Ready");
+    let effects = type_str(&mut app, "r");
+    assert!(app.overlay.is_none(), "the plan comes first");
+    let [Effect::PlanDrain { node, pods_kind }] = &effects[..] else { panic!("{effects:?}") };
+    assert_eq!((node.as_str(), pods_kind.plural.as_str()), ("n1", "pods"));
+    let plan = DrainPlan {
+        evict: vec![("shop".into(), "a".into()), ("shop".into(), "b".into())],
+        daemonset: 3,
+        mirror: 1,
+        emptydir: 1,
+        unmanaged: 2,
+    };
+    app.update(AppEvent::DrainPlanned { node: "n1".into(), plan: Ok(plan.clone()) });
+    let Some(Overlay::Confirm(c)) = &app.overlay else { panic!("{:?}", app.overlay) };
+    assert_eq!(c.title, "Drain");
+    assert_eq!(
+        c.lines,
+        [
+            "Drain node n1?",
+            "cordon it, then evict 2 pods",
+            "skips 3 DaemonSet pods and 1 static pods",
+            "1 pods use emptyDir: their data is lost",
+            "2 pods have no controller: they won't come back",
+        ]
+    );
+    let effects = confirm_yes(&mut app);
+    let [Effect::Drain { node, plan: p }] = &effects[..] else { panic!("{effects:?}") };
+    assert_eq!((node.as_str(), p), ("n1", &plan));
+}
+
+#[test]
+fn a_drain_with_nothing_to_evict_still_says_so() {
+    let mut app = nodes_app("Ready");
+    let plan = DrainPlan { daemonset: 2, ..DrainPlan::default() };
+    app.update(AppEvent::DrainPlanned { node: "n1".into(), plan: Ok(plan) });
+    let Some(Overlay::Confirm(c)) = &app.overlay else { panic!() };
+    assert_eq!(c.lines, ["Drain node n1?", "cordon it, then evict 0 pods", "skips 2 DaemonSet pods and 0 static pods"]);
+}
+
+#[test]
+fn a_failed_drain_plan_is_flashed() {
+    let mut app = nodes_app("Ready");
+    app.update(AppEvent::DrainPlanned { node: "n1".into(), plan: Err("boom".into()) });
+    assert!(app.overlay.is_none());
+    assert_eq!(app.flash.as_ref().unwrap().text, "boom");
+}
+
+#[test]
+fn r_still_restarts_deployments() {
+    let mut app = app();
+    type_str(&mut app, ":deploy shop\n");
+    set_rows(&mut app, vec![row_with("web", "shop", |_| {})]);
+    type_str(&mut app, "r");
+    let Some(Overlay::Confirm(c)) = &app.overlay else { panic!() };
+    assert_eq!(c.lines[0], "Restart deployment shop/web?");
+}
+
+#[test]
+fn a_label_filter_change_starts_with_no_marks() {
+    let mut app = app();
+    set_rows(&mut app, pod_rows(3));
+    space(&mut app);
+    assert_eq!(top_table(&app).model.marked_count(), 1);
+    type_str(&mut app, "/-l app=web\n");
+    assert_eq!(top_table(&app).model.marked_count(), 0);
+}
+
+#[test]
+fn marks_only_work_on_resource_tables() {
+    let mut app = app();
+    type_str(&mut app, ":ctx\n");
+    set_rows(&mut app, rows(&["a", "b"]));
+    assert_eq!(top_table(&app).mode, TableMode::Contexts);
+    space(&mut app);
+    app.update(AppEvent::Input(Event::Key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL))));
+    assert_eq!(top_table(&app).model.marked_count(), 0);
+    assert_eq!(top_table(&app).model.cursor(), 0, "space doesn't move the cursor either");
+}

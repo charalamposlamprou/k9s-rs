@@ -41,7 +41,10 @@ pub enum Action {
     Edit,
     /// Shell into a pod or container, or scale a workload.
     ShellOrScale,
+    /// Restart a workload, or drain a node.
     Restart,
+    /// Cordon or uncordon a node.
+    Cordon,
     /// What is wrong with the object.
     Explain,
     /// Jump to the controller that owns the selected object.
@@ -141,6 +144,7 @@ pub fn table(key: KeyEvent) -> Option<Action> {
         KeyCode::Char('e') => Action::Edit,
         KeyCode::Char('s') => Action::ShellOrScale,
         KeyCode::Char('r') => Action::Restart,
+        KeyCode::Char('u') => Action::Cordon,
         KeyCode::Char('X') => Action::Explain,
         KeyCode::Char('J') => Action::JumpToOwner,
         KeyCode::Char('c') => Action::Copy,

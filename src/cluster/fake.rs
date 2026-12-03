@@ -36,6 +36,9 @@ pub struct FakeCluster {
     pub events: Vec<Event>,
     /// Every change asked of it, e.g. "delete pods shop/web-1".
     pub changes: Mutex<Vec<String>>,
+    /// Evictions refused with `Blocked` before they succeed, by
+    /// "namespace/pod"; `usize::MAX` is forever.
+    pub evict_blocked: Mutex<HashMap<String, usize>>,
     /// Names whose deletion fails.
     pub failing_deletes: Vec<String>,
     /// By plural.
@@ -56,6 +59,7 @@ impl FakeCluster {
             log_calls: Mutex::default(),
             events: Vec::new(),
             changes: Mutex::default(),
+            evict_blocked: Mutex::default(),
             failing_deletes: Vec::new(),
             objects: Mutex::default(),
             live: broadcast::channel(1024).0,
@@ -116,6 +120,7 @@ fn fields_match(obj: &DynamicObject, selector: &str) -> bool {
         Some(("involvedObject.uid", uid)) => {
             obj.data.pointer("/involvedObject/uid").and_then(|v| v.as_str()) == Some(uid)
         }
+        Some(("spec.nodeName", node)) => obj.data.pointer("/spec/nodeName").and_then(|v| v.as_str()) == Some(node),
         Some(("metadata.name", name)) => obj.metadata.name.as_deref() == Some(name),
         _ => true,
     })
@@ -162,7 +167,7 @@ impl Cluster for FakeCluster {
 
     /// Filters by namespace and an equality-only label selector
     /// (`k=v,k2=v2`; anything else matches nothing). Of the field selectors
-    /// only `involvedObject.uid=` and `metadata.name=` are understood.
+    /// only `involvedObject.uid=`, `spec.nodeName=` and `metadata.name=` are understood.
     async fn list(
         &self,
         kind: &ResourceKind,
@@ -225,6 +230,26 @@ impl Cluster for FakeCluster {
 
     async fn restart(&self, kind: &ResourceKind, namespace: &str, name: &str) -> Result<(), ClusterError> {
         self.change(format!("restart {} {namespace}/{name}", kind.plural));
+        Ok(())
+    }
+
+    async fn cordon(&self, node: &str, on: bool) -> Result<(), ClusterError> {
+        self.change(format!("cordon nodes {node} {}", if on { "on" } else { "off" }));
+        Ok(())
+    }
+
+    async fn evict(&self, namespace: &str, pod: &str) -> Result<(), ClusterError> {
+        let key = format!("{namespace}/{pod}");
+        {
+            let mut blocked = self.evict_blocked.lock().unwrap();
+            if let Some(n) = blocked.get_mut(&key).filter(|n| **n > 0) {
+                if *n != usize::MAX {
+                    *n -= 1;
+                }
+                return Err(ClusterError::Blocked(format!("{key}: disruption budget")));
+            }
+        }
+        self.change(format!("evict pods {key}"));
         Ok(())
     }
 

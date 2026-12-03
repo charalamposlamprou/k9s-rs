@@ -20,6 +20,7 @@ use crate::explain_gather::ExplainKinds;
 use crate::feed::WatchHealth;
 use crate::model::age;
 use crate::model::columns::{ColKind, ColumnSet};
+use crate::model::drain::DrainPlan;
 use crate::model::explain::Finding;
 use crate::model::filter::Filter;
 use crate::model::registry::{Registry, ResourceKind};
@@ -99,6 +100,11 @@ pub enum AppEvent {
         contexts: Vec<ClusterInfo>,
     },
     ContextFailed(String),
+    /// What draining a node would do, or why that couldn't be found out.
+    DrainPlanned {
+        node: String,
+        plan: Result<DrainPlan, String>,
+    },
     /// A change to the cluster went through (a message for the user) or
     /// didn't.
     Done(Result<String, String>),
@@ -146,6 +152,24 @@ pub enum Effect {
     },
     Scale(Box<ObjectRef>, i32),
     Restart(Box<ObjectRef>),
+    /// Cordons (`on`) or uncordons a node.
+    Cordon {
+        node: String,
+        on: bool,
+    },
+    /// Lists the pods on a node and plans their eviction; the answer is
+    /// [`AppEvent::DrainPlanned`].
+    PlanDrain {
+        node: String,
+        pods_kind: Box<ResourceKind>,
+    },
+    /// Cordons the node, then evicts the planned pods, retrying the ones a
+    /// disruption budget refuses; one summary comes back as
+    /// [`AppEvent::Done`].
+    Drain {
+        node: String,
+        plan: DrainPlan,
+    },
     /// These two take over the terminal: the TUI is suspended meanwhile.
     Edit(Box<ObjectRef>),
     Shell(LogTarget),
@@ -463,6 +487,10 @@ impl App {
             AppEvent::ContextSwitched { info, contexts } => return self.context_switched(info, contexts),
             AppEvent::ContextFailed(e) => self.flash_error(format!("switching context: {e}")),
             AppEvent::CopyFallback(_) => {}
+            AppEvent::DrainPlanned { node, plan } => match plan {
+                Ok(plan) => self.confirm_drain(node, plan),
+                Err(e) => self.flash_error(e),
+            },
             AppEvent::Done(res) | AppEvent::Resumed(res) => match res {
                 Ok(msg) if !msg.is_empty() => self.flash_info(msg),
                 Ok(_) => self.dirty = true,
@@ -539,6 +567,7 @@ impl App {
 
     fn table_action(&mut self, action: Action) -> Vec<Effect> {
         let page = self.page.max(1) as isize;
+        let resource_table = self.top_table().is_none_or(|t| t.mode == TableMode::Resource);
         let model = self.top_table().map(|t| &mut t.model);
         match action {
             Action::Back => {
@@ -600,10 +629,12 @@ impl App {
             Action::Events => return self.events_for_selection(),
             Action::JumpToOwner => return self.jump_to_owner(),
             Action::Copy => return self.selected().map(|(_, r)| Effect::Copy(r.name.clone())).into_iter().collect(),
+            // Marks are for resource lists, not contexts or containers.
+            Action::Mark | Action::MarkRange | Action::ClearMarks if !resource_table => {}
             Action::Mark => model.into_iter().for_each(TableModel::toggle_mark),
             Action::MarkRange => model.into_iter().for_each(TableModel::mark_range),
             Action::ClearMarks => model.into_iter().for_each(TableModel::clear_marks),
-            Action::Delete | Action::Kill | Action::Edit | Action::ShellOrScale | Action::Restart => {
+            Action::Delete | Action::Kill | Action::Edit | Action::ShellOrScale | Action::Restart | Action::Cordon => {
                 return self.write_action(action);
             }
             _ => {}
@@ -674,11 +705,30 @@ impl App {
                 self.confirm(verb, lines, verb, Pending::DeleteMany { targets, force });
             }
             Action::Edit => return vec![Effect::Edit(Box::new(target))],
+            Action::Restart if kind.is("", "nodes") => {
+                let Some(pods_kind) = self.registry.lookup("po").cloned() else {
+                    self.flash_error("pods aren't known to this cluster");
+                    return Vec::new();
+                };
+                return vec![Effect::PlanDrain { node: row.name.clone(), pods_kind: Box::new(pods_kind) }];
+            }
+            Action::Cordon if kind.is("", "nodes") => {
+                let status = t.model.column("STATUS").and_then(|c| row.cells.get(c));
+                let on = !status.is_some_and(|s| s.contains("SchedulingDisabled"));
+                let (verb, line) = if on {
+                    ("Cordon", "No new pods are scheduled on it; the ones running stay.")
+                } else {
+                    ("Uncordon", "New pods can be scheduled on it again.")
+                };
+                let lines = vec![format!("{verb} node {}?", row.name), line.into()];
+                self.confirm(verb, lines, verb, Pending::Cordon { node: row.name.clone(), on });
+            }
+            Action::Cordon => self.flash_info("u cordons or uncordons a node"),
             Action::Restart => {
                 if !(kind.group == "apps"
                     && ["deployments", "statefulsets", "daemonsets"].contains(&kind.plural.as_str()))
                 {
-                    self.flash_info("r restarts deployments, statefulsets and daemonsets");
+                    self.flash_info("r restarts deployments, statefulsets and daemonsets, or drains a node");
                     return Vec::new();
                 }
                 let lines = vec![format!("Restart {}?", target.label()), "Its pods are replaced by new ones.".into()];
@@ -731,6 +781,20 @@ impl App {
     fn confirm(&mut self, title: &str, lines: Vec<String>, yes: &str, action: Pending) {
         self.overlay =
             Some(Overlay::Confirm(Confirm { title: title.into(), lines, yes: yes.into(), focus_yes: false, action }));
+    }
+
+    fn confirm_drain(&mut self, node: String, plan: DrainPlan) {
+        let mut lines = vec![format!("Drain node {node}?"), format!("cordon it, then evict {} pods", plan.evict.len())];
+        if plan.daemonset + plan.mirror > 0 {
+            lines.push(format!("skips {} DaemonSet pods and {} static pods", plan.daemonset, plan.mirror));
+        }
+        if plan.emptydir > 0 {
+            lines.push(format!("{} pods use emptyDir: their data is lost", plan.emptydir));
+        }
+        if plan.unmanaged > 0 {
+            lines.push(format!("{} pods have no controller: they won't come back", plan.unmanaged));
+        }
+        self.confirm("Drain", lines, "Drain", Pending::Drain { node, plan });
     }
 
     fn text_action(&mut self, action: Action) -> Vec<Effect> {
@@ -910,6 +974,8 @@ impl App {
                 }
                 vec![Effect::DeleteMany { targets, force }]
             }
+            Pending::Cordon { node, on } => vec![Effect::Cordon { node, on }],
+            Pending::Drain { node, plan } => vec![Effect::Drain { node, plan }],
             Pending::Scale(target, n) => vec![Effect::Scale(Box::new(target), n)],
             Pending::Restart(target) => vec![Effect::Restart(Box::new(target))],
             Pending::Reveal { view } => {
@@ -1036,6 +1102,8 @@ impl App {
             label_selector: combined_selector(selector.as_deref(), label.as_deref()),
             field_selector,
         };
+        // The new table is a new watch: its marks start clean (marks are
+        // kept per table model, and this one is built fresh).
         let watch = self.push_watched(kind, TableMode::Resource, params, columns, selector, parent);
         if let Some(t) = self.top_table() {
             t.label_filter = label;

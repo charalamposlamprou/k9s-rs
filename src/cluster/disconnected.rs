@@ -93,6 +93,14 @@ impl Cluster for Disconnected {
         none()
     }
 
+    async fn cordon(&self, _: &str, _: bool) -> Result<(), ClusterError> {
+        none()
+    }
+
+    async fn evict(&self, _: &str, _: &str) -> Result<(), ClusterError> {
+        none()
+    }
+
     async fn shell(&self, _: &LogTarget, _: (u16, u16)) -> Result<::kube::api::AttachedProcess, ClusterError> {
         none()
     }
