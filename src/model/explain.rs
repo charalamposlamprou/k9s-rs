@@ -68,11 +68,17 @@ pub fn explain(input: &ExplainInput) -> Vec<Finding> {
         _ => Vec::new(),
     };
     // A workload's own pods; a pod target is already covered above.
-    if kind != "Pod" && kind != "CronJob" {
+    if kind != "Pod" {
+        let mut per_pod = Vec::new();
         for p in &input.pods {
             let label = format!("{}: ", p.metadata.name.as_deref().unwrap_or("?"));
-            out.extend(pod_findings(p, &input.events, input.now, &label, &mut consumed));
+            per_pod.extend(
+                pod_findings(p, &input.events, input.now, &label, &mut consumed)
+                    .into_iter()
+                    .map(|f| (f.title.strip_prefix(&label).unwrap_or(&f.title).to_owned(), f)),
+            );
         }
+        out.extend(group_pod_findings(per_pod));
     }
     out.extend(warning_events(&input.events, input.now, &consumed));
     if out.is_empty() {
@@ -80,6 +86,34 @@ pub fn explain(input: &ExplainInput) -> Vec<Finding> {
     }
     // Stable: rule order survives within a severity.
     out.sort_by_key(|f| f.severity);
+    out
+}
+
+/// More pods than this with the same problem collapse into one finding.
+const MAX_PER_PROBLEM: usize = 3;
+
+/// Findings of many pods, `(title without the pod prefix, finding)`: a problem
+/// shared by more than `MAX_PER_PROBLEM` pods becomes one `<title> (<n> pods)`
+/// finding pointing at the first pod; the rest stay as they are, in order.
+fn group_pod_findings(found: Vec<(String, Finding)>) -> Vec<Finding> {
+    let mut groups: Vec<((Severity, String), Vec<Finding>)> = Vec::new();
+    for (title, f) in found {
+        let key = (f.severity, title);
+        match groups.iter_mut().find(|(k, _)| *k == key) {
+            Some((_, v)) => v.push(f),
+            None => groups.push((key, vec![f])),
+        }
+    }
+    let mut out = Vec::new();
+    for ((severity, title), mut v) in groups {
+        if v.len() > MAX_PER_PROBLEM {
+            let n = v.len();
+            let first = v.swap_remove(0);
+            out.push(finding(severity, format!("{title} ({n} pods)"), first.detail, first.evidence));
+        } else {
+            out.extend(v);
+        }
+    }
     out
 }
 
@@ -211,6 +245,16 @@ fn pod_findings(pod: &Pod, events: &[Event], now: i64, label: &str, consumed: &m
             e.message.clone().unwrap_or_default(),
             evidence,
         ));
+    }
+    // Failed for a reason no container shows (shutdown, node affinity, admission, deadline).
+    if out.is_empty()
+        && let Some(s) = status.filter(|s| s.phase.as_deref() == Some("Failed"))
+    {
+        let title = match s.reason.as_deref().filter(|r| !r.is_empty()) {
+            Some(r) => format!("{label}failed ({r})"),
+            None => format!("{label}failed"),
+        };
+        out.push(finding(Severity::Error, title, s.message.clone().unwrap_or_default(), this.clone()));
     }
     out
 }
@@ -378,7 +422,13 @@ fn failed_condition(j: &Job) -> Option<&k8s_openapi::api::batch::v1::JobConditio
 }
 
 fn job(j: &Job, t: &DynamicObject) -> Vec<Finding> {
-    let Some(c) = failed_condition(j) else { return Vec::new() };
+    let Some(c) = failed_condition(j) else {
+        if j.spec.as_ref().and_then(|s| s.suspend) == Some(true) {
+            let detail = "No pods run while spec.suspend is true.";
+            return vec![finding(Severity::Info, "suspended", detail, Evidence::None)];
+        }
+        return Vec::new();
+    };
     let title = match c.reason.as_deref() {
         Some(r) if !r.is_empty() => format!("job failed ({r})"),
         _ => "job failed".into(),
@@ -480,11 +530,14 @@ fn node(n: &Node, t: &DynamicObject) -> Vec<Finding> {
 
 // --- events -----------------------------------------------------------------
 
-/// When an event last happened: lastTimestamp, else eventTime, else creation.
+/// When an event last happened: the series' last observation, else
+/// lastTimestamp, else eventTime, else creation.
 fn event_time(e: &Event) -> Option<i64> {
-    e.last_timestamp
+    e.series
         .as_ref()
+        .and_then(|s| s.last_observed_time.as_ref())
         .map(|t| t.0.as_second())
+        .or_else(|| e.last_timestamp.as_ref().map(|t| t.0.as_second()))
         .or_else(|| e.event_time.as_ref().map(|t| t.0.as_second()))
         .or_else(|| e.metadata.creation_timestamp.as_ref().map(|t| t.0.as_second()))
 }
@@ -513,7 +566,7 @@ fn warning_events(events: &[Event], now: i64, consumed: &Consumed) -> Vec<Findin
     for e in events.iter().filter(|e| e.type_.as_deref() == Some("Warning") && !explained(e)) {
         let Some(at) = event_time(e).filter(|t| *t >= now - EVENT_WINDOW) else { continue };
         let reason = e.reason.as_deref().unwrap_or("Warning");
-        *counts.entry(reason).or_default() += i64::from(e.count.unwrap_or(1).max(1));
+        *counts.entry(reason).or_default() += i64::from(e.series.as_ref().and_then(|s| s.count).or(e.count).unwrap_or(1).max(1));
         match groups.get_mut(reason) {
             Some(g) if g.0 >= at => {}
             Some(g) => *g = (at, e),

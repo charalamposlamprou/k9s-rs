@@ -666,3 +666,91 @@ fn old_probe_event_is_ignored_for_readiness() {
     assert!(f.title.contains("not ready") && !f.title.contains("probe"), "{}", f.title);
     assert_eq!(f.detail, "");
 }
+
+#[test]
+fn failed_pod_without_container_status_reports_its_reason() {
+    for reason in ["Shutdown", "OutOfcpu", "NodeAffinity", "DeadlineExceeded"] {
+        let i = pod_target("web-1", json!({"phase": "Failed", "reason": reason, "message": "gone"}));
+        let f = first(&i);
+        assert_eq!(f.severity, Severity::Error);
+        assert_eq!(f.title, format!("failed ({reason})"));
+        assert_eq!(f.detail, "gone");
+        assert_eq!(f.evidence, pod_evidence("web-1"));
+    }
+    let f = first(&pod_target("web-1", json!({"phase": "Failed"})));
+    assert_eq!(f.title, "failed");
+}
+
+#[test]
+fn failed_pod_with_a_container_failure_has_no_extra_fallback() {
+    let i = pod_target(
+        "web-1",
+        json!({"phase": "Failed", "reason": "Error", "containerStatuses": [{"name": "web", "ready": false,
+            "restartCount": 0, "image": "x", "imageID": "",
+            "state": {"terminated": {"exitCode": 1, "reason": "Error"}}}]}),
+    );
+    let f = explain(&i);
+    assert_eq!(f.len(), 1, "{f:?}");
+    assert!(f[0].title.contains("failed (Error)"));
+}
+
+#[test]
+fn cronjob_with_a_running_newest_job_shows_that_jobs_pod_findings() {
+    let mut i = input(cronjob(false));
+    i.children = vec![obj(job("nightly-1", -100, false))];
+    i.pods = vec![pod(pod_json(
+        "nightly-1-abc",
+        json!({"phase": "Pending", "containerStatuses": [{"name": "web", "ready": false, "restartCount": 0,
+            "image": "x", "imageID": "",
+            "state": {"waiting": {"reason": "ImagePullBackOff", "message": "no such image"}}}]}),
+    ))];
+    let f = explain(&i);
+    assert!(f[0].title.contains("image can't be pulled"), "{f:?}");
+
+    // A failed newest job still comes first.
+    i.children = vec![obj(job("nightly-1", -100, true))];
+    let f = explain(&i);
+    assert_eq!(f[0].title, "last job failed");
+    assert!(f.iter().any(|f| f.title.contains("image can't be pulled")));
+}
+
+#[test]
+fn newer_core_events_use_the_series_time_and_count() {
+    let mut i = input(configmap());
+    let mut e = warning("Series", "m", None, None);
+    e["metadata"]["creationTimestamp"] = json!(ts(-9000));
+    e["series"] = json!({"count": 7, "lastObservedTime": ts(-30).replace('Z', ".000000Z")});
+    i.events = vec![event(e)];
+    assert_eq!(first(&i).title, "Series ×7");
+}
+
+#[test]
+fn many_pods_with_the_same_problem_collapse_into_one_finding() {
+    let unschedulable = |n: usize| {
+        pod(pod_json(
+            &format!("web-{n}"),
+            json!({"phase": "Pending", "conditions": [{"type": "PodScheduled", "status": "False",
+                "reason": "Unschedulable", "message": "0/3 nodes are available."}]}),
+        ))
+    };
+    let mut i = input(deploy(json!({})));
+    i.pods = (0..10).map(unschedulable).collect();
+    let f = explain(&i);
+    assert_eq!(f.len(), 1, "{f:?}");
+    assert_eq!(f[0].title, "can't be scheduled (10 pods)");
+    assert_eq!(f[0].detail, "0/3 nodes are available.");
+    assert_eq!(f[0].evidence, pod_evidence("web-0"));
+
+    // Three or fewer stay individual.
+    i.pods = (0..3).map(unschedulable).collect();
+    assert_eq!(explain(&i).len(), 3);
+}
+
+#[test]
+fn suspended_job_is_info() {
+    let mut j = job("etl", -100, false);
+    j["spec"]["suspend"] = json!(true);
+    let f = explain(&input(j));
+    assert_eq!(f.len(), 1);
+    assert_eq!((f[0].severity, f[0].title.as_str()), (Severity::Info, "suspended"));
+}
