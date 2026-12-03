@@ -184,10 +184,18 @@ fn hints_for(app: &App) -> Vec<(String, String)> {
     let mut hints = vec![h(":", "command"), h("?", "help"), h("/", search)];
     match app.top() {
         Some(View::Table(t)) => {
-            hints.push(h("^z", "faults"));
-            let filtered = t.model.filter().is_some();
-            if filtered || app.views.len() > 1 {
-                hints.push(h("esc", if filtered { "clear filter" } else { "back" }));
+            let (filtered, faults) = (t.model.filter().is_some(), t.model.faults_only());
+            if filtered || faults || app.views.len() > 1 {
+                hints.push(h(
+                    "esc",
+                    if filtered {
+                        "clear filter"
+                    } else if faults {
+                        "clear faults"
+                    } else {
+                        "back"
+                    },
+                ));
             }
             match &t.mode {
                 TableMode::Contexts => hints.push(h("enter", "switch")),
@@ -231,6 +239,9 @@ fn hints_for(app: &App) -> Vec<(String, String)> {
         }
         None => {}
     }
+    if matches!(app.top(), Some(View::Table(_))) {
+        hints.push(h("^z", "faults"));
+    }
     hints.push(h("q", "quit"));
     hints
 }
@@ -240,7 +251,7 @@ pub fn help_for(app: &App) -> Vec<(&'static str, &'static str)> {
     let mut keys = vec![
         (":", "command: a resource (:po, :deploy ns, :svc all), :ctx, :q"),
         ("/", "filter (search in YAML/describe); !x inverts"),
-        ("esc", "clear the filter, then back"),
+        ("esc", "clear the filter, then faults, then back"),
         ("j k ↑ ↓", "move"),
         ("pgup pgdn ^b ^f", "page"),
         ("g G", "top, bottom"),

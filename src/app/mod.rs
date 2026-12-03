@@ -496,6 +496,8 @@ impl App {
             Action::Back => {
                 if let Some(m) = model.filter(|m| m.filter().is_some()) {
                     m.set_filter("");
+                } else if let Some(m) = self.top_table().map(|t| &mut t.model).filter(|m| m.faults_only()) {
+                    m.set_faults_only(false);
                 } else {
                     return self.back();
                 }

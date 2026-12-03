@@ -158,6 +158,25 @@ fn esc_closes_the_prompt_and_backspace_on_empty_too() {
 }
 
 #[test]
+fn esc_clears_the_filter_then_faults_then_goes_back() {
+    let mut app = app();
+    let ctrl_z = || AppEvent::Input(Event::Key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::CONTROL)));
+    app.update(ctrl_z());
+    assert!(top_table(&app).model.faults_only());
+    app.update(key(KeyCode::Esc));
+    assert!(!top_table(&app).model.faults_only());
+    assert_eq!(top_table(&app).kind.plural, "pods", "the view stays");
+
+    app.update(ctrl_z());
+    type_str(&mut app, "/web\n");
+    app.update(key(KeyCode::Esc));
+    assert!(top_table(&app).model.filter().is_none());
+    assert!(top_table(&app).model.faults_only(), "the filter goes first");
+    app.update(key(KeyCode::Esc));
+    assert!(!top_table(&app).model.faults_only());
+}
+
+#[test]
 fn discovered_crds_become_commands() {
     let mut app = app();
     let mut kinds = Registry::builtin().kinds().to_vec();
