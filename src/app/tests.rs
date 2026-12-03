@@ -1156,3 +1156,110 @@ fn an_events_finding_without_an_uid_flashes_instead_of_watching_everything() {
     assert_eq!(app.flash.as_ref().unwrap().text, "no events link for this finding");
     assert!(matches!(top(&app), View::Explain(_)));
 }
+
+fn ctrl_u(app: &mut App) {
+    app.update(AppEvent::Input(Event::Key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL))));
+}
+
+fn watch_params(effects: &[Effect]) -> &WatchParams {
+    match effects.last() {
+        Some(Effect::Watch { params, .. }) => params,
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn label_filter_rewatches_with_the_selector_on_enter() {
+    let mut app = app();
+    set_rows(&mut app, vec![row_with("web", "shop", |_| {}), row_with("db", "shop", |_| {})]);
+    let old = top_table(&app).id;
+    type_str(&mut app, "/-l app=web");
+    assert_eq!(top_table(&app).model.len(), 2, "not applied while typing");
+    assert!(top_table(&app).model.filter().is_none());
+    let effects = app.update(key(KeyCode::Enter));
+    assert!(matches!(effects[0], Effect::Unwatch(id) if id == old), "{effects:?}");
+    let Effect::Watch { kind, params, .. } = &effects[1] else { panic!("{effects:?}") };
+    assert_eq!(kind.plural, "pods");
+    assert_eq!(params.label_selector.as_deref(), Some("app=web"));
+    assert_eq!(params.namespace.as_deref(), Some("default"));
+    assert_eq!(top_table(&app).label_filter.as_deref(), Some("app=web"));
+    assert_eq!(app.views.len(), 1);
+}
+
+#[test]
+fn label_filter_keeps_the_row_filter_and_faults() {
+    let mut app = app();
+    type_str(&mut app, "/web\n");
+    app.update(AppEvent::Input(Event::Key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::CONTROL))));
+    type_str(&mut app, "/");
+    ctrl_u(&mut app);
+    type_str(&mut app, "-l app=web\n");
+    assert_eq!(top_table(&app).model.filter().map(|f| f.raw.as_str()), Some("web"));
+    assert!(top_table(&app).model.faults_only());
+    assert_eq!(top_table(&app).label_filter.as_deref(), Some("app=web"));
+}
+
+#[test]
+fn label_filter_esc_in_the_prompt_changes_nothing() {
+    let mut app = app();
+    type_str(&mut app, "/-l app=web");
+    assert!(app.update(key(KeyCode::Esc)).is_empty());
+    assert!(app.prompt.is_none());
+    assert!(top_table(&app).label_filter.is_none());
+}
+
+#[test]
+fn label_filter_is_anded_with_a_drill_selector() {
+    let mut app = app();
+    type_str(&mut app, ":deploy shop\n");
+    set_rows(&mut app, vec![row_with("web", "shop", |r| r.selector = Some("app=web".into()))]);
+    app.update(key(KeyCode::Enter));
+    let effects = type_str(&mut app, "/-l tier=fe\n");
+    assert_eq!(watch_params(&effects).label_selector.as_deref(), Some("app=web,tier=fe"));
+    assert_eq!(top_table(&app).selector.as_deref(), Some("app=web"));
+    assert_eq!(top_table(&app).title(), "pods(shop) deployment/web");
+    assert_eq!(app.views.len(), 2);
+    // Clearing restores the drill selector alone.
+    let effects = app.update(key(KeyCode::Esc));
+    assert_eq!(watch_params(&effects).label_selector.as_deref(), Some("app=web"));
+    assert!(top_table(&app).label_filter.is_none());
+    assert_eq!(app.views.len(), 2, "still drilled down");
+}
+
+#[test]
+fn esc_drops_the_label_filter_after_the_row_filter() {
+    let mut app = app();
+    let ctrl_z = || AppEvent::Input(Event::Key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::CONTROL)));
+    app.update(ctrl_z());
+    type_str(&mut app, "/web\n/");
+    ctrl_u(&mut app);
+    type_str(&mut app, "-l app=web\n");
+    type_str(&mut app, "/web\n");
+    assert!(app.update(key(KeyCode::Esc)).is_empty());
+    assert!(top_table(&app).model.filter().is_none(), "row filter first");
+    assert!(top_table(&app).label_filter.is_some());
+    let effects = app.update(key(KeyCode::Esc));
+    assert!(matches!(effects[0], Effect::Unwatch(_)), "{effects:?}");
+    assert_eq!(watch_params(&effects).label_selector, None);
+    assert!(top_table(&app).label_filter.is_none());
+    assert!(top_table(&app).model.faults_only(), "faults survive the re-watch");
+    app.update(key(KeyCode::Esc));
+    assert!(!top_table(&app).model.faults_only());
+}
+
+#[test]
+fn an_empty_label_selector_clears_the_label_filter() {
+    let mut app = app();
+    type_str(&mut app, "/-l app=web\n");
+    let effects = type_str(&mut app, "/-l \n");
+    assert_eq!(watch_params(&effects).label_selector, None);
+    assert!(top_table(&app).label_filter.is_none());
+}
+
+#[test]
+fn fuzzy_filter_applies_live() {
+    let mut app = app();
+    set_rows(&mut app, vec![row_with("web-1", "shop", |_| {}), row_with("db-0", "shop", |_| {})]);
+    type_str(&mut app, "/-f wb1");
+    assert_eq!(top_table(&app).model.len(), 1);
+}

@@ -1,6 +1,7 @@
 //! The `/` filter: a case-insensitive regex over a row's namespace, name
 //! and cells (a plain substring if it isn't a valid regex); `!` in front
-//! keeps the rows that don't match.
+//! keeps the rows that don't match. `-f text` is a fuzzy match instead: the
+//! characters in order somewhere in the name.
 
 use regex::{Regex, RegexBuilder};
 
@@ -10,12 +11,26 @@ use super::row::Row;
 pub struct Filter {
     pub raw: String,
     inverse: bool,
-    re: Regex,
+    how: How,
+}
+
+#[derive(Debug, Clone)]
+enum How {
+    Regex(Regex),
+    /// `-f text`: the lowercased characters, to be found in order in a name.
+    Fuzzy(Vec<char>),
 }
 
 impl Filter {
     /// `None` for an empty filter (or a lone `!`).
     pub fn new(raw: &str) -> Option<Self> {
+        if let Some(text) = raw.strip_prefix("-f ") {
+            let needle: Vec<char> = text.chars().flat_map(char::to_lowercase).collect();
+            if needle.is_empty() {
+                return None;
+            }
+            return Some(Self { raw: raw.to_owned(), inverse: false, how: How::Fuzzy(needle) });
+        }
         let (inverse, pattern) = match raw.strip_prefix('!') {
             Some(rest) => (true, rest),
             None => (false, raw),
@@ -25,18 +40,41 @@ impl Filter {
         }
         let build = |p: &str| RegexBuilder::new(p).case_insensitive(true).size_limit(1 << 20).build();
         let re = build(pattern).or_else(|_| build(&regex::escape(pattern))).ok()?;
-        Some(Self { raw: raw.to_owned(), inverse, re })
+        Some(Self { raw: raw.to_owned(), inverse, how: How::Regex(re) })
     }
 
     pub fn is_match(&self, text: &str) -> bool {
-        self.re.is_match(text) != self.inverse
+        self.hit(text) != self.inverse
     }
 
+    /// A fuzzy filter looks at the name alone; a regex at the namespace and
+    /// cells too.
     pub fn matches(&self, row: &Row) -> bool {
-        let hit = self.re.is_match(&row.name)
-            || self.re.is_match(&row.namespace)
-            || row.cells.iter().any(|c| !c.is_empty() && self.re.is_match(c));
+        let hit = match &self.how {
+            How::Fuzzy(_) => self.hit(&row.name),
+            How::Regex(_) => {
+                self.hit(&row.name)
+                    || self.hit(&row.namespace)
+                    || row.cells.iter().any(|c| !c.is_empty() && self.hit(c))
+            }
+        };
         hit != self.inverse
+    }
+
+    fn hit(&self, text: &str) -> bool {
+        match &self.how {
+            How::Regex(re) => re.is_match(text),
+            How::Fuzzy(needle) => {
+                let mut want = needle.iter();
+                let mut next = want.next();
+                for c in text.chars().flat_map(char::to_lowercase) {
+                    if Some(&c) == next {
+                        next = want.next();
+                    }
+                }
+                next.is_none()
+            }
+        }
     }
 }
 
@@ -83,5 +121,16 @@ mod tests {
     fn empty_is_no_filter() {
         assert!(Filter::new("").is_none());
         assert!(Filter::new("!").is_none());
+    }
+
+    #[test]
+    fn fuzzy_matches_subsequences() {
+        let f = Filter::new("-f wb1").unwrap();
+        assert!(f.matches(&row("shop", "web-1", "Running")));
+        assert!(!f.matches(&row("shop", "db-0", "Running")));
+        assert!(!f.matches(&row("shop", "x", "wb1")), "names only, not cells");
+        assert!(f.is_match("WEB-1 started"), "case-insensitive, for log lines");
+        assert_eq!(f.raw, "-f wb1");
+        assert!(Filter::new("-f ").is_none());
     }
 }

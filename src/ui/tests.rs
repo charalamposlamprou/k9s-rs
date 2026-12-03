@@ -585,3 +585,19 @@ fn containers_table_hints_offer_events() {
     assert!(hints.iter().any(|h| h.key == "E" && h.what == "events"), "{hints:?}");
     assert!(render_at(&mut app, 120, 10).contains("<E> events"));
 }
+
+#[test]
+fn label_and_fuzzy_filters_show_in_the_title() {
+    let mut app = app("shop", false);
+    pods(&mut app, &[("shop", "web-1", 45), ("shop", "web-2", 45), ("shop", "db-crash", 600)]);
+    keys(&mut app, "/-l app=web\n");
+    pods(&mut app, &[("shop", "web-1", 45), ("shop", "web-2", 45)]);
+    keys(&mut app, "/-f w2\n");
+    let screen = render(&mut app);
+    assert!(screen.contains("<-l app=web> </-f w2>"), "{screen}");
+    assert!(screen.contains("<esc> clear filter"), "{screen}");
+    insta::assert_snapshot!(screen);
+    app.update(AppEvent::Input(Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))));
+    let screen = render(&mut app);
+    assert!(screen.contains("<esc> clear labels") && !screen.contains("</-f"), "{screen}");
+}

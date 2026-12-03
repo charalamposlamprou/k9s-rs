@@ -48,6 +48,9 @@ pub fn draw(buf: &mut Buffer, area: Rect, view: &mut TableView, now: i64) -> usi
     if model.faults_only() {
         title.push(Span::styled("[faults] ", theme::warn()));
     }
+    if let Some(l) = &view.label_filter {
+        title.push(Span::styled(format!("<-l {l}> "), theme::filter()));
+    }
     if let Some(f) = model.filter() {
         title.push(Span::styled(format!("</{}> ", f.raw), theme::filter()));
     }

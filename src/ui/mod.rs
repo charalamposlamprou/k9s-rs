@@ -223,11 +223,14 @@ fn hints_for(app: &App) -> Vec<Hint> {
     match app.top() {
         Some(View::Table(t)) => {
             let (filtered, faults) = (t.model.filter().is_some(), t.model.faults_only());
-            if filtered || faults || app.views.len() > 1 {
+            let labelled = t.label_filter.is_some();
+            if filtered || labelled || faults || app.views.len() > 1 {
                 hints.push(hp(
                     "esc",
                     if filtered {
                         "clear filter"
+                    } else if labelled {
+                        "clear labels"
                     } else if faults {
                         "clear faults"
                     } else {
@@ -309,7 +312,9 @@ pub fn help_for(app: &App) -> Vec<(&'static str, &'static str)> {
     let mut keys = vec![
         (":", "command: a resource (:po, :deploy ns, :svc all), :ctx, :q"),
         ("/", "filter (search in YAML/describe); !x inverts"),
-        ("esc", "clear the filter, then faults, then back"),
+        ("/-l sel", "filter by label selector, applied on enter (/-l app=web,tier!=db)"),
+        ("/-f text", "fuzzy filter on names: the letters in order (/-f wb1 finds web-1)"),
+        ("esc", "clear the filter, then labels, then faults, then back"),
         ("j k ↑ ↓", "move"),
         ("pgup pgdn ^b ^f", "page"),
         ("g G", "top, bottom"),

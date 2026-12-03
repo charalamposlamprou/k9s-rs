@@ -12,6 +12,14 @@ use crate::model::filter::Filter;
 use crate::model::registry::ResourceKind;
 use crate::model::table::TableModel;
 
+/// The selector a watch uses: the drill-down's and the `/-l` one, both.
+pub fn combined_selector(drill: Option<&str>, label: Option<&str>) -> Option<String> {
+    match (drill, label) {
+        (Some(d), Some(l)) => Some(format!("{d},{l}")),
+        (d, l) => d.or(l).map(str::to_owned),
+    }
+}
+
 /// What a table shows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TableMode {
@@ -30,6 +38,9 @@ pub struct TableView {
     /// `None` is all namespaces; always `None` for cluster-scoped kinds.
     pub namespace: Option<String>,
     pub selector: Option<String>,
+    /// `/-l selector`: a label selector the server applies, on top of
+    /// `selector`.
+    pub label_filter: Option<String>,
     /// What this was opened from, e.g. "deployment/web".
     pub parent: Option<String>,
     pub model: TableModel,

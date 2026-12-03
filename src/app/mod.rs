@@ -29,7 +29,7 @@ use command::{Command, NsArg};
 use keymap::Action;
 use overlay::{Confirm, Input, Overlay, Pending, PickFor, Picker};
 use prompt::{Prompt, PromptKind};
-pub use views::{ExplainView, LogView, ObjectRef, TableMode, TableView, TextKind, TextView, View};
+pub use views::{ExplainView, LogView, ObjectRef, TableMode, TableView, TextKind, TextView, View, combined_selector};
 
 pub type ViewId = u64;
 
@@ -513,6 +513,8 @@ impl App {
             Action::Back => {
                 if let Some(m) = model.filter(|m| m.filter().is_some()) {
                     m.set_filter("");
+                } else if self.top_table().is_some_and(|t| t.label_filter.is_some()) {
+                    return self.set_label_filter(None);
                 } else if let Some(m) = self.top_table().map(|t| &mut t.model).filter(|m| m.faults_only()) {
                     m.set_faults_only(false);
                 } else {
@@ -893,13 +895,24 @@ impl App {
         let reg = &self.registry;
         match key.code {
             KeyCode::Esc => {
+                // A `-l` is not live, so just put back the row filter typing may have disturbed.
+                let label = label_input(&self.views, &p.input).is_some();
+                let before = p.before.clone();
                 self.prompt = None;
-                self.apply_filter("");
+                self.apply_filter(if label { &before } else { "" });
                 return Vec::new();
             }
             KeyCode::Enter => {
+                let (input, before) = (p.input.clone(), p.before.clone());
                 self.prompt = None;
-                return Vec::new();
+                return match label_input(&self.views, &input) {
+                    Some(selector) => {
+                        // Typing may have left a stray row filter behind.
+                        self.apply_filter(&before);
+                        self.set_label_filter(selector)
+                    }
+                    None => Vec::new(),
+                };
             }
             KeyCode::Backspace if p.input.is_empty() => {
                 self.prompt = None;
@@ -912,8 +925,38 @@ impl App {
             _ => return Vec::new(),
         }
         let input = p.input.clone();
-        self.apply_filter(&input);
+        // `-l` waits for enter: the server does the filtering, and a half
+        // typed selector would restart the watch on every key.
+        let option_so_far = !input.is_empty() && ["-l ", "-f "].iter().any(|o| o.starts_with(&input));
+        if label_input(&self.views, &input).is_none() && !option_so_far {
+            self.apply_filter(&input);
+        }
         Vec::new()
+    }
+
+    /// Reopens the table on top with `label` as its label filter: the same
+    /// view, row filter and faults, a new watch.
+    fn set_label_filter(&mut self, label: Option<String>) -> Vec<Effect> {
+        let Some(View::Table(t)) = self.views.last() else { return Vec::new() };
+        let (kind, namespace, parent) = (t.kind.clone(), t.namespace.clone(), t.parent.clone());
+        let selector = t.selector.clone();
+        let filter = t.model.filter().map(|f| f.raw.clone());
+        let (faults, sort) = (t.model.faults_only(), t.model.sort());
+        let old = self.views.pop().map(|v| Effect::Unwatch(v.id()));
+        let columns = Arc::new(ColumnSet::for_kind(&kind));
+        let params = WatchParams {
+            namespace,
+            label_selector: combined_selector(selector.as_deref(), label.as_deref()),
+            field_selector: None,
+        };
+        let watch = self.push_watched(kind, TableMode::Resource, params, columns, selector, parent);
+        if let Some(t) = self.top_table() {
+            t.label_filter = label;
+            t.model.set_filter(filter.as_deref().unwrap_or(""));
+            t.model.set_faults_only(faults);
+            t.model.set_sort(sort);
+        }
+        old.into_iter().chain([watch]).collect()
     }
 
     fn apply_filter(&mut self, raw: &str) {
@@ -1021,6 +1064,7 @@ impl App {
             mode,
             namespace: params.namespace,
             selector,
+            label_filter: None,
             parent,
             model: TableModel::new(columns),
             health: WatchHealth::Live,
@@ -1267,6 +1311,7 @@ impl App {
             mode: TableMode::Contexts,
             namespace: None,
             selector: None,
+            label_filter: None,
             parent: None,
             model,
             health: WatchHealth::Live,
@@ -1317,6 +1362,20 @@ const WAITING: &str = "waiting for discovery to find";
 
 pub fn waiting_text(name: &str) -> String {
     format!("{WAITING} {name:?}…")
+}
+
+/// `-l selector` typed in `/` over a resource list: the selector, empty
+/// for none. `None` for anything else.
+fn label_input(views: &[View], input: &str) -> Option<Option<String>> {
+    let rest = input.strip_prefix("-l")?;
+    if !rest.is_empty() && !rest.starts_with(' ') {
+        return None;
+    }
+    let Some(View::Table(t)) = views.last() else { return None };
+    if t.mode != TableMode::Resource {
+        return None;
+    }
+    Some(Some(rest.trim().to_owned()).filter(|s| !s.is_empty()))
 }
 
 #[cfg(test)]

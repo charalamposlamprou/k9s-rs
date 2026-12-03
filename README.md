@@ -97,7 +97,7 @@ Logs never go to the terminal.
 | `s` | shell into a pod (asks which container) or container; or scale a deployment, statefulset, replicaset (asks for the count, then confirms) |
 | `r` | restart a deployment, statefulset, daemonset (asks first) |
 | `?` | every key of the current view |
-| `/` | filter rows as you type: a case-insensitive regex over name, namespace and columns; `/!x` inverts |
+| `/` | filter rows as you type: a case-insensitive regex over name, namespace and columns; `/!x` inverts. `/-f text` matches names fuzzily (letters in order); `/-l app=web` filters by label selector on the server (on enter; `esc` clears it) |
 | `0`…`9` | namespace: `0` all, `1`–`9` the ones shown in the hint bar |
 | `N` `A` `S` `P` (shift) | sort by name, age, status, namespace; again to reverse |
 | `j`/`k`, `↑`/`↓`, `pgup`/`pgdn`, `g`/`G` | move |
