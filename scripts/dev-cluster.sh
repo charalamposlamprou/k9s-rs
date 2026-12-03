@@ -79,6 +79,35 @@ YAML
   "${k[@]}" -n shop create secret generic db --from-literal=user=admin --from-literal=password=hunter2 --dry-run=client -o yaml | "${k[@]}" apply -f - >/dev/null
   "${k[@]}" -n shop create configmap web-config --from-literal=mode=dev --dry-run=client -o yaml | "${k[@]}" apply -f - >/dev/null
 
+  # Things to explain (X): a bad image, a pod no node will take, a claim
+  # that can't be provisioned.
+  "${k[@]}" apply -f - >/dev/null <<'YAML'
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: badimage, namespace: shop}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: badimage}}
+  template:
+    metadata: {labels: {app: badimage}}
+    spec: {containers: [{name: app, image: "nginx:does-not-exist-k9srs"}]}
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: nowhere, namespace: shop}
+spec:
+  nodeSelector: {k9srs.dev/nowhere: "true"}
+  containers: [{name: app, image: "registry.k8s.io/pause:3.10"}]
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: {name: stuck, namespace: shop}
+spec:
+  storageClassName: nope
+  accessModes: [ReadWriteOnce]
+  resources: {requests: {storage: 1Gi}}
+YAML
+
   # A CRD with printer columns and a short name, and a few instances.
   "${k[@]}" apply -f - >/dev/null <<'YAML'
 apiVersion: apiextensions.k8s.io/v1
