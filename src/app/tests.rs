@@ -1821,6 +1821,7 @@ fn r_on_a_node_plans_a_drain_and_the_confirmation_lists_the_plan() {
         evict: vec![("shop".into(), "a".into()), ("shop".into(), "b".into())],
         daemonset: 3,
         mirror: 1,
+        terminating: 1,
         emptydir: 1,
         unmanaged: 2,
     };
@@ -1832,8 +1833,9 @@ fn r_on_a_node_plans_a_drain_and_the_confirmation_lists_the_plan() {
         [
             "Drain node n1?",
             "cordon it, then evict 2 pods",
-            "skips 3 DaemonSet pods and 1 static pods",
-            "1 pods use emptyDir: their data is lost",
+            "skips 3 DaemonSet pods and 1 static pod",
+            "skips 1 terminating pod: already being deleted",
+            "1 pod uses emptyDir: its data is lost",
             "2 pods have no controller: they won't come back",
         ]
     );
@@ -1857,6 +1859,16 @@ fn a_failed_drain_plan_is_flashed() {
     app.update(AppEvent::DrainPlanned { node: "n1".into(), plan: Err("boom".into()) });
     assert!(app.overlay.is_none());
     assert_eq!(app.flash.as_ref().unwrap().text, "boom");
+}
+
+#[test]
+fn r_on_a_node_is_refused_read_only() {
+    let mut ro = App::new(FakeCluster::info(), "default".into(), true);
+    ro.start();
+    type_str(&mut ro, ":no\n");
+    set_rows(&mut ro, vec![node_row("n1", "Ready")]);
+    assert!(type_str(&mut ro, "r").is_empty());
+    assert_eq!(ro.flash.as_ref().unwrap().text, "read-only mode: changes are disabled");
 }
 
 #[test]

@@ -11,10 +11,36 @@ pub struct DrainPlan {
     pub daemonset: usize,
     /// Skipped: static (mirror) pods, which the kubelet owns.
     pub mirror: usize,
+    /// Skipped: already being deleted.
+    pub terminating: usize,
     /// Among `evict`: pods with an emptyDir volume, whose data is lost.
     pub emptydir: usize,
     /// Among `evict`: pods with no controller, which nothing recreates.
     pub unmanaged: usize,
+}
+
+/// "1 pod", "2 pods"; `noun` is what a pod is called, e.g. "static pod".
+pub fn count(n: usize, noun: &str) -> String {
+    format!("{n} {noun}{}", if n == 1 { "" } else { "s" })
+}
+
+impl DrainPlan {
+    /// What the drain leaves alone, e.g. "2 DaemonSet pods and 1 static pod";
+    /// `None` if it leaves nothing.
+    pub fn skipped(&self) -> Option<String> {
+        let parts: Vec<String> =
+            [(self.daemonset, "DaemonSet pod"), (self.mirror, "static pod"), (self.terminating, "terminating pod")]
+                .into_iter()
+                .filter(|(n, _)| *n > 0)
+                .map(|(n, noun)| count(n, noun))
+                .collect();
+        match &parts[..] {
+            [] => None,
+            [rest @ .., last] if !rest.is_empty() => Some(format!("{} and {last}", rest.join(", "))),
+            [one] => Some(one.clone()),
+            _ => unreachable!(),
+        }
+    }
 }
 
 const MIRROR: &str = "kubernetes.io/config.mirror";
@@ -26,6 +52,10 @@ pub fn drain_plan(pods: &[Pod]) -> DrainPlan {
     for pod in pods {
         let phase = pod.status.as_ref().and_then(|s| s.phase.as_deref());
         if matches!(phase, Some("Succeeded" | "Failed")) {
+            continue;
+        }
+        if pod.metadata.deletion_timestamp.is_some() {
+            plan.terminating += 1;
             continue;
         }
         let owners = pod.metadata.owner_references.as_deref().unwrap_or_default();
@@ -83,6 +113,17 @@ mod tests {
         let failed = pod(json!({"status": {"phase": "Failed"}}));
         let plan = drain_plan(&[ds.clone(), ds, mirror, done, failed]);
         assert_eq!(plan, DrainPlan { daemonset: 2, mirror: 1, ..DrainPlan::default() });
+    }
+
+    #[test]
+    fn skips_terminating_pods_and_words_the_skips() {
+        let gone = pod(json!({"metadata": {"deletionTimestamp": "2026-01-01T00:00:00Z"}}));
+        let plan = drain_plan(&[gone]);
+        assert_eq!(plan, DrainPlan { terminating: 1, ..DrainPlan::default() });
+        assert_eq!(plan.skipped().unwrap(), "1 terminating pod");
+        let all = DrainPlan { daemonset: 2, mirror: 1, terminating: 3, ..DrainPlan::default() };
+        assert_eq!(all.skipped().unwrap(), "2 DaemonSet pods, 1 static pod and 3 terminating pods");
+        assert_eq!(DrainPlan::default().skipped(), None);
     }
 
     #[test]

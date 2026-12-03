@@ -20,7 +20,7 @@ use crate::explain_gather::ExplainKinds;
 use crate::feed::WatchHealth;
 use crate::model::age;
 use crate::model::columns::{ColKind, ColumnSet};
-use crate::model::drain::DrainPlan;
+use crate::model::drain::{DrainPlan, count};
 use crate::model::explain::Finding;
 use crate::model::filter::Filter;
 use crate::model::registry::{Registry, ResourceKind};
@@ -784,15 +784,31 @@ impl App {
     }
 
     fn confirm_drain(&mut self, node: String, plan: DrainPlan) {
-        let mut lines = vec![format!("Drain node {node}?"), format!("cordon it, then evict {} pods", plan.evict.len())];
+        let mut lines =
+            vec![format!("Drain node {node}?"), format!("cordon it, then evict {}", count(plan.evict.len(), "pod"))];
         if plan.daemonset + plan.mirror > 0 {
-            lines.push(format!("skips {} DaemonSet pods and {} static pods", plan.daemonset, plan.mirror));
+            lines.push(format!(
+                "skips {} and {}",
+                count(plan.daemonset, "DaemonSet pod"),
+                count(plan.mirror, "static pod")
+            ));
+        }
+        if plan.terminating > 0 {
+            lines.push(format!("skips {}: already being deleted", count(plan.terminating, "terminating pod")));
         }
         if plan.emptydir > 0 {
-            lines.push(format!("{} pods use emptyDir: their data is lost", plan.emptydir));
+            lines.push(if plan.emptydir == 1 {
+                "1 pod uses emptyDir: its data is lost".to_owned()
+            } else {
+                format!("{} pods use emptyDir: their data is lost", plan.emptydir)
+            });
         }
         if plan.unmanaged > 0 {
-            lines.push(format!("{} pods have no controller: they won't come back", plan.unmanaged));
+            lines.push(if plan.unmanaged == 1 {
+                "1 pod has no controller: it won't come back".to_owned()
+            } else {
+                format!("{} pods have no controller: they won't come back", plan.unmanaged)
+            });
         }
         self.confirm("Drain", lines, "Drain", Pending::Drain { node, plan });
     }

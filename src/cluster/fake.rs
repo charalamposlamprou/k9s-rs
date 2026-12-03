@@ -39,6 +39,8 @@ pub struct FakeCluster {
     /// Evictions refused with `Blocked` before they succeed, by
     /// "namespace/pod"; `usize::MAX` is forever.
     pub evict_blocked: Mutex<HashMap<String, usize>>,
+    /// "namespace/pod"s whose eviction never answers.
+    pub evict_hanging: Vec<String>,
     /// Names whose deletion fails.
     pub failing_deletes: Vec<String>,
     /// By plural.
@@ -60,6 +62,7 @@ impl FakeCluster {
             events: Vec::new(),
             changes: Mutex::default(),
             evict_blocked: Mutex::default(),
+            evict_hanging: Vec::new(),
             failing_deletes: Vec::new(),
             objects: Mutex::default(),
             live: broadcast::channel(1024).0,
@@ -240,6 +243,9 @@ impl Cluster for FakeCluster {
 
     async fn evict(&self, namespace: &str, pod: &str) -> Result<(), ClusterError> {
         let key = format!("{namespace}/{pod}");
+        if self.evict_hanging.contains(&key) {
+            std::future::pending::<()>().await;
+        }
         {
             let mut blocked = self.evict_blocked.lock().unwrap();
             if let Some(n) = blocked.get_mut(&key).filter(|n| **n > 0) {

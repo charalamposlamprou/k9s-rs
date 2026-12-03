@@ -527,8 +527,6 @@ impl Executor {
 const DRAIN_RETRY: Duration = Duration::from_secs(2);
 /// ...until this long after the drain started.
 const DRAIN_GIVE_UP: Duration = Duration::from_secs(60);
-/// Evictions in flight at once.
-const DRAIN_PARALLEL: usize = 5;
 
 /// The pods on `node` and what draining it does to them.
 async fn plan_drain(cluster: &dyn Cluster, pods_kind: &ResourceKind, node: &str) -> Result<DrainPlan, String> {
@@ -541,8 +539,7 @@ async fn plan_drain(cluster: &dyn Cluster, pods_kind: &ResourceKind, node: &str)
     Ok(drain_plan(&pods))
 }
 
-/// Cordons `node`, then evicts the planned pods, `DRAIN_PARALLEL` at a
-/// time. An eviction a disruption budget refuses is retried every `retry`
+/// Cordons `node`, then evicts the planned pods, all at once. An eviction a disruption budget refuses is retried every `retry`
 /// until `give_up` after the start. Cordoning failing is an error; so is any
 /// other failed eviction.
 async fn drain_node(
@@ -554,36 +551,41 @@ async fn drain_node(
 ) -> Result<String, String> {
     cluster.cordon(node, true).await.map_err(|e| format!("cordoning {node}: {e}"))?;
     let deadline = tokio::time::Instant::now() + give_up;
-    let calls: Vec<BoxFuture<'static, Result<bool, String>>> = plan
-        .evict
-        .into_iter()
-        .map(|(ns, name)| {
-            let cluster = cluster.clone();
-            let call = async move {
-                loop {
-                    match cluster.evict(&ns, &name).await {
-                        Ok(()) => return Ok(true),
-                        Err(ClusterError::Blocked(_)) if tokio::time::Instant::now() + retry <= deadline => {
-                            tokio::time::sleep(retry).await;
-                        }
-                        Err(ClusterError::Blocked(_)) => return Ok(false),
-                        Err(e) => return Err(format!("{ns}/{name}: {e}")),
+    // All at once: every pod retries until the shared deadline, so pods a
+    // budget holds back can't starve the ones queued behind them.
+    let calls = plan.evict.iter().map(|(ns, name)| {
+        let (cluster, ns, name) = (cluster.clone(), ns.clone(), name.clone());
+        async move {
+            loop {
+                match tokio::time::timeout(REQUEST_TIMEOUT, cluster.evict(&ns, &name)).await {
+                    Ok(Ok(())) => return Ok(true),
+                    Ok(Err(ClusterError::Blocked(_))) if tokio::time::Instant::now() + retry <= deadline => {
+                        tokio::time::sleep(retry).await;
                     }
+                    Ok(Err(ClusterError::Blocked(_))) => return Ok(false),
+                    Ok(Err(e)) => return Err(format!("{ns}/{name}: {e}")),
+                    Err(_) => return Err(format!("{ns}/{name}: timed out")),
                 }
-            };
-            FutureExt::boxed(call)
-        })
-        .collect();
-    let results: Vec<Result<bool, String>> = futures::stream::iter(calls).buffered(DRAIN_PARALLEL).collect().await;
+            }
+        }
+    });
+    let results: Vec<Result<bool, String>> = futures::future::join_all(calls).await;
     let evicted = results.iter().filter(|r| matches!(r, Ok(true))).count();
     let blocked = results.iter().filter(|r| matches!(r, Ok(false))).count();
     let failed = results.iter().filter(|r| r.is_err()).count();
-    let mut msg = format!("drained {node}: evicted {evicted}");
+    let mut msg = if plan.evict.is_empty() {
+        format!("drained {node}: nothing to evict")
+    } else {
+        format!("drained {node}: evicted {evicted}")
+    };
     if blocked > 0 {
         msg.push_str(&format!(", {blocked} still blocked by a disruption budget"));
     }
+    if let Some(skipped) = plan.skipped() {
+        msg.push_str(&format!("; skipped {skipped}"));
+    }
     match results.into_iter().find_map(Result::err) {
-        Some(first) => Err(format!("{msg}, {failed} failed: {first}")),
+        Some(first) => Err(format!("{msg}; {failed} failed: {first}")),
         None => Ok(msg),
     }
 }
@@ -682,12 +684,41 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn drain_reports_skipped_pods() {
+        let cluster = Arc::new(FakeCluster::new());
+        let p = DrainPlan { daemonset: 2, mirror: 1, ..plan(&["a"]) };
+        let res = drain_node(cluster, "n1", p, DRAIN_GIVE_UP, DRAIN_RETRY).await;
+        assert_eq!(res, Ok("drained n1: evicted 1; skipped 2 DaemonSet pods and 1 static pod".into()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn many_blocked_pods_all_keep_retrying_until_the_deadline() {
+        let cluster = FakeCluster::new();
+        let names: Vec<String> = (0..7).map(|i| format!("p{i}")).collect();
+        for n in &names[1..] {
+            cluster.evict_blocked.lock().unwrap().insert(format!("shop/{n}"), 15); // 15 x 2 s = 30 s
+        }
+        let cluster = Arc::new(cluster);
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let res = drain_node(cluster.clone(), "n1", plan(&refs), DRAIN_GIVE_UP, DRAIN_RETRY).await;
+        assert_eq!(res, Ok("drained n1: evicted 7".into()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_eviction_that_never_answers_times_out_as_a_failure() {
+        let mut cluster = FakeCluster::new();
+        cluster.evict_hanging = vec!["shop/hung".into()];
+        let res = drain_node(Arc::new(cluster), "n1", plan(&["a", "hung"]), DRAIN_GIVE_UP, DRAIN_RETRY).await;
+        assert_eq!(res, Err("drained n1: evicted 1; 1 failed: shop/hung: timed out".into()));
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn drain_of_a_node_with_nothing_to_evict_only_cordons() {
         let cluster = Arc::new(FakeCluster::new());
         let res =
             drain_node(cluster.clone(), "n1", DrainPlan { daemonset: 3, ..plan(&[]) }, DRAIN_GIVE_UP, DRAIN_RETRY)
                 .await;
-        assert_eq!(res, Ok("drained n1: evicted 0".into()));
+        assert_eq!(res, Ok("drained n1: nothing to evict; skipped 3 DaemonSet pods".into()));
         assert_eq!(*cluster.changes.lock().unwrap(), ["cordon nodes n1 on"]);
     }
 
