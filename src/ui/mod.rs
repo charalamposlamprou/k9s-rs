@@ -47,7 +47,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         }
     }
     draw_crumbs(frame, crumbs, app);
-    draw_hints(frame, hints, &hints_for(app));
+    draw_hints(frame, hints, fit_hints(hints_for(app), hints.width as usize));
     if let Some(o) = &app.overlay {
         overlay::draw(frame, o, &help_for(app));
     }
@@ -172,8 +172,41 @@ fn draw_crumbs(frame: &mut Frame, area: Rect, app: &App) {
     frame.render_widget(Line::from(spans), area);
 }
 
-fn hints_for(app: &App) -> Vec<(String, String)> {
-    let h = |k: &str, w: &str| (k.to_owned(), w.to_owned());
+/// A hint-bar entry; `priority` 0 is never dropped, higher drops first.
+#[derive(Debug, Clone, PartialEq)]
+struct Hint {
+    key: String,
+    what: String,
+    priority: u8,
+}
+
+const ALWAYS: u8 = 0;
+const HIGH: u8 = 1;
+const MEDIUM: u8 = 2;
+const LOW: u8 = 3;
+
+impl Hint {
+    fn width(&self) -> usize {
+        // " <key> what "
+        self.key.chars().count() + self.what.chars().count() + 5
+    }
+}
+
+/// Drop the lowest-priority hints (the latest first within a priority) until
+/// the bar fits `width`; the rest keep their order.
+fn fit_hints(mut hints: Vec<Hint>, width: usize) -> Vec<Hint> {
+    let mut total: usize = hints.iter().map(Hint::width).sum();
+    while total > width {
+        let Some(worst) = hints.iter().map(|h| h.priority).max().filter(|p| *p > ALWAYS) else { break };
+        let i = hints.iter().rposition(|h| h.priority == worst).expect("max exists");
+        total -= hints.remove(i).width();
+    }
+    hints
+}
+
+fn hints_for(app: &App) -> Vec<Hint> {
+    let hp = |k: &str, w: &str, priority: u8| Hint { key: k.to_owned(), what: w.to_owned(), priority };
+    let h = |k: &str, w: &str| hp(k, w, HIGH);
     match app.prompt.as_ref().map(|p| p.kind) {
         Some(PromptKind::Command) => {
             return vec![h("enter", "run"), h("tab", "complete"), h("↑↓", "suggestions"), h("esc", "cancel")];
@@ -183,7 +216,7 @@ fn hints_for(app: &App) -> Vec<(String, String)> {
     }
     // `?` early: when the bar is cut short, help still shows the rest.
     let search = if matches!(app.top(), Some(View::Text(_))) { "search" } else { "filter" };
-    let mut hints = vec![h(":", "command"), h("?", "help")];
+    let mut hints = vec![hp(":", "command", ALWAYS), hp("?", "help", ALWAYS)];
     if !matches!(app.top(), Some(View::Explain(_))) {
         hints.push(h("/", search));
     }
@@ -205,7 +238,12 @@ fn hints_for(app: &App) -> Vec<(String, String)> {
             match &t.mode {
                 TableMode::Contexts => hints.push(h("enter", "switch")),
                 TableMode::Containers { .. } => {
-                    hints.extend([h("enter", "logs"), h("y", "yaml"), h("X", "explain")]);
+                    hints.extend([
+                        h("enter", "logs"),
+                        hp("y", "yaml", MEDIUM),
+                        hp("X", "explain", MEDIUM),
+                        hp("E", "events", LOW),
+                    ]);
                     if !app.readonly {
                         hints.push(h("s", "shell"));
                     }
@@ -213,10 +251,10 @@ fn hints_for(app: &App) -> Vec<(String, String)> {
                 TableMode::Resource => {
                     hints.extend([
                         h("enter", "open"),
-                        h("y", "yaml"),
-                        h("d", "describe"),
-                        h("X", "explain"),
-                        h("E", "events"),
+                        hp("y", "yaml", MEDIUM),
+                        hp("d", "describe", MEDIUM),
+                        hp("X", "explain", MEDIUM),
+                        hp("E", "events", LOW),
                     ]);
                     if t.kind.is("", "pods") {
                         hints.push(h("l", "logs"));
@@ -226,10 +264,10 @@ fn hints_for(app: &App) -> Vec<(String, String)> {
                         if t.kind.is("", "pods") {
                             hints.push(h("s", "shell"));
                         } else if t.kind.group == "apps" && t.kind.plural != "daemonsets" {
-                            hints.push(h("s", "scale"));
+                            hints.push(hp("s", "scale", LOW));
                         }
                         if t.kind.group == "apps" && t.kind.plural != "replicasets" {
-                            hints.push(h("r", "restart"));
+                            hints.push(hp("r", "restart", LOW));
                         }
                     }
                 }
@@ -251,17 +289,17 @@ fn hints_for(app: &App) -> Vec<(String, String)> {
         Some(View::Explain(e)) => hints.extend([
             h("enter", "describe"),
             h("l", "logs"),
-            h("E", "events"),
-            h("r", "refresh"),
+            hp("E", "events", LOW),
+            hp("r", "refresh", LOW),
             h("w", if e.wrap { "clip" } else { "wrap" }),
             h("esc", "back"),
         ]),
         None => {}
     }
     if matches!(app.top(), Some(View::Table(_))) {
-        hints.push(h("^z", "faults"));
+        hints.push(hp("^z", "faults", LOW));
     }
-    hints.push(h("q", "quit"));
+    hints.push(hp("q", "quit", ALWAYS));
     hints
 }
 
@@ -319,9 +357,9 @@ pub fn help_for(app: &App) -> Vec<(&'static str, &'static str)> {
     keys
 }
 
-fn draw_hints(frame: &mut Frame, area: Rect, hints: &[(String, String)]) {
+fn draw_hints(frame: &mut Frame, area: Rect, hints: Vec<Hint>) {
     let mut spans = Vec::with_capacity(hints.len() * 2);
-    for (key, what) in hints {
+    for Hint { key, what, .. } in hints {
         spans.push(Span::styled(format!(" <{key}>"), theme::key()));
         spans.push(Span::styled(format!(" {what} "), theme::label()));
     }

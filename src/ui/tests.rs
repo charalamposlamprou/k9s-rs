@@ -510,3 +510,16 @@ fn explain_view_highlights_the_selected_title() {
     assert_ne!(bg(2), bg(5));
     assert_ne!(bg(6), bg(5), "its detail is not highlighted");
 }
+
+#[test]
+fn fit_hints_drops_lowest_priority_latest_first_and_keeps_order() {
+    let hint = |k: &str, p: u8| Hint { key: k.into(), what: "xx".into(), priority: p };
+    let all = vec![hint(":", 0), hint("a", 1), hint("b", 3), hint("c", 2), hint("d", 3), hint("q", 0)];
+    let keys = |v: Vec<Hint>| v.into_iter().map(|h| h.key).collect::<Vec<_>>();
+    let w = all[0].width(); // every hint is 8 wide
+    assert_eq!(keys(fit_hints(all.clone(), w * 6)), [":", "a", "b", "c", "d", "q"]);
+    assert_eq!(keys(fit_hints(all.clone(), w * 5)), [":", "a", "b", "c", "q"]);
+    assert_eq!(keys(fit_hints(all.clone(), w * 4)), [":", "a", "c", "q"]);
+    assert_eq!(keys(fit_hints(all.clone(), w * 3)), [":", "a", "q"]);
+    assert_eq!(keys(fit_hints(all.clone(), 1)), [":", "q"]);
+}
