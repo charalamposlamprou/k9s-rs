@@ -19,7 +19,12 @@ clean-room rewrite: no k9s code, config formats or visuals are copied.
 | 4 | Read actions: YAML, describe, logs, drill-down, `:ctx` | done | #5 |
 | 5 | Write actions: delete, edit, scale, restart, shell, `--readonly` → **MVP** | done | #6 |
 | 6 | Release pipeline (cargo-dist, Homebrew, tag-on-merge) | done (first release v0.1.0) | #7 |
-| 7+ | Post-MVP (see [After the MVP](#after-the-mvp)) | not started | |
+| 7 | Trust the screen: live/stale badge, auto-resume, context picker at startup, CLI | in progress | |
+| 8 | Triage: `ctrl-z` faults, `X` explain, `E` events | not started | |
+| 9 | Find things faster: `/-l`, `/-f`, command args, history, jump to owner, copy | not started | |
+| 10 | Bulk and node operations: marks, bulk delete, kill, cordon/drain, trigger, rollback | not started | |
+| 11 | Port-forwards: `shift-f`, background forwards, `:pf` | not started | |
+| 12 | Config and safety: config file, aliases, per-context read-only, guardrails, skins | not started | |
 
 ---
 
@@ -350,24 +355,122 @@ musl) and arm64 (musl); no Windows (Unix terminal APIs). macOS builds run on `ma
 GitHub retired `macos-14` (kseal's `dist-workspace.toml` still pins it, so kseal's next release
 will fail its macOS builds until it's changed the same way).
 
-## After the MVP
+## After the MVP: M7–M12 (approved 2026-12-03)
 
-7. **Filters and navigation:** `/-l` label selector (re-watches server-side), `/-f` fuzzy,
-   `:res ns`, `:res app=x`, `-`/`[`/`]` history, marks and bulk delete, `ctrl-k` kill, copy
-   name, `ctrl-w` wide, `ctrl-z` faults.
-8. **More actions:** port-forward and the port-forward list, previous logs, attach, jump to
-   owner, node cordon/uncordon/drain, CronJob trigger, Deployment rollback, ReplicaSets
-   from a Deployment.
-9. **Config:** `config.yaml`, user aliases, hotkeys, skins (our own schema), per-context
-   readonly and favorite namespaces.
-10. **Xray:** a tree view of ownership and references (Deployment → RS → Pod → containers,
-    ConfigMaps, Secrets, PVCs, ServiceAccount), with live updates.
-11. **Pulses:** a cluster dashboard (counts and health per kind, plus CPU/mem from
-    metrics-server when it's there), sparklines.
-12. **Plugins:** our own `plugins.yaml` (scope by kind, key, command, args, `$NAMESPACE`,
-    `$NAME`, `$CONTEXT`…, confirmation, a `dangerous` flag that readonly honours).
-13. **Benchmarks:** a built-in HTTP load generator over a port-forward, instead of
-    depending on `hey`.
+Chosen from a gap analysis against k9s and sofka (ideas only: no code, config formats or
+visuals are copied). One PR per milestone, each merged PR is a release. Every milestone keeps
+the architecture: `App::update -> Vec<Effect>` stays pure, the `Cluster` trait stays the only
+door to Kubernetes (with `FakeCluster` for tests), destructive actions confirm (Cancel by
+default) and honour `--readonly`. Each one ships unit tests, insta snapshots, and a kind run
+through `scripts/tui_drive.py` pasted into its PR. Task-level plans live in
+`docs/superpowers/plans/`.
+
+### M7: Trust the screen
+Today a table that already has rows goes silently stale when the API server drops, log
+streams don't come back, and a kubeconfig without a usable context is a hard error.
+- **Watch health.** The feed reports `Live` / `Reconnecting { since, error }` per view: the
+  first watcher error after data flips to reconnecting, the next event (or relist) flips back.
+  The table title shows `⟳ reconnecting 12s` (amber) and the rows dim while stale; the header
+  shows the cluster as unreachable while every view is reconnecting.
+- **Logs resume.** A following log stream that ends or fails (pod restart, disconnect) is
+  reopened with backoff (1 s → 10 s) from the last line's timestamp (`sinceTime`), dropping
+  lines already shown, with a `— reconnected —` marker. It stops when the pod is gone (404).
+  Previous logs never resume.
+- **Server version** is retried until it answers (5 s), so a cluster that was down at start
+  shows its version once it's back.
+- **Context picker at startup.** If the kubeconfig has contexts but no current one, or
+  `--context` names one that doesn't exist, the TUI opens on the `:ctx` picker (with a flash
+  saying why) instead of exiting; a kubeconfig with no contexts keeps the explanatory error.
+  `k9s-rs ctx` always opens the picker. A placeholder `Disconnected` cluster stands in until
+  one is picked.
+- **CLI.** `k9s-rs [RESOURCE]` opens that view (any alias; a CRD name waits for discovery),
+  `-A/--all-namespaces` (conflicts with `-n`), `k9s-rs completion <bash|zsh|fish|elvish|powershell>`
+  via `clap_complete`.
+- **Exit:** on kind, `docker stop` of the control plane flips the badge within 10 s, `docker
+  start` clears it and the pods table and an open log view resume with no keypress (the log
+  marker shows, no duplicate lines); a kubeconfig with contexts but no current one opens the
+  picker and picking connects; `k9s-rs deploy -A` opens deployments in all namespaces;
+  `k9s-rs completion zsh` prints a completion script.
+
+### M8: Triage
+- **`ctrl-z` faults-only** on any table: keeps rows whose health is Warn or Error (completed
+  pods and finished jobs hide); title shows `[faults]`; composes with `/` filters.
+- **`X` explain** (and `:explain`): a deterministic, evidence-based report of why the
+  selected object is unhealthy. Pure rules in `model/explain.rs` turn the object, its pods and
+  recent events into ranked findings (error > warn > info), each with evidence to jump to:
+  - pods: unschedulable (with the scheduler's message), image pull errors, crash loops (last
+    exit code / OOMKilled), container config errors (missing Secret/ConfigMap), readiness or
+    liveness failures, failing init containers, evicted, stuck terminating;
+  - deployments / statefulsets / daemonsets / replicasets: rollout progress (`Progressing`
+    false / deadline exceeded, unavailable replicas) plus the findings of their failing pods;
+  - jobs and cronjobs: backoff limit reached, failed pods, last scheduled run failed, suspended;
+  - PVCs: pending (no StorageClass, provisioning events); nodes: not ready, pressure
+    conditions, cordoned;
+  - recent `Warning` events (last hour) grouped by reason with counts.
+  A healthy object says so. `enter` opens a finding's object (describe), `l` its container's
+  logs (previous logs for a crash loop), `E` its events. Gathering (`explain_gather`) runs on
+  the `Cluster` trait, which gains `list(kind, namespace, label_selector, field_selector)`.
+- **`E` events** for the selected object: a live events table watched with
+  `involvedObject.uid=…`.
+- **Exit:** on kind, the first finding is right for a crash loop, a bad image, an
+  unschedulable pod, and a pending PVC; `ctrl-z` on the 5k-pod load shows only the Pending ones.
+
+### M9: Find things faster
+- **`/-l app=web`**: on `enter`, re-watches the view server-side with that label selector
+  (ANDed with a drill-down's own selector); `esc` drops it. **`/-f text`**: fuzzy
+  (subsequence, case-insensitive) match on names, live.
+- **Command arguments** in any order: `:po shop /web app=web,tier!=db` (namespace, filter,
+  label selector), `all`/`-A`.
+- **History**: `[` / `]` go back / forward through resource commands, `-` toggles the last two.
+- **`shift-j` jump to owner**: opens the controller owner's kind, filtered to that object.
+- **`c` copy name** to the clipboard (native clipboard, OSC 52 over SSH).
+- **Exit:** each runs on kind; the label filter's watch carries the selector (log line).
+
+### M10: Bulk and node operations
+- **Marks**: `space` marks and moves down, `ctrl-space` marks a range, `ctrl-\` clears; a
+  marker gutter and `[n marked]` in the title. Bulk `ctrl-d` delete and `ctrl-k` kill (force,
+  grace period 0) act on marks, else on the cursor row; the confirmation names the count and
+  the first objects. Kill asks too (unlike k9s).
+- **Nodes**: `u` cordon/uncordon; `r` drain = cordon + evictions via the Eviction API,
+  skipping DaemonSet and static pods, retrying PDB refusals up to 60 s and reporting what
+  stayed. The confirmation lists what would be evicted and how many pods use emptyDir.
+- **CronJob `t` trigger**: a Job from the jobTemplate, owned by the CronJob, annotated as a
+  manual run. **Deployment `ctrl-l` rollback** to the previous ReplicaSet revision.
+- All confirmed, all refused in read-only (app and client).
+- **Exit:** on kind (verified with kubectl): 5 marked pods deleted, a kill, a drain and
+  uncordon, a trigger, a rollback; read-only blocks every one.
+
+### M11: Port-forwards
+- **`shift-f`** on a pod or service: pick a declared port, then a local port (default: the
+  same, or +8000 below 1024). Services resolve to a ready pod through the selector and
+  `targetPort` (numbers or names).
+- Forwards run in the background (a local listener; one API stream per connection) and
+  survive navigation; `:pf` lists them (target, local → remote, connections, state) and
+  `ctrl-d` stops one. They stop on context switch and exit. The header shows the count.
+- Allowed in read-only (nothing in the cluster changes).
+- **Exit:** on kind, `curl localhost:<port>` reaches nginx through a pod forward and a service
+  forward while browsing other views; `:pf` stops one and the port closes.
+
+### M12: Config and safety
+- **Config file** `$XDG_CONFIG_HOME/k9s-rs/config.toml` (our own schema): `default_namespace`,
+  `default_view`, `readonly`, `skin`, `[aliases]`, per-context sections matched by glob
+  (`readonly`, `skin`, `default_namespace`). Remembered namespaces persist per context in
+  `$XDG_STATE_HOME/k9s-rs/state.toml`.
+- **Per-context read-only**: `--readonly` always wins; otherwise a matching context section
+  decides, re-evaluated on every `:ctx` switch (header shows `READONLY`).
+- **Guardrails** `[[guardrail]]`: `contexts`, `namespaces`, `resources`, `actions` globs, then
+  `deny = true` (with a `reason`) or `confirm = "type-name"` (the dialog wants the object's
+  name typed). The strictest matching rule wins; a rule can't weaken a default confirmation.
+- **Skins**: our own `dark`, `light` and `high-contrast` palettes; `auto` (default) asks the
+  terminal for its background (OSC 11, 100 ms timeout) and falls back to `dark`. `:skin name`
+  switches live.
+- **Exit:** on kind, a `*prod*`-style rule blocks delete on a matching context while another
+  context still deletes; a per-context read-only follows `:ctx`; aliases work; the light skin
+  renders.
+
+### Deferred (not planned yet)
+Xray tree, pulses dashboard, plugins and hotkeys, Helm inspector, Flux/Argo actions, session
+timeline, benchmarks, PVC browser, attach, wide columns. Revisit after M12.
 
 ## 7. Decisions (resolved 2026-12-02)
 
