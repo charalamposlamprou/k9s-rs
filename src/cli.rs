@@ -9,6 +9,10 @@ pub struct Args {
     #[command(subcommand)]
     pub command: Option<Sub>,
 
+    /// The view to open, any resource name or alias, e.g. `deploy`
+    #[arg(value_name = "RESOURCE")]
+    pub resource: Option<String>,
+
     /// Kubeconfig context to use (default: the current context)
     #[arg(long, global = true)]
     pub context: Option<String>,
@@ -16,6 +20,10 @@ pub struct Args {
     /// Namespace to start in (default: the context's namespace, or "default")
     #[arg(short, long, global = true)]
     pub namespace: Option<String>,
+
+    /// Start in all namespaces
+    #[arg(short = 'A', long, global = true, conflicts_with = "namespace")]
+    pub all_namespaces: bool,
 
     /// Kubeconfig file (default: $KUBECONFIG, then ~/.kube/config)
     #[arg(long, value_name = "PATH", global = true)]
@@ -38,6 +46,11 @@ pub struct Args {
 pub enum Sub {
     /// Pick a context, then connect
     Ctx,
+    /// Print a shell completion script
+    Completion {
+        #[arg(value_enum)]
+        shell: clap_complete::Shell,
+    },
 }
 
 #[cfg(test)]
@@ -63,6 +76,35 @@ mod tests {
         let a = Args::try_parse_from(["k9s-rs", "ctx"]).unwrap();
         assert_eq!(a.command, Some(Sub::Ctx));
         assert_eq!(Args::try_parse_from(["k9s-rs"]).unwrap().command, None);
+    }
+
+    #[test]
+    fn parses_resource_and_all_namespaces() {
+        let a = Args::try_parse_from(["k9s-rs", "deploy", "-A"]).unwrap();
+        assert_eq!((a.resource.as_deref(), a.all_namespaces, a.command), (Some("deploy"), true, None));
+        let a = Args::try_parse_from(["k9s-rs", "--all-namespaces", "ct", "--readonly"]).unwrap();
+        assert_eq!((a.resource.as_deref(), a.all_namespaces), (Some("ct"), true));
+        let a = Args::try_parse_from(["k9s-rs"]).unwrap();
+        assert_eq!((a.resource, a.all_namespaces), (None, false));
+    }
+
+    #[test]
+    fn ctx_is_still_the_subcommand_not_a_resource() {
+        let a = Args::try_parse_from(["k9s-rs", "ctx"]).unwrap();
+        assert_eq!((a.command, a.resource), (Some(Sub::Ctx), None));
+    }
+
+    #[test]
+    fn all_namespaces_conflicts_with_namespace() {
+        assert!(Args::try_parse_from(["k9s-rs", "-A", "-n", "shop"]).is_err());
+        assert!(Args::try_parse_from(["k9s-rs", "pods", "--namespace", "shop", "--all-namespaces"]).is_err());
+    }
+
+    #[test]
+    fn completion_subcommand() {
+        let a = Args::try_parse_from(["k9s-rs", "completion", "zsh"]).unwrap();
+        assert_eq!(a.command, Some(Sub::Completion { shell: clap_complete::Shell::Zsh }));
+        assert!(Args::try_parse_from(["k9s-rs", "completion", "nope"]).is_err());
     }
 
     #[test]

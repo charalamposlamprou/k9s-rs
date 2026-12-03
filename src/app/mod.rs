@@ -146,6 +146,17 @@ pub struct Flash {
     until: Instant,
 }
 
+/// What the command line asked to open first.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StartView {
+    /// Any resource name or alias; `None` is pods.
+    pub resource: Option<String>,
+    /// `-n`; applied to the first context picked from a picker start.
+    pub namespace: Option<String>,
+    /// `-A`.
+    pub all_namespaces: bool,
+}
+
 pub struct App {
     pub info: ClusterInfo,
     /// The kubeconfig's contexts, for `:ctx`.
@@ -165,6 +176,10 @@ pub struct App {
     pub page: usize,
     /// Namespaces for 1-9, in the order they were first used.
     pub favorites: Vec<String>,
+    /// Opened by `start()`; a picker start keeps it for the first context.
+    pub start_view: StartView,
+    /// A start resource discovery hasn't (yet) told us about.
+    pending_start: Option<String>,
     next_view: ViewId,
     quit: bool,
     dirty: bool,
@@ -186,6 +201,8 @@ impl App {
             now: age::now(),
             page: 20,
             favorites: Vec::new(),
+            start_view: StartView::default(),
+            pending_start: None,
             next_view: 1,
             quit: false,
             dirty: true,
@@ -226,8 +243,20 @@ impl App {
             return Vec::new();
         }
         let mut effects = vec![Effect::FetchServerVersion, Effect::Discover];
-        effects.extend(self.open("pods", None).unwrap_or_default());
+        let name = self.start_view.resource.clone().unwrap_or_else(|| "pods".into());
+        if self.registry.lookup(&name).is_some() {
+            effects.extend(self.open_start(&name));
+        } else {
+            // A CRD's name: discovery may know it.
+            self.flash_info(format!("waiting for discovery to find {name:?}…"));
+            self.pending_start = Some(name);
+        }
         effects
+    }
+
+    fn open_start(&mut self, name: &str) -> Vec<Effect> {
+        let ns = self.start_view.all_namespaces.then_some(NsArg::All);
+        self.open(name, ns).unwrap_or_default()
     }
 
     pub fn top(&self) -> Option<&View> {
@@ -271,8 +300,19 @@ impl App {
                 };
                 self.dirty = true;
             }
-            AppEvent::Discovered { kinds, .. } => {
+            AppEvent::Discovered { kinds, fresh } => {
                 self.registry = Registry::new(kinds);
+                let mut effects = Vec::new();
+                if let Some(name) = self.pending_start.clone() {
+                    if self.registry.lookup(&name).is_some() {
+                        self.pending_start = None;
+                        effects = self.open_start(&name);
+                    } else if fresh {
+                        self.pending_start = None;
+                        self.flash_error(format!("unknown resource {name:?}"));
+                        effects = self.open_start("pods");
+                    }
+                }
                 if let Some(p) = &mut self.prompt
                     && p.kind == PromptKind::Command
                 {
@@ -281,6 +321,7 @@ impl App {
                     input.chars().for_each(|c| p.push(c, &self.registry));
                 }
                 self.dirty = true;
+                return effects;
             }
             AppEvent::DiscoveryFailed(e) => self.flash_error(format!("discovery failed: {e}")),
             AppEvent::Rows { view, rows } => {
@@ -1160,8 +1201,16 @@ impl App {
     fn context_switched(&mut self, info: ClusterInfo, contexts: Vec<ClusterInfo>) -> Vec<Effect> {
         let mut effects = self.stop_all();
         let readonly = self.readonly;
-        let namespace = info.namespace.clone();
+        // Only the first context picked from a picker start gets the
+        // command line's view; later switches open pods.
+        let start_view = if self.server_version == ServerVersion::NoContext {
+            std::mem::take(&mut self.start_view)
+        } else {
+            StartView::default()
+        };
+        let namespace = start_view.namespace.clone().unwrap_or_else(|| info.namespace.clone());
         *self = App::new(info, namespace, readonly);
+        self.start_view = start_view;
         self.contexts = contexts;
         self.flash_info(format!("switched to {}", self.info.context));
         effects.extend(self.start());

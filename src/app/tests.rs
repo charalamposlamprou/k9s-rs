@@ -618,3 +618,94 @@ fn picker_quits_on_q() {
     type_str(&mut app, "q");
     assert!(app.should_quit());
 }
+
+fn with_crontab() -> Vec<ResourceKind> {
+    let mut kinds = Registry::builtin().kinds().to_vec();
+    let mut ct = kinds[0].clone();
+    (ct.group, ct.kind, ct.plural, ct.singular, ct.short_names) =
+        ("stable.example.com".into(), "CronTab".into(), "crontabs".into(), "crontab".into(), vec!["ct".into()]);
+    kinds.push(ct);
+    kinds
+}
+
+fn started(resource: Option<&str>, all_namespaces: bool) -> (App, Vec<Effect>) {
+    let mut app = App::new(FakeCluster::info(), "shop".into(), false);
+    app.start_view = StartView { resource: resource.map(Into::into), namespace: None, all_namespaces };
+    let effects = app.start();
+    (app, effects)
+}
+
+#[test]
+fn start_opens_the_requested_view() {
+    let (app, effects) = started(Some("deploy"), false);
+    assert!(matches!(&effects[2], Effect::Watch { kind, params, .. }
+        if kind.plural == "deployments" && params.namespace.as_deref() == Some("shop")));
+    assert_eq!(top_table(&app).title(), "deployments(shop)");
+    let (app, effects) = started(Some("deploy"), true);
+    assert!(matches!(&effects[2], Effect::Watch { params, .. } if params.namespace.is_none()));
+    assert_eq!(top_table(&app).title(), "deployments(all)");
+    let (app, _) = started(None, true);
+    assert_eq!(top_table(&app).title(), "pods(all)");
+}
+
+#[test]
+fn unknown_start_resource_waits_for_discovery() {
+    let (mut app, effects) = started(Some("ct"), true);
+    assert_eq!(effects.len(), 2, "only version + discovery: {effects:?}");
+    assert!(app.views.is_empty());
+    let flash = app.flash.as_ref().unwrap();
+    assert!(!flash.error && flash.text.contains("\"ct\""), "{flash:?}");
+    // The disk cache doesn't know it: keep waiting.
+    let effects = app.update(AppEvent::Discovered { kinds: Registry::builtin().kinds().to_vec(), fresh: false });
+    assert!(effects.is_empty() && app.views.is_empty());
+    // Fresh discovery does.
+    let effects = app.update(AppEvent::Discovered { kinds: with_crontab(), fresh: true });
+    assert!(
+        matches!(&effects[..], [Effect::Watch { kind, params, .. }]
+        if kind.group == "stable.example.com" && params.namespace.is_none()),
+        "{effects:?}"
+    );
+    // Done: later discoveries don't reopen anything.
+    assert!(app.update(AppEvent::Discovered { kinds: with_crontab(), fresh: true }).is_empty());
+    assert_eq!(app.views.len(), 1);
+}
+
+#[test]
+fn start_resource_found_in_the_cache_opens_at_once() {
+    let (mut app, _) = started(Some("ct"), false);
+    let effects = app.update(AppEvent::Discovered { kinds: with_crontab(), fresh: false });
+    assert!(matches!(&effects[..], [Effect::Watch { kind, .. }] if kind.plural == "crontabs"), "{effects:?}");
+}
+
+#[test]
+fn start_resource_still_unknown_after_fresh_discovery_opens_pods() {
+    let (mut app, _) = started(Some("nope"), false);
+    let effects = app.update(AppEvent::Discovered { kinds: Registry::builtin().kinds().to_vec(), fresh: true });
+    assert!(matches!(&effects[..], [Effect::Watch { kind, .. }] if kind.plural == "pods"), "{effects:?}");
+    let flash = app.flash.as_ref().unwrap();
+    assert!(flash.error && flash.text.contains("unknown resource \"nope\""), "{flash:?}");
+}
+
+#[test]
+fn picker_start_applies_the_start_view_to_the_first_context_only() {
+    let mut app = App::picker(FakeCluster::new().contexts_list(), false, None);
+    app.start_view =
+        StartView { resource: Some("deploy".into()), namespace: Some("shop".into()), all_namespaces: false };
+    app.start();
+    let info = |ns: &str| ClusterInfo { context: "kind-other".into(), namespace: ns.into(), ..FakeCluster::info() };
+    app.update(AppEvent::ContextSwitched { info: info("infra"), contexts: Vec::new() });
+    assert_eq!(top_table(&app).title(), "deployments(shop)");
+    // A later :ctx switch opens pods in the new context's namespace.
+    app.update(AppEvent::ContextSwitched { info: info("infra"), contexts: Vec::new() });
+    assert_eq!(top_table(&app).title(), "pods(infra)");
+}
+
+#[test]
+fn picker_start_with_all_namespaces() {
+    let mut app = App::picker(FakeCluster::new().contexts_list(), false, None);
+    app.start_view = StartView { resource: None, namespace: None, all_namespaces: true };
+    app.start();
+    let other = ClusterInfo { context: "kind-other".into(), namespace: "infra".into(), ..FakeCluster::info() };
+    app.update(AppEvent::ContextSwitched { info: other, contexts: Vec::new() });
+    assert_eq!(top_table(&app).title(), "pods(all)");
+}

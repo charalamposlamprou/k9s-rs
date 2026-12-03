@@ -46,10 +46,26 @@ editor hand-off use Unix terminal APIs.
 k9s-rs                        # current kubeconfig context
 k9s-rs --context kind-dev -n shop
 k9s-rs --readonly             # no action can change the cluster
+k9s-rs deploy -A              # open deployments, in all namespaces
+k9s-rs ctx                    # pick a context first
+k9s-rs completion zsh > ~/.zfunc/_k9s-rs
+```
+
+`[RESOURCE]` is any name or alias `:` accepts, a CRD's short name included
+(it waits for discovery to find those).
+
+Completions, for `zsh`, `bash`, `fish`, `elvish` or `powershell`:
+
+```sh
+k9s-rs completion zsh > ~/.zfunc/_k9s-rs        # with ~/.zfunc in $fpath, before compinit
+k9s-rs completion bash > ~/.local/share/bash-completion/completions/k9s-rs
+k9s-rs completion fish > ~/.config/fish/completions/k9s-rs.fish
 ```
 
 | Flag | |
 |---|---|
+| `[RESOURCE]` | the view to open first (default: pods), e.g. `deploy`, `svc`, `ct` |
+| `-A, --all-namespaces` | start in all namespaces (conflicts with `-n`) |
 | `--context NAME` | kubeconfig context (default: the current one) |
 | `-n, --namespace NS` | namespace to start in |
 | `--kubeconfig PATH` | kubeconfig file (default: `$KUBECONFIG`, then `~/.kube/config`) |

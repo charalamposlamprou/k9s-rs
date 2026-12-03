@@ -3,9 +3,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use clap::Parser;
+use clap::{CommandFactory, Parser};
 
-use k9s_rs::app::App;
+use k9s_rs::app::{App, StartView};
 use k9s_rs::cli::{Args, Sub};
 use k9s_rs::cluster::Cluster;
 use k9s_rs::cluster::disconnected::Disconnected;
@@ -14,6 +14,11 @@ use k9s_rs::{logging, tui};
 
 fn main() -> Result<()> {
     let args = Args::parse();
+    // Before logging and the kubeconfig: it needs neither.
+    if let Some(Sub::Completion { shell }) = args.command {
+        clap_complete::generate(shell, &mut Args::command(), "k9s-rs", &mut io::stdout());
+        return Ok(());
+    }
     let log = logging::init(args.log_file.as_deref(), &args.log_level)?;
     tracing::info!(version = env!("CARGO_PKG_VERSION"), log = %log.path.display(), "starting");
 
@@ -33,6 +38,11 @@ fn main() -> Result<()> {
         let opts = ConnectOpts { kubeconfig: kubeconfig.clone(), context: Some(context), readonly };
         Box::pin(async move { Ok(Arc::new(KubeCluster::connect(opts).await?) as Arc<dyn Cluster>) })
     });
+    let start_view = StartView {
+        resource: args.resource.clone(),
+        namespace: args.namespace.clone(),
+        all_namespaces: args.all_namespaces,
+    };
     let (cluster, app): (Arc<dyn Cluster>, App) = match start {
         Startup::Connect(name) => {
             let cluster =
@@ -40,10 +50,12 @@ fn main() -> Result<()> {
             let namespace = args.namespace.clone().unwrap_or_else(|| cluster.info().namespace.clone());
             let mut app = App::new(cluster.info().clone(), namespace, args.readonly);
             app.contexts = cluster.contexts();
+            app.start_view = start_view;
             (Arc::new(cluster), app)
         }
         Startup::Pick { reason } => {
-            let app = App::picker(contexts.all.clone(), args.readonly, reason);
+            let mut app = App::picker(contexts.all.clone(), args.readonly, reason);
+            app.start_view = start_view;
             (Arc::new(Disconnected::new(contexts.all)), app)
         }
     };

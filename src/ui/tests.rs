@@ -311,3 +311,12 @@ fn every_view_offers_help() {
         assert!(hints.contains("<?> help"), "after {k:?}: {hints}");
     }
 }
+
+#[test]
+fn no_view_yet_draws_the_frame_without_a_body() {
+    let mut app = App::new(FakeCluster::info(), "shop".into(), false);
+    app.start_view.resource = Some("ct".into());
+    app.start();
+    assert!(app.views.is_empty());
+    insta::assert_snapshot!(render(&mut app));
+}
