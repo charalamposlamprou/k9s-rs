@@ -1318,14 +1318,16 @@ fn three_commands() -> App {
 #[test]
 fn history_back_and_forward_reopen_commands() {
     let mut a = three_commands();
-    assert_eq!(a.history, ["deploy kube-system", "svc all", "cm shop"]);
+    assert_eq!(a.history, ["pods default", "deploy kube-system", "svc all", "cm shop"]);
     assert_eq!(titles_after(&mut a, "["), "services(all)");
     assert_eq!(titles_after(&mut a, "["), "deployments(kube-system)");
-    assert_eq!(titles_after(&mut a, "["), "deployments(kube-system)", "start: nothing");
+    assert_eq!(titles_after(&mut a, "["), "pods(default)", "the start view");
+    assert_eq!(titles_after(&mut a, "["), "pods(default)", "start: nothing");
+    assert_eq!(titles_after(&mut a, "]"), "deployments(kube-system)");
     assert_eq!(titles_after(&mut a, "]"), "services(all)");
     assert_eq!(titles_after(&mut a, "]"), "configmaps(shop)");
     assert_eq!(titles_after(&mut a, "]"), "configmaps(shop)", "end: nothing");
-    assert_eq!(a.history.len(), 3, "replays are not recorded");
+    assert_eq!(a.history.len(), 4, "replays are not recorded");
 }
 
 #[test]
@@ -1333,30 +1335,74 @@ fn new_command_after_going_back_truncates_forward() {
     let mut a = three_commands();
     titles_after(&mut a, "[[");
     a.run("po all");
-    assert_eq!(a.history, ["deploy kube-system", "po all"]);
+    assert_eq!(a.history, ["pods default", "deploy kube-system", "po all"]);
     assert_eq!(titles_after(&mut a, "]"), "pods(all)");
     assert_eq!(titles_after(&mut a, "["), "deployments(kube-system)");
 }
 
 #[test]
-fn history_toggle_swaps_the_last_two() {
+fn history_toggle_right_after_a_command_goes_back_and_again_returns() {
     let mut a = three_commands();
     assert_eq!(titles_after(&mut a, "-"), "services(all)");
     assert_eq!(titles_after(&mut a, "-"), "configmaps(shop)");
-    assert_eq!(titles_after(&mut a, "-"), "services(all)");
-    assert_eq!(a.history.len(), 3);
+    assert_eq!(titles_after(&mut a, "- -"), "configmaps(shop)");
+    assert_eq!(a.history.len(), 4);
 }
 
 #[test]
-fn history_toggle_needs_two_entries() {
+fn history_toggle_returns_to_the_view_just_left_not_the_newest() {
     let mut a = app();
+    for line in ["deploy", "svc all", "po shop /web app=web"] {
+        a.run(line);
+    }
+    assert_eq!(titles_after(&mut a, "[[]"), "services(all)");
+    assert_eq!(titles_after(&mut a, "-"), "deployments(default)");
+    assert_eq!(titles_after(&mut a, "-"), "services(all)");
+}
+
+#[test]
+fn history_toggle_from_the_start_view_goes_back_to_it() {
+    let mut a = app();
+    assert_eq!(a.history, ["pods default"]);
     a.update(key(KeyCode::Char('-')));
-    assert!(a.flash.is_none());
+    assert!(a.flash.is_none(), "nothing before the start view");
+    assert_eq!(top_table(&a).title(), "pods(default)");
     a.run("svc all");
-    let title = top_table(&a).title();
+    assert_eq!(titles_after(&mut a, "-"), "pods(default)");
+    assert_eq!(titles_after(&mut a, "-"), "services(all)");
+}
+
+#[test]
+fn history_toggle_does_nothing_without_a_previous_view() {
+    let mut a = app();
     assert!(a.update(key(KeyCode::Char('-'))).is_empty());
-    assert_eq!(top_table(&a).title(), title);
     assert!(a.flash.is_none());
+    let mut a = three_commands();
+    a.history_prev = None;
+    assert!(a.update(key(KeyCode::Char('-'))).is_empty());
+    assert_eq!(top_table(&a).title(), "configmaps(shop)");
+}
+
+#[test]
+fn history_toggle_survives_the_cap_dropping_the_oldest() {
+    let mut a = app();
+    for i in 0..60 {
+        a.run(&format!("po ns{i}"));
+    }
+    assert_eq!(titles_after(&mut a, "-"), "pods(ns58)");
+    assert_eq!(titles_after(&mut a, "-"), "pods(ns59)");
+}
+
+#[test]
+fn start_view_records_cluster_scoped_and_all_namespace_commands() {
+    let mut a = App::new(FakeCluster::info(), "shop".into(), false);
+    a.start_view = StartView { resource: Some("nodes".into()), ..StartView::default() };
+    a.start();
+    assert_eq!(a.history, ["nodes"]);
+    let mut a = App::new(FakeCluster::info(), "shop".into(), false);
+    a.start_view = StartView { resource: Some("deploy".into()), all_namespaces: true, ..StartView::default() };
+    a.start();
+    assert_eq!(a.history, ["deploy all"]);
 }
 
 #[test]
@@ -1366,7 +1412,7 @@ fn consecutive_duplicates_are_stored_once() {
     a.run("  svc all ");
     a.run("cm");
     a.run("svc all");
-    assert_eq!(a.history, ["svc all", "cm all", "svc all"]);
+    assert_eq!(a.history, ["pods default", "svc all", "cm all", "svc all"]);
 }
 
 #[test]
@@ -1389,9 +1435,9 @@ fn only_successful_resource_commands_are_recorded() {
     a.run("nosuchthing");
     a.run("po a b");
     a.run("");
-    assert!(a.history.is_empty());
+    assert_eq!(a.history, ["pods default"], "only the start view");
     a.run("q");
-    assert!(a.history.is_empty());
+    assert_eq!(a.history, ["pods default"]);
 }
 
 #[test]
@@ -1401,7 +1447,7 @@ fn history_remembers_the_namespace_it_opened_in() {
     a.run("po");
     a.run("nodes");
     a.run("po all");
-    assert_eq!(a.history, ["po shop", "nodes", "po all"]);
+    assert_eq!(a.history, ["pods shop", "po shop", "nodes", "po all"]);
     a.update(key(KeyCode::Char('3')));
     a.run("svc");
     assert_eq!(a.history.last().unwrap(), "svc kube-system");
@@ -1412,10 +1458,10 @@ fn history_remembers_the_namespace_it_opened_in() {
 #[test]
 fn history_position_stays_when_a_replay_fails() {
     let mut a = three_commands();
-    assert_eq!(a.history_pos, 2);
+    assert_eq!(a.history_pos, 3);
     a.server_version = ServerVersion::NoContext;
     assert!(a.update(key(KeyCode::Char('['))).is_empty());
-    assert_eq!(a.history_pos, 2, "the view did not change, neither does the position");
+    assert_eq!(a.history_pos, 3, "the view did not change, neither does the position");
     assert!(a.flash.is_some());
 }
 
@@ -1428,7 +1474,7 @@ fn history_keys_do_nothing_in_the_contexts_picker() {
         a.update(key(KeyCode::Char(c)));
         assert_eq!(top_table(&a).title(), "contexts", "{c}");
     }
-    assert_eq!(a.history_pos, 2);
+    assert_eq!(a.history_pos, 3);
 }
 
 fn owned_pod(owner: Option<(&str, &str, &str)>) -> RowRef {
@@ -1511,4 +1557,102 @@ fn c_copies_the_selected_name() {
 fn c_with_nothing_selected_does_nothing() {
     let mut app = app();
     assert!(type_str(&mut app, "c").is_empty());
+}
+
+#[test]
+fn j_with_a_cluster_scoped_owner_pushes_it_without_a_namespace() {
+    let mut app = app_with_row(owned_pod(Some(("v1", "Node", "node-1"))));
+    let effects = type_str(&mut app, "J");
+    let Effect::Watch { kind, params, .. } = &effects[0] else { panic!("{effects:?}") };
+    assert_eq!(kind.plural, "nodes");
+    assert_eq!(params.namespace, None);
+    assert_eq!(top_table(&app).namespace, None);
+    assert_eq!(top_table(&app).title(), "nodes");
+    assert_eq!(top_table(&app).model.filter().unwrap().raw, r"^node\-1$");
+}
+
+fn events_view() -> App {
+    let mut app = app();
+    set_rows(&mut app, vec![row_with("web-1", "shop", |r| r.key = "uid-1".into())]);
+    type_str(&mut app, "E");
+    app
+}
+
+#[test]
+fn label_filter_on_an_events_view_keeps_its_field_selector() {
+    let mut app = events_view();
+    let title = top_table(&app).title();
+    let effects = type_str(&mut app, "/-l app=web\n");
+    let params = watch_params(&effects);
+    assert_eq!(params.field_selector.as_deref(), Some("involvedObject.uid=uid-1"));
+    assert_eq!(params.label_selector.as_deref(), Some("app=web"));
+    assert_eq!(top_table(&app).title(), title);
+    assert_eq!(top_table(&app).field_selector.as_deref(), Some("involvedObject.uid=uid-1"));
+    // Clearing it with esc keeps the field selector too.
+    let effects = app.update(key(KeyCode::Esc));
+    let params = watch_params(&effects);
+    assert_eq!(params.field_selector.as_deref(), Some("involvedObject.uid=uid-1"));
+    assert_eq!(params.label_selector, None);
+    assert_eq!(top_table(&app).title(), title);
+}
+
+#[test]
+fn label_filter_keeps_the_sort() {
+    let mut app = app();
+    type_str(&mut app, "N");
+    let sort = top_table(&app).model.sort();
+    type_str(&mut app, "/-l app=web\n");
+    assert_eq!(top_table(&app).model.sort(), sort);
+    app.update(key(KeyCode::Esc));
+    assert_eq!(top_table(&app).model.sort(), sort);
+}
+
+#[test]
+fn switching_namespace_keeps_the_label_filter_sort_filter_and_faults() {
+    let mut app = app();
+    type_str(&mut app, "N");
+    let sort = top_table(&app).model.sort();
+    type_str(&mut app, "/web\n");
+    app.update(AppEvent::Input(Event::Key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::CONTROL))));
+    type_str(&mut app, "/");
+    ctrl_u(&mut app);
+    type_str(&mut app, "-l app=web\n");
+    let effects = type_str(&mut app, "2");
+    let params = watch_params(&effects);
+    assert_eq!(params.namespace.as_deref(), Some("kube-system"));
+    assert_eq!(params.label_selector.as_deref(), Some("app=web"));
+    let t = top_table(&app);
+    assert_eq!(t.label_filter.as_deref(), Some("app=web"));
+    assert_eq!(t.model.sort(), sort);
+    assert_eq!(t.model.filter().map(|f| f.raw.as_str()), Some("web"));
+    assert!(t.model.faults_only());
+}
+
+#[test]
+fn the_same_label_filter_does_not_rewatch() {
+    let mut app = app();
+    // None active, empty selector.
+    assert!(type_str(&mut app, "/-l \n").is_empty());
+    let id = top_table(&app).id;
+    type_str(&mut app, "/-l app=web\n");
+    let id2 = top_table(&app).id;
+    assert_ne!(id, id2);
+    assert!(type_str(&mut app, "/-l app=web\n").is_empty());
+    assert_eq!(top_table(&app).id, id2, "same view, same watch");
+}
+
+#[test]
+fn an_invalid_label_selector_shows_the_error_and_esc_drops_it() {
+    let mut app = app();
+    type_str(&mut app, "/-l app=(\n");
+    let id = top_table(&app).id;
+    let health =
+        WatchHealth::Reconnecting { since: 100, error: "unable to parse requirement".into(), unreachable: false };
+    app.update(AppEvent::WatchHealth { view: id, health: health.clone() });
+    assert_eq!(top_table(&app).health, health);
+    let effects = app.update(key(KeyCode::Esc));
+    assert!(matches!(effects[0], Effect::Unwatch(v) if v == id), "{effects:?}");
+    assert_eq!(watch_params(&effects).label_selector, None);
+    assert!(top_table(&app).label_filter.is_none());
+    assert_eq!(top_table(&app).health, WatchHealth::Live);
 }

@@ -41,6 +41,9 @@ pub struct TableView {
     /// `/-l selector`: a label selector the server applies, on top of
     /// `selector`.
     pub label_filter: Option<String>,
+    /// The field selector the watch carries, e.g. an events view's
+    /// `involvedObject.uid`; kept across re-watches.
+    pub field_selector: Option<String>,
     /// What this was opened from, e.g. "deployment/web".
     pub parent: Option<String>,
     pub model: TableModel,

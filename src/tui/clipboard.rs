@@ -16,8 +16,13 @@ const TOOLS: &[(&str, &[&str])] = &[
     ("xsel", &["--clipboard", "--input"]),
 ];
 
-/// The first of the known clipboard commands among `available`.
-pub fn pick_clipboard(available: &[&str]) -> Option<&'static str> {
+/// The first of the known clipboard commands among `available`; none over
+/// SSH, where it would fill the remote machine's clipboard and OSC 52 reaches
+/// the one the user is looking at.
+pub fn pick_clipboard(available: &[&str], ssh: bool) -> Option<&'static str> {
+    if ssh {
+        return None;
+    }
     TOOLS.iter().map(|(n, _)| *n).find(|n| available.contains(n))
 }
 
@@ -28,7 +33,8 @@ fn on_path(name: &str) -> bool {
 /// The clipboard command installed here, with its arguments.
 pub fn installed_tool() -> Option<(&'static str, &'static [&'static str])> {
     let available: Vec<&str> = TOOLS.iter().map(|(n, _)| *n).filter(|n| on_path(n)).collect();
-    let tool = pick_clipboard(&available)?;
+    let ssh = ["SSH_TTY", "SSH_CONNECTION"].iter().any(|v| std::env::var_os(v).is_some());
+    let tool = pick_clipboard(&available, ssh)?;
     TOOLS.iter().find(|(n, _)| *n == tool).copied()
 }
 
@@ -86,10 +92,16 @@ mod tests {
 
     #[test]
     fn picks_the_first_available_in_preference_order() {
-        assert_eq!(pick_clipboard(&["xsel", "xclip"]), Some("xclip"));
-        assert_eq!(pick_clipboard(&["wl-copy", "pbcopy"]), Some("pbcopy"));
-        assert_eq!(pick_clipboard(&["ls"]), None);
-        assert_eq!(pick_clipboard(&[]), None);
+        assert_eq!(pick_clipboard(&["xsel", "xclip"], false), Some("xclip"));
+        assert_eq!(pick_clipboard(&["wl-copy", "pbcopy"], false), Some("pbcopy"));
+        assert_eq!(pick_clipboard(&["ls"], false), None);
+        assert_eq!(pick_clipboard(&[], false), None);
+    }
+
+    #[test]
+    fn over_ssh_the_terminal_clipboard_is_used_instead_of_a_command() {
+        assert_eq!(pick_clipboard(&["pbcopy", "xclip"], true), None);
+        assert_eq!(pick_clipboard(&[], true), None);
     }
 
     #[test]
