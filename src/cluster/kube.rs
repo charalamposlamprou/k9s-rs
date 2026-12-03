@@ -172,6 +172,7 @@ impl Cluster for KubeCluster {
             follow: opts.follow,
             tail_lines: opts.tail_lines,
             previous: opts.previous,
+            since_time: opts.since_time.as_deref().and_then(|t| t.parse().ok()),
             timestamps: true,
             ..LogParams::default()
         };

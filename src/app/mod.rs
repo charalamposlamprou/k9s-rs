@@ -75,6 +75,10 @@ pub enum AppEvent {
         view: ViewId,
         error: Option<String>,
     },
+    /// The log stream dropped and was reopened.
+    LogResumed {
+        view: ViewId,
+    },
     ContextSwitched {
         info: ClusterInfo,
         contexts: Vec<ClusterInfo>,
@@ -301,6 +305,12 @@ impl App {
             AppEvent::LogLines { view, lines } => {
                 if let Some(View::Logs(l)) = self.views.iter_mut().find(|v| v.id() == view) {
                     l.push(lines);
+                    self.dirty = true;
+                }
+            }
+            AppEvent::LogResumed { view } => {
+                if let Some(View::Logs(l)) = self.views.iter_mut().find(|v| v.id() == view) {
+                    l.push(vec![LogView::MARK.to_owned()]);
                     self.dirty = true;
                 }
             }
@@ -1066,7 +1076,7 @@ impl App {
             height: 20,
             ended: None,
         }));
-        let opts = LogOpts { follow: !previous, tail_lines: Some(LOG_TAIL), previous };
+        let opts = LogOpts { follow: !previous, tail_lines: Some(LOG_TAIL), previous, since_time: None };
         vec![Effect::Logs { view: id, target, opts }]
     }
 

@@ -7,6 +7,7 @@
 //! Editing and shells take the terminal over: the loop stops reading input,
 //! leaves the TUI, runs them, and comes back with a full redraw.
 
+mod logstream;
 mod suspend;
 
 use std::collections::HashMap;
@@ -19,7 +20,6 @@ use anyhow::Result;
 use crossterm::event;
 use crossterm::terminal::{self, EnterAlternateScreen, LeaveAlternateScreen};
 use crossterm::{cursor, execute};
-use futures::StreamExt;
 use futures::future::BoxFuture;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
@@ -36,8 +36,8 @@ use crate::render;
 use crate::{feed, ui};
 
 const TICK: Duration = Duration::from_secs(1);
-/// Log lines are handed to the UI in batches at most this often.
-const LOG_BATCH: Duration = Duration::from_millis(50);
+/// How often an unreachable server is asked for its version again.
+const VERSION_RETRY: Duration = Duration::from_secs(5);
 /// Bound one-shot requests, so a hung API server can't leave a view loading.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -223,45 +223,6 @@ fn spawn_ticker(tx: UnboundedSender<AppEvent>) -> JoinHandle<()> {
     })
 }
 
-/// Forwards log lines in batches, so a chatty pod costs a redraw per batch,
-/// not per line.
-async fn stream_logs(
-    view: ViewId,
-    mut lines: futures::stream::BoxStream<'static, Result<String, String>>,
-    tx: UnboundedSender<AppEvent>,
-) {
-    let mut batch = Vec::new();
-    let mut deadline: Option<tokio::time::Instant> = None;
-    loop {
-        let flush_at = deadline.unwrap_or_else(tokio::time::Instant::now);
-        tokio::select! {
-            biased;
-            line = lines.next() => match line {
-                Some(Ok(l)) => {
-                    batch.push(l);
-                    deadline.get_or_insert_with(|| tokio::time::Instant::now() + LOG_BATCH);
-                }
-                Some(Err(e)) => {
-                    let _ = tx.send(AppEvent::LogLines { view, lines: std::mem::take(&mut batch) });
-                    let _ = tx.send(AppEvent::LogEnded { view, error: Some(e) });
-                    return;
-                }
-                None => {
-                    let _ = tx.send(AppEvent::LogLines { view, lines: std::mem::take(&mut batch) });
-                    let _ = tx.send(AppEvent::LogEnded { view, error: None });
-                    return;
-                }
-            },
-            _ = tokio::time::sleep_until(flush_at), if deadline.is_some() => {
-                deadline = None;
-                if tx.send(AppEvent::LogLines { view, lines: std::mem::take(&mut batch) }).is_err() {
-                    return;
-                }
-            }
-        }
-    }
-}
-
 /// For a kind without its own columns that may be a CRD, its printer
 /// columns, which the UI is told about before any rows arrive.
 async fn crd_columns(
@@ -330,11 +291,18 @@ impl Executor {
         match effect {
             Effect::FetchServerVersion => {
                 tokio::spawn(async move {
-                    let res = cluster.server_version().await.map_err(|e| {
-                        tracing::warn!("server version: {e}");
-                        e.to_string()
-                    });
-                    let _ = tx.send(AppEvent::ServerVersion(res));
+                    // Until it answers, so the header recovers by itself.
+                    loop {
+                        let res = cluster.server_version().await.map_err(|e| {
+                            tracing::warn!("server version: {e}");
+                            e.to_string()
+                        });
+                        let done = res.is_ok();
+                        if tx.send(AppEvent::ServerVersion(res)).is_err() || done {
+                            break;
+                        }
+                        tokio::time::sleep(VERSION_RETRY).await;
+                    }
                 });
             }
             Effect::Discover => {
@@ -404,8 +372,7 @@ impl Executor {
                 });
             }
             Effect::Logs { view, target, opts } => {
-                let lines = cluster.logs(&target, opts);
-                let handle = tokio::spawn(stream_logs(view, lines, tx));
+                let handle = tokio::spawn(logstream::stream_logs(view, cluster, target, opts, tx));
                 self.track(view, handle);
             }
             Effect::Delete(target) => self.change(format!("deleted {}", target.label()), async move {

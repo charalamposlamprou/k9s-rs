@@ -242,6 +242,21 @@ fn logs_follow_the_newest_lines() {
 }
 
 #[test]
+fn logs_show_a_marker_where_the_stream_was_reopened() {
+    let mut app = app("shop", false);
+    pods(&mut app, &[("shop", "web-1", 45)]);
+    let effects = press(&mut app, KeyCode::Char('l'));
+    let crate::app::Effect::Logs { view, .. } = effects[0] else { panic!("{effects:?}") };
+    app.update(AppEvent::LogLines { view, lines: vec!["2026-01-01T00:00:01.000000000Z before".into()] });
+    app.update(AppEvent::LogResumed { view });
+    app.update(AppEvent::LogLines { view, lines: vec!["2026-01-01T00:00:02.000000000Z after".into()] });
+    let screen = render(&mut app);
+    assert!(screen.contains("— reconnected —") && !screen.contains('\u{1}'), "{screen}");
+    keys(&mut app, "t");
+    assert!(render(&mut app).contains("— reconnected —"));
+}
+
+#[test]
 fn confirm_dialog_starts_on_cancel() {
     let mut app = app("shop", false);
     keys(&mut app, ":secret\n");
