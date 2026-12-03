@@ -120,35 +120,44 @@ async fn owned_jobs(
     Ok(owned)
 }
 
-/// Events whose involved object has one of `uids`: one list of the
-/// namespace's events, filtered here. Cluster-scoped objects (nodes) have
-/// their events looked up by uid instead.
+/// With at most this many uids, one server-side `events_for` each is cheaper
+/// than listing (and filtering) every event of the namespace.
+const FEW_UIDS: usize = 10;
+
+/// Events whose involved object has one of `uids`. A few uids are looked up
+/// one by one through the field selector; many (a big workload) take one
+/// list of the namespace's events, filtered before they are converted.
 async fn events_about(
     cluster: &dyn Cluster,
     registry: &Registry,
     namespace: Option<&str>,
     uids: &HashSet<String>,
 ) -> Vec<Event> {
-    let events = match (namespace, registry.lookup("events")) {
-        (Some(ns), Some(kind)) => match cluster.list(kind, Some(ns), None, None).await {
-            Ok(list) => list.iter().filter_map(typed::<Event>).collect(),
+    if let (Some(ns), Some(kind)) = (namespace, registry.lookup("events"))
+        && uids.len() > FEW_UIDS
+    {
+        return match cluster.list(kind, Some(ns), None, None).await {
+            Ok(list) => list
+                .iter()
+                .filter(|o| {
+                    o.data.pointer("/involvedObject/uid").and_then(|u| u.as_str()).is_some_and(|u| uids.contains(u))
+                })
+                .filter_map(typed::<Event>)
+                .collect(),
             Err(e) => {
                 tracing::warn!("events in {ns}: {e}");
                 Vec::new()
             }
-        },
-        _ => {
-            let mut all = Vec::new();
-            for uid in uids {
-                match cluster.events_for(None, uid).await {
-                    Ok(list) => all.extend(list),
-                    Err(e) => tracing::warn!("events for {uid}: {e}"),
-                }
-            }
-            return all;
+        };
+    }
+    let mut all = Vec::new();
+    for uid in uids {
+        match cluster.events_for(namespace, uid).await {
+            Ok(list) => all.extend(list),
+            Err(e) => tracing::warn!("events for {uid}: {e}"),
         }
-    };
-    events.into_iter().filter(|e| e.involved_object.uid.as_ref().is_some_and(|u| uids.contains(u))).collect()
+    }
+    all
 }
 
 #[cfg(test)]
@@ -181,7 +190,7 @@ mod tests {
 
     #[tokio::test]
     async fn gather_a_deployment_collects_its_pods_and_their_events() {
-        let c = FakeCluster::new();
+        let mut c = FakeCluster::new();
         c.insert(
             "deployments",
             obj(json!({"apiVersion": "apps/v1", "kind": "Deployment",
@@ -192,7 +201,7 @@ mod tests {
         c.insert("pods", pod("web-2", "p2", "web"));
         c.insert("pods", pod("db-1", "p3", "db"));
         for (uid, reason) in [("d1", "ScalingReplicaSet"), ("p1", "BackOff"), ("p2", "Failed"), ("p3", "Unhealthy")] {
-            c.insert("events", event(uid, reason));
+            c.events.push(typed(&event(uid, reason)).unwrap());
         }
         let registry = Registry::builtin();
         let input = gather(&c, &registry, &target(&registry, "deploy", "web"), 42).await.unwrap();
@@ -216,7 +225,7 @@ mod tests {
 
     #[tokio::test]
     async fn gather_a_cronjob_takes_the_newest_owned_jobs_pods() {
-        let c = FakeCluster::new();
+        let mut c = FakeCluster::new();
         c.insert(
             "cronjobs",
             obj(json!({"apiVersion": "batch/v1", "kind": "CronJob",
@@ -235,8 +244,8 @@ mod tests {
         let mut newest = pod("nightly-2-a", "pb", "x");
         newest.metadata.labels = Some([("controller-uid".to_owned(), "j2".to_owned())].into());
         c.insert("pods", newest);
-        c.insert("events", event("j2", "BackoffLimitExceeded"));
-        c.insert("events", event("j1", "Old"));
+        c.events.push(typed(&event("j2", "BackoffLimitExceeded")).unwrap());
+        c.events.push(typed(&event("j1", "Old")).unwrap());
         let registry = Registry::builtin();
         let input = gather(&c, &registry, &target(&registry, "cj", "nightly"), 0).await.unwrap();
         let jobs: Vec<_> = input.children.iter().filter_map(|j| j.metadata.name.clone()).collect();
@@ -248,14 +257,54 @@ mod tests {
 
     #[tokio::test]
     async fn gather_a_pod_takes_only_its_own_events() {
-        let c = FakeCluster::new();
+        let mut c = FakeCluster::new();
         c.insert("pods", pod("web-1", "p1", "web"));
-        c.insert("events", event("p1", "BackOff"));
-        c.insert("events", event("p2", "Other"));
+        c.events.push(typed(&event("p1", "BackOff")).unwrap());
+        c.events.push(typed(&event("p2", "Other")).unwrap());
         let registry = Registry::builtin();
         let input = gather(&c, &registry, &target(&registry, "po", "web-1"), 0).await.unwrap();
         assert!(input.pods.is_empty());
         assert_eq!(input.events.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn gather_with_few_uids_asks_the_server_per_uid_not_the_namespace() {
+        let mut c = FakeCluster::new();
+        c.insert("pods", pod("web-1", "p1", "web"));
+        c.events.push(typed(&event("p1", "BackOff")).unwrap());
+        // Only in the store, so only a namespace list would find it.
+        c.insert("events", event("p1", "ListedOnly"));
+        let registry = Registry::builtin();
+        let input = gather(&c, &registry, &target(&registry, "po", "web-1"), 0).await.unwrap();
+        let reasons: Vec<_> = input.events.iter().filter_map(|e| e.reason.as_deref()).collect();
+        assert_eq!(reasons, ["BackOff"]);
+    }
+
+    #[tokio::test]
+    async fn gather_with_many_uids_lists_the_namespace_and_filters_before_converting() {
+        let c = FakeCluster::new();
+        c.insert(
+            "deployments",
+            obj(json!({"apiVersion": "apps/v1", "kind": "Deployment",
+                "metadata": {"name": "web", "namespace": "shop", "uid": "d1"},
+                "spec": {"selector": {"matchLabels": {"app": "web"}}}})),
+        );
+        for i in 0..12 {
+            c.insert("pods", pod(&format!("web-{i}"), &format!("p{i}"), "web"));
+        }
+        c.insert("events", event("p11", "BackOff"));
+        c.insert("events", event("zz", "Other"));
+        // Not even an event: converting it would fail, so it must be filtered first.
+        c.insert(
+            "events",
+            obj(json!({"apiVersion": "v1", "kind": "Event", "metadata": {"name": "junk", "namespace": "shop"},
+            "involvedObject": {"uid": "zz"}, "count": "not a number"})),
+        );
+        let registry = Registry::builtin();
+        let input = gather(&c, &registry, &target(&registry, "deploy", "web"), 0).await.unwrap();
+        assert_eq!(input.pods.len(), 12);
+        let reasons: Vec<_> = input.events.iter().filter_map(|e| e.reason.as_deref()).collect();
+        assert_eq!(reasons, ["BackOff"]);
     }
 
     #[tokio::test]

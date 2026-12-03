@@ -142,7 +142,9 @@ impl App {
 
     fn events_of_evidence(&mut self, evidence: &Evidence) -> Vec<Effect> {
         let (namespace, uid, label) = match evidence {
-            Evidence::Events { namespace, uid, label } => (namespace.clone(), uid.clone(), label.clone()),
+            Evidence::Events { namespace, uid, label } if !uid.is_empty() => {
+                (namespace.clone(), uid.clone(), label.clone())
+            }
             Evidence::Object { kind, namespace, name, uid: Some(uid) } => {
                 let singular = self.registry.lookup(kind).map_or(kind.as_str(), |k| k.singular.as_str());
                 (namespace.clone(), uid.clone(), format!("{singular}/{name}"))
@@ -151,6 +153,10 @@ impl App {
                 (Some(namespace.clone()), uid.clone(), format!("pod/{pod}"))
             }
             // Only an uid selects events.
+            Evidence::Events { .. } => {
+                self.flash_info("no events link for this finding");
+                return Vec::new();
+            }
             _ => {
                 self.flash_info("no events link for this finding");
                 return Vec::new();

@@ -1127,3 +1127,32 @@ fn e_without_a_uid_flashes() {
     let f = app.flash.as_ref().unwrap();
     assert!(f.error && f.text.contains("no uid for this object"));
 }
+
+#[test]
+fn colon_explain_does_what_x_does_on_the_selected_row() {
+    let mut app = app();
+    set_rows(&mut app, vec![row_with("web-1", "shop", |_| {})]);
+    let effects = app.run("explain");
+    let Effect::Explain { target, .. } = &effects[0] else { panic!("{effects:?}") };
+    assert_eq!((target.kind.plural.as_str(), target.name.as_str()), ("pods", "web-1"));
+    assert_eq!(target.namespace.as_deref(), Some("shop"));
+    assert_eq!(explain_view(&app).title(), "explain pod/web-1");
+}
+
+#[test]
+fn colon_explain_without_a_selection_flashes() {
+    let mut app = app();
+    set_rows(&mut app, vec![]);
+    assert!(app.run("explain").is_empty());
+    assert_eq!(app.flash.as_ref().unwrap().text, "nothing selected");
+    assert!(matches!(top(&app), View::Table(_)));
+}
+
+#[test]
+fn an_events_finding_without_an_uid_flashes_instead_of_watching_everything() {
+    let events = Evidence::Events { namespace: Some("shop".into()), uid: String::new(), label: "pod web-1".into() };
+    let (mut app, _) = explaining(vec![finding(Severity::Warn, "events", events)]);
+    assert!(type_str(&mut app, "E").is_empty());
+    assert_eq!(app.flash.as_ref().unwrap().text, "no events link for this finding");
+    assert!(matches!(top(&app), View::Explain(_)));
+}

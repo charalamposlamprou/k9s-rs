@@ -939,6 +939,13 @@ impl App {
                 self.quit = true;
                 Vec::new()
             }
+            Ok(Some(Command::Explain)) => {
+                if self.selected().is_none() {
+                    self.flash_error("nothing selected");
+                    return Vec::new();
+                }
+                self.open_explain()
+            }
             Ok(Some(Command::Context(None))) => self.open_contexts(),
             Ok(Some(Command::Context(Some(name)))) => self.switch_context(&name),
             Ok(Some(Command::Resource { .. })) if self.server_version == ServerVersion::NoContext => {

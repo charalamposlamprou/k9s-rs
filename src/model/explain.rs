@@ -566,7 +566,8 @@ fn warning_events(events: &[Event], now: i64, consumed: &Consumed) -> Vec<Findin
     for e in events.iter().filter(|e| e.type_.as_deref() == Some("Warning") && !explained(e)) {
         let Some(at) = event_time(e).filter(|t| *t >= now - EVENT_WINDOW) else { continue };
         let reason = e.reason.as_deref().unwrap_or("Warning");
-        *counts.entry(reason).or_default() += i64::from(e.series.as_ref().and_then(|s| s.count).or(e.count).unwrap_or(1).max(1));
+        *counts.entry(reason).or_default() +=
+            i64::from(e.series.as_ref().and_then(|s| s.count).or(e.count).unwrap_or(1).max(1));
         match groups.get_mut(reason) {
             Some(g) if g.0 >= at => {}
             Some(g) => *g = (at, e),
