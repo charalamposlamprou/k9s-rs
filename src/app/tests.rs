@@ -1902,3 +1902,83 @@ fn marks_only_work_on_resource_tables() {
     assert_eq!(top_table(&app).model.marked_count(), 0);
     assert_eq!(top_table(&app).model.cursor(), 0, "space doesn't move the cursor either");
 }
+
+fn app_on(cmd: &str, ns: &str, name: &str) -> App {
+    let mut app = app();
+    type_str(&mut app, cmd);
+    set_rows(&mut app, vec![row_with(name, ns, |_| {})]);
+    app
+}
+
+#[test]
+fn t_on_a_cronjob_confirms_then_triggers() {
+    let mut app = app_on(":cj shop\n", "shop", "nightly");
+    assert!(type_str(&mut app, "t").is_empty());
+    let Some(Overlay::Confirm(c)) = &app.overlay else { panic!("{:?}", app.overlay) };
+    assert_eq!(c.lines[0], "Trigger cronjob shop/nightly now?");
+    let effects = confirm_yes(&mut app);
+    let [Effect::Trigger { target, jobs_kind }] = &effects[..] else { panic!("{effects:?}") };
+    assert_eq!((target.name.as_str(), target.namespace.as_deref()), ("nightly", Some("shop")));
+    assert_eq!(jobs_kind.plural, "jobs");
+}
+
+#[test]
+fn t_elsewhere_does_nothing_and_both_new_keys_are_refused_read_only() {
+    let mut app = app_on(":deploy shop\n", "shop", "web");
+    assert!(type_str(&mut app, "t").is_empty());
+    assert!(app.overlay.is_none());
+    let mut ro = readonly_app();
+    type_str(&mut ro, ":cj shop\n");
+    set_rows(&mut ro, vec![row_with("nightly", "shop", |_| {})]);
+    assert!(type_str(&mut ro, "t").is_empty());
+    assert!(ro.overlay.is_none());
+    assert_eq!(ro.flash.as_ref().unwrap().text, "read-only mode: changes are disabled");
+    type_str(&mut ro, ":deploy shop\n");
+    set_rows(&mut ro, vec![row_with("web", "shop", |_| {})]);
+    ro.flash = None;
+    assert!(ro.update(ctrl('l')).is_empty());
+    assert_eq!(ro.flash.as_ref().unwrap().text, "read-only mode: changes are disabled");
+}
+
+fn target() -> crate::model::rollout::RollbackTarget {
+    crate::model::rollout::RollbackTarget {
+        revision: 2,
+        template: serde_json::json!({"spec": {}}),
+        images: vec!["nginx:1.26".into(), "side:1".into()],
+    }
+}
+
+#[test]
+fn ctrl_l_on_a_deployment_plans_then_confirms_naming_revision_and_images() {
+    let mut app = app_on(":deploy shop\n", "shop", "web");
+    let effects = app.update(ctrl('l'));
+    assert!(app.overlay.is_none(), "the plan comes first");
+    let [Effect::PlanRollback { target: t, replicasets_kind }] = &effects[..] else { panic!("{effects:?}") };
+    assert_eq!((t.name.as_str(), replicasets_kind.plural.as_str()), ("web", "replicasets"));
+    app.update(AppEvent::RollbackPlanned { target: (**t).clone(), plan: Ok(target()) });
+    let Some(Overlay::Confirm(c)) = &app.overlay else { panic!("{:?}", app.overlay) };
+    assert_eq!(c.lines, ["Roll deployment shop/web back to revision 2?", "images: nginx:1.26, side:1"]);
+    let effects = confirm_yes(&mut app);
+    let [Effect::Rollback { target: t, revision, template }] = &effects[..] else { panic!("{effects:?}") };
+    assert_eq!((t.name.as_str(), *revision, template), ("web", 2, &target().template));
+}
+
+#[test]
+fn a_rollback_with_nowhere_to_go_flashes_and_opens_no_dialog() {
+    let mut app = app_on(":deploy shop\n", "shop", "web");
+    let effects = app.update(ctrl('l'));
+    let [Effect::PlanRollback { target: t, .. }] = &effects[..] else { panic!("{effects:?}") };
+    app.update(AppEvent::RollbackPlanned {
+        target: (**t).clone(),
+        plan: Err("no earlier revision to roll back to".into()),
+    });
+    assert!(app.overlay.is_none());
+    assert_eq!(app.flash.as_ref().unwrap().text, "no earlier revision to roll back to");
+}
+
+#[test]
+fn ctrl_l_on_other_kinds_does_nothing() {
+    let mut app = app_on(":cm shop\n", "shop", "cfg");
+    assert!(app.update(ctrl('l')).is_empty());
+    assert!(app.overlay.is_none());
+}

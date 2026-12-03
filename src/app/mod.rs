@@ -24,6 +24,7 @@ use crate::model::drain::{DrainPlan, count};
 use crate::model::explain::Finding;
 use crate::model::filter::Filter;
 use crate::model::registry::{Registry, ResourceKind};
+use crate::model::rollout::RollbackTarget;
 use crate::model::row::{Row, RowRef};
 use crate::model::table::{SortKey, TableModel};
 use command::{Command, NsArg};
@@ -105,6 +106,11 @@ pub enum AppEvent {
         node: String,
         plan: Result<DrainPlan, String>,
     },
+    /// Where a deployment could be rolled back to, or why it can't be.
+    RollbackPlanned {
+        target: ObjectRef,
+        plan: Result<RollbackTarget, String>,
+    },
     /// A change to the cluster went through (a message for the user) or
     /// didn't.
     Done(Result<String, String>),
@@ -152,6 +158,23 @@ pub enum Effect {
     },
     Scale(Box<ObjectRef>, i32),
     Restart(Box<ObjectRef>),
+    /// Creates a Job from a CronJob, as a manual run.
+    Trigger {
+        target: Box<ObjectRef>,
+        jobs_kind: Box<ResourceKind>,
+    },
+    /// Finds the revision a deployment can go back to; the answer is
+    /// [`AppEvent::RollbackPlanned`].
+    PlanRollback {
+        target: Box<ObjectRef>,
+        replicasets_kind: Box<ResourceKind>,
+    },
+    /// Replaces the deployment's pod template with that of `revision`.
+    Rollback {
+        target: Box<ObjectRef>,
+        revision: i64,
+        template: serde_json::Value,
+    },
     /// Cordons (`on`) or uncordons a node.
     Cordon {
         node: String,
@@ -487,6 +510,10 @@ impl App {
             AppEvent::ContextSwitched { info, contexts } => return self.context_switched(info, contexts),
             AppEvent::ContextFailed(e) => self.flash_error(format!("switching context: {e}")),
             AppEvent::CopyFallback(_) => {}
+            AppEvent::RollbackPlanned { target, plan } => match plan {
+                Ok(plan) => self.confirm_rollback(target, plan),
+                Err(e) => self.flash_error(e),
+            },
             AppEvent::DrainPlanned { node, plan } => match plan {
                 Ok(plan) => self.confirm_drain(node, plan),
                 Err(e) => self.flash_error(e),
@@ -634,7 +661,14 @@ impl App {
             Action::Mark => model.into_iter().for_each(TableModel::toggle_mark),
             Action::MarkRange => model.into_iter().for_each(TableModel::mark_range),
             Action::ClearMarks => model.into_iter().for_each(TableModel::clear_marks),
-            Action::Delete | Action::Kill | Action::Edit | Action::ShellOrScale | Action::Restart | Action::Cordon => {
+            Action::Delete
+            | Action::Kill
+            | Action::Edit
+            | Action::ShellOrScale
+            | Action::Restart
+            | Action::Cordon
+            | Action::Trigger
+            | Action::Rollback => {
                 return self.write_action(action);
             }
             _ => {}
@@ -724,6 +758,27 @@ impl App {
                 self.confirm(verb, lines, verb, Pending::Cordon { node: row.name.clone(), on });
             }
             Action::Cordon => self.flash_info("u cordons or uncordons a node"),
+            Action::Trigger if kind.is("batch", "cronjobs") => {
+                let Some(jobs_kind) = self.registry.lookup_kind("batch", "Job").cloned() else {
+                    self.flash_error("jobs aren't known to this cluster");
+                    return Vec::new();
+                };
+                let lines =
+                    vec![format!("Trigger {} now?", target.label()), "It runs once, outside its schedule.".into()];
+                self.confirm("Trigger", lines, "Trigger", Pending::Trigger { target, jobs_kind });
+            }
+            Action::Trigger => self.flash_info("t triggers a cronjob"),
+            Action::Rollback if kind.is("apps", "deployments") => {
+                let Some(replicasets_kind) = self.registry.lookup_kind("apps", "ReplicaSet").cloned() else {
+                    self.flash_error("replicasets aren't known to this cluster");
+                    return Vec::new();
+                };
+                return vec![Effect::PlanRollback {
+                    target: Box::new(target),
+                    replicasets_kind: Box::new(replicasets_kind),
+                }];
+            }
+            Action::Rollback => self.flash_info("ctrl-l rolls a deployment back"),
             Action::Restart => {
                 if !(kind.group == "apps"
                     && ["deployments", "statefulsets", "daemonsets"].contains(&kind.plural.as_str()))
@@ -781,6 +836,19 @@ impl App {
     fn confirm(&mut self, title: &str, lines: Vec<String>, yes: &str, action: Pending) {
         self.overlay =
             Some(Overlay::Confirm(Confirm { title: title.into(), lines, yes: yes.into(), focus_yes: false, action }));
+    }
+
+    fn confirm_rollback(&mut self, target: ObjectRef, plan: RollbackTarget) {
+        let lines = vec![
+            format!("Roll {} back to revision {}?", target.label(), plan.revision),
+            format!("images: {}", plan.images.join(", ")),
+        ];
+        self.confirm(
+            "Roll back",
+            lines,
+            "Roll back",
+            Pending::Rollback { target, revision: plan.revision, template: plan.template },
+        );
     }
 
     fn confirm_drain(&mut self, node: String, plan: DrainPlan) {
@@ -989,6 +1057,12 @@ impl App {
                     t.model.clear_marks();
                 }
                 vec![Effect::DeleteMany { targets, force }]
+            }
+            Pending::Trigger { target, jobs_kind } => {
+                vec![Effect::Trigger { target: Box::new(target), jobs_kind: Box::new(jobs_kind) }]
+            }
+            Pending::Rollback { target, revision, template } => {
+                vec![Effect::Rollback { target: Box::new(target), revision, template }]
             }
             Pending::Cordon { node, on } => vec![Effect::Cordon { node, on }],
             Pending::Drain { node, plan } => vec![Effect::Drain { node, plan }],

@@ -641,6 +641,19 @@ fn help_describes_the_command_arguments_and_the_dash_key() {
 }
 
 #[test]
+fn cronjobs_offer_trigger_and_deployments_rollback_unless_read_only() {
+    for (readonly, shown) in [(false, true), (true, false)] {
+        let mut app = app("shop", readonly);
+        keys(&mut app, ":cj\n");
+        let hints = render_at(&mut app, 200, 6).lines().last().unwrap().to_owned();
+        assert_eq!(hints.contains("<t> trigger"), shown, "{hints}");
+        keys(&mut app, ":deploy\n");
+        let hints = render_at(&mut app, 200, 6).lines().last().unwrap().to_owned();
+        assert_eq!(hints.contains("<^l> rollback"), shown, "{hints}");
+    }
+}
+
+#[test]
 fn nodes_offer_cordon_and_drain_unless_read_only() {
     for (readonly, shown) in [(false, true), (true, false)] {
         let mut app = app("shop", readonly);

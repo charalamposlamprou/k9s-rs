@@ -45,6 +45,10 @@ pub enum Action {
     Restart,
     /// Cordon or uncordon a node.
     Cordon,
+    /// Run a cronjob now.
+    Trigger,
+    /// Roll a deployment back to its previous revision.
+    Rollback,
     /// What is wrong with the object.
     Explain,
     /// Jump to the controller that owns the selected object.
@@ -128,6 +132,9 @@ pub fn table(key: KeyEvent) -> Option<Action> {
     if key.modifiers == KeyModifiers::CONTROL && matches!(key.code, KeyCode::Char('\\') | KeyCode::Char('4')) {
         return Some(Action::ClearMarks);
     }
+    if key.modifiers == KeyModifiers::CONTROL && key.code == KeyCode::Char('l') {
+        return Some(Action::Rollback);
+    }
     if key.modifiers == KeyModifiers::CONTROL && key.code == KeyCode::Char('z') {
         return Some(Action::Faults);
     }
@@ -145,6 +152,7 @@ pub fn table(key: KeyEvent) -> Option<Action> {
         KeyCode::Char('s') => Action::ShellOrScale,
         KeyCode::Char('r') => Action::Restart,
         KeyCode::Char('u') => Action::Cordon,
+        KeyCode::Char('t') => Action::Trigger,
         KeyCode::Char('X') => Action::Explain,
         KeyCode::Char('J') => Action::JumpToOwner,
         KeyCode::Char('c') => Action::Copy,

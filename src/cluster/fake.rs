@@ -236,6 +236,23 @@ impl Cluster for FakeCluster {
         Ok(())
     }
 
+    async fn create(&self, kind: &ResourceKind, obj: DynamicObject) -> Result<(), ClusterError> {
+        let ns = obj.metadata.namespace.as_deref().unwrap_or("");
+        self.change(format!("create {} {ns}/{}", kind.plural, obj.metadata.name.as_deref().unwrap_or("")));
+        Ok(())
+    }
+
+    async fn patch_json(
+        &self,
+        kind: &ResourceKind,
+        namespace: &str,
+        name: &str,
+        _patch: serde_json::Value,
+    ) -> Result<(), ClusterError> {
+        self.change(format!("patch {} {namespace}/{name}", kind.plural));
+        Ok(())
+    }
+
     async fn cordon(&self, node: &str, on: bool) -> Result<(), ClusterError> {
         self.change(format!("cordon nodes {node} {}", if on { "on" } else { "off" }));
         Ok(())

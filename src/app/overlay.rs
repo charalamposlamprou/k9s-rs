@@ -3,6 +3,7 @@
 use super::ViewId;
 use super::views::ObjectRef;
 use crate::model::drain::DrainPlan;
+use crate::model::registry::ResourceKind;
 
 /// What happens when a confirmation is accepted.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -23,6 +24,15 @@ pub enum Pending {
     Drain {
         node: String,
         plan: DrainPlan,
+    },
+    Trigger {
+        target: ObjectRef,
+        jobs_kind: ResourceKind,
+    },
+    Rollback {
+        target: ObjectRef,
+        revision: i64,
+        template: serde_json::Value,
     },
     Scale(ObjectRef, i32),
     Restart(ObjectRef),

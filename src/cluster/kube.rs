@@ -322,6 +322,27 @@ impl Cluster for KubeCluster {
         Ok(())
     }
 
+    async fn create(&self, kind: &ResourceKind, obj: DynamicObject) -> Result<(), ClusterError> {
+        self.writable()?;
+        let api = self.dynamic_api(kind, obj.metadata.namespace.as_deref());
+        api.create(&PostParams::default(), &obj).await?;
+        Ok(())
+    }
+
+    async fn patch_json(
+        &self,
+        kind: &ResourceKind,
+        namespace: &str,
+        name: &str,
+        patch: serde_json::Value,
+    ) -> Result<(), ClusterError> {
+        self.writable()?;
+        let patch: json_patch::Patch =
+            serde_json::from_value(patch).map_err(|e| ClusterError::Other(format!("not a JSON Patch: {e}")))?;
+        self.dynamic_api(kind, Some(namespace)).patch(name, &PatchParams::default(), &Patch::Json::<()>(patch)).await?;
+        Ok(())
+    }
+
     async fn cordon(&self, node: &str, on: bool) -> Result<(), ClusterError> {
         self.writable()?;
         let api: Api<Node> = Api::all(self.client.clone());
@@ -682,6 +703,11 @@ users:
         assert!(matches!(c.delete(&cm, Some("shop"), "x", true).await, Err(ClusterError::ReadOnly)));
         assert!(matches!(c.scale(&cm, "shop", "x", 1).await, Err(ClusterError::ReadOnly)));
         assert!(matches!(c.restart(&cm, "shop", "x").await, Err(ClusterError::ReadOnly)));
+        assert!(matches!(
+            c.create(&cm, DynamicObject::new("x", &cm.api_resource())).await,
+            Err(ClusterError::ReadOnly)
+        ));
+        assert!(matches!(c.patch_json(&cm, "shop", "x", serde_json::json!([])).await, Err(ClusterError::ReadOnly)));
         assert!(matches!(c.cordon("n1", true).await, Err(ClusterError::ReadOnly)));
         assert!(matches!(c.evict("shop", "x").await, Err(ClusterError::ReadOnly)));
         std::fs::remove_dir_all(dir).unwrap();

@@ -38,6 +38,7 @@ use crate::model::columns::ColumnSet;
 use crate::model::drain::{DrainPlan, drain_plan};
 use crate::model::explain::explain;
 use crate::model::registry::ResourceKind;
+use crate::model::rollout::{RollbackTarget, job_from_cronjob, rollback_target};
 use crate::render;
 use crate::{feed, ui};
 use k8s_openapi::api::core::v1::Pod;
@@ -430,6 +431,36 @@ impl Executor {
             Effect::Restart(target) => self.change(format!("restarting {}", target.label()), async move {
                 cluster.restart(&target.kind, target.namespace.as_deref().unwrap_or_default(), &target.name).await
             }),
+            Effect::Trigger { target, jobs_kind } => {
+                tokio::spawn(async move {
+                    let res = tokio::time::timeout(REQUEST_TIMEOUT, trigger_cronjob(&*cluster, &target, &jobs_kind))
+                        .await
+                        .unwrap_or_else(|_| Err("timed out".into()));
+                    match &res {
+                        Ok(s) => tracing::info!("{s}"),
+                        Err(e) => tracing::warn!("{e}"),
+                    }
+                    let _ = tx.send(AppEvent::Done(res));
+                });
+            }
+            Effect::PlanRollback { target, replicasets_kind } => {
+                tokio::spawn(async move {
+                    let plan =
+                        tokio::time::timeout(REQUEST_TIMEOUT, plan_rollback(&*cluster, &target, &replicasets_kind))
+                            .await
+                            .unwrap_or_else(|_| Err("timed out".into()));
+                    let _ = tx.send(AppEvent::RollbackPlanned { target: *target, plan });
+                });
+            }
+            Effect::Rollback { target, revision, template } => {
+                let done = format!("rolled {} back to revision {revision}", target.label());
+                let patch = serde_json::json!([{"op": "replace", "path": "/spec/template", "value": template}]);
+                self.change(done, async move {
+                    cluster
+                        .patch_json(&target.kind, target.namespace.as_deref().unwrap_or_default(), &target.name, patch)
+                        .await
+                });
+            }
             Effect::Cordon { node, on } => {
                 let done = format!("{} {node}", if on { "cordoned" } else { "uncordoned" });
                 self.change(done, async move { cluster.cordon(&node, on).await })
@@ -521,6 +552,39 @@ impl Executor {
             h.abort();
         }
     }
+}
+
+/// Creates a Job from the cronjob, as a manual run.
+async fn trigger_cronjob(
+    cluster: &dyn Cluster,
+    target: &ObjectRef,
+    jobs_kind: &ResourceKind,
+) -> Result<String, String> {
+    let cronjob =
+        cluster.get(&target.kind, target.namespace.as_deref(), &target.name).await.map_err(|e| e.to_string())?;
+    let job = job_from_cronjob(&cronjob, age::now())?;
+    let name = job.metadata.name.clone().unwrap_or_default();
+    cluster.create(jobs_kind, job).await.map_err(|e| e.to_string())?;
+    Ok(format!("created job {name}"))
+}
+
+/// The revision the deployment can go back to: its ReplicaSets are the ones
+/// its selector matches.
+async fn plan_rollback(
+    cluster: &dyn Cluster,
+    target: &ObjectRef,
+    replicasets_kind: &ResourceKind,
+) -> Result<RollbackTarget, String> {
+    let ns = target.namespace.as_deref();
+    let deployment = cluster.get(&target.kind, ns, &target.name).await.map_err(|e| e.to_string())?;
+    let selector = deployment
+        .data
+        .pointer("/spec/selector/matchLabels")
+        .and_then(|v| v.as_object())
+        .map(|m| m.iter().map(|(k, v)| format!("{k}={}", v.as_str().unwrap_or_default())).collect::<Vec<_>>().join(","))
+        .filter(|s| !s.is_empty());
+    let sets = cluster.list(replicasets_kind, ns, selector.as_deref(), None).await.map_err(|e| e.to_string())?;
+    rollback_target(&deployment, &sets)
 }
 
 /// Evictions refused by a disruption budget are retried this often...
@@ -720,6 +784,67 @@ mod tests {
                 .await;
         assert_eq!(res, Ok("drained n1: nothing to evict; skipped 3 DaemonSet pods".into()));
         assert_eq!(*cluster.changes.lock().unwrap(), ["cordon nodes n1 on"]);
+    }
+
+    fn dobj(v: serde_json::Value) -> kube::api::DynamicObject {
+        serde_json::from_value(v).unwrap()
+    }
+
+    #[tokio::test]
+    async fn trigger_gets_the_cronjob_and_creates_its_job() {
+        let cluster = FakeCluster::new();
+        cluster.insert(
+            "cronjobs",
+            dobj(serde_json::json!({
+                "apiVersion": "batch/v1", "kind": "CronJob",
+                "metadata": {"name": "nightly", "namespace": "shop", "uid": "u"},
+                "spec": {"jobTemplate": {"spec": {"template": {}}}}
+            })),
+        );
+        let reg = crate::model::registry::Registry::builtin();
+        let target = ObjectRef {
+            kind: reg.lookup("cj").unwrap().clone(),
+            namespace: Some("shop".into()),
+            name: "nightly".into(),
+        };
+        let res = trigger_cronjob(&cluster, &target, reg.lookup("job").unwrap()).await.unwrap();
+        assert!(res.starts_with("created job nightly-manual-"), "{res}");
+        let changes = cluster.changes.lock().unwrap().clone();
+        assert_eq!(changes.len(), 1);
+        assert!(changes[0].starts_with("create jobs shop/nightly-manual-"), "{changes:?}");
+    }
+
+    #[tokio::test]
+    async fn plan_rollback_lists_the_deployments_replicasets() {
+        let cluster = FakeCluster::new();
+        cluster.insert(
+            "deployments",
+            dobj(serde_json::json!({
+                "apiVersion": "apps/v1", "kind": "Deployment",
+                "metadata": {"name": "web", "namespace": "shop", "uid": "d",
+                    "annotations": {"deployment.kubernetes.io/revision": "2"}},
+                "spec": {"selector": {"matchLabels": {"app": "web"}}}
+            })),
+        );
+        let rs = |name: &str, rev: &str, app: &str| {
+            dobj(serde_json::json!({
+                "apiVersion": "apps/v1", "kind": "ReplicaSet",
+                "metadata": {"name": name, "namespace": "shop", "labels": {"app": app},
+                    "annotations": {"deployment.kubernetes.io/revision": rev},
+                    "ownerReferences": [{"apiVersion": "apps/v1", "kind": "Deployment", "name": "web", "uid": "d", "controller": true}]},
+                "spec": {"template": {"spec": {"containers": [{"name": "c", "image": "nginx:1"}]}}}
+            }))
+        };
+        cluster.insert("replicasets", rs("old", "1", "web"));
+        cluster.insert("replicasets", rs("unrelated", "1", "other"));
+        let reg = crate::model::registry::Registry::builtin();
+        let target = ObjectRef {
+            kind: reg.lookup("deploy").unwrap().clone(),
+            namespace: Some("shop".into()),
+            name: "web".into(),
+        };
+        let plan = plan_rollback(&cluster, &target, reg.lookup("rs").unwrap()).await.unwrap();
+        assert_eq!((plan.revision, plan.images), (1, vec!["nginx:1".to_owned()]));
     }
 
     #[tokio::test]

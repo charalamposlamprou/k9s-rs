@@ -155,6 +155,18 @@ pub trait Cluster: Send + Sync + 'static {
     /// Rolls a workload's pods, as `kubectl rollout restart` does.
     async fn restart(&self, kind: &ResourceKind, namespace: &str, name: &str) -> Result<(), ClusterError>;
 
+    /// Creates an object.
+    async fn create(&self, kind: &ResourceKind, obj: DynamicObject) -> Result<(), ClusterError>;
+
+    /// Applies a JSON Patch (RFC 6902: a list of operations) to an object.
+    async fn patch_json(
+        &self,
+        kind: &ResourceKind,
+        namespace: &str,
+        name: &str,
+        patch: serde_json::Value,
+    ) -> Result<(), ClusterError>;
+
     /// Marks a node unschedulable (`on`) or schedulable again.
     async fn cordon(&self, node: &str, on: bool) -> Result<(), ClusterError>;
 

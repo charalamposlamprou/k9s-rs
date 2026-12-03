@@ -277,6 +277,12 @@ fn hints_for(app: &App) -> Vec<Hint> {
                         if t.kind.is("", "nodes") {
                             hints.extend([hp("u", "cordon", MEDIUM), hp("r", "drain", MEDIUM)]);
                         }
+                        if t.kind.is("batch", "cronjobs") {
+                            hints.push(hp("t", "trigger", LOW));
+                        }
+                        if t.kind.is("apps", "deployments") {
+                            hints.push(hp("^l", "rollback", MEDIUM));
+                        }
                         if t.kind.group == "apps" && t.kind.plural != "replicasets" {
                             hints.push(hp("r", "restart", LOW));
                         }
@@ -354,6 +360,8 @@ pub fn help_for(app: &App) -> Vec<(&'static str, &'static str)> {
                 ("s", "shell in a pod or container; scale a deployment, statefulset, replicaset"),
                 ("r", "restart a deployment, statefulset, daemonset; drain a node (asks first)"),
                 ("u", "cordon or uncordon a node (asks first)"),
+                ("t", "trigger a cronjob now (asks first)"),
+                ("^l", "roll a deployment back to its previous revision (asks first)"),
             ]),
             Some(View::Text(_)) => keys.push(("e", "edit")),
             _ => {}
