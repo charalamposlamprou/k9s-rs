@@ -4,33 +4,33 @@ use clap::Parser;
 
 /// A fast, keyboard-driven terminal UI for Kubernetes.
 #[derive(Debug, Parser)]
-#[command(version, about, args_conflicts_with_subcommands = true)]
+#[command(version, about)]
 pub struct Args {
     #[command(subcommand)]
     pub command: Option<Sub>,
 
     /// Kubeconfig context to use (default: the current context)
-    #[arg(long)]
+    #[arg(long, global = true)]
     pub context: Option<String>,
 
     /// Namespace to start in (default: the context's namespace, or "default")
-    #[arg(short, long)]
+    #[arg(short, long, global = true)]
     pub namespace: Option<String>,
 
     /// Kubeconfig file (default: $KUBECONFIG, then ~/.kube/config)
-    #[arg(long, value_name = "PATH")]
+    #[arg(long, value_name = "PATH", global = true)]
     pub kubeconfig: Option<PathBuf>,
 
     /// Disable every action that changes the cluster
-    #[arg(long)]
+    #[arg(long, global = true)]
     pub readonly: bool,
 
     /// Log file (default: $XDG_STATE_HOME/k9s-rs/k9s-rs.log)
-    #[arg(long, value_name = "PATH")]
+    #[arg(long, value_name = "PATH", global = true)]
     pub log_file: Option<PathBuf>,
 
     /// Log filter, in tracing's env-filter syntax
-    #[arg(long, env = "K9SRS_LOG", default_value = "info", value_name = "FILTER")]
+    #[arg(long, env = "K9SRS_LOG", default_value = "info", value_name = "FILTER", global = true)]
     pub log_level: String,
 }
 
@@ -63,5 +63,27 @@ mod tests {
         let a = Args::try_parse_from(["k9s-rs", "ctx"]).unwrap();
         assert_eq!(a.command, Some(Sub::Ctx));
         assert_eq!(Args::try_parse_from(["k9s-rs"]).unwrap().command, None);
+    }
+
+    #[test]
+    fn global_flags_work_on_either_side_of_ctx() {
+        for argv in [
+            ["k9s-rs", "ctx", "--kubeconfig", "/x", "--readonly"],
+            ["k9s-rs", "--readonly", "--kubeconfig", "/x", "ctx"],
+        ] {
+            let a = Args::try_parse_from(argv).unwrap();
+            assert_eq!(a.command, Some(Sub::Ctx));
+            assert!(a.readonly);
+            assert_eq!(a.kubeconfig.as_deref(), Some(std::path::Path::new("/x")));
+        }
+    }
+
+    #[test]
+    fn context_is_accepted_with_ctx() {
+        let a = Args::try_parse_from(["k9s-rs", "ctx", "--context", "kind-a", "-n", "shop"]).unwrap();
+        assert_eq!(
+            (a.command, a.context.as_deref(), a.namespace.as_deref()),
+            (Some(Sub::Ctx), Some("kind-a"), Some("shop"))
+        );
     }
 }
