@@ -54,6 +54,13 @@ k9s-rs completion zsh > ~/.zfunc/_k9s-rs
 `[RESOURCE]` is any name or alias `:` accepts, a CRD's short name included
 (it waits for discovery to find those).
 
+With no usable current context (none set, or it isn't in the kubeconfig), or
+with `k9s-rs ctx`, k9s-rs starts on the contexts table and says why; `enter`
+connects. `ctx --context NAME` says so when `NAME` doesn't exist, and a
+context that can't be used (an empty entry, say) is reported with its error.
+If connecting to one fails, the picker stays up so you can try another. Until
+one is picked, resource commands are refused.
+
 Completions, for `zsh`, `bash`, `fish`, `elvish` or `powershell`:
 
 ```sh
@@ -97,6 +104,16 @@ Logs never go to the terminal.
 Tables update live (Kubernetes watches, no polling) and show the columns
 `kubectl get` does; CRDs show their printer columns. Rows are colored by
 health: amber for progressing, red for failing, grey for finished.
+
+When the API server stops answering, the table keeps its last rows, dimmed,
+and the title shows `⟳ reconnecting <age>`; the header says `unreachable` once
+every watch has failed to reach the server. A refusal (a forbidden namespace)
+shows the error but isn't called unreachable. Watches retry every 1 to 5
+seconds and the rows go live again as soon as the server is back.
+
+Logs follow through the same trouble: if the stream drops, it reopens where it
+left off and marks the gap with `— reconnected —`. It ends when the pod is gone
+or finished, or when that container has terminated and the pod won't restart it.
 
 Secrets are never shown decoded unless you ask: tables show their type and
 key count, YAML masks every value (and kubectl's last-applied copy of them),

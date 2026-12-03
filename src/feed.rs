@@ -26,7 +26,21 @@ use crate::model::row::RowRef;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WatchHealth {
     Live,
-    Reconnecting { since: i64, error: String },
+    /// `unreachable`: a transport failure (nothing answered), as opposed to
+    /// an answer that says no (forbidden, not found).
+    Reconnecting {
+        since: i64,
+        error: String,
+        unreachable: bool,
+    },
+}
+
+/// Whether a watch error means nothing answered, rather than the server
+/// refusing (a namespace-scoped user's `-A` is forbidden, not unreachable).
+fn is_transport_failure(error: &str) -> bool {
+    const ANSWERS: [&str; 7] = ["forbidden", "unauthorized", "401", "403", "404", "notfound", "not found"];
+    let lower = error.to_lowercase();
+    !ANSWERS.iter().any(|a| lower.contains(a))
 }
 
 pub const DEBOUNCE: Duration = Duration::from_millis(100);
@@ -110,7 +124,8 @@ pub async fn run(
                         // Once per outage; the first error is the telling one.
                         if !reconnecting {
                             reconnecting = true;
-                            if !health(WatchHealth::Reconnecting { since: age::now(), error }) {
+                            let unreachable = is_transport_failure(&error);
+                            if !health(WatchHealth::Reconnecting { since: age::now(), error, unreachable }) {
                                 break;
                             }
                         }
@@ -194,6 +209,15 @@ mod tests {
         health
     }
 
+    #[test]
+    fn only_transport_failures_are_unreachable() {
+        assert!(is_transport_failure("connection refused"));
+        assert!(is_transport_failure("timed out"));
+        for e in ["pods is forbidden: User \"x\" cannot list", "Unauthorized", "ApiError: 404", "NotFound", "403"] {
+            assert!(!is_transport_failure(e), "{e}");
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn health_flips_on_error_and_back() {
         let (tx, mut rx) = mpsc::unbounded_channel();
@@ -211,7 +235,7 @@ mod tests {
         etx.send(WatchEvent::Error("connection refused".into())).unwrap();
         assert!(matches!(
             health_of(rx.recv().await.unwrap()),
-            WatchHealth::Reconnecting { error, .. } if error == "connection refused"
+            WatchHealth::Reconnecting { error, unreachable: true, .. } if error == "connection refused"
         ));
 
         // The retry's relist, then back to live.

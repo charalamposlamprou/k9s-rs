@@ -48,7 +48,11 @@ pub enum AppEvent {
         kinds: Vec<ResourceKind>,
         fresh: bool,
     },
-    DiscoveryFailed(String),
+    /// `quiet`: a cached registry is serving completion, so don't flash.
+    DiscoveryFailed {
+        error: String,
+        quiet: bool,
+    },
     Rows {
         view: ViewId,
         rows: Vec<RowRef>,
@@ -253,7 +257,7 @@ impl App {
             effects.extend(self.open_start(&name));
         } else {
             // A CRD's name: discovery may know it.
-            self.flash_info(format!("waiting for discovery to find {name:?}…"));
+            self.flash_info(waiting_text(&name));
             self.pending_start = Some(name);
         }
         effects
@@ -267,7 +271,15 @@ impl App {
     /// Opens a start view discovery was holding back, unless the user has
     /// already opened something meanwhile.
     fn open_pending_start(&mut self, name: &str) -> Vec<Effect> {
+        if self.flash.as_ref().is_some_and(|f| f.text.starts_with(WAITING)) {
+            self.flash = None;
+        }
         if self.views.is_empty() { self.open_start(name) } else { Vec::new() }
+    }
+
+    /// The start resource discovery hasn't found yet, while nothing is open.
+    pub fn waiting_for(&self) -> Option<&str> {
+        self.pending_start.as_deref().filter(|_| self.views.is_empty())
     }
 
     pub fn top(&self) -> Option<&View> {
@@ -334,11 +346,15 @@ impl App {
                 self.dirty = true;
                 return effects;
             }
-            AppEvent::DiscoveryFailed(e) => {
-                // Nothing will resolve the start resource now.
+            AppEvent::DiscoveryFailed { error, quiet } => {
+                // Nothing will resolve the start resource now, cached
+                // registry or not.
                 let effects =
                     if self.pending_start.take().is_some() { self.open_pending_start("pods") } else { Vec::new() };
-                self.flash_error(format!("discovery failed: {e}"));
+                if !quiet {
+                    self.flash_error(format!("discovery failed: {error}"));
+                }
+                self.dirty = true;
                 return effects;
             }
             AppEvent::Rows { view, rows } => {
@@ -897,6 +913,10 @@ impl App {
             }
             Ok(Some(Command::Context(None))) => self.open_contexts(),
             Ok(Some(Command::Context(Some(name)))) => self.switch_context(&name),
+            Ok(Some(Command::Resource { .. })) if self.server_version == ServerVersion::NoContext => {
+                self.flash_error("pick a context first");
+                Vec::new()
+            }
             Ok(Some(Command::Resource { name, namespace })) => match self.open(&name, namespace) {
                 Ok(effects) => effects,
                 Err(e) => {
@@ -1218,11 +1238,15 @@ impl App {
     fn context_switched(&mut self, info: ClusterInfo, contexts: Vec<ClusterInfo>) -> Vec<Effect> {
         let mut effects = self.stop_all();
         let readonly = self.readonly;
+        // Ids stay unique across clusters, so a late event from the old
+        // one can't land on a new view.
+        let next_view = self.next_view;
         // Only the first context picked from a picker start gets the
         // command line's view; later switches open pods.
         let start_view = if self.first_context { std::mem::take(&mut self.start_view) } else { StartView::default() };
         let namespace = start_view.namespace.clone().unwrap_or_else(|| info.namespace.clone());
         *self = App::new(info, namespace, readonly);
+        self.next_view = next_view;
         self.start_view = start_view;
         self.contexts = contexts;
         self.flash_info(format!("switched to {}", self.info.context));
@@ -1238,6 +1262,12 @@ fn current_replicas(kind: &ResourceKind, row: &Row, model: &TableModel) -> Optio
         return row.cells.get(model.column("DESIRED")?)?.parse().ok();
     }
     row.cells.get(model.column("READY")?)?.split_once('/')?.1.parse().ok()
+}
+
+const WAITING: &str = "waiting for discovery to find";
+
+pub fn waiting_text(name: &str) -> String {
+    format!("{WAITING} {name:?}…")
 }
 
 #[cfg(test)]

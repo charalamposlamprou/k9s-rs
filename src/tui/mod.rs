@@ -333,10 +333,9 @@ impl Executor {
                         }
                         Err(e) => {
                             tracing::warn!("discovery: {e}");
-                            // With a cache, completion still works; say nothing.
-                            if !had_cache {
-                                let _ = tx.send(AppEvent::DiscoveryFailed(e.to_string()));
-                            }
+                            // With a cache, completion still works: no flash, but a
+                            // start resource it lacks still needs resolving.
+                            let _ = tx.send(AppEvent::DiscoveryFailed { error: e.to_string(), quiet: had_cache });
                         }
                     }
                 });

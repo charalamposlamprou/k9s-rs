@@ -37,7 +37,12 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         }
         Some(View::Text(t)) => text::draw(frame.buffer_mut(), body, t),
         Some(View::Logs(l)) => logs::draw(frame.buffer_mut(), body, l),
-        None => {}
+        None => {
+            if let Some(name) = app.waiting_for() {
+                let line = Line::styled(crate::app::waiting_text(name), theme::label());
+                frame.render_widget(line, Rect { height: body.height.min(1), ..body });
+            }
+        }
     }
     draw_crumbs(frame, crumbs, app);
     draw_hints(frame, hints, &hints_for(app));
@@ -59,9 +64,18 @@ fn header_line(app: &App, width: usize) -> Line<'static> {
     let info = &app.info;
     // Every watch retrying means the cluster is gone, even if the version
     // answered once.
-    let mut tables = app.views.iter().filter_map(|v| if let View::Table(t) = v { Some(t) } else { None }).peekable();
-    let all_reconnecting =
-        tables.peek().is_some() && tables.all(|t| matches!(t.health, WatchHealth::Reconnecting { .. }));
+    // Only transport failures count (a 403 means it answered), and the
+    // contexts table is never watched.
+    let mut tables = app
+        .views
+        .iter()
+        .filter_map(|v| match v {
+            View::Table(t) if t.mode != TableMode::Contexts => Some(t),
+            _ => None,
+        })
+        .peekable();
+    let all_reconnecting = tables.peek().is_some()
+        && tables.all(|t| matches!(t.health, WatchHealth::Reconnecting { unreachable: true, .. }));
     let version = match &app.server_version {
         _ if all_reconnecting => Span::styled("unreachable", theme::error()),
         ServerVersion::Loading => Span::styled("…", theme::label()),

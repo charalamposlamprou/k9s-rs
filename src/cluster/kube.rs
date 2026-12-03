@@ -1,6 +1,7 @@
 //! [`Cluster`] backed by a real API server.
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use async_trait::async_trait;
@@ -65,6 +66,8 @@ impl KubeCluster {
 pub struct Contexts {
     pub all: Vec<ClusterInfo>,
     pub current: Option<String>,
+    /// Contexts that exist but can't be used, with why.
+    pub broken: Vec<(String, String)>,
 }
 
 /// What to do at launch.
@@ -94,41 +97,53 @@ fn contexts_from(kubeconfig: &Kubeconfig) -> Result<Contexts> {
     if kubeconfig.contexts.is_empty() {
         bail!("{}", no_contexts(kubeconfig));
     }
-    let all = kubeconfig
-        .contexts
-        .iter()
-        .filter_map(|c| resolve_info(kubeconfig, Some(&c.name)).ok())
-        .map(|mut i| {
-            i.server = kubeconfig
-                .clusters
-                .iter()
-                .find(|c| c.name == i.cluster)
-                .and_then(|c| c.cluster.as_ref())
-                .and_then(|c| c.server.clone())
-                .unwrap_or_default();
-            i
-        })
-        .collect();
-    Ok(Contexts { all, current: kubeconfig.current_context.clone() })
+    let mut all = Vec::new();
+    let mut broken = Vec::new();
+    for c in &kubeconfig.contexts {
+        match resolve_info(kubeconfig, Some(&c.name)) {
+            Ok(mut i) => {
+                i.server = kubeconfig
+                    .clusters
+                    .iter()
+                    .find(|cl| cl.name == i.cluster)
+                    .and_then(|cl| cl.cluster.as_ref())
+                    .and_then(|cl| cl.server.clone())
+                    .unwrap_or_default();
+                all.push(i);
+            }
+            Err(e) => broken.push((c.name.clone(), e.to_string())),
+        }
+    }
+    Ok(Contexts { all, current: kubeconfig.current_context.clone(), broken })
 }
 
 /// Connect to `wanted` (else the current context) if there is one, else
 /// ask. `force_picker` is the `ctx` subcommand.
 pub fn startup(contexts: &Contexts, wanted: Option<&str>, force_picker: bool) -> Result<Startup> {
     if contexts.all.is_empty() {
-        bail!("the kubeconfig has no contexts, so there's nothing to connect to");
-    }
-    if force_picker {
-        return Ok(Startup::Pick { reason: None });
+        if contexts.broken.is_empty() {
+            bail!("the kubeconfig has no contexts, so there's nothing to connect to");
+        }
+        let why: Vec<String> = contexts.broken.iter().map(|(_, e)| e.clone()).collect();
+        bail!("none of the kubeconfig's contexts is usable: {}", why.join("; "));
     }
     let known = |n: &str| contexts.all.iter().any(|c| c.context == n);
+    let broken = |n: &str| contexts.broken.iter().find(|(b, _)| b == n).map(|(_, e)| e.clone());
+    if force_picker {
+        // `ctx --context x` names where to start: say so if it isn't there.
+        let reason =
+            wanted.filter(|w| !known(w)).map(|w| broken(w).unwrap_or_else(|| format!("no context named {w:?}")));
+        return Ok(Startup::Pick { reason });
+    }
     Ok(match (wanted, contexts.current.as_deref().filter(|n| !n.is_empty())) {
         (Some(w), _) if known(w) => Startup::Connect(w.to_owned()),
-        (Some(w), _) => Startup::Pick { reason: Some(format!("no context named {w:?}")) },
+        (Some(w), _) => Startup::Pick { reason: Some(broken(w).unwrap_or_else(|| format!("no context named {w:?}"))) },
         (None, Some(c)) if known(c) => Startup::Connect(c.to_owned()),
-        (None, Some(c)) => {
-            Startup::Pick { reason: Some(format!("the current context {c:?} isn't in the kubeconfig; pick one")) }
-        }
+        (None, Some(c)) => Startup::Pick {
+            reason: Some(
+                broken(c).unwrap_or_else(|| format!("the current context {c:?} isn't in the kubeconfig; pick one")),
+            ),
+        },
         (None, None) => Startup::Pick { reason: Some("the kubeconfig has no current context; pick one".into()) },
     })
 }
@@ -331,7 +346,7 @@ impl Cluster for KubeCluster {
             config = config.fields(selector);
         }
         watcher(api, config)
-            .default_backoff()
+            .backoff(watch_backoff())
             .map(|event| match event {
                 Ok(watcher::Event::Init) => WatchEvent::Init,
                 Ok(watcher::Event::InitApply(o)) => WatchEvent::InitApply(o),
@@ -342,6 +357,19 @@ impl Cluster for KubeCluster {
             })
             .boxed()
     }
+}
+
+/// How long a dead watch waits before retrying: 1 s doubling to 5 s, with
+/// jitter. kube's default (up to 30 s, jittered to ~60 s) leaves a
+/// recovered cluster looking dead for most of a minute.
+fn watch_backoff() -> watcher::ExponentialBackoff {
+    backon::ExponentialBuilder::default()
+        .with_min_delay(Duration::from_secs(1))
+        .with_max_delay(Duration::from_secs(5))
+        .with_factor(2.0)
+        .with_jitter()
+        .without_max_times()
+        .into()
 }
 
 impl KubeCluster {
@@ -539,12 +567,49 @@ users:
 
     #[test]
     fn startup_without_contexts_is_an_error() {
-        let c = Contexts { all: Vec::new(), current: None };
+        let c = Contexts { all: Vec::new(), current: None, broken: Vec::new() };
         let err = startup(&c, None, false).unwrap_err().to_string();
         assert!(err.contains("no contexts"), "{err}");
         let mut kc = kubeconfig();
         kc.contexts.clear();
         assert!(contexts_from(&kc).unwrap_err().to_string().contains("kubectl config set-context"));
+    }
+
+    #[test]
+    fn startup_says_why_a_broken_current_context_cannot_be_used() {
+        let mut kc = kubeconfig();
+        kc.contexts[0].context = None;
+        let c = contexts_from(&kc).unwrap();
+        assert_eq!(c.all.len(), 1);
+        let Startup::Pick { reason: Some(r) } = startup(&c, None, false).unwrap() else { panic!() };
+        assert!(r.contains("\"a\" is empty"), "{r}");
+        let Startup::Pick { reason: Some(r) } = startup(&c, Some("a"), false).unwrap() else { panic!() };
+        assert!(r.contains("\"a\" is empty"), "{r}");
+    }
+
+    #[test]
+    fn startup_with_only_broken_contexts_reports_their_errors() {
+        let mut kc = kubeconfig();
+        kc.contexts.iter_mut().for_each(|c| c.context = None);
+        let c = contexts_from(&kc).unwrap();
+        let err = startup(&c, None, false).unwrap_err().to_string();
+        assert!(err.contains("\"a\" is empty") && !err.contains("has no contexts"), "{err}");
+    }
+
+    #[test]
+    fn forced_picker_reports_an_unknown_wanted_context() {
+        let s = startup(&contexts(), Some("nope"), true).unwrap();
+        assert_eq!(s, Startup::Pick { reason: Some("no context named \"nope\"".into()) });
+        assert_eq!(startup(&contexts(), Some("b"), true).unwrap(), Startup::Pick { reason: None });
+    }
+
+    #[test]
+    fn watch_backoff_is_capped_even_with_jitter() {
+        let mut b = watch_backoff();
+        for _ in 0..50 {
+            let d = b.next().unwrap();
+            assert!(d >= Duration::from_secs(1) && d <= Duration::from_secs(10), "{d:?}");
+        }
     }
 
     #[tokio::test]

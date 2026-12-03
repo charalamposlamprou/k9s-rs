@@ -14,6 +14,8 @@ use crate::model::registry::Registry;
 const LOG_BATCH: Duration = Duration::from_millis(50);
 const BACKOFF_START: Duration = Duration::from_secs(1);
 const BACKOFF_MAX: Duration = Duration::from_secs(10);
+/// A pod lookup that hangs mustn't stall the resume loop.
+const POD_STATE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The timestamp kubelet put in front of a line, if it did.
 pub fn line_timestamp(line: &str) -> Option<&str> {
@@ -47,16 +49,40 @@ enum PodState {
 }
 
 /// Whether the pod is still there and may log more. When it can't be
-/// asked, assume it is.
+/// asked (or doesn't answer in time), assume it is.
 async fn pod_state(cluster: &dyn Cluster, target: &LogTarget) -> PodState {
     let pods = Registry::builtin().lookup("pods").cloned().expect("builtin");
-    match cluster.get(&pods, Some(&target.namespace), &target.pod).await {
-        Ok(pod) => match pod.data.pointer("/status/phase").and_then(|p| p.as_str()) {
-            Some("Succeeded" | "Failed") => PodState::Finished,
-            _ => PodState::Running,
-        },
-        Err(e) if is_not_found(&e.to_string()) => PodState::Gone(e.to_string()),
-        Err(_) => PodState::Running,
+    let got = tokio::time::timeout(POD_STATE_TIMEOUT, cluster.get(&pods, Some(&target.namespace), &target.pod)).await;
+    match got {
+        Ok(Ok(pod)) => classify(&pod.data, target.container.as_deref()),
+        Ok(Err(e)) if is_not_found(&e.to_string()) => PodState::Gone(e.to_string()),
+        Ok(Err(_)) | Err(_) => PodState::Running,
+    }
+}
+
+/// A finished pod, or a finished container of a pod that won't restart it
+/// (a Job's container beside a sidecar that keeps the pod running).
+fn classify(pod: &serde_json::Value, container: Option<&str>) -> PodState {
+    if matches!(pod.pointer("/status/phase").and_then(|p| p.as_str()), Some("Succeeded" | "Failed")) {
+        return PodState::Finished;
+    }
+    if pod.pointer("/spec/restartPolicy").and_then(|p| p.as_str()).is_none_or(|p| p == "Always") {
+        return PodState::Running;
+    }
+    let statuses = ["/status/containerStatuses", "/status/initContainerStatuses"]
+        .into_iter()
+        .filter_map(|p| pod.pointer(p)?.as_array())
+        .flatten()
+        .collect::<Vec<_>>();
+    let status = match container {
+        Some(name) => statuses.into_iter().find(|s| s.get("name").and_then(|n| n.as_str()) == Some(name)),
+        // A single-container pod: the only status there is.
+        None => (statuses.len() == 1).then(|| statuses[0]),
+    };
+    if status.is_some_and(|s| s.pointer("/state/terminated").is_some()) {
+        PodState::Finished
+    } else {
+        PodState::Running
     }
 }
 
@@ -276,6 +302,51 @@ mod tests {
     async fn stream_logs_ends_when_the_pod_has_finished() {
         let c = scripted(vec![vec![Ok(L1.into())], vec![Ok(L2.into())]]);
         c.insert("pods", pod_in_phase("Succeeded"));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        stream_logs(1, c.clone(), target(), follow(), tx).await;
+        assert_eq!(collect(&mut rx, 2).await, ["one", "ENDED None"]);
+        assert_eq!(c.log_calls.lock().unwrap().len(), 1);
+    }
+
+    fn pod_json(restart: &str, statuses: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({
+            "spec": {"restartPolicy": restart},
+            "status": {"phase": "Running", "containerStatuses": statuses}
+        })
+    }
+
+    #[test]
+    fn a_terminated_container_is_finished_unless_the_pod_restarts_it() {
+        let done = serde_json::json!([
+            {"name": "app", "state": {"terminated": {"exitCode": 0}}},
+            {"name": "sidecar", "state": {"running": {}}},
+        ]);
+        let finished = |p: &serde_json::Value, c| matches!(classify(p, c), PodState::Finished);
+        assert!(finished(&pod_json("Never", done.clone()), Some("app")));
+        assert!(finished(&pod_json("OnFailure", done.clone()), Some("app")));
+        assert!(!finished(&pod_json("Always", done.clone()), Some("app")));
+        assert!(!finished(&pod_json("Never", done.clone()), Some("sidecar")));
+        // A container named nothing we know of, or no name among several.
+        assert!(!finished(&pod_json("Never", done), None));
+        let single = serde_json::json!([{"name": "app", "state": {"terminated": {}}}]);
+        assert!(finished(&pod_json("Never", single), None));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stream_logs_ends_when_the_container_finished_in_a_running_pod() {
+        let c = scripted(vec![vec![Ok(L1.into())], vec![Ok(L2.into())]]);
+        let pod = serde_json::from_value(pod_json(
+            "Never",
+            serde_json::json!([
+                {"name": "app", "state": {"terminated": {"exitCode": 0}}},
+                {"name": "sidecar", "state": {"running": {}}},
+            ]),
+        ))
+        .unwrap();
+        let mut pod: kube::api::DynamicObject = pod;
+        pod.metadata.name = Some("web".into());
+        pod.metadata.namespace = Some("shop".into());
+        c.insert("pods", pod);
         let (tx, mut rx) = mpsc::unbounded_channel();
         stream_logs(1, c.clone(), target(), follow(), tx).await;
         assert_eq!(collect(&mut rx, 2).await, ["one", "ENDED None"]);

@@ -196,7 +196,7 @@ fn reconnecting_keeps_rows_and_sets_health() {
     let mut app = app();
     let id = top_table(&app).id;
     app.update(AppEvent::Rows { view: id, rows: rows(&["a"]) });
-    let health = WatchHealth::Reconnecting { since: 100, error: "forbidden".into() };
+    let health = WatchHealth::Reconnecting { since: 100, error: "forbidden".into(), unreachable: false };
     app.update(AppEvent::WatchHealth { view: id, health: health.clone() });
     assert_eq!(top_table(&app).health, health);
     assert_eq!(top_table(&app).model.len(), 1, "stale rows stay");
@@ -713,7 +713,7 @@ fn picker_start_with_all_namespaces() {
 #[test]
 fn discovery_failure_opens_pods_instead_of_waiting_forever() {
     let (mut app, _) = started(Some("ct"), true);
-    let effects = app.update(AppEvent::DiscoveryFailed("boom".into()));
+    let effects = app.update(AppEvent::DiscoveryFailed { error: "boom".into(), quiet: false });
     assert!(
         matches!(&effects[..], [Effect::Watch { kind, params, .. }]
         if kind.plural == "pods" && params.namespace.is_none()),
@@ -731,7 +731,7 @@ fn pending_start_never_replaces_what_the_user_opened() {
     for resolve in [
         AppEvent::Discovered { kinds: with_crontab(), fresh: true },
         AppEvent::Discovered { kinds: Registry::builtin().kinds().to_vec(), fresh: true },
-        AppEvent::DiscoveryFailed("boom".into()),
+        AppEvent::DiscoveryFailed { error: "boom".into(), quiet: false },
     ] {
         let (mut app, _) = started(Some("ct"), false);
         type_str(&mut app, ":deploy\n");
@@ -742,4 +742,69 @@ fn pending_start_never_replaces_what_the_user_opened() {
         // Dropped, not retried.
         assert!(app.update(AppEvent::Discovered { kinds: with_crontab(), fresh: true }).is_empty());
     }
+}
+
+#[test]
+fn quiet_discovery_failure_still_resolves_the_start_without_flashing() {
+    let (mut app, _) = started(Some("ct"), false);
+    // The cache didn't know "ct" either.
+    app.update(AppEvent::Discovered { kinds: Registry::builtin().kinds().to_vec(), fresh: false });
+    assert!(app.views.is_empty());
+    let effects = app.update(AppEvent::DiscoveryFailed { error: "boom".into(), quiet: true });
+    assert!(matches!(&effects[..], [Effect::Watch { kind, .. }] if kind.plural == "pods"), "{effects:?}");
+    assert_eq!(top_table(&app).title(), "pods(shop)");
+    assert!(app.flash.is_none(), "{:?}", app.flash);
+}
+
+#[test]
+fn the_waiting_flash_goes_when_the_start_view_opens() {
+    let (mut app, _) = started(Some("ct"), false);
+    assert!(app.flash.as_ref().unwrap().text.contains("waiting for discovery"));
+    assert_eq!(app.waiting_for(), Some("ct"));
+    app.update(AppEvent::Discovered { kinds: with_crontab(), fresh: true });
+    assert!(app.flash.is_none(), "{:?}", app.flash);
+    assert_eq!(app.waiting_for(), None);
+}
+
+#[test]
+fn view_ids_stay_unique_across_a_context_switch() {
+    let (mut app, _) = started(None, false);
+    let old = top_table(&app).id;
+    app.update(AppEvent::ContextSwitched { info: FakeCluster::info(), contexts: Vec::new() });
+    let new = top_table(&app).id;
+    assert!(new > old, "{new} vs {old}");
+    // A stale event for the old view reaches nothing.
+    let stale = vec![std::sync::Arc::new(crate::model::row::Row { name: "ghost".into(), ..Default::default() })];
+    app.update(AppEvent::Rows { view: old, rows: stale });
+    assert_eq!(top_table(&app).model.len(), 0);
+}
+
+#[test]
+fn the_picker_refuses_resource_commands_but_not_ctx_or_quit() {
+    let mut app = App::picker(FakeCluster::new().contexts_list(), false, None);
+    app.start();
+    assert!(app.update(AppEvent::Tick).is_empty());
+    type_str(&mut app, ":pods\n");
+    assert_eq!(app.views.len(), 1);
+    let flash = app.flash.as_ref().unwrap();
+    assert!(flash.error && flash.text == "pick a context first", "{flash:?}");
+    type_str(&mut app, ":ctx\n");
+    assert_eq!(top_table(&app).title(), "contexts");
+    type_str(&mut app, ":q\n");
+    assert!(app.should_quit());
+}
+
+#[test]
+fn the_picker_stays_usable_after_a_failed_switch() {
+    let mut app = App::picker(FakeCluster::new().contexts_list(), false, None);
+    app.start();
+    type_str(&mut app, "j");
+    let effects = app.update(key(KeyCode::Enter));
+    assert!(matches!(&effects[..], [Effect::SwitchContext(_)]));
+    app.update(AppEvent::ContextFailed("connection refused".into()));
+    assert!(app.flash.as_ref().unwrap().error);
+    assert_eq!(top_table(&app).title(), "contexts");
+    type_str(&mut app, "k");
+    let effects = app.update(key(KeyCode::Enter));
+    assert!(matches!(&effects[..], [Effect::SwitchContext(n)] if n == "kind-dev"), "{effects:?}");
 }
