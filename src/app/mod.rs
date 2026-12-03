@@ -1109,13 +1109,18 @@ impl App {
     }
 
     fn open_containers(&mut self, pod: &Row) -> Vec<Effect> {
+        self.open_containers_of(&pod.namespace, &pod.name)
+    }
+
+    /// The watched containers table of one pod.
+    fn open_containers_of(&mut self, namespace: &str, pod: &str) -> Vec<Effect> {
         let kind = self.registry.lookup("pods").cloned().expect("builtin");
         let params = WatchParams {
-            namespace: Some(pod.namespace.clone()),
+            namespace: Some(namespace.to_owned()),
             label_selector: None,
-            field_selector: Some(format!("metadata.name={}", pod.name)),
+            field_selector: Some(format!("metadata.name={pod}")),
         };
-        let mode = TableMode::Containers { pod: pod.name.clone() };
+        let mode = TableMode::Containers { pod: pod.to_owned() };
         vec![self.push_watched(kind, mode, params, Arc::new(ColumnSet::containers()), None, None)]
     }
 

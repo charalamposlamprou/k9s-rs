@@ -444,14 +444,13 @@ fn findings() -> Vec<crate::model::explain::Finding> {
 #[test]
 fn explain_view() {
     let mut app = explain_app(findings());
-    keys(&mut app, "w");
     insta::assert_snapshot!(render_at(&mut app, 70, 14));
 }
 
 #[test]
 fn explain_view_clips_details_to_one_line() {
     let mut app = explain_app(findings());
-    keys(&mut app, "j");
+    keys(&mut app, "wj");
     insta::assert_snapshot!(render_at(&mut app, 70, 12));
 }
 
@@ -471,7 +470,6 @@ fn explain_view_loading_and_failed() {
 #[test]
 fn explain_view_scrolls_to_keep_the_selection_visible() {
     let mut app = explain_app(findings());
-    keys(&mut app, "w");
     // Only two lines fit: the selection must stay on screen.
     keys(&mut app, "G");
     let screen = render_at(&mut app, 70, 8);
@@ -484,9 +482,12 @@ fn explain_view_scrolls_to_keep_the_selection_visible() {
 fn explain_hints_and_help() {
     let mut app = explain_app(findings());
     let hints = render_at(&mut app, 120, 8).lines().last().unwrap().to_owned();
-    for want in ["<enter> describe", "<l> logs", "<E> events", "<r> refresh", "<w> wrap", "<esc> back"] {
+    for want in ["<enter> describe", "<l> logs", "<E> events", "<r> refresh", "<w> clip", "<esc> back"] {
         assert!(hints.contains(want), "{want} in {hints}");
     }
+    keys(&mut app, "w");
+    let hints = render_at(&mut app, 120, 8).lines().last().unwrap().to_owned();
+    assert!(hints.contains("<w> wrap"), "{hints}");
     keys(&mut app, "?");
     let screen = render_at(&mut app, 120, 30);
     assert!(screen.contains("refresh the report") && screen.contains("events behind a finding"), "{screen}");
@@ -503,9 +504,9 @@ fn explain_view_highlights_the_selected_title() {
     let mut term = Terminal::new(TestBackend::new(70, 12)).unwrap();
     term.draw(|f| draw(f, &mut app)).unwrap();
     let buf = term.backend().buffer();
-    // Rows: header, border, then finding 1 (2 lines), finding 2 title.
+    // Rows: header, border, then finding 1 (3 lines wrapped), finding 2 title.
     let bg = |y: u16| buf[(10, y)].bg;
-    assert_eq!(bg(4), crate::ui::theme::selected().bg.unwrap(), "the second finding's title");
-    assert_ne!(bg(2), bg(4));
-    assert_ne!(bg(5), bg(4), "its detail is not highlighted");
+    assert_eq!(bg(5), crate::ui::theme::selected().bg.unwrap(), "the second finding's title");
+    assert_ne!(bg(2), bg(5));
+    assert_ne!(bg(6), bg(5), "its detail is not highlighted");
 }

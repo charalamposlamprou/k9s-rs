@@ -85,7 +85,7 @@ impl App {
     /// The object a finding points at: a container's is its pod.
     fn evidence_target(&self, evidence: &Evidence) -> Option<ObjectRef> {
         let (plural, namespace, name) = match evidence {
-            Evidence::Object { kind, namespace, name } => (kind.as_str(), namespace.clone(), name.clone()),
+            Evidence::Object { kind, namespace, name, .. } => (kind.as_str(), namespace.clone(), name.clone()),
             Evidence::Container { namespace, pod, .. } => ("pods", Some(namespace.clone()), pod.clone()),
             Evidence::None | Evidence::Events { .. } => return None,
         };
@@ -105,16 +105,14 @@ impl App {
 
     fn logs_of_evidence(&mut self, evidence: &Evidence) -> Vec<Effect> {
         match evidence {
-            Evidence::Container { namespace, pod, container, previous } => self.open_logs(
+            Evidence::Container { namespace, pod, container, previous, .. } => self.open_logs(
                 LogTarget { namespace: namespace.clone(), pod: pod.clone(), container: Some(container.clone()) },
                 *previous,
             ),
-            // Which container isn't known here: the API server picks the
-            // only one, or names the choices in its error.
-            Evidence::Object { kind, namespace, name } if kind == "pods" => self.open_logs(
-                LogTarget { namespace: namespace.clone().unwrap_or_default(), pod: name.clone(), container: None },
-                false,
-            ),
+            // Which container isn't known here: pick one from the pod's.
+            Evidence::Object { kind, namespace, name, .. } if kind == "pods" => {
+                self.open_containers_of(namespace.as_deref().unwrap_or_default(), name)
+            }
             _ => {
                 self.flash_info("logs are for pods and containers");
                 Vec::new()
@@ -123,16 +121,22 @@ impl App {
     }
 
     fn events_of_evidence(&mut self, evidence: &Evidence) -> Vec<Effect> {
-        match evidence {
-            Evidence::Events { namespace, uid, label } => {
-                self.open_events(namespace.clone(), uid.clone(), label.clone())
+        let (namespace, uid, label) = match evidence {
+            Evidence::Events { namespace, uid, label } => (namespace.clone(), uid.clone(), label.clone()),
+            Evidence::Object { kind, namespace, name, uid: Some(uid) } => {
+                let singular = self.registry.lookup(kind).map_or(kind.as_str(), |k| k.singular.as_str());
+                (namespace.clone(), uid.clone(), format!("{singular}/{name}"))
             }
-            // Only an uid selects events, and these don't carry one.
+            Evidence::Container { namespace, pod, uid: Some(uid), .. } => {
+                (Some(namespace.clone()), uid.clone(), format!("pod/{pod}"))
+            }
+            // Only an uid selects events.
             _ => {
                 self.flash_info("no events link for this finding");
-                Vec::new()
+                return Vec::new();
             }
-        }
+        };
+        self.open_events(namespace, uid, label)
     }
 
     /// Pushes a watched table of the events about the object with `uid`,

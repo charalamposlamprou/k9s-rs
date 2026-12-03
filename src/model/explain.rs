@@ -18,8 +18,8 @@ pub enum Severity {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Evidence {
     None,
-    Object { kind: String, namespace: Option<String>, name: String },
-    Container { namespace: String, pod: String, container: String, previous: bool },
+    Object { kind: String, namespace: Option<String>, name: String, uid: Option<String> },
+    Container { namespace: String, pod: String, container: String, previous: bool, uid: Option<String> },
     Events { namespace: Option<String>, uid: String, label: String },
 }
 
@@ -100,6 +100,7 @@ fn object_evidence(kind: &str, obj: &DynamicObject) -> Evidence {
         kind: kind.into(),
         namespace: obj.metadata.namespace.clone(),
         name: obj.metadata.name.clone().unwrap_or_default(),
+        uid: obj.metadata.uid.clone(),
     }
 }
 
@@ -109,12 +110,18 @@ fn object_evidence(kind: &str, obj: &DynamicObject) -> Evidence {
 fn pod_findings(pod: &Pod, events: &[Event], now: i64, label: &str, consumed: &mut Consumed) -> Vec<Finding> {
     let name = pod.metadata.name.clone().unwrap_or_default();
     let ns = pod.metadata.namespace.clone().unwrap_or_default();
-    let this = Evidence::Object { kind: "pods".into(), namespace: pod.metadata.namespace.clone(), name: name.clone() };
+    let this = Evidence::Object {
+        kind: "pods".into(),
+        namespace: pod.metadata.namespace.clone(),
+        name: name.clone(),
+        uid: pod.metadata.uid.clone(),
+    };
     let container = |c: &str, previous: bool| Evidence::Container {
         namespace: ns.clone(),
         pod: name.clone(),
         container: c.into(),
         previous,
+        uid: pod.metadata.uid.clone(),
     };
     let status = pod.status.as_ref();
     let mut out = Vec::new();

@@ -35,11 +35,22 @@ fn pod_target(name: &str, status: Value) -> ExplainInput {
 }
 
 fn pod_evidence(name: &str) -> Evidence {
-    Evidence::Object { kind: "pods".into(), namespace: Some("shop".into()), name: name.into() }
+    Evidence::Object {
+        kind: "pods".into(),
+        namespace: Some("shop".into()),
+        name: name.into(),
+        uid: Some(format!("uid-{name}")),
+    }
 }
 
 fn container_evidence(name: &str, previous: bool) -> Evidence {
-    Evidence::Container { namespace: "shop".into(), pod: name.into(), container: "web".into(), previous }
+    Evidence::Container {
+        namespace: "shop".into(),
+        pod: name.into(),
+        container: "web".into(),
+        previous,
+        uid: Some(format!("uid-{name}")),
+    }
 }
 
 fn warning(reason: &str, message: &str, last: Option<i64>, count: Option<i32>) -> Value {
@@ -198,7 +209,8 @@ fn failing_init_container() {
             namespace: "shop".into(),
             pod: "web-1".into(),
             container: "migrate".into(),
-            previous: false
+            previous: false,
+            uid: Some("uid-web-1".into())
         }
     );
 }
@@ -253,7 +265,12 @@ fn deployment_rollout_stuck_then_pod_findings() {
     assert_eq!(f[0].detail, "ReplicaSet \"web-2\" has timed out progressing.");
     assert_eq!(
         f[0].evidence,
-        Evidence::Object { kind: "deployments".into(), namespace: Some("shop".into()), name: "web".into() }
+        Evidence::Object {
+            kind: "deployments".into(),
+            namespace: Some("shop".into()),
+            name: "web".into(),
+            uid: Some("uid-web".into())
+        }
     );
     assert!(f.iter().any(|x| x.severity == Severity::Warn && x.title.contains("2 of 3 replicas unavailable")));
     let pod_f = f.iter().find(|x| x.title.contains("image can't be pulled")).unwrap();
@@ -291,7 +308,7 @@ fn statefulset_unavailable_replicas() {
     assert!(f.title.contains("2 of 3 replicas unavailable"), "{}", f.title);
     assert_eq!(
         f.evidence,
-        Evidence::Object { kind: "statefulsets".into(), namespace: Some("shop".into()), name: "db".into() }
+        Evidence::Object { kind: "statefulsets".into(), namespace: Some("shop".into()), name: "db".into(), uid: None }
     );
 }
 
@@ -305,7 +322,12 @@ fn daemonset_unavailable() {
     assert!(f.title.contains("2 of 5 replicas unavailable"), "{}", f.title);
     assert_eq!(
         f.evidence,
-        Evidence::Object { kind: "daemonsets".into(), namespace: Some("kube-system".into()), name: "agent".into() }
+        Evidence::Object {
+            kind: "daemonsets".into(),
+            namespace: Some("kube-system".into()),
+            name: "agent".into(),
+            uid: None
+        }
     );
 }
 
@@ -338,7 +360,7 @@ fn failed_job() {
     assert_eq!(f.detail, "Job has reached the specified backoff limit");
     assert_eq!(
         f.evidence,
-        Evidence::Object { kind: "jobs".into(), namespace: Some("shop".into()), name: "etl".into() }
+        Evidence::Object { kind: "jobs".into(), namespace: Some("shop".into()), name: "etl".into(), uid: None }
     );
 }
 
@@ -358,7 +380,7 @@ fn cronjob_newest_child_failed() {
     assert_eq!(f.severity, Severity::Error);
     assert_eq!(
         f.evidence,
-        Evidence::Object { kind: "jobs".into(), namespace: Some("shop".into()), name: "nightly-2".into() }
+        Evidence::Object { kind: "jobs".into(), namespace: Some("shop".into()), name: "nightly-2".into(), uid: None }
     );
 
     // Newest succeeded: the older failure no longer matters.
@@ -391,7 +413,12 @@ fn pending_pvc_without_storage_class() {
     assert!(f.title.contains("no StorageClass"), "{}", f.title);
     assert_eq!(
         f.evidence,
-        Evidence::Object { kind: "persistentvolumeclaims".into(), namespace: Some("shop".into()), name: "data".into() }
+        Evidence::Object {
+            kind: "persistentvolumeclaims".into(),
+            namespace: Some("shop".into()),
+            name: "data".into(),
+            uid: Some("uid-data".into())
+        }
     );
 }
 
@@ -419,7 +446,7 @@ fn node(extra: Value, conditions: Value) -> Value {
 }
 
 fn node_evidence() -> Evidence {
-    Evidence::Object { kind: "nodes".into(), namespace: None, name: "n1".into() }
+    Evidence::Object { kind: "nodes".into(), namespace: None, name: "n1".into(), uid: Some("uid-n1".into()) }
 }
 
 #[test]

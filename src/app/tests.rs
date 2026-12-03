@@ -837,7 +837,13 @@ fn finding(severity: Severity, title: &str, evidence: Evidence) -> Finding {
 }
 
 fn crash_container(previous: bool) -> Evidence {
-    Evidence::Container { namespace: "shop".into(), pod: "web-1".into(), container: "app".into(), previous }
+    Evidence::Container {
+        namespace: "shop".into(),
+        pod: "web-1".into(),
+        container: "app".into(),
+        previous,
+        uid: Some("p-uid".into()),
+    }
 }
 
 /// An explain view of pod shop/web-1 with `findings` shown.
@@ -890,7 +896,7 @@ fn explained_findings_show_and_enter_describes_the_evidence() {
         finding(
             Severity::Warn,
             "other pod",
-            Evidence::Object { kind: "pods".into(), namespace: Some("shop".into()), name: "web-2".into() },
+            Evidence::Object { kind: "pods".into(), namespace: Some("shop".into()), name: "web-2".into(), uid: None },
         ),
     ]);
     let e = explain_view(&app);
@@ -937,9 +943,14 @@ fn l_on_a_crash_loop_finding_opens_previous_logs() {
 }
 
 #[test]
-fn l_on_a_current_container_or_a_pod_opens_live_logs_and_elsewhere_flashes() {
-    let pod = Evidence::Object { kind: "pods".into(), namespace: Some("shop".into()), name: "web-1".into() };
-    let node = Evidence::Object { kind: "nodes".into(), namespace: None, name: "n1".into() };
+fn l_opens_live_logs_of_a_container_a_pods_containers_and_elsewhere_flashes() {
+    let pod = Evidence::Object {
+        kind: "pods".into(),
+        namespace: Some("shop".into()),
+        name: "web-1".into(),
+        uid: Some("p-uid".into()),
+    };
+    let node = Evidence::Object { kind: "nodes".into(), namespace: None, name: "n1".into(), uid: None };
     let (mut app, _) = explaining(vec![
         finding(Severity::Error, "a", crash_container(false)),
         finding(Severity::Error, "b", pod),
@@ -950,9 +961,11 @@ fn l_on_a_current_container_or_a_pod_opens_live_logs_and_elsewhere_flashes() {
     assert!(opts.follow && !opts.previous);
     app.update(key(KeyCode::Esc));
     type_str(&mut app, "j");
+    // A whole pod: pick its container in the containers table.
     let effects = type_str(&mut app, "l");
-    let Effect::Logs { target, .. } = &effects[0] else { panic!("{effects:?}") };
-    assert_eq!((target.pod.as_str(), target.container.as_deref()), ("web-1", None));
+    let Effect::Watch { params, .. } = &effects[0] else { panic!("{effects:?}") };
+    assert_eq!(params.field_selector.as_deref(), Some("metadata.name=web-1"));
+    assert_eq!(top_table(&app).title(), "containers(shop/web-1)");
     app.update(key(KeyCode::Esc));
     type_str(&mut app, "j");
     assert!(type_str(&mut app, "l").is_empty());
@@ -1018,11 +1031,8 @@ fn a_failed_report_shows_the_error_and_no_stale_findings() {
 }
 
 #[test]
-fn w_wraps_and_esc_goes_back_stopping_the_task() {
+fn esc_goes_back_stopping_the_task() {
     let (mut app, view) = explaining(vec![finding(Severity::Info, "x", Evidence::None)]);
-    assert!(!explain_view(&app).wrap);
-    type_str(&mut app, "w");
-    assert!(explain_view(&app).wrap);
     let effects = app.update(key(KeyCode::Esc));
     assert!(matches!(effects[..], [Effect::Unwatch(id)] if id == view));
     assert!(matches!(top(&app), View::Table(_)));
@@ -1034,4 +1044,47 @@ fn a_late_report_for_a_closed_view_is_ignored() {
     app.update(key(KeyCode::Esc));
     app.update(AppEvent::Explained { view, report: Ok(vec![]) });
     assert!(matches!(top(&app), View::Table(_)));
+}
+
+#[test]
+fn capital_e_on_container_and_object_findings_opens_their_events() {
+    let pod = Evidence::Object {
+        kind: "pods".into(),
+        namespace: Some("shop".into()),
+        name: "web-2".into(),
+        uid: Some("u-2".into()),
+    };
+    let (mut app, _) = explaining(vec![
+        finding(Severity::Error, "crash loop", crash_container(true)),
+        finding(Severity::Warn, "pod", pod),
+    ]);
+    let effects = type_str(&mut app, "E");
+    let Effect::Watch { kind, params, .. } = &effects[0] else { panic!("{effects:?}") };
+    assert_eq!(kind.plural, "events");
+    assert_eq!(params.namespace.as_deref(), Some("shop"));
+    assert_eq!(params.field_selector.as_deref(), Some("involvedObject.uid=p-uid"));
+    assert_eq!(top_table(&app).title(), "events(shop) events of pod/web-1");
+    app.update(key(KeyCode::Esc));
+    type_str(&mut app, "j");
+    let effects = type_str(&mut app, "E");
+    let Effect::Watch { params, .. } = &effects[0] else { panic!("{effects:?}") };
+    assert_eq!(params.field_selector.as_deref(), Some("involvedObject.uid=u-2"));
+    assert_eq!(top_table(&app).title(), "events(shop) events of pod/web-2");
+}
+
+#[test]
+fn capital_e_without_an_uid_flashes() {
+    let no_uid = Evidence::Object { kind: "jobs".into(), namespace: Some("shop".into()), name: "j".into(), uid: None };
+    let (mut app, _) =
+        explaining(vec![finding(Severity::Error, "a", no_uid), finding(Severity::Info, "b", Evidence::None)]);
+    assert!(type_str(&mut app, "E").is_empty());
+    assert_eq!(app.flash.as_ref().unwrap().text, "no events link for this finding");
+}
+
+#[test]
+fn details_wrap_by_default_and_w_clips() {
+    let (mut app, _) = explaining(vec![]);
+    assert!(explain_view(&app).wrap);
+    type_str(&mut app, "w");
+    assert!(!explain_view(&app).wrap);
 }

@@ -242,12 +242,12 @@ fn hints_for(app: &App) -> Vec<(String, String)> {
             hints.extend([h("f", "follow"), h("t", "timestamps"), h("w", "wrap")]);
             hints.push(h("esc", if l.filter.is_some() { "clear filter" } else { "back" }));
         }
-        Some(View::Explain(_)) => hints.extend([
+        Some(View::Explain(e)) => hints.extend([
             h("enter", "describe"),
             h("l", "logs"),
             h("E", "events"),
             h("r", "refresh"),
-            h("w", "wrap"),
+            h("w", if e.wrap { "clip" } else { "wrap" }),
             h("esc", "back"),
         ]),
         None => {}
@@ -305,7 +305,7 @@ pub fn help_for(app: &App) -> Vec<(&'static str, &'static str)> {
             ("l", "logs (the previous ones for a crash loop)"),
             ("E", "events behind a finding"),
             ("r", "refresh the report"),
-            ("w", "wrap the details"),
+            ("w", "clip or wrap the details"),
         ]),
     }
     keys.extend([("?", "this help"), ("q ^c", "quit")]);

@@ -249,7 +249,7 @@ pub struct ExplainView {
     pub top: usize,
     /// Lines that fit, from the last frame.
     pub height: usize,
-    /// Wrap the details instead of clipping them to one line.
+    /// Wrap the details (the default) instead of clipping them to one line.
     pub wrap: bool,
 }
 
@@ -264,7 +264,7 @@ impl ExplainView {
             error: None,
             top: 0,
             height: 20,
-            wrap: false,
+            wrap: true,
         }
     }
 
