@@ -89,6 +89,9 @@ Logs never go to the terminal.
 | `y` / `d` | YAML / describe (with events). `/` searches, `n`/`N` jump between matches, `w` wraps |
 | `x` | in a Secret's YAML: reveal the decoded values (asks first); again to mask |
 | `l` / `p` | logs / previous logs of a pod (asks which container) or container. In logs: `f` follow, `t` timestamps, `w` wrap, `/` filter |
+| `X` | explain: what is wrong with the object, worst first (pods; deployments, statefulsets, daemonsets, replicasets; jobs, cronjobs; PVCs; nodes; recent Warning events for anything else). `enter` shows the evidence, `l` the logs, `E` the events, `r` refreshes, `w` wraps |
+| `E` | events of the selected object (a container row: of its pod), newest first |
+| `ctrl-z` | faults only: hide rows that are not warning or failing; again to show all. Combines with `/` |
 | `ctrl-d` | delete (asks first; the dialog starts on Cancel) |
 | `e` | edit in `$KUBE_EDITOR` / `$EDITOR` / `vi`; a rejected change reopens the editor with the error, as `kubectl edit` does |
 | `s` | shell into a pod (asks which container) or container; or scale a deployment, statefulset, replicaset (asks for the count, then confirms) |
@@ -98,7 +101,7 @@ Logs never go to the terminal.
 | `0`…`9` | namespace: `0` all, `1`–`9` the ones shown in the hint bar |
 | `N` `A` `S` `P` (shift) | sort by name, age, status, namespace; again to reverse |
 | `j`/`k`, `↑`/`↓`, `pgup`/`pgdn`, `g`/`G` | move |
-| `esc` | clear the filter, then back |
+| `esc` | clear the filter (then faults), then back |
 | `q`, `ctrl-c` | quit |
 
 Tables update live (Kubernetes watches, no polling) and show the columns
@@ -108,8 +111,8 @@ health: amber for progressing, red for failing, grey for finished.
 When the API server stops answering, the table keeps its last rows, dimmed,
 and the title shows `⟳ reconnecting <age>`; the header says `unreachable` once
 every watch has failed to reach the server. A refusal (a forbidden namespace)
-shows the error but isn't called unreachable. Watches retry every 1 to 5
-seconds and the rows go live again as soon as the server is back.
+shows the error but isn't called unreachable. Watches retry with a growing
+delay of up to about 10 seconds and the rows go live again as soon as the server is back.
 
 Logs follow through the same trouble: if the stream drops, it reopens where it
 left off and marks the gap with `— reconnected —`. It ends when the pod is gone

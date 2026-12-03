@@ -158,6 +158,25 @@ fn esc_closes_the_prompt_and_backspace_on_empty_too() {
 }
 
 #[test]
+fn esc_clears_the_filter_then_faults_then_goes_back() {
+    let mut app = app();
+    let ctrl_z = || AppEvent::Input(Event::Key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::CONTROL)));
+    app.update(ctrl_z());
+    assert!(top_table(&app).model.faults_only());
+    app.update(key(KeyCode::Esc));
+    assert!(!top_table(&app).model.faults_only());
+    assert_eq!(top_table(&app).kind.plural, "pods", "the view stays");
+
+    app.update(ctrl_z());
+    type_str(&mut app, "/web\n");
+    app.update(key(KeyCode::Esc));
+    assert!(top_table(&app).model.filter().is_none());
+    assert!(top_table(&app).model.faults_only(), "the filter goes first");
+    app.update(key(KeyCode::Esc));
+    assert!(!top_table(&app).model.faults_only());
+}
+
+#[test]
 fn discovered_crds_become_commands() {
     let mut app = app();
     let mut kinds = Registry::builtin().kinds().to_vec();
@@ -807,4 +826,333 @@ fn the_picker_stays_usable_after_a_failed_switch() {
     type_str(&mut app, "k");
     let effects = app.update(key(KeyCode::Enter));
     assert!(matches!(&effects[..], [Effect::SwitchContext(n)] if n == "kind-dev"), "{effects:?}");
+}
+
+// ---- explain ----------------------------------------------------------------
+
+use crate::model::explain::{Evidence, Finding, Severity};
+
+fn finding(severity: Severity, title: &str, evidence: Evidence) -> Finding {
+    Finding { severity, title: title.into(), detail: format!("{title} detail"), evidence }
+}
+
+fn crash_container(previous: bool) -> Evidence {
+    Evidence::Container {
+        namespace: "shop".into(),
+        pod: "web-1".into(),
+        container: "app".into(),
+        previous,
+        uid: Some("p-uid".into()),
+    }
+}
+
+/// An explain view of pod shop/web-1 with `findings` shown.
+fn explaining(findings: Vec<Finding>) -> (App, ViewId) {
+    let mut app = app();
+    set_rows(&mut app, vec![row_with("web-1", "shop", |_| {})]);
+    let effects = type_str(&mut app, "X");
+    let Effect::Explain { view, .. } = effects[0] else { panic!("{effects:?}") };
+    app.update(AppEvent::Explained { view, report: Ok(findings) });
+    (app, view)
+}
+
+fn explain_view(app: &App) -> &views::ExplainView {
+    match top(app) {
+        View::Explain(e) => e,
+        _ => panic!("no explain view on top"),
+    }
+}
+
+#[test]
+fn x_opens_explain_and_fetches() {
+    let mut app = app();
+    set_rows(&mut app, vec![row_with("web-1", "shop", |_| {})]);
+    let effects = type_str(&mut app, "X");
+    let Effect::Explain { view, target, kinds } = &effects[0] else { panic!("{effects:?}") };
+    assert_eq!((target.kind.plural.as_str(), target.name.as_str()), ("pods", "web-1"));
+    assert_eq!(target.namespace.as_deref(), Some("shop"));
+    assert_eq!(kinds.events.plural, "events");
+    let e = explain_view(&app);
+    assert!(e.loading && e.findings.is_empty() && e.id == *view);
+    assert_eq!(e.title(), "explain pod/web-1");
+}
+
+#[test]
+fn x_is_allowed_in_readonly_and_on_a_container_explains_its_pod() {
+    let mut app = App::new(FakeCluster::info(), "default".into(), true);
+    app.start();
+    set_rows(&mut app, vec![row_with("web-1", "shop", |r| r.containers = vec!["app".into(), "side".into()].into())]);
+    type_str(&mut app, "\n");
+    set_rows(&mut app, vec![row_with("side", "shop", |_| {})]);
+    let effects = type_str(&mut app, "X");
+    let Effect::Explain { target, .. } = &effects[0] else { panic!("{effects:?}") };
+    assert_eq!((target.kind.plural.as_str(), target.name.as_str()), ("pods", "web-1"));
+}
+
+#[test]
+fn explained_findings_show_and_enter_describes_the_evidence() {
+    let (mut app, view) = explaining(vec![
+        finding(Severity::Error, "crash loop", crash_container(true)),
+        finding(
+            Severity::Warn,
+            "other pod",
+            Evidence::Object { kind: "pods".into(), namespace: Some("shop".into()), name: "web-2".into(), uid: None },
+        ),
+    ]);
+    let e = explain_view(&app);
+    assert!(!e.loading && e.findings.len() == 2 && e.selected == 0);
+    // A container's evidence is described through its pod.
+    let effects = app.update(key(KeyCode::Enter));
+    let Effect::Fetch { target, what, .. } = &effects[0] else { panic!("{effects:?}") };
+    assert_eq!((target.kind.plural.as_str(), target.name.as_str()), ("pods", "web-1"));
+    assert_eq!(*what, TextKind::Describe);
+    assert!(matches!(top(&app), View::Text(_)));
+    app.update(key(KeyCode::Esc));
+    assert_eq!(app.top().unwrap().id(), view, "esc goes back to the report");
+    type_str(&mut app, "j");
+    assert_eq!(explain_view(&app).selected, 1);
+    let effects = app.update(key(KeyCode::Enter));
+    let Effect::Fetch { target, .. } = &effects[0] else { panic!("{effects:?}") };
+    assert_eq!(target.name, "web-2");
+    app.update(key(KeyCode::Esc));
+    // Selection stops at the ends.
+    type_str(&mut app, "jjj");
+    assert_eq!(explain_view(&app).selected, 1);
+    type_str(&mut app, "gk");
+    assert_eq!(explain_view(&app).selected, 0);
+    type_str(&mut app, "G");
+    assert_eq!(explain_view(&app).selected, 1);
+}
+
+#[test]
+fn enter_on_a_finding_without_evidence_flashes() {
+    let (mut app, _) = explaining(vec![finding(Severity::Info, "No problems found", Evidence::None)]);
+    assert!(app.update(key(KeyCode::Enter)).is_empty());
+    assert!(app.flash.is_some());
+    assert!(matches!(top(&app), View::Explain(_)));
+}
+
+#[test]
+fn l_on_a_crash_loop_finding_opens_previous_logs() {
+    let (mut app, _) = explaining(vec![finding(Severity::Error, "crash loop", crash_container(true))]);
+    let effects = type_str(&mut app, "l");
+    let Effect::Logs { target, opts, .. } = &effects[0] else { panic!("{effects:?}") };
+    assert_eq!((target.pod.as_str(), target.container.as_deref()), ("web-1", Some("app")));
+    assert!(opts.previous && !opts.follow);
+    assert!(matches!(top(&app), View::Logs(l) if l.previous));
+}
+
+#[test]
+fn l_opens_live_logs_of_a_container_a_pods_containers_and_elsewhere_flashes() {
+    let pod = Evidence::Object {
+        kind: "pods".into(),
+        namespace: Some("shop".into()),
+        name: "web-1".into(),
+        uid: Some("p-uid".into()),
+    };
+    let node = Evidence::Object { kind: "nodes".into(), namespace: None, name: "n1".into(), uid: None };
+    let (mut app, _) = explaining(vec![
+        finding(Severity::Error, "a", crash_container(false)),
+        finding(Severity::Error, "b", pod),
+        finding(Severity::Error, "c", node),
+    ]);
+    let effects = type_str(&mut app, "l");
+    let Effect::Logs { opts, .. } = &effects[0] else { panic!("{effects:?}") };
+    assert!(opts.follow && !opts.previous);
+    app.update(key(KeyCode::Esc));
+    type_str(&mut app, "j");
+    // A whole pod: pick its container in the containers table.
+    let effects = type_str(&mut app, "l");
+    let Effect::Watch { params, .. } = &effects[0] else { panic!("{effects:?}") };
+    assert_eq!(params.field_selector.as_deref(), Some("metadata.name=web-1"));
+    assert_eq!(top_table(&app).title(), "containers(shop/web-1)");
+    app.update(key(KeyCode::Esc));
+    type_str(&mut app, "j");
+    assert!(type_str(&mut app, "l").is_empty());
+    assert!(matches!(top(&app), View::Explain(_)));
+    assert!(app.flash.as_ref().unwrap().text.contains("logs"));
+}
+
+#[test]
+fn capital_e_opens_the_events_of_a_finding_newest_first() {
+    let events = Evidence::Events { namespace: Some("shop".into()), uid: "u-1".into(), label: "pod web-1".into() };
+    let (mut app, _) =
+        explaining(vec![finding(Severity::Warn, "events", events), finding(Severity::Info, "plain", Evidence::None)]);
+    let effects = type_str(&mut app, "E");
+    let Effect::Watch { kind, params, .. } = &effects[0] else { panic!("{effects:?}") };
+    assert_eq!(kind.plural, "events");
+    assert_eq!(params.namespace.as_deref(), Some("shop"));
+    assert_eq!(params.field_selector.as_deref(), Some("involvedObject.uid=u-1"));
+    let t = top_table(&app);
+    assert_eq!(t.title(), "events(shop) events of pod web-1");
+    let sort = t.model.sort();
+    assert_eq!(
+        t.model.columns.columns[match sort.key {
+            SortKey::Column(c) => c,
+            _ => panic!("sorted by a column"),
+        }]
+        .name,
+        "LAST SEEN"
+    );
+    assert!(!sort.desc, "the first age sort is newest first");
+    app.update(key(KeyCode::Esc));
+    type_str(&mut app, "j");
+    assert!(type_str(&mut app, "E").is_empty());
+    assert_eq!(app.flash.as_ref().unwrap().text, "no events link for this finding");
+}
+
+#[test]
+fn r_refreshes_and_keeps_the_old_findings_until_the_new_report() {
+    let (mut app, view) = explaining(vec![finding(Severity::Error, "crash loop", crash_container(true))]);
+    let effects = type_str(&mut app, "r");
+    let Effect::Explain { view: v, target, .. } = &effects[0] else { panic!("{effects:?}") };
+    assert_eq!((*v, target.name.as_str()), (view, "web-1"));
+    let e = explain_view(&app);
+    assert!(e.loading && e.findings.len() == 1, "old findings stay meanwhile");
+    app.update(AppEvent::Explained { view, report: Ok(vec![finding(Severity::Info, "fine", Evidence::None)]) });
+    let e = explain_view(&app);
+    assert!(!e.loading && e.findings[0].title == "fine");
+}
+
+#[test]
+fn a_failed_report_shows_the_error_and_no_stale_findings() {
+    let (mut app, view) = explaining(vec![finding(Severity::Error, "crash loop", crash_container(true))]);
+    type_str(&mut app, "r");
+    app.update(AppEvent::Explained { view, report: Err("pods \"web-1\" not found".into()) });
+    let e = explain_view(&app);
+    assert!(!e.loading && e.findings.is_empty());
+    assert_eq!(e.error.as_deref(), Some("pods \"web-1\" not found"));
+    // Keys on an empty report do nothing.
+    assert!(type_str(&mut app, "l").is_empty());
+    assert!(app.update(key(KeyCode::Enter)).is_empty());
+    // A later good report clears the error.
+    app.update(AppEvent::Explained { view, report: Ok(vec![finding(Severity::Info, "fine", Evidence::None)]) });
+    assert!(explain_view(&app).error.is_none());
+}
+
+#[test]
+fn esc_goes_back_stopping_the_task() {
+    let (mut app, view) = explaining(vec![finding(Severity::Info, "x", Evidence::None)]);
+    let effects = app.update(key(KeyCode::Esc));
+    assert!(matches!(effects[..], [Effect::Unwatch(id)] if id == view));
+    assert!(matches!(top(&app), View::Table(_)));
+}
+
+#[test]
+fn a_late_report_for_a_closed_view_is_ignored() {
+    let (mut app, view) = explaining(vec![]);
+    app.update(key(KeyCode::Esc));
+    app.update(AppEvent::Explained { view, report: Ok(vec![]) });
+    assert!(matches!(top(&app), View::Table(_)));
+}
+
+#[test]
+fn capital_e_on_container_and_object_findings_opens_their_events() {
+    let pod = Evidence::Object {
+        kind: "pods".into(),
+        namespace: Some("shop".into()),
+        name: "web-2".into(),
+        uid: Some("u-2".into()),
+    };
+    let (mut app, _) = explaining(vec![
+        finding(Severity::Error, "crash loop", crash_container(true)),
+        finding(Severity::Warn, "pod", pod),
+    ]);
+    let effects = type_str(&mut app, "E");
+    let Effect::Watch { kind, params, .. } = &effects[0] else { panic!("{effects:?}") };
+    assert_eq!(kind.plural, "events");
+    assert_eq!(params.namespace.as_deref(), Some("shop"));
+    assert_eq!(params.field_selector.as_deref(), Some("involvedObject.uid=p-uid"));
+    assert_eq!(top_table(&app).title(), "events(shop) events of pod/web-1");
+    app.update(key(KeyCode::Esc));
+    type_str(&mut app, "j");
+    let effects = type_str(&mut app, "E");
+    let Effect::Watch { params, .. } = &effects[0] else { panic!("{effects:?}") };
+    assert_eq!(params.field_selector.as_deref(), Some("involvedObject.uid=u-2"));
+    assert_eq!(top_table(&app).title(), "events(shop) events of pod/web-2");
+}
+
+#[test]
+fn capital_e_without_an_uid_flashes() {
+    let no_uid = Evidence::Object { kind: "jobs".into(), namespace: Some("shop".into()), name: "j".into(), uid: None };
+    let (mut app, _) =
+        explaining(vec![finding(Severity::Error, "a", no_uid), finding(Severity::Info, "b", Evidence::None)]);
+    assert!(type_str(&mut app, "E").is_empty());
+    assert_eq!(app.flash.as_ref().unwrap().text, "no events link for this finding");
+}
+
+#[test]
+fn details_wrap_by_default_and_w_clips() {
+    let (mut app, _) = explaining(vec![]);
+    assert!(explain_view(&app).wrap);
+    type_str(&mut app, "w");
+    assert!(!explain_view(&app).wrap);
+}
+
+#[test]
+fn e_opens_events_for_the_selected_row() {
+    let mut app = app();
+    set_rows(&mut app, vec![row_with("web-1", "shop", |r| r.key = "uid-1".into())]);
+    let effects = type_str(&mut app, "E");
+    let Effect::Watch { params, .. } = &effects[0] else { panic!("{effects:?}") };
+    assert_eq!(params.field_selector.as_deref(), Some("involvedObject.uid=uid-1"));
+    assert_eq!(params.namespace.as_deref(), Some("shop"));
+    assert_eq!(top_table(&app).title(), "events(shop) events of pod/web-1");
+}
+
+#[test]
+fn e_on_a_container_row_opens_the_pods_events() {
+    let mut app = app();
+    set_rows(
+        &mut app,
+        vec![row_with("web-1", "shop", |r| {
+            r.key = "uid-1".into();
+            r.containers = vec!["app".into()].into();
+        })],
+    );
+    type_str(&mut app, "\n");
+    set_rows(&mut app, vec![row_with("app", "shop", |r| r.key = "uid-1/app".into())]);
+    let effects = type_str(&mut app, "E");
+    let Effect::Watch { params, .. } = &effects[0] else { panic!("{effects:?}") };
+    assert_eq!(params.field_selector.as_deref(), Some("involvedObject.uid=uid-1"));
+    assert!(top_table(&app).title().ends_with("events of pod/web-1"));
+}
+
+#[test]
+fn e_without_a_uid_flashes() {
+    let mut app = app();
+    set_rows(&mut app, vec![row_with("web-1", "shop", |_| {})]);
+    let effects = type_str(&mut app, "E");
+    assert!(effects.is_empty());
+    let f = app.flash.as_ref().unwrap();
+    assert!(f.error && f.text.contains("no uid for this object"));
+}
+
+#[test]
+fn colon_explain_does_what_x_does_on_the_selected_row() {
+    let mut app = app();
+    set_rows(&mut app, vec![row_with("web-1", "shop", |_| {})]);
+    let effects = app.run("explain");
+    let Effect::Explain { target, .. } = &effects[0] else { panic!("{effects:?}") };
+    assert_eq!((target.kind.plural.as_str(), target.name.as_str()), ("pods", "web-1"));
+    assert_eq!(target.namespace.as_deref(), Some("shop"));
+    assert_eq!(explain_view(&app).title(), "explain pod/web-1");
+}
+
+#[test]
+fn colon_explain_without_a_selection_flashes() {
+    let mut app = app();
+    set_rows(&mut app, vec![]);
+    assert!(app.run("explain").is_empty());
+    assert_eq!(app.flash.as_ref().unwrap().text, "nothing selected");
+    assert!(matches!(top(&app), View::Table(_)));
+}
+
+#[test]
+fn an_events_finding_without_an_uid_flashes_instead_of_watching_everything() {
+    let events = Evidence::Events { namespace: Some("shop".into()), uid: String::new(), label: "pod web-1".into() };
+    let (mut app, _) = explaining(vec![finding(Severity::Warn, "events", events)]);
+    assert!(type_str(&mut app, "E").is_empty());
+    assert_eq!(app.flash.as_ref().unwrap().text, "no events link for this finding");
+    assert!(matches!(top(&app), View::Explain(_)));
 }

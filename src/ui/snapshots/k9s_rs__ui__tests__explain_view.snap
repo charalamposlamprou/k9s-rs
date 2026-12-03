@@ -1,0 +1,18 @@
+---
+source: src/ui/tests.rs
+expression: "render_at(&mut app, 70, 14)"
+---
+" k9s-rs  ctx kind-dev │ cluster kind-dev │ k8s … │ ns shop     vX.Y.Z "
+"╭ explain pod/web-crash ─────────────────────────────────────────────╮"
+"│✗ app: CrashLoopBackOff                                             │"
+"│  back-off 5m0s restarting failed container=app pod=web-crash_shop; │"
+"│  the container exited with code 1 after starting up                │"
+"│! readiness probe failing                                           │"
+"│  Readiness probe failed: HTTP probe failed with statuscode: 503    │"
+"│i image pulled                                                      │"
+"│                                                                    │"
+"│                                                                    │"
+"│                                                                    │"
+"╰────────────────────────────────────────────────────────────────────╯"
+" pods(shop) › explain pod/web-crash                                   "
+" <:> command  <?> help  <enter> describe  <esc> back  <q> quit        "

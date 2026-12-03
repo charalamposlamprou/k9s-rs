@@ -11,6 +11,8 @@ pub enum Command {
     Quit,
     /// `:ctx [name]`
     Context(Option<String>),
+    /// `:explain`: what `X` does on the selected row.
+    Explain,
     /// `:<resource> [namespace|all|-A]`
     Resource {
         name: String,
@@ -19,7 +21,7 @@ pub enum Command {
 }
 
 /// Words `:` completes besides resource names.
-pub const KEYWORDS: &[&str] = &["ctx", "context", "contexts", "q", "quit"];
+pub const KEYWORDS: &[&str] = &["ctx", "context", "contexts", "q", "quit", "explain"];
 
 pub fn parse(input: &str) -> Result<Option<Command>, String> {
     let mut words = input.split_whitespace();
@@ -32,6 +34,10 @@ pub fn parse(input: &str) -> Result<Option<Command>, String> {
     let cmd = match first.as_str() {
         "q" | "q!" | "quit" | "exit" => match arg {
             None => Command::Quit,
+            Some(a) => return Err(format!("unexpected {a:?}")),
+        },
+        "explain" => match arg {
+            None => Command::Explain,
             Some(a) => return Err(format!("unexpected {a:?}")),
         },
         "ctx" | "context" | "contexts" => Command::Context(arg),
@@ -60,6 +66,8 @@ mod tests {
         assert_eq!(parse("  "), Ok(None));
         assert_eq!(parse("q"), Ok(Some(Command::Quit)));
         assert_eq!(parse("quit"), Ok(Some(Command::Quit)));
+        assert_eq!(parse("explain"), Ok(Some(Command::Explain)));
+        assert_eq!(parse(" EXPLAIN "), Ok(Some(Command::Explain)));
         assert_eq!(parse("ctx"), Ok(Some(Command::Context(None))));
         assert_eq!(parse("ctx kind-a"), Ok(Some(Command::Context(Some("kind-a".into())))));
         assert_eq!(parse("po"), res("po", None));
@@ -72,5 +80,6 @@ mod tests {
     fn too_many_words() {
         assert!(parse("po a b").is_err());
         assert!(parse("q now").is_err());
+        assert!(parse("explain pods").is_err());
     }
 }

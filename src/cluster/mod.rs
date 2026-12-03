@@ -115,6 +115,16 @@ pub trait Cluster: Send + Sync + 'static {
         name: &str,
     ) -> Result<DynamicObject, ClusterError>;
 
+    /// The objects of `kind` matching the selectors (`None` is all of them);
+    /// `namespace` is ignored for cluster-scoped kinds.
+    async fn list(
+        &self,
+        kind: &ResourceKind,
+        namespace: Option<&str>,
+        label_selector: Option<&str>,
+        field_selector: Option<&str>,
+    ) -> Result<Vec<DynamicObject>, ClusterError>;
+
     /// Events about the object with this uid.
     async fn events_for(&self, namespace: Option<&str>, uid: &str) -> Result<Vec<Event>, ClusterError>;
 

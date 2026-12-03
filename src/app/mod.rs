@@ -3,6 +3,7 @@
 //! results come back as further [`AppEvent`]s.
 
 pub mod command;
+mod explain;
 pub mod keymap;
 pub mod overlay;
 pub mod prompt;
@@ -15,9 +16,11 @@ use std::time::{Duration, Instant};
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use crate::cluster::{ClusterInfo, LogOpts, LogTarget, WatchParams};
+use crate::explain_gather::ExplainKinds;
 use crate::feed::WatchHealth;
 use crate::model::age;
 use crate::model::columns::{ColKind, ColumnSet};
+use crate::model::explain::Finding;
 use crate::model::filter::Filter;
 use crate::model::registry::{Registry, ResourceKind};
 use crate::model::row::{Row, RowRef};
@@ -26,7 +29,7 @@ use command::{Command, NsArg};
 use keymap::Action;
 use overlay::{Confirm, Input, Overlay, Pending, PickFor, Picker};
 use prompt::{Prompt, PromptKind};
-pub use views::{LogView, ObjectRef, TableMode, TableView, TextKind, TextView, View};
+pub use views::{ExplainView, LogView, ObjectRef, TableMode, TableView, TextKind, TextView, View};
 
 pub type ViewId = u64;
 
@@ -79,6 +82,11 @@ pub enum AppEvent {
         view: ViewId,
         error: Option<String>,
     },
+    /// What gathering and judging an object came to.
+    Explained {
+        view: ViewId,
+        report: Result<Vec<Finding>, String>,
+    },
     /// The log stream dropped and was reopened.
     LogResumed {
         view: ViewId,
@@ -117,6 +125,12 @@ pub enum Effect {
         view: ViewId,
         target: LogTarget,
         opts: LogOpts,
+    },
+    /// Gathers what `target` needs to be explained and reports the findings.
+    Explain {
+        view: ViewId,
+        target: Box<ObjectRef>,
+        kinds: Box<ExplainKinds>,
     },
     SwitchContext(String),
     Delete(Box<ObjectRef>),
@@ -366,8 +380,10 @@ impl App {
             AppEvent::Columns { view, columns } => {
                 if let Some(t) = self.table_by_id(view) {
                     let filter = t.model.filter().map(|f| f.raw.clone());
+                    let faults = t.model.faults_only();
                     t.model = TableModel::new(columns);
                     t.model.set_filter(filter.as_deref().unwrap_or(""));
+                    t.model.set_faults_only(faults);
                     self.dirty = true;
                 }
             }
@@ -395,6 +411,7 @@ impl App {
                     self.dirty = true;
                 }
             }
+            AppEvent::Explained { view, report } => self.explained(view, report),
             AppEvent::LogLines { view, lines } => {
                 if let Some(View::Logs(l)) = self.views.iter_mut().find(|v| v.id() == view) {
                     l.push(lines);
@@ -470,6 +487,7 @@ impl App {
             Some(View::Table(_)) | None => keymap::table(key),
             Some(View::Text(_)) => keymap::text(key),
             Some(View::Logs(_)) => keymap::logs(key),
+            Some(View::Explain(_)) => keymap::explain(key),
         };
         let Some(action) = action else { return Vec::new() };
         match action {
@@ -481,6 +499,7 @@ impl App {
                     Some(View::Table(_)) | None => self.table_action(action),
                     Some(View::Text(_)) => self.text_action(action),
                     Some(View::Logs(_)) => self.logs_action(action),
+                    Some(View::Explain(_)) => self.explain_action(action),
                 };
             }
         }
@@ -494,6 +513,8 @@ impl App {
             Action::Back => {
                 if let Some(m) = model.filter(|m| m.filter().is_some()) {
                     m.set_filter("");
+                } else if let Some(m) = self.top_table().map(|t| &mut t.model).filter(|m| m.faults_only()) {
+                    m.set_faults_only(false);
                 } else {
                     return self.back();
                 }
@@ -507,6 +528,11 @@ impl App {
             Action::Filter => {
                 let current = model.and_then(|m| m.filter()).map(|f| f.raw.clone()).unwrap_or_default();
                 self.prompt = Some(Prompt::filter(&current));
+            }
+            Action::Faults => {
+                if let Some(m) = model {
+                    m.set_faults_only(!m.faults_only());
+                }
             }
             Action::SortName => model.into_iter().for_each(|m| m.sort_by(SortKey::Name)),
             Action::SortNamespace => {
@@ -534,6 +560,8 @@ impl App {
             Action::Describe => return self.open_text(TextKind::Describe),
             Action::Logs => return self.logs_for_selection(false),
             Action::PreviousLogs => return self.logs_for_selection(true),
+            Action::Explain => return self.open_explain(),
+            Action::Events => return self.events_for_selection(),
             Action::Delete | Action::Edit | Action::ShellOrScale | Action::Restart => return self.write_action(action),
             _ => {}
         }
@@ -897,7 +925,7 @@ impl App {
                 l.top = 0;
                 l.follow = true;
             }
-            None => {}
+            Some(View::Explain(_)) | None => {}
         }
     }
 
@@ -910,6 +938,13 @@ impl App {
             Ok(Some(Command::Quit)) => {
                 self.quit = true;
                 Vec::new()
+            }
+            Ok(Some(Command::Explain)) => {
+                if self.selected().is_none() {
+                    self.flash_error("nothing selected");
+                    return Vec::new();
+                }
+                self.open_explain()
             }
             Ok(Some(Command::Context(None))) => self.open_contexts(),
             Ok(Some(Command::Context(Some(name)))) => self.switch_context(&name),
@@ -1022,11 +1057,15 @@ impl App {
         }
         let kind = t.kind.clone();
         let filter = t.model.filter().map(|f| f.raw.clone());
+        let faults = t.model.faults_only();
         let old = self.views.pop().map(|v| Effect::Unwatch(v.id()));
         let ns = self.namespace.clone();
         let watch = self.push_table(kind, ns, None, None);
         if let (Some(f), Some(t)) = (filter, self.top_table()) {
             t.model.set_filter(&f);
+        }
+        if let Some(t) = self.top_table() {
+            t.model.set_faults_only(faults);
         }
         old.into_iter().chain([watch]).collect()
     }
@@ -1078,13 +1117,18 @@ impl App {
     }
 
     fn open_containers(&mut self, pod: &Row) -> Vec<Effect> {
+        self.open_containers_of(&pod.namespace, &pod.name)
+    }
+
+    /// The watched containers table of one pod.
+    fn open_containers_of(&mut self, namespace: &str, pod: &str) -> Vec<Effect> {
         let kind = self.registry.lookup("pods").cloned().expect("builtin");
         let params = WatchParams {
-            namespace: Some(pod.namespace.clone()),
+            namespace: Some(namespace.to_owned()),
             label_selector: None,
-            field_selector: Some(format!("metadata.name={}", pod.name)),
+            field_selector: Some(format!("metadata.name={pod}")),
         };
-        let mode = TableMode::Containers { pod: pod.name.clone() };
+        let mode = TableMode::Containers { pod: pod.to_owned() };
         vec![self.push_watched(kind, mode, params, Arc::new(ColumnSet::containers()), None, None)]
     }
 
@@ -1102,6 +1146,11 @@ impl App {
             }
             TableMode::Contexts => return Vec::new(),
         };
+        self.push_text(target, what)
+    }
+
+    /// Pushes a YAML or describe view of `target`, loading.
+    fn push_text(&mut self, target: ObjectRef, what: TextKind) -> Vec<Effect> {
         let id = self.next_id();
         self.views.push(View::Text(TextView {
             id,

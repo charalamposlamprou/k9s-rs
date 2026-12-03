@@ -100,6 +100,24 @@ fn in_scope(obj: &DynamicObject, params: &WatchParams) -> bool {
     params.namespace.as_ref().is_none_or(|ns| obj.metadata.namespace.as_ref().is_none_or(|o| o == ns))
 }
 
+fn labels_match(obj: &DynamicObject, selector: &str) -> bool {
+    let labels = obj.metadata.labels.clone().unwrap_or_default();
+    selector
+        .split(',')
+        .filter(|s| !s.is_empty())
+        .all(|req| req.split_once('=').is_some_and(|(k, v)| labels.get(k.trim()).map(String::as_str) == Some(v.trim())))
+}
+
+fn fields_match(obj: &DynamicObject, selector: &str) -> bool {
+    selector.split(',').filter(|s| !s.is_empty()).all(|req| match req.split_once('=') {
+        Some(("involvedObject.uid", uid)) => {
+            obj.data.pointer("/involvedObject/uid").and_then(|v| v.as_str()) == Some(uid)
+        }
+        Some(("metadata.name", name)) => obj.metadata.name.as_deref() == Some(name),
+        _ => true,
+    })
+}
+
 #[async_trait]
 impl Cluster for FakeCluster {
     fn info(&self) -> &ClusterInfo {
@@ -137,6 +155,30 @@ impl Cluster for FakeCluster {
             })
             .cloned()
             .ok_or_else(|| ClusterError::Other(format!("{} {name:?} not found", kind.plural)))
+    }
+
+    /// Filters by namespace and an equality-only label selector
+    /// (`k=v,k2=v2`; anything else matches nothing). Of the field selectors
+    /// only `involvedObject.uid=` and `metadata.name=` are understood.
+    async fn list(
+        &self,
+        kind: &ResourceKind,
+        namespace: Option<&str>,
+        label_selector: Option<&str>,
+        field_selector: Option<&str>,
+    ) -> Result<Vec<DynamicObject>, ClusterError> {
+        let objects = self.objects.lock().unwrap();
+        let namespace = namespace.filter(|_| kind.namespaced);
+        let found = objects
+            .get(&kind.plural)
+            .into_iter()
+            .flatten()
+            .filter(|o| namespace.is_none_or(|ns| o.metadata.namespace.as_deref() == Some(ns)))
+            .filter(|o| label_selector.is_none_or(|sel| labels_match(o, sel)))
+            .filter(|o| field_selector.is_none_or(|sel| fields_match(o, sel)))
+            .cloned()
+            .collect();
+        Ok(found)
     }
 
     async fn events_for(&self, _namespace: Option<&str>, uid: &str) -> Result<Vec<Event>, ClusterError> {

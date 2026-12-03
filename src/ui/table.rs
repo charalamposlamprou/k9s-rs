@@ -31,10 +31,11 @@ pub fn draw(buf: &mut Buffer, area: Rect, view: &mut TableView, now: i64) -> usi
     let height = area.height.saturating_sub(3) as usize;
     let offset = view.model.scroll(height);
     let model = &view.model;
-    let count = match (model.loaded(), model.filter()) {
+    let narrowed = model.filter().is_some() || model.faults_only();
+    let count = match (model.loaded(), narrowed) {
         (false, _) => "…".to_owned(),
-        (true, Some(_)) => format!("{}/{}", model.len(), model.total()),
-        (true, None) => model.len().to_string(),
+        (true, true) => format!("{}/{}", model.len(), model.total()),
+        (true, false) => model.len().to_string(),
     };
     let mut age_buf = AgeBuf::default();
     let mut title = vec![
@@ -43,6 +44,9 @@ pub fn draw(buf: &mut Buffer, area: Rect, view: &mut TableView, now: i64) -> usi
     ];
     if let Some(p) = &view.parent {
         title.push(Span::styled(format!("{p} "), theme::label()));
+    }
+    if model.faults_only() {
+        title.push(Span::styled("[faults] ", theme::warn()));
     }
     if let Some(f) = model.filter() {
         title.push(Span::styled(format!("</{}> ", f.raw), theme::filter()));
@@ -135,7 +139,11 @@ pub fn draw(buf: &mut Buffer, area: Rect, view: &mut TableView, now: i64) -> usi
             buf.set_stringn(inner.x, inner.y + 1, error, inner.width as usize, theme::error());
         }
     } else if model.loaded() && model.is_empty() && inner.height > 1 {
-        let what = if model.filter().is_some() { "nothing matches the filter" } else { "no resources" };
+        let what = match (model.filter().is_some(), model.faults_only()) {
+            (true, _) => "nothing matches the filter",
+            (false, true) => "no faults",
+            (false, false) => "no resources",
+        };
         buf.set_stringn(inner.x, inner.y + 1, what, inner.width as usize, theme::label());
     }
     for (line, pos) in (offset..model.len().min(offset + height)).enumerate() {

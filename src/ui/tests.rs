@@ -260,6 +260,31 @@ fn filter_shows_in_title_and_counts() {
 }
 
 #[test]
+fn faults_title() {
+    let mut app = app("shop", false);
+    pods(&mut app, &[("shop", "web-1", 45), ("shop", "web-2", 45), ("shop", "db-crash", 600)]);
+    let before = render(&mut app);
+    assert!(before.contains("pods(shop)[3]"), "{before}");
+    app.update(AppEvent::Input(Event::Key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::CONTROL))));
+    let screen = render(&mut app);
+    assert!(screen.contains("pods(shop)[1/3] [faults]"), "{screen}");
+    insta::assert_snapshot!(screen);
+    keys(&mut app, "/web");
+    keys(&mut app, "\n");
+    let screen = render(&mut app);
+    assert!(screen.contains("nothing matches the filter"), "{screen}");
+}
+
+#[test]
+fn no_faults_says_so() {
+    let mut app = app("shop", false);
+    pods(&mut app, &[("shop", "web-1", 45)]);
+    app.update(AppEvent::Input(Event::Key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::CONTROL))));
+    let screen = render(&mut app);
+    assert!(screen.contains("no faults"), "{screen}");
+}
+
+#[test]
 fn hints_list_namespaces() {
     let mut app = app("shop", false);
     let screen = render_at(&mut app, 120, 6);
@@ -385,4 +410,178 @@ fn no_view_yet_draws_the_frame_without_a_body() {
     let out = render(&mut app);
     assert!(out.lines().nth(1).unwrap().contains("waiting for discovery to find \"ct\"…"), "body text: {out}");
     insta::assert_snapshot!(out);
+}
+
+fn explain_app(findings: Vec<crate::model::explain::Finding>) -> App {
+    use crate::app::Effect;
+    let mut app = app("shop", false);
+    pods(&mut app, &[("shop", "web-crash", 45)]);
+    let effects = press(&mut app, KeyCode::Char('X'));
+    let Effect::Explain { view, .. } = effects[0] else { panic!("{effects:?}") };
+    app.update(AppEvent::Explained { view, report: Ok(findings) });
+    app
+}
+
+fn findings() -> Vec<crate::model::explain::Finding> {
+    use crate::model::explain::{Evidence, Finding, Severity};
+    let f = |severity, title: &str, detail: &str| Finding {
+        severity,
+        title: title.into(),
+        detail: detail.into(),
+        evidence: Evidence::None,
+    };
+    vec![
+        f(
+            Severity::Error,
+            "app: CrashLoopBackOff",
+            "back-off 5m0s restarting failed container=app pod=web-crash_shop; the container exited with code 1 after starting up",
+        ),
+        f(Severity::Warn, "readiness probe failing", "Readiness probe failed: HTTP probe failed with statuscode: 503"),
+        f(Severity::Info, "image pulled", ""),
+    ]
+}
+
+#[test]
+fn explain_view() {
+    let mut app = explain_app(findings());
+    insta::assert_snapshot!(render_at(&mut app, 70, 14));
+}
+
+#[test]
+fn explain_view_clips_details_to_one_line() {
+    let mut app = explain_app(findings());
+    keys(&mut app, "wj");
+    insta::assert_snapshot!(render_at(&mut app, 70, 12));
+}
+
+#[test]
+fn explain_view_loading_and_failed() {
+    let mut app = app("shop", false);
+    pods(&mut app, &[("shop", "web-1", 45)]);
+    let effects = press(&mut app, KeyCode::Char('X'));
+    let crate::app::Effect::Explain { view, .. } = effects[0] else { panic!("{effects:?}") };
+    let screen = render_at(&mut app, 70, 8);
+    assert!(screen.contains("explain pod/web-1") && screen.contains("loading…"), "{screen}");
+    app.update(AppEvent::Explained { view, report: Err("pods \"web-1\" not found".into()) });
+    let screen = render_at(&mut app, 70, 8);
+    assert!(screen.contains("pods \"web-1\" not found") && !screen.contains("loading"), "{screen}");
+}
+
+#[test]
+fn explain_view_scrolls_to_keep_the_selection_visible() {
+    let mut app = explain_app(findings());
+    // Only two lines fit: the selection must stay on screen.
+    keys(&mut app, "G");
+    let screen = render_at(&mut app, 70, 8);
+    assert!(screen.contains("image pulled") && !screen.contains("CrashLoopBackOff"), "{screen}");
+    keys(&mut app, "g");
+    assert!(render_at(&mut app, 70, 8).contains("CrashLoopBackOff"));
+}
+
+#[test]
+fn explain_hints_and_help() {
+    let mut app = explain_app(findings());
+    let hints = render_at(&mut app, 120, 8).lines().last().unwrap().to_owned();
+    for want in ["<enter> describe", "<l> logs", "<E> events", "<r> refresh", "<w> clip", "<esc> back"] {
+        assert!(hints.contains(want), "{want} in {hints}");
+    }
+    keys(&mut app, "w");
+    let hints = render_at(&mut app, 120, 8).lines().last().unwrap().to_owned();
+    assert!(hints.contains("<w> wrap"), "{hints}");
+    keys(&mut app, "?");
+    let screen = render_at(&mut app, 120, 30);
+    assert!(screen.contains("refresh the report") && screen.contains("events behind a finding"), "{screen}");
+    let mut app = app_rw();
+    pods(&mut app, &[("shop", "web-1", 45)]);
+    let hints = render_at(&mut app, 160, 6).lines().last().unwrap().to_owned();
+    assert!(hints.contains("<d> describe  <X> explain"), "{hints}");
+}
+
+#[test]
+fn explain_view_highlights_the_selected_title() {
+    let mut app = explain_app(findings());
+    keys(&mut app, "j");
+    let mut term = Terminal::new(TestBackend::new(70, 12)).unwrap();
+    term.draw(|f| draw(f, &mut app)).unwrap();
+    let buf = term.backend().buffer();
+    // Rows: header, border, then finding 1 (3 lines wrapped), finding 2 title.
+    let bg = |y: u16| buf[(10, y)].bg;
+    assert_eq!(bg(5), crate::ui::theme::selected().bg.unwrap(), "the second finding's title");
+    assert_ne!(bg(2), bg(5));
+    assert_ne!(bg(6), bg(5), "its detail is not highlighted");
+}
+
+#[test]
+fn fit_hints_drops_lowest_priority_latest_first_and_keeps_order() {
+    let hint = |k: &str, p: u8| Hint { key: k.into(), what: "xx".into(), priority: p };
+    let all = vec![hint(":", 0), hint("a", 1), hint("b", 3), hint("c", 2), hint("d", 3), hint("q", 0)];
+    let keys = |v: Vec<Hint>| v.into_iter().map(|h| h.key).collect::<Vec<_>>();
+    let w = all[0].width(); // every hint is 8 wide
+    assert_eq!(keys(fit_hints(all.clone(), w * 6)), [":", "a", "b", "c", "d", "q"]);
+    assert_eq!(keys(fit_hints(all.clone(), w * 5)), [":", "a", "b", "c", "q"]);
+    assert_eq!(keys(fit_hints(all.clone(), w * 4)), [":", "a", "c", "q"]);
+    assert_eq!(keys(fit_hints(all.clone(), w * 3)), [":", "a", "q"]);
+    assert_eq!(keys(fit_hints(all.clone(), 1)), [":", "q"]);
+}
+
+#[test]
+fn esc_survives_an_80_column_hint_bar_in_explain_logs_and_text_views() {
+    let mut explain = explain_app(findings());
+    let screen = render_at(&mut explain, 80, 14);
+    assert!(screen.contains("<esc> back"), "explain: {screen}");
+
+    let mut logs = app("shop", false);
+    pods(&mut logs, &[("shop", "web-1", 45)]);
+    let effects = press(&mut logs, KeyCode::Char('l'));
+    let crate::app::Effect::Logs { view, .. } = effects[0] else { panic!("{effects:?}") };
+    logs.update(AppEvent::LogLines { view, lines: vec!["a line".into()] });
+    keys(&mut logs, "/li\n");
+    let screen = render_at(&mut logs, 80, 10);
+    assert!(screen.contains("<esc> clear filter"), "logs: {screen}");
+
+    let mut text = app_with_yaml_search();
+    let screen = render_at(&mut text, 80, 10);
+    assert!(screen.contains("<esc> clear search"), "text: {screen}");
+}
+
+fn app_with_yaml_search() -> App {
+    let mut app = app("shop", false);
+    pods(&mut app, &[("shop", "web-1", 45)]);
+    let effects = press(&mut app, KeyCode::Char('y'));
+    let crate::app::Effect::Fetch { view, .. } = effects[0] else { panic!() };
+    app.update(AppEvent::Text { view, text: Ok("kind: Pod\nspec:\n  nodeName: node-a\n".into()) });
+    keys(&mut app, "/node\n");
+    app
+}
+
+#[test]
+fn esc_is_never_dropped_even_on_a_tiny_bar() {
+    let mut app = explain_app(findings());
+    let hints = fit_hints(hints_for(&app), 30);
+    assert!(hints.iter().any(|h| h.key == "esc"), "{hints:?}");
+    keys(&mut app, "/");
+    let hints = fit_hints(hints_for(&app), 10);
+    assert!(hints.iter().any(|h| h.key == "esc"), "{hints:?}");
+}
+
+#[test]
+fn containers_table_hints_offer_events() {
+    let mut app = app("shop", false);
+    pods(&mut app, &[("shop", "web-1", 45)]);
+    let id = match app.top() {
+        Some(View::Table(t)) => t.id,
+        _ => panic!(),
+    };
+    let row = Row {
+        key: "shop/web-1".into(),
+        namespace: "shop".into(),
+        name: "web-1".into(),
+        containers: vec!["app".into()].into(),
+        ..Row::default()
+    };
+    app.update(AppEvent::Rows { view: id, rows: vec![Arc::new(row)] });
+    press(&mut app, KeyCode::Enter);
+    let hints = hints_for(&app);
+    assert!(hints.iter().any(|h| h.key == "E" && h.what == "events"), "{hints:?}");
+    assert!(render_at(&mut app, 120, 10).contains("<E> events"));
 }

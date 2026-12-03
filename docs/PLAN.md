@@ -20,7 +20,7 @@ clean-room rewrite: no k9s code, config formats or visuals are copied.
 | 5 | Write actions: delete, edit, scale, restart, shell, `--readonly` → **MVP** | done | #6 |
 | 6 | Release pipeline (cargo-dist, Homebrew, tag-on-merge) | done (first release v0.1.0) | #7 |
 | 7 | Trust the screen: live/stale badge, auto-resume, context picker at startup, CLI | done | #9 |
-| 8 | Triage: `ctrl-z` faults, `X` explain, `E` events | not started | |
+| 8 | Triage: `ctrl-z` faults, `X` explain, `E` events | done | #10 |
 | 9 | Find things faster: `/-l`, `/-f`, command args, history, jump to owner, copy | not started | |
 | 10 | Bulk and node operations: marks, bulk delete, kill, cordon/drain, trigger, rollback | not started | |
 | 11 | Port-forwards: `shift-f`, background forwards, `:pf` | not started | |
@@ -417,6 +417,11 @@ streams don't come back, and a kubeconfig without a usable context is a hard err
   the `Cluster` trait, which gains `list(kind, namespace, label_selector, field_selector)`.
 - **`E` events** for the selected object: a live events table watched with
   `involvedObject.uid=…`.
+- **Notes (done, #10):** explain lives in `model/explain.rs` (pure rules), `explain_gather.rs`
+  (gathering over `Cluster::list`) and the `Explain` view. Findings sharing a problem across more
+  than 3 pods collapse into `<title> (<n> pods)`. Events are gathered per uid (≤ 10 uids) or from
+  the namespace list, filtered before conversion. `:explain` works like `X`. The hint bar fits its
+  width by priority; `:`, `?`, `q` and `esc` are never dropped.
 - **Exit:** on kind, the first finding is right for a crash loop, a bad image, an
   unschedulable pod, and a pending PVC; `ctrl-z` on the 5k-pod load shows only the Pending ones.
 
