@@ -21,7 +21,7 @@ clean-room rewrite: no k9s code, config formats or visuals are copied.
 | 6 | Release pipeline (cargo-dist, Homebrew, tag-on-merge) | done (first release v0.1.0) | #7 |
 | 7 | Trust the screen: live/stale badge, auto-resume, context picker at startup, CLI | done | #9 |
 | 8 | Triage: `ctrl-z` faults, `X` explain, `E` events | done | #10 |
-| 9 | Find things faster: `/-l`, `/-f`, command args, history, jump to owner, copy | not started | |
+| 9 | Find things faster: `/-l`, `/-f`, command args, history, jump to owner, copy | in progress | |
 | 10 | Bulk and node operations: marks, bulk delete, kill, cordon/drain, trigger, rollback | not started | |
 | 11 | Port-forwards: `shift-f`, background forwards, `:pf` | not started | |
 | 12 | Config and safety: config file, aliases, per-context read-only, guardrails, skins | not started | |
