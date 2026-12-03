@@ -180,6 +180,9 @@ pub struct App {
     pub start_view: StartView,
     /// A start resource discovery hasn't (yet) told us about.
     pending_start: Option<String>,
+    /// Set by a picker start: the next `ContextSwitched` is the first
+    /// connection and gets `start_view`.
+    first_context: bool,
     next_view: ViewId,
     quit: bool,
     dirty: bool,
@@ -203,6 +206,7 @@ impl App {
             favorites: Vec::new(),
             start_view: StartView::default(),
             pending_start: None,
+            first_context: false,
             next_view: 1,
             quit: false,
             dirty: true,
@@ -218,6 +222,7 @@ impl App {
     pub fn picker(contexts: Vec<ClusterInfo>, readonly: bool, reason: Option<String>) -> Self {
         let mut app = Self::new(crate::cluster::disconnected::placeholder_info(), "default".into(), readonly);
         app.server_version = ServerVersion::NoContext;
+        app.first_context = true;
         app.contexts = contexts;
         app.open_contexts();
         if let Some(reason) = reason {
@@ -257,6 +262,12 @@ impl App {
     fn open_start(&mut self, name: &str) -> Vec<Effect> {
         let ns = self.start_view.all_namespaces.then_some(NsArg::All);
         self.open(name, ns).unwrap_or_default()
+    }
+
+    /// Opens a start view discovery was holding back, unless the user has
+    /// already opened something meanwhile.
+    fn open_pending_start(&mut self, name: &str) -> Vec<Effect> {
+        if self.views.is_empty() { self.open_start(name) } else { Vec::new() }
     }
 
     pub fn top(&self) -> Option<&View> {
@@ -306,11 +317,11 @@ impl App {
                 if let Some(name) = self.pending_start.clone() {
                     if self.registry.lookup(&name).is_some() {
                         self.pending_start = None;
-                        effects = self.open_start(&name);
+                        effects = self.open_pending_start(&name);
                     } else if fresh {
                         self.pending_start = None;
+                        effects = self.open_pending_start("pods");
                         self.flash_error(format!("unknown resource {name:?}"));
-                        effects = self.open_start("pods");
                     }
                 }
                 if let Some(p) = &mut self.prompt
@@ -323,7 +334,13 @@ impl App {
                 self.dirty = true;
                 return effects;
             }
-            AppEvent::DiscoveryFailed(e) => self.flash_error(format!("discovery failed: {e}")),
+            AppEvent::DiscoveryFailed(e) => {
+                // Nothing will resolve the start resource now.
+                let effects =
+                    if self.pending_start.take().is_some() { self.open_pending_start("pods") } else { Vec::new() };
+                self.flash_error(format!("discovery failed: {e}"));
+                return effects;
+            }
             AppEvent::Rows { view, rows } => {
                 if let Some(t) = self.table_by_id(view) {
                     t.model.set_rows(rows);
@@ -1203,11 +1220,7 @@ impl App {
         let readonly = self.readonly;
         // Only the first context picked from a picker start gets the
         // command line's view; later switches open pods.
-        let start_view = if self.server_version == ServerVersion::NoContext {
-            std::mem::take(&mut self.start_view)
-        } else {
-            StartView::default()
-        };
+        let start_view = if self.first_context { std::mem::take(&mut self.start_view) } else { StartView::default() };
         let namespace = start_view.namespace.clone().unwrap_or_else(|| info.namespace.clone());
         *self = App::new(info, namespace, readonly);
         self.start_view = start_view;

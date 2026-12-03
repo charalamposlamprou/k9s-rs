@@ -709,3 +709,37 @@ fn picker_start_with_all_namespaces() {
     app.update(AppEvent::ContextSwitched { info: other, contexts: Vec::new() });
     assert_eq!(top_table(&app).title(), "pods(all)");
 }
+
+#[test]
+fn discovery_failure_opens_pods_instead_of_waiting_forever() {
+    let (mut app, _) = started(Some("ct"), true);
+    let effects = app.update(AppEvent::DiscoveryFailed("boom".into()));
+    assert!(
+        matches!(&effects[..], [Effect::Watch { kind, params, .. }]
+        if kind.plural == "pods" && params.namespace.is_none()),
+        "{effects:?}"
+    );
+    let flash = app.flash.as_ref().unwrap();
+    assert!(flash.error && flash.text.contains("discovery failed"), "{flash:?}");
+    // Nothing pending any more.
+    assert!(app.update(AppEvent::Discovered { kinds: with_crontab(), fresh: true }).is_empty());
+    assert_eq!(top_table(&app).title(), "pods(all)");
+}
+
+#[test]
+fn pending_start_never_replaces_what_the_user_opened() {
+    for resolve in [
+        AppEvent::Discovered { kinds: with_crontab(), fresh: true },
+        AppEvent::Discovered { kinds: Registry::builtin().kinds().to_vec(), fresh: true },
+        AppEvent::DiscoveryFailed("boom".into()),
+    ] {
+        let (mut app, _) = started(Some("ct"), false);
+        type_str(&mut app, ":deploy\n");
+        let effects = app.update(resolve);
+        assert!(!effects.iter().any(|e| matches!(e, Effect::Watch { .. })), "{effects:?}");
+        assert_eq!(app.views.len(), 1);
+        assert_eq!(top_table(&app).title(), "deployments(shop)");
+        // Dropped, not retried.
+        assert!(app.update(AppEvent::Discovered { kinds: with_crontab(), fresh: true }).is_empty());
+    }
+}
