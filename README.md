@@ -90,7 +90,7 @@ Logs never go to the terminal.
 | `x` | in a Secret's YAML: reveal the decoded values (asks first); again to mask |
 | `l` / `p` | logs / previous logs of a pod (asks which container) or container. In logs: `f` follow, `t` timestamps, `w` wrap, `/` filter |
 | `X` | explain: what is wrong with the object, worst first (pods; deployments, statefulsets, daemonsets, replicasets; jobs, cronjobs; PVCs; nodes; recent Warning events for anything else). `enter` shows the evidence, `l` the logs, `E` the events, `r` refreshes, `w` wraps |
-| `[` / `]` / `-` | back / forward through the resource commands you typed at `:` (up to 50, repeats stored once); `-` jumps to the previous command and again to return |
+| `[` / `]` / `-` | back / forward through the resource commands you typed at `:` (up to 50, repeats stored once); `-` jumps to the view you were on before your last move, and again to return |
 | `E` | events of the selected object (a container row: of its pod), newest first |
 | `J` | jump to the controller that owns the selected object (pod to replicaset, replicaset to deployment), filtered to it; `esc` comes back |
 | `c` | copy the selected name to the clipboard (`pbcopy`, `wl-copy`, `xclip` or `xsel`; else the terminal's OSC 52, and the name is in the message either way) |

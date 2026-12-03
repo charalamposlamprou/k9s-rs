@@ -616,3 +616,14 @@ fn table_hints_offer_owner_and_copy() {
     let help = render_at(&mut app, 120, 30);
     assert!(help.contains("jump to the controller") && help.contains("copy the selected name"), "{help}");
 }
+
+#[test]
+fn help_describes_the_command_arguments_and_the_dash_key() {
+    let app = app("default", false);
+    let help = help_for(&app);
+    let colon = help.iter().find(|(k, _)| *k == ":").expect(":").1;
+    for word in ["/filter", "label selector", "ns", "all"] {
+        assert!(colon.contains(word), "{word}: {colon}");
+    }
+    assert_eq!(help.iter().find(|(k, _)| *k == "-").expect("-").1, "the view you were on before");
+}

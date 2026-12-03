@@ -313,7 +313,7 @@ fn hints_for(app: &App) -> Vec<Hint> {
 /// Every key of the view on top, for `?`.
 pub fn help_for(app: &App) -> Vec<(&'static str, &'static str)> {
     let mut keys = vec![
-        (":", "command: a resource (:po, :deploy ns, :svc all), :ctx, :q"),
+        (":", "command: a resource with arguments (:po shop /web app=web: ns, /filter, label selector; all), :ctx, :q"),
         ("/", "filter (search in YAML/describe); !x inverts"),
         ("/-l sel", "filter by label selector, applied on enter (/-l app=web,tier!=db)"),
         ("/-f text", "fuzzy filter on names: the letters in order (/-f wb1 finds web-1)"),
@@ -333,7 +333,7 @@ pub fn help_for(app: &App) -> Vec<(&'static str, &'static str)> {
             ("c", "copy the selected name to the clipboard"),
             ("l p", "logs, previous logs (pods and containers)"),
             ("[ ]", "back, forward through the commands you typed"),
-            ("-", "previous command"),
+            ("-", "the view you were on before"),
             ("^z", "show only rows that need attention"),
             ("0 1-9", "all namespaces, a namespace from the hint bar"),
             ("N A S P", "sort by name, age, status, namespace (again: reverse)"),

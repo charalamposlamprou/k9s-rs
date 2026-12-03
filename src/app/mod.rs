@@ -102,6 +102,8 @@ pub enum AppEvent {
     Done(Result<String, String>),
     /// Back from a shell or the editor.
     Resumed(Result<String, String>),
+    /// The clipboard command failed or stalled: the runtime tries OSC 52.
+    CopyFallback(String),
 }
 
 /// Work the app asks the runtime to do off the UI thread.
@@ -195,6 +197,8 @@ pub struct App {
     pub history: Vec<String>,
     /// The entry showing now; a new command truncates what follows it.
     pub history_pos: usize,
+    /// The entry the user was on before their last move, for `-`.
+    pub history_prev: Option<usize>,
     /// Unix seconds, refreshed every tick; ages are drawn against it.
     pub now: i64,
     /// Rows the table showed in the last frame, for page up/down.
@@ -228,6 +232,7 @@ impl App {
             flash: None,
             history: Vec::new(),
             history_pos: 0,
+            history_prev: None,
             now: age::now(),
             page: 20,
             favorites: Vec::new(),
@@ -288,7 +293,15 @@ impl App {
 
     fn open_start(&mut self, name: &str) -> Vec<Effect> {
         let ns = self.start_view.all_namespaces.then_some(NsArg::All);
-        self.open(name, ns, None, None).unwrap_or_default()
+        let Ok(effects) = self.open(name, ns, None, None) else { return Vec::new() };
+        // The start view is where `-` returns to after the first command.
+        let mut line = name.to_owned();
+        if self.top_table().is_some_and(|t| t.kind.namespaced) {
+            line.push(' ');
+            line.push_str(self.namespace.as_deref().unwrap_or("all"));
+        }
+        self.record(&line);
+        effects
     }
 
     /// Opens a start view discovery was holding back, unless the user has
@@ -441,6 +454,7 @@ impl App {
             }
             AppEvent::ContextSwitched { info, contexts } => return self.context_switched(info, contexts),
             AppEvent::ContextFailed(e) => self.flash_error(format!("switching context: {e}")),
+            AppEvent::CopyFallback(_) => {}
             AppEvent::Done(res) | AppEvent::Resumed(res) => match res {
                 Ok(msg) if !msg.is_empty() => self.flash_info(msg),
                 Ok(_) => self.dirty = true,
@@ -952,16 +966,28 @@ impl App {
     /// view, row filter and faults, a new watch.
     fn set_label_filter(&mut self, label: Option<String>) -> Vec<Effect> {
         let Some(View::Table(t)) = self.views.last() else { return Vec::new() };
-        let (kind, namespace, parent) = (t.kind.clone(), t.namespace.clone(), t.parent.clone());
-        let selector = t.selector.clone();
+        if t.label_filter == label {
+            return Vec::new();
+        }
+        let namespace = t.namespace.clone();
+        self.rewatch_top(namespace, label)
+    }
+
+    /// Replaces the table on top with one watching `namespace` and `label`,
+    /// keeping everything else about it: row filter, faults, sort, drill
+    /// selector, field selector and parent.
+    fn rewatch_top(&mut self, namespace: Option<String>, label: Option<String>) -> Vec<Effect> {
+        let Some(View::Table(t)) = self.views.last() else { return Vec::new() };
+        let (kind, parent, selector) = (t.kind.clone(), t.parent.clone(), t.selector.clone());
+        let field_selector = t.field_selector.clone();
         let filter = t.model.filter().map(|f| f.raw.clone());
         let (faults, sort) = (t.model.faults_only(), t.model.sort());
         let old = self.views.pop().map(|v| Effect::Unwatch(v.id()));
         let columns = Arc::new(ColumnSet::for_kind(&kind));
         let params = WatchParams {
-            namespace,
+            namespace: namespace.filter(|_| kind.namespaced),
             label_selector: combined_selector(selector.as_deref(), label.as_deref()),
-            field_selector: None,
+            field_selector,
         };
         let watch = self.push_watched(kind, TableMode::Resource, params, columns, selector, parent);
         if let Some(t) = self.top_table() {
@@ -994,17 +1020,19 @@ impl App {
     }
 
     /// Records `line` as the newest history entry: what followed the current
-    /// entry is dropped, a repeat of it is not stored twice.
+    /// entry is dropped, a repeat of it is not stored twice. The entry we
+    /// were on becomes the one `-` returns to.
     fn record(&mut self, line: &str) {
         let line = line.trim();
-        if !self.history.is_empty() {
-            self.history.truncate(self.history_pos + 1);
-        }
+        let mut left = (!self.history.is_empty()).then_some(self.history_pos);
+        self.history.truncate(self.history_pos + 1);
         if self.history.last().map(String::as_str) != Some(line) {
             self.history.push(line.to_owned());
             if self.history.len() > MAX_HISTORY {
                 self.history.remove(0);
+                left = left.and_then(|p| p.checked_sub(1));
             }
+            self.history_prev = left;
         }
         self.history_pos = self.history.len() - 1;
     }
@@ -1015,6 +1043,9 @@ impl App {
         // The position only moves if the view did.
         let (effects, opened) = self.run_line(&line, false);
         if opened {
+            if to != self.history_pos {
+                self.history_prev = Some(self.history_pos);
+            }
             self.history_pos = to;
         }
         effects
@@ -1042,13 +1073,16 @@ impl App {
         self.replay(self.history_pos + 1)
     }
 
-    /// Like `cd -`: from the newest entry to the one before, and from any
-    /// other entry on to the next, so pressing it twice returns.
+    /// Like `cd -`: back to the entry we were on before the last move; the
+    /// two swap, so pressing it again returns.
     fn history_toggle(&mut self) -> Vec<Effect> {
-        if self.history.len() < 2 || !self.history_allowed() {
+        if !self.history_allowed() {
             return Vec::new();
         }
-        if self.history_pos + 1 >= self.history.len() { self.history_back() } else { self.history_forward() }
+        match self.history_prev {
+            Some(to) => self.replay(to),
+            None => Vec::new(),
+        }
     }
 
     /// Runs a command line; the flag says a resource view was opened.
@@ -1169,6 +1203,7 @@ impl App {
             namespace: params.namespace,
             selector,
             label_filter: None,
+            field_selector: params.field_selector,
             parent,
             model: TableModel::new(columns),
             health: WatchHealth::Live,
@@ -1203,19 +1238,8 @@ impl App {
         if !t.kind.namespaced || t.namespace == self.namespace {
             return Vec::new();
         }
-        let kind = t.kind.clone();
-        let filter = t.model.filter().map(|f| f.raw.clone());
-        let faults = t.model.faults_only();
-        let old = self.views.pop().map(|v| Effect::Unwatch(v.id()));
-        let ns = self.namespace.clone();
-        let watch = self.push_table(kind, ns, None, None);
-        if let (Some(f), Some(t)) = (filter, self.top_table()) {
-            t.model.set_filter(&f);
-        }
-        if let Some(t) = self.top_table() {
-            t.model.set_faults_only(faults);
-        }
-        old.into_iter().chain([watch]).collect()
+        let (ns, label) = (self.namespace.clone(), t.label_filter.clone());
+        self.rewatch_top(ns, label)
     }
 
     fn selected(&self) -> Option<(&TableView, RowRef)> {
@@ -1445,6 +1469,7 @@ impl App {
             namespace: None,
             selector: None,
             label_filter: None,
+            field_selector: None,
             parent: None,
             model,
             health: WatchHealth::Live,
