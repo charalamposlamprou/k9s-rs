@@ -85,6 +85,13 @@ fn header_flags_readonly_and_unreachable() {
 }
 
 #[test]
+fn picker_shows_contexts_without_claiming_unreachable() {
+    let mut app = App::picker(FakeCluster::new().contexts_list(), false, Some("no context named \"x\"".into()));
+    app.start();
+    insta::assert_snapshot!(render(&mut app));
+}
+
+#[test]
 fn narrow_header_drops_user_then_cluster() {
     let mut app = app("shop", false);
     app.server_version = ServerVersion::Known("v1.35.0".into());

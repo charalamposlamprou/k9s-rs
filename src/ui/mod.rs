@@ -67,6 +67,7 @@ fn header_line(app: &App, width: usize) -> Line<'static> {
         ServerVersion::Loading => Span::styled("…", theme::label()),
         ServerVersion::Known(v) => Span::styled(v.clone(), theme::value()),
         ServerVersion::Failed(_) => Span::styled("unreachable", theme::error()),
+        ServerVersion::NoContext => Span::styled("—", theme::label()),
     };
     let ns = app.namespace.clone().unwrap_or_else(|| "all".into());
     // (label, value, priority: lower is dropped first)
@@ -84,7 +85,7 @@ fn header_line(app: &App, width: usize) -> Line<'static> {
             spans.push(Span::styled("READONLY", theme::warn()));
             spans.push(Span::raw("  "));
         }
-        for (label, value, _) in fields.iter().filter(|f| f.2 >= min_priority) {
+        for (label, value, _) in fields.iter().filter(|f| f.2 >= min_priority && f.1.width() > 0) {
             spans.push(Span::styled(*label, theme::label()));
             spans.push(Span::raw(" "));
             spans.push(value.clone());

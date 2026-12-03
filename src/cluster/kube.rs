@@ -45,26 +45,9 @@ impl KubeCluster {
     /// Builds a client for a kubeconfig context. Nothing is sent to the API
     /// server yet, so this doesn't fail when the cluster is down.
     pub async fn connect(opts: ConnectOpts) -> Result<Self> {
-        let kubeconfig = match &opts.kubeconfig {
-            Some(path) => Kubeconfig::read_from(path).with_context(|| format!("reading {}", path.display()))?,
-            None => Kubeconfig::read()?,
-        };
+        let kubeconfig = read_kubeconfig(&opts)?;
         let info = resolve_info(&kubeconfig, opts.context.as_deref())?;
-        let contexts = kubeconfig
-            .contexts
-            .iter()
-            .filter_map(|c| resolve_info(&kubeconfig, Some(&c.name)).ok())
-            .map(|mut i| {
-                i.server = kubeconfig
-                    .clusters
-                    .iter()
-                    .find(|c| c.name == i.cluster)
-                    .and_then(|c| c.cluster.as_ref())
-                    .and_then(|c| c.server.clone())
-                    .unwrap_or_default();
-                i
-            })
-            .collect();
+        let contexts = contexts_from(&kubeconfig)?.all;
         let options = KubeConfigOptions { context: Some(info.context.clone()), ..Default::default() };
         let config = Config::from_custom_kubeconfig(kubeconfig, &options).await?;
         let info = ClusterInfo { server: config.cluster_url.to_string(), ..info };
@@ -75,6 +58,79 @@ impl KubeCluster {
     pub fn client(&self) -> &Client {
         &self.client
     }
+}
+
+/// Every context of the kubeconfig, and which one is current.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Contexts {
+    pub all: Vec<ClusterInfo>,
+    pub current: Option<String>,
+}
+
+/// What to do at launch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Startup {
+    Connect(String),
+    /// Let the user pick a context; `reason` says why, if it wasn't asked for.
+    Pick {
+        reason: Option<String>,
+    },
+}
+
+fn read_kubeconfig(opts: &ConnectOpts) -> Result<Kubeconfig> {
+    Ok(match &opts.kubeconfig {
+        Some(path) => Kubeconfig::read_from(path).with_context(|| format!("reading {}", path.display()))?,
+        None => Kubeconfig::read()?,
+    })
+}
+
+/// Reads the kubeconfig's contexts; none at all is an error that says how
+/// to add one.
+pub fn load_contexts(opts: &ConnectOpts) -> Result<Contexts> {
+    contexts_from(&read_kubeconfig(opts)?)
+}
+
+fn contexts_from(kubeconfig: &Kubeconfig) -> Result<Contexts> {
+    if kubeconfig.contexts.is_empty() {
+        bail!("{}", no_contexts(kubeconfig));
+    }
+    let all = kubeconfig
+        .contexts
+        .iter()
+        .filter_map(|c| resolve_info(kubeconfig, Some(&c.name)).ok())
+        .map(|mut i| {
+            i.server = kubeconfig
+                .clusters
+                .iter()
+                .find(|c| c.name == i.cluster)
+                .and_then(|c| c.cluster.as_ref())
+                .and_then(|c| c.server.clone())
+                .unwrap_or_default();
+            i
+        })
+        .collect();
+    Ok(Contexts { all, current: kubeconfig.current_context.clone() })
+}
+
+/// Connect to `wanted` (else the current context) if there is one, else
+/// ask. `force_picker` is the `ctx` subcommand.
+pub fn startup(contexts: &Contexts, wanted: Option<&str>, force_picker: bool) -> Result<Startup> {
+    if contexts.all.is_empty() {
+        bail!("the kubeconfig has no contexts, so there's nothing to connect to");
+    }
+    if force_picker {
+        return Ok(Startup::Pick { reason: None });
+    }
+    let known = |n: &str| contexts.all.iter().any(|c| c.context == n);
+    Ok(match (wanted, contexts.current.as_deref().filter(|n| !n.is_empty())) {
+        (Some(w), _) if known(w) => Startup::Connect(w.to_owned()),
+        (Some(w), _) => Startup::Pick { reason: Some(format!("no context named {w:?}")) },
+        (None, Some(c)) if known(c) => Startup::Connect(c.to_owned()),
+        (None, Some(c)) => {
+            Startup::Pick { reason: Some(format!("the current context {c:?} isn't in the kubeconfig; pick one")) }
+        }
+        (None, None) => Startup::Pick { reason: Some("the kubeconfig has no current context; pick one".into()) },
+    })
 }
 
 /// Why there's nothing to connect to, and how to fix it. A kubeconfig can
@@ -435,6 +491,60 @@ users:
         kc.auth_infos[0].name = "cluster-a".into();
         let err = resolve_info(&kc, Some("x")).unwrap_err().to_string();
         assert!(err.contains("1 cluster(s) have a user of the same name"), "{err}");
+    }
+
+    fn contexts() -> Contexts {
+        contexts_from(&kubeconfig()).unwrap()
+    }
+
+    #[test]
+    fn contexts_from_lists_every_context_with_its_server() {
+        let c = contexts();
+        assert_eq!(c.current.as_deref(), Some("a"));
+        let names: Vec<_> = c.all.iter().map(|i| (i.context.as_str(), i.server.as_str())).collect();
+        assert_eq!(names, [("a", "https://a.example:6443"), ("b", "https://b.example:6443")]);
+    }
+
+    #[test]
+    fn startup_connects_to_the_current_context() {
+        assert_eq!(startup(&contexts(), None, false).unwrap(), Startup::Connect("a".into()));
+    }
+
+    #[test]
+    fn startup_connects_to_a_known_wanted_context() {
+        assert_eq!(startup(&contexts(), Some("b"), false).unwrap(), Startup::Connect("b".into()));
+    }
+
+    #[test]
+    fn startup_picks_when_the_wanted_context_is_unknown() {
+        let s = startup(&contexts(), Some("x"), false).unwrap();
+        assert_eq!(s, Startup::Pick { reason: Some("no context named \"x\"".into()) });
+    }
+
+    #[test]
+    fn startup_picks_when_there_is_no_current_context() {
+        let mut c = contexts();
+        c.current = None;
+        assert!(
+            matches!(startup(&c, None, false).unwrap(), Startup::Pick { reason: Some(r) } if r.contains("no current context"))
+        );
+        c.current = Some(String::new());
+        assert!(matches!(startup(&c, None, false).unwrap(), Startup::Pick { reason: Some(_) }));
+    }
+
+    #[test]
+    fn startup_picks_without_a_reason_when_asked() {
+        assert_eq!(startup(&contexts(), Some("b"), true).unwrap(), Startup::Pick { reason: None });
+    }
+
+    #[test]
+    fn startup_without_contexts_is_an_error() {
+        let c = Contexts { all: Vec::new(), current: None };
+        let err = startup(&c, None, false).unwrap_err().to_string();
+        assert!(err.contains("no contexts"), "{err}");
+        let mut kc = kubeconfig();
+        kc.contexts.clear();
+        assert!(contexts_from(&kc).unwrap_err().to_string().contains("kubectl config set-context"));
     }
 
     #[tokio::test]

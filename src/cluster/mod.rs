@@ -2,6 +2,7 @@
 //! tested against [`fake::FakeCluster`].
 
 pub mod cache;
+pub mod disconnected;
 pub mod fake;
 pub mod kube;
 

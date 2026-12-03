@@ -4,8 +4,11 @@ use clap::Parser;
 
 /// A fast, keyboard-driven terminal UI for Kubernetes.
 #[derive(Debug, Parser)]
-#[command(version, about)]
+#[command(version, about, args_conflicts_with_subcommands = true)]
 pub struct Args {
+    #[command(subcommand)]
+    pub command: Option<Sub>,
+
     /// Kubeconfig context to use (default: the current context)
     #[arg(long)]
     pub context: Option<String>,
@@ -31,6 +34,12 @@ pub struct Args {
     pub log_level: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::Subcommand)]
+pub enum Sub {
+    /// Pick a context, then connect
+    Ctx,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -47,5 +56,12 @@ mod tests {
         assert_eq!(a.context.as_deref(), Some("kind-a"));
         assert_eq!(a.namespace.as_deref(), Some("shop"));
         assert!(a.readonly);
+    }
+
+    #[test]
+    fn ctx_subcommand_asks_for_the_picker() {
+        let a = Args::try_parse_from(["k9s-rs", "ctx"]).unwrap();
+        assert_eq!(a.command, Some(Sub::Ctx));
+        assert_eq!(Args::try_parse_from(["k9s-rs"]).unwrap().command, None);
     }
 }

@@ -135,6 +135,8 @@ pub enum ServerVersion {
     Loading,
     Known(String),
     Failed(String),
+    /// No context is selected yet, so there's no server to ask.
+    NoContext,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -194,6 +196,19 @@ impl App {
         app
     }
 
+    /// Launches without a cluster, on the contexts table; picking one
+    /// connects ([`Effect::SwitchContext`]). `reason` says why we're asking.
+    pub fn picker(contexts: Vec<ClusterInfo>, readonly: bool, reason: Option<String>) -> Self {
+        let mut app = Self::new(crate::cluster::disconnected::placeholder_info(), "default".into(), readonly);
+        app.server_version = ServerVersion::NoContext;
+        app.contexts = contexts;
+        app.open_contexts();
+        if let Some(reason) = reason {
+            app.flash_info(reason);
+        }
+        app
+    }
+
     fn remember_namespace(&mut self, ns: &str) {
         if !self.favorites.iter().any(|f| f == ns) {
             self.favorites.push(ns.to_owned());
@@ -206,6 +221,10 @@ impl App {
     /// The effects to run once, before the first event: pods in the start
     /// namespace, as k9s users expect.
     pub fn start(&mut self) -> Vec<Effect> {
+        // The picker is already showing; nothing can reach a cluster yet.
+        if self.server_version == ServerVersion::NoContext {
+            return Vec::new();
+        }
         let mut effects = vec![Effect::FetchServerVersion, Effect::Discover];
         effects.extend(self.open("pods", None).unwrap_or_default());
         effects

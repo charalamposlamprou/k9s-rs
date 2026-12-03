@@ -587,3 +587,34 @@ fn results_are_flashed() {
     app.update(AppEvent::Resumed(Err("edit cancelled; the last attempt failed: conflict".into())));
     assert!(app.flash.as_ref().unwrap().error);
 }
+
+#[test]
+fn picker_start_then_switch() {
+    let mut app = App::picker(FakeCluster::new().contexts_list(), false, Some("no context named \"x\"".into()));
+    assert!(app.start().is_empty());
+    assert_eq!(top_table(&app).title(), "contexts");
+    assert_eq!(top_table(&app).model.len(), 2);
+    let flash = app.flash.as_ref().unwrap();
+    assert!(!flash.error && flash.text.contains("no context named"), "{flash:?}");
+    // Esc doesn't pop the only view.
+    app.update(key(KeyCode::Esc));
+    assert_eq!(app.views.len(), 1);
+    type_str(&mut app, "j");
+    let effects = app.update(key(KeyCode::Enter));
+    assert!(matches!(&effects[..], [Effect::SwitchContext(n)] if n == "kind-other"), "{effects:?}");
+    let other = ClusterInfo { context: "kind-other".into(), namespace: "infra".into(), ..FakeCluster::info() };
+    let effects = app.update(AppEvent::ContextSwitched { info: other, contexts: FakeCluster::new().contexts_list() });
+    assert!(effects.iter().any(|e| matches!(e, Effect::FetchServerVersion)));
+    assert!(effects.iter().any(|e| matches!(e, Effect::Watch { kind, .. } if kind.plural == "pods")));
+    assert_eq!(app.info.context, "kind-other");
+    assert_eq!(top_table(&app).title(), "pods(infra)");
+}
+
+#[test]
+fn picker_quits_on_q() {
+    let mut app = App::picker(FakeCluster::new().contexts_list(), false, None);
+    app.start();
+    assert!(app.flash.is_none());
+    type_str(&mut app, "q");
+    assert!(app.should_quit());
+}
