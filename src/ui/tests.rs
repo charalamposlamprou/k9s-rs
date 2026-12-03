@@ -523,3 +523,65 @@ fn fit_hints_drops_lowest_priority_latest_first_and_keeps_order() {
     assert_eq!(keys(fit_hints(all.clone(), w * 3)), [":", "a", "q"]);
     assert_eq!(keys(fit_hints(all.clone(), 1)), [":", "q"]);
 }
+
+#[test]
+fn esc_survives_an_80_column_hint_bar_in_explain_logs_and_text_views() {
+    let mut explain = explain_app(findings());
+    let screen = render_at(&mut explain, 80, 14);
+    assert!(screen.contains("<esc> back"), "explain: {screen}");
+
+    let mut logs = app("shop", false);
+    pods(&mut logs, &[("shop", "web-1", 45)]);
+    let effects = press(&mut logs, KeyCode::Char('l'));
+    let crate::app::Effect::Logs { view, .. } = effects[0] else { panic!("{effects:?}") };
+    logs.update(AppEvent::LogLines { view, lines: vec!["a line".into()] });
+    keys(&mut logs, "/li\n");
+    let screen = render_at(&mut logs, 80, 10);
+    assert!(screen.contains("<esc> clear filter"), "logs: {screen}");
+
+    let mut text = app_with_yaml_search();
+    let screen = render_at(&mut text, 80, 10);
+    assert!(screen.contains("<esc> clear search"), "text: {screen}");
+}
+
+fn app_with_yaml_search() -> App {
+    let mut app = app("shop", false);
+    pods(&mut app, &[("shop", "web-1", 45)]);
+    let effects = press(&mut app, KeyCode::Char('y'));
+    let crate::app::Effect::Fetch { view, .. } = effects[0] else { panic!() };
+    app.update(AppEvent::Text { view, text: Ok("kind: Pod\nspec:\n  nodeName: node-a\n".into()) });
+    keys(&mut app, "/node\n");
+    app
+}
+
+#[test]
+fn esc_is_never_dropped_even_on_a_tiny_bar() {
+    let mut app = explain_app(findings());
+    let hints = fit_hints(hints_for(&app), 30);
+    assert!(hints.iter().any(|h| h.key == "esc"), "{hints:?}");
+    keys(&mut app, "/");
+    let hints = fit_hints(hints_for(&app), 10);
+    assert!(hints.iter().any(|h| h.key == "esc"), "{hints:?}");
+}
+
+#[test]
+fn containers_table_hints_offer_events() {
+    let mut app = app("shop", false);
+    pods(&mut app, &[("shop", "web-1", 45)]);
+    let id = match app.top() {
+        Some(View::Table(t)) => t.id,
+        _ => panic!(),
+    };
+    let row = Row {
+        key: "shop/web-1".into(),
+        namespace: "shop".into(),
+        name: "web-1".into(),
+        containers: vec!["app".into()].into(),
+        ..Row::default()
+    };
+    app.update(AppEvent::Rows { view: id, rows: vec![Arc::new(row)] });
+    press(&mut app, KeyCode::Enter);
+    let hints = hints_for(&app);
+    assert!(hints.iter().any(|h| h.key == "E" && h.what == "events"), "{hints:?}");
+    assert!(render_at(&mut app, 120, 10).contains("<E> events"));
+}

@@ -209,9 +209,9 @@ fn hints_for(app: &App) -> Vec<Hint> {
     let h = |k: &str, w: &str| hp(k, w, HIGH);
     match app.prompt.as_ref().map(|p| p.kind) {
         Some(PromptKind::Command) => {
-            return vec![h("enter", "run"), h("tab", "complete"), h("↑↓", "suggestions"), h("esc", "cancel")];
+            return vec![h("enter", "run"), h("tab", "complete"), h("↑↓", "suggestions"), hp("esc", "cancel", ALWAYS)];
         }
-        Some(PromptKind::Filter) => return vec![h("enter", "keep"), h("esc", "clear"), h("!x", "invert")],
+        Some(PromptKind::Filter) => return vec![h("enter", "keep"), hp("esc", "clear", ALWAYS), h("!x", "invert")],
         None => {}
     }
     // `?` early: when the bar is cut short, help still shows the rest.
@@ -224,7 +224,7 @@ fn hints_for(app: &App) -> Vec<Hint> {
         Some(View::Table(t)) => {
             let (filtered, faults) = (t.model.filter().is_some(), t.model.faults_only());
             if filtered || faults || app.views.len() > 1 {
-                hints.push(h(
+                hints.push(hp(
                     "esc",
                     if filtered {
                         "clear filter"
@@ -233,6 +233,7 @@ fn hints_for(app: &App) -> Vec<Hint> {
                     } else {
                         "back"
                     },
+                    ALWAYS,
                 ));
             }
             match &t.mode {
@@ -277,14 +278,14 @@ fn hints_for(app: &App) -> Vec<Hint> {
             if t.search.is_some() {
                 hints.push(h("n/N", "next/prev"));
             }
-            hints.extend([h("w", "wrap"), h("esc", if t.search.is_some() { "clear search" } else { "back" })]);
+            hints.extend([h("w", "wrap"), hp("esc", if t.search.is_some() { "clear search" } else { "back" }, ALWAYS)]);
             if t.target.kind.is("", "secrets") && matches!(t.what, TextKind::Yaml { .. }) {
                 hints.push(h("x", if matches!(t.what, TextKind::Yaml { reveal: true }) { "mask" } else { "reveal" }));
             }
         }
         Some(View::Logs(l)) => {
             hints.extend([h("f", "follow"), h("t", "timestamps"), h("w", "wrap")]);
-            hints.push(h("esc", if l.filter.is_some() { "clear filter" } else { "back" }));
+            hints.push(hp("esc", if l.filter.is_some() { "clear filter" } else { "back" }, ALWAYS));
         }
         Some(View::Explain(e)) => hints.extend([
             h("enter", "describe"),
@@ -292,7 +293,7 @@ fn hints_for(app: &App) -> Vec<Hint> {
             hp("E", "events", LOW),
             hp("r", "refresh", LOW),
             h("w", if e.wrap { "clip" } else { "wrap" }),
-            h("esc", "back"),
+            hp("esc", "back", ALWAYS),
         ]),
         None => {}
     }
