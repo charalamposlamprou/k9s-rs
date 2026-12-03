@@ -601,3 +601,18 @@ fn label_and_fuzzy_filters_show_in_the_title() {
     let screen = render(&mut app);
     assert!(screen.contains("<esc> clear labels") && !screen.contains("</-f"), "{screen}");
 }
+
+#[test]
+fn table_hints_offer_owner_and_copy() {
+    let mut app = app("shop", false);
+    pods(&mut app, &[("shop", "web-1", 45)]);
+    let hints = hints_for(&app);
+    assert!(hints.iter().any(|h| h.key == "J" && h.what == "owner" && h.priority == LOW), "{hints:?}");
+    assert!(hints.iter().any(|h| h.key == "c" && h.what == "copy" && h.priority == LOW), "{hints:?}");
+    let screen = render_at(&mut app, 200, 8);
+    assert!(screen.lines().last().unwrap().contains("<J> owner"), "{screen}");
+    insta::assert_snapshot!(screen.lines().last().unwrap());
+    keys(&mut app, "?");
+    let help = render_at(&mut app, 120, 30);
+    assert!(help.contains("jump to the controller") && help.contains("copy the selected name"), "{help}");
+}

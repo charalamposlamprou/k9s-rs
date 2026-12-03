@@ -140,6 +140,8 @@ pub enum Effect {
     /// These two take over the terminal: the TUI is suspended meanwhile.
     Edit(Box<ObjectRef>),
     Shell(LogTarget),
+    /// Puts text on the clipboard; reports the result as [`AppEvent::Done`].
+    Copy(String),
 }
 
 impl Effect {
@@ -574,6 +576,8 @@ impl App {
             Action::HistoryForward => return self.history_forward(),
             Action::HistoryToggle => return self.history_toggle(),
             Action::Events => return self.events_for_selection(),
+            Action::JumpToOwner => return self.jump_to_owner(),
+            Action::Copy => return self.selected().map(|(_, r)| Effect::Copy(r.name.clone())).into_iter().collect(),
             Action::Delete | Action::Edit | Action::ShellOrScale | Action::Restart => return self.write_action(action),
             _ => {}
         }
@@ -1219,6 +1223,35 @@ impl App {
             Some(View::Table(t)) => t.model.selected().map(|r| (t, r.clone())),
             _ => None,
         }
+    }
+
+    /// `J`: the table of the controller that owns the selected object, with
+    /// its row selected by a filter.
+    fn jump_to_owner(&mut self) -> Vec<Effect> {
+        let Some((t, row)) = self.selected() else { return Vec::new() };
+        match t.mode {
+            TableMode::Resource => {}
+            TableMode::Containers { .. } => {
+                self.flash_info("select the pod to jump to its owner");
+                return Vec::new();
+            }
+            TableMode::Contexts => return Vec::new(),
+        }
+        let Some(owner) = &row.owner else {
+            self.flash_info("no owner");
+            return Vec::new();
+        };
+        let group = owner.api_version.rsplit_once('/').map_or("", |(g, _)| g);
+        let Some(kind) = self.registry.lookup_kind(group, &owner.kind).cloned() else {
+            self.flash_error(format!("{} isn't served by this cluster", owner.kind));
+            return Vec::new();
+        };
+        let ns = (!row.namespace.is_empty()).then(|| row.namespace.clone());
+        let effect = self.push_table(kind, ns, None, None);
+        if let Some(t) = self.top_table() {
+            t.model.set_filter(&format!("^{}$", regex::escape(&owner.name)));
+        }
+        vec![effect]
     }
 
     /// `enter`: one level down from the selected row.

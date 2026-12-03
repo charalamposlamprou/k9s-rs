@@ -1430,3 +1430,85 @@ fn history_keys_do_nothing_in_the_contexts_picker() {
     }
     assert_eq!(a.history_pos, 2);
 }
+
+fn owned_pod(owner: Option<(&str, &str, &str)>) -> RowRef {
+    Arc::new(Row {
+        key: "u".into(),
+        namespace: "shop".into(),
+        name: "web-5d-x1".into(),
+        cells: vec![String::new()].into(),
+        owner: owner.map(|(a, k, n)| crate::model::row::OwnerRef {
+            api_version: a.into(),
+            kind: k.into(),
+            name: n.into(),
+        }),
+        ..Row::default()
+    })
+}
+
+fn app_with_row(row: RowRef) -> App {
+    let mut app = app();
+    let id = top_table(&app).id;
+    app.update(AppEvent::Rows { view: id, rows: vec![row] });
+    app
+}
+
+#[test]
+fn j_jumps_to_the_controller_owner_filtered_to_its_name() {
+    let mut app = app_with_row(owned_pod(Some(("apps/v1", "ReplicaSet", "web.5d"))));
+    let effects = type_str(&mut app, "J");
+    let Effect::Watch { kind, params, .. } = &effects[0] else { panic!("{effects:?}") };
+    assert_eq!(kind.plural, "replicasets");
+    assert_eq!(params.namespace.as_deref(), Some("shop"));
+    assert_eq!(app.views.len(), 2, "pushed, so esc comes back");
+    assert_eq!(top_table(&app).model.filter().unwrap().raw, r"^web\.5d$");
+    app.update(key(KeyCode::Esc));
+    app.update(key(KeyCode::Esc));
+    assert_eq!(app.views.len(), 1);
+}
+
+#[test]
+fn j_without_an_owner_flashes() {
+    let mut app = app_with_row(owned_pod(None));
+    let effects = type_str(&mut app, "J");
+    assert!(effects.is_empty());
+    assert_eq!(app.views.len(), 1);
+    assert_eq!(app.flash.as_ref().unwrap().text, "no owner");
+}
+
+#[test]
+fn j_with_an_unserved_owner_kind_flashes() {
+    let mut app = app_with_row(owned_pod(Some(("stable.example.com/v1", "CronTab", "ct"))));
+    let effects = type_str(&mut app, "J");
+    assert!(effects.is_empty());
+    assert_eq!(app.views.len(), 1);
+    assert_eq!(app.flash.as_ref().unwrap().text, "CronTab isn't served by this cluster");
+}
+
+#[test]
+fn j_on_a_container_row_asks_for_the_pod() {
+    let mut app = app_with_row(owned_pod(Some(("apps/v1", "ReplicaSet", "web"))));
+    let effects = type_str(&mut app, "\n");
+    assert!(matches!(effects[0], Effect::Watch { .. }));
+    let id = top_table(&app).id;
+    app.update(AppEvent::Rows { view: id, rows: rows(&["app"]) });
+    let effects = type_str(&mut app, "J");
+    assert!(effects.is_empty());
+    assert_eq!(app.flash.as_ref().unwrap().text, "select the pod to jump to its owner");
+}
+
+#[test]
+fn c_copies_the_selected_name() {
+    let mut app = app_with_row(owned_pod(None));
+    let effects = type_str(&mut app, "c");
+    assert!(matches!(&effects[..], [Effect::Copy(n)] if n == "web-5d-x1"), "{effects:?}");
+    assert!(!Effect::Copy(String::new()).takes_terminal());
+    app.update(AppEvent::Done(Ok("copied web-5d-x1".into())));
+    assert_eq!(app.flash.as_ref().unwrap().text, "copied web-5d-x1");
+}
+
+#[test]
+fn c_with_nothing_selected_does_nothing() {
+    let mut app = app();
+    assert!(type_str(&mut app, "c").is_empty());
+}

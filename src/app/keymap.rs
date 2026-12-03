@@ -37,6 +37,10 @@ pub enum Action {
     Restart,
     /// What is wrong with the object.
     Explain,
+    /// Jump to the controller that owns the selected object.
+    JumpToOwner,
+    /// Copy the selected name to the clipboard.
+    Copy,
     /// Back, forward through the commands typed at `:`.
     HistoryBack,
     HistoryForward,
@@ -119,6 +123,8 @@ pub fn table(key: KeyEvent) -> Option<Action> {
         KeyCode::Char('s') => Action::ShellOrScale,
         KeyCode::Char('r') => Action::Restart,
         KeyCode::Char('X') => Action::Explain,
+        KeyCode::Char('J') => Action::JumpToOwner,
+        KeyCode::Char('c') => Action::Copy,
         KeyCode::Char('E') => Action::Events,
         KeyCode::Char('[') => Action::HistoryBack,
         KeyCode::Char(']') => Action::HistoryForward,
@@ -222,7 +228,8 @@ mod tests {
     fn modified_keys_are_not_plain_ones() {
         assert_eq!(table(ctrl('q')), None);
         assert_eq!(table(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::ALT)), None);
-        assert_eq!(table(c('c')), None);
+        assert_eq!(table(c('c')), Some(Action::Copy));
+        assert_eq!(table(ctrl('c')), Some(Action::Quit));
         assert_eq!(table(ctrl('1')), None);
     }
 
@@ -253,6 +260,9 @@ mod tests {
         assert_eq!(table(c('d')), Some(Action::Describe));
         assert_eq!(table(c('l')), Some(Action::Logs));
         assert_eq!(table(c('p')), Some(Action::PreviousLogs));
+        assert_eq!(table(shift('J')), Some(Action::JumpToOwner));
+        assert_eq!(text(shift('J')), None);
+        assert_eq!(text(c('c')), None);
         assert_eq!(table(ctrl('d')), Some(Action::Delete));
         assert_eq!(table(ctrl('z')), Some(Action::Faults), "ctrl_z_is_faults");
         assert_eq!(logs(ctrl('z')), None);

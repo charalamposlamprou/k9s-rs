@@ -249,3 +249,26 @@ fn pods_list_their_containers_and_container_rows() {
     assert_eq!(view[2].2, Health::Error);
     assert_eq!(rows[1].key, "u/main");
 }
+
+#[test]
+fn only_the_controller_owner_is_kept() {
+    let r = row(
+        "pods",
+        json!({"apiVersion": "v1", "kind": "Pod", "metadata": {"name": "p", "namespace": "shop",
+            "ownerReferences": [
+                {"apiVersion": "v1", "kind": "Node", "name": "n1", "uid": "a"},
+                {"apiVersion": "apps/v1", "kind": "ReplicaSet", "name": "web-5d", "uid": "b", "controller": true}
+            ]}, "spec": {}}),
+    );
+    let owner = r.owner.expect("controller");
+    assert_eq!(
+        (owner.api_version.as_str(), owner.kind.as_str(), owner.name.as_str()),
+        ("apps/v1", "ReplicaSet", "web-5d")
+    );
+    let r = row(
+        "pods",
+        json!({"apiVersion": "v1", "kind": "Pod", "metadata": {"name": "p", "namespace": "shop",
+            "ownerReferences": [{"apiVersion": "v1", "kind": "Node", "name": "n1", "uid": "a"}]}, "spec": {}}),
+    );
+    assert_eq!(r.owner, None, "a non-controller owner is not the owner");
+}

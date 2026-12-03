@@ -247,6 +247,7 @@ fn hints_for(app: &App) -> Vec<Hint> {
                         hp("y", "yaml", MEDIUM),
                         hp("X", "explain", MEDIUM),
                         hp("E", "events", LOW),
+                        hp("c", "copy", LOW),
                     ]);
                     if !app.readonly {
                         hints.push(h("s", "shell"));
@@ -259,6 +260,8 @@ fn hints_for(app: &App) -> Vec<Hint> {
                         hp("d", "describe", MEDIUM),
                         hp("X", "explain", MEDIUM),
                         hp("E", "events", LOW),
+                        hp("c", "copy", LOW),
+                        hp("J", "owner", LOW),
                     ]);
                     if t.kind.is("", "pods") {
                         hints.push(h("l", "logs"));
@@ -326,6 +329,8 @@ pub fn help_for(app: &App) -> Vec<(&'static str, &'static str)> {
             ("d", "describe"),
             ("X", "explain: what is wrong with the object, worst first"),
             ("E", "events of the selected object"),
+            ("J", "jump to the controller that owns the object (pod to replicaset, replicaset to deployment)"),
+            ("c", "copy the selected name to the clipboard"),
             ("l p", "logs, previous logs (pods and containers)"),
             ("[ ]", "back, forward through the commands you typed"),
             ("-", "previous command"),
