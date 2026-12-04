@@ -24,7 +24,7 @@ clean-room rewrite: no k9s code, config formats or visuals are copied.
 | 9 | Find things faster: `/-l`, `/-f`, command args, history, jump to owner, copy | done | #11, #12 |
 | 10 | Bulk and node operations: marks, bulk delete, kill, cordon/drain, trigger, rollback | done | #13 |
 | 11 | Port-forwards: `shift-f`, background forwards, `:pf` | done | #14 |
-| 12 | Config and safety: config file, aliases, per-context read-only, guardrails, skins | not started | |
+| 12 | Config and safety: config file, aliases, per-context read-only, guardrails, skins | in progress | |
 
 ---
 
