@@ -24,7 +24,7 @@ clean-room rewrite: no k9s code, config formats or visuals are copied.
 | 9 | Find things faster: `/-l`, `/-f`, command args, history, jump to owner, copy | done | #11, #12 |
 | 10 | Bulk and node operations: marks, bulk delete, kill, cordon/drain, trigger, rollback | done | #13 |
 | 11 | Port-forwards: `shift-f`, background forwards, `:pf` | done | #14 |
-| 12 | Config and safety: config file, aliases, per-context read-only, guardrails, skins | in progress | |
+| 12 | Config and safety: config file, aliases, per-context read-only, guardrails, skins | done | #15 |
 
 ---
 
@@ -500,7 +500,7 @@ streams don't come back, and a kubeconfig without a usable context is a hard err
 - **Skins**: our own `dark`, `light` and `high-contrast` palettes; `auto` (default) asks the
   terminal for its background (OSC 11, until the DA1 reply) and falls back to `dark`. `:skin name`
   switches live.
-- **Notes:** an unknown key is a warning (flashed once at startup), an unknown guardrail action or
+- **Notes (done, #15):** an unknown key is a warning (flashed once at startup), an unknown guardrail action or
   skin is a startup error; a value of the wrong type names its section. Settings for a
   context and its `ConnectOpts` come from one `connect_opts` (used at startup and by the `:ctx`
   connector), so `KubeCluster` gets the same read-only value the app shows. Each `:ctx` is
