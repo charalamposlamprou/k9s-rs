@@ -475,6 +475,13 @@ streams don't come back, and a kubeconfig without a usable context is a hard err
   survive navigation; `:pf` lists them (target, local → remote, connections, state) and
   `ctrl-d` stops one. They stop on context switch and exit. The header shows the count.
 - Allowed in read-only (nothing in the cluster changes).
+- **Notes:** a pod that declares no ports (e.g. made by `kubectl create deployment`) asks for
+  the remote port. One port skips the picker. Choices and service resolution come from the
+  executor; like M10 plans they are dropped after a `:ctx` switch or while a dialog is open. A
+  bind failure reopens the local-port input with the error. Errors the pod reports (nothing
+  listening on the remote port) and a deleted pod set `error: …` in `:pf`; the listener keeps
+  accepting, and the next good connection sets it back to `listening`. CONNECTIONS counts open
+  connections. Opening a stream times out after 20 s.
 - **Exit:** on kind, `curl localhost:<port>` reaches nginx through a pod forward and a service
   forward while browsing other views; `:pf` stops one and the port closes.
 

@@ -9,6 +9,8 @@ Steps run in order:
     keys:KEYS     type KEYS; <esc> <enter> <tab> <bs> <up> <down> <left> <right>
                   <pgup> <pgdn> <home> <end> <space> <c-X> (ctrl+X) are special
     sleep:SECS    wait
+    run:CMD       run CMD in a shell while the TUI keeps running; print its
+                  output and exit status
     screen        print the screen
     exit          wait for the program to exit, then check the terminal was
                   restored (echo + canonical mode back on, alternate screen
@@ -181,6 +183,13 @@ def main():
                 end = time.monotonic() + float(arg)
                 while time.monotonic() < end:
                     s.pump(0.05)
+            elif kind == "run":
+                r = subprocess.run(["bash", "-c", arg], capture_output=True, text=True, timeout=a.timeout)
+                print(f"$ {arg}  (exit {r.returncode})")
+                out = (r.stdout + r.stderr).strip()
+                if out:
+                    print(out)
+                s.pump(0.05)
             elif kind == "screen":
                 s.settle()
                 s.print_screen(arg or "screen")
