@@ -158,7 +158,10 @@ reason = "never delete in prod"
 
 Every matching rule applies and a deny wins: the action is refused with
 `blocked by guardrail: <reason>`, and a drain or rollback asks the cluster
-nothing. `confirm = "type-name"` makes the dialog's button wait until the
+nothing. A rule for `delete` covers `kill` too (a kill is a delete with a
+grace period of 0); one for `kill` covers only kill. Deleting a namespace is
+matched by its own name, so `namespaces = ["payments"]` protects deleting
+`payments` as well as what is in it. `confirm = "type-name"` makes the dialog's button wait until the
 object's name is typed (for marked rows, their count); edit and shell, which
 otherwise don't ask, get that dialog too. Rules only add caution: with none
 matching, everything works as above, and read-only mode still refuses first.

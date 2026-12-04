@@ -14,7 +14,8 @@ pub enum Verdict {
 
 /// Every rule that matches applies, and a deny beats a type-name. A
 /// cluster-scoped object (`namespace` is `None`) is only matched by a rule
-/// for any namespace: no `namespaces`, or `"*"` among them.
+/// for any namespace: no `namespaces`, or `"*"` among them. A rule for
+/// delete covers kill too: it is a delete with a grace period of 0.
 pub fn evaluate(
     rules: &[Guardrail],
     context: &str,
@@ -32,7 +33,9 @@ pub fn evaluate(
         if !(any(&r.contexts, context)
             && in_namespace
             && any(&r.resources, resource)
-            && (r.actions.is_empty() || r.actions.contains(&action)))
+            && (r.actions.is_empty()
+                || r.actions.contains(&action)
+                || (action == GuardAction::Kill && r.actions.contains(&GuardAction::Delete))))
         {
             continue;
         }
@@ -111,6 +114,15 @@ mod tests {
         let rules = [Guardrail { actions: vec![GuardAction::Delete, GuardAction::Kill], ..rule(GuardRule::Deny) }];
         assert_eq!(eval(&rules, "dev", Some("shop"), "pods", GuardAction::Kill), deny());
         assert_eq!(eval(&rules, "dev", Some("shop"), "pods", GuardAction::Shell), Verdict::Allow);
+    }
+
+    #[test]
+    fn a_delete_rule_covers_kill_but_not_the_other_way_round() {
+        let delete = [Guardrail { actions: vec![GuardAction::Delete], ..rule(GuardRule::Deny) }];
+        assert_eq!(eval(&delete, "dev", Some("shop"), "pods", GuardAction::Kill), deny());
+        let kill = [Guardrail { actions: vec![GuardAction::Kill], ..rule(GuardRule::Deny) }];
+        assert_eq!(eval(&kill, "dev", Some("shop"), "pods", GuardAction::Kill), deny());
+        assert_eq!(eval(&kill, "dev", Some("shop"), "pods", GuardAction::Delete), Verdict::Allow);
     }
 
     #[test]

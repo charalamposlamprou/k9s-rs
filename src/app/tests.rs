@@ -2713,9 +2713,11 @@ fn a_deny_guardrail_blocks_delete_before_any_dialog() {
     assert!(app.overlay.is_none());
     let flash = app.flash.as_ref().unwrap();
     assert_eq!((flash.text.as_str(), flash.error), ("blocked by guardrail: never delete in prod", true));
-    // Only delete is denied: kill still asks as usual.
-    app.update(ctrl('k'));
-    assert_eq!(typed(&app).0, None);
+    // Kill is a delete too; other actions go ahead as usual.
+    app.flash = None;
+    assert!(app.update(ctrl('k')).is_empty());
+    assert_eq!(app.flash.as_ref().unwrap().text, "blocked by guardrail: never delete in prod");
+    assert!(matches!(&type_str(&mut app, "e")[..], [Effect::Edit(_)]));
 }
 
 #[test]
@@ -2908,4 +2910,51 @@ fn scale_with_a_type_name_guardrail_asks_for_the_name_at_the_confirmation() {
     assert!(matches!(&app.overlay, Some(Overlay::Input(_))));
     type_str(&mut app, "4\n");
     assert_eq!(typed(&app).0.as_deref(), Some("web"));
+}
+
+#[test]
+fn deleting_a_namespace_is_matched_by_its_own_name() {
+    for namespaces in [vec!["payments".to_string()], Vec::new(), vec!["*".into()]] {
+        let mut app = guarded("prod", GuardRule::Deny, |g| g.namespaces = namespaces.clone());
+        type_str(&mut app, ":ns\n");
+        set_rows(&mut app, vec![row_with("payments", "", |_| {})]);
+        assert!(app.update(ctrl('d')).is_empty());
+        assert!(app.overlay.is_none(), "{namespaces:?}");
+        assert_eq!(app.flash.as_ref().unwrap().text, "blocked by guardrail: never delete in prod");
+    }
+    let mut app = guarded("prod", GuardRule::Deny, |g| g.namespaces = vec!["payments".into()]);
+    type_str(&mut app, ":ns\n");
+    set_rows(&mut app, vec![row_with("shop", "", |_| {})]);
+    app.update(ctrl('d'));
+    assert!(app.overlay.is_some(), "another namespace isn't matched");
+}
+
+#[test]
+fn every_write_key_is_denied_by_a_matching_rule() {
+    // (command, row's containers, keys, the action denied)
+    let cases: [(&str, &[&str], AppEvent, GuardAction); 5] = [
+        (":po shop\n", &["app"], ctrl('k'), GuardAction::Kill),
+        (":deploy shop\n", &[], key(KeyCode::Char('r')), GuardAction::Restart),
+        (":cj shop\n", &[], key(KeyCode::Char('t')), GuardAction::Trigger),
+        (":deploy shop\n", &[], key(KeyCode::Char('s')), GuardAction::Scale),
+        (":po shop\n", &["app"], key(KeyCode::Char('s')), GuardAction::Shell),
+    ];
+    for (command, containers, k, action) in cases {
+        let mut app = guarded("prod", GuardRule::Deny, |g| g.actions = vec![action]);
+        type_str(&mut app, command);
+        let containers: Vec<String> = containers.iter().map(|c| c.to_string()).collect();
+        set_rows(&mut app, vec![row_with("x", "shop", |r| r.containers = containers.into())]);
+        assert!(app.update(k).is_empty(), "{action:?}");
+        assert!(app.overlay.is_none(), "{action:?}: {:?}", app.overlay);
+        assert_eq!(app.flash.as_ref().unwrap().text, "blocked by guardrail: never delete in prod", "{action:?}");
+    }
+}
+
+#[test]
+fn the_typed_input_stops_at_the_longest_kubernetes_name() {
+    let mut app = guarded("prod", GuardRule::TypeName, |_| {});
+    set_rows(&mut app, vec![row_with("web-1", "shop", |_| {})]);
+    app.update(ctrl('d'));
+    type_str(&mut app, &"a".repeat(300));
+    assert_eq!(typed(&app).1.len(), 253);
 }

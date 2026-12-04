@@ -389,6 +389,25 @@ fn a_type_name_guardrail_asks_for_the_name_in_the_dialog() {
 }
 
 #[test]
+fn a_long_name_to_type_wraps_inside_the_dialog() {
+    use crate::config::{GuardRule, Guardrail};
+    let mut app = app("shop", false);
+    app.settings.guardrails = vec![Guardrail {
+        contexts: Vec::new(),
+        namespaces: Vec::new(),
+        resources: Vec::new(),
+        actions: Vec::new(),
+        rule: GuardRule::TypeName,
+        reason: None,
+    }];
+    let name = format!("web-{}", "x".repeat(90));
+    pods(&mut app, &[("shop", &name, 45)]);
+    app.update(AppEvent::Input(Event::Key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL))));
+    keys(&mut app, &name[..80]);
+    insta::assert_snapshot!(render_at(&mut app, 100, 20));
+}
+
+#[test]
 fn help_lists_the_views_keys() {
     let mut app = app("shop", false);
     keys(&mut app, "?");

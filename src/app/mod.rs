@@ -47,6 +47,8 @@ const MAX_FAVORITES: usize = 9;
 const MAX_HISTORY: usize = 50;
 /// Objects a bulk confirmation names before "…and N more".
 const MAX_LISTED: usize = 5;
+/// The longest Kubernetes name: what a guardrail's typed confirmation takes.
+const MAX_TYPED: usize = 253;
 /// Log lines asked for when a log view opens.
 const LOG_TAIL: i64 = 200;
 
@@ -972,7 +974,7 @@ impl App {
                         })
                         .collect()
                 };
-                let namespaces: Vec<Option<&str>> = targets.iter().map(|t| t.namespace.as_deref()).collect();
+                let namespaces: Vec<Option<&str>> = targets.iter().map(guard_scope).collect();
                 let action = if force { GuardAction::Kill } else { GuardAction::Delete };
                 let Some(typed) = self.guard(action, &kind.plural, &namespaces) else { return Vec::new() };
                 // Several targets: their count is what's typed.
@@ -1134,7 +1136,7 @@ impl App {
 
     /// [`Self::guard`] for one object: the name to type, if any.
     fn guard_one(&mut self, action: GuardAction, target: &ObjectRef) -> Option<Option<String>> {
-        let typed = self.guard(action, &target.kind.plural, &[target.namespace.as_deref()])?;
+        let typed = self.guard(action, &target.kind.plural, &[guard_scope(target)])?;
         Some(typed.then(|| target.name.clone()))
     }
 
@@ -1348,7 +1350,7 @@ impl App {
                     c.input.pop();
                 }
                 KeyCode::Char(ch) if c.typed.is_some() => {
-                    if !key.modifiers.contains(KeyModifiers::CONTROL) {
+                    if !key.modifiers.contains(KeyModifiers::CONTROL) && c.input.chars().count() < MAX_TYPED {
                         c.input.push(ch);
                     }
                 }
@@ -2249,6 +2251,12 @@ impl App {
         effects.extend(self.start());
         effects
     }
+}
+
+/// The namespace a guardrail sees `target` in: a Namespace is in itself, so
+/// a rule for `payments` protects deleting `payments`.
+fn guard_scope(target: &ObjectRef) -> Option<&str> {
+    if target.kind.is("", "namespaces") { Some(target.name.as_str()) } else { target.namespace.as_deref() }
 }
 
 /// A workload's desired replicas, from its row: READY "1/3" for
