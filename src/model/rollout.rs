@@ -50,6 +50,8 @@ pub fn job_from_cronjob(cronjob: &DynamicObject, now: i64) -> Result<DynamicObje
 /// The earlier revision a deployment can go back to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RollbackTarget {
+    /// The deployment's revision when this was planned.
+    pub current: i64,
     pub revision: i64,
     /// The ReplicaSet's pod template, without `pod-template-hash`.
     pub template: Value,
@@ -64,6 +66,9 @@ fn revision(obj: &DynamicObject) -> Option<i64> {
 /// The ReplicaSet the deployment owns with the highest revision below the
 /// current one.
 pub fn rollback_target(deployment: &DynamicObject, replicasets: &[DynamicObject]) -> Result<RollbackTarget, String> {
+    if deployment.data.pointer("/spec/paused").and_then(Value::as_bool) == Some(true) {
+        return Err("deployment is paused: resume it to roll it back".into());
+    }
     let current = revision(deployment).ok_or("the deployment has no revision yet")?;
     let uid = deployment.metadata.uid.as_deref();
     let owned = |rs: &DynamicObject| {
@@ -86,7 +91,7 @@ pub fn rollback_target(deployment: &DynamicObject, replicasets: &[DynamicObject]
         .flatten()
         .filter_map(|c| c.get("image").and_then(Value::as_str).map(str::to_owned))
         .collect();
-    Ok(RollbackTarget { revision, template, images })
+    Ok(RollbackTarget { current, revision, template, images })
 }
 
 #[cfg(test)]
@@ -176,7 +181,7 @@ mod tests {
             rs("r4", "4", "d-1", "nginx:1.28"),
         ];
         let t = rollback_target(&deployment(Some("3")), &sets).unwrap();
-        assert_eq!(t.revision, 2);
+        assert_eq!((t.current, t.revision), (3, 2));
         assert_eq!(t.images, ["nginx:1.26", "side:1"]);
         assert_eq!(t.template["metadata"]["labels"], json!({"app": "web"}));
         assert_eq!(t.template["spec"]["containers"][0]["image"], "nginx:1.26");
@@ -191,5 +196,15 @@ mod tests {
             rollback_target(&deployment(Some("2")), &sets[1..]).unwrap_err(),
             "no earlier revision to roll back to"
         );
+    }
+
+    #[test]
+    fn a_paused_deployment_is_not_rolled_back() {
+        let mut d = deployment(Some("3"));
+        d.data["spec"]["paused"] = json!(true);
+        let sets = [rs("r2", "2", "d-1", "nginx")];
+        assert_eq!(rollback_target(&d, &sets).unwrap_err(), "deployment is paused: resume it to roll it back");
+        d.data["spec"]["paused"] = json!(false);
+        assert!(rollback_target(&d, &sets).is_ok());
     }
 }

@@ -455,10 +455,15 @@ streams don't come back, and a kubeconfig without a usable context is a hard err
 - **Notes:** marks are keyed by uid and reset when a table is rebuilt. Bulk deletes run
   concurrently and report `deleted 4 of 5: <first error>`. All of a drain's evictions run
   concurrently, retrying every 2 s until a 60 s deadline, and a 404 counts as evicted. The drain
-  dialog also warns about pods that have no controller. Rollback writes `spec.template` with a
-  JSON Patch, so the server assigns a new revision the way `kubectl rollout undo` does.
-  Deferred: finished pods are left alone during a drain (kubectl deletes them), long CronJob
-  names lose their timestamp suffix, and there is no batch timeout on bulk delete.
+  dialog also warns about pods that have no controller and lists the first five it will evict.
+  The drain lists the node's pods again after cordoning, so pods that arrived since the plan
+  are evicted too. Rollback writes `spec.template` with a JSON Patch guarded by a `test` on the
+  current revision (a rollout that landed meanwhile rejects it), so the server assigns a new
+  revision the way `kubectl rollout undo` does; a paused deployment is refused. Plans from a
+  context that was switched away from, or that arrive while a dialog is open, are dropped.
+  Every delete call has its own 20 s timeout (`<name>: timed out`), so a hung call still ends in
+  `deleted 4 of 5: ...`. Deferred: finished pods are left alone during a drain (kubectl deletes
+  them), and long CronJob names lose their timestamp suffix.
 - **Exit:** on kind (verified with kubectl): 5 marked pods deleted, a kill, a drain and
   uncordon, a trigger, a rollback; read-only blocks every one.
 

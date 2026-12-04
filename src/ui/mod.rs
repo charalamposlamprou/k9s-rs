@@ -184,6 +184,8 @@ const ALWAYS: u8 = 0;
 const HIGH: u8 = 1;
 const MEDIUM: u8 = 2;
 const LOW: u8 = 3;
+/// Dropped before everything else; `?` lists these keys too.
+const LOWEST: u8 = 4;
 
 impl Hint {
     fn width(&self) -> usize {
@@ -262,7 +264,7 @@ fn hints_for(app: &App) -> Vec<Hint> {
                         hp("E", "events", LOW),
                         hp("c", "copy", LOW),
                         hp("J", "owner", LOW),
-                        hp("space", "mark", LOW),
+                        hp("space", "mark", LOWEST),
                     ]);
                     if t.kind.is("", "pods") {
                         hints.push(h("l", "logs"));

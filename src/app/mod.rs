@@ -103,11 +103,15 @@ pub enum AppEvent {
     ContextFailed(String),
     /// What draining a node would do, or why that couldn't be found out.
     DrainPlanned {
+        /// The context the plan was made in: one from before a switch is
+        /// dropped.
+        context: String,
         node: String,
         plan: Result<DrainPlan, String>,
     },
     /// Where a deployment could be rolled back to, or why it can't be.
     RollbackPlanned {
+        context: String,
         target: ObjectRef,
         plan: Result<RollbackTarget, String>,
     },
@@ -169,9 +173,11 @@ pub enum Effect {
         target: Box<ObjectRef>,
         replicasets_kind: Box<ResourceKind>,
     },
-    /// Replaces the deployment's pod template with that of `revision`.
+    /// Replaces the deployment's pod template with that of `revision`, if
+    /// it is still at revision `current`.
     Rollback {
         target: Box<ObjectRef>,
+        current: i64,
         revision: i64,
         template: serde_json::Value,
     },
@@ -186,12 +192,12 @@ pub enum Effect {
         node: String,
         pods_kind: Box<ResourceKind>,
     },
-    /// Cordons the node, then evicts the planned pods, retrying the ones a
-    /// disruption budget refuses; one summary comes back as
-    /// [`AppEvent::Done`].
+    /// Cordons the node, then lists its pods again and evicts them,
+    /// retrying the ones a disruption budget refuses; one summary comes
+    /// back as [`AppEvent::Done`].
     Drain {
         node: String,
-        plan: DrainPlan,
+        pods_kind: Box<ResourceKind>,
     },
     /// These two take over the terminal: the TUI is suspended meanwhile.
     Edit(Box<ObjectRef>),
@@ -510,14 +516,26 @@ impl App {
             AppEvent::ContextSwitched { info, contexts } => return self.context_switched(info, contexts),
             AppEvent::ContextFailed(e) => self.flash_error(format!("switching context: {e}")),
             AppEvent::CopyFallback(_) => {}
-            AppEvent::RollbackPlanned { target, plan } => match plan {
-                Ok(plan) => self.confirm_rollback(target, plan),
-                Err(e) => self.flash_error(e),
-            },
-            AppEvent::DrainPlanned { node, plan } => match plan {
-                Ok(plan) => self.confirm_drain(node, plan),
-                Err(e) => self.flash_error(e),
-            },
+            AppEvent::RollbackPlanned { context, target, plan } => {
+                if context != self.info.context {
+                    return Vec::new();
+                }
+                match plan {
+                    Ok(_) if self.busy() => self.flash_info("rollback plan ready; press ctrl-l again"),
+                    Ok(plan) => self.confirm_rollback(target, plan),
+                    Err(e) => self.flash_error(e),
+                }
+            }
+            AppEvent::DrainPlanned { context, node, plan } => {
+                if context != self.info.context {
+                    return Vec::new();
+                }
+                match plan {
+                    Ok(_) if self.busy() => self.flash_info("drain plan ready; press r again"),
+                    Ok(plan) => self.confirm_drain(node, plan),
+                    Err(e) => self.flash_error(e),
+                }
+            }
             AppEvent::Done(res) | AppEvent::Resumed(res) => match res {
                 Ok(msg) if !msg.is_empty() => self.flash_info(msg),
                 Ok(_) => self.dirty = true,
@@ -838,6 +856,12 @@ impl App {
             Some(Overlay::Confirm(Confirm { title: title.into(), lines, yes: yes.into(), focus_yes: false, action }));
     }
 
+    /// Whether the user is in a dialog or typing: a late answer mustn't
+    /// replace what they're doing.
+    fn busy(&self) -> bool {
+        self.overlay.is_some() || self.prompt.is_some()
+    }
+
     fn confirm_rollback(&mut self, target: ObjectRef, plan: RollbackTarget) {
         let lines = vec![
             format!("Roll {} back to revision {}?", target.label(), plan.revision),
@@ -847,22 +871,23 @@ impl App {
             "Roll back",
             lines,
             "Roll back",
-            Pending::Rollback { target, revision: plan.revision, template: plan.template },
+            Pending::Rollback { target, current: plan.current, revision: plan.revision, template: plan.template },
         );
     }
 
     fn confirm_drain(&mut self, node: String, plan: DrainPlan) {
+        let Some(pods_kind) = self.registry.lookup("po").cloned() else {
+            self.flash_error("pods aren't known to this cluster");
+            return;
+        };
         let mut lines =
             vec![format!("Drain node {node}?"), format!("cordon it, then evict {}", count(plan.evict.len(), "pod"))];
-        if plan.daemonset + plan.mirror > 0 {
-            lines.push(format!(
-                "skips {} and {}",
-                count(plan.daemonset, "DaemonSet pod"),
-                count(plan.mirror, "static pod")
-            ));
+        lines.extend(plan.evict.iter().take(MAX_LISTED).map(|(ns, name)| format!("{ns}/{name}")));
+        if plan.evict.len() > MAX_LISTED {
+            lines.push(format!("…and {} more", plan.evict.len() - MAX_LISTED));
         }
-        if plan.terminating > 0 {
-            lines.push(format!("skips {}: already being deleted", count(plan.terminating, "terminating pod")));
+        if let Some(skipped) = plan.skipped() {
+            lines.push(format!("skips {skipped}"));
         }
         if plan.emptydir > 0 {
             lines.push(if plan.emptydir == 1 {
@@ -878,7 +903,7 @@ impl App {
                 format!("{} pods have no controller: they won't come back", plan.unmanaged)
             });
         }
-        self.confirm("Drain", lines, "Drain", Pending::Drain { node, plan });
+        self.confirm("Drain", lines, "Drain", Pending::Drain { node, pods_kind });
     }
 
     fn text_action(&mut self, action: Action) -> Vec<Effect> {
@@ -1061,11 +1086,11 @@ impl App {
             Pending::Trigger { target, jobs_kind } => {
                 vec![Effect::Trigger { target: Box::new(target), jobs_kind: Box::new(jobs_kind) }]
             }
-            Pending::Rollback { target, revision, template } => {
-                vec![Effect::Rollback { target: Box::new(target), revision, template }]
+            Pending::Rollback { target, current, revision, template } => {
+                vec![Effect::Rollback { target: Box::new(target), current, revision, template }]
             }
             Pending::Cordon { node, on } => vec![Effect::Cordon { node, on }],
-            Pending::Drain { node, plan } => vec![Effect::Drain { node, plan }],
+            Pending::Drain { node, pods_kind } => vec![Effect::Drain { node, pods_kind: Box::new(pods_kind) }],
             Pending::Scale(target, n) => vec![Effect::Scale(Box::new(target), n)],
             Pending::Restart(target) => vec![Effect::Restart(Box::new(target))],
             Pending::Reveal { view } => {

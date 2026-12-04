@@ -41,8 +41,19 @@ pub struct FakeCluster {
     pub evict_blocked: Mutex<HashMap<String, usize>>,
     /// "namespace/pod"s whose eviction never answers.
     pub evict_hanging: Vec<String>,
+    /// Cordoning never answers.
+    pub cordon_hanging: bool,
+    /// "namespace/pod"s whose eviction is refused with a 429 that isn't a
+    /// disruption budget, for ever.
+    pub evict_throttled: Vec<String>,
     /// Names whose deletion fails.
     pub failing_deletes: Vec<String>,
+    /// Names whose deletion never answers.
+    pub delete_hanging: Vec<String>,
+    /// Every JSON Patch sent, in order.
+    pub patches: Mutex<Vec<serde_json::Value>>,
+    /// Every object created, in order.
+    pub created: Mutex<Vec<DynamicObject>>,
     /// By plural.
     objects: Mutex<HashMap<String, Vec<DynamicObject>>>,
     live: broadcast::Sender<(String, WatchEvent)>,
@@ -63,7 +74,12 @@ impl FakeCluster {
             changes: Mutex::default(),
             evict_blocked: Mutex::default(),
             evict_hanging: Vec::new(),
+            cordon_hanging: false,
+            evict_throttled: Vec::new(),
             failing_deletes: Vec::new(),
+            delete_hanging: Vec::new(),
+            patches: Mutex::default(),
+            created: Mutex::default(),
             objects: Mutex::default(),
             live: broadcast::channel(1024).0,
         }
@@ -213,6 +229,9 @@ impl Cluster for FakeCluster {
         name: &str,
         force: bool,
     ) -> Result<(), ClusterError> {
+        if self.delete_hanging.iter().any(|n| n == name) {
+            std::future::pending::<()>().await;
+        }
         if self.failing_deletes.iter().any(|n| n == name) {
             return Err(ClusterError::Other(format!("{name} is protected")));
         }
@@ -239,6 +258,7 @@ impl Cluster for FakeCluster {
     async fn create(&self, kind: &ResourceKind, obj: DynamicObject) -> Result<(), ClusterError> {
         let ns = obj.metadata.namespace.as_deref().unwrap_or("");
         self.change(format!("create {} {ns}/{}", kind.plural, obj.metadata.name.as_deref().unwrap_or("")));
+        self.created.lock().unwrap().push(obj);
         Ok(())
     }
 
@@ -247,13 +267,17 @@ impl Cluster for FakeCluster {
         kind: &ResourceKind,
         namespace: &str,
         name: &str,
-        _patch: serde_json::Value,
+        patch: serde_json::Value,
     ) -> Result<(), ClusterError> {
+        self.patches.lock().unwrap().push(patch);
         self.change(format!("patch {} {namespace}/{name}", kind.plural));
         Ok(())
     }
 
     async fn cordon(&self, node: &str, on: bool) -> Result<(), ClusterError> {
+        if self.cordon_hanging {
+            std::future::pending::<()>().await;
+        }
         self.change(format!("cordon nodes {node} {}", if on { "on" } else { "off" }));
         Ok(())
     }
@@ -262,6 +286,9 @@ impl Cluster for FakeCluster {
         let key = format!("{namespace}/{pod}");
         if self.evict_hanging.contains(&key) {
             std::future::pending::<()>().await;
+        }
+        if self.evict_throttled.contains(&key) {
+            return Err(ClusterError::Blocked(format!("{key}: too many requests")));
         }
         {
             let mut blocked = self.evict_blocked.lock().unwrap();

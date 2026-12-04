@@ -1825,7 +1825,7 @@ fn r_on_a_node_plans_a_drain_and_the_confirmation_lists_the_plan() {
         emptydir: 1,
         unmanaged: 2,
     };
-    app.update(AppEvent::DrainPlanned { node: "n1".into(), plan: Ok(plan.clone()) });
+    app.update(AppEvent::DrainPlanned { context: "kind-dev".into(), node: "n1".into(), plan: Ok(plan.clone()) });
     let Some(Overlay::Confirm(c)) = &app.overlay else { panic!("{:?}", app.overlay) };
     assert_eq!(c.title, "Drain");
     assert_eq!(
@@ -1833,30 +1833,108 @@ fn r_on_a_node_plans_a_drain_and_the_confirmation_lists_the_plan() {
         [
             "Drain node n1?",
             "cordon it, then evict 2 pods",
-            "skips 3 DaemonSet pods and 1 static pod",
-            "skips 1 terminating pod: already being deleted",
+            "shop/a",
+            "shop/b",
+            "skips 3 DaemonSet pods, 1 static pod and 1 terminating pod",
             "1 pod uses emptyDir: its data is lost",
             "2 pods have no controller: they won't come back",
         ]
     );
     let effects = confirm_yes(&mut app);
-    let [Effect::Drain { node, plan: p }] = &effects[..] else { panic!("{effects:?}") };
-    assert_eq!((node.as_str(), p), ("n1", &plan));
+    let [Effect::Drain { node, pods_kind }] = &effects[..] else { panic!("{effects:?}") };
+    assert_eq!((node.as_str(), pods_kind.plural.as_str()), ("n1", "pods"));
 }
 
 #[test]
 fn a_drain_with_nothing_to_evict_still_says_so() {
     let mut app = nodes_app("Ready");
     let plan = DrainPlan { daemonset: 2, ..DrainPlan::default() };
-    app.update(AppEvent::DrainPlanned { node: "n1".into(), plan: Ok(plan) });
+    app.update(AppEvent::DrainPlanned { context: "kind-dev".into(), node: "n1".into(), plan: Ok(plan) });
     let Some(Overlay::Confirm(c)) = &app.overlay else { panic!() };
-    assert_eq!(c.lines, ["Drain node n1?", "cordon it, then evict 0 pods", "skips 2 DaemonSet pods and 0 static pods"]);
+    assert_eq!(c.lines, ["Drain node n1?", "cordon it, then evict 0 pods", "skips 2 DaemonSet pods"]);
+}
+
+#[test]
+fn a_drain_dialog_with_only_static_pods_skipped_does_not_mention_daemonsets() {
+    let mut app = nodes_app("Ready");
+    let plan = DrainPlan { mirror: 1, ..DrainPlan::default() };
+    app.update(AppEvent::DrainPlanned { context: "kind-dev".into(), node: "n1".into(), plan: Ok(plan) });
+    let Some(Overlay::Confirm(c)) = &app.overlay else { panic!() };
+    assert_eq!(c.lines, ["Drain node n1?", "cordon it, then evict 0 pods", "skips 1 static pod"]);
+}
+
+#[test]
+fn a_drain_dialog_lists_the_first_five_pods_and_counts_the_rest() {
+    let mut app = nodes_app("Ready");
+    let evict = (0..8).map(|i| ("shop".to_owned(), format!("p{i}"))).collect();
+    app.update(AppEvent::DrainPlanned {
+        context: "kind-dev".into(),
+        node: "n1".into(),
+        plan: Ok(DrainPlan { evict, ..DrainPlan::default() }),
+    });
+    let Some(Overlay::Confirm(c)) = &app.overlay else { panic!() };
+    assert_eq!(c.lines[1], "cordon it, then evict 8 pods");
+    assert_eq!(&c.lines[2..7], ["shop/p0", "shop/p1", "shop/p2", "shop/p3", "shop/p4"]);
+    assert_eq!(c.lines[7], "…and 3 more");
+    assert_eq!(c.lines.len(), 8);
+}
+
+#[test]
+fn a_plan_that_arrives_after_a_context_switch_opens_no_dialog() {
+    let mut app = nodes_app("Ready");
+    let old = FakeCluster::info().context;
+    let other = ClusterInfo { context: "prod".into(), ..FakeCluster::info() };
+    app.update(AppEvent::ContextSwitched { info: other, contexts: Vec::new() });
+    app.update(AppEvent::DrainPlanned {
+        context: old.clone(),
+        node: "n1".into(),
+        plan: Ok(DrainPlan { evict: vec![("shop".into(), "a".into())], ..DrainPlan::default() }),
+    });
+    assert!(app.overlay.is_none());
+    let t = ObjectRef {
+        kind: crate::model::registry::Registry::builtin().lookup("deploy").unwrap().clone(),
+        namespace: Some("shop".into()),
+        name: "web".into(),
+    };
+    app.update(AppEvent::RollbackPlanned { context: old.clone(), target: t, plan: Ok(target()) });
+    assert!(app.overlay.is_none());
+    // Not even a failure of the old plan is shown.
+    app.flash = None;
+    app.update(AppEvent::DrainPlanned { context: old, node: "n1".into(), plan: Err("boom".into()) });
+    assert!(app.flash.is_none());
+}
+
+#[test]
+fn a_late_plan_does_not_replace_an_open_dialog() {
+    let mut app = nodes_app("Ready");
+    app.update(AppEvent::DrainPlanned {
+        context: "kind-dev".into(),
+        node: "n1".into(),
+        plan: Ok(DrainPlan::default()),
+    });
+    assert!(matches!(&app.overlay, Some(Overlay::Confirm(c)) if c.title == "Drain"));
+    app.overlay = Some(Overlay::Help);
+    app.update(AppEvent::DrainPlanned {
+        context: "kind-dev".into(),
+        node: "n2".into(),
+        plan: Ok(DrainPlan::default()),
+    });
+    assert!(matches!(app.overlay, Some(Overlay::Help)));
+    assert_eq!(app.flash.as_ref().unwrap().text, "drain plan ready; press r again");
+    let t = ObjectRef {
+        kind: crate::model::registry::Registry::builtin().lookup("deploy").unwrap().clone(),
+        namespace: Some("shop".into()),
+        name: "web".into(),
+    };
+    app.update(AppEvent::RollbackPlanned { context: "kind-dev".into(), target: t, plan: Ok(target()) });
+    assert!(matches!(app.overlay, Some(Overlay::Help)));
+    assert_eq!(app.flash.as_ref().unwrap().text, "rollback plan ready; press ctrl-l again");
 }
 
 #[test]
 fn a_failed_drain_plan_is_flashed() {
     let mut app = nodes_app("Ready");
-    app.update(AppEvent::DrainPlanned { node: "n1".into(), plan: Err("boom".into()) });
+    app.update(AppEvent::DrainPlanned { context: "kind-dev".into(), node: "n1".into(), plan: Err("boom".into()) });
     assert!(app.overlay.is_none());
     assert_eq!(app.flash.as_ref().unwrap().text, "boom");
 }
@@ -1942,6 +2020,7 @@ fn t_elsewhere_does_nothing_and_both_new_keys_are_refused_read_only() {
 
 fn target() -> crate::model::rollout::RollbackTarget {
     crate::model::rollout::RollbackTarget {
+        current: 3,
         revision: 2,
         template: serde_json::json!({"spec": {}}),
         images: vec!["nginx:1.26".into(), "side:1".into()],
@@ -1955,12 +2034,12 @@ fn ctrl_l_on_a_deployment_plans_then_confirms_naming_revision_and_images() {
     assert!(app.overlay.is_none(), "the plan comes first");
     let [Effect::PlanRollback { target: t, replicasets_kind }] = &effects[..] else { panic!("{effects:?}") };
     assert_eq!((t.name.as_str(), replicasets_kind.plural.as_str()), ("web", "replicasets"));
-    app.update(AppEvent::RollbackPlanned { target: (**t).clone(), plan: Ok(target()) });
+    app.update(AppEvent::RollbackPlanned { context: "kind-dev".into(), target: (**t).clone(), plan: Ok(target()) });
     let Some(Overlay::Confirm(c)) = &app.overlay else { panic!("{:?}", app.overlay) };
     assert_eq!(c.lines, ["Roll deployment shop/web back to revision 2?", "images: nginx:1.26, side:1"]);
     let effects = confirm_yes(&mut app);
-    let [Effect::Rollback { target: t, revision, template }] = &effects[..] else { panic!("{effects:?}") };
-    assert_eq!((t.name.as_str(), *revision, template), ("web", 2, &target().template));
+    let [Effect::Rollback { target: t, current, revision, template }] = &effects[..] else { panic!("{effects:?}") };
+    assert_eq!((t.name.as_str(), *current, *revision, template), ("web", 3, 2, &target().template));
 }
 
 #[test]
@@ -1969,6 +2048,7 @@ fn a_rollback_with_nowhere_to_go_flashes_and_opens_no_dialog() {
     let effects = app.update(ctrl('l'));
     let [Effect::PlanRollback { target: t, .. }] = &effects[..] else { panic!("{effects:?}") };
     app.update(AppEvent::RollbackPlanned {
+        context: "kind-dev".into(),
         target: (**t).clone(),
         plan: Err("no earlier revision to roll back to".into()),
     });
