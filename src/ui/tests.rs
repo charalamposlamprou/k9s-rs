@@ -374,11 +374,24 @@ fn confirm_dialog_starts_on_cancel() {
 fn help_lists_the_views_keys() {
     let mut app = app("shop", false);
     keys(&mut app, "?");
-    let screen = render_at(&mut app, 120, 30);
+    let screen = render_at(&mut app, 120, 40);
     assert!(
         screen.contains("keys (esc to close)") && screen.contains("describe") && screen.contains("sort by name"),
         "{screen}"
     );
+}
+
+#[test]
+fn help_scrolls_when_the_screen_is_too_short() {
+    let mut app = app("shop", false);
+    keys(&mut app, "?");
+    let top = render_at(&mut app, 120, 24);
+    assert!(top.contains("j k scroll") && top.contains("describe") && !top.contains("sort by name"), "{top}");
+    keys(&mut app, "j".repeat(40).as_str());
+    let end = render_at(&mut app, 120, 24);
+    assert!(end.contains("sort by name") && end.contains("quit") && !end.contains("describe"), "{end}");
+    keys(&mut app, "k");
+    assert!(render_at(&mut app, 120, 24).contains("sort by name"));
 }
 
 #[test]
@@ -701,6 +714,15 @@ fn pf_table_lists_target_ports_connections_and_state() {
     keys(&mut app, "?");
     let help = render_at(&mut app, 120, 30);
     assert!(help.contains("stop the selected port-forward") && !help.contains("edit in"), "{help}");
+}
+
+#[test]
+fn an_empty_pf_table_shows_its_target_header_whole() {
+    let mut app = app("shop", false);
+    keys(&mut app, ":pf\n");
+    let screen = render(&mut app);
+    assert!(screen.contains("TARGET") && !screen.contains("TARGE "), "{screen}");
+    assert!(screen.lines().any(|l| l.contains("TARGET") && l.contains("LOCAL")), "{screen}");
 }
 
 #[test]

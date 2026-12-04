@@ -1,5 +1,7 @@
 //! Confirmations, pickers and help, drawn over the view.
 
+use std::cell::Cell;
+
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Flex, Layout, Rect};
 use ratatui::text::{Line, Span};
@@ -8,12 +10,12 @@ use ratatui::widgets::{Block, BorderType, Clear, Paragraph, Wrap};
 use super::theme;
 use crate::app::overlay::{Confirm, Input, Overlay, Picker};
 
-pub fn draw(frame: &mut Frame, overlay: &Overlay, help: &[(&str, &str)]) {
+pub fn draw(frame: &mut Frame, overlay: &Overlay, help: &[(&str, &str)], scroll: &Cell<u16>) {
     match overlay {
         Overlay::Confirm(c) => confirm(frame, c),
         Overlay::Pick(p) => picker(frame, p),
         Overlay::Input(i) => input(frame, i),
-        Overlay::Help => help_box(frame, help),
+        Overlay::Help => help_box(frame, help, scroll),
     }
 }
 
@@ -68,7 +70,7 @@ fn picker(frame: &mut Frame, p: &Picker) {
     frame.render_widget(Paragraph::new(lines).block(boxed(&p.title, false)), area);
 }
 
-fn help_box(frame: &mut Frame, help: &[(&str, &str)]) {
+fn help_box(frame: &mut Frame, help: &[(&str, &str)], scroll: &Cell<u16>) {
     let key_w = help.iter().map(|(k, _)| k.chars().count()).max().unwrap_or(4);
     let width = help.iter().map(|(_, d)| d.chars().count()).max().unwrap_or(20) + key_w + 6;
     let area = centered(frame.area(), width as u16, help.len() as u16 + 2);
@@ -77,7 +79,12 @@ fn help_box(frame: &mut Frame, help: &[(&str, &str)]) {
         .iter()
         .map(|(k, d)| Line::from(vec![Span::styled(format!(" {k:>key_w$}  "), theme::key()), Span::raw(*d)]))
         .collect();
-    frame.render_widget(Paragraph::new(lines).block(boxed("keys (esc to close)", false)), area);
+    // Too tall for the screen: j and k scroll it.
+    let hidden = (help.len() as u16).saturating_sub(area.height.saturating_sub(2));
+    let offset = scroll.get().min(hidden);
+    scroll.set(offset);
+    let title = if hidden > 0 { "keys (j k scroll, esc to close)" } else { "keys (esc to close)" };
+    frame.render_widget(Paragraph::new(lines).scroll((offset, 0)).block(boxed(title, false)), area);
 }
 
 fn input(frame: &mut Frame, i: &Input) {

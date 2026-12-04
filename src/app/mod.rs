@@ -9,6 +9,7 @@ pub mod overlay;
 pub mod prompt;
 pub mod views;
 
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -295,6 +296,8 @@ pub struct App {
     pub prompt: Option<Prompt>,
     pub overlay: Option<Overlay>,
     pub flash: Option<Flash>,
+    /// Rows `?` is scrolled by; the view clamps it to what the screen allows.
+    pub help_scroll: Cell<u16>,
     /// The running port-forwards, as the runtime last reported them.
     pub forwards: Vec<ForwardInfo>,
     /// The local-port input of the forward just asked for, and the port
@@ -337,6 +340,7 @@ impl App {
             prompt: None,
             overlay: None,
             flash: None,
+            help_scroll: Cell::new(0),
             forwards: Vec::new(),
             pending_forward: None,
             history: Vec::new(),
@@ -623,8 +627,12 @@ impl App {
                 match pod {
                     Ok(_) if self.busy() => self.flash_info("service resolved; press F again"),
                     Ok((pod, remote)) => {
-                        let label =
-                            format!("svc {}/{}", service.namespace.as_deref().unwrap_or_default(), service.name);
+                        // Pinned to this pod, as kubectl does: say which.
+                        let label = format!(
+                            "svc {}/{} → {pod}",
+                            service.namespace.as_deref().unwrap_or_default(),
+                            service.name
+                        );
                         let title = format!("Port-forward {label}:{port} (pod {pod}:{remote})");
                         let start = ForwardStart {
                             namespace: service.namespace.unwrap_or_default(),
@@ -698,7 +706,10 @@ impl App {
         match action {
             Action::Quit => self.quit = true,
             Action::Command => self.prompt = Some(Prompt::new(&self.registry)),
-            Action::Help => self.overlay = Some(Overlay::Help),
+            Action::Help => {
+                self.help_scroll.set(0);
+                self.overlay = Some(Overlay::Help);
+            }
             _ => {
                 return match self.top() {
                     Some(View::Table(_)) | None => self.table_action(action),
@@ -1138,6 +1149,12 @@ impl App {
             Overlay::Help => {
                 if matches!(key.code, KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q') | KeyCode::Enter) {
                     self.overlay = None;
+                }
+                let scroll = self.help_scroll.get();
+                match key.code {
+                    KeyCode::Char('j') | KeyCode::Down => self.help_scroll.set(scroll.saturating_add(1)),
+                    KeyCode::Char('k') | KeyCode::Up => self.help_scroll.set(scroll.saturating_sub(1)),
+                    _ => {}
                 }
             }
             Overlay::Confirm(c) => match key.code {

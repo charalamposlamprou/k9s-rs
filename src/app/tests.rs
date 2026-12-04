@@ -2249,9 +2249,9 @@ fn shift_f_on_a_service_resolves_the_picked_port_to_a_pod() {
     app.update(service_resolved(Ok(("web-abc".into(), 8080))));
     let i = input(&app);
     assert_eq!(i.input, "8080", "the service port's default");
-    assert!(i.title.contains("svc shop/web") && i.title.contains("web-abc"), "{}", i.title);
+    assert!(i.title.contains("svc shop/web → web-abc"), "{}", i.title);
     let effects = app.update(key(KeyCode::Enter));
-    assert_start(&effects, start("shop", "web-abc", 8080, 8080, "svc shop/web"));
+    assert_start(&effects, start("shop", "web-abc", 8080, 8080, "svc shop/web → web-abc"));
 }
 
 #[test]

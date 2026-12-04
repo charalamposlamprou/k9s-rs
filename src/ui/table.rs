@@ -84,7 +84,8 @@ pub fn draw(buf: &mut Buffer, area: Rect, view: &mut TableView, now: i64) -> usi
     }
     // A port-forward's name is what it reaches.
     let name = if view.mode == TableMode::Forwards { "TARGET" } else { "NAME" };
-    layout.push((name, widths[1] as u16, ColKind::Text, SortKey::Name, None, false));
+    // +2: room for the sort arrow; an empty table measures no wider than NAME.
+    layout.push((name, widths[1].max(name.len() + 2) as u16, ColKind::Text, SortKey::Name, None, false));
     for (i, c) in cols.iter().enumerate() {
         layout.push((c.name.as_str(), widths[i + 2] as u16, c.kind, SortKey::Column(i), Some(i), c.optional));
     }

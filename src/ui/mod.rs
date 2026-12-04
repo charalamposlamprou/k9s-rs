@@ -49,7 +49,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     draw_crumbs(frame, crumbs, app);
     draw_hints(frame, hints, fit_hints(hints_for(app), hints.width as usize));
     if let Some(o) = &app.overlay {
-        overlay::draw(frame, o, &help_for(app));
+        overlay::draw(frame, o, &help_for(app), &app.help_scroll);
     }
 }
 

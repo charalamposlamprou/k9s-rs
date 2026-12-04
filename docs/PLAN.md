@@ -479,8 +479,10 @@ streams don't come back, and a kubeconfig without a usable context is a hard err
   the remote port. One port skips the picker. Choices and service resolution come from the
   executor; like M10 plans they are dropped after a `:ctx` switch or while a dialog is open. A
   bind failure reopens the local-port input with the error. Errors the pod reports (nothing
-  listening on the remote port) and a deleted pod set `error: …` in `:pf`; the listener keeps
-  accepting, and the next good connection sets it back to `listening`. CONNECTIONS counts open
+  listening on the remote port) set `error: …` in `:pf`; the listener keeps accepting, and the
+  next good connection sets it back to `listening`. A deleted pod ends the open connections;
+  `:pf` shows the error when the next connection fails. A service forward is pinned to the pod
+  it resolved to, and its target names that pod (`svc shop/web → web-abc`). CONNECTIONS counts open
   connections. Opening a stream times out after 20 s.
 - **Exit:** on kind, `curl localhost:<port>` reaches nginx through a pod forward and a service
   forward while browsing other views; `:pf` stops one and the port closes.

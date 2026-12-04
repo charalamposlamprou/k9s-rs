@@ -243,6 +243,24 @@ pub mod tests {
         until(&reports, |i| i.state == ForwardState::Listening).await;
     }
 
+    #[tokio::test]
+    async fn one_connection_failing_leaves_another_echoing() {
+        let cluster = Arc::new(FakeCluster::new());
+        let (port, reports, _h) = start(cluster.clone()).await;
+        let mut open = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        open.write_all(b"one").await.unwrap();
+        let mut buf = [0; 3];
+        tokio::time::timeout(Duration::from_secs(5), open.read_exact(&mut buf)).await.unwrap().unwrap();
+        // A second connection fails while the first stays open.
+        *cluster.port_forward_stream_error.lock().unwrap() = Some("connection refused".into());
+        let mut failing = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(5), failing.read(&mut [0; 1])).await.unwrap();
+        until(&reports, |i| matches!(&i.state, ForwardState::Error(e) if e.contains("connection refused"))).await;
+        open.write_all(b"two").await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), open.read_exact(&mut buf)).await.unwrap().unwrap();
+        assert_eq!(&buf, b"two");
+    }
+
     #[tokio::test(start_paused = true)]
     async fn opening_a_stream_that_hangs_times_out_with_an_error() {
         let mut cluster = FakeCluster::new();
