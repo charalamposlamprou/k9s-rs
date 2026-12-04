@@ -498,7 +498,7 @@ streams don't come back, and a kubeconfig without a usable context is a hard err
   `deny = true` (with a `reason`) or `confirm = "type-name"` (the dialog wants the object's
   name typed). The strictest matching rule wins; a rule can't weaken a default confirmation.
 - **Skins**: our own `dark`, `light` and `high-contrast` palettes; `auto` (default) asks the
-  terminal for its background (OSC 11, 100 ms budget) and falls back to `dark`. `:skin name`
+  terminal for its background (OSC 11, until the DA1 reply) and falls back to `dark`. `:skin name`
   switches live.
 - **Notes:** an unknown key is a warning (flashed once at startup), an unknown guardrail action or
   skin is a startup error; a value of the wrong type names its section. Settings for a
@@ -515,7 +515,7 @@ streams don't come back, and a kubeconfig without a usable context is a hard err
   short names), ignoring case; a namespace object is matched by its own name; bulk
   type-name asks for the count. Skins: `auto` sends OSC 11 and a device-attributes (DA1)
   query in raw mode and reads until the DA1 reply (at most 1 s), so a late reply is never
-  echoed or read as keys; an OSC 11 answer counts only within 100 ms. Skipped for
+  echoed or read as keys; an OSC 11 answer before DA1 counts, however late. Skipped for
   `TERM=dumb` and `TERM=linux`; `poll` is retried on EINTR.
 - **Exit:** on kind, a `*prod*`-style rule blocks delete on a matching context while another
   context still deletes; a per-context read-only follows `:ctx`; aliases work; the light skin

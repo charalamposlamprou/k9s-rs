@@ -61,9 +61,7 @@ fn main() -> Result<()> {
     }
     // Before the TUI, so the reply never reaches the key reader; once, as
     // the background doesn't change with the context.
-    let dark_background =
-        if config.may_use_auto_skin() { tui::background::detect(Duration::from_millis(100)) } else { None }
-            .unwrap_or(true);
+    let dark_background = if config.may_use_auto_skin() { tui::background::detect() } else { None }.unwrap_or(true);
 
     // Each context gets its own settings; the cluster enforces the same
     // read-only mode the app shows.

@@ -215,10 +215,10 @@ everything works as above, and read-only mode still refuses first.
 `skin = "auto"` (the default), `"dark"`, `"light"` or `"high-contrast"`, at
 the top of the config file or in a `[[context]]` section; a context's skin
 applies whenever you switch to it. `auto` asks the terminal for its
-background color (OSC 11) once at startup and uses `dark` when no answer comes
-within 100 ms (tmux, some terminals). The query ends with a request every
-terminal answers, so the wait stops at that answer, after at most 1 s, and a
-slow reply (over SSH) is read rather than left on screen. When every
+background color (OSC 11) once at startup and uses `dark` when it doesn't
+answer (tmux, some terminals). The query ends with a request every terminal
+answers, so the wait stops at that answer, after at most 1 s; a slow reply
+(over SSH) is still used, and never left on screen. When every
 configured skin is set explicitly the terminal isn't asked, and a later
 `:skin auto` means `dark`. `high-contrast` sticks to the 16 basic colors, with
 bold on the selection and errors; it is meant for dark backgrounds, and on a

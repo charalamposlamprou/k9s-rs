@@ -15,10 +15,10 @@ const QUERY: &[u8] = b"\x1b]11;?\x07\x1b[c";
 const CAP: Duration = Duration::from_secs(1);
 
 /// Whether the terminal's background is dark; `None` when it can't be asked
-/// or its OSC 11 answer doesn't come within `budget`. Either way, the
-/// replies are read up to the DA1 one (at most [`CAP`]) in raw mode, so a
-/// slow one (over SSH) is neither echoed nor left for the key reader.
-pub fn detect(budget: Duration) -> Option<bool> {
+/// or doesn't answer OSC 11 before its DA1 reply. The replies are read up
+/// to the DA1 one (at most [`CAP`]) in raw mode, so a slow one (over SSH)
+/// is still used, and neither echoed nor left for the key reader.
+pub fn detect() -> Option<bool> {
     // The Linux console doesn't parse OSC and may print part of the query.
     if std::env::var("TERM").is_ok_and(|t| t == "dumb" || t == "linux") {
         return None;
@@ -31,7 +31,7 @@ pub fn detect(budget: Duration) -> Option<bool> {
         // Raw, so the reply isn't echoed and arrives without a newline.
         terminal::enable_raw_mode().ok()?;
     }
-    let dark = ask(budget);
+    let dark = ask();
     if !was_raw {
         let _ = terminal::disable_raw_mode();
     }
@@ -39,7 +39,7 @@ pub fn detect(budget: Duration) -> Option<bool> {
     dark
 }
 
-fn ask(budget: Duration) -> Option<bool> {
+fn ask() -> Option<bool> {
     let mut out = io::stdout();
     out.write_all(QUERY).ok()?;
     out.flush().ok()?;
@@ -48,7 +48,7 @@ fn ask(budget: Duration) -> Option<bool> {
     // Keys typed meanwhile are read and dropped with the replies: they
     // can't be told apart, and startup is short.
     while let Some(chunk) = read_some(start + CAP) {
-        if reply.feed(&chunk, start.elapsed() <= budget) {
+        if reply.feed(&chunk) {
             break;
         }
     }
@@ -72,17 +72,16 @@ fn scan(buf: &[u8]) -> ScanState {
 #[derive(Default)]
 struct Reply {
     buf: Vec<u8>,
-    /// Set only by an OSC 11 reply complete within the budget.
+    /// From the first complete OSC 11 reply.
     dark: Option<bool>,
 }
 
 impl Reply {
-    /// Adds a chunk read `in_time` (within the OSC 11 budget, or not);
-    /// true once the DA1 reply is in, when reading stops.
-    fn feed(&mut self, chunk: &[u8], in_time: bool) -> bool {
+    /// Adds a chunk; true once the DA1 reply is in, when reading stops.
+    fn feed(&mut self, chunk: &[u8]) -> bool {
         self.buf.extend_from_slice(chunk);
         let state = scan(&self.buf);
-        if in_time && self.dark.is_none() {
+        if self.dark.is_none() {
             self.dark = state.dark;
         }
         state.da1
@@ -200,12 +199,11 @@ mod tests {
         }
     }
 
-    /// Feeds `chunks`, each marked with whether it came within the OSC 11
-    /// budget; what was decided, and how many chunks were read.
-    fn feed(chunks: &[(&[u8], bool)]) -> (Option<bool>, bool, usize) {
+    /// Feeds `chunks`: what was decided, and how many chunks were read.
+    fn feed(chunks: &[&[u8]]) -> (Option<bool>, bool, usize) {
         let mut reply = Reply::default();
-        for (i, (chunk, in_time)) in chunks.iter().enumerate() {
-            if reply.feed(chunk, *in_time) {
+        for (i, chunk) in chunks.iter().enumerate() {
+            if reply.feed(chunk) {
                 return (reply.dark, true, i + 1);
             }
         }
@@ -223,36 +221,32 @@ mod tests {
 
     #[test]
     fn osc11_then_da1_ends_at_da1() {
-        let (dark, done, read) = feed(&[(b"\x1b]11;rgb:0/0/0\x07\x1b[?62;22c", true), (b"never read", true)]);
+        let (dark, done, read) = feed(&[b"\x1b]11;rgb:0/0/0\x07\x1b[?62;22c", b"never read"]);
         assert_eq!((dark, done, read), (Some(true), true, 1));
     }
 
     #[test]
     fn da1_alone_ends_at_once() {
-        assert_eq!(feed(&[(b"\x1b[?62;22c", true), (b"x", true)]), (None, true, 1));
+        assert_eq!(feed(&[b"\x1b[?62;22c", b"x"]), (None, true, 1));
     }
 
     #[test]
     fn replies_split_across_chunks() {
-        let chunks: &[(&[u8], bool)] =
-            &[(b"\x1b]11;rgb:ff", true), (b"ff/ffff/ffff\x1b", true), (b"\\\x1b[?6", true), (b"2;22c", true)];
+        let chunks: &[&[u8]] = &[b"\x1b]11;rgb:ff", b"ff/ffff/ffff\x1b", b"\\\x1b[?6", b"2;22c"];
         assert_eq!(feed(chunks), (Some(false), true, 4));
     }
 
     #[test]
-    fn a_late_osc11_is_drained_but_not_used() {
-        // Past the budget: the reply is read (so nothing reaches the shell
-        // or the key reader), but doesn't count, and the wait goes on to DA1.
-        let chunks: &[(&[u8], bool)] = &[(b"\x1b]11;rgb:ffff/ffff/ffff\x07", false), (b"\x1b[?62;22c", false)];
-        assert_eq!(feed(chunks), (None, true, 2));
-        // In time, then DA1 late: still used.
-        let chunks: &[(&[u8], bool)] = &[(b"\x1b]11;rgb:ffff/ffff/ffff\x07", true), (b"\x1b[?62;22c", false)];
+    fn a_late_osc11_is_still_used() {
+        // However slow (over SSH), an answer before DA1 counts: we read
+        // until DA1 anyway.
+        let chunks: &[&[u8]] = &[b"\x1b]11;rgb:ffff/ffff/ffff\x07", b"\x1b[?62;22c"];
         assert_eq!(feed(chunks), (Some(false), true, 2));
     }
 
     #[test]
     fn no_da1_keeps_waiting() {
-        assert_eq!(feed(&[(b"\x1b]11;rgb:0/0/0\x07", true), (b"j", true)]), (Some(true), false, 2));
+        assert_eq!(feed(&[b"\x1b]11;rgb:0/0/0\x07", b"j"]), (Some(true), false, 2));
     }
 
     #[test]
