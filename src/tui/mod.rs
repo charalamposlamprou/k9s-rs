@@ -7,6 +7,7 @@
 //! Editing and shells take the terminal over: the loop stops reading input,
 //! leaves the TUI, runs them, and comes back with a full redraw.
 
+pub mod background;
 mod clipboard;
 mod forward;
 mod logstream;
@@ -14,6 +15,7 @@ mod suspend;
 
 use std::collections::{BTreeMap, HashMap};
 use std::io;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -34,6 +36,7 @@ use crate::app::overlay::ForwardChoice;
 use crate::app::views::ObjectRef;
 use crate::app::{App, AppEvent, Effect, TextKind, ViewId};
 use crate::cluster::{Cluster, ClusterError, cache};
+use crate::config::Settings;
 use crate::explain_gather::gather;
 use crate::model::age;
 use crate::model::columns::ColumnSet;
@@ -43,6 +46,7 @@ use crate::model::ports::{ForwardInfo, ForwardState, pod_ports, resolve_service,
 use crate::model::registry::ResourceKind;
 use crate::model::rollout::{RollbackTarget, job_from_cronjob, rollback_target};
 use crate::render;
+use crate::state::{Remembered, State, save_state};
 use crate::{feed, ui};
 use k8s_openapi::api::core::v1::{Pod, Service};
 use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
@@ -53,8 +57,17 @@ const VERSION_RETRY: Duration = Duration::from_secs(5);
 /// Bound one-shot requests, so a hung API server can't leave a view loading.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// Connects to a kubeconfig context, for `:ctx`.
-pub type Connector = Arc<dyn Fn(String) -> BoxFuture<'static, anyhow::Result<Arc<dyn Cluster>>> + Send + Sync>;
+/// Connects to a kubeconfig context, for `:ctx`, and says what the config
+/// sets for it (the cluster already enforces its read-only mode).
+pub type Connector =
+    Arc<dyn Fn(String) -> BoxFuture<'static, anyhow::Result<(Arc<dyn Cluster>, Settings)>> + Send + Sync>;
+
+/// The remembered namespaces, and the file they're saved to.
+pub struct Memory {
+    /// `None`: remembered for this run only.
+    pub path: Option<PathBuf>,
+    pub state: State,
+}
 /// Don't hold a CRD's table back for long waiting on its columns.
 const CRD_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -99,7 +112,16 @@ impl Drop for TuiGuard {
     }
 }
 
-pub fn run(rt: &Runtime, cluster: Arc<dyn Cluster>, connector: Connector, app: App) -> Result<()> {
+/// `dark_background` is what [`background::detect`] found (dark if it
+/// found nothing), for the `auto` skin on every `:ctx`.
+pub fn run(
+    rt: &Runtime,
+    cluster: Arc<dyn Cluster>,
+    connector: Connector,
+    app: App,
+    memory: Memory,
+    dark_background: bool,
+) -> Result<()> {
     // Restore the terminal before the panic message prints, or it lands in
     // the alternate screen in raw mode and the shell is left unusable.
     let prev = std::panic::take_hook();
@@ -111,21 +133,31 @@ pub fn run(rt: &Runtime, cluster: Arc<dyn Cluster>, connector: Connector, app: A
     enter_tui()?;
     let _guard = TuiGuard;
     let mut term = Terminal::new(CrosstermBackend::new(io::stdout()))?;
-    rt.block_on(event_loop(&mut term, cluster, connector, app))
+    rt.block_on(event_loop(&mut term, cluster, connector, app, memory, dark_background))
 }
 
-async fn event_loop(term: &mut Term, cluster: Arc<dyn Cluster>, connector: Connector, mut app: App) -> Result<()> {
+async fn event_loop(
+    term: &mut Term,
+    cluster: Arc<dyn Cluster>,
+    connector: Connector,
+    mut app: App,
+    memory: Memory,
+    dark_background: bool,
+) -> Result<()> {
     let (tx, mut rx) = mpsc::unbounded_channel();
     let mut input = Some(InputThread::start(tx.clone()));
     let ticker = spawn_ticker(tx.clone());
     let mut exec = Executor {
         cluster,
         connector,
-        switched: Arc::default(),
+        switch_gen: 0,
+        takeovers: Vec::new(),
         tx: tx.clone(),
         tasks: HashMap::new(),
         version: None,
         forwards: Forwards::default(),
+        saver: Saver::new(memory),
+        dark_background,
     };
     // Test hook for the terminal-restore check in scripts/: panic once the
     // first frame is on screen.
@@ -146,11 +178,11 @@ async fn event_loop(term: &mut Term, cluster: Arc<dyn Cluster>, connector: Conne
             }
         }
         let Some(event) = rx.recv().await else { break };
-        let mut takeovers = exec.handle(&mut app, event);
+        exec.handle(&mut app, event);
         while let Ok(event) = rx.try_recv() {
-            takeovers.extend(exec.handle(&mut app, event));
+            exec.handle(&mut app, event);
         }
-        for effect in takeovers {
+        for effect in std::mem::take(&mut exec.takeovers) {
             // Stop reading keys first, so none meant for the editor or the
             // shell is taken by the TUI.
             if let Some(i) = input.take() {
@@ -171,7 +203,8 @@ async fn event_loop(term: &mut Term, cluster: Arc<dyn Cluster>, connector: Conne
                 return Err(e.into());
             }
             input = Some(InputThread::start(tx.clone()));
-            for effect in exec.handle(&mut app, AppEvent::Resumed(res)) {
+            exec.handle(&mut app, AppEvent::Resumed(res));
+            for effect in std::mem::take(&mut exec.takeovers) {
                 tracing::warn!("ignoring {effect:?} on resume");
             }
         }
@@ -184,6 +217,8 @@ async fn event_loop(term: &mut Term, cluster: Arc<dyn Cluster>, connector: Conne
     }
     ticker.abort();
     exec.stop_all();
+    // The last namespace change should make it to disk.
+    exec.saver.flush().await;
     res
 }
 
@@ -294,14 +329,68 @@ async fn crd_columns(
 struct Executor {
     cluster: Arc<dyn Cluster>,
     connector: Connector,
-    /// A cluster connected for `:ctx`, adopted when the app hears of it.
-    switched: Arc<Mutex<Option<Arc<dyn Cluster>>>>,
+    /// The number of the newest `:ctx`: only its answer is adopted.
+    switch_gen: u64,
+    /// The edits and shells asked for in this batch of events, for the
+    /// loop to run once the batch is in. A new cluster drops them: they
+    /// were asked for (and guarded) on the old one.
+    takeovers: Vec<Effect>,
     tx: UnboundedSender<AppEvent>,
     /// What runs for each view: a watch or a log stream.
     tasks: HashMap<ViewId, JoinHandle<()>>,
     /// The server version fetch of the current cluster.
     version: Option<JoinHandle<()>>,
     forwards: Forwards,
+    saver: Saver,
+    /// What the terminal said its background is, for the `auto` skin.
+    dark_background: bool,
+}
+
+/// Saves the remembered namespaces off the loop, newest last.
+struct Saver {
+    memory: Memory,
+    /// Bumped per save; the number of the newest state on disk is shared
+    /// with the writers, so a slow older write can't land over it.
+    seq: u64,
+    written: Arc<Mutex<u64>>,
+    last: Option<JoinHandle<()>>,
+}
+
+impl Saver {
+    fn new(memory: Memory) -> Self {
+        Self { memory, seq: 0, written: Arc::default(), last: None }
+    }
+
+    fn remembered(&self, context: &str) -> Remembered {
+        self.memory.state.contexts.get(context).cloned().unwrap_or_default()
+    }
+
+    /// Records the context's namespaces and writes the state. A failure is
+    /// only logged: the app works without it.
+    fn save(&mut self, context: String, remembered: Remembered) {
+        self.memory.state.contexts.insert(context, remembered);
+        self.seq += 1;
+        let (seq, written) = (self.seq, self.written.clone());
+        let Some(path) = self.memory.path.clone() else { return };
+        let state = self.memory.state.clone();
+        self.last = Some(tokio::task::spawn_blocking(move || {
+            let mut newest = written.lock().expect("not poisoned");
+            if *newest > seq {
+                return;
+            }
+            if let Err(e) = save_state(&path, &state) {
+                tracing::warn!("saving namespaces: {e}");
+            }
+            *newest = seq;
+        }));
+    }
+
+    /// Waits for the last write.
+    async fn flush(&mut self) {
+        if let Some(h) = self.last.take() {
+            let _ = h.await;
+        }
+    }
 }
 
 /// The port-forwards of the current cluster.
@@ -397,31 +486,54 @@ impl Forwards {
 
 impl Executor {
     /// Updates the app and runs its effects, except the ones that take the
-    /// terminal over, which are returned for the loop to run.
-    fn handle(&mut self, app: &mut App, event: AppEvent) -> Vec<Effect> {
-        if matches!(event, AppEvent::ContextSwitched { .. }) {
-            self.stop_all();
-            if let Some(cluster) = self.switched.lock().expect("not poisoned").take() {
-                self.cluster = cluster;
-            }
-        }
+    /// terminal over, which are kept in `takeovers` for the loop to run.
+    fn handle(&mut self, app: &mut App, event: AppEvent) {
+        let event = match event {
+            AppEvent::Connected(connected) => match self.adopt(*connected) {
+                Some(event) => event,
+                None => return,
+            },
+            event => event,
+        };
         if let AppEvent::CopyFallback(text) = &event {
             // On the loop thread, between frames.
             let _ = self.tx.send(AppEvent::Done(match clipboard::write_osc52(text) {
                 Ok(()) => Ok(format!("sent {text} to the terminal clipboard")),
                 Err(e) => Err(format!("copy failed: {e}: {text}")),
             }));
-            return Vec::new();
+            return;
         }
-        let mut takeovers = Vec::new();
         for effect in app.update(event) {
             if effect.takes_terminal() {
-                takeovers.push(effect);
+                self.takeovers.push(effect);
             } else {
                 self.run(effect);
             }
         }
-        takeovers
+    }
+
+    /// A `:ctx` answer. One superseded by a newer `:ctx` is dropped, cluster
+    /// and all; the newest one's cluster is installed here, in the same step
+    /// as the app hears of it, so the two can't disagree.
+    fn adopt(&mut self, connected: crate::app::Connected) -> Option<AppEvent> {
+        let crate::app::Connected { generation, result, remembered } = connected;
+        if generation != self.switch_gen {
+            tracing::info!(generation, newest = self.switch_gen, "dropping a superseded context switch");
+            return None;
+        }
+        Some(match result {
+            Ok((cluster, settings)) => {
+                self.stop_all();
+                if !self.takeovers.is_empty() {
+                    let dropped = std::mem::take(&mut self.takeovers);
+                    tracing::warn!(?dropped, "dropping an edit or shell asked for on the previous context");
+                }
+                let (info, contexts) = (cluster.info().clone(), cluster.contexts());
+                self.cluster = cluster;
+                AppEvent::ContextSwitched { info, contexts, settings: Box::new(settings), remembered }
+            }
+            Err(e) => AppEvent::ContextFailed(e),
+        })
     }
 
     fn run(&mut self, effect: Effect) {
@@ -626,19 +738,18 @@ impl Executor {
                 }
             },
             Effect::Edit(_) | Effect::Shell(_) => unreachable!("run by the event loop"),
+            Effect::SaveNamespaces { context, favorites, namespace } => {
+                self.saver.save(context, Remembered { favorites, namespace: Some(namespace) });
+            }
+            Effect::SetSkin(skin) => ui::theme::set(ui::theme::Palette::for_skin(skin, self.dark_background)),
             Effect::SwitchContext(name) => {
-                let (connector, switched) = (self.connector.clone(), self.switched.clone());
+                self.switch_gen += 1;
+                let (connector, generation) = (self.connector.clone(), self.switch_gen);
+                let remembered = self.saver.remembered(&name);
                 tokio::spawn(async move {
-                    match connector(name.clone()).await {
-                        Ok(cluster) => {
-                            let (info, contexts) = (cluster.info().clone(), cluster.contexts());
-                            *switched.lock().expect("not poisoned") = Some(cluster);
-                            let _ = tx.send(AppEvent::ContextSwitched { info, contexts });
-                        }
-                        Err(e) => {
-                            let _ = tx.send(AppEvent::ContextFailed(format!("{e:#}")));
-                        }
-                    }
+                    let result = connector(name).await.map_err(|e| format!("{e:#}"));
+                    let connected = crate::app::Connected { generation, result, remembered };
+                    let _ = tx.send(AppEvent::Connected(Box::new(connected)));
                 });
             }
         }
@@ -1163,14 +1274,19 @@ mod tests {
     fn executor(cluster: Arc<FakeCluster>) -> (Executor, mpsc::UnboundedReceiver<AppEvent>) {
         let (tx, rx) = mpsc::unbounded_channel();
         let connector: Connector = Arc::new(|_| Box::pin(async { Err(anyhow::anyhow!("no")) }));
+        let memory =
+            Memory { path: Some(std::env::temp_dir().join("k9s-rs-unused-state.toml")), state: State::default() };
         let exec = Executor {
             cluster,
             connector,
-            switched: Arc::default(),
+            switch_gen: 0,
+            takeovers: Vec::new(),
             tx,
             tasks: HashMap::new(),
             version: None,
             forwards: Forwards::default(),
+            saver: Saver::new(memory),
+            dark_background: true,
         };
         (exec, rx)
     }
@@ -1395,5 +1511,134 @@ mod tests {
         assert_eq!(start.elapsed(), Duration::from_secs(5));
         handle.await.unwrap();
         assert!(rx.recv().await.is_none(), "stops after Ok");
+    }
+
+    fn temp_state(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("k9s-rs-exec-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        d.join("state.toml")
+    }
+
+    fn save(context: &str, favorites: &[&str], namespace: &str) -> Effect {
+        Effect::SaveNamespaces {
+            context: context.into(),
+            favorites: favorites.iter().map(|s| s.to_string()).collect(),
+            namespace: namespace.into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn namespace_saves_reach_the_state_file_newest_last() {
+        let path = temp_state("save");
+        let (mut exec, _rx) = executor(Arc::new(FakeCluster::new()));
+        exec.saver = Saver::new(Memory { path: Some(path.clone()), state: State::default() });
+        exec.run(save("kind-dev", &["shop"], "shop"));
+        exec.run(save("prod", &["payments"], "payments"));
+        exec.run(save("kind-dev", &["shop", "infra"], "infra"));
+        exec.saver.flush().await;
+        let state = crate::state::load_state(&path);
+        assert_eq!(state.contexts.len(), 2);
+        assert_eq!(
+            state.contexts["kind-dev"],
+            Remembered { favorites: vec!["shop".into(), "infra".into()], namespace: Some("infra".into()) }
+        );
+        assert_eq!(exec.saver.remembered("prod").namespace.as_deref(), Some("payments"));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn an_unwritable_state_file_is_only_logged() {
+        let path = temp_state("unwritable");
+        let dir = path.parent().unwrap().to_owned();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("file"), "").unwrap();
+        let (mut exec, _rx) = executor(Arc::new(FakeCluster::new()));
+        exec.saver = Saver::new(Memory { path: Some(dir.join("file").join("state.toml")), state: State::default() });
+        exec.run(save("kind-dev", &["shop"], "shop"));
+        exec.saver.flush().await;
+        // Still remembered for this run.
+        assert_eq!(exec.saver.remembered("kind-dev").namespace.as_deref(), Some("shop"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_context_switch_carries_its_settings_and_remembered_namespaces() {
+        let (mut exec, mut rx) = executor(Arc::new(FakeCluster::new()));
+        exec.connector = Arc::new(|context| {
+            Box::pin(async move {
+                let settings = Settings { readonly: context == "prod", ..Settings::default() };
+                Ok((Arc::new(FakeCluster::new()) as Arc<dyn Cluster>, settings))
+            })
+        });
+        let mut state = State::default();
+        state.contexts.insert("prod".into(), Remembered { favorites: vec!["payments".into()], namespace: None });
+        exec.saver = Saver::new(Memory { path: Some(temp_state("switch")), state });
+        exec.run(Effect::SwitchContext("prod".into()));
+        match rx.recv().await {
+            Some(AppEvent::Connected(c)) => {
+                let (generation, Ok((_, settings)), remembered) = (c.generation, c.result, c.remembered) else {
+                    panic!("not connected")
+                };
+                assert_eq!(generation, 1);
+                assert!(settings.readonly);
+                assert_eq!(remembered.favorites, vec!["payments".to_string()]);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_the_newest_context_switch_is_adopted() {
+        let (mut exec, mut rx) = executor(Arc::new(FakeCluster::new()));
+        // `a` is slow: it is asked for first and answers last.
+        exec.connector = Arc::new(|context| {
+            Box::pin(async move {
+                if context == "a" {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+                let mut cluster = FakeCluster::new();
+                cluster.info.context = context.clone();
+                let settings = Settings { readonly: context == "a", ..Settings::default() };
+                Ok((Arc::new(cluster) as Arc<dyn Cluster>, settings))
+            })
+        });
+        let start = crate::app::StartView::default();
+        let mut app = App::connected(FakeCluster::info(), Settings::default(), Remembered::default(), start);
+        exec.run(Effect::SwitchContext("a".into()));
+        exec.run(Effect::SwitchContext("b".into()));
+        // Everything that comes back in the next few seconds, a's late
+        // answer included.
+        let _ = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(event) = rx.recv().await {
+                exec.handle(&mut app, event);
+            }
+        })
+        .await;
+        assert_eq!(app.info.context, "b");
+        assert!(!app.settings.readonly);
+        assert_eq!(exec.cluster.info().context, "b");
+    }
+
+    #[tokio::test]
+    async fn an_edit_or_shell_from_before_a_switch_is_dropped_with_the_old_cluster() {
+        let (mut exec, mut rx) = executor(Arc::new(FakeCluster::new()));
+        exec.connector = Arc::new(|context| {
+            Box::pin(async move {
+                let mut cluster = FakeCluster::new();
+                cluster.info.context = context;
+                Ok((Arc::new(cluster) as Arc<dyn Cluster>, Settings::default()))
+            })
+        });
+        let start = crate::app::StartView::default();
+        let mut app = App::connected(FakeCluster::info(), Settings::default(), Remembered::default(), start);
+        let kind = crate::model::registry::Registry::builtin().lookup("deploy").unwrap().clone();
+        let target = ObjectRef { kind, namespace: Some("shop".into()), name: "web".into() };
+        exec.run(Effect::SwitchContext("prod".into()));
+        let connected = rx.recv().await.unwrap();
+        // `e` on dev's table lands in the same batch as prod's answer.
+        exec.takeovers.push(Effect::Edit(Box::new(target)));
+        exec.handle(&mut app, connected);
+        assert_eq!(exec.cluster.info().context, "prod");
+        assert!(exec.takeovers.is_empty(), "{:?}", exec.takeovers);
     }
 }

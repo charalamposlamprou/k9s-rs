@@ -83,7 +83,7 @@ impl Prompt {
     /// known name: `:dep⏎` opens deployments.
     pub fn resolved(&self, registry: &Registry) -> String {
         let first = self.input.split_whitespace().next().unwrap_or_default();
-        let known = registry.lookup(first).is_some() || KEYWORDS.contains(&first);
+        let known = registry.lookup(first).is_some() || registry.is_alias(first) || KEYWORDS.contains(&first);
         if known || self.input.contains(' ') { self.input.clone() } else { format!("{}{}", self.input, self.ghost()) }
     }
 

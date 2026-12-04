@@ -371,6 +371,43 @@ fn confirm_dialog_starts_on_cancel() {
 }
 
 #[test]
+fn a_type_name_guardrail_asks_for_the_name_in_the_dialog() {
+    use crate::config::{GuardRule, Guardrail};
+    let mut app = app("shop", false);
+    app.settings.guardrails = vec![Guardrail {
+        contexts: Vec::new(),
+        namespaces: Vec::new(),
+        resources: Vec::new(),
+        actions: Vec::new(),
+        rule: GuardRule::TypeName,
+        reason: None,
+    }];
+    pods(&mut app, &[("shop", "web-1", 45)]);
+    app.update(AppEvent::Input(Event::Key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL))));
+    keys(&mut app, "web");
+    insta::assert_snapshot!(render_at(&mut app, 100, 14));
+}
+
+#[test]
+fn a_long_name_to_type_wraps_inside_the_dialog() {
+    use crate::config::{GuardRule, Guardrail};
+    let mut app = app("shop", false);
+    app.settings.guardrails = vec![Guardrail {
+        contexts: Vec::new(),
+        namespaces: Vec::new(),
+        resources: Vec::new(),
+        actions: Vec::new(),
+        rule: GuardRule::TypeName,
+        reason: None,
+    }];
+    let name = format!("web-{}", "x".repeat(90));
+    pods(&mut app, &[("shop", &name, 45)]);
+    app.update(AppEvent::Input(Event::Key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL))));
+    keys(&mut app, &name[..80]);
+    insta::assert_snapshot!(render_at(&mut app, 100, 20));
+}
+
+#[test]
 fn help_lists_the_views_keys() {
     let mut app = app("shop", false);
     keys(&mut app, "?");
@@ -647,7 +684,7 @@ fn help_describes_the_command_arguments_and_the_dash_key() {
     let app = app("default", false);
     let help = help_for(&app);
     let colon = help.iter().find(|(k, _)| *k == ":").expect(":").1;
-    for word in ["/filter", "label selector", "ns", "all"] {
+    for word in ["/filter", "label selector", "ns", "all", ":ctx", ":skin"] {
         assert!(colon.contains(word), "{word}: {colon}");
     }
     assert_eq!(help.iter().find(|(k, _)| *k == "-").expect("-").1, "the view you were on before");
@@ -759,4 +796,61 @@ fn the_local_port_input_shows_why_it_was_refused() {
     }));
     let screen = render(&mut app);
     assert!(screen.contains("local port: 8080") && screen.contains("address already in use"), "{screen}");
+}
+
+#[test]
+fn a_read_only_context_flags_the_header_and_drops_write_keys_until_left() {
+    let switch = |app: &mut App, context: &str, readonly: bool| {
+        let info = crate::cluster::ClusterInfo { context: context.into(), ..FakeCluster::info() };
+        let settings = Box::new(crate::config::Settings { readonly, ..Default::default() });
+        app.update(AppEvent::ContextSwitched { info, contexts: Vec::new(), settings, remembered: Default::default() });
+        app.server_version = ServerVersion::Known("v1.35.0".into());
+        app.flash = None;
+    };
+    let mut app = app_rw();
+    switch(&mut app, "prod", true);
+    let screen = render_at(&mut app, 160, 6);
+    insta::assert_snapshot!(screen);
+    assert!(!screen.lines().last().unwrap().contains("delete"));
+    switch(&mut app, "kind-dev", false);
+    let screen = render_at(&mut app, 160, 6);
+    assert!(!screen.contains("READONLY"), "{screen}");
+    assert!(screen.lines().last().unwrap().contains("<^d> delete"), "{screen}");
+}
+
+#[test]
+fn the_light_palette_colors_the_screen() {
+    let mut app = app("shop", false);
+    pods(&mut app, &[("shop", "api-1", 45), ("shop", "web-crash", 60)]);
+    let light = theme::Palette::light();
+    let buf = theme::with(light, || {
+        let mut term = Terminal::new(TestBackend::new(100, 10)).unwrap();
+        term.draw(|f| draw(f, &mut app)).unwrap();
+        term.backend().buffer().clone()
+    });
+    let find = |name: &str| {
+        (0..buf.area.height)
+            .flat_map(|y| (0..buf.area.width).map(move |x| (x, y)))
+            .find(|&(x, y)| (0..name.len() as u16).all(|i| buf[(x + i, y)].symbol() == &name[i as usize..=i as usize]))
+            .expect(name)
+    };
+    // The selected row is on the accent; a failing one is in the error color.
+    let (x, y) = find("api-1");
+    assert_eq!((buf[(x, y)].fg, buf[(x, y)].bg), (light.on_accent, light.accent));
+    let (x, y) = find("web-crash");
+    assert_eq!(buf[(x, y)].fg, light.error);
+    assert_ne!(light.accent, theme::Palette::dark().accent);
+    // The override is this thread's, and over once `with` returns.
+    assert_eq!(theme::current(), theme::Palette::dark());
+}
+
+#[test]
+fn high_contrast_is_bold_where_it_matters() {
+    let hc = theme::Palette::high_contrast();
+    theme::with(hc, || {
+        assert!(theme::selected().add_modifier.contains(ratatui::style::Modifier::BOLD));
+        assert!(theme::error().add_modifier.contains(ratatui::style::Modifier::BOLD));
+        assert_eq!(theme::error().fg, Some(hc.error));
+    });
+    assert!(!theme::selected().add_modifier.contains(ratatui::style::Modifier::BOLD));
 }

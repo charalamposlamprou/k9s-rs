@@ -39,6 +39,14 @@ pub enum Pending {
     },
     Scale(ObjectRef, i32),
     Restart(ObjectRef),
+    /// Edit and shell ask only when a guardrail says so.
+    Edit(ObjectRef),
+    /// A shell in `pod`: the one container, else a pick of `containers`.
+    Shell {
+        namespace: String,
+        pod: String,
+        containers: Vec<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,6 +57,11 @@ pub struct Confirm {
     pub yes: String,
     /// Starts on Cancel, so a stray Enter does nothing.
     pub focus_yes: bool,
+    /// What a guardrail wants typed before the action goes ahead: the
+    /// object's name, or how many objects there are.
+    pub typed: Option<String>,
+    /// What has been typed so far.
+    pub input: String,
     pub action: Pending,
 }
 

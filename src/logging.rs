@@ -13,12 +13,11 @@ pub struct LogGuard {
     _guard: WorkerGuard,
 }
 
-/// `$XDG_STATE_HOME/k9s-rs/k9s-rs.log`, falling back to `~/.local/state`.
+/// `$XDG_STATE_HOME/k9s-rs/k9s-rs.log`, falling back to `~/.local/state`
+/// (the state file's directory), then to the temp directory: unlike the
+/// state, the log must go somewhere.
 pub fn default_log_path() -> PathBuf {
-    let state = std::env::var_os("XDG_STATE_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))
+    let state = crate::config::base_dir(std::env::var_os("XDG_STATE_HOME"), std::env::var_os("HOME"), ".local/state")
         .unwrap_or_else(std::env::temp_dir);
     state.join("k9s-rs").join("k9s-rs.log")
 }

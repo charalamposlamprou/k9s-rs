@@ -431,7 +431,12 @@ fn context_switched_starts_over() {
     type_str(&mut app, ":deploy shop\n");
     let old = top_table(&app).id;
     let other = ClusterInfo { context: "kind-other".into(), namespace: "infra".into(), ..FakeCluster::info() };
-    let effects = app.update(AppEvent::ContextSwitched { info: other, contexts: Vec::new() });
+    let effects = app.update(AppEvent::ContextSwitched {
+        info: other,
+        contexts: Vec::new(),
+        settings: Box::default(),
+        remembered: Remembered::default(),
+    });
     assert!(matches!(effects[0], Effect::Unwatch(id) if id == old));
     assert!(effects.iter().any(|e| matches!(e, Effect::FetchServerVersion)));
     assert!(effects.iter().any(|e| matches!(e, Effect::Watch { kind, params, .. }
@@ -724,7 +729,12 @@ fn picker_start_then_switch() {
     let effects = app.update(key(KeyCode::Enter));
     assert!(matches!(&effects[..], [Effect::SwitchContext(n)] if n == "kind-other"), "{effects:?}");
     let other = ClusterInfo { context: "kind-other".into(), namespace: "infra".into(), ..FakeCluster::info() };
-    let effects = app.update(AppEvent::ContextSwitched { info: other, contexts: FakeCluster::new().contexts_list() });
+    let effects = app.update(AppEvent::ContextSwitched {
+        info: other,
+        contexts: FakeCluster::new().contexts_list(),
+        settings: Box::default(),
+        remembered: Remembered::default(),
+    });
     assert!(effects.iter().any(|e| matches!(e, Effect::FetchServerVersion)));
     assert!(effects.iter().any(|e| matches!(e, Effect::Watch { kind, .. } if kind.plural == "pods")));
     assert_eq!(app.info.context, "kind-other");
@@ -814,10 +824,20 @@ fn picker_start_applies_the_start_view_to_the_first_context_only() {
         StartView { resource: Some("deploy".into()), namespace: Some("shop".into()), all_namespaces: false };
     app.start();
     let info = |ns: &str| ClusterInfo { context: "kind-other".into(), namespace: ns.into(), ..FakeCluster::info() };
-    app.update(AppEvent::ContextSwitched { info: info("infra"), contexts: Vec::new() });
+    app.update(AppEvent::ContextSwitched {
+        info: info("infra"),
+        contexts: Vec::new(),
+        settings: Box::default(),
+        remembered: Remembered::default(),
+    });
     assert_eq!(top_table(&app).title(), "deployments(shop)");
     // A later :ctx switch opens pods in the new context's namespace.
-    app.update(AppEvent::ContextSwitched { info: info("infra"), contexts: Vec::new() });
+    app.update(AppEvent::ContextSwitched {
+        info: info("infra"),
+        contexts: Vec::new(),
+        settings: Box::default(),
+        remembered: Remembered::default(),
+    });
     assert_eq!(top_table(&app).title(), "pods(infra)");
 }
 
@@ -827,7 +847,12 @@ fn picker_start_with_all_namespaces() {
     app.start_view = StartView { resource: None, namespace: None, all_namespaces: true };
     app.start();
     let other = ClusterInfo { context: "kind-other".into(), namespace: "infra".into(), ..FakeCluster::info() };
-    app.update(AppEvent::ContextSwitched { info: other, contexts: Vec::new() });
+    app.update(AppEvent::ContextSwitched {
+        info: other,
+        contexts: Vec::new(),
+        settings: Box::default(),
+        remembered: Remembered::default(),
+    });
     assert_eq!(top_table(&app).title(), "pods(all)");
 }
 
@@ -891,7 +916,12 @@ fn the_waiting_flash_goes_when_the_start_view_opens() {
 fn view_ids_stay_unique_across_a_context_switch() {
     let (mut app, _) = started(None, false);
     let old = top_table(&app).id;
-    app.update(AppEvent::ContextSwitched { info: FakeCluster::info(), contexts: Vec::new() });
+    app.update(AppEvent::ContextSwitched {
+        info: FakeCluster::info(),
+        contexts: Vec::new(),
+        settings: Box::default(),
+        remembered: Remembered::default(),
+    });
     let new = top_table(&app).id;
     assert!(new > old, "{new} vs {old}");
     // A stale event for the old view reaches nothing.
@@ -1263,8 +1293,9 @@ fn ctrl_u(app: &mut App) {
     app.update(AppEvent::Input(Event::Key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL))));
 }
 
+/// The last watch asked for (a namespace save may follow it).
 fn watch_params(effects: &[Effect]) -> &WatchParams {
-    match effects.last() {
+    match effects.iter().rfind(|e| !matches!(e, Effect::SaveNamespaces { .. })) {
         Some(Effect::Watch { params, .. }) => params,
         other => panic!("{other:?}"),
     }
@@ -1481,6 +1512,8 @@ fn history_toggle_does_nothing_without_a_previous_view() {
     assert!(a.flash.is_none());
     let mut a = three_commands();
     a.history_prev = None;
+    // `run` bypasses `update`: let the namespace save it owes go out first.
+    a.update(AppEvent::Tick);
     assert!(a.update(key(KeyCode::Char('-'))).is_empty());
     assert_eq!(top_table(&a).title(), "configmaps(shop)");
 }
@@ -1886,7 +1919,12 @@ fn a_plan_that_arrives_after_a_context_switch_opens_no_dialog() {
     let mut app = nodes_app("Ready");
     let old = FakeCluster::info().context;
     let other = ClusterInfo { context: "prod".into(), ..FakeCluster::info() };
-    app.update(AppEvent::ContextSwitched { info: other, contexts: Vec::new() });
+    app.update(AppEvent::ContextSwitched {
+        info: other,
+        contexts: Vec::new(),
+        settings: Box::default(),
+        remembered: Remembered::default(),
+    });
     app.update(AppEvent::DrainPlanned {
         context: old.clone(),
         node: "n1".into(),
@@ -2416,4 +2454,581 @@ fn shift_f_elsewhere_says_what_it_is_for() {
     let mut app = forward_app("deploy", "web", false);
     assert!(app.update(shift_f()).is_empty());
     assert!(app.flash.as_ref().unwrap().text.contains("pod or service"));
+}
+
+// ---- config and remembered namespaces --------------------------------------
+
+use crate::config::{Config, Settings};
+use crate::state::Remembered;
+
+fn settings(f: impl FnOnce(&mut Settings)) -> Settings {
+    let mut s = Settings::default();
+    f(&mut s);
+    s
+}
+
+fn remembered(favorites: &[&str], namespace: Option<&str>) -> Remembered {
+    Remembered { favorites: favorites.iter().map(|s| s.to_string()).collect(), namespace: namespace.map(Into::into) }
+}
+
+fn switched(context: &str, settings: Settings, remembered: Remembered) -> AppEvent {
+    let info = ClusterInfo { context: context.into(), namespace: "kubens".into(), ..FakeCluster::info() };
+    AppEvent::ContextSwitched { info, contexts: Vec::new(), settings: Box::new(settings), remembered }
+}
+
+fn aliased() -> App {
+    let s =
+        settings(|s| s.aliases = vec![("web".into(), "pods shop app=web".into()), ("dp".into(), "deployments".into())]);
+    let mut app = App::connected(FakeCluster::info(), s, Remembered::default(), StartView::default());
+    app.start();
+    app
+}
+
+#[test]
+fn aliases_expand_to_their_command_line() {
+    let mut app = aliased();
+    type_str(&mut app, ":dp\n");
+    assert_eq!(top_table(&app).title(), "deployments(default)");
+    type_str(&mut app, ":web\n");
+    let t = top_table(&app);
+    assert_eq!((t.kind.plural.as_str(), t.namespace.as_deref()), ("pods", Some("shop")));
+    assert_eq!(t.label_filter.as_deref(), Some("app=web"));
+    // Arguments typed after the alias are appended.
+    type_str(&mut app, ":web /x\n");
+    let t = top_table(&app);
+    assert_eq!(t.label_filter.as_deref(), Some("app=web"));
+    assert_eq!(t.model.filter().map(|f| f.raw.as_str()), Some("x"));
+    // A second namespace is the parser's usual error.
+    type_str(&mut app, ":web infra\n");
+    assert!(app.flash.as_ref().unwrap().text.contains("two namespaces"), "{:?}", app.flash);
+}
+
+#[test]
+fn aliases_complete_and_survive_discovery() {
+    let mut app = aliased();
+    type_str(&mut app, ":we\t");
+    assert_eq!(app.prompt.as_ref().unwrap().input, "web");
+    app.update(key(KeyCode::Esc));
+    app.update(AppEvent::Discovered { kinds: Registry::builtin().kinds().to_vec(), fresh: true });
+    type_str(&mut app, ":web\n");
+    assert_eq!(top_table(&app).label_filter.as_deref(), Some("app=web"));
+}
+
+#[test]
+fn an_alias_never_replaces_a_command_or_built_in_name() {
+    let s = settings(|s| s.aliases = vec![("q".into(), "pods".into()), ("po".into(), "services".into())]);
+    let mut app = App::connected(FakeCluster::info(), s, Remembered::default(), StartView::default());
+    app.start();
+    type_str(&mut app, ":po\n");
+    assert_eq!(top_table(&app).kind.plural, "pods");
+    type_str(&mut app, ":q\n");
+    assert!(app.should_quit());
+    let warnings = alias_warnings(&[("q".into(), "pods".into()), ("dp".into(), "deployments".into())]);
+    assert_eq!(warnings, vec!["alias \"q\" shadows a built-in name and is ignored".to_string()]);
+}
+
+#[test]
+fn the_default_view_and_namespace_open_at_start() {
+    let s = settings(|s| (s.default_view, s.default_namespace) = (Some("deploy".into()), Some("shop".into())));
+    let mut app = App::connected(FakeCluster::info(), s.clone(), Remembered::default(), StartView::default());
+    app.start();
+    assert_eq!(top_table(&app).title(), "deployments(shop)");
+    // The command line's resource wins.
+    let cli = StartView { resource: Some("svc".into()), ..StartView::default() };
+    let mut app = App::connected(FakeCluster::info(), s.clone(), Remembered::default(), cli);
+    app.start();
+    assert_eq!(top_table(&app).title(), "services(shop)");
+    // A default view discovery has to find waits for it, as a CLI one does.
+    let s = settings(|s| s.default_view = Some("ct".into()));
+    let mut app = App::connected(FakeCluster::info(), s, Remembered::default(), StartView::default());
+    app.start();
+    assert_eq!(app.waiting_for(), Some("ct"));
+}
+
+#[test]
+fn start_namespace_precedence() {
+    let ns = |cli: Option<&str>, config: Option<&str>, last: Option<&str>| {
+        let s = settings(|s| s.default_namespace = config.map(Into::into));
+        let start = StartView { namespace: cli.map(Into::into), ..StartView::default() };
+        let mut app = App::connected(FakeCluster::info(), s, remembered(&[], last), start);
+        app.start();
+        app.namespace.clone().unwrap()
+    };
+    assert_eq!(ns(None, None, None), "default", "the kubeconfig's");
+    assert_eq!(ns(None, None, Some("last")), "last");
+    assert_eq!(ns(None, Some("config"), Some("last")), "config");
+    assert_eq!(ns(Some("cli"), Some("config"), Some("last")), "cli");
+}
+
+#[test]
+fn remembered_favorites_load_per_context() {
+    let mut app = app();
+    app.update(switched("a", Settings::default(), remembered(&["shop", "payments"], Some("payments"))));
+    assert_eq!(app.favorites, vec!["shop", "payments"]);
+    assert_eq!(top_table(&app).title(), "pods(payments)");
+    app.update(switched("b", Settings::default(), Remembered::default()));
+    assert_eq!(app.favorites, vec!["kubens", "default", "kube-system"]);
+}
+
+fn saves(effects: &[Effect]) -> Vec<(String, Vec<String>, String)> {
+    effects
+        .iter()
+        .filter_map(|e| match e {
+            Effect::SaveNamespaces { context, favorites, namespace } => {
+                Some((context.clone(), favorites.clone(), namespace.clone()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_namespace_change_is_saved() {
+    let mut app =
+        App::connected(FakeCluster::info(), Settings::default(), remembered(&["shop"], None), StartView::default());
+    app.start();
+    // Nothing changed yet.
+    assert!(saves(&app.update(AppEvent::Tick)).is_empty());
+    let effects = type_str(&mut app, ":pods infra\n");
+    assert_eq!(
+        saves(&effects),
+        vec![("kind-dev".into(), vec!["shop".into(), "default".into(), "infra".into()], "infra".into())]
+    );
+    // All namespaces isn't remembered: the last real one stays.
+    assert!(saves(&type_str(&mut app, "0")).is_empty());
+    assert!(saves(&type_str(&mut app, ":deploy -A\n")).is_empty());
+    let effects = type_str(&mut app, ":pods\n1");
+    assert_eq!(
+        saves(&effects),
+        vec![("kind-dev".into(), vec!["shop".into(), "default".into(), "infra".into()], "shop".into())]
+    );
+    // The picker has no context to save for.
+    let mut picker = App::picker(FakeCluster::new().contexts_list(), false, None);
+    picker.start();
+    assert!(saves(&type_str(&mut picker, "j")).is_empty());
+}
+
+#[test]
+fn read_only_follows_the_context() {
+    let mut app = app();
+    assert!(!app.readonly);
+    app.update(switched("prod", settings(|s| s.readonly = true), Remembered::default()));
+    assert!(app.readonly);
+    set_rows(&mut app, pod_rows(1));
+    assert!(app.update(ctrl('d')).is_empty());
+    assert_eq!(app.flash.as_ref().unwrap().text, "read-only mode: changes are disabled");
+    // Back to a writable context: the write keys work again.
+    app.update(switched("kind-dev", Settings::default(), Remembered::default()));
+    assert!(!app.readonly);
+    set_rows(&mut app, pod_rows(1));
+    app.update(ctrl('d'));
+    assert!(matches!(app.overlay, Some(Overlay::Confirm(_))), "{:?}", app.overlay.is_some());
+}
+
+#[test]
+fn the_readonly_flag_wins_over_a_writable_context() {
+    let (config, _) =
+        crate::config::parse("readonly = false\n[[context]]\nmatch = \"kind-*\"\nreadonly = false\n").unwrap();
+    let mut app = App::new(FakeCluster::info(), "default".into(), true);
+    app.start();
+    app.update(switched("kind-dev", config.settings_for("kind-dev", true), Remembered::default()));
+    assert!(app.readonly);
+    assert!(!Config::default().settings_for("kind-dev", false).readonly);
+}
+
+#[test]
+fn the_first_context_picked_gets_its_settings() {
+    let mut app = App::picker(FakeCluster::new().contexts_list(), false, None);
+    app.start();
+    let s = settings(|s| (s.readonly, s.default_view) = (true, Some("deploy".into())));
+    app.update(switched("prod", s, remembered(&["payments"], Some("payments"))));
+    assert!(app.readonly);
+    assert_eq!(top_table(&app).title(), "deployments(payments)");
+    assert_eq!(app.settings.default_view.as_deref(), Some("deploy"));
+}
+
+#[test]
+fn config_warnings_are_flashed_once() {
+    let mut app = app();
+    app.flash_config_warnings(&[]);
+    assert!(app.flash.is_none());
+    app.flash_config_warnings(&["config: unknown key \"colour\" ignored".into()]);
+    assert_eq!(app.flash.as_ref().unwrap().text, "config: unknown key \"colour\" ignored");
+    app.flash_config_warnings(&["a".into(), "b".into(), "c".into()]);
+    let flash = app.flash.as_ref().unwrap();
+    assert!(flash.error);
+    assert_eq!(flash.text, "a (+2 more in the log)");
+}
+
+#[test]
+fn a_start_view_can_be_an_alias() {
+    let s = settings(|s| {
+        s.aliases = vec![("web".into(), "pods shop app=web".into()), ("d".into(), "deployments".into())];
+        s.default_view = Some("web".into());
+    });
+    let mut app = App::connected(FakeCluster::info(), s.clone(), Remembered::default(), StartView::default());
+    app.start();
+    let t = top_table(&app);
+    assert_eq!((t.title(), t.label_filter.as_deref()), ("pods(shop)".to_string(), Some("app=web")));
+    assert_eq!(app.waiting_for(), None);
+    // With -A, from the command line.
+    let cli = StartView { resource: Some("d".into()), all_namespaces: true, ..StartView::default() };
+    let mut app = App::connected(FakeCluster::info(), s, Remembered::default(), cli);
+    app.start();
+    assert_eq!(top_table(&app).title(), "deployments(all)");
+    assert_eq!(app.history, ["deployments all"]);
+}
+
+// ---- guardrails -------------------------------------------------------------
+
+use crate::config::{GuardAction, GuardRule, Guardrail};
+
+/// An app in `context` with one guardrail, `rule`, shaped by `f`.
+fn guarded(context: &str, rule: GuardRule, f: impl FnOnce(&mut Guardrail)) -> App {
+    let mut app = app();
+    app.info.context = context.into();
+    let mut g = Guardrail {
+        contexts: vec!["*prod*".into()],
+        namespaces: Vec::new(),
+        resources: Vec::new(),
+        actions: Vec::new(),
+        rule,
+        reason: Some("never delete in prod".into()),
+    };
+    f(&mut g);
+    app.settings.guardrails = vec![g];
+    app
+}
+
+fn typed(app: &App) -> (Option<String>, String, bool) {
+    let Some(Overlay::Confirm(c)) = &app.overlay else { panic!("expected a confirmation, got {:?}", app.overlay) };
+    (c.typed.clone(), c.input.clone(), c.focus_yes)
+}
+
+#[test]
+fn a_deny_guardrail_blocks_delete_before_any_dialog() {
+    let mut app = guarded("eu-prod-1", GuardRule::Deny, |g| g.actions = vec![GuardAction::Delete]);
+    set_rows(&mut app, vec![row_with("web-1", "shop", |_| {})]);
+    assert!(app.update(ctrl('d')).is_empty());
+    assert!(app.overlay.is_none());
+    let flash = app.flash.as_ref().unwrap();
+    assert_eq!((flash.text.as_str(), flash.error), ("blocked by guardrail: never delete in prod", true));
+    // Kill is a delete too; other actions go ahead as usual.
+    app.flash = None;
+    assert!(app.update(ctrl('k')).is_empty());
+    assert_eq!(app.flash.as_ref().unwrap().text, "blocked by guardrail: never delete in prod");
+    assert!(matches!(&type_str(&mut app, "e")[..], [Effect::Edit(_)]));
+}
+
+#[test]
+fn a_guardrail_for_another_context_changes_nothing() {
+    let mut app = guarded("kind-dev", GuardRule::Deny, |_| {});
+    set_rows(&mut app, vec![row_with("web-1", "shop", |_| {})]);
+    app.update(ctrl('d'));
+    assert_eq!(confirm_lines(&app), vec!["Delete pod shop/web-1?"]);
+    assert_eq!(typed(&app).0, None);
+    let effects = confirm_yes(&mut app);
+    assert!(matches!(&effects[..], [Effect::DeleteMany { .. }]), "{effects:?}");
+}
+
+#[test]
+fn readonly_is_refused_before_guardrails_are_consulted() {
+    let mut app = readonly_app();
+    app.info.context = "prod".into();
+    app.settings.guardrails = guarded("prod", GuardRule::Deny, |_| {}).settings.guardrails;
+    set_rows(&mut app, vec![row_with("web-1", "shop", |_| {})]);
+    app.update(ctrl('d'));
+    assert_eq!(app.flash.as_ref().unwrap().text, "read-only mode: changes are disabled");
+}
+
+#[test]
+fn a_type_name_guardrail_holds_enter_until_the_name_is_typed() {
+    let mut app = guarded("prod", GuardRule::TypeName, |_| {});
+    set_rows(&mut app, vec![row_with("web-1", "shop", |_| {})]);
+    app.update(ctrl('d'));
+    assert_eq!(typed(&app), (Some("web-1".into()), String::new(), false), "starts on Cancel, empty");
+    app.update(key(KeyCode::Tab));
+    assert!(app.update(key(KeyCode::Enter)).is_empty());
+    assert!(app.overlay.is_some(), "nothing typed: Enter does nothing");
+    type_str(&mut app, "web-");
+    assert!(app.update(key(KeyCode::Enter)).is_empty());
+    type_str(&mut app, "11");
+    app.update(key(KeyCode::Backspace));
+    assert_eq!(typed(&app).1, "web-1");
+    let effects = app.update(key(KeyCode::Enter));
+    assert!(matches!(&effects[..], [Effect::DeleteMany { targets, .. }] if targets[0].name == "web-1"), "{effects:?}");
+    // Esc cancels.
+    app.update(ctrl('d'));
+    app.update(key(KeyCode::Esc));
+    assert!(app.overlay.is_none());
+}
+
+#[test]
+fn letters_that_move_focus_are_typed_into_a_type_name_dialog() {
+    let mut app = guarded("prod", GuardRule::TypeName, |_| {});
+    set_rows(&mut app, vec![row_with("hln", "shop", |_| {})]);
+    app.update(ctrl('d'));
+    type_str(&mut app, "hln");
+    assert_eq!(typed(&app), (Some("hln".into()), "hln".into(), false), "h and l type, n doesn't cancel");
+    app.update(key(KeyCode::Right));
+    assert!(typed(&app).2, "arrows still move focus");
+    app.update(key(KeyCode::BackTab));
+    assert!(!typed(&app).2);
+    // Enter on Cancel cancels, whatever is typed.
+    assert!(app.update(key(KeyCode::Enter)).is_empty());
+    assert!(app.overlay.is_none());
+}
+
+#[test]
+fn bulk_delete_is_blocked_by_one_denied_target() {
+    let mut app = guarded("prod", GuardRule::Deny, |g| {
+        g.namespaces = vec!["payments".into()];
+        g.reason = Some("payments is frozen".into());
+    });
+    set_rows(&mut app, vec![row_with("a", "shop", |_| {}), row_with("b", "payments", |_| {})]);
+    space(&mut app);
+    space(&mut app);
+    assert!(app.update(ctrl('k')).is_empty());
+    assert!(app.overlay.is_none());
+    assert_eq!(app.flash.as_ref().unwrap().text, "blocked by guardrail: payments is frozen");
+}
+
+#[test]
+fn bulk_delete_with_a_type_name_guardrail_asks_for_the_count() {
+    let mut app = guarded("prod", GuardRule::TypeName, |_| {});
+    set_rows(&mut app, pod_rows(5));
+    for _ in 0..3 {
+        space(&mut app);
+    }
+    app.update(ctrl('d'));
+    assert_eq!(typed(&app).0.as_deref(), Some("3"));
+    app.update(key(KeyCode::Right));
+    type_str(&mut app, "3");
+    let effects = app.update(key(KeyCode::Enter));
+    assert!(matches!(&effects[..], [Effect::DeleteMany { targets, .. }] if targets.len() == 3), "{effects:?}");
+}
+
+#[test]
+fn a_denied_drain_or_rollback_plans_nothing() {
+    let mut app = nodes_app("Ready");
+    app.info.context = "prod".into();
+    app.settings.guardrails = guarded("prod", GuardRule::Deny, |g| {
+        g.actions = vec![GuardAction::Drain, GuardAction::Cordon, GuardAction::Rollback]
+    })
+    .settings
+    .guardrails;
+    for k in ["r", "u"] {
+        assert!(type_str(&mut app, k).is_empty(), "{k}");
+        assert!(app.overlay.is_none());
+        assert_eq!(app.flash.take().unwrap().text, "blocked by guardrail: never delete in prod");
+    }
+    type_str(&mut app, ":deploy shop\n");
+    set_rows(&mut app, vec![row_with("web", "shop", |_| {})]);
+    assert!(app.update(ctrl('l')).is_empty());
+    assert_eq!(app.flash.take().unwrap().text, "blocked by guardrail: never delete in prod");
+}
+
+#[test]
+fn a_cordon_rule_blocks_drain_too() {
+    let mut app = nodes_app("Ready");
+    app.info.context = "prod".into();
+    app.settings.guardrails = guarded("prod", GuardRule::Deny, |g| {
+        g.resources = vec!["Node".into()];
+        g.actions = vec![GuardAction::Cordon];
+    })
+    .settings
+    .guardrails;
+    assert!(type_str(&mut app, "r").is_empty());
+    assert!(app.overlay.is_none());
+    assert_eq!(app.flash.take().unwrap().text, "blocked by guardrail: never delete in prod");
+    // A plan already on its way is checked again.
+    app.update(AppEvent::DrainPlanned { context: "prod".into(), node: "n1".into(), plan: Ok(DrainPlan::default()) });
+    assert!(app.overlay.is_none());
+}
+
+#[test]
+fn a_short_name_in_resources_guards_its_kind() {
+    let mut app = guarded("prod", GuardRule::Deny, |g| g.resources = vec!["po".into()]);
+    set_rows(&mut app, vec![row_with("web-1", "shop", |_| {})]);
+    assert!(app.update(ctrl('d')).is_empty());
+    assert_eq!(app.flash.take().unwrap().text, "blocked by guardrail: never delete in prod");
+}
+
+#[test]
+fn our_own_short_name_in_resources_guards_its_kind() {
+    let mut app = guarded("prod", GuardRule::Deny, |g| g.resources = vec!["sec".into()]);
+    type_str(&mut app, ":secrets shop\n");
+    set_rows(&mut app, vec![row_with("db-password", "shop", |_| {})]);
+    assert!(app.update(ctrl('d')).is_empty());
+    assert!(app.overlay.is_none());
+    assert_eq!(app.flash.take().unwrap().text, "blocked by guardrail: never delete in prod");
+}
+
+#[test]
+fn a_cluster_scoped_node_needs_a_rule_for_any_namespace() {
+    let mut app = nodes_app("Ready");
+    app.info.context = "prod".into();
+    app.settings.guardrails =
+        guarded("prod", GuardRule::Deny, |g| g.namespaces = vec!["shop".into()]).settings.guardrails;
+    let effects = type_str(&mut app, "r");
+    assert!(matches!(&effects[..], [Effect::PlanDrain { .. }]), "{effects:?}");
+}
+
+#[test]
+fn a_type_name_drain_asks_for_the_node_name_after_planning() {
+    let mut app = nodes_app("Ready");
+    app.info.context = "prod".into();
+    app.settings.guardrails = guarded("prod", GuardRule::TypeName, |_| {}).settings.guardrails;
+    let effects = type_str(&mut app, "r");
+    assert!(matches!(&effects[..], [Effect::PlanDrain { .. }]), "{effects:?}");
+    app.update(AppEvent::DrainPlanned { context: "prod".into(), node: "n1".into(), plan: Ok(DrainPlan::default()) });
+    assert_eq!(typed(&app).0.as_deref(), Some("n1"));
+}
+
+#[test]
+fn edit_with_a_type_name_guardrail_asks_first() {
+    let mut app = guarded("prod", GuardRule::TypeName, |g| g.actions = vec![GuardAction::Edit]);
+    set_rows(&mut app, vec![row_with("web-1", "shop", |_| {})]);
+    assert!(type_str(&mut app, "e").is_empty());
+    assert_eq!(typed(&app).0.as_deref(), Some("web-1"));
+    app.update(key(KeyCode::Right));
+    type_str(&mut app, "web-1");
+    let effects = app.update(key(KeyCode::Enter));
+    assert!(matches!(&effects[..], [Effect::Edit(t)] if t.name == "web-1"), "{effects:?}");
+    // From the YAML view too.
+    type_str(&mut app, "y");
+    assert!(type_str(&mut app, "e").is_empty());
+    assert_eq!(typed(&app).0.as_deref(), Some("web-1"));
+}
+
+#[test]
+fn a_denied_edit_from_the_yaml_view_is_blocked() {
+    let mut app = guarded("prod", GuardRule::Deny, |g| g.actions = vec![GuardAction::Edit]);
+    set_rows(&mut app, vec![row_with("web-1", "shop", |_| {})]);
+    type_str(&mut app, "y");
+    assert!(type_str(&mut app, "e").is_empty());
+    assert_eq!(app.flash.as_ref().unwrap().text, "blocked by guardrail: never delete in prod");
+}
+
+#[test]
+fn shell_with_a_type_name_guardrail_asks_then_picks_the_container() {
+    let mut app = guarded("prod", GuardRule::TypeName, |g| g.actions = vec![GuardAction::Shell]);
+    set_rows(&mut app, vec![row_with("duo", "shop", |r| r.containers = vec!["main".into(), "sidecar".into()].into())]);
+    assert!(type_str(&mut app, "s").is_empty());
+    assert_eq!(typed(&app).0.as_deref(), Some("duo"));
+    app.update(key(KeyCode::Right));
+    type_str(&mut app, "duo");
+    assert!(app.update(key(KeyCode::Enter)).is_empty());
+    assert!(matches!(&app.overlay, Some(Overlay::Pick(_))), "{:?}", app.overlay);
+    type_str(&mut app, "j");
+    let effects = app.update(key(KeyCode::Enter));
+    assert!(matches!(&effects[..], [Effect::Shell(t)] if t.container.as_deref() == Some("sidecar")), "{effects:?}");
+}
+
+#[test]
+fn s_is_shell_on_a_pod_and_scale_on_a_deployment() {
+    let mut app = guarded("prod", GuardRule::Deny, |g| g.actions = vec![GuardAction::Scale]);
+    set_rows(&mut app, vec![row_with("web-1", "shop", |r| r.containers = vec!["app".into()].into())]);
+    assert!(matches!(&type_str(&mut app, "s")[..], [Effect::Shell(_)]));
+    type_str(&mut app, ":deploy shop\n");
+    set_rows(&mut app, vec![row_with("web", "shop", |_| {})]);
+    type_str(&mut app, "s");
+    assert!(app.overlay.is_none(), "no replicas asked for");
+    assert_eq!(app.flash.as_ref().unwrap().text, "blocked by guardrail: never delete in prod");
+}
+
+#[test]
+fn scale_with_a_type_name_guardrail_asks_for_the_name_at_the_confirmation() {
+    let mut app = guarded("prod", GuardRule::TypeName, |_| {});
+    type_str(&mut app, ":deploy shop\n");
+    set_rows(&mut app, vec![row_with("web", "shop", |_| {})]);
+    type_str(&mut app, "s");
+    assert!(matches!(&app.overlay, Some(Overlay::Input(_))));
+    type_str(&mut app, "4\n");
+    assert_eq!(typed(&app).0.as_deref(), Some("web"));
+}
+
+#[test]
+fn deleting_a_namespace_is_matched_by_its_own_name() {
+    for namespaces in [vec!["payments".to_string()], Vec::new(), vec!["*".into()]] {
+        let mut app = guarded("prod", GuardRule::Deny, |g| g.namespaces = namespaces.clone());
+        type_str(&mut app, ":ns\n");
+        set_rows(&mut app, vec![row_with("payments", "", |_| {})]);
+        assert!(app.update(ctrl('d')).is_empty());
+        assert!(app.overlay.is_none(), "{namespaces:?}");
+        assert_eq!(app.flash.as_ref().unwrap().text, "blocked by guardrail: never delete in prod");
+    }
+    let mut app = guarded("prod", GuardRule::Deny, |g| g.namespaces = vec!["payments".into()]);
+    type_str(&mut app, ":ns\n");
+    set_rows(&mut app, vec![row_with("shop", "", |_| {})]);
+    app.update(ctrl('d'));
+    assert!(app.overlay.is_some(), "another namespace isn't matched");
+}
+
+#[test]
+fn every_write_key_is_denied_by_a_matching_rule() {
+    // (command, row's containers, keys, the action denied)
+    let cases: [(&str, &[&str], AppEvent, GuardAction); 5] = [
+        (":po shop\n", &["app"], ctrl('k'), GuardAction::Kill),
+        (":deploy shop\n", &[], key(KeyCode::Char('r')), GuardAction::Restart),
+        (":cj shop\n", &[], key(KeyCode::Char('t')), GuardAction::Trigger),
+        (":deploy shop\n", &[], key(KeyCode::Char('s')), GuardAction::Scale),
+        (":po shop\n", &["app"], key(KeyCode::Char('s')), GuardAction::Shell),
+    ];
+    for (command, containers, k, action) in cases {
+        let mut app = guarded("prod", GuardRule::Deny, |g| g.actions = vec![action]);
+        type_str(&mut app, command);
+        let containers: Vec<String> = containers.iter().map(|c| c.to_string()).collect();
+        set_rows(&mut app, vec![row_with("x", "shop", |r| r.containers = containers.into())]);
+        assert!(app.update(k).is_empty(), "{action:?}");
+        assert!(app.overlay.is_none(), "{action:?}: {:?}", app.overlay);
+        assert_eq!(app.flash.as_ref().unwrap().text, "blocked by guardrail: never delete in prod", "{action:?}");
+    }
+}
+
+#[test]
+fn the_typed_input_stops_at_the_longest_kubernetes_name() {
+    let mut app = guarded("prod", GuardRule::TypeName, |_| {});
+    set_rows(&mut app, vec![row_with("web-1", "shop", |_| {})]);
+    app.update(ctrl('d'));
+    type_str(&mut app, &"a".repeat(300));
+    assert_eq!(typed(&app).1.len(), 253);
+}
+
+#[test]
+fn skin_switches_live_and_names_unknown_ones() {
+    use crate::config::Skin;
+    let mut app = app();
+    let effects = type_str(&mut app, ":skin light\n");
+    assert!(matches!(&effects[..], [Effect::SetSkin(Skin::Light)]), "{effects:?}");
+    assert_eq!(app.settings.skin, Skin::Light);
+    let effects = type_str(&mut app, ":skin high-contrast\n");
+    assert!(matches!(&effects[..], [Effect::SetSkin(Skin::HighContrast)]), "{effects:?}");
+    // No argument: the current one.
+    assert!(type_str(&mut app, ":skin\n").is_empty());
+    let flash = app.flash.clone().unwrap();
+    assert_eq!((flash.text.as_str(), flash.error), ("skin: high-contrast", false));
+    assert!(type_str(&mut app, ":skin nope\n").is_empty());
+    let flash = app.flash.clone().unwrap();
+    assert!(flash.error && flash.text.contains("nope"), "{flash:?}");
+    assert_eq!(app.settings.skin, Skin::HighContrast);
+}
+
+#[test]
+fn skin_completes() {
+    let mut app = app();
+    type_str(&mut app, ":ski\t");
+    assert_eq!(app.prompt.as_ref().unwrap().input, "skin");
+}
+
+#[test]
+fn a_context_switch_applies_that_contexts_skin() {
+    use crate::config::Skin;
+    let mut app = app();
+    let effects = app.update(switched("prod", settings(|s| s.skin = Skin::Light), Remembered::default()));
+    assert!(effects.iter().any(|e| matches!(e, Effect::SetSkin(Skin::Light))), "{effects:?}");
+    // Back to one without a skin: auto again, whatever `:skin` set.
+    type_str(&mut app, ":skin dark\n");
+    let effects = app.update(switched("dev", Settings::default(), Remembered::default()));
+    assert!(effects.iter().any(|e| matches!(e, Effect::SetSkin(Skin::Auto))), "{effects:?}");
 }

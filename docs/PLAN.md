@@ -24,7 +24,7 @@ clean-room rewrite: no k9s code, config formats or visuals are copied.
 | 9 | Find things faster: `/-l`, `/-f`, command args, history, jump to owner, copy | done | #11, #12 |
 | 10 | Bulk and node operations: marks, bulk delete, kill, cordon/drain, trigger, rollback | done | #13 |
 | 11 | Port-forwards: `shift-f`, background forwards, `:pf` | done | #14 |
-| 12 | Config and safety: config file, aliases, per-context read-only, guardrails, skins | not started | |
+| 12 | Config and safety: config file, aliases, per-context read-only, guardrails, skins | done | #15 |
 
 ---
 
@@ -498,8 +498,26 @@ streams don't come back, and a kubeconfig without a usable context is a hard err
   `deny = true` (with a `reason`) or `confirm = "type-name"` (the dialog wants the object's
   name typed). The strictest matching rule wins; a rule can't weaken a default confirmation.
 - **Skins**: our own `dark`, `light` and `high-contrast` palettes; `auto` (default) asks the
-  terminal for its background (OSC 11, 100 ms timeout) and falls back to `dark`. `:skin name`
+  terminal for its background (OSC 11, until the DA1 reply) and falls back to `dark`. `:skin name`
   switches live.
+- **Notes (done, #15):** an unknown key is a warning (flashed once at startup), an unknown guardrail action or
+  skin is a startup error; a value of the wrong type names its section. Settings for a
+  context and its `ConnectOpts` come from one `connect_opts` (used at startup and by the `:ctx`
+  connector), so `KubeCluster` gets the same read-only value the app shows. Each `:ctx` is
+  numbered; the executor adopts a connect's cluster only if it is the newest switch, in the
+  same step as the app hears `ContextSwitched`, and drops older answers; an edit or shell
+  asked for earlier in the same batch of events is dropped with the old cluster. With neither `HOME`
+  nor the XDG variable set, no config is read and no state kept (never a relative path).
+  Aliases expand to full command lines and extra arguments are appended; one shadowing a
+  built-in is warned about and ignored. Remembered namespaces are the hint-bar list plus the
+  last namespace, saved atomically. Guardrails run after read-only and before any dialog;
+  every matching rule applies and deny beats type-name; a `delete` rule also covers kill and
+  a `cordon` rule drain; `resources` match any name of the kind (plural, singular, kind,
+  short names, ours like `dp`/`sec`, group-qualified), ignoring case; a namespace object is matched by its own name; bulk
+  type-name asks for the count. Skins: `auto` sends OSC 11 and a device-attributes (DA1)
+  query in raw mode and reads until the DA1 reply (at most 1 s), so a late reply is never
+  echoed or read as keys; an OSC 11 answer before DA1 counts, however late. Skipped for
+  `TERM=dumb` and `TERM=linux`; `poll` is retried on EINTR.
 - **Exit:** on kind, a `*prod*`-style rule blocks delete on a matching context while another
   context still deletes; a per-context read-only follows `:ctx`; aliases work; the light skin
   renders.

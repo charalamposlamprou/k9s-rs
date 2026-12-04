@@ -7,10 +7,12 @@
 pub mod app;
 pub mod cli;
 pub mod cluster;
+pub mod config;
 pub mod explain_gather;
 pub mod feed;
 pub mod logging;
 pub mod model;
 pub mod render;
+pub mod state;
 pub mod tui;
 pub mod ui;

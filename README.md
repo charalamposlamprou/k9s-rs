@@ -84,7 +84,7 @@ Logs never go to the terminal.
 
 | Key | |
 |---|---|
-| `:` | command: a resource (`:po`, `:deploy kube-system`, `:svc all`, any CRD by name or short name; add a `/filter` and/or a label selector in any order: `:po shop /web app=web,tier!=db`, `:po -A env in (a,b)`), `:ctx [name]`, `:pf`, or `:q`. `tab` completes |
+| `:` | command: a resource (`:po`, `:deploy kube-system`, `:svc all`, any CRD by name or short name; add a `/filter` and/or a label selector in any order: `:po shop /web app=web,tier!=db`, `:po -A env in (a,b)`), `:ctx [name]`, `:pf`, `:skin [name]`, or `:q`. `tab` completes |
 | `enter` | open: a workload's or service's pods, a namespace's pods, a pod's containers, a container's logs, a CRD's objects, a context |
 | `y` / `d` | YAML / describe (with events). `/` searches, `n`/`N` jump between matches, `w` wraps |
 | `x` | in a Secret's YAML: reveal the decoded values (asks first); again to mask |
@@ -140,6 +140,92 @@ with the error and nothing is added. A connection that can't reach the pod
 shows `error: …` in `:pf`; the forward keeps listening and the next connection
 retries. Forwarding changes nothing in the cluster, so it works in read-only
 mode too.
+
+### Config file
+
+Optional. k9s-rs reads `--config PATH`, else
+`$XDG_CONFIG_HOME/k9s-rs/config.toml`, else `~/.config/k9s-rs/config.toml`.
+A missing file is fine; with neither `HOME` nor `XDG_CONFIG_HOME` set, none is
+read (with a warning). Broken TOML stops startup with the line that's wrong,
+and a value of the wrong type with its section (`context 2: …`). An unknown
+key is only a warning, shown once at startup.
+
+```toml
+default_namespace = "shop"     # where to start (-n / -A still win)
+default_view = "deployments"   # what to open (a positional RESOURCE still wins)
+readonly = false               # --readonly always wins
+skin = "auto"                  # auto | dark | light | high-contrast
+
+[aliases]                      # :web opens `pods shop app=web`; :web /x adds a filter
+dp = "deployments"
+web = "pods shop app=web"
+
+[[context]]                    # per context, matched by glob on its name;
+match = "*prod*"               # for each key, the first section that sets it wins
+readonly = true
+skin = "light"
+default_namespace = "payments"
+```
+
+A context's `readonly`, `skin` and `default_namespace` are applied again on
+every `:ctx` switch, so moving from a read-only context to a writable one
+brings the write keys back, unless you started with `--readonly`. The cluster
+client gets the same read-only setting the header shows.
+
+An alias can't replace a built-in name: that alias is ignored, with a warning
+at startup. One hidden by a custom resource found later is ignored too, but
+silently.
+
+The namespaces in the hint bar, and the one you were last in, are remembered
+per context in `$XDG_STATE_HOME/k9s-rs/state.toml` (`~/.local/state/…`). The
+remembered namespace is used when neither `-n` nor the config names one. With
+neither `HOME` nor `XDG_STATE_HOME` set, nothing is remembered.
+
+### Guardrails
+
+`[[guardrail]]` sections in the config file stop or slow down changes before
+any dialog opens:
+
+```toml
+[[guardrail]]
+contexts = ["*prod*"]         # globs; omitted = any
+namespaces = ["*"]            # a node or other cluster-scoped object matches only "*" or omitted
+resources = ["deployments"]   # any name of the kind (deploy, dp, Deployment, deployments.apps); case is ignored
+actions = ["delete", "kill"]  # delete kill edit shell scale restart cordon drain trigger rollback
+deny = true                   # or: confirm = "type-name"
+reason = "never delete in prod"
+```
+
+Every matching rule applies and a deny wins: the action is refused with
+`blocked by guardrail: <reason>`, and a drain or rollback asks the cluster
+nothing. A rule for `delete` covers `kill` too (a kill is a delete with a
+grace period of 0); one for `kill` covers only kill. Likewise a rule for
+`cordon` covers `drain`, which cordons first; one for `drain` covers only
+drain. A drain is checked against the node, not the pods it evicts: their
+namespaces' `delete` rules don't apply (an eviction still respects
+PodDisruptionBudgets). Deleting a namespace is matched by its own name, so
+`namespaces = ["payments"]` protects deleting `payments` as well as what is in
+it. `confirm = "type-name"` makes the dialog's button wait until the object's
+name is typed (for marked rows, their count); edit and shell, which otherwise
+don't ask, get that dialog too. Rules only add caution: with none matching,
+everything works as above, and read-only mode still refuses first.
+
+### Skins
+
+`skin = "auto"` (the default), `"dark"`, `"light"` or `"high-contrast"`, at
+the top of the config file or in a `[[context]]` section; a context's skin
+applies whenever you switch to it. `auto` asks the terminal for its
+background color (OSC 11) once at startup and uses `dark` when it doesn't
+answer (tmux, some terminals). The query ends with a request every terminal
+answers, so the wait stops at that answer, after at most 1 s; a slow reply
+(over SSH) is still used, and never left on screen. When every
+configured skin is set explicitly the terminal isn't asked, and a later
+`:skin auto` means `dark`. `high-contrast` sticks to the 16 basic colors, with
+bold on the selection and errors; it is meant for dark backgrounds, and on a
+light one its grey and light hues depend on your terminal's theme.
+
+`:skin <name>` switches live, until the next `:ctx`; `:skin` alone says which
+is on.
 
 ## Development
 

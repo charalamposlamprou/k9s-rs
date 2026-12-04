@@ -15,6 +15,8 @@ pub enum Command {
     Explain,
     /// `:pf`: the running port-forwards.
     Forwards,
+    /// `:skin [name]`
+    Skin(Option<String>),
     /// `:<resource> [namespace|all|-A] [/filter] [label=selector]`, in any order.
     Resource {
         name: String,
@@ -27,7 +29,25 @@ pub enum Command {
 }
 
 /// Words `:` completes besides resource names.
-pub const KEYWORDS: &[&str] = &["ctx", "context", "contexts", "q", "quit", "explain", "pf"];
+pub const KEYWORDS: &[&str] = &["ctx", "context", "contexts", "q", "quit", "explain", "pf", "skin"];
+
+/// Whether `word` is one of the commands above (not a resource name).
+pub fn is_command_word(word: &str) -> bool {
+    matches!(
+        word.to_lowercase().as_str(),
+        "q" | "q!"
+            | "quit"
+            | "exit"
+            | "explain"
+            | "pf"
+            | "portforward"
+            | "portforwards"
+            | "ctx"
+            | "context"
+            | "contexts"
+            | "skin"
+    )
+}
 
 /// Splits on whitespace, except inside the parentheses of `key in (a, b)` /
 /// `key notin (a, b)` (with or without a space before the `(`), which are
@@ -162,6 +182,10 @@ pub fn parse(input: &str) -> Result<Option<Command>, String> {
             unexpected(rest.get(1..).unwrap_or_default())?;
             Command::Context(rest.first().cloned())
         }
+        "skin" => {
+            unexpected(rest.get(1..).unwrap_or_default())?;
+            Command::Skin(rest.first().cloned())
+        }
         _ => resource(first, rest)?,
     };
     Ok(Some(cmd))
@@ -252,6 +276,8 @@ mod tests {
         assert_eq!(parse("portforwards"), Ok(Some(Command::Forwards)));
         assert_eq!(parse("ctx"), Ok(Some(Command::Context(None))));
         assert_eq!(parse("ctx kind-a"), Ok(Some(Command::Context(Some("kind-a".into())))));
+        assert_eq!(parse("skin"), Ok(Some(Command::Skin(None))));
+        assert_eq!(parse("skin light"), Ok(Some(Command::Skin(Some("light".into())))));
         assert_eq!(parse("po"), res("po", None));
         assert_eq!(parse(" PODS  kube-system "), res("pods", Some(NsArg::Named("kube-system".into()))));
         assert_eq!(parse("deploy all"), res("deploy", Some(NsArg::All)));
@@ -264,5 +290,6 @@ mod tests {
         assert!(parse("q now").is_err());
         assert!(parse("explain pods").is_err());
         assert!(parse("pf all").is_err());
+        assert!(parse("skin dark light").is_err());
     }
 }

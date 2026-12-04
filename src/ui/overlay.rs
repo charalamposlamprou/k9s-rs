@@ -33,9 +33,11 @@ fn boxed(title: &str, danger: bool) -> Block<'_> {
 }
 
 fn confirm(frame: &mut Frame, c: &Confirm) {
-    let width = c.lines.iter().map(|l| l.chars().count()).max().unwrap_or(20).clamp(30, 76) as u16 + 4;
-    let area = centered(frame.area(), width, c.lines.len() as u16 + 5);
-    frame.render_widget(Clear, area);
+    // A guardrail's "type <name> to confirm:", with what's typed so far.
+    let ask = c.typed.as_ref().map(|t| format!("type {t} to confirm: "));
+    let ask_w = ask.as_ref().map_or(0, |a| a.chars().count() + c.input.chars().count() + 1);
+    let width = c.lines.iter().map(|l| l.chars().count()).chain([ask_w]).max().unwrap_or(20).clamp(30, 76) as u16 + 4;
+    let inner_w = (width.min(frame.area().width) as usize).saturating_sub(2).max(1);
     // Brackets as well as color, so focus shows on any terminal.
     let button = |label: &str, focused: bool| {
         if focused {
@@ -45,12 +47,37 @@ fn confirm(frame: &mut Frame, c: &Confirm) {
         }
     };
     let mut lines: Vec<Line> = c.lines.iter().map(|l| Line::raw(l.as_str())).collect();
+    let above = Paragraph::new(lines.clone()).wrap(Wrap { trim: false }).line_count(inner_w as u16);
     lines.push(Line::raw(""));
+    // Wrapped by hand, a character at a time, so the cursor's place is known.
+    let mut cursor = None;
+    if let Some(ask) = &ask {
+        let text: Vec<(char, bool)> =
+            ask.chars().map(|ch| (ch, false)).chain(c.input.chars().map(|ch| (ch, true))).collect();
+        for chunk in text.chunks(inner_w) {
+            let (label, value): (String, String) = (
+                chunk.iter().filter(|(_, v)| !v).map(|(ch, _)| ch).collect(),
+                chunk.iter().filter(|(_, v)| *v).map(|(ch, _)| ch).collect(),
+            );
+            lines.push(Line::from(vec![Span::styled(label, theme::label()), Span::styled(value, theme::value())]));
+        }
+        cursor = Some((above + 1 + text.len() / inner_w, text.len() % inner_w));
+        lines.push(Line::raw(""));
+    }
     lines.push(
         Line::from(vec![button("Cancel", !c.focus_yes), Span::raw("   "), button(&c.yes, c.focus_yes)]).centered(),
     );
-    let p = Paragraph::new(lines).wrap(Wrap { trim: false }).block(boxed(&c.title, true));
-    frame.render_widget(p, area);
+    let p = Paragraph::new(lines).wrap(Wrap { trim: false });
+    // The wrapped lines, a blank one under the buttons, and the border.
+    let area = centered(frame.area(), width, p.line_count(inner_w as u16) as u16 + 3);
+    frame.render_widget(Clear, area);
+    let block = boxed(&c.title, true);
+    let inner = block.inner(area);
+    frame.render_widget(p.block(block), area);
+    if let Some((row, col)) = cursor {
+        let (x, y) = (inner.x + col as u16, inner.y + row as u16);
+        frame.set_cursor_position((x.min(inner.right().saturating_sub(1)), y.min(inner.bottom().saturating_sub(1))));
+    }
 }
 
 fn picker(frame: &mut Frame, p: &Picker) {

@@ -33,6 +33,10 @@ pub struct Args {
     #[arg(long, global = true)]
     pub readonly: bool,
 
+    /// Config file (default: $XDG_CONFIG_HOME/k9s-rs/config.toml, else ~/.config/k9s-rs/config.toml)
+    #[arg(long, value_name = "PATH", global = true)]
+    pub config: Option<PathBuf>,
+
     /// Log file (default: $XDG_STATE_HOME/k9s-rs/k9s-rs.log)
     #[arg(long, value_name = "PATH", global = true)]
     pub log_file: Option<PathBuf>,
@@ -69,6 +73,13 @@ mod tests {
         assert_eq!(a.context.as_deref(), Some("kind-a"));
         assert_eq!(a.namespace.as_deref(), Some("shop"));
         assert!(a.readonly);
+    }
+
+    #[test]
+    fn parses_config_path() {
+        let a = Args::try_parse_from(["k9s-rs", "--config", "/x/c.toml"]).unwrap();
+        assert_eq!(a.config.as_deref(), Some(std::path::Path::new("/x/c.toml")));
+        assert_eq!(Args::try_parse_from(["k9s-rs"]).unwrap().config, None);
     }
 
     #[test]
