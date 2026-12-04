@@ -81,16 +81,18 @@ fn help_box(frame: &mut Frame, help: &[(&str, &str)]) {
 }
 
 fn input(frame: &mut Frame, i: &Input) {
-    let width = i.title.chars().count().max(30) as u16 + 6;
-    let area = centered(frame.area(), width, 5);
+    let error_w = i.error.as_ref().map_or(0, |e| e.chars().count());
+    let width = i.title.chars().count().max(error_w).max(30) as u16 + 6;
+    let area = centered(frame.area(), width, 5 + u16::from(i.error.is_some()));
     frame.render_widget(Clear, area);
-    let lines = vec![
-        Line::from(vec![
-            Span::styled(format!("{}: ", i.label), theme::label()),
-            Span::styled(i.input.as_str(), theme::value()),
-        ]),
-        Line::styled("enter to continue, esc to cancel", theme::label()),
-    ];
+    let mut lines = vec![Line::from(vec![
+        Span::styled(format!("{}: ", i.label), theme::label()),
+        Span::styled(i.input.as_str(), theme::value()),
+    ])];
+    if let Some(e) = &i.error {
+        lines.push(Line::styled(e.as_str(), theme::error()));
+    }
+    lines.push(Line::styled("enter to continue, esc to cancel", theme::label()));
     let block = boxed(&i.title, false);
     let inner = block.inner(area);
     frame.render_widget(Paragraph::new(lines).block(block), area);

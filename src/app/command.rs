@@ -13,6 +13,8 @@ pub enum Command {
     Context(Option<String>),
     /// `:explain`: what `X` does on the selected row.
     Explain,
+    /// `:pf`: the running port-forwards.
+    Forwards,
     /// `:<resource> [namespace|all|-A] [/filter] [label=selector]`, in any order.
     Resource {
         name: String,
@@ -25,7 +27,7 @@ pub enum Command {
 }
 
 /// Words `:` completes besides resource names.
-pub const KEYWORDS: &[&str] = &["ctx", "context", "contexts", "q", "quit", "explain"];
+pub const KEYWORDS: &[&str] = &["ctx", "context", "contexts", "q", "quit", "explain", "pf"];
 
 /// Splits on whitespace, except inside the parentheses of `key in (a, b)` /
 /// `key notin (a, b)` (with or without a space before the `(`), which are
@@ -152,6 +154,10 @@ pub fn parse(input: &str) -> Result<Option<Command>, String> {
             unexpected(rest)?;
             Command::Explain
         }
+        "pf" | "portforward" | "portforwards" => {
+            unexpected(rest)?;
+            Command::Forwards
+        }
         "ctx" | "context" | "contexts" => {
             unexpected(rest.get(1..).unwrap_or_default())?;
             Command::Context(rest.first().cloned())
@@ -242,6 +248,8 @@ mod tests {
         assert_eq!(parse("quit"), Ok(Some(Command::Quit)));
         assert_eq!(parse("explain"), Ok(Some(Command::Explain)));
         assert_eq!(parse(" EXPLAIN "), Ok(Some(Command::Explain)));
+        assert_eq!(parse("pf"), Ok(Some(Command::Forwards)));
+        assert_eq!(parse("portforwards"), Ok(Some(Command::Forwards)));
         assert_eq!(parse("ctx"), Ok(Some(Command::Context(None))));
         assert_eq!(parse("ctx kind-a"), Ok(Some(Command::Context(Some("kind-a".into())))));
         assert_eq!(parse("po"), res("po", None));
@@ -255,5 +263,6 @@ mod tests {
         assert!(parse("ctx a b").is_err());
         assert!(parse("q now").is_err());
         assert!(parse("explain pods").is_err());
+        assert!(parse("pf all").is_err());
     }
 }

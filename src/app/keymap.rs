@@ -55,6 +55,8 @@ pub enum Action {
     JumpToOwner,
     /// Copy the selected name to the clipboard.
     Copy,
+    /// Forward a pod's or service's port to localhost.
+    PortForward,
     /// Back, forward through the commands typed at `:`.
     HistoryBack,
     HistoryForward,
@@ -156,6 +158,7 @@ pub fn table(key: KeyEvent) -> Option<Action> {
         KeyCode::Char('X') => Action::Explain,
         KeyCode::Char('J') => Action::JumpToOwner,
         KeyCode::Char('c') => Action::Copy,
+        KeyCode::Char('F') => Action::PortForward,
         KeyCode::Char('E') => Action::Events,
         KeyCode::Char('[') => Action::HistoryBack,
         KeyCode::Char(']') => Action::HistoryForward,
@@ -292,6 +295,8 @@ mod tests {
         assert_eq!(table(c('l')), Some(Action::Logs));
         assert_eq!(table(c('p')), Some(Action::PreviousLogs));
         assert_eq!(table(shift('J')), Some(Action::JumpToOwner));
+        assert_eq!(table(shift('F')), Some(Action::PortForward));
+        assert_eq!(logs(shift('F')), None);
         assert_eq!(text(shift('J')), None);
         assert_eq!(text(c('c')), None);
         assert_eq!(table(ctrl('d')), Some(Action::Delete));

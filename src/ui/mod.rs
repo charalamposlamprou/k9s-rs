@@ -67,12 +67,12 @@ fn header_line(app: &App, width: usize) -> Line<'static> {
     // Every watch retrying means the cluster is gone, even if the version
     // answered once.
     // Only transport failures count (a 403 means it answered), and the
-    // contexts table is never watched.
+    // contexts and port-forwards tables are never watched.
     let mut tables = app
         .views
         .iter()
         .filter_map(|v| match v {
-            View::Table(t) if t.mode != TableMode::Contexts => Some(t),
+            View::Table(t) if !matches!(t.mode, TableMode::Contexts | TableMode::Forwards) => Some(t),
             _ => None,
         })
         .peekable();
@@ -99,6 +99,11 @@ fn header_line(app: &App, width: usize) -> Line<'static> {
         // Up front, so even a very narrow terminal shows it.
         if app.readonly {
             spans.push(Span::styled("READONLY", theme::warn()));
+            spans.push(Span::raw("  "));
+        }
+        if !app.forwards.is_empty() {
+            spans.push(Span::styled("pf ", theme::label()));
+            spans.push(Span::styled(app.forwards.len().to_string(), theme::value()));
             spans.push(Span::raw("  "));
         }
         for (label, value, _) in fields.iter().filter(|f| f.2 >= min_priority && f.1.width() > 0) {
@@ -243,6 +248,7 @@ fn hints_for(app: &App) -> Vec<Hint> {
             }
             match &t.mode {
                 TableMode::Contexts => hints.push(h("enter", "switch")),
+                TableMode::Forwards => hints.push(h("^d", "stop")),
                 TableMode::Containers { .. } => {
                     hints.extend([
                         h("enter", "logs"),
@@ -264,8 +270,12 @@ fn hints_for(app: &App) -> Vec<Hint> {
                         hp("E", "events", LOW),
                         hp("c", "copy", LOW),
                         hp("J", "owner", LOW),
-                        hp("space", "mark", LOWEST),
                     ]);
+                    // Lowest, so it goes before `^z` on a narrow bar; `?` lists it.
+                    if t.kind.is("", "pods") || t.kind.is("", "services") {
+                        hints.push(hp("F", "port-forward", LOWEST));
+                    }
+                    hints.push(hp("space", "mark", LOWEST));
                     if t.kind.is("", "pods") {
                         hints.push(h("l", "logs"));
                     }
@@ -334,7 +344,9 @@ pub fn help_for(app: &App) -> Vec<(&'static str, &'static str)> {
         ("pgup pgdn ^b ^f", "page"),
         ("g G", "top, bottom"),
     ];
+    let forwards = matches!(app.top(), Some(View::Table(t)) if t.mode == TableMode::Forwards);
     match app.top() {
+        _ if forwards => keys.push(("^d", "stop the selected port-forward (nothing in the cluster changes)")),
         Some(View::Table(_)) | None => keys.extend([
             ("enter", "open: pods of a workload or namespace, containers of a pod, logs of a container"),
             ("y", "YAML"),
@@ -343,6 +355,7 @@ pub fn help_for(app: &App) -> Vec<(&'static str, &'static str)> {
             ("E", "events of the selected object"),
             ("J", "jump to the controller that owns the object (pod to replicaset, replicaset to deployment)"),
             ("c", "copy the selected name to the clipboard"),
+            ("F", "port-forward a pod's or service's port to 127.0.0.1; :pf lists them"),
             ("l p", "logs, previous logs (pods and containers)"),
             ("[ ]", "back, forward through the commands you typed"),
             ("-", "the view you were on before"),
@@ -353,7 +366,7 @@ pub fn help_for(app: &App) -> Vec<(&'static str, &'static str)> {
         ]),
         _ => {}
     }
-    if !app.readonly {
+    if !app.readonly && !forwards {
         match app.top() {
             Some(View::Table(_)) | None => keys.extend([
                 ("e", "edit in $KUBE_EDITOR / $EDITOR"),

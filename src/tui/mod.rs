@@ -30,6 +30,7 @@ use tokio::runtime::Runtime;
 use tokio::sync::mpsc::{self, UnboundedSender};
 use tokio::task::JoinHandle;
 
+use crate::app::overlay::ForwardChoice;
 use crate::app::views::ObjectRef;
 use crate::app::{App, AppEvent, Effect, TextKind, ViewId};
 use crate::cluster::{Cluster, ClusterError, cache};
@@ -38,12 +39,13 @@ use crate::model::age;
 use crate::model::columns::ColumnSet;
 use crate::model::drain::{DrainPlan, drain_plan};
 use crate::model::explain::explain;
-use crate::model::ports::{ForwardInfo, ForwardState};
+use crate::model::ports::{ForwardInfo, ForwardState, pod_ports, resolve_service, service_ports};
 use crate::model::registry::ResourceKind;
 use crate::model::rollout::{RollbackTarget, job_from_cronjob, rollback_target};
 use crate::render;
 use crate::{feed, ui};
-use k8s_openapi::api::core::v1::Pod;
+use k8s_openapi::api::core::v1::{Pod, Service};
+use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
 
 const TICK: Duration = Duration::from_secs(1);
 /// How often an unreachable server is asked for its version again.
@@ -468,6 +470,27 @@ impl Executor {
             }
             effect @ Effect::StartForward { .. } => self.forwards.start(cluster, tx, effect),
             Effect::StopForward(id) => self.forwards.stop(id, &tx),
+            Effect::PlanForward(target) => {
+                let context = cluster.info().context.clone();
+                tokio::spawn(async move {
+                    let choices = tokio::time::timeout(REQUEST_TIMEOUT, forward_choices(&*cluster, &target))
+                        .await
+                        .unwrap_or_else(|_| Err("timed out".into()));
+                    let _ = tx.send(AppEvent::ForwardPlanned { context, target: *target, choices });
+                });
+            }
+            Effect::ResolveService { service, port, target_port, pods_kind } => {
+                let context = cluster.info().context.clone();
+                tokio::spawn(async move {
+                    let pod = tokio::time::timeout(
+                        REQUEST_TIMEOUT,
+                        resolve_service_pod(&*cluster, &service, &target_port, &pods_kind),
+                    )
+                    .await
+                    .unwrap_or_else(|_| Err("timed out".into()));
+                    let _ = tx.send(AppEvent::ServiceResolved { context, service: *service, port, pod });
+                });
+            }
             Effect::Unwatch(view) => {
                 if let Some(h) = self.tasks.remove(&view) {
                     h.abort();
@@ -699,6 +722,55 @@ fn rollback_patch(current: i64, template: serde_json::Value) -> serde_json::Valu
         {"op": "test", "path": "/metadata/annotations/deployment.kubernetes.io~1revision", "value": current.to_string()},
         {"op": "replace", "path": "/spec/template", "value": template},
     ])
+}
+
+/// A dynamic object as the typed one it is.
+fn typed<T: serde::de::DeserializeOwned>(obj: &kube::api::DynamicObject) -> Result<T, String> {
+    serde_json::to_value(obj).and_then(serde_json::from_value).map_err(|e| e.to_string())
+}
+
+/// The ports `target`, a pod or a service, offers to forward.
+async fn forward_choices(cluster: &dyn Cluster, target: &ObjectRef) -> Result<Vec<ForwardChoice>, String> {
+    let obj = cluster.get(&target.kind, target.namespace.as_deref(), &target.name).await.map_err(|e| e.to_string())?;
+    if target.kind.is("", "services") {
+        let svc: Service = typed(&obj)?;
+        let ports = service_ports(&svc);
+        Ok(ports.into_iter().map(|(port, t)| ForwardChoice { port, target_port: Some(t) }).collect())
+    } else {
+        let pod: Pod = typed(&obj)?;
+        Ok(pod_ports(&pod).into_iter().map(|port| ForwardChoice { port, target_port: None }).collect())
+    }
+}
+
+/// The ready pod behind the service and the port `target_port` means on
+/// it. Only the service's namespace is listed: `resolve_service` doesn't
+/// look at namespaces.
+async fn resolve_service_pod(
+    cluster: &dyn Cluster,
+    service: &ObjectRef,
+    target_port: &IntOrString,
+    pods_kind: &ResourceKind,
+) -> Result<(String, u16), String> {
+    let ns = service.namespace.as_deref();
+    let svc: Service = typed(&cluster.get(&service.kind, ns, &service.name).await.map_err(|e| e.to_string())?)?;
+    let selector = svc
+        .spec
+        .as_ref()
+        .and_then(|s| s.selector.as_ref())
+        .map(|m| m.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(","))
+        .filter(|s| !s.is_empty());
+    // No selector: nothing to list, and `resolve_service` says why.
+    let pods: Vec<Pod> = match &selector {
+        Some(sel) => cluster
+            .list(pods_kind, ns, Some(sel), None)
+            .await
+            .map_err(|e| e.to_string())?
+            .iter()
+            .filter_map(|o| typed(o).ok())
+            .collect(),
+        None => Vec::new(),
+    };
+    resolve_service(&svc, target_port, &pods)
 }
 
 /// Evictions refused (429) are retried this often...
@@ -1148,6 +1220,99 @@ mod tests {
             other => panic!("expected ForwardFailed, got {other:?}"),
         }
         assert!(exec.forwards.tasks.is_empty());
+    }
+
+    fn put(cluster: &FakeCluster, plural: &str, v: serde_json::Value) {
+        cluster.insert(plural, serde_json::from_value(v).unwrap());
+    }
+
+    fn web_pod(ns: &str, name: &str, ready: bool) -> serde_json::Value {
+        serde_json::json!({
+            "apiVersion": "v1", "kind": "Pod",
+            "metadata": {"name": name, "namespace": ns, "labels": {"app": "web"}},
+            "spec": {"containers": [{"name": "web", "ports": [
+                {"name": "http", "containerPort": 8080},
+                {"containerPort": 53, "protocol": "UDP"},
+            ]}]},
+            "status": {"conditions": [{"type": "Ready", "status": if ready { "True" } else { "False" }}]},
+        })
+    }
+
+    fn web_service() -> serde_json::Value {
+        serde_json::json!({
+            "apiVersion": "v1", "kind": "Service",
+            "metadata": {"name": "web", "namespace": "shop"},
+            "spec": {"selector": {"app": "web"}, "ports": [{"name": "http", "port": 80, "targetPort": "http"}]},
+        })
+    }
+
+    fn object(kind: &str, name: &str) -> ObjectRef {
+        let kind = crate::model::registry::Registry::builtin().lookup(kind).unwrap().clone();
+        ObjectRef { kind, namespace: Some("shop".into()), name: name.into() }
+    }
+
+    #[tokio::test]
+    async fn plan_forward_offers_a_pods_tcp_ports_and_a_services_with_their_targets() {
+        let cluster = FakeCluster::new();
+        put(&cluster, "pods", web_pod("shop", "web-1", true));
+        put(&cluster, "services", web_service());
+        let (mut exec, mut rx) = executor(Arc::new(cluster));
+        exec.run(Effect::PlanForward(Box::new(object("po", "web-1"))));
+        match rx.recv().await {
+            Some(AppEvent::ForwardPlanned { context, target, choices: Ok(choices) }) => {
+                assert_eq!((context.as_str(), target.name.as_str()), ("kind-dev", "web-1"));
+                let ports: Vec<_> = choices.iter().map(|c| (c.port.label.as_str(), c.port.remote)).collect();
+                assert_eq!(ports, [("web/http/TCP", 8080)]);
+                assert_eq!(choices[0].target_port, None);
+            }
+            other => panic!("{other:?}"),
+        }
+        exec.run(Effect::PlanForward(Box::new(object("svc", "web"))));
+        match rx.recv().await {
+            Some(AppEvent::ForwardPlanned { choices: Ok(choices), .. }) => {
+                assert_eq!(choices.len(), 1);
+                assert_eq!(choices[0].port.remote, 80);
+                assert_eq!(choices[0].target_port, Some(IntOrString::String("http".into())));
+            }
+            other => panic!("{other:?}"),
+        }
+        exec.run(Effect::PlanForward(Box::new(object("po", "gone"))));
+        assert!(matches!(rx.recv().await, Some(AppEvent::ForwardPlanned { choices: Err(_), .. })));
+    }
+
+    #[tokio::test]
+    async fn resolve_service_finds_a_ready_pod_in_the_services_namespace() {
+        let cluster = FakeCluster::new();
+        put(&cluster, "services", web_service());
+        // Sorts first, but is in another namespace.
+        put(&cluster, "pods", web_pod("other", "web-0", true));
+        put(&cluster, "pods", web_pod("shop", "web-1", false));
+        put(&cluster, "pods", web_pod("shop", "web-2", true));
+        let (mut exec, mut rx) = executor(Arc::new(cluster));
+        let pods_kind = crate::model::registry::Registry::builtin().lookup("po").unwrap().clone();
+        exec.run(Effect::ResolveService {
+            service: Box::new(object("svc", "web")),
+            port: 80,
+            target_port: IntOrString::String("http".into()),
+            pods_kind: Box::new(pods_kind.clone()),
+        });
+        match rx.recv().await {
+            Some(AppEvent::ServiceResolved { context, service, port, pod }) => {
+                assert_eq!((context.as_str(), service.name.as_str(), port), ("kind-dev", "web", 80));
+                assert_eq!(pod, Ok(("web-2".to_owned(), 8080)));
+            }
+            other => panic!("{other:?}"),
+        }
+        exec.run(Effect::ResolveService {
+            service: Box::new(object("svc", "web")),
+            port: 80,
+            target_port: IntOrString::String("metrics".into()),
+            pods_kind: Box::new(pods_kind),
+        });
+        match rx.recv().await {
+            Some(AppEvent::ServiceResolved { pod: Err(e), .. }) => assert!(e.contains("metrics"), "{e}"),
+            other => panic!("{other:?}"),
+        }
     }
 
     #[tokio::test]
