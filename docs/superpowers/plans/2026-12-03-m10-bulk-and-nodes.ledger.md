@@ -28,3 +28,9 @@ Task 3: dispatched (base 2a2724d)
 Task 3: complete (commits 2a2724d..24e62bf, review clean)
 Task 3: minor (deferred): no executor test for Rollback/Trigger patch shape; long cronjob names lose the timestamp suffix; empty uid in owner ref.
 STATE: Tasks 1-3 complete. NEXT: Task 4 kind e2e (cronjob shop/nightly-report seeded, web at rev 2 → rollback to rev 1 nginx:1.27; load pods for marks; drain+uncordon), whole-branch review (opus) + fix wave, PLAN M10 done, PR (push HEAD:refs/heads/m10-bulk-and-nodes, verify PR head == HEAD), merge release:minor. Then M11, M12 (plans drafted in docs? no — scratchpad: 2026-12-04-m11-port-forwards.md, 2026-12-04-m12-config-and-safety.md).
+Task 4: kind e2e passed (bulk delete 5, kill, cordon/uncordon, drain 11 evicted + uncordon, trigger, rollback rev 2, readonly refuses all); seed adds cronjob nightly-report + svc/web; commit 64b6b20
+Final review: dispatched (opus) on 9cfbe8c..64b6b20
+Final review: Needs fixes (0 C, 2 I, 8 M). I1 plan crosses :ctx; I2 batch timeout. Fix wave dispatched (sonnet) with I1, I2, M1-M8 (FIX_BASE 64b6b20).
+Ruling: keep deferred T1 summary wording, T2 finished pods, T2 conversion drops, T3 long cronjob names, T3 empty uid — reviewer triage agreed; harmless/documented — cost: cosmetic only.
+Final review fix wave: a7d14ce (I1, I2, M1-M8). Re-review: all 10 fixed, no new Critical/Important. Kind re-run: drain (dialog lists pods, re-plans after cordon) and rollback (revision test op) pass.
+STATE: M10 complete; PR + release:minor.
