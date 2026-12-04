@@ -500,6 +500,15 @@ streams don't come back, and a kubeconfig without a usable context is a hard err
 - **Skins**: our own `dark`, `light` and `high-contrast` palettes; `auto` (default) asks the
   terminal for its background (OSC 11, 100 ms timeout) and falls back to `dark`. `:skin name`
   switches live.
+- **Notes:** an unknown key is a warning (flashed once at startup), an unknown guardrail action or
+  skin is a startup error. Settings for a context come from `settings_for`; the connector
+  builds `KubeCluster` with the same read-only value the app shows. Aliases expand to full
+  command lines and extra arguments are appended; one shadowing a built-in is warned about
+  and ignored. Remembered namespaces are the hint-bar list plus the last namespace, saved
+  atomically. Guardrails run after read-only and before any dialog; every matching rule
+  applies and deny beats type-name; a `delete` rule also covers kill; a namespace object is
+  matched by its own name; bulk type-name asks for the count. Skins: `auto` sends OSC 11 and
+  a device-attributes query, waits at most 100 ms, and drains late bytes.
 - **Exit:** on kind, a `*prod*`-style rule blocks delete on a matching context while another
   context still deletes; a per-context read-only follows `:ctx`; aliases work; the light skin
   renders.

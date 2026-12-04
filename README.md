@@ -141,10 +141,45 @@ shows `error: …` in `:pf`; the forward keeps listening and the next connection
 retries. Forwarding changes nothing in the cluster, so it works in read-only
 mode too.
 
+### Config file
+
+Optional. k9s-rs reads `--config PATH`, else
+`$XDG_CONFIG_HOME/k9s-rs/config.toml`, else `~/.config/k9s-rs/config.toml`.
+A missing file is fine. A broken file stops startup with the line that's
+wrong. An unknown key is only a warning, shown once at startup.
+
+```toml
+default_namespace = "shop"     # where to start (-n / -A still win)
+default_view = "deployments"   # what to open (a positional RESOURCE still wins)
+readonly = false               # --readonly always wins
+skin = "auto"                  # auto | dark | light | high-contrast
+
+[aliases]                      # :web opens `pods shop app=web`; :web /x adds a filter
+dp = "deployments"
+web = "pods shop app=web"
+
+[[context]]                    # per context, matched by glob on its name;
+match = "*prod*"               # for each key, the first section that sets it wins
+readonly = true
+skin = "light"
+default_namespace = "payments"
+```
+
+A context's `readonly`, `skin` and `default_namespace` are applied again on
+every `:ctx` switch, so moving from a read-only context to a writable one
+brings the write keys back, unless you started with `--readonly`. The cluster
+client gets the same read-only setting the header shows.
+
+An alias can't replace a built-in name: that alias is ignored, with a warning.
+
+The namespaces in the hint bar, and the one you were last in, are remembered
+per context in `$XDG_STATE_HOME/k9s-rs/state.toml` (`~/.local/state/…`). The
+remembered namespace is used when neither `-n` nor the config names one.
+
 ### Guardrails
 
-`[[guardrail]]` sections in the config file (`~/.config/k9s-rs/config.toml`,
-or `--config PATH`) stop or slow down changes before any dialog opens:
+`[[guardrail]]` sections in the config file stop or slow down changes before
+any dialog opens:
 
 ```toml
 [[guardrail]]
