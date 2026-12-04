@@ -4,15 +4,24 @@ A fast, keyboard-driven terminal UI for Kubernetes, written in Rust.
 
 Inspired by [k9s](https://github.com/derailed/k9s). This is an independent rewrite of the idea, not a port of its code.
 
-> **Status:** MVP. Feedback and issues welcome.
+> **Status:** usable day to day. Feedback and issues welcome.
 
-## Goals
+## Features
 
-- Browse any resource kind, including CRDs, with live updates
-- Familiar k9s-style workflow: `:` commands, `/` filter, single-key actions
-- Logs, shell, describe, YAML, edit, delete, scale, restart
+- Browse any resource kind, including CRDs, with live updates (watches, no polling);
+  a stale watch is flagged and recovers by itself
+- k9s-style workflow: `:` commands with arguments and history, `/` regex, fuzzy and
+  label filters, single-key actions, jump to owner, copy a name
+- Logs that resume after a disconnect, shell, describe, YAML, events, edit, delete,
+  scale, restart
+- Triage: `ctrl-z` faults only, `X` explains what is wrong with an object
+- Bulk and node operations: marks, bulk delete and kill, cordon and drain, CronJob
+  trigger, Deployment rollback
+- Background port-forwards (`shift-f`, `:pf`)
+- A config file: defaults, aliases, per-context read-only, guardrails, skins
 - Snappy with thousands of pods
-- Safe by default: confirmations for destructive actions and a `--readonly` mode
+- Safe by default: every destructive action asks first, `--readonly` disables them all,
+  and Secrets are never shown decoded unless you ask
 
 ## Install
 
