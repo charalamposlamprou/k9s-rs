@@ -78,6 +78,9 @@ spec:
 YAML
   "${k[@]}" -n shop create secret generic db --from-literal=user=admin --from-literal=password=hunter2 --dry-run=client -o yaml | "${k[@]}" apply -f - >/dev/null
   "${k[@]}" -n shop create configmap web-config --from-literal=mode=dev --dry-run=client -o yaml | "${k[@]}" apply -f - >/dev/null
+  # A CronJob to trigger (t) and a Service in front of web.
+  "${k[@]}" -n shop create cronjob nightly-report --image=busybox:1.36 --schedule="0 3 * * *" --dry-run=client -o yaml -- sh -c 'echo report' | "${k[@]}" apply -f - >/dev/null
+  "${k[@]}" -n shop create service clusterip web --tcp=80:80 --dry-run=client -o yaml | "${k[@]}" apply -f - >/dev/null
 
   # Things to explain (X): a bad image, a pod no node will take, a claim
   # that can't be provisioned.

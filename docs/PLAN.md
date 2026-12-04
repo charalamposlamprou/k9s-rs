@@ -452,6 +452,13 @@ streams don't come back, and a kubeconfig without a usable context is a hard err
 - **CronJob `t` trigger**: a Job from the jobTemplate, owned by the CronJob, annotated as a
   manual run. **Deployment `ctrl-l` rollback** to the previous ReplicaSet revision.
 - All confirmed, all refused in read-only (app and client).
+- **Notes:** marks are keyed by uid and reset when a table is rebuilt. Bulk deletes run
+  concurrently and report `deleted 4 of 5: <first error>`. All of a drain's evictions run
+  concurrently, retrying every 2 s until a 60 s deadline, and a 404 counts as evicted. The drain
+  dialog also warns about pods that have no controller. Rollback writes `spec.template` with a
+  JSON Patch, so the server assigns a new revision the way `kubectl rollout undo` does.
+  Deferred: finished pods are left alone during a drain (kubectl deletes them), long CronJob
+  names lose their timestamp suffix, and there is no batch timeout on bulk delete.
 - **Exit:** on kind (verified with kubectl): 5 marked pods deleted, a kill, a drain and
   uncordon, a trigger, a rollback; read-only blocks every one.
 
