@@ -75,14 +75,20 @@ pub async fn serve(
                 let (cluster, shared, report) = (cluster.clone(), shared.clone(), report.clone());
                 let (namespace, pod) = (namespace.clone(), pod.clone());
                 connections.spawn(async move {
-                    let outcome = connection(socket, &*cluster, &namespace, &pod, remote, |ok| {
+                    let set_state = |state: ForwardState| {
                         let mut s = shared.lock().expect("not poisoned");
-                        s.state = match ok {
-                            Ok(()) => ForwardState::Listening,
-                            Err(e) => ForwardState::Error(e),
-                        };
+                        s.state = state;
                         report(&s);
-                    })
+                    };
+                    let outcome = connection(
+                        socket,
+                        &*cluster,
+                        &namespace,
+                        &pod,
+                        remote,
+                        |ok| set_state(ok.map_or_else(ForwardState::Error, |()| ForwardState::Listening)),
+                        |e| set_state(ForwardState::Error(e)),
+                    )
                     .await;
                     if let Err(e) = outcome {
                         tracing::debug!("forward {id}: connection: {e}");
@@ -107,19 +113,33 @@ async fn connection(
     pod: &str,
     remote: u16,
     opened: impl FnOnce(Result<(), String>),
+    errored: impl FnOnce(String),
 ) -> std::io::Result<()> {
-    let mut stream = match cluster.port_forward(namespace, pod, remote).await {
-        Ok(stream) => {
+    let opening = tokio::time::timeout(super::REQUEST_TIMEOUT, cluster.port_forward(namespace, pod, remote));
+    let mut stream = match opening.await {
+        Ok(Ok(stream)) => {
             opened(Ok(()));
             stream
         }
-        Err(e) => {
+        Ok(Err(e)) => {
             // Dropping the socket closes it on the client.
             opened(Err(e.to_string()));
             return Ok(());
         }
+        Err(_) => {
+            opened(Err(format!("{namespace}/{pod}:{remote}: timed out")));
+            return Ok(());
+        }
     };
-    copy_bidirectional(&mut socket, &mut stream).await.map(|_| ())
+    let copied = copy_bidirectional(&mut socket, &mut stream).await.map(|_| ());
+    // An error the pod reported (the stream's, kind `Other`) is shown; a
+    // client that went away (reset, broken pipe) is not the forward's.
+    if let Err(e) = &copied
+        && e.kind() == std::io::ErrorKind::Other
+    {
+        errored(e.to_string());
+    }
+    copied
 }
 
 #[cfg(test)]
@@ -161,9 +181,15 @@ pub mod tests {
 
     /// Nothing listens on the port any more. (Not a rebind: a parallel
     /// test's client socket may be handed the port the moment it is free.)
+    /// Retried briefly, in case a parallel test's listener got the number.
     pub async fn assert_closed(port: u16) {
-        let res = TcpStream::connect(("127.0.0.1", port)).await;
-        assert!(res.is_err(), "port {port} still accepts connections");
+        for _ in 0..10 {
+            if TcpStream::connect(("127.0.0.1", port)).await.is_err() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("port {port} still accepts connections");
     }
 
     async fn echo(port: u16, msg: &[u8]) -> Vec<u8> {
@@ -201,6 +227,32 @@ pub mod tests {
         until(&reports, |i| matches!(&i.state, ForwardState::Error(e) if e.contains("pod not found"))).await;
         assert_eq!(echo(port, b"ping").await, b"ping");
         until(&reports, |i| i.state == ForwardState::Listening).await;
+    }
+
+    #[tokio::test]
+    async fn an_error_from_the_pod_marks_error_and_the_listener_keeps_accepting() {
+        let cluster = Arc::new(FakeCluster::new());
+        *cluster.port_forward_stream_error.lock().unwrap() = Some("connection refused".into());
+        let (port, reports, _h) = start(cluster.clone()).await;
+        let mut c = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let mut buf = [0; 1];
+        let _ = tokio::time::timeout(Duration::from_secs(5), c.read(&mut buf)).await.unwrap();
+        until(&reports, |i| matches!(&i.state, ForwardState::Error(e) if e.contains("connection refused"))).await;
+        *cluster.port_forward_stream_error.lock().unwrap() = None;
+        assert_eq!(echo(port, b"ping").await, b"ping");
+        until(&reports, |i| i.state == ForwardState::Listening).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn opening_a_stream_that_hangs_times_out_with_an_error() {
+        let mut cluster = FakeCluster::new();
+        cluster.port_forward_hanging = true;
+        let (port, reports, _h) = start(Arc::new(cluster)).await;
+        let mut c = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let mut buf = [0; 1];
+        assert_eq!(c.read(&mut buf).await.unwrap_or(0), 0, "closed on the client");
+        until(&reports, |i| matches!(&i.state, ForwardState::Error(e) if e.contains("timed out"))).await;
+        assert_eq!(reports.lock().unwrap().last().unwrap().connections, 0);
     }
 
     #[tokio::test]

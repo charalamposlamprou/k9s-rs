@@ -53,6 +53,11 @@ pub struct FakeCluster {
     /// `port_forward` calls refused before they succeed; `usize::MAX` is
     /// forever.
     pub port_forward_failures: Mutex<usize>,
+    /// While set, `port_forward` yields a stream that fails on read with
+    /// this message (as a pod refusing the port does).
+    pub port_forward_stream_error: Mutex<Option<String>>,
+    /// `port_forward` never answers.
+    pub port_forward_hanging: bool,
     /// Every JSON Patch sent, in order.
     pub patches: Mutex<Vec<serde_json::Value>>,
     /// Every object created, in order.
@@ -76,6 +81,8 @@ impl FakeCluster {
             events: Vec::new(),
             changes: Mutex::default(),
             port_forward_failures: Mutex::default(),
+            port_forward_stream_error: Mutex::default(),
+            port_forward_hanging: false,
             evict_blocked: Mutex::default(),
             evict_hanging: Vec::new(),
             cordon_hanging: false,
@@ -318,6 +325,12 @@ impl Cluster for FakeCluster {
         pod: &str,
         port: u16,
     ) -> Result<Box<dyn AsyncReadWrite>, ClusterError> {
+        if self.port_forward_hanging {
+            std::future::pending::<()>().await;
+        }
+        if let Some(msg) = self.port_forward_stream_error.lock().unwrap().clone() {
+            return Ok(Box::new(BrokenStream(msg)));
+        }
         {
             let mut failures = self.port_forward_failures.lock().unwrap();
             if *failures > 0 {
@@ -364,5 +377,42 @@ impl Cluster for FakeCluster {
             async move { keep.then_some(ev) }
         });
         stream::iter(init).chain(live).boxed()
+    }
+}
+
+/// A stream whose reads fail, and whose writes go nowhere.
+struct BrokenStream(String);
+
+impl tokio::io::AsyncRead for BrokenStream {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+        _: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Err(std::io::Error::other(self.0.clone())))
+    }
+}
+
+impl tokio::io::AsyncWrite for BrokenStream {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::task::Poll::Ready(Ok(buf.len()))
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
     }
 }

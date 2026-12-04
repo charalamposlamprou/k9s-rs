@@ -357,24 +357,39 @@ impl Forwards {
         Self::publish(&self.infos, &tx);
     }
 
+    /// Stops one. The app is told once the listener is really dropped, so
+    /// the port is free by then; an effect in the same batch that wants it
+    /// (a restart) can still find it taken.
     fn stop(&mut self, id: u64, tx: &UnboundedSender<AppEvent>) {
-        if let Some(h) = self.tasks.remove(&id) {
-            h.abort();
-        }
         self.infos.lock().expect("not poisoned").remove(&id);
-        Self::publish(&self.infos, tx);
+        let task = self.tasks.remove(&id);
+        let (infos, tx) = (self.infos.clone(), tx.clone());
+        tokio::spawn(async move {
+            if let Some(h) = task {
+                h.abort();
+                let _ = h.await;
+            }
+            Self::publish(&infos, &tx);
+        });
     }
 
     /// Stops them all (a context switch or exit), for good.
     fn stop_all(&mut self, tx: &UnboundedSender<AppEvent>) {
-        let had = !self.tasks.is_empty();
-        for (_, h) in self.tasks.drain() {
-            h.abort();
-        }
         self.infos.lock().expect("not poisoned").clear();
-        if had {
-            Self::publish(&self.infos, tx);
+        if self.tasks.is_empty() {
+            return;
         }
+        let tasks: Vec<_> = self.tasks.drain().map(|(_, h)| h).collect();
+        let (infos, tx) = (self.infos.clone(), tx.clone());
+        tokio::spawn(async move {
+            for h in &tasks {
+                h.abort();
+            }
+            for h in tasks {
+                let _ = h.await;
+            }
+            Self::publish(&infos, &tx);
+        });
     }
 }
 
@@ -1119,8 +1134,6 @@ mod tests {
         exec.run(Effect::StopForward(id));
         let list = next_forwards(&mut rx).await;
         assert_eq!(list.iter().map(|f| f.id).collect::<Vec<_>>(), vec![id + 1]);
-        // An abort lands when the runtime next runs the task.
-        tokio::task::yield_now().await;
         forward::tests::assert_closed(port).await;
     }
 
@@ -1144,7 +1157,6 @@ mod tests {
         let port = next_forwards(&mut rx).await[0].local;
         exec.stop_all();
         assert!(next_forwards(&mut rx).await.is_empty());
-        tokio::task::yield_now().await;
         forward::tests::assert_closed(port).await;
     }
 

@@ -378,7 +378,10 @@ impl Cluster for KubeCluster {
         let mut forwarder = api.portforward(pod, &[port]).await?;
         let stream =
             forwarder.take_stream(port).ok_or_else(|| ClusterError::Other(format!("no stream for port {port}")))?;
-        Ok(Box::new(ForwardedStream { stream, forwarder }))
+        let error = forwarder
+            .take_error(port)
+            .map(|f| Box::pin(f) as std::pin::Pin<Box<dyn Future<Output = Option<String>> + Send>>);
+        Ok(Box::new(ForwardedStream { stream, forwarder, error }))
     }
 
     async fn shell(&self, target: &LogTarget, size: (u16, u16)) -> Result<AttachedProcess, ClusterError> {
@@ -469,6 +472,9 @@ fn watch_backoff() -> watcher::ExponentialBackoff {
 struct ForwardedStream {
     stream: tokio::io::DuplexStream,
     forwarder: kube::api::Portforwarder,
+    /// What the pod reports when the port can't be used (e.g. connection
+    /// refused); surfaced as a read error.
+    error: Option<std::pin::Pin<Box<dyn Future<Output = Option<String>> + Send>>>,
 }
 
 impl Drop for ForwardedStream {
@@ -483,7 +489,24 @@ impl tokio::io::AsyncRead for ForwardedStream {
         cx: &mut std::task::Context<'_>,
         buf: &mut tokio::io::ReadBuf<'_>,
     ) -> std::task::Poll<io::Result<()>> {
-        std::pin::Pin::new(&mut self.stream).poll_read(cx, buf)
+        use std::task::Poll;
+        let this = &mut *self;
+        let read = std::pin::Pin::new(&mut this.stream).poll_read(cx, buf);
+        // Data first; on a wait or the end, the pod's error explains why.
+        if matches!(&read, Poll::Ready(Ok(())) if !buf.filled().is_empty()) {
+            return read;
+        }
+        if let Some(error) = this.error.as_mut() {
+            match error.as_mut().poll(cx) {
+                Poll::Ready(Some(msg)) => {
+                    this.error = None;
+                    return Poll::Ready(Err(io::Error::other(msg)));
+                }
+                Poll::Ready(None) => this.error = None,
+                Poll::Pending => {}
+            }
+        }
+        read
     }
 }
 
