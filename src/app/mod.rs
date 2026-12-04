@@ -18,7 +18,7 @@ use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
 
 use crate::cluster::{ClusterInfo, LogOpts, LogTarget, WatchParams};
-use crate::config::{GuardAction, Settings};
+use crate::config::{GuardAction, Settings, Skin};
 use crate::explain_gather::ExplainKinds;
 use crate::feed::WatchHealth;
 use crate::model::age;
@@ -184,6 +184,8 @@ pub enum Effect {
         kinds: Box<ExplainKinds>,
     },
     SwitchContext(String),
+    /// Switches the palette; the runtime resolves `auto`.
+    SetSkin(Skin),
     /// Remembers the context's namespaces for the next run.
     SaveNamespaces {
         context: String,
@@ -1842,6 +1844,7 @@ impl App {
             }
             Ok(Some(Command::Context(None))) => (self.open_contexts(), false),
             Ok(Some(Command::Forwards)) => (self.open_forwards(), false),
+            Ok(Some(Command::Skin(name))) => (self.set_skin(name.as_deref()), false),
             Ok(Some(Command::Context(Some(name)))) => (self.switch_context(&name), false),
             Ok(Some(Command::Resource { .. })) if self.server_version == ServerVersion::NoContext => {
                 self.flash_error("pick a context first");
@@ -2228,6 +2231,21 @@ impl App {
         vec![Effect::SwitchContext(name.to_owned())]
     }
 
+    /// `:skin <name>` switches; with no name, says which is on.
+    fn set_skin(&mut self, name: Option<&str>) -> Vec<Effect> {
+        let Some(name) = name else {
+            self.flash_info(format!("skin: {}", self.settings.skin.name()));
+            return Vec::new();
+        };
+        let Some(skin) = Skin::parse(&name.to_lowercase()) else {
+            self.flash_error(format!("unknown skin {name:?} (expected auto, dark, light or high-contrast)"));
+            return Vec::new();
+        };
+        self.settings.skin = skin;
+        self.flash_info(format!("skin: {}", skin.name()));
+        vec![Effect::SetSkin(skin)]
+    }
+
     /// A new cluster: everything starts over, as at launch, with that
     /// context's settings.
     fn context_switched(
@@ -2249,6 +2267,7 @@ impl App {
         self.contexts = contexts;
         self.flash_info(format!("switched to {}", self.info.context));
         effects.extend(self.start());
+        effects.push(Effect::SetSkin(self.settings.skin));
         effects
     }
 }

@@ -1,21 +1,119 @@
 //! The palette. Indexed colors, so it looks the same on any 256-color
 //! terminal, on the terminal's own background.
+//!
+//! The palette is chosen at runtime (`:skin`, the config): one for the
+//! process, which a thread can override with [`with`]. Tests render with
+//! `with`, so they never see another test's skin.
+
+use std::cell::Cell;
+use std::sync::RwLock;
 
 use ratatui::style::{Color, Modifier, Style};
 
+use crate::config::Skin;
 use crate::model::row::Health;
 
-pub const ACCENT: Color = Color::Indexed(37); // teal
-pub const WARN: Color = Color::Indexed(214); // amber
-pub const ERROR: Color = Color::Indexed(167); // soft red
-pub const DIM: Color = Color::Indexed(244); // grey
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Palette {
+    pub accent: Color,
+    pub warn: Color,
+    pub error: Color,
+    pub dim: Color,
+    /// Text on an accent background (the brand, the selection, a match).
+    pub on_accent: Color,
+    /// Text on a warn background.
+    pub on_warn: Color,
+    /// Added to the selection and errors.
+    pub emphasis: Modifier,
+}
+
+impl Palette {
+    /// For a dark background.
+    pub const fn dark() -> Self {
+        Self {
+            accent: Color::Indexed(37), // teal
+            warn: Color::Indexed(214),  // amber
+            error: Color::Indexed(167), // soft red
+            dim: Color::Indexed(244),   // grey
+            on_accent: Color::Black,
+            on_warn: Color::Black,
+            emphasis: Modifier::empty(),
+        }
+    }
+
+    /// For a light background: darker hues, white text on them.
+    pub const fn light() -> Self {
+        Self {
+            accent: Color::Indexed(24), // deep blue-teal
+            warn: Color::Indexed(130),  // burnt orange
+            error: Color::Indexed(124), // dark red
+            dim: Color::Indexed(241),   // dark grey
+            on_accent: Color::Indexed(231),
+            on_warn: Color::Indexed(231),
+            emphasis: Modifier::empty(),
+        }
+    }
+
+    /// The 16 basic colors, which every terminal (and its theme) keeps
+    /// readable, and bold where it matters.
+    pub const fn high_contrast() -> Self {
+        Self {
+            accent: Color::LightCyan,
+            warn: Color::LightYellow,
+            error: Color::LightRed,
+            dim: Color::Gray,
+            on_accent: Color::Black,
+            on_warn: Color::Black,
+            emphasis: Modifier::BOLD,
+        }
+    }
+
+    /// `skin`'s palette; `auto` follows the background, dark if unknown.
+    pub fn for_skin(skin: Skin, dark_background: bool) -> Self {
+        match skin {
+            Skin::Auto if dark_background => Self::dark(),
+            Skin::Auto | Skin::Light => Self::light(),
+            Skin::Dark => Self::dark(),
+            Skin::HighContrast => Self::high_contrast(),
+        }
+    }
+}
+
+static PALETTE: RwLock<Palette> = RwLock::new(Palette::dark());
+
+thread_local! {
+    static OVERRIDE: Cell<Option<Palette>> = const { Cell::new(None) };
+}
+
+/// Sets the process's palette.
+pub fn set(palette: Palette) {
+    *PALETTE.write().unwrap_or_else(|e| e.into_inner()) = palette;
+}
+
+/// The palette in effect on this thread.
+pub fn current() -> Palette {
+    OVERRIDE.with(Cell::get).unwrap_or_else(|| *PALETTE.read().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// Runs `f` with `palette` on this thread only.
+pub fn with<R>(palette: Palette, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<Palette>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            OVERRIDE.with(|o| o.set(self.0));
+        }
+    }
+    let _restore = Restore(OVERRIDE.with(|o| o.replace(Some(palette))));
+    f()
+}
 
 pub fn brand() -> Style {
-    Style::new().fg(Color::Black).bg(ACCENT).add_modifier(Modifier::BOLD)
+    let p = current();
+    Style::new().fg(p.on_accent).bg(p.accent).add_modifier(Modifier::BOLD)
 }
 
 pub fn label() -> Style {
-    Style::new().fg(DIM)
+    Style::new().fg(current().dim)
 }
 
 pub fn value() -> Style {
@@ -23,71 +121,76 @@ pub fn value() -> Style {
 }
 
 pub fn key() -> Style {
-    Style::new().fg(ACCENT).add_modifier(Modifier::BOLD)
+    Style::new().fg(current().accent).add_modifier(Modifier::BOLD)
 }
 
 pub fn border() -> Style {
-    Style::new().fg(DIM)
+    Style::new().fg(current().dim)
 }
 
 pub fn title() -> Style {
-    Style::new().fg(ACCENT).add_modifier(Modifier::BOLD)
+    Style::new().fg(current().accent).add_modifier(Modifier::BOLD)
 }
 
 pub fn warn() -> Style {
-    Style::new().fg(WARN).add_modifier(Modifier::BOLD)
+    Style::new().fg(current().warn).add_modifier(Modifier::BOLD)
 }
 
 pub fn error() -> Style {
-    Style::new().fg(ERROR)
+    let p = current();
+    Style::new().fg(p.error).add_modifier(p.emphasis)
 }
 
 /// The mark gutter and the `[n marked]` title.
 pub fn marker() -> Style {
-    Style::new().fg(ACCENT).add_modifier(Modifier::BOLD)
+    Style::new().fg(current().accent).add_modifier(Modifier::BOLD)
 }
 
 pub fn count() -> Style {
-    Style::new().fg(WARN)
+    Style::new().fg(current().warn)
 }
 
 pub fn header() -> Style {
-    Style::new().fg(DIM).add_modifier(Modifier::BOLD)
+    Style::new().fg(current().dim).add_modifier(Modifier::BOLD)
 }
 
 pub fn sort_arrow() -> Style {
-    Style::new().fg(ACCENT)
+    Style::new().fg(current().accent)
 }
 
 pub fn selected() -> Style {
-    Style::new().fg(Color::Black).bg(ACCENT)
+    let p = current();
+    Style::new().fg(p.on_accent).bg(p.accent).add_modifier(p.emphasis)
 }
 
 pub fn health(h: Health) -> Style {
+    let p = current();
     match h {
         Health::Ok => Style::new(),
-        Health::Warn => Style::new().fg(WARN),
-        Health::Error => Style::new().fg(ERROR),
-        Health::Done => Style::new().fg(DIM),
+        Health::Warn => Style::new().fg(p.warn),
+        Health::Error => Style::new().fg(p.error).add_modifier(p.emphasis),
+        Health::Done => Style::new().fg(p.dim),
     }
 }
 
 pub fn ghost() -> Style {
-    Style::new().fg(DIM)
+    Style::new().fg(current().dim)
 }
 
 pub fn filter() -> Style {
-    Style::new().fg(ACCENT)
+    Style::new().fg(current().accent)
 }
 
 pub fn yaml_key() -> Style {
-    Style::new().fg(ACCENT)
+    Style::new().fg(current().accent)
 }
 
 pub fn match_other() -> Style {
-    Style::new().fg(Color::Black).bg(WARN)
+    let p = current();
+    Style::new().fg(p.on_warn).bg(p.warn)
 }
 
 pub fn match_current() -> Style {
-    Style::new().fg(Color::Black).bg(ACCENT).add_modifier(Modifier::BOLD)
+    let p = current();
+    Style::new().fg(p.on_accent).bg(p.accent).add_modifier(Modifier::BOLD)
 }

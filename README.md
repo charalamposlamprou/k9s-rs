@@ -84,7 +84,7 @@ Logs never go to the terminal.
 
 | Key | |
 |---|---|
-| `:` | command: a resource (`:po`, `:deploy kube-system`, `:svc all`, any CRD by name or short name; add a `/filter` and/or a label selector in any order: `:po shop /web app=web,tier!=db`, `:po -A env in (a,b)`), `:ctx [name]`, `:pf`, or `:q`. `tab` completes |
+| `:` | command: a resource (`:po`, `:deploy kube-system`, `:svc all`, any CRD by name or short name; add a `/filter` and/or a label selector in any order: `:po shop /web app=web,tier!=db`, `:po -A env in (a,b)`), `:ctx [name]`, `:pf`, `:skin [name]`, or `:q`. `tab` completes |
 | `enter` | open: a workload's or service's pods, a namespace's pods, a pod's containers, a container's logs, a CRD's objects, a context |
 | `y` / `d` | YAML / describe (with events). `/` searches, `n`/`N` jump between matches, `w` wraps |
 | `x` | in a Secret's YAML: reveal the decoded values (asks first); again to mask |
@@ -165,6 +165,18 @@ matched by its own name, so `namespaces = ["payments"]` protects deleting
 object's name is typed (for marked rows, their count); edit and shell, which
 otherwise don't ask, get that dialog too. Rules only add caution: with none
 matching, everything works as above, and read-only mode still refuses first.
+
+### Skins
+
+`skin = "auto"` (the default), `"dark"`, `"light"` or `"high-contrast"`, at
+the top of the config file or in a `[[context]]` section; a context's skin
+applies whenever you switch to it. `auto` asks the terminal for its
+background color (OSC 11) once at startup, waiting at most 100 ms, and uses
+`dark` when it gets no answer (tmux, some terminals). `high-contrast` sticks
+to the 16 basic colors, with bold on the selection and errors.
+
+`:skin <name>` switches live, until the next `:ctx`; `:skin` alone says which
+is on.
 
 ## Development
 

@@ -2958,3 +2958,41 @@ fn the_typed_input_stops_at_the_longest_kubernetes_name() {
     type_str(&mut app, &"a".repeat(300));
     assert_eq!(typed(&app).1.len(), 253);
 }
+
+#[test]
+fn skin_switches_live_and_names_unknown_ones() {
+    use crate::config::Skin;
+    let mut app = app();
+    let effects = type_str(&mut app, ":skin light\n");
+    assert!(matches!(&effects[..], [Effect::SetSkin(Skin::Light)]), "{effects:?}");
+    assert_eq!(app.settings.skin, Skin::Light);
+    let effects = type_str(&mut app, ":skin high-contrast\n");
+    assert!(matches!(&effects[..], [Effect::SetSkin(Skin::HighContrast)]), "{effects:?}");
+    // No argument: the current one.
+    assert!(type_str(&mut app, ":skin\n").is_empty());
+    let flash = app.flash.clone().unwrap();
+    assert_eq!((flash.text.as_str(), flash.error), ("skin: high-contrast", false));
+    assert!(type_str(&mut app, ":skin nope\n").is_empty());
+    let flash = app.flash.clone().unwrap();
+    assert!(flash.error && flash.text.contains("nope"), "{flash:?}");
+    assert_eq!(app.settings.skin, Skin::HighContrast);
+}
+
+#[test]
+fn skin_completes() {
+    let mut app = app();
+    type_str(&mut app, ":ski\t");
+    assert_eq!(app.prompt.as_ref().unwrap().input, "skin");
+}
+
+#[test]
+fn a_context_switch_applies_that_contexts_skin() {
+    use crate::config::Skin;
+    let mut app = app();
+    let effects = app.update(switched("prod", settings(|s| s.skin = Skin::Light), Remembered::default()));
+    assert!(effects.iter().any(|e| matches!(e, Effect::SetSkin(Skin::Light))), "{effects:?}");
+    // Back to one without a skin: auto again, whatever `:skin` set.
+    type_str(&mut app, ":skin dark\n");
+    let effects = app.update(switched("dev", Settings::default(), Remembered::default()));
+    assert!(effects.iter().any(|e| matches!(e, Effect::SetSkin(Skin::Auto))), "{effects:?}");
+}

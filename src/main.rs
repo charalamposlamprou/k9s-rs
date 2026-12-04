@@ -5,11 +5,12 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use clap::{CommandFactory, Parser};
 
-use k9s_rs::app::{App, StartView, alias_warnings};
+use k9s_rs::app::{App, ServerVersion, StartView, alias_warnings};
 use k9s_rs::cli::{Args, Sub};
 use k9s_rs::cluster::Cluster;
 use k9s_rs::cluster::disconnected::Disconnected;
 use k9s_rs::cluster::kube::{ConnectOpts, KubeCluster, Startup, load_contexts, startup};
+use k9s_rs::ui::theme::{self, Palette};
 use k9s_rs::{config, logging, state, tui};
 
 fn main() -> Result<()> {
@@ -49,6 +50,11 @@ fn main() -> Result<()> {
     if !io::stdout().is_terminal() || !io::stdin().is_terminal() {
         bail!("k9s-rs needs an interactive terminal");
     }
+    // Before the TUI, so the reply never reaches the key reader; once, as
+    // the background doesn't change with the context.
+    let dark_background =
+        if config.may_use_auto_skin() { tui::background::detect(Duration::from_millis(100)) } else { None }
+            .unwrap_or(true);
 
     // Each context gets its own settings; the cluster enforces the same
     // read-only mode the app shows.
@@ -79,8 +85,15 @@ fn main() -> Result<()> {
             (Arc::new(Disconnected::new(contexts.all)), app)
         }
     };
+    // A picker start has no context yet: the top-level skin.
+    let skin = if app.server_version == ServerVersion::NoContext {
+        config.skin.unwrap_or_default()
+    } else {
+        app.settings.skin
+    };
+    theme::set(Palette::for_skin(skin, dark_background));
     app.flash_config_warnings(&warnings);
-    let res = tui::run(&rt, cluster, connector, app, tui::Memory { path: state_path, state });
+    let res = tui::run(&rt, cluster, connector, app, tui::Memory { path: state_path, state }, dark_background);
     // Don't wait on a hung API request on the way out.
     rt.shutdown_timeout(Duration::from_millis(200));
     tracing::info!("exiting");

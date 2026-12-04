@@ -7,6 +7,7 @@
 //! Editing and shells take the terminal over: the loop stops reading input,
 //! leaves the TUI, runs them, and comes back with a full redraw.
 
+pub mod background;
 mod clipboard;
 mod forward;
 mod logstream;
@@ -110,7 +111,16 @@ impl Drop for TuiGuard {
     }
 }
 
-pub fn run(rt: &Runtime, cluster: Arc<dyn Cluster>, connector: Connector, app: App, memory: Memory) -> Result<()> {
+/// `dark_background` is what [`background::detect`] found (dark if it
+/// found nothing), for the `auto` skin on every `:ctx`.
+pub fn run(
+    rt: &Runtime,
+    cluster: Arc<dyn Cluster>,
+    connector: Connector,
+    app: App,
+    memory: Memory,
+    dark_background: bool,
+) -> Result<()> {
     // Restore the terminal before the panic message prints, or it lands in
     // the alternate screen in raw mode and the shell is left unusable.
     let prev = std::panic::take_hook();
@@ -122,7 +132,7 @@ pub fn run(rt: &Runtime, cluster: Arc<dyn Cluster>, connector: Connector, app: A
     enter_tui()?;
     let _guard = TuiGuard;
     let mut term = Terminal::new(CrosstermBackend::new(io::stdout()))?;
-    rt.block_on(event_loop(&mut term, cluster, connector, app, memory))
+    rt.block_on(event_loop(&mut term, cluster, connector, app, memory, dark_background))
 }
 
 async fn event_loop(
@@ -131,6 +141,7 @@ async fn event_loop(
     connector: Connector,
     mut app: App,
     memory: Memory,
+    dark_background: bool,
 ) -> Result<()> {
     let (tx, mut rx) = mpsc::unbounded_channel();
     let mut input = Some(InputThread::start(tx.clone()));
@@ -144,6 +155,7 @@ async fn event_loop(
         version: None,
         forwards: Forwards::default(),
         saver: Saver::new(memory),
+        dark_background,
     };
     // Test hook for the terminal-restore check in scripts/: panic once the
     // first frame is on screen.
@@ -323,6 +335,8 @@ struct Executor {
     version: Option<JoinHandle<()>>,
     forwards: Forwards,
     saver: Saver,
+    /// What the terminal said its background is, for the `auto` skin.
+    dark_background: bool,
 }
 
 /// Saves the remembered namespaces off the loop, newest last.
@@ -696,6 +710,7 @@ impl Executor {
             Effect::SaveNamespaces { context, favorites, namespace } => {
                 self.saver.save(context, Remembered { favorites, namespace: Some(namespace) });
             }
+            Effect::SetSkin(skin) => ui::theme::set(ui::theme::Palette::for_skin(skin, self.dark_background)),
             Effect::SwitchContext(name) => {
                 let (connector, switched) = (self.connector.clone(), self.switched.clone());
                 let remembered = self.saver.remembered(&name);
@@ -1245,6 +1260,7 @@ mod tests {
             version: None,
             forwards: Forwards::default(),
             saver: Saver::new(memory),
+            dark_background: true,
         };
         (exec, rx)
     }

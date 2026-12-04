@@ -817,3 +817,40 @@ fn a_read_only_context_flags_the_header_and_drops_write_keys_until_left() {
     assert!(!screen.contains("READONLY"), "{screen}");
     assert!(screen.lines().last().unwrap().contains("<^d> delete"), "{screen}");
 }
+
+#[test]
+fn the_light_palette_colors_the_screen() {
+    let mut app = app("shop", false);
+    pods(&mut app, &[("shop", "api-1", 45), ("shop", "web-crash", 60)]);
+    let light = theme::Palette::light();
+    let buf = theme::with(light, || {
+        let mut term = Terminal::new(TestBackend::new(100, 10)).unwrap();
+        term.draw(|f| draw(f, &mut app)).unwrap();
+        term.backend().buffer().clone()
+    });
+    let find = |name: &str| {
+        (0..buf.area.height)
+            .flat_map(|y| (0..buf.area.width).map(move |x| (x, y)))
+            .find(|&(x, y)| (0..name.len() as u16).all(|i| buf[(x + i, y)].symbol() == &name[i as usize..=i as usize]))
+            .expect(name)
+    };
+    // The selected row is on the accent; a failing one is in the error color.
+    let (x, y) = find("api-1");
+    assert_eq!((buf[(x, y)].fg, buf[(x, y)].bg), (light.on_accent, light.accent));
+    let (x, y) = find("web-crash");
+    assert_eq!(buf[(x, y)].fg, light.error);
+    assert_ne!(light.accent, theme::Palette::dark().accent);
+    // The override is this thread's, and over once `with` returns.
+    assert_eq!(theme::current(), theme::Palette::dark());
+}
+
+#[test]
+fn high_contrast_is_bold_where_it_matters() {
+    let hc = theme::Palette::high_contrast();
+    theme::with(hc, || {
+        assert!(theme::selected().add_modifier.contains(ratatui::style::Modifier::BOLD));
+        assert!(theme::error().add_modifier.contains(ratatui::style::Modifier::BOLD));
+        assert_eq!(theme::error().fg, Some(hc.error));
+    });
+    assert!(!theme::selected().add_modifier.contains(ratatui::style::Modifier::BOLD));
+}

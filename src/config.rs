@@ -32,6 +32,15 @@ impl Skin {
             _ => return None,
         })
     }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Skin::Auto => "auto",
+            Skin::Dark => "dark",
+            Skin::Light => "light",
+            Skin::HighContrast => "high-contrast",
+        }
+    }
 }
 
 /// What a guardrail can apply to. Not `Action`: that is the app keymap's.
@@ -263,6 +272,12 @@ pub fn load(explicit: Option<&Path>) -> Result<(Config, Vec<String>), String> {
 }
 
 impl Config {
+    /// Whether any context could get the `auto` skin, so the terminal's
+    /// background is worth asking about.
+    pub fn may_use_auto_skin(&self) -> bool {
+        self.skin.unwrap_or_default() == Skin::Auto || self.contexts.iter().any(|c| c.skin == Some(Skin::Auto))
+    }
+
     /// Precedence per key: `--readonly`, the first matching `[[context]]`
     /// that sets it, the top level, the default. Aliases, the default view
     /// and guardrails are global.
@@ -476,6 +491,13 @@ readonly = false
         // Global keys, sorted aliases.
         assert_eq!(s.default_view.as_deref(), Some("pods"));
         assert_eq!(s.aliases, vec![("a".into(), "1".into()), ("b".into(), "2".into())]);
+    }
+
+    #[test]
+    fn auto_skin_is_possible_unless_every_skin_is_set() {
+        assert!(Config::default().may_use_auto_skin());
+        assert!(!ok("skin = \"dark\"\n[[context]]\nmatch = \"x\"\nskin = \"light\"\n").may_use_auto_skin());
+        assert!(ok("skin = \"dark\"\n[[context]]\nmatch = \"x\"\nskin = \"auto\"\n").may_use_auto_skin());
     }
 
     #[test]
