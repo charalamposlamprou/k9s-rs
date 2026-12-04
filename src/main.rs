@@ -22,6 +22,16 @@ fn main() -> Result<()> {
     let log = logging::init(args.log_file.as_deref(), &args.log_level)?;
     tracing::info!(version = env!("CARGO_PKG_VERSION"), log = %log.path.display(), "starting");
 
+    // A broken config is fatal; the TUI isn't up yet, so stderr is safe.
+    // Task 2 applies it; for now it is only validated.
+    let _config = match k9s_rs::config::load(args.config.as_deref()) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("k9s-rs: config {}: {e}", k9s_rs::config::config_path(args.config.as_deref()).display());
+            std::process::exit(1);
+        }
+    };
+
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     let opts =
         ConnectOpts { kubeconfig: args.kubeconfig.clone(), context: args.context.clone(), readonly: args.readonly };
