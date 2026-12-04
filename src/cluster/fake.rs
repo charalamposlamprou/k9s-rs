@@ -10,7 +10,7 @@ use futures::stream::{self, BoxStream};
 use kube::core::DynamicObject;
 use tokio::sync::broadcast;
 
-use super::{Cluster, ClusterError, ClusterInfo, LogOpts, LogTarget, WatchEvent, WatchParams};
+use super::{AsyncReadWrite, Cluster, ClusterError, ClusterInfo, LogOpts, LogTarget, WatchEvent, WatchParams};
 use crate::model::columns::PrinterColumn;
 use crate::model::registry::{Registry, ResourceKind};
 use k8s_openapi::api::core::v1::Event;
@@ -50,6 +50,9 @@ pub struct FakeCluster {
     pub failing_deletes: Vec<String>,
     /// Names whose deletion never answers.
     pub delete_hanging: Vec<String>,
+    /// `port_forward` calls refused before they succeed; `usize::MAX` is
+    /// forever.
+    pub port_forward_failures: Mutex<usize>,
     /// Every JSON Patch sent, in order.
     pub patches: Mutex<Vec<serde_json::Value>>,
     /// Every object created, in order.
@@ -72,6 +75,7 @@ impl FakeCluster {
             log_calls: Mutex::default(),
             events: Vec::new(),
             changes: Mutex::default(),
+            port_forward_failures: Mutex::default(),
             evict_blocked: Mutex::default(),
             evict_hanging: Vec::new(),
             cordon_hanging: false,
@@ -305,6 +309,30 @@ impl Cluster for FakeCluster {
 
     async fn shell(&self, _target: &LogTarget, _size: (u16, u16)) -> Result<kube::api::AttachedProcess, ClusterError> {
         Err(ClusterError::Other("the fake cluster has no shell".into()))
+    }
+
+    /// An in-memory stream that echoes what it is sent.
+    async fn port_forward(
+        &self,
+        namespace: &str,
+        pod: &str,
+        port: u16,
+    ) -> Result<Box<dyn AsyncReadWrite>, ClusterError> {
+        {
+            let mut failures = self.port_forward_failures.lock().unwrap();
+            if *failures > 0 {
+                if *failures != usize::MAX {
+                    *failures -= 1;
+                }
+                return Err(ClusterError::Other(format!("{namespace}/{pod}:{port}: pod not found")));
+            }
+        }
+        let (ours, mut theirs) = tokio::io::duplex(64 * 1024);
+        tokio::spawn(async move {
+            let (mut r, mut w) = tokio::io::split(&mut theirs);
+            let _ = tokio::io::copy(&mut r, &mut w).await;
+        });
+        Ok(Box::new(ours))
     }
 
     async fn printer_columns(&self, kind: &ResourceKind) -> Result<Option<Vec<PrinterColumn>>, ClusterError> {

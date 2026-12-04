@@ -10,6 +10,7 @@ use ::kube::core::DynamicObject;
 use async_trait::async_trait;
 use futures::stream::BoxStream;
 use k8s_openapi::api::core::v1::Event;
+use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::model::columns::PrinterColumn;
 use crate::model::registry::ResourceKind;
@@ -97,6 +98,11 @@ pub enum WatchEvent {
     Error(String),
 }
 
+/// A byte stream to a port on a pod.
+pub trait AsyncReadWrite: AsyncRead + AsyncWrite + Send + Unpin {}
+
+impl<T: AsyncRead + AsyncWrite + Send + Unpin> AsyncReadWrite for T {}
+
 #[async_trait]
 pub trait Cluster: Send + Sync + 'static {
     fn info(&self) -> &ClusterInfo;
@@ -178,6 +184,15 @@ pub trait Cluster: Send + Sync + 'static {
     /// An interactive shell in a container, with a terminal of `size`
     /// (columns, rows).
     async fn shell(&self, target: &LogTarget, size: (u16, u16)) -> Result<::kube::api::AttachedProcess, ClusterError>;
+
+    /// A byte stream to `port` on a pod, one per connection. Not a change to
+    /// the cluster, so read-only mode allows it.
+    async fn port_forward(
+        &self,
+        namespace: &str,
+        pod: &str,
+        port: u16,
+    ) -> Result<Box<dyn AsyncReadWrite>, ClusterError>;
 
     /// The printer columns of `kind`'s CRD at its version; `None` if it
     /// isn't a CRD.

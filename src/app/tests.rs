@@ -2062,3 +2062,30 @@ fn ctrl_l_on_other_kinds_does_nothing() {
     assert!(app.update(ctrl('l')).is_empty());
     assert!(app.overlay.is_none());
 }
+
+#[test]
+fn forwards_events_replace_the_list() {
+    use crate::model::ports::ForwardState;
+    let mut app = app();
+    let info = ForwardInfo {
+        id: 1,
+        target: "pod shop/web-1".into(),
+        local: 8080,
+        remote: 80,
+        connections: 0,
+        state: ForwardState::Listening,
+    };
+    app.update(AppEvent::Forwards(vec![info.clone()]));
+    assert_eq!(app.forwards, vec![info]);
+    app.update(AppEvent::Forwards(Vec::new()));
+    assert!(app.forwards.is_empty());
+}
+
+#[test]
+fn a_failed_forward_flashes_an_error() {
+    let mut app = app();
+    app.update(AppEvent::ForwardFailed("127.0.0.1:8080: address already in use".into()));
+    let flash = app.flash.as_ref().unwrap();
+    assert!(flash.error);
+    assert!(flash.text.contains("8080"));
+}

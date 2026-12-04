@@ -1,0 +1,232 @@
+//! Port-forwards: a local listener per forward, and for each connection a
+//! stream to the pod, copied both ways. One connection failing never stops
+//! the listener or the others.
+
+use std::sync::{Arc, Mutex};
+
+use tokio::io::copy_bidirectional;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::task::JoinSet;
+
+use crate::cluster::Cluster;
+use crate::model::ports::{ForwardInfo, ForwardState};
+
+/// Listens on 127.0.0.1 only; `0` lets the OS pick the port. Not async, so
+/// the executor can bind from its synchronous `run`.
+pub fn bind_now(local: u16) -> Result<TcpListener, String> {
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], local));
+    let fail = |e: std::io::Error| format!("{addr}: {}", e.to_string().to_lowercase());
+    let listener = std::net::TcpListener::bind(addr).map_err(fail)?;
+    listener.set_nonblocking(true).map_err(fail)?;
+    TcpListener::from_std(listener).map_err(fail)
+}
+
+/// What the connections of one forward share.
+struct Shared {
+    connections: u64,
+    state: ForwardState,
+}
+
+/// Accepts connections until the task is dropped (which closes the listener
+/// and every open connection). `report` hears of every change of the
+/// connection count or the state, from any task.
+#[allow(clippy::too_many_arguments)]
+pub async fn serve(
+    listener: TcpListener,
+    cluster: Arc<dyn Cluster>,
+    namespace: String,
+    pod: String,
+    remote: u16,
+    id: u64,
+    target: String,
+    report: impl Fn(ForwardInfo) + Send + Sync + 'static,
+) {
+    let local = listener.local_addr().map(|a| a.port()).unwrap_or_default();
+    let shared = Arc::new(Mutex::new(Shared { connections: 0, state: ForwardState::Listening }));
+    let report = Arc::new(move |s: &Shared| {
+        report(ForwardInfo {
+            id,
+            target: target.clone(),
+            local,
+            remote,
+            connections: s.connections,
+            state: s.state.clone(),
+        })
+    });
+    // The connections live in a set, so dropping this future ends them.
+    let mut connections = JoinSet::new();
+    loop {
+        tokio::select! {
+            accepted = listener.accept() => {
+                let socket = match accepted {
+                    Ok((socket, _)) => socket,
+                    Err(e) => {
+                        // Typically too many open files; it passes.
+                        tracing::warn!("forward {id}: accept: {e}");
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                        continue;
+                    }
+                };
+                {
+                    let mut s = shared.lock().expect("not poisoned");
+                    s.connections += 1;
+                    report(&s);
+                }
+                let (cluster, shared, report) = (cluster.clone(), shared.clone(), report.clone());
+                let (namespace, pod) = (namespace.clone(), pod.clone());
+                connections.spawn(async move {
+                    let outcome = connection(socket, &*cluster, &namespace, &pod, remote, |ok| {
+                        let mut s = shared.lock().expect("not poisoned");
+                        s.state = match ok {
+                            Ok(()) => ForwardState::Listening,
+                            Err(e) => ForwardState::Error(e),
+                        };
+                        report(&s);
+                    })
+                    .await;
+                    if let Err(e) = outcome {
+                        tracing::debug!("forward {id}: connection: {e}");
+                    }
+                    let mut s = shared.lock().expect("not poisoned");
+                    s.connections -= 1;
+                    report(&s);
+                });
+            }
+            // Reap finished connections.
+            Some(_) = connections.join_next() => {}
+        }
+    }
+}
+
+/// One connection: opens a stream to the pod, tells `opened` whether that
+/// worked, and copies until either side closes.
+async fn connection(
+    mut socket: TcpStream,
+    cluster: &dyn Cluster,
+    namespace: &str,
+    pod: &str,
+    remote: u16,
+    opened: impl FnOnce(Result<(), String>),
+) -> std::io::Result<()> {
+    let mut stream = match cluster.port_forward(namespace, pod, remote).await {
+        Ok(stream) => {
+            opened(Ok(()));
+            stream
+        }
+        Err(e) => {
+            // Dropping the socket closes it on the client.
+            opened(Err(e.to_string()));
+            return Ok(());
+        }
+    };
+    copy_bidirectional(&mut socket, &mut stream).await.map(|_| ())
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+    use crate::cluster::fake::FakeCluster;
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    type Reports = Arc<Mutex<Vec<ForwardInfo>>>;
+
+    async fn start(cluster: Arc<FakeCluster>) -> (u16, Reports, tokio::task::JoinHandle<()>) {
+        let listener = bind_now(0).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let reports = Reports::default();
+        let sink = reports.clone();
+        let handle = tokio::spawn(serve(
+            listener,
+            cluster,
+            "shop".into(),
+            "web-1".into(),
+            80,
+            7,
+            "pod shop/web-1".into(),
+            move |info| sink.lock().unwrap().push(info),
+        ));
+        (port, reports, handle)
+    }
+
+    async fn until(reports: &Reports, what: impl Fn(&ForwardInfo) -> bool) {
+        for _ in 0..200 {
+            if reports.lock().unwrap().last().is_some_and(&what) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("never reached the state; reports: {:?}", reports.lock().unwrap());
+    }
+
+    /// Nothing listens on the port any more. (Not a rebind: a parallel
+    /// test's client socket may be handed the port the moment it is free.)
+    pub async fn assert_closed(port: u16) {
+        let res = TcpStream::connect(("127.0.0.1", port)).await;
+        assert!(res.is_err(), "port {port} still accepts connections");
+    }
+
+    async fn echo(port: u16, msg: &[u8]) -> Vec<u8> {
+        let mut c = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        c.write_all(msg).await.unwrap();
+        let mut buf = vec![0; msg.len()];
+        tokio::time::timeout(Duration::from_secs(5), c.read_exact(&mut buf)).await.unwrap().unwrap();
+        buf
+    }
+
+    #[tokio::test]
+    async fn echoes_through_the_forward() {
+        let (port, _, _h) = start(Arc::new(FakeCluster::new())).await;
+        assert_eq!(echo(port, b"ping").await, b"ping");
+    }
+
+    #[tokio::test]
+    async fn concurrent_connections_are_independent() {
+        let (port, _, _h) = start(Arc::new(FakeCluster::new())).await;
+        let (a, b) = tokio::join!(echo(port, b"alpha"), echo(port, b"bravo!"));
+        assert_eq!(a, b"alpha");
+        assert_eq!(b, b"bravo!");
+    }
+
+    #[tokio::test]
+    async fn a_failing_connection_marks_error_and_the_next_one_works() {
+        let cluster = Arc::new(FakeCluster::new());
+        *cluster.port_forward_failures.lock().unwrap() = 1;
+        let (port, reports, _h) = start(cluster).await;
+        // The first is closed without an answer.
+        let mut c = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let mut buf = [0; 1];
+        let n = tokio::time::timeout(Duration::from_secs(5), c.read(&mut buf)).await.unwrap().unwrap_or(0);
+        assert_eq!(n, 0);
+        until(&reports, |i| matches!(&i.state, ForwardState::Error(e) if e.contains("pod not found"))).await;
+        assert_eq!(echo(port, b"ping").await, b"ping");
+        until(&reports, |i| i.state == ForwardState::Listening).await;
+    }
+
+    #[tokio::test]
+    async fn stopping_frees_the_port() {
+        let (port, _, handle) = start(Arc::new(FakeCluster::new())).await;
+        handle.abort();
+        let _ = handle.await;
+        assert_closed(port).await;
+    }
+
+    #[tokio::test]
+    async fn a_used_port_fails_to_bind_with_a_message() {
+        let held = bind_now(0).unwrap();
+        let port = held.local_addr().unwrap().port();
+        let err = bind_now(port).unwrap_err();
+        assert!(err.contains(&format!("127.0.0.1:{port}")), "{err}");
+    }
+
+    #[tokio::test]
+    async fn counts_open_connections() {
+        let (port, reports, _h) = start(Arc::new(FakeCluster::new())).await;
+        let c = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        until(&reports, |i| i.connections == 1).await;
+        drop(c);
+        until(&reports, |i| i.connections == 0).await;
+        let last = reports.lock().unwrap().last().cloned().unwrap();
+        assert_eq!((last.id, last.local, last.remote), (7, port, 80));
+    }
+}

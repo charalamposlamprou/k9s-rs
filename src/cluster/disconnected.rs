@@ -7,7 +7,7 @@ use futures::StreamExt;
 use futures::stream::{self, BoxStream};
 use k8s_openapi::api::core::v1::Event;
 
-use super::{Cluster, ClusterError, ClusterInfo, LogOpts, LogTarget, WatchEvent, WatchParams};
+use super::{AsyncReadWrite, Cluster, ClusterError, ClusterInfo, LogOpts, LogTarget, WatchEvent, WatchParams};
 use crate::model::columns::PrinterColumn;
 use crate::model::registry::ResourceKind;
 
@@ -110,6 +110,10 @@ impl Cluster for Disconnected {
     }
 
     async fn shell(&self, _: &LogTarget, _: (u16, u16)) -> Result<::kube::api::AttachedProcess, ClusterError> {
+        none()
+    }
+
+    async fn port_forward(&self, _: &str, _: &str, _: u16) -> Result<Box<dyn AsyncReadWrite>, ClusterError> {
         none()
     }
 

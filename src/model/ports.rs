@@ -109,6 +109,26 @@ pub fn resolve_service(svc: &Service, target: &IntOrString, pods: &[Pod]) -> Res
     Ok((name, remote))
 }
 
+/// What a running forward reports.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForwardInfo {
+    pub id: u64,
+    /// What it reaches, e.g. "pod shop/web-1".
+    pub target: String,
+    pub local: u16,
+    pub remote: u16,
+    /// Connections open right now.
+    pub connections: u64,
+    pub state: ForwardState,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ForwardState {
+    Listening,
+    /// The last connection couldn't reach the pod; still listening.
+    Error(String),
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

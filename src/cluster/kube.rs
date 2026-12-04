@@ -1,5 +1,6 @@
 //! [`Cluster`] backed by a real API server.
 
+use std::io;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -18,7 +19,9 @@ use kube::core::discovery::v2::APIGroupDiscovery;
 use kube::runtime::{WatchStreamExt, watcher};
 use kube::{Api, Client};
 
-use super::{Cluster, ClusterError, ClusterInfo, LogOpts, LogTarget, WatchEvent, WatchParams, error_chain};
+use super::{
+    AsyncReadWrite, Cluster, ClusterError, ClusterInfo, LogOpts, LogTarget, WatchEvent, WatchParams, error_chain,
+};
 use crate::model::columns::PrinterColumn;
 use crate::model::registry::ResourceKind;
 use k8s_openapi::apiextensions_apiserver::pkg::apis::apiextensions::v1::CustomResourceDefinition;
@@ -364,6 +367,20 @@ impl Cluster for KubeCluster {
         }
     }
 
+    async fn port_forward(
+        &self,
+        namespace: &str,
+        pod: &str,
+        port: u16,
+    ) -> Result<Box<dyn AsyncReadWrite>, ClusterError> {
+        // Not a change: allowed in read-only mode.
+        let api: Api<Pod> = Api::namespaced(self.client.clone(), namespace);
+        let mut forwarder = api.portforward(pod, &[port]).await?;
+        let stream =
+            forwarder.take_stream(port).ok_or_else(|| ClusterError::Other(format!("no stream for port {port}")))?;
+        Ok(Box::new(ForwardedStream { stream, forwarder }))
+    }
+
     async fn shell(&self, target: &LogTarget, size: (u16, u16)) -> Result<AttachedProcess, ClusterError> {
         self.writable()?;
         let api: Api<Pod> = Api::namespaced(self.client.clone(), &target.namespace);
@@ -445,6 +462,53 @@ fn watch_backoff() -> watcher::ExponentialBackoff {
         .with_jitter()
         .without_max_times()
         .into()
+}
+
+/// A port-forward stream that keeps its [`Portforwarder`] alive, and ends
+/// its connection to the API server when dropped.
+struct ForwardedStream {
+    stream: tokio::io::DuplexStream,
+    forwarder: kube::api::Portforwarder,
+}
+
+impl Drop for ForwardedStream {
+    fn drop(&mut self) {
+        self.forwarder.abort();
+    }
+}
+
+impl tokio::io::AsyncRead for ForwardedStream {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::pin::Pin::new(&mut self.stream).poll_read(cx, buf)
+    }
+}
+
+impl tokio::io::AsyncWrite for ForwardedStream {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<io::Result<usize>> {
+        std::pin::Pin::new(&mut self.stream).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::pin::Pin::new(&mut self.stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::pin::Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
 }
 
 impl KubeCluster {

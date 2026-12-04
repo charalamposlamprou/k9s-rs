@@ -8,10 +8,11 @@
 //! leaves the TUI, runs them, and comes back with a full redraw.
 
 mod clipboard;
+mod forward;
 mod logstream;
 mod suspend;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -37,6 +38,7 @@ use crate::model::age;
 use crate::model::columns::ColumnSet;
 use crate::model::drain::{DrainPlan, drain_plan};
 use crate::model::explain::explain;
+use crate::model::ports::{ForwardInfo, ForwardState};
 use crate::model::registry::ResourceKind;
 use crate::model::rollout::{RollbackTarget, job_from_cronjob, rollback_target};
 use crate::render;
@@ -114,8 +116,15 @@ async fn event_loop(term: &mut Term, cluster: Arc<dyn Cluster>, connector: Conne
     let (tx, mut rx) = mpsc::unbounded_channel();
     let mut input = Some(InputThread::start(tx.clone()));
     let ticker = spawn_ticker(tx.clone());
-    let mut exec =
-        Executor { cluster, connector, switched: Arc::default(), tx: tx.clone(), tasks: HashMap::new(), version: None };
+    let mut exec = Executor {
+        cluster,
+        connector,
+        switched: Arc::default(),
+        tx: tx.clone(),
+        tasks: HashMap::new(),
+        version: None,
+        forwards: Forwards::default(),
+    };
     // Test hook for the terminal-restore check in scripts/: panic once the
     // first frame is on screen.
     let panic_after_draw = std::env::var_os("K9SRS_TEST_PANIC").is_some();
@@ -290,6 +299,83 @@ struct Executor {
     tasks: HashMap<ViewId, JoinHandle<()>>,
     /// The server version fetch of the current cluster.
     version: Option<JoinHandle<()>>,
+    forwards: Forwards,
+}
+
+/// The port-forwards of the current cluster.
+#[derive(Default)]
+struct Forwards {
+    next_id: u64,
+    /// Their listeners; aborting one frees its port.
+    tasks: HashMap<u64, JoinHandle<()>>,
+    /// What each reports, shared with those tasks.
+    infos: Arc<Mutex<BTreeMap<u64, ForwardInfo>>>,
+}
+
+impl Forwards {
+    /// Tells the app the forwards, sorted by id.
+    fn publish(infos: &Mutex<BTreeMap<u64, ForwardInfo>>, tx: &UnboundedSender<AppEvent>) {
+        let list = infos.lock().expect("not poisoned").values().cloned().collect();
+        let _ = tx.send(AppEvent::Forwards(list));
+    }
+
+    fn start(&mut self, cluster: Arc<dyn Cluster>, tx: UnboundedSender<AppEvent>, effect: Effect) {
+        let Effect::StartForward { namespace, pod, remote, local, target_label } = effect else { return };
+        // Bound here, so a taken port is reported and nothing is added.
+        let listener = match forward::bind_now(local) {
+            Ok(l) => l,
+            Err(e) => {
+                let _ = tx.send(AppEvent::ForwardFailed(e));
+                return;
+            }
+        };
+        let local = listener.local_addr().map(|a| a.port()).unwrap_or(local);
+        self.next_id += 1;
+        let id = self.next_id;
+        let info = ForwardInfo {
+            id,
+            target: target_label.clone(),
+            local,
+            remote,
+            connections: 0,
+            state: ForwardState::Listening,
+        };
+        self.infos.lock().expect("not poisoned").insert(id, info);
+        let (infos, report_tx) = (self.infos.clone(), tx.clone());
+        let report = move |info: ForwardInfo| {
+            // A stopped forward's stragglers are ignored.
+            let known = {
+                let mut map = infos.lock().expect("not poisoned");
+                map.get_mut(&id).map(|slot| *slot = info).is_some()
+            };
+            if known {
+                Self::publish(&infos, &report_tx);
+            }
+        };
+        let handle = tokio::spawn(forward::serve(listener, cluster, namespace, pod, remote, id, target_label, report));
+        self.tasks.insert(id, handle);
+        Self::publish(&self.infos, &tx);
+    }
+
+    fn stop(&mut self, id: u64, tx: &UnboundedSender<AppEvent>) {
+        if let Some(h) = self.tasks.remove(&id) {
+            h.abort();
+        }
+        self.infos.lock().expect("not poisoned").remove(&id);
+        Self::publish(&self.infos, tx);
+    }
+
+    /// Stops them all (a context switch or exit), for good.
+    fn stop_all(&mut self, tx: &UnboundedSender<AppEvent>) {
+        let had = !self.tasks.is_empty();
+        for (_, h) in self.tasks.drain() {
+            h.abort();
+        }
+        self.infos.lock().expect("not poisoned").clear();
+        if had {
+            Self::publish(&self.infos, tx);
+        }
+    }
 }
 
 impl Executor {
@@ -365,6 +451,8 @@ impl Executor {
                 });
                 self.track(view, handle);
             }
+            effect @ Effect::StartForward { .. } => self.forwards.start(cluster, tx, effect),
+            Effect::StopForward(id) => self.forwards.stop(id, &tx),
             Effect::Unwatch(view) => {
                 if let Some(h) = self.tasks.remove(&view) {
                     h.abort();
@@ -552,6 +640,7 @@ impl Executor {
         if let Some(h) = self.version.take() {
             h.abort();
         }
+        self.forwards.stop_all(&self.tx);
     }
 }
 
@@ -987,8 +1076,76 @@ mod tests {
     fn executor(cluster: Arc<FakeCluster>) -> (Executor, mpsc::UnboundedReceiver<AppEvent>) {
         let (tx, rx) = mpsc::unbounded_channel();
         let connector: Connector = Arc::new(|_| Box::pin(async { Err(anyhow::anyhow!("no")) }));
-        let exec = Executor { cluster, connector, switched: Arc::default(), tx, tasks: HashMap::new(), version: None };
+        let exec = Executor {
+            cluster,
+            connector,
+            switched: Arc::default(),
+            tx,
+            tasks: HashMap::new(),
+            version: None,
+            forwards: Forwards::default(),
+        };
         (exec, rx)
+    }
+
+    fn start_forward(local: u16) -> Effect {
+        Effect::StartForward {
+            namespace: "shop".into(),
+            pod: "web-1".into(),
+            remote: 80,
+            local,
+            target_label: "pod shop/web-1".into(),
+        }
+    }
+
+    async fn next_forwards(rx: &mut mpsc::UnboundedReceiver<AppEvent>) -> Vec<ForwardInfo> {
+        match rx.recv().await {
+            Some(AppEvent::Forwards(f)) => f,
+            other => panic!("expected Forwards, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn forwards_are_listed_and_stopped_and_free_their_port() {
+        let (mut exec, mut rx) = executor(Arc::new(FakeCluster::new()));
+        exec.run(start_forward(0));
+        let list = next_forwards(&mut rx).await;
+        assert_eq!(list.len(), 1);
+        let (id, port) = (list[0].id, list[0].local);
+        assert_ne!(port, 0);
+        exec.run(start_forward(0));
+        let ids: Vec<u64> = next_forwards(&mut rx).await.iter().map(|f| f.id).collect();
+        assert_eq!(ids, vec![id, id + 1]);
+        exec.run(Effect::StopForward(id));
+        let list = next_forwards(&mut rx).await;
+        assert_eq!(list.iter().map(|f| f.id).collect::<Vec<_>>(), vec![id + 1]);
+        // An abort lands when the runtime next runs the task.
+        tokio::task::yield_now().await;
+        forward::tests::assert_closed(port).await;
+    }
+
+    #[tokio::test]
+    async fn a_taken_port_fails_without_adding_a_forward() {
+        let (mut exec, mut rx) = executor(Arc::new(FakeCluster::new()));
+        let held = forward::bind_now(0).unwrap();
+        let port = held.local_addr().unwrap().port();
+        exec.run(start_forward(port));
+        match rx.recv().await {
+            Some(AppEvent::ForwardFailed(m)) => assert!(m.contains(&port.to_string()), "{m}"),
+            other => panic!("expected ForwardFailed, got {other:?}"),
+        }
+        assert!(exec.forwards.tasks.is_empty());
+    }
+
+    #[tokio::test]
+    async fn forwards_stop_on_a_context_switch() {
+        let (mut exec, mut rx) = executor(Arc::new(FakeCluster::new()));
+        exec.run(start_forward(0));
+        let port = next_forwards(&mut rx).await[0].local;
+        exec.stop_all();
+        assert!(next_forwards(&mut rx).await.is_empty());
+        tokio::task::yield_now().await;
+        forward::tests::assert_closed(port).await;
     }
 
     #[tokio::test]

@@ -23,6 +23,7 @@ use crate::model::columns::{ColKind, ColumnSet};
 use crate::model::drain::{DrainPlan, count};
 use crate::model::explain::Finding;
 use crate::model::filter::Filter;
+use crate::model::ports::ForwardInfo;
 use crate::model::registry::{Registry, ResourceKind};
 use crate::model::rollout::RollbackTarget;
 use crate::model::row::{Row, RowRef};
@@ -122,6 +123,11 @@ pub enum AppEvent {
     Resumed(Result<String, String>),
     /// The clipboard command failed or stalled: the runtime tries OSC 52.
     CopyFallback(String),
+    /// The running port-forwards, by id, whenever one is added, stopped or
+    /// changes.
+    Forwards(Vec<ForwardInfo>),
+    /// A forward couldn't start (e.g. its local port is taken).
+    ForwardFailed(String),
 }
 
 /// Work the app asks the runtime to do off the UI thread.
@@ -204,6 +210,17 @@ pub enum Effect {
     Shell(LogTarget),
     /// Puts text on the clipboard; reports the result as [`AppEvent::Done`].
     Copy(String),
+    /// Listens on 127.0.0.1:`local` and forwards each connection to a pod
+    /// port; the list of forwards comes back as [`AppEvent::Forwards`], a
+    /// failure to bind as [`AppEvent::ForwardFailed`].
+    StartForward {
+        namespace: String,
+        pod: String,
+        remote: u16,
+        local: u16,
+        target_label: String,
+    },
+    StopForward(u64),
 }
 
 impl Effect {
@@ -253,6 +270,8 @@ pub struct App {
     pub prompt: Option<Prompt>,
     pub overlay: Option<Overlay>,
     pub flash: Option<Flash>,
+    /// The running port-forwards, as the runtime last reported them.
+    pub forwards: Vec<ForwardInfo>,
     /// Resource commands typed at `:`, oldest first, for `[`, `]` and `-`.
     pub history: Vec<String>,
     /// The entry showing now; a new command truncates what follows it.
@@ -290,6 +309,7 @@ impl App {
             prompt: None,
             overlay: None,
             flash: None,
+            forwards: Vec::new(),
             history: Vec::new(),
             history_pos: 0,
             history_prev: None,
@@ -536,6 +556,11 @@ impl App {
                     Err(e) => self.flash_error(e),
                 }
             }
+            AppEvent::Forwards(forwards) => {
+                self.forwards = forwards;
+                self.dirty = true;
+            }
+            AppEvent::ForwardFailed(msg) => self.flash_error(msg),
             AppEvent::Done(res) | AppEvent::Resumed(res) => match res {
                 Ok(msg) if !msg.is_empty() => self.flash_info(msg),
                 Ok(_) => self.dirty = true,
