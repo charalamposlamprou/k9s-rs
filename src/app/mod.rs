@@ -1144,6 +1144,7 @@ impl App {
     fn guard(&mut self, action: GuardAction, kind: &ResourceKind, namespaces: &[Option<&str>]) -> Option<bool> {
         let mut typed = false;
         let names = kind.names();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
         for ns in namespaces {
             match evaluate(&self.settings.guardrails, &self.info.context, *ns, &names, action) {
                 Verdict::Allow => {}

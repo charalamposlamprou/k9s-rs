@@ -86,7 +86,7 @@ mod tests {
     fn names_of(plural: &str) -> Vec<String> {
         let registry = crate::model::registry::Registry::builtin();
         let kind = registry.kinds().iter().find(|k| k.plural == plural).unwrap();
-        kind.names().into_iter().map(str::to_owned).collect()
+        kind.names()
     }
 
     #[test]
@@ -128,12 +128,17 @@ mod tests {
     fn resources_match_any_name_of_the_kind_in_any_case() {
         let names = names_of("deployments");
         let names: Vec<&str> = names.iter().map(String::as_str).collect();
-        for written in ["deploy", "Deployments", "deployment", "Deployment", "DEPLOY*"] {
+        for written in ["deploy", "dp", "deployments.apps", "Deployments", "deployment", "Deployment", "DEPLOY*"] {
             let rules = [Guardrail { resources: strings(&[written]), ..rule(GuardRule::Deny) }];
             assert_eq!(evaluate(&rules, "dev", Some("shop"), &names, GuardAction::Delete), deny(), "{written}");
         }
         let pods = [Guardrail { resources: strings(&["pods"]), ..rule(GuardRule::Deny) }];
         assert_eq!(evaluate(&pods, "dev", Some("shop"), &names, GuardAction::Delete), Verdict::Allow);
+        // `sec` is only our own short name: secrets have none in the API.
+        let names = names_of("secrets");
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let sec = [Guardrail { resources: strings(&["sec"]), ..rule(GuardRule::Deny) }];
+        assert_eq!(evaluate(&sec, "dev", Some("shop"), &names, GuardAction::Delete), deny());
     }
 
     #[test]

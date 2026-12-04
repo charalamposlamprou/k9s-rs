@@ -190,7 +190,7 @@ any dialog opens:
 [[guardrail]]
 contexts = ["*prod*"]         # globs; omitted = any
 namespaces = ["*"]            # a node or other cluster-scoped object matches only "*" or omitted
-resources = ["deployments"]   # any name of the kind (deploy, Deployment); case is ignored
+resources = ["deployments"]   # any name of the kind (deploy, dp, Deployment, deployments.apps); case is ignored
 actions = ["delete", "kill"]  # delete kill edit shell scale restart cordon drain trigger rollback
 deny = true                   # or: confirm = "type-name"
 reason = "never delete in prod"

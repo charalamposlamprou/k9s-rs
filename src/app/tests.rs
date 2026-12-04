@@ -2855,6 +2855,16 @@ fn a_short_name_in_resources_guards_its_kind() {
 }
 
 #[test]
+fn our_own_short_name_in_resources_guards_its_kind() {
+    let mut app = guarded("prod", GuardRule::Deny, |g| g.resources = vec!["sec".into()]);
+    type_str(&mut app, ":secrets shop\n");
+    set_rows(&mut app, vec![row_with("db-password", "shop", |_| {})]);
+    assert!(app.update(ctrl('d')).is_empty());
+    assert!(app.overlay.is_none());
+    assert_eq!(app.flash.take().unwrap().text, "blocked by guardrail: never delete in prod");
+}
+
+#[test]
 fn a_cluster_scoped_node_needs_a_rule_for_any_namespace() {
     let mut app = nodes_app("Ready");
     app.info.context = "prod".into();

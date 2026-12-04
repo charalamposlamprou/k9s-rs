@@ -48,11 +48,17 @@ impl ResourceKind {
         self.group == group && self.plural == plural
     }
 
-    /// Every name the kind goes by: plural, singular, kind and short names.
-    pub fn names(&self) -> Vec<&str> {
-        let mut names = vec![self.plural.as_str(), self.singular.as_str(), self.kind.as_str()];
-        names.extend(self.short_names.iter().map(String::as_str));
+    /// Every name the kind goes by: plural, singular, kind, short names,
+    /// our own short names for it (`dp`, `sec`) and the group-qualified
+    /// name (`deployments.apps`).
+    pub fn names(&self) -> Vec<String> {
+        let full = self.full_name();
+        let mut names = vec![self.plural.clone(), self.singular.clone(), self.kind.clone()];
+        names.extend(self.short_names.iter().cloned());
+        names.extend(ALIASES.iter().filter(|(_, target)| *target == full).map(|(alias, _)| alias.to_string()));
+        names.push(full);
         names.retain(|n| !n.is_empty());
+        names.dedup();
         names
     }
 }

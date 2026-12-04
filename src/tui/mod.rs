@@ -151,6 +151,7 @@ async fn event_loop(
         cluster,
         connector,
         switch_gen: 0,
+        takeovers: Vec::new(),
         tx: tx.clone(),
         tasks: HashMap::new(),
         version: None,
@@ -177,11 +178,11 @@ async fn event_loop(
             }
         }
         let Some(event) = rx.recv().await else { break };
-        let mut takeovers = exec.handle(&mut app, event);
+        exec.handle(&mut app, event);
         while let Ok(event) = rx.try_recv() {
-            takeovers.extend(exec.handle(&mut app, event));
+            exec.handle(&mut app, event);
         }
-        for effect in takeovers {
+        for effect in std::mem::take(&mut exec.takeovers) {
             // Stop reading keys first, so none meant for the editor or the
             // shell is taken by the TUI.
             if let Some(i) = input.take() {
@@ -202,7 +203,8 @@ async fn event_loop(
                 return Err(e.into());
             }
             input = Some(InputThread::start(tx.clone()));
-            for effect in exec.handle(&mut app, AppEvent::Resumed(res)) {
+            exec.handle(&mut app, AppEvent::Resumed(res));
+            for effect in std::mem::take(&mut exec.takeovers) {
                 tracing::warn!("ignoring {effect:?} on resume");
             }
         }
@@ -329,6 +331,10 @@ struct Executor {
     connector: Connector,
     /// The number of the newest `:ctx`: only its answer is adopted.
     switch_gen: u64,
+    /// The edits and shells asked for in this batch of events, for the
+    /// loop to run once the batch is in. A new cluster drops them: they
+    /// were asked for (and guarded) on the old one.
+    takeovers: Vec<Effect>,
     tx: UnboundedSender<AppEvent>,
     /// What runs for each view: a watch or a log stream.
     tasks: HashMap<ViewId, JoinHandle<()>>,
@@ -480,12 +486,12 @@ impl Forwards {
 
 impl Executor {
     /// Updates the app and runs its effects, except the ones that take the
-    /// terminal over, which are returned for the loop to run.
-    fn handle(&mut self, app: &mut App, event: AppEvent) -> Vec<Effect> {
+    /// terminal over, which are kept in `takeovers` for the loop to run.
+    fn handle(&mut self, app: &mut App, event: AppEvent) {
         let event = match event {
             AppEvent::Connected(connected) => match self.adopt(*connected) {
                 Some(event) => event,
-                None => return Vec::new(),
+                None => return,
             },
             event => event,
         };
@@ -495,17 +501,15 @@ impl Executor {
                 Ok(()) => Ok(format!("sent {text} to the terminal clipboard")),
                 Err(e) => Err(format!("copy failed: {e}: {text}")),
             }));
-            return Vec::new();
+            return;
         }
-        let mut takeovers = Vec::new();
         for effect in app.update(event) {
             if effect.takes_terminal() {
-                takeovers.push(effect);
+                self.takeovers.push(effect);
             } else {
                 self.run(effect);
             }
         }
-        takeovers
     }
 
     /// A `:ctx` answer. One superseded by a newer `:ctx` is dropped, cluster
@@ -520,6 +524,10 @@ impl Executor {
         Some(match result {
             Ok((cluster, settings)) => {
                 self.stop_all();
+                if !self.takeovers.is_empty() {
+                    let dropped = std::mem::take(&mut self.takeovers);
+                    tracing::warn!(?dropped, "dropping an edit or shell asked for on the previous context");
+                }
                 let (info, contexts) = (cluster.info().clone(), cluster.contexts());
                 self.cluster = cluster;
                 AppEvent::ContextSwitched { info, contexts, settings: Box::new(settings), remembered }
@@ -1272,6 +1280,7 @@ mod tests {
             cluster,
             connector,
             switch_gen: 0,
+            takeovers: Vec::new(),
             tx,
             tasks: HashMap::new(),
             version: None,
@@ -1608,5 +1617,28 @@ mod tests {
         assert_eq!(app.info.context, "b");
         assert!(!app.settings.readonly);
         assert_eq!(exec.cluster.info().context, "b");
+    }
+
+    #[tokio::test]
+    async fn an_edit_or_shell_from_before_a_switch_is_dropped_with_the_old_cluster() {
+        let (mut exec, mut rx) = executor(Arc::new(FakeCluster::new()));
+        exec.connector = Arc::new(|context| {
+            Box::pin(async move {
+                let mut cluster = FakeCluster::new();
+                cluster.info.context = context;
+                Ok((Arc::new(cluster) as Arc<dyn Cluster>, Settings::default()))
+            })
+        });
+        let start = crate::app::StartView::default();
+        let mut app = App::connected(FakeCluster::info(), Settings::default(), Remembered::default(), start);
+        let kind = crate::model::registry::Registry::builtin().lookup("deploy").unwrap().clone();
+        let target = ObjectRef { kind, namespace: Some("shop".into()), name: "web".into() };
+        exec.run(Effect::SwitchContext("prod".into()));
+        let connected = rx.recv().await.unwrap();
+        // `e` on dev's table lands in the same batch as prod's answer.
+        exec.takeovers.push(Effect::Edit(Box::new(target)));
+        exec.handle(&mut app, connected);
+        assert_eq!(exec.cluster.info().context, "prod");
+        assert!(exec.takeovers.is_empty(), "{:?}", exec.takeovers);
     }
 }
