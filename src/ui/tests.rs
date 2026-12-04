@@ -374,11 +374,24 @@ fn confirm_dialog_starts_on_cancel() {
 fn help_lists_the_views_keys() {
     let mut app = app("shop", false);
     keys(&mut app, "?");
-    let screen = render_at(&mut app, 120, 24);
+    let screen = render_at(&mut app, 120, 40);
     assert!(
         screen.contains("keys (esc to close)") && screen.contains("describe") && screen.contains("sort by name"),
         "{screen}"
     );
+}
+
+#[test]
+fn help_scrolls_when_the_screen_is_too_short() {
+    let mut app = app("shop", false);
+    keys(&mut app, "?");
+    let top = render_at(&mut app, 120, 24);
+    assert!(top.contains("j k scroll") && top.contains("describe") && !top.contains("sort by name"), "{top}");
+    keys(&mut app, "j".repeat(40).as_str());
+    let end = render_at(&mut app, 120, 24);
+    assert!(end.contains("sort by name") && end.contains("quit") && !end.contains("describe"), "{end}");
+    keys(&mut app, "k");
+    assert!(render_at(&mut app, 120, 24).contains("sort by name"));
 }
 
 #[test]
@@ -661,4 +674,89 @@ fn nodes_offer_cordon_and_drain_unless_read_only() {
         let hints = render_at(&mut app, 200, 6).lines().last().unwrap().to_owned();
         assert_eq!(hints.contains("<u> cordon") && hints.contains("<r> drain"), shown, "{hints}");
     }
+}
+
+// ---- port-forwards ------------------------------------------------------
+
+fn forward(id: u64, target: &str, local: u16, remote: u16, connections: u64) -> crate::model::ports::ForwardInfo {
+    crate::model::ports::ForwardInfo {
+        id,
+        target: target.into(),
+        local,
+        remote,
+        connections,
+        state: crate::model::ports::ForwardState::Listening,
+    }
+}
+
+#[test]
+fn header_counts_the_port_forwards() {
+    let mut app = app("shop", false);
+    app.server_version = ServerVersion::Known("v1.35.0".into());
+    app.update(AppEvent::Forwards(vec![forward(1, "pod shop/web-1", 8080, 80, 0)]));
+    let screen = render(&mut app);
+    assert!(screen.lines().next().unwrap().contains("pf 1"), "{screen}");
+    insta::assert_snapshot!(screen);
+    app.update(AppEvent::Forwards(Vec::new()));
+    assert!(!render(&mut app).lines().next().unwrap().contains("pf "));
+}
+
+#[test]
+fn pf_table_lists_target_ports_connections_and_state() {
+    let mut app = app("shop", false);
+    let mut failing = forward(2, "svc shop/api", 9090, 8080, 0);
+    failing.state = crate::model::ports::ForwardState::Error("connection refused".into());
+    app.update(AppEvent::Forwards(vec![forward(1, "pod shop/web-1", 8080, 80, 2), failing]));
+    keys(&mut app, ":pf\n");
+    let screen = render(&mut app);
+    assert!(screen.contains("<^d> stop") && screen.contains("<esc> back"), "{screen}");
+    insta::assert_snapshot!(screen);
+    keys(&mut app, "?");
+    let help = render_at(&mut app, 120, 30);
+    assert!(help.contains("stop the selected port-forward") && !help.contains("edit in"), "{help}");
+}
+
+#[test]
+fn an_empty_pf_table_shows_its_target_header_whole() {
+    let mut app = app("shop", false);
+    keys(&mut app, ":pf\n");
+    let screen = render(&mut app);
+    assert!(screen.contains("TARGET") && !screen.contains("TARGE "), "{screen}");
+    assert!(screen.lines().any(|l| l.contains("TARGET") && l.contains("LOCAL")), "{screen}");
+}
+
+#[test]
+fn pod_and_service_tables_offer_port_forward_even_read_only() {
+    for readonly in [false, true] {
+        let mut app = app("shop", readonly);
+        pods(&mut app, &[("shop", "web-1", 45)]);
+        let hints = render_at(&mut app, 240, 6).lines().last().unwrap().to_owned();
+        assert!(hints.contains("<F> port-forward") && hints.contains("<^z> faults"), "{hints}");
+        keys(&mut app, ":svc\n");
+        let hints = render_at(&mut app, 240, 6).lines().last().unwrap().to_owned();
+        assert!(hints.contains("<F> port-forward"), "{hints}");
+        keys(&mut app, ":deploy\n");
+        let hints = render_at(&mut app, 240, 6).lines().last().unwrap().to_owned();
+        assert!(!hints.contains("port-forward"), "{hints}");
+    }
+}
+
+#[test]
+fn the_local_port_input_shows_why_it_was_refused() {
+    use crate::app::overlay::{ForwardStart, Input, InputFor, Overlay};
+    let mut app = app("shop", false);
+    app.overlay = Some(Overlay::Input(Input {
+        title: "Port-forward pod shop/web-1:80".into(),
+        label: "local port".into(),
+        input: "8080".into(),
+        error: Some("127.0.0.1:8080: address already in use".into()),
+        action: InputFor::LocalPort(ForwardStart {
+            namespace: "shop".into(),
+            pod: "web-1".into(),
+            remote: 80,
+            target_label: "pod shop/web-1".into(),
+        }),
+    }));
+    let screen = render(&mut app);
+    assert!(screen.contains("local port: 8080") && screen.contains("address already in use"), "{screen}");
 }

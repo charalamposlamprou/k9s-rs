@@ -29,6 +29,8 @@ pub enum TableMode {
     Containers { pod: String },
     /// The kubeconfig's contexts.
     Contexts,
+    /// The running port-forwards (`:pf`).
+    Forwards,
 }
 
 pub struct TableView {
@@ -63,6 +65,7 @@ impl TableView {
     pub fn base_title(&self) -> String {
         match (&self.mode, &self.namespace, self.kind.namespaced) {
             (TableMode::Contexts, ..) => "contexts".to_owned(),
+            (TableMode::Forwards, ..) => "portforwards".to_owned(),
             (TableMode::Containers { pod }, ns, _) => format!("containers({}/{pod})", ns.as_deref().unwrap_or("")),
             (_, _, false) => self.kind.plural.clone(),
             (_, Some(ns), true) => format!("{}({ns})", self.kind.plural),

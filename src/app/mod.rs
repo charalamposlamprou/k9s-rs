@@ -9,11 +9,13 @@ pub mod overlay;
 pub mod prompt;
 pub mod views;
 
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
 
 use crate::cluster::{ClusterInfo, LogOpts, LogTarget, WatchParams};
 use crate::explain_gather::ExplainKinds;
@@ -23,13 +25,14 @@ use crate::model::columns::{ColKind, ColumnSet};
 use crate::model::drain::{DrainPlan, count};
 use crate::model::explain::Finding;
 use crate::model::filter::Filter;
+use crate::model::ports::{ForwardInfo, ForwardState, default_local};
 use crate::model::registry::{Registry, ResourceKind};
 use crate::model::rollout::RollbackTarget;
-use crate::model::row::{Row, RowRef};
+use crate::model::row::{Health, Row, RowRef};
 use crate::model::table::{SortKey, TableModel};
 use command::{Command, NsArg};
 use keymap::Action;
-use overlay::{Confirm, Input, Overlay, Pending, PickFor, Picker};
+use overlay::{Confirm, ForwardChoice, ForwardStart, Input, InputFor, Overlay, Pending, PickFor, Picker};
 use prompt::{Prompt, PromptKind};
 pub use views::{ExplainView, LogView, ObjectRef, TableMode, TableView, TextKind, TextView, View, combined_selector};
 
@@ -122,6 +125,24 @@ pub enum AppEvent {
     Resumed(Result<String, String>),
     /// The clipboard command failed or stalled: the runtime tries OSC 52.
     CopyFallback(String),
+    /// The running port-forwards, by id, whenever one is added, stopped or
+    /// changes.
+    Forwards(Vec<ForwardInfo>),
+    /// A forward couldn't start (e.g. its local port is taken).
+    ForwardFailed(String),
+    /// The ports `shift-f` can forward on a pod or service.
+    ForwardPlanned {
+        context: String,
+        target: ObjectRef,
+        choices: Result<Vec<ForwardChoice>, String>,
+    },
+    /// The pod (and its port) a service's `port` reaches.
+    ServiceResolved {
+        context: String,
+        service: ObjectRef,
+        port: u16,
+        pod: Result<(String, u16), String>,
+    },
 }
 
 /// Work the app asks the runtime to do off the UI thread.
@@ -204,6 +225,28 @@ pub enum Effect {
     Shell(LogTarget),
     /// Puts text on the clipboard; reports the result as [`AppEvent::Done`].
     Copy(String),
+    /// Listens on 127.0.0.1:`local` and forwards each connection to a pod
+    /// port; the list of forwards comes back as [`AppEvent::Forwards`], a
+    /// failure to bind as [`AppEvent::ForwardFailed`].
+    StartForward {
+        namespace: String,
+        pod: String,
+        remote: u16,
+        local: u16,
+        target_label: String,
+    },
+    StopForward(u64),
+    /// Gets a pod or service and lists the ports it offers; the answer is
+    /// [`AppEvent::ForwardPlanned`].
+    PlanForward(Box<ObjectRef>),
+    /// Finds a ready pod behind the service and the container port
+    /// `target_port` means on it; the answer is [`AppEvent::ServiceResolved`].
+    ResolveService {
+        service: Box<ObjectRef>,
+        port: u16,
+        target_port: IntOrString,
+        pods_kind: Box<ResourceKind>,
+    },
 }
 
 impl Effect {
@@ -253,6 +296,13 @@ pub struct App {
     pub prompt: Option<Prompt>,
     pub overlay: Option<Overlay>,
     pub flash: Option<Flash>,
+    /// Rows `?` is scrolled by; the view clamps it to what the screen allows.
+    pub help_scroll: Cell<u16>,
+    /// The running port-forwards, as the runtime last reported them.
+    pub forwards: Vec<ForwardInfo>,
+    /// The local-port input of the forward just asked for, and the port
+    /// typed: reopened, with the error, if the bind fails.
+    pending_forward: Option<(Input, u16)>,
     /// Resource commands typed at `:`, oldest first, for `[`, `]` and `-`.
     pub history: Vec<String>,
     /// The entry showing now; a new command truncates what follows it.
@@ -290,6 +340,9 @@ impl App {
             prompt: None,
             overlay: None,
             flash: None,
+            help_scroll: Cell::new(0),
+            forwards: Vec::new(),
+            pending_forward: None,
             history: Vec::new(),
             history_pos: 0,
             history_prev: None,
@@ -536,6 +589,62 @@ impl App {
                     Err(e) => self.flash_error(e),
                 }
             }
+            AppEvent::Forwards(forwards) => {
+                let started = self.pending_forward.as_ref().is_some_and(|(i, local)| {
+                    let InputFor::LocalPort(s) = &i.action else { return false };
+                    forwards.iter().any(|f| f.local == *local && f.remote == s.remote && f.target == s.target_label)
+                });
+                if started {
+                    self.pending_forward = None;
+                }
+                self.forwards = forwards;
+                self.refresh_forwards();
+                self.dirty = true;
+            }
+            AppEvent::ForwardFailed(msg) => {
+                self.flash_error(msg.clone());
+                // The same input again, with what was typed and why it failed.
+                if let Some((input, _)) = self.pending_forward.take()
+                    && !self.busy()
+                {
+                    self.overlay = Some(Overlay::Input(Input { error: Some(msg), ..input }));
+                }
+            }
+            AppEvent::ForwardPlanned { context, target, choices } => {
+                if context != self.info.context {
+                    return Vec::new();
+                }
+                match choices {
+                    Ok(_) if self.busy() => self.flash_info("ports ready; press F again"),
+                    Ok(choices) => return self.choose_port(target, choices),
+                    Err(e) => self.flash_error(e),
+                }
+            }
+            AppEvent::ServiceResolved { context, service, port, pod } => {
+                if context != self.info.context {
+                    return Vec::new();
+                }
+                match pod {
+                    Ok(_) if self.busy() => self.flash_info("service resolved; press F again"),
+                    Ok((pod, remote)) => {
+                        // Pinned to this pod, as kubectl does: say which.
+                        let label = format!(
+                            "svc {}/{} → {pod}",
+                            service.namespace.as_deref().unwrap_or_default(),
+                            service.name
+                        );
+                        let title = format!("Port-forward {label}:{port} (pod {pod}:{remote})");
+                        let start = ForwardStart {
+                            namespace: service.namespace.unwrap_or_default(),
+                            pod,
+                            remote,
+                            target_label: label,
+                        };
+                        self.ask_local_port(title, start, default_local(port));
+                    }
+                    Err(e) => self.flash_error(e),
+                }
+            }
             AppEvent::Done(res) | AppEvent::Resumed(res) => match res {
                 Ok(msg) if !msg.is_empty() => self.flash_info(msg),
                 Ok(_) => self.dirty = true,
@@ -597,7 +706,10 @@ impl App {
         match action {
             Action::Quit => self.quit = true,
             Action::Command => self.prompt = Some(Prompt::new(&self.registry)),
-            Action::Help => self.overlay = Some(Overlay::Help),
+            Action::Help => {
+                self.help_scroll.set(0);
+                self.overlay = Some(Overlay::Help);
+            }
             _ => {
                 return match self.top() {
                     Some(View::Table(_)) | None => self.table_action(action),
@@ -611,6 +723,25 @@ impl App {
     }
 
     fn table_action(&mut self, action: Action) -> Vec<Effect> {
+        if self.top_table().is_some_and(|t| t.mode == TableMode::Forwards) {
+            match action {
+                // Stopping changes nothing in the cluster: no confirmation,
+                // and allowed read-only.
+                Action::Delete => {
+                    let id = self.selected().and_then(|(_, r)| r.key.parse().ok());
+                    return id.map(Effect::StopForward).into_iter().collect();
+                }
+                Action::Kill
+                | Action::Edit
+                | Action::ShellOrScale
+                | Action::Restart
+                | Action::Cordon
+                | Action::Trigger
+                | Action::Rollback
+                | Action::PortForward => return Vec::new(),
+                _ => {}
+            }
+        }
         let page = self.page.max(1) as isize;
         let resource_table = self.top_table().is_none_or(|t| t.mode == TableMode::Resource);
         let model = self.top_table().map(|t| &mut t.model);
@@ -674,6 +805,8 @@ impl App {
             Action::Events => return self.events_for_selection(),
             Action::JumpToOwner => return self.jump_to_owner(),
             Action::Copy => return self.selected().map(|(_, r)| Effect::Copy(r.name.clone())).into_iter().collect(),
+            // Not a change to the cluster: allowed read-only.
+            Action::PortForward => return self.plan_forward(),
             // Marks are for resource lists, not contexts or containers.
             Action::Mark | Action::MarkRange | Action::ClearMarks if !resource_table => {}
             Action::Mark => model.into_iter().for_each(TableModel::toggle_mark),
@@ -707,7 +840,7 @@ impl App {
         let target = match &mode {
             TableMode::Resource => ObjectRef { kind: kind.clone(), namespace: ns.clone(), name: row.name.clone() },
             TableMode::Containers { pod } => ObjectRef { kind: kind.clone(), namespace: ns.clone(), name: pod.clone() },
-            TableMode::Contexts => return Vec::new(),
+            TableMode::Contexts | TableMode::Forwards => return Vec::new(),
         };
         let workload = |k: &ResourceKind| {
             k.group == "apps" && ["deployments", "statefulsets", "replicasets"].contains(&k.plural.as_str())
@@ -839,8 +972,8 @@ impl App {
                     title: format!("Scale {}", target.label()),
                     label: "replicas".into(),
                     input: current.map(|c| c.to_string()).unwrap_or_default(),
-                    target,
-                    current,
+                    error: None,
+                    action: InputFor::Scale { target, current },
                 }));
             }
             Action::ShellOrScale => {
@@ -1017,6 +1150,12 @@ impl App {
                 if matches!(key.code, KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q') | KeyCode::Enter) {
                     self.overlay = None;
                 }
+                let scroll = self.help_scroll.get();
+                match key.code {
+                    KeyCode::Char('j') | KeyCode::Down => self.help_scroll.set(scroll.saturating_add(1)),
+                    KeyCode::Char('k') | KeyCode::Up => self.help_scroll.set(scroll.saturating_sub(1)),
+                    _ => {}
+                }
             }
             Overlay::Confirm(c) => match key.code {
                 KeyCode::Esc | KeyCode::Char('n') => self.overlay = None,
@@ -1039,20 +1178,7 @@ impl App {
                 KeyCode::Char(c) if c.is_ascii_digit() && i.input.len() < 6 => i.input.push(c),
                 KeyCode::Enter => {
                     let Some(Overlay::Input(i)) = self.overlay.take() else { return Vec::new() };
-                    match i.input.parse::<i32>() {
-                        Ok(n) if Some(n) == i.current => {
-                            self.flash_info(format!("{} already has {n} replicas", i.target.label()))
-                        }
-                        Ok(n) => {
-                            let from = i.current.map(|c| format!(" from {c}")).unwrap_or_default();
-                            let mut lines = vec![format!("Scale {}{from} to {n} replicas?", i.target.label())];
-                            if n == 0 {
-                                lines.push("Zero stops every pod.".into());
-                            }
-                            self.confirm("Scale", lines, "Scale", Pending::Scale(i.target, n));
-                        }
-                        Err(_) => self.flash_error("replicas must be a number"),
-                    }
+                    return self.input_entered(i);
                 }
                 _ => {}
             },
@@ -1065,7 +1191,7 @@ impl App {
                 KeyCode::Enter => {
                     let Some(Overlay::Pick(p)) = self.overlay.take() else { return Vec::new() };
                     if let Some(item) = p.items.get(p.selected).cloned() {
-                        return self.picked(p.action, item);
+                        return self.picked(p.action, p.selected, item);
                     }
                 }
                 _ => {}
@@ -1105,13 +1231,195 @@ impl App {
         }
     }
 
-    fn picked(&mut self, action: PickFor, item: String) -> Vec<Effect> {
+    fn picked(&mut self, action: PickFor, index: usize, item: String) -> Vec<Effect> {
         match action {
             PickFor::Logs { namespace, pod, previous } => {
                 self.open_logs(LogTarget { namespace, pod, container: Some(item) }, previous)
             }
             PickFor::Shell { namespace, pod } => {
                 vec![Effect::Shell(LogTarget { namespace, pod, container: Some(item) })]
+            }
+            PickFor::Forward { target, choices } => match choices.into_iter().nth(index) {
+                Some(choice) => self.port_picked(target, choice),
+                None => Vec::new(),
+            },
+        }
+    }
+
+    /// Enter in an [`Input`], which is already closed; it is put back,
+    /// with the reason, when what was typed doesn't do.
+    fn input_entered(&mut self, i: Input) -> Vec<Effect> {
+        match &i.action {
+            InputFor::Scale { target, current } => match i.input.parse::<i32>() {
+                Ok(n) if Some(n) == *current => self.flash_info(format!("{} already has {n} replicas", target.label())),
+                Ok(n) => {
+                    let from = current.map(|c| format!(" from {c}")).unwrap_or_default();
+                    let mut lines = vec![format!("Scale {}{from} to {n} replicas?", target.label())];
+                    if n == 0 {
+                        lines.push("Zero stops every pod.".into());
+                    }
+                    self.confirm("Scale", lines, "Scale", Pending::Scale(target.clone(), n));
+                }
+                Err(_) => self.flash_error("replicas must be a number"),
+            },
+            InputFor::RemotePort { pod } => match parse_port(&i.input) {
+                Ok(remote) => {
+                    let choice = ForwardChoice {
+                        port: crate::model::ports::PortChoice { label: remote.to_string(), remote },
+                        target_port: None,
+                    };
+                    return self.port_picked(pod.clone(), choice);
+                }
+                Err(e) => self.overlay = Some(Overlay::Input(Input { error: Some(e), ..i })),
+            },
+            InputFor::LocalPort(start) => match parse_port(&i.input) {
+                Ok(local) => {
+                    let effect = Effect::StartForward {
+                        namespace: start.namespace.clone(),
+                        pod: start.pod.clone(),
+                        remote: start.remote,
+                        local,
+                        target_label: start.target_label.clone(),
+                    };
+                    self.pending_forward = Some((Input { error: None, ..i }, local));
+                    return vec![effect];
+                }
+                Err(e) => self.overlay = Some(Overlay::Input(Input { error: Some(e), ..i })),
+            },
+        }
+        Vec::new()
+    }
+
+    // ---- port-forwards ----------------------------------------------------
+
+    /// `shift-f`: asks for the ports the selected pod or service offers.
+    fn plan_forward(&mut self) -> Vec<Effect> {
+        let Some((t, row)) = self.selected() else { return Vec::new() };
+        let namespace = Some(row.namespace.clone());
+        let target = match &t.mode {
+            TableMode::Resource if t.kind.is("", "pods") || t.kind.is("", "services") => {
+                ObjectRef { kind: t.kind.clone(), namespace, name: row.name.clone() }
+            }
+            TableMode::Containers { pod } => ObjectRef { kind: t.kind.clone(), namespace, name: pod.clone() },
+            _ => {
+                self.flash_info("F forwards a port of a pod or service");
+                return Vec::new();
+            }
+        };
+        vec![Effect::PlanForward(Box::new(target))]
+    }
+
+    /// The ports came: pick one, unless there's only one. A pod declaring
+    /// none (common: `kubectl create deployment` declares none) is asked
+    /// for one.
+    fn choose_port(&mut self, target: ObjectRef, mut choices: Vec<ForwardChoice>) -> Vec<Effect> {
+        let service = target.kind.is("", "services");
+        match choices.len() {
+            0 if service => self.flash_error(format!("{} has no TCP ports", forward_label(&target))),
+            0 => {
+                self.overlay = Some(Overlay::Input(Input {
+                    title: format!("Port-forward {}: it declares no ports", forward_label(&target)),
+                    label: "remote port".into(),
+                    input: String::new(),
+                    error: None,
+                    action: InputFor::RemotePort { pod: target },
+                }))
+            }
+            1 => return self.port_picked(target, choices.remove(0)),
+            _ => {
+                self.overlay = Some(Overlay::Pick(Picker {
+                    title: format!("Port-forward {}: which port?", forward_label(&target)),
+                    items: choices.iter().map(|c| c.port.label.clone()).collect(),
+                    selected: 0,
+                    action: PickFor::Forward { target, choices },
+                }))
+            }
+        }
+        Vec::new()
+    }
+
+    /// A pod's port asks for the local one; a service's is resolved to a
+    /// pod first.
+    fn port_picked(&mut self, target: ObjectRef, choice: ForwardChoice) -> Vec<Effect> {
+        let remote = choice.port.remote;
+        if target.kind.is("", "services") {
+            let Some(pods_kind) = self.registry.lookup("po").cloned() else {
+                self.flash_error("pods aren't known to this cluster");
+                return Vec::new();
+            };
+            return vec![Effect::ResolveService {
+                service: Box::new(target),
+                port: remote,
+                target_port: choice.target_port.unwrap_or(IntOrString::Int(remote.into())),
+                pods_kind: Box::new(pods_kind),
+            }];
+        }
+        let label = forward_label(&target);
+        let title = format!("Port-forward {label}:{remote}");
+        let start = ForwardStart {
+            namespace: target.namespace.unwrap_or_default(),
+            pod: target.name,
+            remote,
+            target_label: label,
+        };
+        self.ask_local_port(title, start, default_local(remote));
+        Vec::new()
+    }
+
+    fn ask_local_port(&mut self, title: String, start: ForwardStart, suggested: u16) {
+        self.overlay = Some(Overlay::Input(Input {
+            title,
+            label: "local port".into(),
+            input: suggested.to_string(),
+            error: None,
+            action: InputFor::LocalPort(start),
+        }));
+    }
+
+    /// `:pf`: a table of the forwards, kept up to date by
+    /// [`AppEvent::Forwards`].
+    fn open_forwards(&mut self) -> Vec<Effect> {
+        if self.top_table().is_some_and(|t| t.mode == TableMode::Forwards) {
+            return Vec::new();
+        }
+        let kind = ResourceKind {
+            group: String::new(),
+            version: String::new(),
+            kind: "PortForward".into(),
+            plural: "portforwards".into(),
+            singular: "portforward".into(),
+            short_names: Vec::new(),
+            namespaced: false,
+            verbs: Vec::new(),
+        };
+        let columns = Arc::new(ColumnSet::fixed(&["LOCAL", "REMOTE", "CONNECTIONS", "STATE"]));
+        let mut model = TableModel::new(columns);
+        model.set_rows(forward_rows(&self.forwards));
+        let id = self.next_id();
+        self.views.push(View::Table(TableView {
+            id,
+            kind,
+            mode: TableMode::Forwards,
+            namespace: None,
+            selector: None,
+            label_filter: None,
+            field_selector: None,
+            parent: None,
+            model,
+            health: WatchHealth::Live,
+        }));
+        Vec::new()
+    }
+
+    /// Rebuilds every `:pf` table from [`App::forwards`]; rows are keyed by
+    /// id, so the selection stays on its forward.
+    fn refresh_forwards(&mut self) {
+        let rows = forward_rows(&self.forwards);
+        for v in &mut self.views {
+            if let View::Table(t) = v
+                && t.mode == TableMode::Forwards
+            {
+                t.model.set_rows(rows.clone());
             }
         }
     }
@@ -1331,6 +1639,7 @@ impl App {
                 (self.open_explain(), false)
             }
             Ok(Some(Command::Context(None))) => (self.open_contexts(), false),
+            Ok(Some(Command::Forwards)) => (self.open_forwards(), false),
             Ok(Some(Command::Context(Some(name)))) => (self.switch_context(&name), false),
             Ok(Some(Command::Resource { .. })) if self.server_version == ServerVersion::NoContext => {
                 self.flash_error("pick a context first");
@@ -1489,7 +1798,7 @@ impl App {
                 self.flash_info("select the pod to jump to its owner");
                 return Vec::new();
             }
-            TableMode::Contexts => return Vec::new(),
+            TableMode::Contexts | TableMode::Forwards => return Vec::new(),
         }
         let Some(owner) = &row.owner else {
             self.flash_info("no owner");
@@ -1514,6 +1823,7 @@ impl App {
         let (kind, mode) = (t.kind.clone(), t.mode.clone());
         match mode {
             TableMode::Contexts => self.switch_context(&row.name),
+            TableMode::Forwards => Vec::new(),
             TableMode::Containers { pod } => self.open_logs(
                 LogTarget { namespace: row.namespace.clone(), pod, container: Some(row.name.clone()) },
                 false,
@@ -1575,7 +1885,7 @@ impl App {
             TableMode::Containers { pod } => {
                 ObjectRef { kind: t.kind.clone(), namespace: Some(row.namespace.clone()), name: pod.clone() }
             }
-            TableMode::Contexts => return Vec::new(),
+            TableMode::Contexts | TableMode::Forwards => return Vec::new(),
         };
         self.push_text(target, what)
     }
@@ -1744,6 +2054,38 @@ fn current_replicas(kind: &ResourceKind, row: &Row, model: &TableModel) -> Optio
         return row.cells.get(model.column("DESIRED")?)?.parse().ok();
     }
     row.cells.get(model.column("READY")?)?.split_once('/')?.1.parse().ok()
+}
+
+/// "pod shop/web-1", "svc shop/web": what a forward reaches.
+fn forward_label(target: &ObjectRef) -> String {
+    let what = if target.kind.is("", "services") { "svc" } else { "pod" };
+    format!("{what} {}/{}", target.namespace.as_deref().unwrap_or_default(), target.name)
+}
+
+/// A port typed by the user.
+fn parse_port(input: &str) -> Result<u16, String> {
+    input.parse::<u16>().ok().filter(|p| *p > 0).ok_or_else(|| "a port is a number from 1 to 65535".to_owned())
+}
+
+/// `:pf` rows: TARGET (the name), LOCAL, REMOTE, CONNECTIONS, STATE.
+fn forward_rows(forwards: &[ForwardInfo]) -> Vec<RowRef> {
+    forwards
+        .iter()
+        .map(|f| {
+            let (state, health) = match &f.state {
+                ForwardState::Listening => ("listening".to_owned(), Health::Ok),
+                ForwardState::Error(e) => (format!("error: {e}"), Health::Error),
+            };
+            Arc::new(Row {
+                key: f.id.to_string(),
+                name: f.target.clone(),
+                cells: vec![format!("127.0.0.1:{}", f.local), f.remote.to_string(), f.connections.to_string(), state]
+                    .into(),
+                health,
+                ..Row::default()
+            })
+        })
+        .collect()
 }
 
 const WAITING: &str = "waiting for discovery to find";

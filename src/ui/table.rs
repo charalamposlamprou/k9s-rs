@@ -9,7 +9,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Widget};
 
 use super::theme;
-use crate::app::TableView;
+use crate::app::{TableMode, TableView};
 use crate::feed::WatchHealth;
 use crate::model::age::{self, AgeBuf};
 use crate::model::columns::ColKind;
@@ -82,7 +82,10 @@ pub fn draw(buf: &mut Buffer, area: Rect, view: &mut TableView, now: i64) -> usi
     if show_ns {
         layout.push(("NAMESPACE", widths[0] as u16, ColKind::Text, SortKey::Namespace, None, false));
     }
-    layout.push(("NAME", widths[1] as u16, ColKind::Text, SortKey::Name, None, false));
+    // A port-forward's name is what it reaches.
+    let name = if view.mode == TableMode::Forwards { "TARGET" } else { "NAME" };
+    // +2: room for the sort arrow; an empty table measures no wider than NAME.
+    layout.push((name, widths[1].max(name.len() + 2) as u16, ColKind::Text, SortKey::Name, None, false));
     for (i, c) in cols.iter().enumerate() {
         layout.push((c.name.as_str(), widths[i + 2] as u16, c.kind, SortKey::Column(i), Some(i), c.optional));
     }

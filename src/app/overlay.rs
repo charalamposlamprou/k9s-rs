@@ -1,7 +1,10 @@
 //! Things drawn over the view: confirmations, pickers, help.
 
+use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
+
 use super::ViewId;
 use super::views::ObjectRef;
+use crate::model::ports::PortChoice;
 use crate::model::registry::ResourceKind;
 
 /// What happens when a confirmation is accepted.
@@ -52,18 +55,62 @@ pub struct Confirm {
 /// What a pick is for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PickFor {
-    Logs { namespace: String, pod: String, previous: bool },
-    Shell { namespace: String, pod: String },
+    Logs {
+        namespace: String,
+        pod: String,
+        previous: bool,
+    },
+    Shell {
+        namespace: String,
+        pod: String,
+    },
+    /// A port of `target`, a pod or a service, to forward.
+    Forward {
+        target: ObjectRef,
+        choices: Vec<ForwardChoice>,
+    },
 }
 
-/// A one-line text box: the number of replicas to scale to.
+/// A port `shift-f` offers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForwardChoice {
+    pub port: PortChoice,
+    /// A service port's targetPort; `None` for a pod's port.
+    pub target_port: Option<IntOrString>,
+}
+
+/// A forward that only lacks its local port.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForwardStart {
+    pub namespace: String,
+    pub pod: String,
+    /// The port on the pod.
+    pub remote: u16,
+    /// "pod shop/web-1", "svc shop/web".
+    pub target_label: String,
+}
+
+/// What a number typed in an [`Input`] is for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InputFor {
+    /// The replicas to scale `target` to; it has `current` now.
+    Scale { target: ObjectRef, current: Option<i32> },
+    /// The port to forward on a pod that declares none.
+    RemotePort { pod: ObjectRef },
+    /// The local port of a forward.
+    LocalPort(ForwardStart),
+}
+
+/// A one-line text box for a number.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Input {
     pub title: String,
     pub label: String,
     pub input: String,
-    pub target: ObjectRef,
-    pub current: Option<i32>,
+    /// Why the last enter was refused (or the forward failed), shown under
+    /// the input.
+    pub error: Option<String>,
+    pub action: InputFor,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

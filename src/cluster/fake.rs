@@ -10,7 +10,7 @@ use futures::stream::{self, BoxStream};
 use kube::core::DynamicObject;
 use tokio::sync::broadcast;
 
-use super::{Cluster, ClusterError, ClusterInfo, LogOpts, LogTarget, WatchEvent, WatchParams};
+use super::{AsyncReadWrite, Cluster, ClusterError, ClusterInfo, LogOpts, LogTarget, WatchEvent, WatchParams};
 use crate::model::columns::PrinterColumn;
 use crate::model::registry::{Registry, ResourceKind};
 use k8s_openapi::api::core::v1::Event;
@@ -50,6 +50,14 @@ pub struct FakeCluster {
     pub failing_deletes: Vec<String>,
     /// Names whose deletion never answers.
     pub delete_hanging: Vec<String>,
+    /// `port_forward` calls refused before they succeed; `usize::MAX` is
+    /// forever.
+    pub port_forward_failures: Mutex<usize>,
+    /// While set, `port_forward` yields a stream that fails on read with
+    /// this message (as a pod refusing the port does).
+    pub port_forward_stream_error: Mutex<Option<String>>,
+    /// `port_forward` never answers.
+    pub port_forward_hanging: bool,
     /// Every JSON Patch sent, in order.
     pub patches: Mutex<Vec<serde_json::Value>>,
     /// Every object created, in order.
@@ -72,6 +80,9 @@ impl FakeCluster {
             log_calls: Mutex::default(),
             events: Vec::new(),
             changes: Mutex::default(),
+            port_forward_failures: Mutex::default(),
+            port_forward_stream_error: Mutex::default(),
+            port_forward_hanging: false,
             evict_blocked: Mutex::default(),
             evict_hanging: Vec::new(),
             cordon_hanging: false,
@@ -307,6 +318,36 @@ impl Cluster for FakeCluster {
         Err(ClusterError::Other("the fake cluster has no shell".into()))
     }
 
+    /// An in-memory stream that echoes what it is sent.
+    async fn port_forward(
+        &self,
+        namespace: &str,
+        pod: &str,
+        port: u16,
+    ) -> Result<Box<dyn AsyncReadWrite>, ClusterError> {
+        if self.port_forward_hanging {
+            std::future::pending::<()>().await;
+        }
+        if let Some(msg) = self.port_forward_stream_error.lock().unwrap().clone() {
+            return Ok(Box::new(BrokenStream(msg)));
+        }
+        {
+            let mut failures = self.port_forward_failures.lock().unwrap();
+            if *failures > 0 {
+                if *failures != usize::MAX {
+                    *failures -= 1;
+                }
+                return Err(ClusterError::Other(format!("{namespace}/{pod}:{port}: pod not found")));
+            }
+        }
+        let (ours, mut theirs) = tokio::io::duplex(64 * 1024);
+        tokio::spawn(async move {
+            let (mut r, mut w) = tokio::io::split(&mut theirs);
+            let _ = tokio::io::copy(&mut r, &mut w).await;
+        });
+        Ok(Box::new(ours))
+    }
+
     async fn printer_columns(&self, kind: &ResourceKind) -> Result<Option<Vec<PrinterColumn>>, ClusterError> {
         Ok(self.printer_columns.get(&kind.full_name()).cloned())
     }
@@ -336,5 +377,42 @@ impl Cluster for FakeCluster {
             async move { keep.then_some(ev) }
         });
         stream::iter(init).chain(live).boxed()
+    }
+}
+
+/// A stream whose reads fail, and whose writes go nowhere.
+struct BrokenStream(String);
+
+impl tokio::io::AsyncRead for BrokenStream {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+        _: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Err(std::io::Error::other(self.0.clone())))
+    }
+}
+
+impl tokio::io::AsyncWrite for BrokenStream {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::task::Poll::Ready(Ok(buf.len()))
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
     }
 }

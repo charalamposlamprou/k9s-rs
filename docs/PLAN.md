@@ -23,7 +23,7 @@ clean-room rewrite: no k9s code, config formats or visuals are copied.
 | 8 | Triage: `ctrl-z` faults, `X` explain, `E` events | done | #10 |
 | 9 | Find things faster: `/-l`, `/-f`, command args, history, jump to owner, copy | done | #11, #12 |
 | 10 | Bulk and node operations: marks, bulk delete, kill, cordon/drain, trigger, rollback | done | #13 |
-| 11 | Port-forwards: `shift-f`, background forwards, `:pf` | not started | |
+| 11 | Port-forwards: `shift-f`, background forwards, `:pf` | done | #14 |
 | 12 | Config and safety: config file, aliases, per-context read-only, guardrails, skins | not started | |
 
 ---
@@ -475,6 +475,15 @@ streams don't come back, and a kubeconfig without a usable context is a hard err
   survive navigation; `:pf` lists them (target, local → remote, connections, state) and
   `ctrl-d` stops one. They stop on context switch and exit. The header shows the count.
 - Allowed in read-only (nothing in the cluster changes).
+- **Notes (done, #14):** a pod that declares no ports (e.g. made by `kubectl create deployment`) asks for
+  the remote port. One port skips the picker. Choices and service resolution come from the
+  executor; like M10 plans they are dropped after a `:ctx` switch or while a dialog is open. A
+  bind failure reopens the local-port input with the error. Errors the pod reports (nothing
+  listening on the remote port) set `error: …` in `:pf`; the listener keeps accepting, and the
+  next good connection sets it back to `listening`. A deleted pod ends the open connections;
+  `:pf` shows the error when the next connection fails. A service forward is pinned to the pod
+  it resolved to, and its target names that pod (`svc shop/web → web-abc`). CONNECTIONS counts open
+  connections. Opening a stream times out after 20 s.
 - **Exit:** on kind, `curl localhost:<port>` reaches nginx through a pod forward and a service
   forward while browsing other views; `:pf` stops one and the port closes.
 

@@ -1,5 +1,6 @@
 use super::*;
 use crate::cluster::fake::FakeCluster;
+use crate::model::ports::PortChoice;
 use crate::model::row::Row;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
@@ -614,7 +615,8 @@ fn scale_asks_for_replicas_then_confirms() {
     set_rows(&mut app, vec![Arc::new(row)]);
     type_str(&mut app, "s");
     let Some(Overlay::Input(i)) = &app.overlay else { panic!("{:?}", app.overlay) };
-    assert_eq!((i.input.as_str(), i.current), ("3", Some(3)));
+    assert!(matches!(i.action, InputFor::Scale { current: Some(3), .. }), "{:?}", i.action);
+    assert_eq!(i.input, "3");
     app.update(key(KeyCode::Backspace));
     type_str(&mut app, "x5");
     let Some(Overlay::Input(i)) = &app.overlay else { panic!() };
@@ -2061,4 +2063,357 @@ fn ctrl_l_on_other_kinds_does_nothing() {
     let mut app = app_on(":cm shop\n", "shop", "cfg");
     assert!(app.update(ctrl('l')).is_empty());
     assert!(app.overlay.is_none());
+}
+
+#[test]
+fn forwards_events_replace_the_list() {
+    use crate::model::ports::ForwardState;
+    let mut app = app();
+    let info = ForwardInfo {
+        id: 1,
+        target: "pod shop/web-1".into(),
+        local: 8080,
+        remote: 80,
+        connections: 0,
+        state: ForwardState::Listening,
+    };
+    app.update(AppEvent::Forwards(vec![info.clone()]));
+    assert_eq!(app.forwards, vec![info]);
+    app.update(AppEvent::Forwards(Vec::new()));
+    assert!(app.forwards.is_empty());
+}
+
+#[test]
+fn a_failed_forward_flashes_an_error() {
+    let mut app = app();
+    app.update(AppEvent::ForwardFailed("127.0.0.1:8080: address already in use".into()));
+    let flash = app.flash.as_ref().unwrap();
+    assert!(flash.error);
+    assert!(flash.text.contains("8080"));
+}
+
+// ---- port-forwards ------------------------------------------------------
+
+fn shift_f() -> AppEvent {
+    AppEvent::Input(Event::Key(KeyEvent::new(KeyCode::Char('F'), KeyModifiers::SHIFT)))
+}
+
+fn object(kind: &str, ns: &str, name: &str) -> ObjectRef {
+    ObjectRef {
+        kind: crate::model::registry::Registry::builtin().lookup(kind).unwrap().clone(),
+        namespace: Some(ns.into()),
+        name: name.into(),
+    }
+}
+
+fn port_choice(label: &str, remote: u16, target_port: Option<IntOrString>) -> ForwardChoice {
+    ForwardChoice { port: PortChoice { label: label.into(), remote }, target_port }
+}
+
+fn forward_planned(target: ObjectRef, choices: Vec<ForwardChoice>) -> AppEvent {
+    AppEvent::ForwardPlanned { context: "kind-dev".into(), target, choices: Ok(choices) }
+}
+
+fn service_resolved(pod: Result<(String, u16), String>) -> AppEvent {
+    AppEvent::ServiceResolved { context: "kind-dev".into(), service: object("svc", "shop", "web"), port: 80, pod }
+}
+
+/// A table of `kind` in shop with one row, `name`.
+fn forward_app(kind: &str, name: &str, readonly: bool) -> App {
+    let mut app = App::new(FakeCluster::info(), "default".into(), readonly);
+    app.start();
+    type_str(&mut app, &format!(":{kind} shop\n"));
+    set_rows(&mut app, vec![row_with(name, "shop", |_| {})]);
+    app
+}
+
+fn input(app: &App) -> &Input {
+    match &app.overlay {
+        Some(Overlay::Input(i)) => i,
+        other => panic!("expected an input, got {other:?}"),
+    }
+}
+
+fn clear_input(app: &mut App) {
+    for _ in 0..6 {
+        app.update(key(KeyCode::Backspace));
+    }
+}
+
+fn start(ns: &str, pod: &str, remote: u16, local: u16, label: &str) -> Effect {
+    Effect::StartForward { namespace: ns.into(), pod: pod.into(), remote, local, target_label: label.into() }
+}
+
+fn assert_start(effects: &[Effect], want: Effect) {
+    let [got] = effects else { panic!("{effects:?}") };
+    assert_eq!(format!("{got:?}"), format!("{want:?}"));
+}
+
+fn forward_info(id: u64, local: u16, connections: u64) -> ForwardInfo {
+    ForwardInfo {
+        id,
+        target: format!("pod shop/web-{id}"),
+        local,
+        remote: 80,
+        connections,
+        state: crate::model::ports::ForwardState::Listening,
+    }
+}
+
+#[test]
+fn shift_f_on_a_pod_picks_a_port_then_a_local_one_and_starts_the_forward() {
+    let mut app = forward_app("po", "web-abc", false);
+    let effects = app.update(shift_f());
+    let [Effect::PlanForward(target)] = &effects[..] else { panic!("{effects:?}") };
+    assert_eq!(**target, object("po", "shop", "web-abc"));
+    assert!(app.overlay.is_none(), "the ports come first");
+    let choices = vec![port_choice("web/http/TCP", 80, None), port_choice("web/metrics/TCP", 9090, None)];
+    app.update(forward_planned(object("po", "shop", "web-abc"), choices));
+    let Some(Overlay::Pick(p)) = &app.overlay else { panic!("{:?}", app.overlay) };
+    assert_eq!(p.items, ["web/http/TCP", "web/metrics/TCP"]);
+    app.update(key(KeyCode::Down));
+    assert!(app.update(key(KeyCode::Enter)).is_empty());
+    let i = input(&app);
+    assert_eq!((i.label.as_str(), i.input.as_str()), ("local port", "9090"));
+    assert!(i.title.contains("pod shop/web-abc"), "{}", i.title);
+    clear_input(&mut app);
+    let effects = type_str(&mut app, "19090\n");
+    assert_start(&effects, start("shop", "web-abc", 9090, 19090, "pod shop/web-abc"));
+    assert!(app.overlay.is_none());
+}
+
+#[test]
+fn a_pod_with_one_port_skips_the_picker_and_privileged_ports_get_8000_added() {
+    let mut app = forward_app("po", "web-abc", false);
+    app.update(shift_f());
+    app.update(forward_planned(object("po", "shop", "web-abc"), vec![port_choice("web/http/TCP", 80, None)]));
+    assert_eq!(input(&app).input, "8080");
+    let effects = app.update(key(KeyCode::Enter));
+    assert_start(&effects, start("shop", "web-abc", 80, 8080, "pod shop/web-abc"));
+}
+
+#[test]
+fn a_pod_without_declared_ports_asks_for_the_remote_one() {
+    let mut app = forward_app("po", "web-abc", false);
+    app.update(shift_f());
+    app.update(forward_planned(object("po", "shop", "web-abc"), Vec::new()));
+    let i = input(&app);
+    assert_eq!((i.label.as_str(), i.input.as_str()), ("remote port", ""));
+    for bad in ["0\n", "70000\n", "\n"] {
+        assert!(type_str(&mut app, bad).is_empty());
+        let i = input(&app);
+        assert_eq!(i.label, "remote port", "{bad:?} stays in the input");
+        assert!(i.error.as_deref().is_some_and(|e| e.contains("1 to 65535")), "{:?}", i.error);
+        clear_input(&mut app);
+    }
+    assert!(type_str(&mut app, "3000\n").is_empty());
+    let i = input(&app);
+    assert_eq!((i.label.as_str(), i.input.as_str(), i.error.as_deref()), ("local port", "3000", None));
+    let effects = app.update(key(KeyCode::Enter));
+    assert_start(&effects, start("shop", "web-abc", 3000, 3000, "pod shop/web-abc"));
+}
+
+#[test]
+fn the_local_port_is_validated() {
+    let mut app = forward_app("po", "web-abc", false);
+    app.update(forward_planned(object("po", "shop", "web-abc"), vec![port_choice("web/http/TCP", 80, None)]));
+    clear_input(&mut app);
+    assert!(type_str(&mut app, "0\n").is_empty());
+    assert!(input(&app).error.is_some());
+    clear_input(&mut app);
+    assert!(type_str(&mut app, "65536\n").is_empty());
+    assert!(input(&app).error.is_some());
+    assert!(app.update(key(KeyCode::Esc)).is_empty());
+    assert!(app.overlay.is_none());
+}
+
+#[test]
+fn shift_f_on_a_service_resolves_the_picked_port_to_a_pod() {
+    let mut app = forward_app("svc", "web", false);
+    let effects = app.update(shift_f());
+    let [Effect::PlanForward(target)] = &effects[..] else { panic!("{effects:?}") };
+    assert_eq!(**target, object("svc", "shop", "web"));
+    let choices = vec![
+        port_choice("http/TCP → web", 80, Some(IntOrString::String("web".into()))),
+        port_choice("admin/TCP", 9000, Some(IntOrString::Int(9000))),
+    ];
+    app.update(forward_planned(object("svc", "shop", "web"), choices));
+    let Some(Overlay::Pick(_)) = &app.overlay else { panic!("{:?}", app.overlay) };
+    let effects = app.update(key(KeyCode::Enter));
+    let [Effect::ResolveService { service, port, target_port, pods_kind }] = &effects[..] else {
+        panic!("{effects:?}")
+    };
+    assert_eq!(**service, object("svc", "shop", "web"));
+    assert_eq!((*port, target_port, pods_kind.plural.as_str()), (80, &IntOrString::String("web".into()), "pods"));
+    assert!(app.overlay.is_none(), "the pod comes first");
+    app.update(service_resolved(Ok(("web-abc".into(), 8080))));
+    let i = input(&app);
+    assert_eq!(i.input, "8080", "the service port's default");
+    assert!(i.title.contains("svc shop/web → web-abc"), "{}", i.title);
+    let effects = app.update(key(KeyCode::Enter));
+    assert_start(&effects, start("shop", "web-abc", 8080, 8080, "svc shop/web → web-abc"));
+}
+
+#[test]
+fn a_service_with_one_port_resolves_at_once_and_one_with_none_is_an_error() {
+    let mut app = forward_app("svc", "web", false);
+    let effects = app.update(forward_planned(object("svc", "shop", "web"), vec![port_choice("80/TCP", 80, None)]));
+    let [Effect::ResolveService { port: 80, target_port, .. }] = &effects[..] else { panic!("{effects:?}") };
+    assert_eq!(target_port, &IntOrString::Int(80), "no targetPort: the port itself");
+    assert!(app.update(forward_planned(object("svc", "shop", "web"), Vec::new())).is_empty());
+    assert!(app.overlay.is_none());
+    assert!(app.flash.as_ref().is_some_and(|f| f.error && f.text.contains("no TCP ports")), "{:?}", app.flash);
+}
+
+#[test]
+fn a_service_that_does_not_resolve_is_flashed() {
+    let mut app = forward_app("svc", "web", false);
+    app.update(service_resolved(Err("no ready pod behind this service".into())));
+    assert!(app.overlay.is_none());
+    let flash = app.flash.as_ref().unwrap();
+    assert!(flash.error && flash.text == "no ready pod behind this service", "{flash:?}");
+}
+
+#[test]
+fn a_failed_plan_is_flashed() {
+    let mut app = forward_app("po", "web-abc", false);
+    app.update(AppEvent::ForwardPlanned {
+        context: "kind-dev".into(),
+        target: object("po", "shop", "web-abc"),
+        choices: Err("pods \"web-abc\" not found".into()),
+    });
+    assert!(app.overlay.is_none());
+    assert!(app.flash.as_ref().unwrap().text.contains("not found"));
+}
+
+#[test]
+fn a_taken_local_port_reopens_the_input_with_the_error() {
+    let mut app = forward_app("po", "web-abc", false);
+    app.update(forward_planned(object("po", "shop", "web-abc"), vec![port_choice("web/http/TCP", 80, None)]));
+    clear_input(&mut app);
+    type_str(&mut app, "9999\n");
+    let msg = "127.0.0.1:9999: address already in use";
+    app.update(AppEvent::ForwardFailed(msg.into()));
+    let i = input(&app);
+    assert_eq!((i.label.as_str(), i.input.as_str(), i.error.as_deref()), ("local port", "9999", Some(msg)));
+    assert!(app.flash.as_ref().is_some_and(|f| f.error && f.text == msg));
+    assert!(app.forwards.is_empty(), "nothing added");
+    clear_input(&mut app);
+    let effects = type_str(&mut app, "9998\n");
+    assert_start(&effects, start("shop", "web-abc", 80, 9998, "pod shop/web-abc"));
+    // It started: a later failure (another forward's) reopens nothing.
+    let mut ok = forward_info(1, 9998, 0);
+    ok.target = "pod shop/web-abc".into();
+    app.update(AppEvent::Forwards(vec![ok]));
+    app.update(AppEvent::ForwardFailed("127.0.0.1:1: denied".into()));
+    assert!(app.overlay.is_none());
+}
+
+#[test]
+fn a_bind_failure_while_busy_only_flashes() {
+    let mut app = forward_app("po", "web-abc", false);
+    app.update(forward_planned(object("po", "shop", "web-abc"), vec![port_choice("web/http/TCP", 80, None)]));
+    app.update(key(KeyCode::Enter));
+    app.overlay = Some(Overlay::Help);
+    app.update(AppEvent::ForwardFailed("taken".into()));
+    assert!(matches!(app.overlay, Some(Overlay::Help)));
+    assert_eq!(app.flash.as_ref().unwrap().text, "taken");
+}
+
+#[test]
+fn pf_lists_the_forwards_and_follows_updates_keeping_the_selection() {
+    let mut app = app();
+    app.update(AppEvent::Forwards(vec![forward_info(1, 8080, 0), forward_info(2, 9090, 1)]));
+    assert!(type_str(&mut app, ":pf\n").is_empty());
+    let t = top_table(&app);
+    assert_eq!((t.mode.clone(), t.title()), (TableMode::Forwards, "portforwards".to_owned()));
+    assert_eq!(t.model.len(), 2);
+    let row = t.model.row(1).unwrap();
+    assert_eq!(row.name, "pod shop/web-2");
+    assert_eq!(&row.cells[..], ["127.0.0.1:9090", "80", "1", "listening"]);
+    app.update(key(KeyCode::Down));
+    let mut failing = forward_info(2, 9090, 3);
+    failing.state = crate::model::ports::ForwardState::Error("pod gone".into());
+    app.update(AppEvent::Forwards(vec![forward_info(0, 7070, 0), forward_info(1, 8080, 0), failing]));
+    let t = top_table(&app);
+    let sel = t.model.selected().unwrap();
+    assert_eq!(sel.key, "2", "the selection follows the forward");
+    assert_eq!(&sel.cells[..], ["127.0.0.1:9090", "80", "3", "error: pod gone"]);
+    assert_eq!(sel.health, crate::model::row::Health::Error);
+    // Typing it again doesn't stack another.
+    type_str(&mut app, ":pf\n");
+    assert_eq!(app.views.len(), 2);
+    app.update(key(KeyCode::Esc));
+    assert_eq!(top_table(&app).kind.plural, "pods");
+}
+
+#[test]
+fn ctrl_d_in_pf_stops_the_selected_forward_without_asking() {
+    let mut app = app();
+    app.update(AppEvent::Forwards(vec![forward_info(1, 8080, 0), forward_info(2, 9090, 0)]));
+    type_str(&mut app, ":pf\n");
+    app.update(key(KeyCode::Down));
+    let effects = app.update(ctrl('d'));
+    assert!(matches!(&effects[..], [Effect::StopForward(2)]), "{effects:?}");
+    assert!(app.overlay.is_none());
+    for other in [ctrl('k'), key(KeyCode::Char('e')), key(KeyCode::Char('s')), shift_f()] {
+        assert!(app.update(other).is_empty());
+        assert!(app.overlay.is_none());
+    }
+}
+
+#[test]
+fn pf_completes_at_the_prompt() {
+    let mut app = app();
+    type_str(&mut app, ":p");
+    assert!(app.prompt.as_ref().unwrap().suggestions.iter().any(|s| s == "pf"));
+}
+
+#[test]
+fn a_forward_plan_from_another_context_or_while_busy_opens_nothing() {
+    let mut app = forward_app("po", "web-abc", false);
+    let stale = |app: &mut App| {
+        app.update(AppEvent::ForwardPlanned {
+            context: "old".into(),
+            target: object("po", "shop", "web-abc"),
+            choices: Ok(vec![port_choice("web/http/TCP", 80, None)]),
+        });
+        app.update(AppEvent::ServiceResolved {
+            context: "old".into(),
+            service: object("svc", "shop", "web"),
+            port: 80,
+            pod: Err("boom".into()),
+        });
+    };
+    app.flash = None;
+    stale(&mut app);
+    assert!(app.overlay.is_none() && app.flash.is_none());
+    app.overlay = Some(Overlay::Help);
+    app.update(forward_planned(object("po", "shop", "web-abc"), vec![port_choice("web/http/TCP", 80, None)]));
+    assert!(matches!(app.overlay, Some(Overlay::Help)));
+    assert_eq!(app.flash.as_ref().unwrap().text, "ports ready; press F again");
+    app.flash = None;
+    app.update(service_resolved(Ok(("web-abc".into(), 8080))));
+    assert!(matches!(app.overlay, Some(Overlay::Help)));
+    assert_eq!(app.flash.as_ref().unwrap().text, "service resolved; press F again");
+}
+
+#[test]
+fn forwarding_works_in_read_only_mode() {
+    let mut app = forward_app("po", "web-abc", true);
+    assert!(matches!(&app.update(shift_f())[..], [Effect::PlanForward(_)]));
+    app.update(forward_planned(object("po", "shop", "web-abc"), vec![port_choice("web/http/TCP", 80, None)]));
+    let effects = app.update(key(KeyCode::Enter));
+    assert_start(&effects, start("shop", "web-abc", 80, 8080, "pod shop/web-abc"));
+    app.update(AppEvent::Forwards(vec![forward_info(1, 8080, 0)]));
+    type_str(&mut app, ":pf\n");
+    assert!(matches!(&app.update(ctrl('d'))[..], [Effect::StopForward(1)]));
+    assert!(app.flash.is_none() || !app.flash.as_ref().unwrap().text.contains("read-only"));
+}
+
+#[test]
+fn shift_f_elsewhere_says_what_it_is_for() {
+    let mut app = forward_app("deploy", "web", false);
+    assert!(app.update(shift_f()).is_empty());
+    assert!(app.flash.as_ref().unwrap().text.contains("pod or service"));
 }

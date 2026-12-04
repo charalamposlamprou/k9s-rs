@@ -84,7 +84,7 @@ Logs never go to the terminal.
 
 | Key | |
 |---|---|
-| `:` | command: a resource (`:po`, `:deploy kube-system`, `:svc all`, any CRD by name or short name; add a `/filter` and/or a label selector in any order: `:po shop /web app=web,tier!=db`, `:po -A env in (a,b)`), `:ctx [name]`, or `:q`. `tab` completes |
+| `:` | command: a resource (`:po`, `:deploy kube-system`, `:svc all`, any CRD by name or short name; add a `/filter` and/or a label selector in any order: `:po shop /web app=web,tier!=db`, `:po -A env in (a,b)`), `:ctx [name]`, `:pf`, or `:q`. `tab` completes |
 | `enter` | open: a workload's or service's pods, a namespace's pods, a pod's containers, a container's logs, a CRD's objects, a context |
 | `y` / `d` | YAML / describe (with events). `/` searches, `n`/`N` jump between matches, `w` wraps |
 | `x` | in a Secret's YAML: reveal the decoded values (asks first); again to mask |
@@ -94,6 +94,8 @@ Logs never go to the terminal.
 | `E` | events of the selected object (a container row: of its pod), newest first |
 | `J` | jump to the controller that owns the selected object (pod to replicaset, replicaset to deployment), filtered to it; `esc` comes back |
 | `c` | copy the selected name to the clipboard (`pbcopy`, `wl-copy`, `xclip` or `xsel`; else the terminal's OSC 52, and the name is in the message either way) |
+| `F` (shift) | port-forward the selected pod or service: pick one of its TCP ports (skipped when there is one; a pod declaring none asks for the port), then the local port (pre-filled with the same number, or the number + 8000 below 1024). A service forwards to a ready pod behind it |
+| `:pf` | the port-forwards: target, local address, remote port, open connections, state (`listening` or `error: …`). `ctrl-d` stops the selected one (no confirmation: nothing in the cluster changes); `esc` goes back |
 | `ctrl-z` | faults only: hide rows that are not warning or failing; again to show all. Combines with `/` |
 | `space` / `ctrl-space` / `ctrl-\` | mark the row and move down / mark a range from the last mark to the cursor / clear all marks. Marks follow the rows across sorting, filtering and updates; only marked rows that are shown count |
 | `ctrl-d` | delete the marked rows, or the selected one (asks first, naming the count and the first five; the dialog starts on Cancel) |
@@ -130,6 +132,14 @@ Secrets are never shown decoded unless you ask: tables show their type and
 key count, YAML masks every value (and kubectl's last-applied copy of them),
 describe shows sizes, and `x` decodes only after a confirmation. Tables stay fast with 5,000+ pods. Discovery is cached in
 `$XDG_CACHE_HOME/k9s-rs/<context>/`, so CRDs complete from the first keypress.
+
+Port-forwards listen on `127.0.0.1` only and run in the background: they
+survive navigation, the header shows `pf <n>` while any run, and they stop on a
+`:ctx` switch and on exit. If the local port is taken, the input stays open
+with the error and nothing is added. A connection that can't reach the pod
+shows `error: …` in `:pf`; the forward keeps listening and the next connection
+retries. Forwarding changes nothing in the cluster, so it works in read-only
+mode too.
 
 ## Development
 
