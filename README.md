@@ -141,6 +141,28 @@ shows `error: …` in `:pf`; the forward keeps listening and the next connection
 retries. Forwarding changes nothing in the cluster, so it works in read-only
 mode too.
 
+### Guardrails
+
+`[[guardrail]]` sections in the config file (`~/.config/k9s-rs/config.toml`,
+or `--config PATH`) stop or slow down changes before any dialog opens:
+
+```toml
+[[guardrail]]
+contexts = ["*prod*"]         # globs; omitted = any
+namespaces = ["*"]            # a node or other cluster-scoped object matches only "*" or omitted
+resources = ["deployments"]   # plural names
+actions = ["delete", "kill"]  # delete kill edit shell scale restart cordon drain trigger rollback
+deny = true                   # or: confirm = "type-name"
+reason = "never delete in prod"
+```
+
+Every matching rule applies and a deny wins: the action is refused with
+`blocked by guardrail: <reason>`, and a drain or rollback asks the cluster
+nothing. `confirm = "type-name"` makes the dialog's button wait until the
+object's name is typed (for marked rows, their count); edit and shell, which
+otherwise don't ask, get that dialog too. Rules only add caution: with none
+matching, everything works as above, and read-only mode still refuses first.
+
 ## Development
 
 ```sh

@@ -2678,3 +2678,234 @@ fn a_start_view_can_be_an_alias() {
     assert_eq!(top_table(&app).title(), "deployments(all)");
     assert_eq!(app.history, ["deployments all"]);
 }
+
+// ---- guardrails -------------------------------------------------------------
+
+use crate::config::{GuardAction, GuardRule, Guardrail};
+
+/// An app in `context` with one guardrail, `rule`, shaped by `f`.
+fn guarded(context: &str, rule: GuardRule, f: impl FnOnce(&mut Guardrail)) -> App {
+    let mut app = app();
+    app.info.context = context.into();
+    let mut g = Guardrail {
+        contexts: vec!["*prod*".into()],
+        namespaces: Vec::new(),
+        resources: Vec::new(),
+        actions: Vec::new(),
+        rule,
+        reason: Some("never delete in prod".into()),
+    };
+    f(&mut g);
+    app.settings.guardrails = vec![g];
+    app
+}
+
+fn typed(app: &App) -> (Option<String>, String, bool) {
+    let Some(Overlay::Confirm(c)) = &app.overlay else { panic!("expected a confirmation, got {:?}", app.overlay) };
+    (c.typed.clone(), c.input.clone(), c.focus_yes)
+}
+
+#[test]
+fn a_deny_guardrail_blocks_delete_before_any_dialog() {
+    let mut app = guarded("eu-prod-1", GuardRule::Deny, |g| g.actions = vec![GuardAction::Delete]);
+    set_rows(&mut app, vec![row_with("web-1", "shop", |_| {})]);
+    assert!(app.update(ctrl('d')).is_empty());
+    assert!(app.overlay.is_none());
+    let flash = app.flash.as_ref().unwrap();
+    assert_eq!((flash.text.as_str(), flash.error), ("blocked by guardrail: never delete in prod", true));
+    // Only delete is denied: kill still asks as usual.
+    app.update(ctrl('k'));
+    assert_eq!(typed(&app).0, None);
+}
+
+#[test]
+fn a_guardrail_for_another_context_changes_nothing() {
+    let mut app = guarded("kind-dev", GuardRule::Deny, |_| {});
+    set_rows(&mut app, vec![row_with("web-1", "shop", |_| {})]);
+    app.update(ctrl('d'));
+    assert_eq!(confirm_lines(&app), vec!["Delete pod shop/web-1?"]);
+    assert_eq!(typed(&app).0, None);
+    let effects = confirm_yes(&mut app);
+    assert!(matches!(&effects[..], [Effect::DeleteMany { .. }]), "{effects:?}");
+}
+
+#[test]
+fn readonly_is_refused_before_guardrails_are_consulted() {
+    let mut app = readonly_app();
+    app.info.context = "prod".into();
+    app.settings.guardrails = guarded("prod", GuardRule::Deny, |_| {}).settings.guardrails;
+    set_rows(&mut app, vec![row_with("web-1", "shop", |_| {})]);
+    app.update(ctrl('d'));
+    assert_eq!(app.flash.as_ref().unwrap().text, "read-only mode: changes are disabled");
+}
+
+#[test]
+fn a_type_name_guardrail_holds_enter_until_the_name_is_typed() {
+    let mut app = guarded("prod", GuardRule::TypeName, |_| {});
+    set_rows(&mut app, vec![row_with("web-1", "shop", |_| {})]);
+    app.update(ctrl('d'));
+    assert_eq!(typed(&app), (Some("web-1".into()), String::new(), false), "starts on Cancel, empty");
+    app.update(key(KeyCode::Tab));
+    assert!(app.update(key(KeyCode::Enter)).is_empty());
+    assert!(app.overlay.is_some(), "nothing typed: Enter does nothing");
+    type_str(&mut app, "web-");
+    assert!(app.update(key(KeyCode::Enter)).is_empty());
+    type_str(&mut app, "11");
+    app.update(key(KeyCode::Backspace));
+    assert_eq!(typed(&app).1, "web-1");
+    let effects = app.update(key(KeyCode::Enter));
+    assert!(matches!(&effects[..], [Effect::DeleteMany { targets, .. }] if targets[0].name == "web-1"), "{effects:?}");
+    // Esc cancels.
+    app.update(ctrl('d'));
+    app.update(key(KeyCode::Esc));
+    assert!(app.overlay.is_none());
+}
+
+#[test]
+fn letters_that_move_focus_are_typed_into_a_type_name_dialog() {
+    let mut app = guarded("prod", GuardRule::TypeName, |_| {});
+    set_rows(&mut app, vec![row_with("hln", "shop", |_| {})]);
+    app.update(ctrl('d'));
+    type_str(&mut app, "hln");
+    assert_eq!(typed(&app), (Some("hln".into()), "hln".into(), false), "h and l type, n doesn't cancel");
+    app.update(key(KeyCode::Right));
+    assert!(typed(&app).2, "arrows still move focus");
+    app.update(key(KeyCode::BackTab));
+    assert!(!typed(&app).2);
+    // Enter on Cancel cancels, whatever is typed.
+    assert!(app.update(key(KeyCode::Enter)).is_empty());
+    assert!(app.overlay.is_none());
+}
+
+#[test]
+fn bulk_delete_is_blocked_by_one_denied_target() {
+    let mut app = guarded("prod", GuardRule::Deny, |g| {
+        g.namespaces = vec!["payments".into()];
+        g.reason = Some("payments is frozen".into());
+    });
+    set_rows(&mut app, vec![row_with("a", "shop", |_| {}), row_with("b", "payments", |_| {})]);
+    space(&mut app);
+    space(&mut app);
+    assert!(app.update(ctrl('k')).is_empty());
+    assert!(app.overlay.is_none());
+    assert_eq!(app.flash.as_ref().unwrap().text, "blocked by guardrail: payments is frozen");
+}
+
+#[test]
+fn bulk_delete_with_a_type_name_guardrail_asks_for_the_count() {
+    let mut app = guarded("prod", GuardRule::TypeName, |_| {});
+    set_rows(&mut app, pod_rows(5));
+    for _ in 0..3 {
+        space(&mut app);
+    }
+    app.update(ctrl('d'));
+    assert_eq!(typed(&app).0.as_deref(), Some("3"));
+    app.update(key(KeyCode::Right));
+    type_str(&mut app, "3");
+    let effects = app.update(key(KeyCode::Enter));
+    assert!(matches!(&effects[..], [Effect::DeleteMany { targets, .. }] if targets.len() == 3), "{effects:?}");
+}
+
+#[test]
+fn a_denied_drain_or_rollback_plans_nothing() {
+    let mut app = nodes_app("Ready");
+    app.info.context = "prod".into();
+    app.settings.guardrails = guarded("prod", GuardRule::Deny, |g| {
+        g.actions = vec![GuardAction::Drain, GuardAction::Cordon, GuardAction::Rollback]
+    })
+    .settings
+    .guardrails;
+    for k in ["r", "u"] {
+        assert!(type_str(&mut app, k).is_empty(), "{k}");
+        assert!(app.overlay.is_none());
+        assert_eq!(app.flash.take().unwrap().text, "blocked by guardrail: never delete in prod");
+    }
+    type_str(&mut app, ":deploy shop\n");
+    set_rows(&mut app, vec![row_with("web", "shop", |_| {})]);
+    assert!(app.update(ctrl('l')).is_empty());
+    assert_eq!(app.flash.take().unwrap().text, "blocked by guardrail: never delete in prod");
+}
+
+#[test]
+fn a_cluster_scoped_node_needs_a_rule_for_any_namespace() {
+    let mut app = nodes_app("Ready");
+    app.info.context = "prod".into();
+    app.settings.guardrails =
+        guarded("prod", GuardRule::Deny, |g| g.namespaces = vec!["shop".into()]).settings.guardrails;
+    let effects = type_str(&mut app, "r");
+    assert!(matches!(&effects[..], [Effect::PlanDrain { .. }]), "{effects:?}");
+}
+
+#[test]
+fn a_type_name_drain_asks_for_the_node_name_after_planning() {
+    let mut app = nodes_app("Ready");
+    app.info.context = "prod".into();
+    app.settings.guardrails = guarded("prod", GuardRule::TypeName, |_| {}).settings.guardrails;
+    let effects = type_str(&mut app, "r");
+    assert!(matches!(&effects[..], [Effect::PlanDrain { .. }]), "{effects:?}");
+    app.update(AppEvent::DrainPlanned { context: "prod".into(), node: "n1".into(), plan: Ok(DrainPlan::default()) });
+    assert_eq!(typed(&app).0.as_deref(), Some("n1"));
+}
+
+#[test]
+fn edit_with_a_type_name_guardrail_asks_first() {
+    let mut app = guarded("prod", GuardRule::TypeName, |g| g.actions = vec![GuardAction::Edit]);
+    set_rows(&mut app, vec![row_with("web-1", "shop", |_| {})]);
+    assert!(type_str(&mut app, "e").is_empty());
+    assert_eq!(typed(&app).0.as_deref(), Some("web-1"));
+    app.update(key(KeyCode::Right));
+    type_str(&mut app, "web-1");
+    let effects = app.update(key(KeyCode::Enter));
+    assert!(matches!(&effects[..], [Effect::Edit(t)] if t.name == "web-1"), "{effects:?}");
+    // From the YAML view too.
+    type_str(&mut app, "y");
+    assert!(type_str(&mut app, "e").is_empty());
+    assert_eq!(typed(&app).0.as_deref(), Some("web-1"));
+}
+
+#[test]
+fn a_denied_edit_from_the_yaml_view_is_blocked() {
+    let mut app = guarded("prod", GuardRule::Deny, |g| g.actions = vec![GuardAction::Edit]);
+    set_rows(&mut app, vec![row_with("web-1", "shop", |_| {})]);
+    type_str(&mut app, "y");
+    assert!(type_str(&mut app, "e").is_empty());
+    assert_eq!(app.flash.as_ref().unwrap().text, "blocked by guardrail: never delete in prod");
+}
+
+#[test]
+fn shell_with_a_type_name_guardrail_asks_then_picks_the_container() {
+    let mut app = guarded("prod", GuardRule::TypeName, |g| g.actions = vec![GuardAction::Shell]);
+    set_rows(&mut app, vec![row_with("duo", "shop", |r| r.containers = vec!["main".into(), "sidecar".into()].into())]);
+    assert!(type_str(&mut app, "s").is_empty());
+    assert_eq!(typed(&app).0.as_deref(), Some("duo"));
+    app.update(key(KeyCode::Right));
+    type_str(&mut app, "duo");
+    assert!(app.update(key(KeyCode::Enter)).is_empty());
+    assert!(matches!(&app.overlay, Some(Overlay::Pick(_))), "{:?}", app.overlay);
+    type_str(&mut app, "j");
+    let effects = app.update(key(KeyCode::Enter));
+    assert!(matches!(&effects[..], [Effect::Shell(t)] if t.container.as_deref() == Some("sidecar")), "{effects:?}");
+}
+
+#[test]
+fn s_is_shell_on_a_pod_and_scale_on_a_deployment() {
+    let mut app = guarded("prod", GuardRule::Deny, |g| g.actions = vec![GuardAction::Scale]);
+    set_rows(&mut app, vec![row_with("web-1", "shop", |r| r.containers = vec!["app".into()].into())]);
+    assert!(matches!(&type_str(&mut app, "s")[..], [Effect::Shell(_)]));
+    type_str(&mut app, ":deploy shop\n");
+    set_rows(&mut app, vec![row_with("web", "shop", |_| {})]);
+    type_str(&mut app, "s");
+    assert!(app.overlay.is_none(), "no replicas asked for");
+    assert_eq!(app.flash.as_ref().unwrap().text, "blocked by guardrail: never delete in prod");
+}
+
+#[test]
+fn scale_with_a_type_name_guardrail_asks_for_the_name_at_the_confirmation() {
+    let mut app = guarded("prod", GuardRule::TypeName, |_| {});
+    type_str(&mut app, ":deploy shop\n");
+    set_rows(&mut app, vec![row_with("web", "shop", |_| {})]);
+    type_str(&mut app, "s");
+    assert!(matches!(&app.overlay, Some(Overlay::Input(_))));
+    type_str(&mut app, "4\n");
+    assert_eq!(typed(&app).0.as_deref(), Some("web"));
+}

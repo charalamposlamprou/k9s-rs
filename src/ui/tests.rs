@@ -371,6 +371,24 @@ fn confirm_dialog_starts_on_cancel() {
 }
 
 #[test]
+fn a_type_name_guardrail_asks_for_the_name_in_the_dialog() {
+    use crate::config::{GuardRule, Guardrail};
+    let mut app = app("shop", false);
+    app.settings.guardrails = vec![Guardrail {
+        contexts: Vec::new(),
+        namespaces: Vec::new(),
+        resources: Vec::new(),
+        actions: Vec::new(),
+        rule: GuardRule::TypeName,
+        reason: None,
+    }];
+    pods(&mut app, &[("shop", "web-1", 45)]);
+    app.update(AppEvent::Input(Event::Key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL))));
+    keys(&mut app, "web");
+    insta::assert_snapshot!(render_at(&mut app, 100, 14));
+}
+
+#[test]
 fn help_lists_the_views_keys() {
     let mut app = app("shop", false);
     keys(&mut app, "?");

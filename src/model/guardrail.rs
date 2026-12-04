@@ -1,0 +1,151 @@
+//! Whether the config's guardrails let a write action go ahead.
+
+use crate::config::{GuardAction, GuardRule, Guardrail, glob};
+
+/// What the guardrails say about one action on one object.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Verdict {
+    Allow,
+    /// Blocked, with the rule's reason.
+    Deny(String),
+    /// Allowed once the object's name is typed.
+    TypeName,
+}
+
+/// Every rule that matches applies, and a deny beats a type-name. A
+/// cluster-scoped object (`namespace` is `None`) is only matched by a rule
+/// for any namespace: no `namespaces`, or `"*"` among them.
+pub fn evaluate(
+    rules: &[Guardrail],
+    context: &str,
+    namespace: Option<&str>,
+    resource: &str,
+    action: GuardAction,
+) -> Verdict {
+    let any = |globs: &[String], text: &str| globs.is_empty() || globs.iter().any(|g| glob(g, text));
+    let mut verdict = Verdict::Allow;
+    for r in rules {
+        let in_namespace = match namespace {
+            Some(ns) => any(&r.namespaces, ns),
+            None => r.namespaces.is_empty() || r.namespaces.iter().any(|g| g == "*"),
+        };
+        if !(any(&r.contexts, context)
+            && in_namespace
+            && any(&r.resources, resource)
+            && (r.actions.is_empty() || r.actions.contains(&action)))
+        {
+            continue;
+        }
+        match r.rule {
+            GuardRule::Deny => return Verdict::Deny(r.reason.clone().unwrap_or_else(|| "no reason given".into())),
+            GuardRule::TypeName => verdict = Verdict::TypeName,
+        }
+    }
+    verdict
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rule(rule: GuardRule) -> Guardrail {
+        Guardrail {
+            contexts: Vec::new(),
+            namespaces: Vec::new(),
+            resources: Vec::new(),
+            actions: Vec::new(),
+            rule,
+            reason: Some("never delete in prod".into()),
+        }
+    }
+
+    fn strings(globs: &[&str]) -> Vec<String> {
+        globs.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn deny() -> Verdict {
+        Verdict::Deny("never delete in prod".into())
+    }
+
+    fn eval(rules: &[Guardrail], ctx: &str, ns: Option<&str>, res: &str, action: GuardAction) -> Verdict {
+        evaluate(rules, ctx, ns, res, action)
+    }
+
+    #[test]
+    fn no_rules_allow_everything() {
+        assert_eq!(eval(&[], "prod", Some("shop"), "pods", GuardAction::Delete), Verdict::Allow);
+    }
+
+    #[test]
+    fn empty_lists_match_anything() {
+        let rules = [rule(GuardRule::Deny)];
+        assert_eq!(eval(&rules, "dev", Some("shop"), "pods", GuardAction::Edit), deny());
+        assert_eq!(eval(&rules, "dev", None, "nodes", GuardAction::Drain), deny());
+    }
+
+    #[test]
+    fn denies_by_context() {
+        let rules = [Guardrail { contexts: strings(&["*prod*"]), ..rule(GuardRule::Deny) }];
+        assert_eq!(eval(&rules, "eu-prod-1", Some("shop"), "pods", GuardAction::Delete), deny());
+        assert_eq!(eval(&rules, "kind-dev", Some("shop"), "pods", GuardAction::Delete), Verdict::Allow);
+    }
+
+    #[test]
+    fn denies_by_namespace() {
+        let rules = [Guardrail { namespaces: strings(&["kube-*", "payments"]), ..rule(GuardRule::Deny) }];
+        assert_eq!(eval(&rules, "dev", Some("kube-system"), "pods", GuardAction::Delete), deny());
+        assert_eq!(eval(&rules, "dev", Some("payments"), "pods", GuardAction::Delete), deny());
+        assert_eq!(eval(&rules, "dev", Some("shop"), "pods", GuardAction::Delete), Verdict::Allow);
+    }
+
+    #[test]
+    fn denies_by_resource() {
+        let rules = [Guardrail { resources: strings(&["deployments", "stateful*"]), ..rule(GuardRule::Deny) }];
+        assert_eq!(eval(&rules, "dev", Some("shop"), "deployments", GuardAction::Scale), deny());
+        assert_eq!(eval(&rules, "dev", Some("shop"), "statefulsets", GuardAction::Scale), deny());
+        assert_eq!(eval(&rules, "dev", Some("shop"), "replicasets", GuardAction::Scale), Verdict::Allow);
+    }
+
+    #[test]
+    fn denies_by_action() {
+        let rules = [Guardrail { actions: vec![GuardAction::Delete, GuardAction::Kill], ..rule(GuardRule::Deny) }];
+        assert_eq!(eval(&rules, "dev", Some("shop"), "pods", GuardAction::Kill), deny());
+        assert_eq!(eval(&rules, "dev", Some("shop"), "pods", GuardAction::Shell), Verdict::Allow);
+    }
+
+    #[test]
+    fn deny_beats_type_name_in_either_order() {
+        let confirm = rule(GuardRule::TypeName);
+        let no = Guardrail { actions: vec![GuardAction::Delete], ..rule(GuardRule::Deny) };
+        for rules in [[confirm.clone(), no.clone()], [no, confirm]] {
+            assert_eq!(eval(&rules, "dev", Some("shop"), "pods", GuardAction::Delete), deny());
+            assert_eq!(eval(&rules, "dev", Some("shop"), "pods", GuardAction::Edit), Verdict::TypeName);
+        }
+    }
+
+    #[test]
+    fn rules_that_do_not_match_are_ignored() {
+        let rules = [
+            Guardrail { contexts: strings(&["prod"]), ..rule(GuardRule::Deny) },
+            Guardrail { resources: strings(&["secrets"]), ..rule(GuardRule::TypeName) },
+        ];
+        assert_eq!(eval(&rules, "dev", Some("shop"), "pods", GuardAction::Delete), Verdict::Allow);
+    }
+
+    #[test]
+    fn a_cluster_scoped_object_needs_a_rule_for_any_namespace() {
+        let some = [Guardrail { namespaces: strings(&["kube-*"]), ..rule(GuardRule::Deny) }];
+        assert_eq!(eval(&some, "dev", None, "nodes", GuardAction::Drain), Verdict::Allow);
+        let any = [Guardrail { namespaces: strings(&["kube-*", "*"]), ..rule(GuardRule::Deny) }];
+        assert_eq!(eval(&any, "dev", None, "nodes", GuardAction::Drain), deny());
+    }
+
+    #[test]
+    fn a_rule_without_a_reason_says_so() {
+        let rules = [Guardrail { reason: None, ..rule(GuardRule::Deny) }];
+        assert_eq!(
+            eval(&rules, "dev", Some("shop"), "pods", GuardAction::Delete),
+            Verdict::Deny("no reason given".into())
+        );
+    }
+}

@@ -1,0 +1,18 @@
+---
+source: src/ui/tests.rs
+expression: "render_at(&mut app, 100, 14)"
+---
+" k9s-rs  ctx kind-dev │ cluster kind-dev │ user kind-dev │ k8s … │ ns shop                   vX.Y.Z "
+"╭ pods(shop)[1] ───────────────────────────────────────────────────────────────────────────────────╮"
+"│NAME↑    READY    STATUS       RESTARTS  IP          NODE      AGE                                │"
+"│web-1    1/1      Running       ╭ Delete ────────────────────────╮                                │"
+"│                                │Delete pod shop/web-1?          │                                │"
+"│                                │                                │                                │"
+"│                                │type web-1 to confirm: web      │                                │"
+"│                                │                                │                                │"
+"│                                │     [ Cancel ]     Delete      │                                │"
+"│                                │                                │                                │"
+"│                                ╰────────────────────────────────╯                                │"
+"╰──────────────────────────────────────────────────────────────────────────────────────────────────╯"
+" pods(shop)                                         <0> all  <1> shop  <2> default  <3> kube-system "
+" <:> command  <?> help  </> filter  <enter> open  <l> logs  <e> edit  <^d> delete  <q> quit         "

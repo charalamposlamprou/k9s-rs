@@ -18,7 +18,7 @@ use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
 
 use crate::cluster::{ClusterInfo, LogOpts, LogTarget, WatchParams};
-use crate::config::Settings;
+use crate::config::{GuardAction, Settings};
 use crate::explain_gather::ExplainKinds;
 use crate::feed::WatchHealth;
 use crate::model::age;
@@ -26,6 +26,7 @@ use crate::model::columns::{ColKind, ColumnSet};
 use crate::model::drain::{DrainPlan, count};
 use crate::model::explain::Finding;
 use crate::model::filter::Filter;
+use crate::model::guardrail::{Verdict, evaluate};
 use crate::model::ports::{ForwardInfo, ForwardState, default_local};
 use crate::model::registry::{Registry, ResourceKind};
 use crate::model::rollout::RollbackTarget;
@@ -927,8 +928,9 @@ impl App {
         Vec::new()
     }
 
-    /// Delete, edit, shell, scale, restart: never in read-only mode, and the
-    /// destructive ones only after a confirmation.
+    /// Delete, edit, shell, scale, restart: never in read-only mode, never
+    /// against a guardrail's deny, and the destructive ones only after a
+    /// confirmation.
     fn write_action(&mut self, action: Action) -> Vec<Effect> {
         if self.readonly {
             self.flash_error("read-only mode: changes are disabled");
@@ -970,6 +972,14 @@ impl App {
                         })
                         .collect()
                 };
+                let namespaces: Vec<Option<&str>> = targets.iter().map(|t| t.namespace.as_deref()).collect();
+                let action = if force { GuardAction::Kill } else { GuardAction::Delete };
+                let Some(typed) = self.guard(action, &kind.plural, &namespaces) else { return Vec::new() };
+                // Several targets: their count is what's typed.
+                let typed = typed.then(|| match &targets[..] {
+                    [one] => one.name.clone(),
+                    _ => targets.len().to_string(),
+                });
                 let grace = if force { " (grace period 0)" } else { "" };
                 let mut lines = if let [one] = &targets[..] {
                     vec![format!("{verb} {}?{grace}", one.label())]
@@ -987,10 +997,15 @@ impl App {
                 if kind.is("", "namespaces") {
                     lines.push("Everything in the namespace is deleted with it.".into());
                 }
-                self.confirm(verb, lines, verb, Pending::DeleteMany { targets, force });
+                self.confirm(verb, lines, verb, typed, Pending::DeleteMany { targets, force });
             }
-            Action::Edit => return vec![Effect::Edit(Box::new(target))],
+            Action::Edit => return self.edit(target),
             Action::Restart if kind.is("", "nodes") => {
+                // A drain: checked before the plan, so a denied one asks
+                // the cluster nothing.
+                if self.guard_one(GuardAction::Drain, &target).is_none() {
+                    return Vec::new();
+                }
                 let Some(pods_kind) = self.registry.lookup("po").cloned() else {
                     self.flash_error("pods aren't known to this cluster");
                     return Vec::new();
@@ -1005,21 +1020,26 @@ impl App {
                 } else {
                     ("Uncordon", "New pods can be scheduled on it again.")
                 };
+                let Some(typed) = self.guard_one(GuardAction::Cordon, &target) else { return Vec::new() };
                 let lines = vec![format!("{verb} node {}?", row.name), line.into()];
-                self.confirm(verb, lines, verb, Pending::Cordon { node: row.name.clone(), on });
+                self.confirm(verb, lines, verb, typed, Pending::Cordon { node: row.name.clone(), on });
             }
             Action::Cordon => self.flash_info("u cordons or uncordons a node"),
             Action::Trigger if kind.is("batch", "cronjobs") => {
+                let Some(typed) = self.guard_one(GuardAction::Trigger, &target) else { return Vec::new() };
                 let Some(jobs_kind) = self.registry.lookup_kind("batch", "Job").cloned() else {
                     self.flash_error("jobs aren't known to this cluster");
                     return Vec::new();
                 };
                 let lines =
                     vec![format!("Trigger {} now?", target.label()), "It runs once, outside its schedule.".into()];
-                self.confirm("Trigger", lines, "Trigger", Pending::Trigger { target, jobs_kind });
+                self.confirm("Trigger", lines, "Trigger", typed, Pending::Trigger { target, jobs_kind });
             }
             Action::Trigger => self.flash_info("t triggers a cronjob"),
             Action::Rollback if kind.is("apps", "deployments") => {
+                if self.guard_one(GuardAction::Rollback, &target).is_none() {
+                    return Vec::new();
+                }
                 let Some(replicasets_kind) = self.registry.lookup_kind("apps", "ReplicaSet").cloned() else {
                     self.flash_error("replicasets aren't known to this cluster");
                     return Vec::new();
@@ -1037,37 +1057,34 @@ impl App {
                     self.flash_info("r restarts deployments, statefulsets and daemonsets, or drains a node");
                     return Vec::new();
                 }
+                let Some(typed) = self.guard_one(GuardAction::Restart, &target) else { return Vec::new() };
                 let lines = vec![format!("Restart {}?", target.label()), "Its pods are replaced by new ones.".into()];
-                self.confirm("Restart", lines, "Restart", Pending::Restart(target));
+                self.confirm("Restart", lines, "Restart", typed, Pending::Restart(target));
             }
             Action::ShellOrScale if kind.is("", "pods") => {
-                let namespace = row.namespace.clone();
-                return match &mode {
-                    TableMode::Containers { pod } => {
-                        vec![Effect::Shell(LogTarget {
-                            namespace,
-                            pod: pod.clone(),
-                            container: Some(row.name.clone()),
-                        })]
-                    }
-                    _ if row.containers.len() > 1 => {
-                        self.overlay = Some(Overlay::Pick(Picker {
-                            title: format!("Shell in {}: which container?", row.name),
-                            items: row.containers.to_vec(),
-                            selected: 0,
-                            action: PickFor::Shell { namespace, pod: row.name.clone() },
-                        }));
+                // In a pod's containers, the one selected.
+                let containers = match &mode {
+                    TableMode::Containers { .. } => vec![row.name.clone()],
+                    _ => row.containers.to_vec(),
+                };
+                let (namespace, pod) = (row.namespace.clone(), target.name.clone());
+                return match self.guard_one(GuardAction::Shell, &target) {
+                    None => Vec::new(),
+                    Some(None) => self.shell(namespace, pod, containers),
+                    Some(typed) => {
+                        let lines = vec![format!("Open a shell in {}?", target.label())];
+                        self.confirm("Shell", lines, "Shell", typed, Pending::Shell { namespace, pod, containers });
                         Vec::new()
                     }
-                    _ => vec![Effect::Shell(LogTarget {
-                        namespace,
-                        pod: row.name.clone(),
-                        container: row.containers.first().cloned(),
-                    })],
                 };
             }
             Action::ShellOrScale if workload(&kind) => {
                 let current = current_replicas(&kind, &row, &t.model);
+                // The name, if a guardrail wants it, is asked for at the
+                // confirmation that follows.
+                if self.guard_one(GuardAction::Scale, &target).is_none() {
+                    return Vec::new();
+                }
                 self.overlay = Some(Overlay::Input(Input {
                     title: format!("Scale {}", target.label()),
                     label: "replicas".into(),
@@ -1084,9 +1101,68 @@ impl App {
         Vec::new()
     }
 
-    fn confirm(&mut self, title: &str, lines: Vec<String>, yes: &str, action: Pending) {
-        self.overlay =
-            Some(Overlay::Confirm(Confirm { title: title.into(), lines, yes: yes.into(), focus_yes: false, action }));
+    /// `typed`: what a guardrail wants typed before `yes` works.
+    fn confirm(&mut self, title: &str, lines: Vec<String>, yes: &str, typed: Option<String>, action: Pending) {
+        self.overlay = Some(Overlay::Confirm(Confirm {
+            title: title.into(),
+            lines,
+            yes: yes.into(),
+            focus_yes: false,
+            typed,
+            input: String::new(),
+            action,
+        }));
+    }
+
+    /// Consults the guardrails before `action` on `resource` objects in each
+    /// of `namespaces` (`None` for a cluster-scoped one). A deny is flashed
+    /// and gives `None`; otherwise whether the dialog needs something typed.
+    fn guard(&mut self, action: GuardAction, resource: &str, namespaces: &[Option<&str>]) -> Option<bool> {
+        let mut typed = false;
+        for ns in namespaces {
+            match evaluate(&self.settings.guardrails, &self.info.context, *ns, resource, action) {
+                Verdict::Allow => {}
+                Verdict::TypeName => typed = true,
+                Verdict::Deny(reason) => {
+                    self.flash_error(format!("blocked by guardrail: {reason}"));
+                    return None;
+                }
+            }
+        }
+        Some(typed)
+    }
+
+    /// [`Self::guard`] for one object: the name to type, if any.
+    fn guard_one(&mut self, action: GuardAction, target: &ObjectRef) -> Option<Option<String>> {
+        let typed = self.guard(action, &target.kind.plural, &[target.namespace.as_deref()])?;
+        Some(typed.then(|| target.name.clone()))
+    }
+
+    /// `e`: straight to the editor, unless a guardrail wants the name typed.
+    fn edit(&mut self, target: ObjectRef) -> Vec<Effect> {
+        match self.guard_one(GuardAction::Edit, &target) {
+            None => Vec::new(),
+            Some(None) => vec![Effect::Edit(Box::new(target))],
+            Some(typed) => {
+                let lines = vec![format!("Edit {}?", target.label())];
+                self.confirm("Edit", lines, "Edit", typed, Pending::Edit(target));
+                Vec::new()
+            }
+        }
+    }
+
+    /// A shell in the pod's one container, or a pick of its containers.
+    fn shell(&mut self, namespace: String, pod: String, containers: Vec<String>) -> Vec<Effect> {
+        if containers.len() > 1 {
+            self.overlay = Some(Overlay::Pick(Picker {
+                title: format!("Shell in {pod}: which container?"),
+                items: containers,
+                selected: 0,
+                action: PickFor::Shell { namespace, pod },
+            }));
+            return Vec::new();
+        }
+        vec![Effect::Shell(LogTarget { namespace, pod, container: containers.into_iter().next() })]
     }
 
     /// Whether the user is in a dialog or typing: a late answer mustn't
@@ -1096,6 +1172,7 @@ impl App {
     }
 
     fn confirm_rollback(&mut self, target: ObjectRef, plan: RollbackTarget) {
+        let Some(typed) = self.guard_one(GuardAction::Rollback, &target) else { return };
         let lines = vec![
             format!("Roll {} back to revision {}?", target.label(), plan.revision),
             format!("images: {}", plan.images.join(", ")),
@@ -1104,6 +1181,7 @@ impl App {
             "Roll back",
             lines,
             "Roll back",
+            typed,
             Pending::Rollback { target, current: plan.current, revision: plan.revision, template: plan.template },
         );
     }
@@ -1113,6 +1191,8 @@ impl App {
             self.flash_error("pods aren't known to this cluster");
             return;
         };
+        let Some(typed) = self.guard(GuardAction::Drain, "nodes", &[None]) else { return };
+        let typed = typed.then(|| node.clone());
         let mut lines =
             vec![format!("Drain node {node}?"), format!("cordon it, then evict {}", count(plan.evict.len(), "pod"))];
         lines.extend(plan.evict.iter().take(MAX_LISTED).map(|(ns, name)| format!("{ns}/{name}")));
@@ -1136,7 +1216,7 @@ impl App {
                 format!("{} pods have no controller: they won't come back", plan.unmanaged)
             });
         }
-        self.confirm("Drain", lines, "Drain", Pending::Drain { node, pods_kind });
+        self.confirm("Drain", lines, "Drain", typed, Pending::Drain { node, pods_kind });
     }
 
     fn text_action(&mut self, action: Action) -> Vec<Effect> {
@@ -1168,7 +1248,8 @@ impl App {
                     self.flash_error("read-only mode: changes are disabled");
                     return Vec::new();
                 }
-                return vec![Effect::Edit(Box::new(t.target.clone()))];
+                let target = t.target.clone();
+                return self.edit(target);
             }
             Action::Reveal => {
                 let is_secret = t.target.kind.is("", "secrets");
@@ -1183,6 +1264,8 @@ impl App {
                             ],
                             yes: "Reveal".into(),
                             focus_yes: false,
+                            typed: None,
+                            input: String::new(),
                             action: Pending::Reveal { view: id },
                         }));
                     }
@@ -1258,11 +1341,23 @@ impl App {
                 }
             }
             Overlay::Confirm(c) => match key.code {
-                KeyCode::Esc | KeyCode::Char('n') => self.overlay = None,
-                KeyCode::Tab | KeyCode::BackTab | KeyCode::Left | KeyCode::Right | KeyCode::Char('h' | 'l') => {
-                    c.focus_yes = !c.focus_yes;
+                KeyCode::Esc => self.overlay = None,
+                KeyCode::Tab | KeyCode::BackTab | KeyCode::Left | KeyCode::Right => c.focus_yes = !c.focus_yes,
+                // Something to type: every letter is input, n, h and l too.
+                KeyCode::Backspace if c.typed.is_some() => {
+                    c.input.pop();
                 }
+                KeyCode::Char(ch) if c.typed.is_some() => {
+                    if !key.modifiers.contains(KeyModifiers::CONTROL) {
+                        c.input.push(ch);
+                    }
+                }
+                KeyCode::Char('n') => self.overlay = None,
+                KeyCode::Char('h' | 'l') => c.focus_yes = !c.focus_yes,
                 KeyCode::Enter => {
+                    if c.focus_yes && c.typed.as_ref().is_some_and(|t| *t != c.input) {
+                        return Vec::new();
+                    }
                     let Some(Overlay::Confirm(c)) = self.overlay.take() else { return Vec::new() };
                     if c.focus_yes {
                         return self.confirmed(c.action);
@@ -1319,6 +1414,8 @@ impl App {
             Pending::Drain { node, pods_kind } => vec![Effect::Drain { node, pods_kind: Box::new(pods_kind) }],
             Pending::Scale(target, n) => vec![Effect::Scale(Box::new(target), n)],
             Pending::Restart(target) => vec![Effect::Restart(Box::new(target))],
+            Pending::Edit(target) => vec![Effect::Edit(Box::new(target))],
+            Pending::Shell { namespace, pod, containers } => self.shell(namespace, pod, containers),
             Pending::Reveal { view } => {
                 if let Some(View::Text(t)) = self.views.last_mut()
                     && t.id == view
@@ -1358,7 +1455,8 @@ impl App {
                     if n == 0 {
                         lines.push("Zero stops every pod.".into());
                     }
-                    self.confirm("Scale", lines, "Scale", Pending::Scale(target.clone(), n));
+                    let Some(typed) = self.guard_one(GuardAction::Scale, target) else { return Vec::new() };
+                    self.confirm("Scale", lines, "Scale", typed, Pending::Scale(target.clone(), n));
                 }
                 Err(_) => self.flash_error("replicas must be a number"),
             },
