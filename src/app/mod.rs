@@ -20,9 +20,11 @@ use crate::explain_gather::ExplainKinds;
 use crate::feed::WatchHealth;
 use crate::model::age;
 use crate::model::columns::{ColKind, ColumnSet};
+use crate::model::drain::{DrainPlan, count};
 use crate::model::explain::Finding;
 use crate::model::filter::Filter;
 use crate::model::registry::{Registry, ResourceKind};
+use crate::model::rollout::RollbackTarget;
 use crate::model::row::{Row, RowRef};
 use crate::model::table::{SortKey, TableModel};
 use command::{Command, NsArg};
@@ -37,6 +39,8 @@ const FLASH_FOR: Duration = Duration::from_secs(5);
 /// Namespaces reachable with 1-9.
 const MAX_FAVORITES: usize = 9;
 const MAX_HISTORY: usize = 50;
+/// Objects a bulk confirmation names before "…and N more".
+const MAX_LISTED: usize = 5;
 /// Log lines asked for when a log view opens.
 const LOG_TAIL: i64 = 200;
 
@@ -97,6 +101,20 @@ pub enum AppEvent {
         contexts: Vec<ClusterInfo>,
     },
     ContextFailed(String),
+    /// What draining a node would do, or why that couldn't be found out.
+    DrainPlanned {
+        /// The context the plan was made in: one from before a switch is
+        /// dropped.
+        context: String,
+        node: String,
+        plan: Result<DrainPlan, String>,
+    },
+    /// Where a deployment could be rolled back to, or why it can't be.
+    RollbackPlanned {
+        context: String,
+        target: ObjectRef,
+        plan: Result<RollbackTarget, String>,
+    },
     /// A change to the cluster went through (a message for the user) or
     /// didn't.
     Done(Result<String, String>),
@@ -136,9 +154,51 @@ pub enum Effect {
         kinds: Box<ExplainKinds>,
     },
     SwitchContext(String),
-    Delete(Box<ObjectRef>),
+    /// Deletes (or, with `force`, kills) every target; one summary comes
+    /// back as [`AppEvent::Done`].
+    DeleteMany {
+        targets: Vec<ObjectRef>,
+        force: bool,
+    },
     Scale(Box<ObjectRef>, i32),
     Restart(Box<ObjectRef>),
+    /// Creates a Job from a CronJob, as a manual run.
+    Trigger {
+        target: Box<ObjectRef>,
+        jobs_kind: Box<ResourceKind>,
+    },
+    /// Finds the revision a deployment can go back to; the answer is
+    /// [`AppEvent::RollbackPlanned`].
+    PlanRollback {
+        target: Box<ObjectRef>,
+        replicasets_kind: Box<ResourceKind>,
+    },
+    /// Replaces the deployment's pod template with that of `revision`, if
+    /// it is still at revision `current`.
+    Rollback {
+        target: Box<ObjectRef>,
+        current: i64,
+        revision: i64,
+        template: serde_json::Value,
+    },
+    /// Cordons (`on`) or uncordons a node.
+    Cordon {
+        node: String,
+        on: bool,
+    },
+    /// Lists the pods on a node and plans their eviction; the answer is
+    /// [`AppEvent::DrainPlanned`].
+    PlanDrain {
+        node: String,
+        pods_kind: Box<ResourceKind>,
+    },
+    /// Cordons the node, then lists its pods again and evicts them,
+    /// retrying the ones a disruption budget refuses; one summary comes
+    /// back as [`AppEvent::Done`].
+    Drain {
+        node: String,
+        pods_kind: Box<ResourceKind>,
+    },
     /// These two take over the terminal: the TUI is suspended meanwhile.
     Edit(Box<ObjectRef>),
     Shell(LogTarget),
@@ -403,7 +463,8 @@ impl App {
                 if let Some(t) = self.table_by_id(view) {
                     let filter = t.model.filter().map(|f| f.raw.clone());
                     let faults = t.model.faults_only();
-                    t.model = TableModel::new(columns);
+                    let mut old = std::mem::replace(&mut t.model, TableModel::new(columns));
+                    t.model.inherit_marks(&mut old);
                     t.model.set_filter(filter.as_deref().unwrap_or(""));
                     t.model.set_faults_only(faults);
                     self.dirty = true;
@@ -455,6 +516,26 @@ impl App {
             AppEvent::ContextSwitched { info, contexts } => return self.context_switched(info, contexts),
             AppEvent::ContextFailed(e) => self.flash_error(format!("switching context: {e}")),
             AppEvent::CopyFallback(_) => {}
+            AppEvent::RollbackPlanned { context, target, plan } => {
+                if context != self.info.context {
+                    return Vec::new();
+                }
+                match plan {
+                    Ok(_) if self.busy() => self.flash_info("rollback plan ready; press ctrl-l again"),
+                    Ok(plan) => self.confirm_rollback(target, plan),
+                    Err(e) => self.flash_error(e),
+                }
+            }
+            AppEvent::DrainPlanned { context, node, plan } => {
+                if context != self.info.context {
+                    return Vec::new();
+                }
+                match plan {
+                    Ok(_) if self.busy() => self.flash_info("drain plan ready; press r again"),
+                    Ok(plan) => self.confirm_drain(node, plan),
+                    Err(e) => self.flash_error(e),
+                }
+            }
             AppEvent::Done(res) | AppEvent::Resumed(res) => match res {
                 Ok(msg) if !msg.is_empty() => self.flash_info(msg),
                 Ok(_) => self.dirty = true,
@@ -531,6 +612,7 @@ impl App {
 
     fn table_action(&mut self, action: Action) -> Vec<Effect> {
         let page = self.page.max(1) as isize;
+        let resource_table = self.top_table().is_none_or(|t| t.mode == TableMode::Resource);
         let model = self.top_table().map(|t| &mut t.model);
         match action {
             Action::Back => {
@@ -592,7 +674,21 @@ impl App {
             Action::Events => return self.events_for_selection(),
             Action::JumpToOwner => return self.jump_to_owner(),
             Action::Copy => return self.selected().map(|(_, r)| Effect::Copy(r.name.clone())).into_iter().collect(),
-            Action::Delete | Action::Edit | Action::ShellOrScale | Action::Restart => return self.write_action(action),
+            // Marks are for resource lists, not contexts or containers.
+            Action::Mark | Action::MarkRange | Action::ClearMarks if !resource_table => {}
+            Action::Mark => model.into_iter().for_each(TableModel::toggle_mark),
+            Action::MarkRange => model.into_iter().for_each(TableModel::mark_range),
+            Action::ClearMarks => model.into_iter().for_each(TableModel::clear_marks),
+            Action::Delete
+            | Action::Kill
+            | Action::Edit
+            | Action::ShellOrScale
+            | Action::Restart
+            | Action::Cordon
+            | Action::Trigger
+            | Action::Rollback => {
+                return self.write_action(action);
+            }
             _ => {}
         }
         Vec::new()
@@ -617,7 +713,9 @@ impl App {
             k.group == "apps" && ["deployments", "statefulsets", "replicasets"].contains(&k.plural.as_str())
         };
         match action {
-            Action::Delete => {
+            Action::Delete | Action::Kill => {
+                let force = action == Action::Kill;
+                let verb = if force { "Kill" } else { "Delete" };
                 if let TableMode::Containers { .. } = mode {
                     self.flash_info("a container can't be deleted on its own; delete its pod");
                     return Vec::new();
@@ -626,18 +724,84 @@ impl App {
                     self.flash_error(format!("{} can't be deleted", kind.plural));
                     return Vec::new();
                 }
-                let mut lines = vec![format!("Delete {}?", target.label())];
+                let marked = self.selected().map(|(t, _)| t.model.marked_rows()).unwrap_or_default();
+                let targets: Vec<ObjectRef> = if marked.is_empty() {
+                    vec![target]
+                } else {
+                    marked
+                        .iter()
+                        .map(|r| ObjectRef {
+                            kind: kind.clone(),
+                            namespace: (!r.namespace.is_empty()).then(|| r.namespace.clone()),
+                            name: r.name.clone(),
+                        })
+                        .collect()
+                };
+                let grace = if force { " (grace period 0)" } else { "" };
+                let mut lines = if let [one] = &targets[..] {
+                    vec![format!("{verb} {}?{grace}", one.label())]
+                } else {
+                    let mut lines = vec![format!("{verb} {} {}?{grace}", targets.len(), kind.plural)];
+                    lines.extend(targets.iter().take(MAX_LISTED).map(|t| match &t.namespace {
+                        Some(ns) => format!("{ns}/{}", t.name),
+                        None => t.name.clone(),
+                    }));
+                    if targets.len() > MAX_LISTED {
+                        lines.push(format!("…and {} more", targets.len() - MAX_LISTED));
+                    }
+                    lines
+                };
                 if kind.is("", "namespaces") {
                     lines.push("Everything in the namespace is deleted with it.".into());
                 }
-                self.confirm("Delete", lines, "Delete", Pending::Delete(target));
+                self.confirm(verb, lines, verb, Pending::DeleteMany { targets, force });
             }
             Action::Edit => return vec![Effect::Edit(Box::new(target))],
+            Action::Restart if kind.is("", "nodes") => {
+                let Some(pods_kind) = self.registry.lookup("po").cloned() else {
+                    self.flash_error("pods aren't known to this cluster");
+                    return Vec::new();
+                };
+                return vec![Effect::PlanDrain { node: row.name.clone(), pods_kind: Box::new(pods_kind) }];
+            }
+            Action::Cordon if kind.is("", "nodes") => {
+                let status = t.model.column("STATUS").and_then(|c| row.cells.get(c));
+                let on = !status.is_some_and(|s| s.contains("SchedulingDisabled"));
+                let (verb, line) = if on {
+                    ("Cordon", "No new pods are scheduled on it; the ones running stay.")
+                } else {
+                    ("Uncordon", "New pods can be scheduled on it again.")
+                };
+                let lines = vec![format!("{verb} node {}?", row.name), line.into()];
+                self.confirm(verb, lines, verb, Pending::Cordon { node: row.name.clone(), on });
+            }
+            Action::Cordon => self.flash_info("u cordons or uncordons a node"),
+            Action::Trigger if kind.is("batch", "cronjobs") => {
+                let Some(jobs_kind) = self.registry.lookup_kind("batch", "Job").cloned() else {
+                    self.flash_error("jobs aren't known to this cluster");
+                    return Vec::new();
+                };
+                let lines =
+                    vec![format!("Trigger {} now?", target.label()), "It runs once, outside its schedule.".into()];
+                self.confirm("Trigger", lines, "Trigger", Pending::Trigger { target, jobs_kind });
+            }
+            Action::Trigger => self.flash_info("t triggers a cronjob"),
+            Action::Rollback if kind.is("apps", "deployments") => {
+                let Some(replicasets_kind) = self.registry.lookup_kind("apps", "ReplicaSet").cloned() else {
+                    self.flash_error("replicasets aren't known to this cluster");
+                    return Vec::new();
+                };
+                return vec![Effect::PlanRollback {
+                    target: Box::new(target),
+                    replicasets_kind: Box::new(replicasets_kind),
+                }];
+            }
+            Action::Rollback => self.flash_info("ctrl-l rolls a deployment back"),
             Action::Restart => {
                 if !(kind.group == "apps"
                     && ["deployments", "statefulsets", "daemonsets"].contains(&kind.plural.as_str()))
                 {
-                    self.flash_info("r restarts deployments, statefulsets and daemonsets");
+                    self.flash_info("r restarts deployments, statefulsets and daemonsets, or drains a node");
                     return Vec::new();
                 }
                 let lines = vec![format!("Restart {}?", target.label()), "Its pods are replaced by new ones.".into()];
@@ -690,6 +854,56 @@ impl App {
     fn confirm(&mut self, title: &str, lines: Vec<String>, yes: &str, action: Pending) {
         self.overlay =
             Some(Overlay::Confirm(Confirm { title: title.into(), lines, yes: yes.into(), focus_yes: false, action }));
+    }
+
+    /// Whether the user is in a dialog or typing: a late answer mustn't
+    /// replace what they're doing.
+    fn busy(&self) -> bool {
+        self.overlay.is_some() || self.prompt.is_some()
+    }
+
+    fn confirm_rollback(&mut self, target: ObjectRef, plan: RollbackTarget) {
+        let lines = vec![
+            format!("Roll {} back to revision {}?", target.label(), plan.revision),
+            format!("images: {}", plan.images.join(", ")),
+        ];
+        self.confirm(
+            "Roll back",
+            lines,
+            "Roll back",
+            Pending::Rollback { target, current: plan.current, revision: plan.revision, template: plan.template },
+        );
+    }
+
+    fn confirm_drain(&mut self, node: String, plan: DrainPlan) {
+        let Some(pods_kind) = self.registry.lookup("po").cloned() else {
+            self.flash_error("pods aren't known to this cluster");
+            return;
+        };
+        let mut lines =
+            vec![format!("Drain node {node}?"), format!("cordon it, then evict {}", count(plan.evict.len(), "pod"))];
+        lines.extend(plan.evict.iter().take(MAX_LISTED).map(|(ns, name)| format!("{ns}/{name}")));
+        if plan.evict.len() > MAX_LISTED {
+            lines.push(format!("…and {} more", plan.evict.len() - MAX_LISTED));
+        }
+        if let Some(skipped) = plan.skipped() {
+            lines.push(format!("skips {skipped}"));
+        }
+        if plan.emptydir > 0 {
+            lines.push(if plan.emptydir == 1 {
+                "1 pod uses emptyDir: its data is lost".to_owned()
+            } else {
+                format!("{} pods use emptyDir: their data is lost", plan.emptydir)
+            });
+        }
+        if plan.unmanaged > 0 {
+            lines.push(if plan.unmanaged == 1 {
+                "1 pod has no controller: it won't come back".to_owned()
+            } else {
+                format!("{} pods have no controller: they won't come back", plan.unmanaged)
+            });
+        }
+        self.confirm("Drain", lines, "Drain", Pending::Drain { node, pods_kind });
     }
 
     fn text_action(&mut self, action: Action) -> Vec<Effect> {
@@ -862,7 +1076,21 @@ impl App {
 
     fn confirmed(&mut self, action: Pending) -> Vec<Effect> {
         match action {
-            Pending::Delete(target) => vec![Effect::Delete(Box::new(target))],
+            Pending::DeleteMany { targets, force } => {
+                if let Some(t) = self.top_table() {
+                    // What was asked for is done or failed; start clean.
+                    t.model.clear_marks();
+                }
+                vec![Effect::DeleteMany { targets, force }]
+            }
+            Pending::Trigger { target, jobs_kind } => {
+                vec![Effect::Trigger { target: Box::new(target), jobs_kind: Box::new(jobs_kind) }]
+            }
+            Pending::Rollback { target, current, revision, template } => {
+                vec![Effect::Rollback { target: Box::new(target), current, revision, template }]
+            }
+            Pending::Cordon { node, on } => vec![Effect::Cordon { node, on }],
+            Pending::Drain { node, pods_kind } => vec![Effect::Drain { node, pods_kind: Box::new(pods_kind) }],
             Pending::Scale(target, n) => vec![Effect::Scale(Box::new(target), n)],
             Pending::Restart(target) => vec![Effect::Restart(Box::new(target))],
             Pending::Reveal { view } => {
@@ -989,6 +1217,8 @@ impl App {
             label_selector: combined_selector(selector.as_deref(), label.as_deref()),
             field_selector,
         };
+        // The new table is a new watch: its marks start clean (marks are
+        // kept per table model, and this one is built fresh).
         let watch = self.push_watched(kind, TableMode::Resource, params, columns, selector, parent);
         if let Some(t) = self.top_table() {
             t.label_filter = label;

@@ -3,6 +3,7 @@
 //! or sorting change, never per frame. The selection follows the row's key,
 //! so live updates don't move the cursor to another object.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use super::columns::{ColKind, ColumnSet};
@@ -41,6 +42,17 @@ pub struct TableModel {
     /// NAMESPACE, NAME, then one per column.
     widths: Vec<usize>,
     loaded: bool,
+    /// Keys of the marked rows. A key outlives sorting, filtering and new
+    /// snapshots; one whose row is gone is simply not counted.
+    marks: Box<Marks>,
+}
+
+/// Boxed, so a table model (and with it a `View`) stays small.
+#[derive(Default)]
+struct Marks {
+    keys: HashSet<String>,
+    /// The row last marked, where a range starts.
+    anchor: Option<String>,
 }
 
 impl TableModel {
@@ -57,6 +69,7 @@ impl TableModel {
             offset: 0,
             widths: Vec::new(),
             loaded: false,
+            marks: Box::default(),
         };
         m.measure();
         m
@@ -142,6 +155,73 @@ impl TableModel {
 
     pub fn selected(&self) -> Option<&RowRef> {
         self.order.get(self.cursor).map(|&i| &self.rows[i as usize])
+    }
+
+    /// Marks (or unmarks) the row under the cursor and moves down, so
+    /// holding the key walks down a list.
+    pub fn toggle_mark(&mut self) {
+        let Some(key) = self.selected().map(|r| r.key.clone()) else { return };
+        if self.marks.keys.remove(&key) {
+            self.marks.anchor = None;
+        } else {
+            self.marks.keys.insert(key.clone());
+            self.marks.anchor = Some(key);
+        }
+        self.move_by(1);
+    }
+
+    /// Marks every row from the last marked one to the cursor, both
+    /// included (just the cursor row when nothing was marked or the anchor
+    /// is hidden), in the order shown.
+    pub fn mark_range(&mut self) {
+        let Some(key) = self.selected().map(|r| r.key.clone()) else { return };
+        let from = self
+            .marks
+            .anchor
+            .as_ref()
+            .and_then(|a| self.order.iter().position(|&i| &self.rows[i as usize].key == a))
+            .unwrap_or(self.cursor);
+        let (lo, hi) = (from.min(self.cursor), from.max(self.cursor));
+        for &i in &self.order[lo..=hi] {
+            self.marks.keys.insert(self.rows[i as usize].key.clone());
+        }
+        self.marks.anchor = Some(key);
+    }
+
+    pub fn clear_marks(&mut self) {
+        self.marks.keys.clear();
+        self.marks.anchor = None;
+    }
+
+    pub fn is_marked(&self, row: &RowRef) -> bool {
+        self.marks.keys.contains(&row.key)
+    }
+
+    /// The marked rows that are shown, in display order. Marked rows that
+    /// are filtered out or gone are left out, so what a bulk action touches
+    /// is what the table shows.
+    pub fn marked_rows(&self) -> Vec<RowRef> {
+        if self.marks.keys.is_empty() {
+            return Vec::new();
+        }
+        self.order
+            .iter()
+            .map(|&i| &self.rows[i as usize])
+            .filter(|r| self.marks.keys.contains(&r.key))
+            .cloned()
+            .collect()
+    }
+
+    pub fn marked_count(&self) -> usize {
+        if self.marks.keys.is_empty() {
+            return 0;
+        }
+        self.order.iter().filter(|&&i| self.marks.keys.contains(&self.rows[i as usize].key)).count()
+    }
+
+    /// Keeps the marks of a model this one replaces (new columns, same rows).
+    pub fn inherit_marks(&mut self, from: &mut TableModel) {
+        std::mem::swap(&mut self.marks, &mut from.marks);
     }
 
     pub fn row(&self, pos: usize) -> Option<&RowRef> {
@@ -282,6 +362,61 @@ mod tests {
 
     fn health_row(name: &str, health: crate::model::row::Health) -> RowRef {
         Arc::new(Row { health, ..Row::default() }.with(name))
+    }
+
+    #[test]
+    fn marking_toggles_and_moves_down() {
+        let mut m = model(vec![row("a", "a", 1), row("a", "b", 1), row("a", "c", 1)]);
+        m.toggle_mark();
+        assert_eq!(m.cursor(), 1);
+        assert_eq!(m.marked_count(), 1);
+        m.move_by(-1);
+        m.toggle_mark();
+        assert_eq!(m.marked_count(), 0, "again unmarks");
+        m.move_to_end();
+        m.toggle_mark();
+        assert_eq!(m.cursor(), 2, "stays on the last row");
+        assert_eq!(m.marked_rows().len(), 1);
+    }
+
+    #[test]
+    fn range_marks_from_the_last_mark_to_the_cursor() {
+        let mut m = model((0..6).map(|i| row("a", &format!("p{i}"), 1)).collect());
+        m.move_to(1);
+        m.toggle_mark();
+        m.move_to(4);
+        m.mark_range();
+        let marked: Vec<_> = m.marked_rows().iter().map(|r| r.name.clone()).collect();
+        assert_eq!(marked, vec!["p1", "p2", "p3", "p4"]);
+        m.move_to(0);
+        m.mark_range();
+        assert_eq!(m.marked_count(), 5, "a range upwards from the last end");
+        m.clear_marks();
+        assert_eq!(m.marked_count(), 0);
+        m.move_to(2);
+        m.mark_range();
+        assert_eq!(m.marked_count(), 1, "no anchor: just the cursor row");
+    }
+
+    #[test]
+    fn marks_survive_sorting_filtering_and_new_snapshots() {
+        let mut m = model(vec![row("a", "web-1", 1), row("a", "web-2", 1), row("a", "db-0", 1)]);
+        m.move_to(2);
+        m.toggle_mark(); // web-2
+        m.move_to(0);
+        m.toggle_mark(); // db-0
+        m.sort_by(SortKey::Name);
+        assert_eq!(m.marked_count(), 2);
+        m.set_filter("web");
+        assert_eq!(m.marked_count(), 1, "hidden rows are not acted on");
+        assert_eq!(m.marked_rows()[0].name, "web-2");
+        m.set_filter("");
+        assert_eq!(m.marked_count(), 2);
+        m.set_rows(vec![row("a", "db-0", 1), row("a", "web-1", 1)]);
+        let marked: Vec<_> = m.marked_rows().iter().map(|r| r.name.clone()).collect();
+        assert_eq!(marked, vec!["db-0"], "a vanished row is skipped");
+        m.set_rows(vec![row("a", "db-0", 1), row("a", "web-1", 1), row("a", "web-2", 1)]);
+        assert_eq!(m.marked_count(), 2, "and it is marked again if it returns");
     }
 
     #[test]

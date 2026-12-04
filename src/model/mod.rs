@@ -2,10 +2,12 @@
 
 pub mod age;
 pub mod columns;
+pub mod drain;
 pub mod explain;
 pub mod filter;
 pub mod jsonpath;
 pub mod pod_status;
 pub mod registry;
+pub mod rollout;
 pub mod row;
 pub mod table;

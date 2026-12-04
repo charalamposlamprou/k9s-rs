@@ -31,6 +31,9 @@ pub enum ClusterError {
     ReadOnly,
     #[error("{}", error_chain(.0))]
     Kube(#[from] ::kube::Error),
+    /// An eviction a disruption budget refuses for now (HTTP 429).
+    #[error("{0}")]
+    Blocked(String),
     #[error("{0}")]
     Other(String),
 }
@@ -132,8 +135,15 @@ pub trait Cluster: Send + Sync + 'static {
     /// if the stream fails.
     fn logs(&self, target: &LogTarget, opts: LogOpts) -> BoxStream<'static, Result<String, String>>;
 
-    /// Deletes an object (dependents are deleted in the background).
-    async fn delete(&self, kind: &ResourceKind, namespace: Option<&str>, name: &str) -> Result<(), ClusterError>;
+    /// Deletes an object (dependents are deleted in the background). `force`
+    /// is a kill: a grace period of 0.
+    async fn delete(
+        &self,
+        kind: &ResourceKind,
+        namespace: Option<&str>,
+        name: &str,
+        force: bool,
+    ) -> Result<(), ClusterError>;
 
     /// Replaces an object with an edited copy; its resourceVersion makes a
     /// concurrent change fail instead of being overwritten.
@@ -144,6 +154,26 @@ pub trait Cluster: Send + Sync + 'static {
 
     /// Rolls a workload's pods, as `kubectl rollout restart` does.
     async fn restart(&self, kind: &ResourceKind, namespace: &str, name: &str) -> Result<(), ClusterError>;
+
+    /// Creates an object.
+    async fn create(&self, kind: &ResourceKind, obj: DynamicObject) -> Result<(), ClusterError>;
+
+    /// Applies a JSON Patch (RFC 6902: a list of operations) to an object.
+    async fn patch_json(
+        &self,
+        kind: &ResourceKind,
+        namespace: &str,
+        name: &str,
+        patch: serde_json::Value,
+    ) -> Result<(), ClusterError>;
+
+    /// Marks a node unschedulable (`on`) or schedulable again.
+    async fn cordon(&self, node: &str, on: bool) -> Result<(), ClusterError>;
+
+    /// Evicts a pod through the eviction API, which honors disruption
+    /// budgets; a refusal for now is [`ClusterError::Blocked`]. A pod that is
+    /// already gone counts as evicted.
+    async fn evict(&self, namespace: &str, pod: &str) -> Result<(), ClusterError>;
 
     /// An interactive shell in a container, with a terminal of `size`
     /// (columns, rows).

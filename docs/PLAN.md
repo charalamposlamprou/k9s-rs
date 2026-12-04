@@ -21,8 +21,8 @@ clean-room rewrite: no k9s code, config formats or visuals are copied.
 | 6 | Release pipeline (cargo-dist, Homebrew, tag-on-merge) | done (first release v0.1.0) | #7 |
 | 7 | Trust the screen: live/stale badge, auto-resume, context picker at startup, CLI | done | #9 |
 | 8 | Triage: `ctrl-z` faults, `X` explain, `E` events | done | #10 |
-| 9 | Find things faster: `/-l`, `/-f`, command args, history, jump to owner, copy | done | #11 |
-| 10 | Bulk and node operations: marks, bulk delete, kill, cordon/drain, trigger, rollback | not started | |
+| 9 | Find things faster: `/-l`, `/-f`, command args, history, jump to owner, copy | done | #11, #12 |
+| 10 | Bulk and node operations: marks, bulk delete, kill, cordon/drain, trigger, rollback | done | #13 |
 | 11 | Port-forwards: `shift-f`, background forwards, `:pf` | not started | |
 | 12 | Config and safety: config file, aliases, per-context read-only, guardrails, skins | not started | |
 
@@ -452,6 +452,18 @@ streams don't come back, and a kubeconfig without a usable context is a hard err
 - **CronJob `t` trigger**: a Job from the jobTemplate, owned by the CronJob, annotated as a
   manual run. **Deployment `ctrl-l` rollback** to the previous ReplicaSet revision.
 - All confirmed, all refused in read-only (app and client).
+- **Notes (done, #13):** marks are keyed by uid and reset when a table is rebuilt. Bulk deletes run
+  concurrently and report `deleted 4 of 5: <first error>`. All of a drain's evictions run
+  concurrently, retrying every 2 s until a 60 s deadline, and a 404 counts as evicted. The drain
+  dialog also warns about pods that have no controller and lists the first five it will evict.
+  The drain lists the node's pods again after cordoning, so pods that arrived since the plan
+  are evicted too. Rollback writes `spec.template` with a JSON Patch guarded by a `test` on the
+  current revision (a rollout that landed meanwhile rejects it), so the server assigns a new
+  revision the way `kubectl rollout undo` does; a paused deployment is refused. Plans from a
+  context that was switched away from, or that arrive while a dialog is open, are dropped.
+  Every delete call has its own 20 s timeout (`<name>: timed out`), so a hung call still ends in
+  `deleted 4 of 5: ...`. Deferred: finished pods are left alone during a drain (kubectl deletes
+  them), and long CronJob names lose their timestamp suffix.
 - **Exit:** on kind (verified with kubectl): 5 marked pods deleted, a kill, a drain and
   uncordon, a trigger, a rollback; read-only blocks every one.
 

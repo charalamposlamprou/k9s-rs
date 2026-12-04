@@ -77,7 +77,7 @@ impl Cluster for Disconnected {
         stream::pending().boxed()
     }
 
-    async fn delete(&self, _: &ResourceKind, _: Option<&str>, _: &str) -> Result<(), ClusterError> {
+    async fn delete(&self, _: &ResourceKind, _: Option<&str>, _: &str, _: bool) -> Result<(), ClusterError> {
         none()
     }
 
@@ -90,6 +90,22 @@ impl Cluster for Disconnected {
     }
 
     async fn restart(&self, _: &ResourceKind, _: &str, _: &str) -> Result<(), ClusterError> {
+        none()
+    }
+
+    async fn create(&self, _: &ResourceKind, _: DynamicObject) -> Result<(), ClusterError> {
+        none()
+    }
+
+    async fn patch_json(&self, _: &ResourceKind, _: &str, _: &str, _: serde_json::Value) -> Result<(), ClusterError> {
+        none()
+    }
+
+    async fn cordon(&self, _: &str, _: bool) -> Result<(), ClusterError> {
+        none()
+    }
+
+    async fn evict(&self, _: &str, _: &str) -> Result<(), ClusterError> {
         none()
     }
 

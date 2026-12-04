@@ -22,21 +22,26 @@ use crossterm::event;
 use crossterm::terminal::{self, EnterAlternateScreen, LeaveAlternateScreen};
 use crossterm::{cursor, execute};
 use futures::future::BoxFuture;
+use futures::{FutureExt, StreamExt};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc::{self, UnboundedSender};
 use tokio::task::JoinHandle;
 
+use crate::app::views::ObjectRef;
 use crate::app::{App, AppEvent, Effect, TextKind, ViewId};
-use crate::cluster::{Cluster, cache};
+use crate::cluster::{Cluster, ClusterError, cache};
 use crate::explain_gather::gather;
 use crate::model::age;
 use crate::model::columns::ColumnSet;
+use crate::model::drain::{DrainPlan, drain_plan};
 use crate::model::explain::explain;
 use crate::model::registry::ResourceKind;
+use crate::model::rollout::{RollbackTarget, job_from_cronjob, rollback_target};
 use crate::render;
 use crate::{feed, ui};
+use k8s_openapi::api::core::v1::Pod;
 
 const TICK: Duration = Duration::from_secs(1);
 /// How often an unreachable server is asked for its version again.
@@ -407,15 +412,78 @@ impl Executor {
                 // Tracked, so leaving the view or switching context stops it.
                 self.track(view, handle);
             }
-            Effect::Delete(target) => self.change(format!("deleted {}", target.label()), async move {
-                cluster.delete(&target.kind, target.namespace.as_deref(), &target.name).await
-            }),
+            Effect::DeleteMany { targets, force } => {
+                let tx = tx.clone();
+                tokio::spawn(async move {
+                    // Each call has its own timeout, so the summary still counts.
+                    let res = delete_many(cluster, targets, force).await;
+                    match &res {
+                        Ok(s) => tracing::info!("{s}"),
+                        Err(e) => tracing::warn!("{e}"),
+                    }
+                    let _ = tx.send(AppEvent::Done(res));
+                });
+            }
             Effect::Scale(target, n) => self.change(format!("scaled {} to {n}", target.label()), async move {
                 cluster.scale(&target.kind, target.namespace.as_deref().unwrap_or_default(), &target.name, n).await
             }),
             Effect::Restart(target) => self.change(format!("restarting {}", target.label()), async move {
                 cluster.restart(&target.kind, target.namespace.as_deref().unwrap_or_default(), &target.name).await
             }),
+            Effect::Trigger { target, jobs_kind } => {
+                tokio::spawn(async move {
+                    let res = tokio::time::timeout(REQUEST_TIMEOUT, trigger_cronjob(&*cluster, &target, &jobs_kind))
+                        .await
+                        .unwrap_or_else(|_| Err("timed out".into()));
+                    match &res {
+                        Ok(s) => tracing::info!("{s}"),
+                        Err(e) => tracing::warn!("{e}"),
+                    }
+                    let _ = tx.send(AppEvent::Done(res));
+                });
+            }
+            Effect::PlanRollback { target, replicasets_kind } => {
+                let context = cluster.info().context.clone();
+                tokio::spawn(async move {
+                    let plan =
+                        tokio::time::timeout(REQUEST_TIMEOUT, plan_rollback(&*cluster, &target, &replicasets_kind))
+                            .await
+                            .unwrap_or_else(|_| Err("timed out".into()));
+                    let _ = tx.send(AppEvent::RollbackPlanned { context, target: *target, plan });
+                });
+            }
+            Effect::Rollback { target, current, revision, template } => {
+                let done = format!("rolled {} back to revision {revision}", target.label());
+                let patch = rollback_patch(current, template);
+                self.change(done, async move {
+                    cluster
+                        .patch_json(&target.kind, target.namespace.as_deref().unwrap_or_default(), &target.name, patch)
+                        .await
+                });
+            }
+            Effect::Cordon { node, on } => {
+                let done = format!("{} {node}", if on { "cordoned" } else { "uncordoned" });
+                self.change(done, async move { cluster.cordon(&node, on).await })
+            }
+            Effect::PlanDrain { node, pods_kind } => {
+                let context = cluster.info().context.clone();
+                tokio::spawn(async move {
+                    let plan = tokio::time::timeout(REQUEST_TIMEOUT, plan_drain(&*cluster, &pods_kind, &node))
+                        .await
+                        .unwrap_or_else(|_| Err("timed out".into()));
+                    let _ = tx.send(AppEvent::DrainPlanned { context, node, plan });
+                });
+            }
+            Effect::Drain { node, pods_kind } => {
+                tokio::spawn(async move {
+                    let res = drain_node(cluster, &node, &pods_kind, DRAIN_GIVE_UP, DRAIN_RETRY).await;
+                    match &res {
+                        Ok(s) => tracing::info!("{s}"),
+                        Err(e) => tracing::warn!("{e}"),
+                    }
+                    let _ = tx.send(AppEvent::Done(res));
+                });
+            }
             Effect::Copy(text) => match clipboard::installed_tool() {
                 // A stalled command must not freeze the UI: run it off the loop.
                 Some((cmd, args)) => {
@@ -487,10 +555,498 @@ impl Executor {
     }
 }
 
+/// Creates a Job from the cronjob, as a manual run.
+async fn trigger_cronjob(
+    cluster: &dyn Cluster,
+    target: &ObjectRef,
+    jobs_kind: &ResourceKind,
+) -> Result<String, String> {
+    let cronjob =
+        cluster.get(&target.kind, target.namespace.as_deref(), &target.name).await.map_err(|e| e.to_string())?;
+    let job = job_from_cronjob(&cronjob, age::now())?;
+    let name = job.metadata.name.clone().unwrap_or_default();
+    cluster.create(jobs_kind, job).await.map_err(|e| e.to_string())?;
+    Ok(format!("created job {name}"))
+}
+
+/// The revision the deployment can go back to: its ReplicaSets are the ones
+/// its selector matches.
+async fn plan_rollback(
+    cluster: &dyn Cluster,
+    target: &ObjectRef,
+    replicasets_kind: &ResourceKind,
+) -> Result<RollbackTarget, String> {
+    let ns = target.namespace.as_deref();
+    let deployment = cluster.get(&target.kind, ns, &target.name).await.map_err(|e| e.to_string())?;
+    let selector = deployment
+        .data
+        .pointer("/spec/selector/matchLabels")
+        .and_then(|v| v.as_object())
+        .map(|m| m.iter().map(|(k, v)| format!("{k}={}", v.as_str().unwrap_or_default())).collect::<Vec<_>>().join(","))
+        .filter(|s| !s.is_empty());
+    let sets = cluster.list(replicasets_kind, ns, selector.as_deref(), None).await.map_err(|e| e.to_string())?;
+    rollback_target(&deployment, &sets)
+}
+
+/// A JSON Patch that puts `template` in the deployment, unless a newer
+/// rollout has moved it off revision `current` since the plan was made.
+fn rollback_patch(current: i64, template: serde_json::Value) -> serde_json::Value {
+    serde_json::json!([
+        {"op": "test", "path": "/metadata/annotations/deployment.kubernetes.io~1revision", "value": current.to_string()},
+        {"op": "replace", "path": "/spec/template", "value": template},
+    ])
+}
+
+/// Evictions refused (429) are retried this often...
+const DRAIN_RETRY: Duration = Duration::from_secs(2);
+/// ...until this long after the drain started.
+const DRAIN_GIVE_UP: Duration = Duration::from_secs(60);
+
+/// The pods on `node` and what draining it does to them.
+async fn plan_drain(cluster: &dyn Cluster, pods_kind: &ResourceKind, node: &str) -> Result<DrainPlan, String> {
+    let objects =
+        cluster.list(pods_kind, None, None, Some(&format!("spec.nodeName={node}"))).await.map_err(|e| e.to_string())?;
+    let pods: Vec<Pod> = objects
+        .iter()
+        .filter_map(|o| serde_json::to_value(o).ok().and_then(|v| serde_json::from_value(v).ok()))
+        .collect();
+    Ok(drain_plan(&pods))
+}
+
+/// How one eviction ended, when it didn't fail.
+enum Eviction {
+    Done,
+    /// Still refused (429) when the drain gave up; `budget` if the refusal
+    /// says a disruption budget did it.
+    Refused {
+        budget: bool,
+    },
+}
+
+/// Cordons `node`, then lists its pods again (some may have arrived since
+/// the plan) and evicts them all at once. An eviction a disruption budget
+/// refuses is retried every `retry` until `give_up` after the start.
+/// Cordoning failing is an error; so is any other failed eviction.
+async fn drain_node(
+    cluster: Arc<dyn Cluster>,
+    node: &str,
+    pods_kind: &ResourceKind,
+    give_up: Duration,
+    retry: Duration,
+) -> Result<String, String> {
+    match tokio::time::timeout(REQUEST_TIMEOUT, cluster.cordon(node, true)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => return Err(format!("cordoning {node}: {e}")),
+        Err(_) => return Err(format!("cordoning {node}: timed out")),
+    }
+    let deadline = tokio::time::Instant::now() + give_up;
+    let plan = tokio::time::timeout(REQUEST_TIMEOUT, plan_drain(&*cluster, pods_kind, node))
+        .await
+        .unwrap_or_else(|_| Err("timed out".into()))
+        .map_err(|e| format!("cordoned {node}, but listing its pods: {e}"))?;
+    // All at once: every pod retries until the shared deadline, so pods a
+    // budget holds back can't starve the ones queued behind them.
+    let calls = plan.evict.iter().map(|(ns, name)| {
+        let (cluster, ns, name) = (cluster.clone(), ns.clone(), name.clone());
+        async move {
+            loop {
+                match tokio::time::timeout(REQUEST_TIMEOUT, cluster.evict(&ns, &name)).await {
+                    Ok(Ok(())) => return Ok(Eviction::Done),
+                    Ok(Err(ClusterError::Blocked(_))) if tokio::time::Instant::now() + retry <= deadline => {
+                        tokio::time::sleep(retry).await;
+                    }
+                    Ok(Err(ClusterError::Blocked(why))) => {
+                        return Ok(Eviction::Refused { budget: why.contains("disruption budget") });
+                    }
+                    Ok(Err(e)) => return Err(format!("{ns}/{name}: {e}")),
+                    Err(_) => return Err(format!("{ns}/{name}: timed out")),
+                }
+            }
+        }
+    });
+    let results: Vec<Result<Eviction, String>> = futures::future::join_all(calls).await;
+    let evicted = results.iter().filter(|r| matches!(r, Ok(Eviction::Done))).count();
+    let refused = results.iter().filter(|r| matches!(r, Ok(Eviction::Refused { .. }))).count();
+    let budget = results.iter().any(|r| matches!(r, Ok(Eviction::Refused { budget: true })));
+    let failed = results.iter().filter(|r| r.is_err()).count();
+    let mut msg = if plan.evict.is_empty() {
+        format!("drained {node}: nothing to evict")
+    } else {
+        format!("drained {node}: evicted {evicted}")
+    };
+    if refused > 0 {
+        let why = if budget { "blocked by a disruption budget" } else { "refused (429)" };
+        msg.push_str(&format!(", {refused} still {why}"));
+    }
+    if let Some(skipped) = plan.skipped() {
+        msg.push_str(&format!("; skipped {skipped}"));
+    }
+    match results.into_iter().find_map(Result::err) {
+        Some(first) => Err(format!("{msg}; {failed} failed: {first}")),
+        None => Ok(msg),
+    }
+}
+
+/// Deletes (or kills) every target, up to 8 at a time, and summarizes:
+/// "deleted 3 pods", or "deleted 4 of 5 pods: <first error>" when some failed
+/// (an error, so it is flashed red).
+async fn delete_many(cluster: Arc<dyn Cluster>, targets: Vec<ObjectRef>, force: bool) -> Result<String, String> {
+    let total = targets.len();
+    let what = targets.first().map_or("objects", |t| t.kind.plural.as_str()).to_owned();
+    let single = (total == 1).then(|| targets[0].label());
+    let calls: Vec<BoxFuture<'static, Result<(), String>>> = targets
+        .into_iter()
+        .map(|t| {
+            let cluster = cluster.clone();
+            let call = async move {
+                match tokio::time::timeout(
+                    REQUEST_TIMEOUT,
+                    cluster.delete(&t.kind, t.namespace.as_deref(), &t.name, force),
+                )
+                .await
+                {
+                    Ok(done) => done.map_err(|e| format!("{}: {e}", t.name)),
+                    Err(_) => Err(format!("{}: timed out", t.name)),
+                }
+            };
+            FutureExt::boxed(call)
+        })
+        .collect();
+    let results: Vec<Result<(), String>> = futures::stream::iter(calls).buffered(8).collect().await;
+    let ok = results.iter().filter(|r| r.is_ok()).count();
+    let first_error = results.into_iter().find_map(Result::err);
+    let verb = if force { "killed" } else { "deleted" };
+    match (first_error, single) {
+        (None, Some(one)) => Ok(format!("{verb} {one}")),
+        (None, None) => Ok(format!("{verb} {ok} {what}")),
+        (Some(e), Some(_)) => Err(e),
+        (Some(e), None) => Err(format!("{verb} {ok} of {total} {what}: {e}")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::cluster::fake::FakeCluster;
+
+    fn target(name: &str) -> ObjectRef {
+        let kind = crate::model::registry::Registry::builtin().lookup("po").unwrap().clone();
+        ObjectRef { kind, namespace: Some("shop".into()), name: name.into() }
+    }
+
+    #[tokio::test]
+    async fn bulk_delete_summarizes() {
+        let cluster = Arc::new(FakeCluster::new());
+        let targets: Vec<_> = ["a", "b", "c"].map(target).into();
+        assert_eq!(delete_many(cluster.clone(), targets.clone(), false).await, Ok("deleted 3 pods".into()));
+        assert_eq!(delete_many(cluster.clone(), targets.clone(), true).await, Ok("killed 3 pods".into()));
+        assert_eq!(delete_many(cluster.clone(), targets[..1].to_vec(), true).await, Ok("killed pod shop/a".into()));
+        let changes = cluster.changes.lock().unwrap().clone();
+        assert_eq!(changes.len(), 7);
+        assert_eq!(changes[0], "delete pods shop/a");
+        assert_eq!(changes[3], "kill pods shop/a");
+    }
+
+    #[tokio::test]
+    async fn bulk_delete_reports_the_first_error_and_counts_the_rest() {
+        let mut cluster = FakeCluster::new();
+        cluster.failing_deletes = vec!["p3".into()];
+        let cluster = Arc::new(cluster);
+        let targets: Vec<_> = ["p1", "p2", "p3", "p4", "p5"].map(target).into();
+        assert_eq!(
+            delete_many(cluster.clone(), targets.clone(), false).await,
+            Err("deleted 4 of 5 pods: p3: p3 is protected".into())
+        );
+        assert_eq!(cluster.changes.lock().unwrap().len(), 4);
+        assert_eq!(
+            delete_many(cluster.clone(), targets[2..3].to_vec(), false).await,
+            Err("p3: p3 is protected".into())
+        );
+    }
+
+    fn pods_kind() -> ResourceKind {
+        crate::model::registry::Registry::builtin().lookup("po").unwrap().clone()
+    }
+
+    /// A pod on n1, owned by a controller of kind `owner` if given.
+    fn put_pod(cluster: &FakeCluster, name: &str, node: &str, owner: Option<&str>) {
+        let owners = owner.map(
+            |k| serde_json::json!([{"apiVersion": "apps/v1", "kind": k, "name": "o", "uid": "u", "controller": true}]),
+        );
+        cluster.insert(
+            "pods",
+            serde_json::from_value(serde_json::json!({
+                "apiVersion": "v1", "kind": "Pod",
+                "metadata": {"name": name, "namespace": "shop", "ownerReferences": owners},
+                "spec": {"nodeName": node, "containers": []}
+            }))
+            .unwrap(),
+        );
+    }
+
+    fn cluster_with(pods: &[&str]) -> FakeCluster {
+        let cluster = FakeCluster::new();
+        for p in pods {
+            put_pod(&cluster, p, "n1", Some("ReplicaSet"));
+        }
+        cluster
+    }
+
+    async fn drain(cluster: Arc<FakeCluster>) -> Result<String, String> {
+        drain_node(cluster, "n1", &pods_kind(), DRAIN_GIVE_UP, DRAIN_RETRY).await
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn drain_cordons_evicts_and_gives_up_on_a_blocked_pod_after_the_deadline() {
+        let cluster = cluster_with(&["a", "slow", "stuck"]);
+        cluster.evict_blocked.lock().unwrap().insert("shop/stuck".into(), usize::MAX);
+        cluster.evict_blocked.lock().unwrap().insert("shop/slow".into(), 2);
+        let cluster = Arc::new(cluster);
+        let start = tokio::time::Instant::now();
+        let res = drain(cluster.clone()).await;
+        assert_eq!(res, Ok("drained n1: evicted 2, 1 still blocked by a disruption budget".into()));
+        assert_eq!(start.elapsed(), Duration::from_secs(60));
+        let changes = cluster.changes.lock().unwrap().clone();
+        assert_eq!(changes[0], "cordon nodes n1 on");
+        assert!(changes.contains(&"evict pods shop/a".to_owned()));
+        assert!(changes.contains(&"evict pods shop/slow".to_owned()), "retried until it went through");
+        assert!(!changes.iter().any(|c| c.contains("stuck")));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refusal_that_is_not_a_budget_is_worded_neutrally() {
+        let mut cluster = cluster_with(&["a", "b"]);
+        cluster.evict_throttled = vec!["shop/b".into()];
+        let res = drain(Arc::new(cluster)).await;
+        assert_eq!(res, Ok("drained n1: evicted 1, 1 still refused (429)".into()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn drain_evicts_pods_that_arrived_after_the_plan() {
+        let cluster = Arc::new(cluster_with(&["old"]));
+        let planned = plan_drain(&*cluster, &pods_kind(), "n1").await.unwrap();
+        assert_eq!(planned.evict.len(), 1);
+        put_pod(&cluster, "late", "n1", Some("ReplicaSet"));
+        let res = drain(cluster.clone()).await;
+        assert_eq!(res, Ok("drained n1: evicted 2".into()));
+        let changes = cluster.changes.lock().unwrap().clone();
+        assert!(changes.contains(&"evict pods shop/late".to_owned()), "{changes:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn drain_reports_skipped_pods() {
+        let cluster = cluster_with(&["a"]);
+        put_pod(&cluster, "ds1", "n1", Some("DaemonSet"));
+        put_pod(&cluster, "ds2", "n1", Some("DaemonSet"));
+        let res = drain(Arc::new(cluster)).await;
+        assert_eq!(res, Ok("drained n1: evicted 1; skipped 2 DaemonSet pods".into()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn many_blocked_pods_all_keep_retrying_until_the_deadline() {
+        let names: Vec<String> = (0..7).map(|i| format!("p{i}")).collect();
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let cluster = cluster_with(&refs);
+        for n in &names[1..] {
+            cluster.evict_blocked.lock().unwrap().insert(format!("shop/{n}"), 15); // 15 x 2 s = 30 s
+        }
+        let res = drain(Arc::new(cluster)).await;
+        assert_eq!(res, Ok("drained n1: evicted 7".into()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_eviction_that_never_answers_times_out_as_a_failure() {
+        let mut cluster = cluster_with(&["a", "hung"]);
+        cluster.evict_hanging = vec!["shop/hung".into()];
+        let res = drain(Arc::new(cluster)).await;
+        assert_eq!(res, Err("drained n1: evicted 1; 1 failed: shop/hung: timed out".into()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn drain_of_a_node_with_nothing_to_evict_only_cordons() {
+        let cluster = cluster_with(&[]);
+        for n in ["d1", "d2", "d3"] {
+            put_pod(&cluster, n, "n1", Some("DaemonSet"));
+        }
+        let cluster = Arc::new(cluster);
+        let res = drain(cluster.clone()).await;
+        assert_eq!(res, Ok("drained n1: nothing to evict; skipped 3 DaemonSet pods".into()));
+        assert_eq!(*cluster.changes.lock().unwrap(), ["cordon nodes n1 on"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_cordon_that_never_answers_times_out() {
+        let mut cluster = cluster_with(&["a"]);
+        cluster.cordon_hanging = true;
+        let res = drain(Arc::new(cluster)).await;
+        assert_eq!(res, Err("cordoning n1: timed out".into()));
+    }
+
+    fn dobj(v: serde_json::Value) -> kube::api::DynamicObject {
+        serde_json::from_value(v).unwrap()
+    }
+
+    #[tokio::test]
+    async fn trigger_gets_the_cronjob_and_creates_its_job() {
+        let cluster = FakeCluster::new();
+        cluster.insert(
+            "cronjobs",
+            dobj(serde_json::json!({
+                "apiVersion": "batch/v1", "kind": "CronJob",
+                "metadata": {"name": "nightly", "namespace": "shop", "uid": "u"},
+                "spec": {"jobTemplate": {"spec": {"template": {}}}}
+            })),
+        );
+        let reg = crate::model::registry::Registry::builtin();
+        let target = ObjectRef {
+            kind: reg.lookup("cj").unwrap().clone(),
+            namespace: Some("shop".into()),
+            name: "nightly".into(),
+        };
+        let res = trigger_cronjob(&cluster, &target, reg.lookup("job").unwrap()).await.unwrap();
+        assert!(res.starts_with("created job nightly-manual-"), "{res}");
+        let changes = cluster.changes.lock().unwrap().clone();
+        assert_eq!(changes.len(), 1);
+        assert!(changes[0].starts_with("create jobs shop/nightly-manual-"), "{changes:?}");
+    }
+
+    #[tokio::test]
+    async fn plan_rollback_lists_the_deployments_replicasets() {
+        let cluster = FakeCluster::new();
+        cluster.insert(
+            "deployments",
+            dobj(serde_json::json!({
+                "apiVersion": "apps/v1", "kind": "Deployment",
+                "metadata": {"name": "web", "namespace": "shop", "uid": "d",
+                    "annotations": {"deployment.kubernetes.io/revision": "2"}},
+                "spec": {"selector": {"matchLabels": {"app": "web"}}}
+            })),
+        );
+        let rs = |name: &str, rev: &str, app: &str| {
+            dobj(serde_json::json!({
+                "apiVersion": "apps/v1", "kind": "ReplicaSet",
+                "metadata": {"name": name, "namespace": "shop", "labels": {"app": app},
+                    "annotations": {"deployment.kubernetes.io/revision": rev},
+                    "ownerReferences": [{"apiVersion": "apps/v1", "kind": "Deployment", "name": "web", "uid": "d", "controller": true}]},
+                "spec": {"template": {"spec": {"containers": [{"name": "c", "image": "nginx:1"}]}}}
+            }))
+        };
+        cluster.insert("replicasets", rs("old", "1", "web"));
+        cluster.insert("replicasets", rs("unrelated", "1", "other"));
+        let reg = crate::model::registry::Registry::builtin();
+        let target = ObjectRef {
+            kind: reg.lookup("deploy").unwrap().clone(),
+            namespace: Some("shop".into()),
+            name: "web".into(),
+        };
+        let plan = plan_rollback(&cluster, &target, reg.lookup("rs").unwrap()).await.unwrap();
+        assert_eq!((plan.revision, plan.images), (1, vec!["nginx:1".to_owned()]));
+    }
+
+    #[tokio::test]
+    async fn plan_drain_lists_the_pods_on_the_node() {
+        let cluster = FakeCluster::new();
+        let pod = |name: &str, node: &str| {
+            serde_json::from_value(serde_json::json!({
+                "apiVersion": "v1", "kind": "Pod",
+                "metadata": {"name": name, "namespace": "shop"},
+                "spec": {"nodeName": node, "containers": []}
+            }))
+            .unwrap()
+        };
+        cluster.insert("pods", pod("here", "n1"));
+        cluster.insert("pods", pod("elsewhere", "n2"));
+        let kind = crate::model::registry::Registry::builtin().lookup("po").unwrap().clone();
+        let plan = plan_drain(&cluster, &kind, "n1").await.unwrap();
+        assert_eq!(plan.evict, [("shop".to_owned(), "here".to_owned())]);
+    }
+
+    #[tokio::test]
+    async fn drain_reports_a_failed_cordon() {
+        let cluster = Arc::new(crate::cluster::disconnected::Disconnected::new(Vec::new()));
+        let res = drain_node(cluster, "n1", &pods_kind(), DRAIN_GIVE_UP, DRAIN_RETRY).await;
+        assert_eq!(res, Err("cordoning n1: no context selected".into()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_hung_delete_times_out_alone_and_the_summary_still_counts() {
+        let mut cluster = FakeCluster::new();
+        cluster.delete_hanging = vec!["p3".into()];
+        let cluster = Arc::new(cluster);
+        let targets: Vec<_> = ["p1", "p2", "p3", "p4", "p5"].map(target).into();
+        let start = tokio::time::Instant::now();
+        assert_eq!(
+            delete_many(cluster.clone(), targets, false).await,
+            Err("deleted 4 of 5 pods: p3: timed out".into())
+        );
+        assert_eq!(start.elapsed(), REQUEST_TIMEOUT);
+        assert_eq!(cluster.changes.lock().unwrap().len(), 4);
+    }
+
+    /// An executor on `cluster`, and the events its tasks send back.
+    fn executor(cluster: Arc<FakeCluster>) -> (Executor, mpsc::UnboundedReceiver<AppEvent>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let connector: Connector = Arc::new(|_| Box::pin(async { Err(anyhow::anyhow!("no")) }));
+        let exec = Executor { cluster, connector, switched: Arc::default(), tx, tasks: HashMap::new(), version: None };
+        (exec, rx)
+    }
+
+    #[tokio::test]
+    async fn the_rollback_effect_tests_the_revision_then_replaces_the_template() {
+        let cluster = Arc::new(FakeCluster::new());
+        let (mut exec, mut rx) = executor(cluster.clone());
+        let reg = crate::model::registry::Registry::builtin();
+        let target = ObjectRef {
+            kind: reg.lookup("deploy").unwrap().clone(),
+            namespace: Some("shop".into()),
+            name: "web".into(),
+        };
+        let template = serde_json::json!({"metadata": {"labels": {"app": "web"}}, "spec": {"containers": []}});
+        exec.run(Effect::Rollback { target: Box::new(target), current: 3, revision: 2, template: template.clone() });
+        assert!(
+            matches!(rx.recv().await, Some(AppEvent::Done(Ok(m))) if m == "rolled deployment shop/web back to revision 2")
+        );
+        let patches = cluster.patches.lock().unwrap().clone();
+        assert_eq!(
+            patches,
+            [serde_json::json!([
+                {"op": "test", "path": "/metadata/annotations/deployment.kubernetes.io~1revision", "value": "3"},
+                {"op": "replace", "path": "/spec/template", "value": template},
+            ])]
+        );
+        // It parses as a JSON Patch, as the real client needs.
+        serde_json::from_value::<json_patch::Patch>(patches[0].clone()).unwrap();
+        assert!(patches[0].to_string().find("pod-template-hash").is_none());
+    }
+
+    #[tokio::test]
+    async fn the_trigger_effect_creates_a_job_owned_by_the_cronjob() {
+        let cluster = Arc::new(FakeCluster::new());
+        cluster.insert(
+            "cronjobs",
+            dobj(serde_json::json!({
+                "apiVersion": "batch/v1", "kind": "CronJob",
+                "metadata": {"name": "nightly", "namespace": "shop", "uid": "cj-uid"},
+                "spec": {"jobTemplate": {"spec": {"template": {}}}}
+            })),
+        );
+        let (mut exec, mut rx) = executor(cluster.clone());
+        let reg = crate::model::registry::Registry::builtin();
+        let target = ObjectRef {
+            kind: reg.lookup("cj").unwrap().clone(),
+            namespace: Some("shop".into()),
+            name: "nightly".into(),
+        };
+        exec.run(Effect::Trigger { target: Box::new(target), jobs_kind: Box::new(reg.lookup("job").unwrap().clone()) });
+        assert!(matches!(rx.recv().await, Some(AppEvent::Done(Ok(m))) if m.starts_with("created job nightly-manual-")));
+        let created = cluster.created.lock().unwrap().clone();
+        let [job] = &created[..] else { panic!("{created:?}") };
+        let annotations = job.metadata.annotations.as_ref().unwrap();
+        assert_eq!(annotations.get("cronjob.kubernetes.io/instantiate").map(String::as_str), Some("manual"));
+        let owner = &job.metadata.owner_references.as_ref().unwrap()[0];
+        assert_eq!((owner.kind.as_str(), owner.name.as_str(), owner.uid.as_str()), ("CronJob", "nightly", "cj-uid"));
+        assert_eq!(owner.controller, Some(true));
+    }
 
     #[tokio::test(start_paused = true)]
     async fn fetch_version_retries_until_the_server_answers() {

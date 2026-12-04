@@ -7,9 +7,10 @@ use anyhow::{Context as _, Result, anyhow, bail};
 use async_trait::async_trait;
 use futures::stream::{self, BoxStream};
 use futures::{AsyncBufReadExt, StreamExt, TryStreamExt, future};
-use k8s_openapi::api::core::v1::{Event, Pod};
+use k8s_openapi::api::core::v1::{Event, Node, Pod};
 use kube::api::{
-    AttachParams, AttachedProcess, DeleteParams, ListParams, LogParams, Patch, PatchParams, PostParams, TerminalSize,
+    AttachParams, AttachedProcess, DeleteParams, EvictParams, ListParams, LogParams, Patch, PatchParams, PostParams,
+    PropagationPolicy, TerminalSize,
 };
 use kube::config::{Config, KubeConfigOptions, Kubeconfig};
 use kube::core::DynamicObject;
@@ -273,9 +274,24 @@ impl Cluster for KubeCluster {
             .boxed()
     }
 
-    async fn delete(&self, kind: &ResourceKind, namespace: Option<&str>, name: &str) -> Result<(), ClusterError> {
+    async fn delete(
+        &self,
+        kind: &ResourceKind,
+        namespace: Option<&str>,
+        name: &str,
+        force: bool,
+    ) -> Result<(), ClusterError> {
         self.writable()?;
-        self.dynamic_api(kind, namespace).delete(name, &DeleteParams::background()).await?;
+        let params = if force {
+            DeleteParams {
+                grace_period_seconds: Some(0),
+                propagation_policy: Some(PropagationPolicy::Background),
+                ..DeleteParams::default()
+            }
+        } else {
+            DeleteParams::background()
+        };
+        self.dynamic_api(kind, namespace).delete(name, &params).await?;
         Ok(())
     }
 
@@ -304,6 +320,48 @@ impl Cluster for KubeCluster {
         });
         self.dynamic_api(kind, Some(namespace)).patch(name, &PatchParams::default(), &Patch::Merge(&patch)).await?;
         Ok(())
+    }
+
+    async fn create(&self, kind: &ResourceKind, obj: DynamicObject) -> Result<(), ClusterError> {
+        self.writable()?;
+        let api = self.dynamic_api(kind, obj.metadata.namespace.as_deref());
+        api.create(&PostParams::default(), &obj).await?;
+        Ok(())
+    }
+
+    async fn patch_json(
+        &self,
+        kind: &ResourceKind,
+        namespace: &str,
+        name: &str,
+        patch: serde_json::Value,
+    ) -> Result<(), ClusterError> {
+        self.writable()?;
+        let patch: json_patch::Patch =
+            serde_json::from_value(patch).map_err(|e| ClusterError::Other(format!("not a JSON Patch: {e}")))?;
+        self.dynamic_api(kind, Some(namespace)).patch(name, &PatchParams::default(), &Patch::Json::<()>(patch)).await?;
+        Ok(())
+    }
+
+    async fn cordon(&self, node: &str, on: bool) -> Result<(), ClusterError> {
+        self.writable()?;
+        let api: Api<Node> = Api::all(self.client.clone());
+        let patch = serde_json::json!({ "spec": { "unschedulable": on } });
+        api.patch(node, &PatchParams::default(), &Patch::Merge(&patch)).await?;
+        Ok(())
+    }
+
+    async fn evict(&self, namespace: &str, pod: &str) -> Result<(), ClusterError> {
+        self.writable()?;
+        let api: Api<Pod> = Api::namespaced(self.client.clone(), namespace);
+        match api.evict(pod, &EvictParams::default()).await {
+            Ok(_) => Ok(()),
+            Err(::kube::Error::Api(status)) if status.code == 429 => {
+                Err(ClusterError::Blocked(format!("{namespace}/{pod}: {}", status.message)))
+            }
+            Err(::kube::Error::Api(status)) if status.code == 404 => Ok(()),
+            Err(e) => Err(e.into()),
+        }
     }
 
     async fn shell(&self, target: &LogTarget, size: (u16, u16)) -> Result<AttachedProcess, ClusterError> {
@@ -641,9 +699,17 @@ users:
         assert_eq!(c.contexts().len(), 2);
         // Read-only refuses before anything is sent (the server isn't there).
         let cm = crate::model::registry::Registry::builtin().lookup("cm").unwrap().clone();
-        assert!(matches!(c.delete(&cm, Some("shop"), "x").await, Err(ClusterError::ReadOnly)));
+        assert!(matches!(c.delete(&cm, Some("shop"), "x", false).await, Err(ClusterError::ReadOnly)));
+        assert!(matches!(c.delete(&cm, Some("shop"), "x", true).await, Err(ClusterError::ReadOnly)));
         assert!(matches!(c.scale(&cm, "shop", "x", 1).await, Err(ClusterError::ReadOnly)));
         assert!(matches!(c.restart(&cm, "shop", "x").await, Err(ClusterError::ReadOnly)));
+        assert!(matches!(
+            c.create(&cm, DynamicObject::new("x", &cm.api_resource())).await,
+            Err(ClusterError::ReadOnly)
+        ));
+        assert!(matches!(c.patch_json(&cm, "shop", "x", serde_json::json!([])).await, Err(ClusterError::ReadOnly)));
+        assert!(matches!(c.cordon("n1", true).await, Err(ClusterError::ReadOnly)));
+        assert!(matches!(c.evict("shop", "x").await, Err(ClusterError::ReadOnly)));
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

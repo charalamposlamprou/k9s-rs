@@ -488,8 +488,108 @@ fn delete_asks_first_and_cancel_is_the_default() {
     assert!(app.update(key(KeyCode::Esc)).is_empty());
     app.update(ctrl('d'));
     let effects = confirm_yes(&mut app);
-    let [Effect::Delete(t)] = &effects[..] else { panic!("{effects:?}") };
+    let [Effect::DeleteMany { targets, force: false }] = &effects[..] else { panic!("{effects:?}") };
+    let [t] = &targets[..] else { panic!() };
     assert_eq!((t.name.as_str(), t.namespace.as_deref()), ("web-1", Some("default")));
+}
+
+fn space(app: &mut App) {
+    app.update(key(KeyCode::Char(' ')));
+}
+
+fn pod_rows(n: usize) -> Vec<RowRef> {
+    (0..n).map(|i| row_with(&format!("p{i}"), "shop", |_| {})).collect()
+}
+
+fn confirm_lines(app: &App) -> Vec<String> {
+    let Some(Overlay::Confirm(c)) = &app.overlay else { panic!("expected a confirmation, got {:?}", app.overlay) };
+    c.lines.clone()
+}
+
+#[test]
+fn space_marks_and_ctrl_d_deletes_the_marked_rows() {
+    let mut app = app();
+    set_rows(&mut app, pod_rows(8));
+    for _ in 0..3 {
+        space(&mut app);
+    }
+    assert_eq!(top_table(&app).model.marked_count(), 3);
+    assert_eq!(top_table(&app).model.cursor(), 3, "space moves down");
+    app.update(ctrl('d'));
+    assert_eq!(confirm_lines(&app), vec!["Delete 3 pods?", "shop/p0", "shop/p1", "shop/p2"]);
+    let effects = confirm_yes(&mut app);
+    let [Effect::DeleteMany { targets, force: false }] = &effects[..] else { panic!("{effects:?}") };
+    assert_eq!(targets.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["p0", "p1", "p2"]);
+    assert_eq!(top_table(&app).model.marked_count(), 0, "marks are spent");
+}
+
+#[test]
+fn a_bulk_confirmation_lists_five_and_counts_the_rest() {
+    let mut app = app();
+    set_rows(&mut app, pod_rows(8));
+    app.update(AppEvent::Input(Event::Key(KeyEvent::new(KeyCode::Null, KeyModifiers::NONE))));
+    assert_eq!(top_table(&app).model.marked_count(), 1, "ctrl-space without an anchor marks the row");
+    app.update(key(KeyCode::Char('G')));
+    app.update(AppEvent::Input(Event::Key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL))));
+    assert_eq!(top_table(&app).model.marked_count(), 8);
+    app.update(ctrl('k'));
+    let lines = confirm_lines(&app);
+    assert_eq!(lines[0], "Kill 8 pods? (grace period 0)");
+    assert_eq!(lines.len(), 1 + 5 + 1);
+    assert_eq!(lines[6], "…and 3 more");
+    let effects = confirm_yes(&mut app);
+    let [Effect::DeleteMany { targets, force: true }] = &effects[..] else { panic!("{effects:?}") };
+    assert_eq!(targets.len(), 8);
+}
+
+#[test]
+fn ctrl_backslash_and_ctrl_4_clear_the_marks() {
+    let mut app = app();
+    set_rows(&mut app, pod_rows(3));
+    space(&mut app);
+    app.update(ctrl('\\'));
+    assert_eq!(top_table(&app).model.marked_count(), 0);
+    space(&mut app);
+    app.update(ctrl('4'));
+    assert_eq!(top_table(&app).model.marked_count(), 0);
+}
+
+#[test]
+fn marked_rows_that_disappear_are_not_deleted() {
+    let mut app = app();
+    set_rows(&mut app, pod_rows(3));
+    space(&mut app);
+    space(&mut app);
+    set_rows(&mut app, pod_rows(3)[1..].to_vec());
+    app.update(ctrl('d'));
+    assert_eq!(confirm_lines(&app)[0], "Delete pod shop/p1?", "one left, so the single wording");
+}
+
+#[test]
+fn kill_without_marks_asks_about_the_selected_pod() {
+    let mut app = app();
+    set_rows(&mut app, vec![row_with("x", "shop", |_| {})]);
+    app.update(ctrl('k'));
+    assert_eq!(confirm_lines(&app), vec!["Kill pod shop/x? (grace period 0)"]);
+    assert!(app.update(key(KeyCode::Enter)).is_empty(), "starts on Cancel");
+    app.update(ctrl('k'));
+    let effects = confirm_yes(&mut app);
+    let [Effect::DeleteMany { targets, force: true }] = &effects[..] else { panic!("{effects:?}") };
+    assert_eq!(targets.len(), 1);
+}
+
+#[test]
+fn readonly_refuses_delete_and_kill() {
+    let mut app = App::new(crate::cluster::fake::FakeCluster::info(), "default".into(), true);
+    app.start();
+    set_rows(&mut app, pod_rows(2));
+    space(&mut app);
+    for k in ['d', 'k'] {
+        assert!(app.update(ctrl(k)).is_empty());
+        assert!(app.overlay.is_none());
+        assert_eq!(app.flash.as_ref().unwrap().text, "read-only mode: changes are disabled");
+        app.flash = None;
+    }
 }
 
 #[test]
@@ -501,8 +601,8 @@ fn deleting_a_namespace_warns_about_its_contents() {
     let Some(Overlay::Confirm(c)) = &app.overlay else { panic!() };
     assert!(c.lines.iter().any(|l| l.contains("Everything in the namespace")), "{:?}", c.lines);
     let effects = confirm_yes(&mut app);
-    let [Effect::Delete(t)] = &effects[..] else { panic!() };
-    assert_eq!(t.namespace, None);
+    let [Effect::DeleteMany { targets, .. }] = &effects[..] else { panic!() };
+    assert_eq!(targets[0].namespace, None);
 }
 
 #[test]
@@ -1655,4 +1755,310 @@ fn an_invalid_label_selector_shows_the_error_and_esc_drops_it() {
     assert_eq!(watch_params(&effects).label_selector, None);
     assert!(top_table(&app).label_filter.is_none());
     assert_eq!(top_table(&app).health, WatchHealth::Live);
+}
+
+fn node_row(name: &str, status: &str) -> RowRef {
+    let mut app = App::new(FakeCluster::info(), "default".into(), false);
+    app.start();
+    type_str(&mut app, ":no\n");
+    let col = top_table(&app).model.column("STATUS").expect("a STATUS column");
+    let mut cells = vec![String::new(); top_table(&app).model.columns.columns.len()];
+    cells[col] = status.into();
+    row_with(name, "", |r| r.cells = cells.into())
+}
+
+fn nodes_app(status: &str) -> App {
+    let mut app = app();
+    type_str(&mut app, ":no\n");
+    set_rows(&mut app, vec![node_row("n1", status)]);
+    app
+}
+
+#[test]
+fn u_cordons_a_schedulable_node_after_confirming() {
+    let mut app = nodes_app("Ready");
+    assert!(type_str(&mut app, "u").is_empty());
+    let Some(Overlay::Confirm(c)) = &app.overlay else { panic!("{:?}", app.overlay) };
+    assert_eq!(c.lines[0], "Cordon node n1?");
+    let effects = confirm_yes(&mut app);
+    let [Effect::Cordon { node, on: true }] = &effects[..] else { panic!("{effects:?}") };
+    assert_eq!(node, "n1");
+}
+
+#[test]
+fn u_uncordons_a_cordoned_node() {
+    let mut app = nodes_app("Ready,SchedulingDisabled");
+    type_str(&mut app, "u");
+    let Some(Overlay::Confirm(c)) = &app.overlay else { panic!() };
+    assert_eq!(c.lines[0], "Uncordon node n1?");
+    let effects = confirm_yes(&mut app);
+    assert!(matches!(&effects[..], [Effect::Cordon { on: false, .. }]));
+}
+
+#[test]
+fn u_is_for_nodes_and_never_in_read_only_mode() {
+    let mut app = app();
+    set_rows(&mut app, vec![row_with("web-1", "default", |_| {})]);
+    assert!(type_str(&mut app, "u").is_empty());
+    assert!(app.overlay.is_none());
+    let mut ro = App::new(FakeCluster::info(), "default".into(), true);
+    ro.start();
+    type_str(&mut ro, ":no\n");
+    set_rows(&mut ro, vec![node_row("n1", "Ready")]);
+    type_str(&mut ro, "ur");
+    assert!(ro.overlay.is_none());
+    assert_eq!(ro.flash.as_ref().unwrap().text, "read-only mode: changes are disabled");
+}
+
+#[test]
+fn r_on_a_node_plans_a_drain_and_the_confirmation_lists_the_plan() {
+    let mut app = nodes_app("Ready");
+    let effects = type_str(&mut app, "r");
+    assert!(app.overlay.is_none(), "the plan comes first");
+    let [Effect::PlanDrain { node, pods_kind }] = &effects[..] else { panic!("{effects:?}") };
+    assert_eq!((node.as_str(), pods_kind.plural.as_str()), ("n1", "pods"));
+    let plan = DrainPlan {
+        evict: vec![("shop".into(), "a".into()), ("shop".into(), "b".into())],
+        daemonset: 3,
+        mirror: 1,
+        terminating: 1,
+        emptydir: 1,
+        unmanaged: 2,
+    };
+    app.update(AppEvent::DrainPlanned { context: "kind-dev".into(), node: "n1".into(), plan: Ok(plan.clone()) });
+    let Some(Overlay::Confirm(c)) = &app.overlay else { panic!("{:?}", app.overlay) };
+    assert_eq!(c.title, "Drain");
+    assert_eq!(
+        c.lines,
+        [
+            "Drain node n1?",
+            "cordon it, then evict 2 pods",
+            "shop/a",
+            "shop/b",
+            "skips 3 DaemonSet pods, 1 static pod and 1 terminating pod",
+            "1 pod uses emptyDir: its data is lost",
+            "2 pods have no controller: they won't come back",
+        ]
+    );
+    let effects = confirm_yes(&mut app);
+    let [Effect::Drain { node, pods_kind }] = &effects[..] else { panic!("{effects:?}") };
+    assert_eq!((node.as_str(), pods_kind.plural.as_str()), ("n1", "pods"));
+}
+
+#[test]
+fn a_drain_with_nothing_to_evict_still_says_so() {
+    let mut app = nodes_app("Ready");
+    let plan = DrainPlan { daemonset: 2, ..DrainPlan::default() };
+    app.update(AppEvent::DrainPlanned { context: "kind-dev".into(), node: "n1".into(), plan: Ok(plan) });
+    let Some(Overlay::Confirm(c)) = &app.overlay else { panic!() };
+    assert_eq!(c.lines, ["Drain node n1?", "cordon it, then evict 0 pods", "skips 2 DaemonSet pods"]);
+}
+
+#[test]
+fn a_drain_dialog_with_only_static_pods_skipped_does_not_mention_daemonsets() {
+    let mut app = nodes_app("Ready");
+    let plan = DrainPlan { mirror: 1, ..DrainPlan::default() };
+    app.update(AppEvent::DrainPlanned { context: "kind-dev".into(), node: "n1".into(), plan: Ok(plan) });
+    let Some(Overlay::Confirm(c)) = &app.overlay else { panic!() };
+    assert_eq!(c.lines, ["Drain node n1?", "cordon it, then evict 0 pods", "skips 1 static pod"]);
+}
+
+#[test]
+fn a_drain_dialog_lists_the_first_five_pods_and_counts_the_rest() {
+    let mut app = nodes_app("Ready");
+    let evict = (0..8).map(|i| ("shop".to_owned(), format!("p{i}"))).collect();
+    app.update(AppEvent::DrainPlanned {
+        context: "kind-dev".into(),
+        node: "n1".into(),
+        plan: Ok(DrainPlan { evict, ..DrainPlan::default() }),
+    });
+    let Some(Overlay::Confirm(c)) = &app.overlay else { panic!() };
+    assert_eq!(c.lines[1], "cordon it, then evict 8 pods");
+    assert_eq!(&c.lines[2..7], ["shop/p0", "shop/p1", "shop/p2", "shop/p3", "shop/p4"]);
+    assert_eq!(c.lines[7], "…and 3 more");
+    assert_eq!(c.lines.len(), 8);
+}
+
+#[test]
+fn a_plan_that_arrives_after_a_context_switch_opens_no_dialog() {
+    let mut app = nodes_app("Ready");
+    let old = FakeCluster::info().context;
+    let other = ClusterInfo { context: "prod".into(), ..FakeCluster::info() };
+    app.update(AppEvent::ContextSwitched { info: other, contexts: Vec::new() });
+    app.update(AppEvent::DrainPlanned {
+        context: old.clone(),
+        node: "n1".into(),
+        plan: Ok(DrainPlan { evict: vec![("shop".into(), "a".into())], ..DrainPlan::default() }),
+    });
+    assert!(app.overlay.is_none());
+    let t = ObjectRef {
+        kind: crate::model::registry::Registry::builtin().lookup("deploy").unwrap().clone(),
+        namespace: Some("shop".into()),
+        name: "web".into(),
+    };
+    app.update(AppEvent::RollbackPlanned { context: old.clone(), target: t, plan: Ok(target()) });
+    assert!(app.overlay.is_none());
+    // Not even a failure of the old plan is shown.
+    app.flash = None;
+    app.update(AppEvent::DrainPlanned { context: old, node: "n1".into(), plan: Err("boom".into()) });
+    assert!(app.flash.is_none());
+}
+
+#[test]
+fn a_late_plan_does_not_replace_an_open_dialog() {
+    let mut app = nodes_app("Ready");
+    app.update(AppEvent::DrainPlanned {
+        context: "kind-dev".into(),
+        node: "n1".into(),
+        plan: Ok(DrainPlan::default()),
+    });
+    assert!(matches!(&app.overlay, Some(Overlay::Confirm(c)) if c.title == "Drain"));
+    app.overlay = Some(Overlay::Help);
+    app.update(AppEvent::DrainPlanned {
+        context: "kind-dev".into(),
+        node: "n2".into(),
+        plan: Ok(DrainPlan::default()),
+    });
+    assert!(matches!(app.overlay, Some(Overlay::Help)));
+    assert_eq!(app.flash.as_ref().unwrap().text, "drain plan ready; press r again");
+    let t = ObjectRef {
+        kind: crate::model::registry::Registry::builtin().lookup("deploy").unwrap().clone(),
+        namespace: Some("shop".into()),
+        name: "web".into(),
+    };
+    app.update(AppEvent::RollbackPlanned { context: "kind-dev".into(), target: t, plan: Ok(target()) });
+    assert!(matches!(app.overlay, Some(Overlay::Help)));
+    assert_eq!(app.flash.as_ref().unwrap().text, "rollback plan ready; press ctrl-l again");
+}
+
+#[test]
+fn a_failed_drain_plan_is_flashed() {
+    let mut app = nodes_app("Ready");
+    app.update(AppEvent::DrainPlanned { context: "kind-dev".into(), node: "n1".into(), plan: Err("boom".into()) });
+    assert!(app.overlay.is_none());
+    assert_eq!(app.flash.as_ref().unwrap().text, "boom");
+}
+
+#[test]
+fn r_on_a_node_is_refused_read_only() {
+    let mut ro = App::new(FakeCluster::info(), "default".into(), true);
+    ro.start();
+    type_str(&mut ro, ":no\n");
+    set_rows(&mut ro, vec![node_row("n1", "Ready")]);
+    assert!(type_str(&mut ro, "r").is_empty());
+    assert_eq!(ro.flash.as_ref().unwrap().text, "read-only mode: changes are disabled");
+}
+
+#[test]
+fn r_still_restarts_deployments() {
+    let mut app = app();
+    type_str(&mut app, ":deploy shop\n");
+    set_rows(&mut app, vec![row_with("web", "shop", |_| {})]);
+    type_str(&mut app, "r");
+    let Some(Overlay::Confirm(c)) = &app.overlay else { panic!() };
+    assert_eq!(c.lines[0], "Restart deployment shop/web?");
+}
+
+#[test]
+fn a_label_filter_change_starts_with_no_marks() {
+    let mut app = app();
+    set_rows(&mut app, pod_rows(3));
+    space(&mut app);
+    assert_eq!(top_table(&app).model.marked_count(), 1);
+    type_str(&mut app, "/-l app=web\n");
+    assert_eq!(top_table(&app).model.marked_count(), 0);
+}
+
+#[test]
+fn marks_only_work_on_resource_tables() {
+    let mut app = app();
+    type_str(&mut app, ":ctx\n");
+    set_rows(&mut app, rows(&["a", "b"]));
+    assert_eq!(top_table(&app).mode, TableMode::Contexts);
+    space(&mut app);
+    app.update(AppEvent::Input(Event::Key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL))));
+    assert_eq!(top_table(&app).model.marked_count(), 0);
+    assert_eq!(top_table(&app).model.cursor(), 0, "space doesn't move the cursor either");
+}
+
+fn app_on(cmd: &str, ns: &str, name: &str) -> App {
+    let mut app = app();
+    type_str(&mut app, cmd);
+    set_rows(&mut app, vec![row_with(name, ns, |_| {})]);
+    app
+}
+
+#[test]
+fn t_on_a_cronjob_confirms_then_triggers() {
+    let mut app = app_on(":cj shop\n", "shop", "nightly");
+    assert!(type_str(&mut app, "t").is_empty());
+    let Some(Overlay::Confirm(c)) = &app.overlay else { panic!("{:?}", app.overlay) };
+    assert_eq!(c.lines[0], "Trigger cronjob shop/nightly now?");
+    let effects = confirm_yes(&mut app);
+    let [Effect::Trigger { target, jobs_kind }] = &effects[..] else { panic!("{effects:?}") };
+    assert_eq!((target.name.as_str(), target.namespace.as_deref()), ("nightly", Some("shop")));
+    assert_eq!(jobs_kind.plural, "jobs");
+}
+
+#[test]
+fn t_elsewhere_does_nothing_and_both_new_keys_are_refused_read_only() {
+    let mut app = app_on(":deploy shop\n", "shop", "web");
+    assert!(type_str(&mut app, "t").is_empty());
+    assert!(app.overlay.is_none());
+    let mut ro = readonly_app();
+    type_str(&mut ro, ":cj shop\n");
+    set_rows(&mut ro, vec![row_with("nightly", "shop", |_| {})]);
+    assert!(type_str(&mut ro, "t").is_empty());
+    assert!(ro.overlay.is_none());
+    assert_eq!(ro.flash.as_ref().unwrap().text, "read-only mode: changes are disabled");
+    type_str(&mut ro, ":deploy shop\n");
+    set_rows(&mut ro, vec![row_with("web", "shop", |_| {})]);
+    ro.flash = None;
+    assert!(ro.update(ctrl('l')).is_empty());
+    assert_eq!(ro.flash.as_ref().unwrap().text, "read-only mode: changes are disabled");
+}
+
+fn target() -> crate::model::rollout::RollbackTarget {
+    crate::model::rollout::RollbackTarget {
+        current: 3,
+        revision: 2,
+        template: serde_json::json!({"spec": {}}),
+        images: vec!["nginx:1.26".into(), "side:1".into()],
+    }
+}
+
+#[test]
+fn ctrl_l_on_a_deployment_plans_then_confirms_naming_revision_and_images() {
+    let mut app = app_on(":deploy shop\n", "shop", "web");
+    let effects = app.update(ctrl('l'));
+    assert!(app.overlay.is_none(), "the plan comes first");
+    let [Effect::PlanRollback { target: t, replicasets_kind }] = &effects[..] else { panic!("{effects:?}") };
+    assert_eq!((t.name.as_str(), replicasets_kind.plural.as_str()), ("web", "replicasets"));
+    app.update(AppEvent::RollbackPlanned { context: "kind-dev".into(), target: (**t).clone(), plan: Ok(target()) });
+    let Some(Overlay::Confirm(c)) = &app.overlay else { panic!("{:?}", app.overlay) };
+    assert_eq!(c.lines, ["Roll deployment shop/web back to revision 2?", "images: nginx:1.26, side:1"]);
+    let effects = confirm_yes(&mut app);
+    let [Effect::Rollback { target: t, current, revision, template }] = &effects[..] else { panic!("{effects:?}") };
+    assert_eq!((t.name.as_str(), *current, *revision, template), ("web", 3, 2, &target().template));
+}
+
+#[test]
+fn a_rollback_with_nowhere_to_go_flashes_and_opens_no_dialog() {
+    let mut app = app_on(":deploy shop\n", "shop", "web");
+    let effects = app.update(ctrl('l'));
+    let [Effect::PlanRollback { target: t, .. }] = &effects[..] else { panic!("{effects:?}") };
+    app.update(AppEvent::RollbackPlanned {
+        context: "kind-dev".into(),
+        target: (**t).clone(),
+        plan: Err("no earlier revision to roll back to".into()),
+    });
+    assert!(app.overlay.is_none());
+    assert_eq!(app.flash.as_ref().unwrap().text, "no earlier revision to roll back to");
+}
+
+#[test]
+fn ctrl_l_on_other_kinds_does_nothing() {
+    let mut app = app_on(":cm shop\n", "shop", "cfg");
+    assert!(app.update(ctrl('l')).is_empty());
+    assert!(app.overlay.is_none());
 }

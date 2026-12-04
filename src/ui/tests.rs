@@ -112,6 +112,15 @@ fn pod_table_with_selection() {
 }
 
 #[test]
+fn marked_rows_get_a_gutter_and_the_title_counts_them() {
+    let mut app = app("shop", false);
+    pods(&mut app, &[("shop", "web-1", 45), ("shop", "api-7f9c", 3 * 86400), ("shop", "db-0", 5 * 3600 + 120)]);
+    keys(&mut app, " ");
+    keys(&mut app, " ");
+    insta::assert_snapshot!(render(&mut app));
+}
+
+#[test]
 fn all_namespaces_adds_the_namespace_column() {
     let mut app = app("shop", false);
     keys(&mut app, ":po all\n");
@@ -377,10 +386,13 @@ fn readonly_hides_write_keys() {
     let mut app = app("shop", true);
     let screen = render_at(&mut app, 160, 6);
     let hints = screen.lines().last().unwrap();
-    assert!(hints.contains("<y> yaml") && !hints.contains("delete") && !hints.contains("edit"), "{hints}");
+    assert!(
+        hints.contains("<y> yaml") && !hints.contains("delete") && !hints.contains("kill") && !hints.contains("edit"),
+        "{hints}"
+    );
     let mut app = app_rw();
     let hints = render_at(&mut app, 160, 6).lines().last().unwrap().to_owned();
-    assert!(hints.contains("<^d> delete") && hints.contains("<s> shell"), "{hints}");
+    assert!(hints.contains("<^d> delete") && hints.contains("<^k> kill") && hints.contains("<s> shell"), "{hints}");
 }
 
 fn app_rw() -> App {
@@ -626,4 +638,27 @@ fn help_describes_the_command_arguments_and_the_dash_key() {
         assert!(colon.contains(word), "{word}: {colon}");
     }
     assert_eq!(help.iter().find(|(k, _)| *k == "-").expect("-").1, "the view you were on before");
+}
+
+#[test]
+fn cronjobs_offer_trigger_and_deployments_rollback_unless_read_only() {
+    for (readonly, shown) in [(false, true), (true, false)] {
+        let mut app = app("shop", readonly);
+        keys(&mut app, ":cj\n");
+        let hints = render_at(&mut app, 200, 6).lines().last().unwrap().to_owned();
+        assert_eq!(hints.contains("<t> trigger"), shown, "{hints}");
+        keys(&mut app, ":deploy\n");
+        let hints = render_at(&mut app, 200, 6).lines().last().unwrap().to_owned();
+        assert_eq!(hints.contains("<^l> rollback"), shown, "{hints}");
+    }
+}
+
+#[test]
+fn nodes_offer_cordon_and_drain_unless_read_only() {
+    for (readonly, shown) in [(false, true), (true, false)] {
+        let mut app = app("shop", readonly);
+        keys(&mut app, ":no\n");
+        let hints = render_at(&mut app, 200, 6).lines().last().unwrap().to_owned();
+        assert_eq!(hints.contains("<u> cordon") && hints.contains("<r> drain"), shown, "{hints}");
+    }
 }

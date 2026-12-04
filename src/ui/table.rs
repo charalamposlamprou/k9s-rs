@@ -37,6 +37,7 @@ pub fn draw(buf: &mut Buffer, area: Rect, view: &mut TableView, now: i64) -> usi
         (true, true) => format!("{}/{}", model.len(), model.total()),
         (true, false) => model.len().to_string(),
     };
+    let marked = model.marked_count();
     let mut age_buf = AgeBuf::default();
     let mut title = vec![
         Span::styled(format!(" {}", view.base_title()), theme::title()),
@@ -44,6 +45,9 @@ pub fn draw(buf: &mut Buffer, area: Rect, view: &mut TableView, now: i64) -> usi
     ];
     if let Some(p) = &view.parent {
         title.push(Span::styled(format!("{p} "), theme::label()));
+    }
+    if marked > 0 {
+        title.push(Span::styled(format!("[{marked} marked] "), theme::marker()));
     }
     if model.faults_only() {
         title.push(Span::styled("[faults] ", theme::warn()));
@@ -66,6 +70,9 @@ pub fn draw(buf: &mut Buffer, area: Rect, view: &mut TableView, now: i64) -> usi
     if inner.height == 0 || inner.width == 0 {
         return 0;
     }
+    // One column for the mark, only while something is marked.
+    let gutter = u16::from(marked > 0);
+    let body = Rect { x: inner.x + gutter, width: inner.width.saturating_sub(gutter), ..inner };
 
     let show_ns = view.shows_namespace();
     let cols = &model.columns.columns;
@@ -84,7 +91,7 @@ pub fn draw(buf: &mut Buffer, area: Rect, view: &mut TableView, now: i64) -> usi
     // below their header), hide other non-time columns from the right, and
     // last, cut NAME down to MIN_NAME. Numbers and times are never cut.
     let name_col = usize::from(show_ns);
-    let mut overflow = layout.iter().map(|c| c.1 + GAP).sum::<u16>().saturating_sub(inner.width + GAP);
+    let mut overflow = layout.iter().map(|c| c.1 + GAP).sum::<u16>().saturating_sub(body.width + GAP);
     let hide = |layout: &mut Vec<Col>, overflow: &mut u16, pick: &dyn Fn(&Col) -> bool| {
         for i in (name_col + 1..layout.len()).rev() {
             if *overflow == 0 {
@@ -118,12 +125,12 @@ pub fn draw(buf: &mut Buffer, area: Rect, view: &mut TableView, now: i64) -> usi
     }
 
     // Header.
-    let mut x = inner.x;
+    let mut x = body.x;
     for (name, w, kind, key, _, _) in &layout {
         if *w == 0 {
             continue;
         }
-        let w = (*w).min(inner.right().saturating_sub(x));
+        let w = (*w).min(body.right().saturating_sub(x));
         if w == 0 {
             break;
         }
@@ -131,27 +138,27 @@ pub fn draw(buf: &mut Buffer, area: Rect, view: &mut TableView, now: i64) -> usi
         let (style, arrow_style) = (theme::header(), theme::sort_arrow());
         let label_w = name.len() as u16 + arrow.chars().count() as u16;
         let start = if *kind == ColKind::Number { x + w.saturating_sub(label_w) } else { x };
-        let (end, _) = buf.set_stringn(start, inner.y, name, w as usize, style);
-        buf.set_stringn(end, inner.y, arrow, (x + w).saturating_sub(end) as usize, arrow_style);
+        let (end, _) = buf.set_stringn(start, body.y, name, w as usize, style);
+        buf.set_stringn(end, body.y, arrow, (x + w).saturating_sub(end) as usize, arrow_style);
         x += w + GAP;
     }
 
     let cursor = model.cursor();
     if let (WatchHealth::Reconnecting { error, .. }, true) = (&view.health, model.is_empty()) {
-        if inner.height > 1 {
-            buf.set_stringn(inner.x, inner.y + 1, error, inner.width as usize, theme::error());
+        if body.height > 1 {
+            buf.set_stringn(body.x, body.y + 1, error, body.width as usize, theme::error());
         }
-    } else if model.loaded() && model.is_empty() && inner.height > 1 {
+    } else if model.loaded() && model.is_empty() && body.height > 1 {
         let what = match (model.filter().is_some(), model.faults_only()) {
             (true, _) => "nothing matches the filter",
             (false, true) => "no faults",
             (false, false) => "no resources",
         };
-        buf.set_stringn(inner.x, inner.y + 1, what, inner.width as usize, theme::label());
+        buf.set_stringn(body.x, body.y + 1, what, body.width as usize, theme::label());
     }
     for (line, pos) in (offset..model.len().min(offset + height)).enumerate() {
         let Some(row) = model.row(pos) else { break };
-        let y = inner.y + 1 + line as u16;
+        let y = body.y + 1 + line as u16;
         let selected = pos == cursor;
         let mut style = if selected { theme::selected() } else { theme::health(row.health) };
         if reconnecting {
@@ -162,12 +169,15 @@ pub fn draw(buf: &mut Buffer, area: Rect, view: &mut TableView, now: i64) -> usi
         if selected {
             buf.set_style(Rect::new(inner.x, y, inner.width, 1), style);
         }
-        let mut x = inner.x;
+        if model.is_marked(row) {
+            buf.set_string(inner.x, y, "●", if selected { style } else { theme::marker() });
+        }
+        let mut x = body.x;
         for (i, (_, w, kind, _, cell, _)) in layout.iter().enumerate() {
             if *w == 0 {
                 continue;
             }
-            let w = (*w).min(inner.right().saturating_sub(x));
+            let w = (*w).min(body.right().saturating_sub(x));
             if w == 0 {
                 break;
             }

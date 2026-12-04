@@ -2,6 +2,7 @@
 
 use super::ViewId;
 use super::views::ObjectRef;
+use crate::model::registry::ResourceKind;
 
 /// What happens when a confirmation is accepted.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -10,7 +11,29 @@ pub enum Pending {
     Reveal {
         view: ViewId,
     },
-    Delete(ObjectRef),
+    /// `force` is a kill: grace period 0.
+    DeleteMany {
+        targets: Vec<ObjectRef>,
+        force: bool,
+    },
+    Cordon {
+        node: String,
+        on: bool,
+    },
+    Drain {
+        node: String,
+        pods_kind: ResourceKind,
+    },
+    Trigger {
+        target: ObjectRef,
+        jobs_kind: ResourceKind,
+    },
+    Rollback {
+        target: ObjectRef,
+        current: i64,
+        revision: i64,
+        template: serde_json::Value,
+    },
     Scale(ObjectRef, i32),
     Restart(ObjectRef),
 }
