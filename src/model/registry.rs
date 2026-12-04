@@ -73,6 +73,8 @@ const GROUP_RANK: &[&str] = &["", "apps", "batch", "networking.k8s.io", "rbac.au
 pub struct Registry {
     kinds: Vec<ResourceKind>,
     names: BTreeMap<String, usize>,
+    /// The config's aliases: name to command line.
+    user: BTreeMap<String, String>,
 }
 
 impl Registry {
@@ -136,7 +138,52 @@ impl Registry {
                 names.entry(alias.to_string()).or_insert(i);
             }
         }
-        Self { kinds, names }
+        Self { kinds, names, user: BTreeMap::new() }
+    }
+
+    /// Adds the config's aliases (`name = "resource [args]"`). One that
+    /// shadows a name we already know is dropped: the built-in wins.
+    pub fn with_aliases(mut self, aliases: &[(String, String)]) -> Self {
+        self.user = aliases
+            .iter()
+            .map(|(name, line)| (name.to_lowercase(), line.trim().to_owned()))
+            .filter(|(name, line)| {
+                !name.is_empty()
+                    && !name.contains(char::is_whitespace)
+                    && !line.is_empty()
+                    && !self.names.contains_key(name)
+            })
+            .collect();
+        self
+    }
+
+    /// The aliases [`Self::with_aliases`] would drop, except those that only
+    /// repeat what the name already means (`dp = "deployments"`).
+    pub fn shadowed(&self, aliases: &[(String, String)]) -> Vec<String> {
+        aliases
+            .iter()
+            .filter(|(name, line)| {
+                let Some(own) = self.lookup(name) else { return false };
+                let mut words = line.split_whitespace();
+                let same = words.next().and_then(|w| self.lookup(w)) == Some(own) && words.next().is_none();
+                !same
+            })
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+
+    pub fn is_alias(&self, name: &str) -> bool {
+        self.user.contains_key(&name.to_lowercase())
+    }
+
+    /// A command line starting with an alias, with the alias replaced by
+    /// what it stands for; the rest of the line is kept after it.
+    pub fn expand(&self, line: &str) -> Option<String> {
+        let line = line.trim_start();
+        let (first, rest) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
+        let target = self.user.get(&first.to_lowercase())?;
+        let rest = rest.trim();
+        Some(if rest.is_empty() { target.clone() } else { format!("{target} {rest}") })
     }
 
     pub fn kinds(&self) -> &[ResourceKind] {
@@ -164,6 +211,9 @@ impl Registry {
         if out.is_empty() {
             out = matching().map(|(n, _)| n.as_str()).collect();
         }
+        out.extend(
+            self.user.range(prefix.clone()..).take_while(|(n, _)| n.starts_with(&prefix)).map(|(n, _)| n.as_str()),
+        );
         out.sort_by_key(|n| (n.len(), *n));
         out
     }
@@ -244,6 +294,44 @@ mod tests {
         assert_eq!(r.completions("de"), vec!["deploy", "deployment", "deployments"]);
         assert_eq!(r.completions("deployments.")[0], "deployments.apps");
         assert!(r.completions("zzz").is_empty());
+    }
+
+    fn aliases(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect()
+    }
+
+    #[test]
+    fn user_aliases_expand_to_their_command_line() {
+        let r = Registry::builtin().with_aliases(&aliases(&[("web", "pods shop app=web"), ("Mydp", "deployments")]));
+        assert_eq!(r.expand("web").as_deref(), Some("pods shop app=web"));
+        // What follows the alias is appended.
+        assert_eq!(r.expand("  web /x ").as_deref(), Some("pods shop app=web /x"));
+        assert_eq!(r.expand("MYDP kube-system").as_deref(), Some("deployments kube-system"));
+        assert_eq!(r.expand("pods"), None);
+        assert_eq!(r.expand(""), None);
+        assert!(r.is_alias("web") && !r.is_alias("pods"));
+        // Rebuilding from discovery keeps them only if they're applied again.
+        assert_eq!(Registry::new(r.kinds().to_vec()).expand("web"), None);
+    }
+
+    #[test]
+    fn built_in_names_win_over_user_aliases() {
+        let r = Registry::builtin().with_aliases(&aliases(&[("po", "services"), ("dp", "deployments")]));
+        assert_eq!(r.expand("po"), None);
+        assert_eq!(r.expand("dp"), None);
+        assert_eq!(r.lookup("po").unwrap().plural, "pods");
+        assert_eq!(
+            Registry::builtin().shadowed(&aliases(&[("po", "services"), ("dp", "deployments"), ("web", "pods")])),
+            vec!["po".to_string()],
+            "an alias that says what the built-in name already means is no conflict"
+        );
+    }
+
+    #[test]
+    fn user_aliases_complete() {
+        let r = Registry::builtin().with_aliases(&aliases(&[("web", "pods shop app=web"), ("pw", "pods")]));
+        assert_eq!(r.completions("w"), vec!["web"]);
+        assert_eq!(r.completions("p")[..4], ["po", "pv", "pw", "pod"]);
     }
 
     #[test]

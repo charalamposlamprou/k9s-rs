@@ -1,0 +1,10 @@
+---
+source: src/ui/tests.rs
+expression: screen
+---
+" k9s-rs  READONLY  ctx prod │ cluster kind-dev │ user kind-dev │ k8s v1.35.0 │ ns default                                                                vX.Y.Z "
+"╭ pods(default)[…] ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮"
+"│NAME↑   READY    STATUS      RESTARTS  IP    NODE    AGE                                                                                                      │"
+"╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯"
+" pods(default)                                                                                                            <0> all  <1> default  <2> kube-system "
+" <:> command  <?> help  </> filter  <enter> open  <y> yaml  <d> describe  <X> explain  <E> events  <c> copy  <J> owner  <l> logs  <^z> faults  <q> quit         "

@@ -14,6 +14,7 @@ mod suspend;
 
 use std::collections::{BTreeMap, HashMap};
 use std::io;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -34,6 +35,7 @@ use crate::app::overlay::ForwardChoice;
 use crate::app::views::ObjectRef;
 use crate::app::{App, AppEvent, Effect, TextKind, ViewId};
 use crate::cluster::{Cluster, ClusterError, cache};
+use crate::config::Settings;
 use crate::explain_gather::gather;
 use crate::model::age;
 use crate::model::columns::ColumnSet;
@@ -43,6 +45,7 @@ use crate::model::ports::{ForwardInfo, ForwardState, pod_ports, resolve_service,
 use crate::model::registry::ResourceKind;
 use crate::model::rollout::{RollbackTarget, job_from_cronjob, rollback_target};
 use crate::render;
+use crate::state::{Remembered, State, save_state};
 use crate::{feed, ui};
 use k8s_openapi::api::core::v1::{Pod, Service};
 use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
@@ -53,8 +56,16 @@ const VERSION_RETRY: Duration = Duration::from_secs(5);
 /// Bound one-shot requests, so a hung API server can't leave a view loading.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// Connects to a kubeconfig context, for `:ctx`.
-pub type Connector = Arc<dyn Fn(String) -> BoxFuture<'static, anyhow::Result<Arc<dyn Cluster>>> + Send + Sync>;
+/// Connects to a kubeconfig context, for `:ctx`, and says what the config
+/// sets for it (the cluster already enforces its read-only mode).
+pub type Connector =
+    Arc<dyn Fn(String) -> BoxFuture<'static, anyhow::Result<(Arc<dyn Cluster>, Settings)>> + Send + Sync>;
+
+/// The remembered namespaces, and the file they're saved to.
+pub struct Memory {
+    pub path: PathBuf,
+    pub state: State,
+}
 /// Don't hold a CRD's table back for long waiting on its columns.
 const CRD_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -99,7 +110,7 @@ impl Drop for TuiGuard {
     }
 }
 
-pub fn run(rt: &Runtime, cluster: Arc<dyn Cluster>, connector: Connector, app: App) -> Result<()> {
+pub fn run(rt: &Runtime, cluster: Arc<dyn Cluster>, connector: Connector, app: App, memory: Memory) -> Result<()> {
     // Restore the terminal before the panic message prints, or it lands in
     // the alternate screen in raw mode and the shell is left unusable.
     let prev = std::panic::take_hook();
@@ -111,10 +122,16 @@ pub fn run(rt: &Runtime, cluster: Arc<dyn Cluster>, connector: Connector, app: A
     enter_tui()?;
     let _guard = TuiGuard;
     let mut term = Terminal::new(CrosstermBackend::new(io::stdout()))?;
-    rt.block_on(event_loop(&mut term, cluster, connector, app))
+    rt.block_on(event_loop(&mut term, cluster, connector, app, memory))
 }
 
-async fn event_loop(term: &mut Term, cluster: Arc<dyn Cluster>, connector: Connector, mut app: App) -> Result<()> {
+async fn event_loop(
+    term: &mut Term,
+    cluster: Arc<dyn Cluster>,
+    connector: Connector,
+    mut app: App,
+    memory: Memory,
+) -> Result<()> {
     let (tx, mut rx) = mpsc::unbounded_channel();
     let mut input = Some(InputThread::start(tx.clone()));
     let ticker = spawn_ticker(tx.clone());
@@ -126,6 +143,7 @@ async fn event_loop(term: &mut Term, cluster: Arc<dyn Cluster>, connector: Conne
         tasks: HashMap::new(),
         version: None,
         forwards: Forwards::default(),
+        saver: Saver::new(memory),
     };
     // Test hook for the terminal-restore check in scripts/: panic once the
     // first frame is on screen.
@@ -184,6 +202,8 @@ async fn event_loop(term: &mut Term, cluster: Arc<dyn Cluster>, connector: Conne
     }
     ticker.abort();
     exec.stop_all();
+    // The last namespace change should make it to disk.
+    exec.saver.flush().await;
     res
 }
 
@@ -302,6 +322,53 @@ struct Executor {
     /// The server version fetch of the current cluster.
     version: Option<JoinHandle<()>>,
     forwards: Forwards,
+    saver: Saver,
+}
+
+/// Saves the remembered namespaces off the loop, newest last.
+struct Saver {
+    memory: Memory,
+    /// Bumped per save; the number of the newest state on disk is shared
+    /// with the writers, so a slow older write can't land over it.
+    seq: u64,
+    written: Arc<Mutex<u64>>,
+    last: Option<JoinHandle<()>>,
+}
+
+impl Saver {
+    fn new(memory: Memory) -> Self {
+        Self { memory, seq: 0, written: Arc::default(), last: None }
+    }
+
+    fn remembered(&self, context: &str) -> Remembered {
+        self.memory.state.contexts.get(context).cloned().unwrap_or_default()
+    }
+
+    /// Records the context's namespaces and writes the state. A failure is
+    /// only logged: the app works without it.
+    fn save(&mut self, context: String, remembered: Remembered) {
+        self.memory.state.contexts.insert(context, remembered);
+        self.seq += 1;
+        let (seq, written) = (self.seq, self.written.clone());
+        let (path, state) = (self.memory.path.clone(), self.memory.state.clone());
+        self.last = Some(tokio::task::spawn_blocking(move || {
+            let mut newest = written.lock().expect("not poisoned");
+            if *newest > seq {
+                return;
+            }
+            if let Err(e) = save_state(&path, &state) {
+                tracing::warn!("saving namespaces: {e}");
+            }
+            *newest = seq;
+        }));
+    }
+
+    /// Waits for the last write.
+    async fn flush(&mut self) {
+        if let Some(h) = self.last.take() {
+            let _ = h.await;
+        }
+    }
 }
 
 /// The port-forwards of the current cluster.
@@ -626,14 +693,19 @@ impl Executor {
                 }
             },
             Effect::Edit(_) | Effect::Shell(_) => unreachable!("run by the event loop"),
+            Effect::SaveNamespaces { context, favorites, namespace } => {
+                self.saver.save(context, Remembered { favorites, namespace: Some(namespace) });
+            }
             Effect::SwitchContext(name) => {
                 let (connector, switched) = (self.connector.clone(), self.switched.clone());
+                let remembered = self.saver.remembered(&name);
                 tokio::spawn(async move {
                     match connector(name.clone()).await {
-                        Ok(cluster) => {
+                        Ok((cluster, settings)) => {
                             let (info, contexts) = (cluster.info().clone(), cluster.contexts());
                             *switched.lock().expect("not poisoned") = Some(cluster);
-                            let _ = tx.send(AppEvent::ContextSwitched { info, contexts });
+                            let settings = Box::new(settings);
+                            let _ = tx.send(AppEvent::ContextSwitched { info, contexts, settings, remembered });
                         }
                         Err(e) => {
                             let _ = tx.send(AppEvent::ContextFailed(format!("{e:#}")));
@@ -1163,6 +1235,7 @@ mod tests {
     fn executor(cluster: Arc<FakeCluster>) -> (Executor, mpsc::UnboundedReceiver<AppEvent>) {
         let (tx, rx) = mpsc::unbounded_channel();
         let connector: Connector = Arc::new(|_| Box::pin(async { Err(anyhow::anyhow!("no")) }));
+        let memory = Memory { path: std::env::temp_dir().join("k9s-rs-unused-state.toml"), state: State::default() };
         let exec = Executor {
             cluster,
             connector,
@@ -1171,6 +1244,7 @@ mod tests {
             tasks: HashMap::new(),
             version: None,
             forwards: Forwards::default(),
+            saver: Saver::new(memory),
         };
         (exec, rx)
     }
@@ -1395,5 +1469,75 @@ mod tests {
         assert_eq!(start.elapsed(), Duration::from_secs(5));
         handle.await.unwrap();
         assert!(rx.recv().await.is_none(), "stops after Ok");
+    }
+
+    fn temp_state(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("k9s-rs-exec-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        d.join("state.toml")
+    }
+
+    fn save(context: &str, favorites: &[&str], namespace: &str) -> Effect {
+        Effect::SaveNamespaces {
+            context: context.into(),
+            favorites: favorites.iter().map(|s| s.to_string()).collect(),
+            namespace: namespace.into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn namespace_saves_reach_the_state_file_newest_last() {
+        let path = temp_state("save");
+        let (mut exec, _rx) = executor(Arc::new(FakeCluster::new()));
+        exec.saver = Saver::new(Memory { path: path.clone(), state: State::default() });
+        exec.run(save("kind-dev", &["shop"], "shop"));
+        exec.run(save("prod", &["payments"], "payments"));
+        exec.run(save("kind-dev", &["shop", "infra"], "infra"));
+        exec.saver.flush().await;
+        let state = crate::state::load_state(&path);
+        assert_eq!(state.contexts.len(), 2);
+        assert_eq!(
+            state.contexts["kind-dev"],
+            Remembered { favorites: vec!["shop".into(), "infra".into()], namespace: Some("infra".into()) }
+        );
+        assert_eq!(exec.saver.remembered("prod").namespace.as_deref(), Some("payments"));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn an_unwritable_state_file_is_only_logged() {
+        let path = temp_state("unwritable");
+        let dir = path.parent().unwrap().to_owned();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("file"), "").unwrap();
+        let (mut exec, _rx) = executor(Arc::new(FakeCluster::new()));
+        exec.saver = Saver::new(Memory { path: dir.join("file").join("state.toml"), state: State::default() });
+        exec.run(save("kind-dev", &["shop"], "shop"));
+        exec.saver.flush().await;
+        // Still remembered for this run.
+        assert_eq!(exec.saver.remembered("kind-dev").namespace.as_deref(), Some("shop"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_context_switch_carries_its_settings_and_remembered_namespaces() {
+        let (mut exec, mut rx) = executor(Arc::new(FakeCluster::new()));
+        exec.connector = Arc::new(|context| {
+            Box::pin(async move {
+                let settings = Settings { readonly: context == "prod", ..Settings::default() };
+                Ok((Arc::new(FakeCluster::new()) as Arc<dyn Cluster>, settings))
+            })
+        });
+        let mut state = State::default();
+        state.contexts.insert("prod".into(), Remembered { favorites: vec!["payments".into()], namespace: None });
+        exec.saver = Saver::new(Memory { path: temp_state("switch"), state });
+        exec.run(Effect::SwitchContext("prod".into()));
+        match rx.recv().await {
+            Some(AppEvent::ContextSwitched { settings, remembered, .. }) => {
+                assert!(settings.readonly);
+                assert_eq!(remembered.favorites, vec!["payments".to_string()]);
+            }
+            other => panic!("{other:?}"),
+        }
     }
 }

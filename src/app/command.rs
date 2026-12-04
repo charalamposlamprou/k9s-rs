@@ -29,6 +29,23 @@ pub enum Command {
 /// Words `:` completes besides resource names.
 pub const KEYWORDS: &[&str] = &["ctx", "context", "contexts", "q", "quit", "explain", "pf"];
 
+/// Whether `word` is one of the commands above (not a resource name).
+pub fn is_command_word(word: &str) -> bool {
+    matches!(
+        word.to_lowercase().as_str(),
+        "q" | "q!"
+            | "quit"
+            | "exit"
+            | "explain"
+            | "pf"
+            | "portforward"
+            | "portforwards"
+            | "ctx"
+            | "context"
+            | "contexts"
+    )
+}
+
 /// Splits on whitespace, except inside the parentheses of `key in (a, b)` /
 /// `key notin (a, b)` (with or without a space before the `(`), which are
 /// one token (`key in (a,b)`) with the whitespace removed. Any other

@@ -760,3 +760,23 @@ fn the_local_port_input_shows_why_it_was_refused() {
     let screen = render(&mut app);
     assert!(screen.contains("local port: 8080") && screen.contains("address already in use"), "{screen}");
 }
+
+#[test]
+fn a_read_only_context_flags_the_header_and_drops_write_keys_until_left() {
+    let switch = |app: &mut App, context: &str, readonly: bool| {
+        let info = crate::cluster::ClusterInfo { context: context.into(), ..FakeCluster::info() };
+        let settings = Box::new(crate::config::Settings { readonly, ..Default::default() });
+        app.update(AppEvent::ContextSwitched { info, contexts: Vec::new(), settings, remembered: Default::default() });
+        app.server_version = ServerVersion::Known("v1.35.0".into());
+        app.flash = None;
+    };
+    let mut app = app_rw();
+    switch(&mut app, "prod", true);
+    let screen = render_at(&mut app, 160, 6);
+    insta::assert_snapshot!(screen);
+    assert!(!screen.lines().last().unwrap().contains("delete"));
+    switch(&mut app, "kind-dev", false);
+    let screen = render_at(&mut app, 160, 6);
+    assert!(!screen.contains("READONLY"), "{screen}");
+    assert!(screen.lines().last().unwrap().contains("<^d> delete"), "{screen}");
+}

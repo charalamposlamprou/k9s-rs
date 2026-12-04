@@ -18,6 +18,7 @@ use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
 
 use crate::cluster::{ClusterInfo, LogOpts, LogTarget, WatchParams};
+use crate::config::Settings;
 use crate::explain_gather::ExplainKinds;
 use crate::feed::WatchHealth;
 use crate::model::age;
@@ -30,6 +31,7 @@ use crate::model::registry::{Registry, ResourceKind};
 use crate::model::rollout::RollbackTarget;
 use crate::model::row::{Health, Row, RowRef};
 use crate::model::table::{SortKey, TableModel};
+use crate::state::Remembered;
 use command::{Command, NsArg};
 use keymap::Action;
 use overlay::{Confirm, ForwardChoice, ForwardStart, Input, InputFor, Overlay, Pending, PickFor, Picker};
@@ -99,9 +101,13 @@ pub enum AppEvent {
     LogResumed {
         view: ViewId,
     },
+    /// Connected to a context: its settings from the config, and the
+    /// namespaces remembered for it.
     ContextSwitched {
         info: ClusterInfo,
         contexts: Vec<ClusterInfo>,
+        settings: Box<Settings>,
+        remembered: Remembered,
     },
     ContextFailed(String),
     /// What draining a node would do, or why that couldn't be found out.
@@ -175,6 +181,13 @@ pub enum Effect {
         kinds: Box<ExplainKinds>,
     },
     SwitchContext(String),
+    /// Remembers the context's namespaces for the next run.
+    SaveNamespaces {
+        context: String,
+        favorites: Vec<String>,
+        /// The last namespace used; all namespaces is never saved.
+        namespace: String,
+    },
     /// Deletes (or, with `force`, kills) every target; one summary comes
     /// back as [`AppEvent::Done`].
     DeleteMany {
@@ -290,6 +303,8 @@ pub struct App {
     /// The namespace new views open in; `None` is all namespaces.
     pub namespace: Option<String>,
     pub readonly: bool,
+    /// The config as it applies to this context.
+    pub settings: Settings,
     pub server_version: ServerVersion,
     pub registry: Registry,
     pub views: Vec<View>,
@@ -322,6 +337,10 @@ pub struct App {
     /// Set by a picker start: the next `ContextSwitched` is the first
     /// connection and gets `start_view`.
     first_context: bool,
+    /// The last namespace that wasn't "all".
+    last_namespace: String,
+    /// What was last saved (or loaded) of the favorites and last namespace.
+    saved: (Vec<String>, String),
     next_view: ViewId,
     quit: bool,
     dirty: bool,
@@ -334,6 +353,7 @@ impl App {
             contexts: Vec::new(),
             namespace: Some(namespace.clone()),
             readonly,
+            settings: Settings { readonly, ..Settings::default() },
             server_version: ServerVersion::Loading,
             registry: Registry::builtin(),
             views: Vec::new(),
@@ -352,6 +372,8 @@ impl App {
             start_view: StartView::default(),
             pending_start: None,
             first_context: false,
+            last_namespace: namespace.clone(),
+            saved: (Vec::new(), String::new()),
             next_view: 1,
             quit: false,
             dirty: true,
@@ -359,7 +381,67 @@ impl App {
         for ns in [namespace.as_str(), "default", "kube-system"] {
             app.remember_namespace(ns);
         }
+        app.saved = (app.favorites.clone(), namespace);
         app
+    }
+
+    /// Connected to `info`'s context with its `settings`. The namespace is
+    /// the command line's, else the config's, else the one last used
+    /// there, else the kubeconfig's; the remembered favorites come first.
+    pub fn connected(info: ClusterInfo, settings: Settings, remembered: Remembered, start_view: StartView) -> Self {
+        let namespace = start_view
+            .namespace
+            .clone()
+            .or_else(|| settings.default_namespace.clone())
+            .or_else(|| remembered.namespace.clone())
+            .unwrap_or_else(|| info.namespace.clone());
+        let mut app = Self::new(info, namespace.clone(), settings.readonly);
+        if !remembered.favorites.is_empty() {
+            app.favorites = remembered.favorites;
+            app.favorites.truncate(MAX_FAVORITES);
+            app.remember_namespace(&namespace);
+            app.saved = (app.favorites.clone(), namespace);
+        }
+        app.start_view = start_view;
+        app.apply_settings(settings);
+        app
+    }
+
+    /// Applies a context's settings: read-only mode and the aliases.
+    pub fn apply_settings(&mut self, settings: Settings) {
+        self.readonly = settings.readonly;
+        self.settings = settings;
+        self.registry = std::mem::take(&mut self.registry).with_aliases(&self.aliases());
+    }
+
+    /// The config's aliases, less any that would hide a `:` command.
+    fn aliases(&self) -> Vec<(String, String)> {
+        self.settings.aliases.iter().filter(|(name, _)| !command::is_command_word(name)).cloned().collect()
+    }
+
+    /// The config's warnings, once, at startup: the rest are in the log.
+    pub fn flash_config_warnings(&mut self, warnings: &[String]) {
+        let Some(first) = warnings.first() else { return };
+        let more = warnings.len() - 1;
+        self.flash_error(if more == 0 { first.clone() } else { format!("{first} (+{more} more in the log)") });
+    }
+
+    /// Asks for the favorites and last namespace to be saved if they changed.
+    fn save_namespaces(&mut self) -> Option<Effect> {
+        if let Some(ns) = &self.namespace {
+            self.last_namespace.clone_from(ns);
+        }
+        if self.server_version == ServerVersion::NoContext
+            || (self.favorites == self.saved.0 && self.last_namespace == self.saved.1)
+        {
+            return None;
+        }
+        self.saved = (self.favorites.clone(), self.last_namespace.clone());
+        Some(Effect::SaveNamespaces {
+            context: self.info.context.clone(),
+            favorites: self.saved.0.clone(),
+            namespace: self.saved.1.clone(),
+        })
     }
 
     /// Launches without a cluster, on the contexts table; picking one
@@ -393,8 +475,18 @@ impl App {
             return Vec::new();
         }
         let mut effects = vec![Effect::FetchServerVersion, Effect::Discover];
-        let name = self.start_view.resource.clone().unwrap_or_else(|| "pods".into());
-        if self.registry.lookup(&name).is_some() {
+        let name = (self.start_view.resource.clone())
+            .or_else(|| self.settings.default_view.clone())
+            .unwrap_or_else(|| "pods".into());
+        if self.registry.is_alias(&name) {
+            // Runs as typed at `:`; a bad expansion is flashed, and pods open.
+            let line = if self.start_view.all_namespaces { format!("{name} all") } else { name };
+            let (opened, ok) = self.run_line(&line, true);
+            effects.extend(opened);
+            if !ok {
+                effects.extend(self.open_start("pods"));
+            }
+        } else if self.registry.lookup(&name).is_some() {
             effects.extend(self.open_start(&name));
         } else {
             // A CRD's name: discovery may know it.
@@ -440,6 +532,12 @@ impl App {
     }
 
     pub fn update(&mut self, event: AppEvent) -> Vec<Effect> {
+        let mut effects = self.handle(event);
+        effects.extend(self.save_namespaces());
+        effects
+    }
+
+    fn handle(&mut self, event: AppEvent) -> Vec<Effect> {
         match event {
             AppEvent::Input(Event::Key(key)) if key.kind != KeyEventKind::Release => {
                 self.dirty = true;
@@ -473,7 +571,7 @@ impl App {
                 self.dirty = true;
             }
             AppEvent::Discovered { kinds, fresh } => {
-                self.registry = Registry::new(kinds);
+                self.registry = Registry::new(kinds).with_aliases(&self.aliases());
                 let mut effects = Vec::new();
                 if let Some(name) = self.pending_start.clone() {
                     if self.registry.lookup(&name).is_some() {
@@ -566,7 +664,9 @@ impl App {
                     self.dirty = true;
                 }
             }
-            AppEvent::ContextSwitched { info, contexts } => return self.context_switched(info, contexts),
+            AppEvent::ContextSwitched { info, contexts, settings, remembered } => {
+                return self.context_switched(info, contexts, *settings, remembered);
+            }
             AppEvent::ContextFailed(e) => self.flash_error(format!("switching context: {e}")),
             AppEvent::CopyFallback(_) => {}
             AppEvent::RollbackPlanned { context, target, plan } => {
@@ -1625,6 +1725,8 @@ impl App {
 
     /// Runs a command line; the flag says a resource view was opened.
     fn run_line(&mut self, input: &str, record: bool) -> (Vec<Effect>, bool) {
+        let expanded = self.registry.expand(input);
+        let input = expanded.as_deref().unwrap_or(input);
         match command::parse(input) {
             Ok(None) => (Vec::new(), false),
             Ok(Some(Command::Quit)) => {
@@ -2026,20 +2128,24 @@ impl App {
         vec![Effect::SwitchContext(name.to_owned())]
     }
 
-    /// A new cluster: everything starts over, as at launch.
-    fn context_switched(&mut self, info: ClusterInfo, contexts: Vec<ClusterInfo>) -> Vec<Effect> {
+    /// A new cluster: everything starts over, as at launch, with that
+    /// context's settings.
+    fn context_switched(
+        &mut self,
+        info: ClusterInfo,
+        contexts: Vec<ClusterInfo>,
+        settings: Settings,
+        remembered: Remembered,
+    ) -> Vec<Effect> {
         let mut effects = self.stop_all();
-        let readonly = self.readonly;
         // Ids stay unique across clusters, so a late event from the old
         // one can't land on a new view.
         let next_view = self.next_view;
         // Only the first context picked from a picker start gets the
-        // command line's view; later switches open pods.
+        // command line's view; later switches open the default view.
         let start_view = if self.first_context { std::mem::take(&mut self.start_view) } else { StartView::default() };
-        let namespace = start_view.namespace.clone().unwrap_or_else(|| info.namespace.clone());
-        *self = App::new(info, namespace, readonly);
+        *self = App::connected(info, settings, remembered, start_view);
         self.next_view = next_view;
-        self.start_view = start_view;
         self.contexts = contexts;
         self.flash_info(format!("switched to {}", self.info.context));
         effects.extend(self.start());
@@ -2089,6 +2195,14 @@ fn forward_rows(forwards: &[ForwardInfo]) -> Vec<RowRef> {
 }
 
 const WAITING: &str = "waiting for discovery to find";
+
+/// Config aliases that a `:` command or a built-in resource name keeps
+/// from working, as warnings.
+pub fn alias_warnings(aliases: &[(String, String)]) -> Vec<String> {
+    let mut shadowed = Registry::builtin().shadowed(aliases);
+    shadowed.extend(aliases.iter().filter(|(name, _)| command::is_command_word(name)).map(|(name, _)| name.clone()));
+    shadowed.into_iter().map(|name| format!("alias {name:?} shadows a built-in name and is ignored")).collect()
+}
 
 pub fn waiting_text(name: &str) -> String {
     format!("{WAITING} {name:?}…")

@@ -243,20 +243,23 @@ pub fn config_path(explicit: Option<&Path>) -> PathBuf {
     base.join("k9s-rs").join("config.toml")
 }
 
-/// Load the config; unknown-key warnings go to the log. A missing file is an
-/// empty config, unless the path was given explicitly.
-pub fn load(explicit: Option<&Path>) -> Result<Config, String> {
+/// Load the config; unknown-key warnings go to the log, and are returned
+/// for the app to mention. A missing file is an empty config, unless the
+/// path was given explicitly.
+pub fn load(explicit: Option<&Path>) -> Result<(Config, Vec<String>), String> {
     let path = config_path(explicit);
     let text = match std::fs::read_to_string(&path) {
         Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound && explicit.is_none() => return Ok(Config::default()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && explicit.is_none() => {
+            return Ok((Config::default(), Vec::new()));
+        }
         Err(e) => return Err(e.to_string()),
     };
     let (config, warnings) = parse(&text)?;
-    for w in warnings {
+    for w in &warnings {
         tracing::warn!(path = %path.display(), "{w}");
     }
-    Ok(config)
+    Ok((config, warnings))
 }
 
 impl Config {
@@ -385,7 +388,7 @@ confirm = "type-name"
             Some(v) => unsafe { std::env::set_var("XDG_CONFIG_HOME", v) },
             None => unsafe { std::env::remove_var("XDG_CONFIG_HOME") },
         }
-        assert_eq!(loaded, Ok(Config::default()));
+        assert_eq!(loaded, Ok((Config::default(), Vec::new())));
     }
 
     #[test]

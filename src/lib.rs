@@ -13,5 +13,6 @@ pub mod feed;
 pub mod logging;
 pub mod model;
 pub mod render;
+pub mod state;
 pub mod tui;
 pub mod ui;
