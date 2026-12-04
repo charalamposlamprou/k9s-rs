@@ -23,7 +23,7 @@ clean-room rewrite: no k9s code, config formats or visuals are copied.
 | 8 | Triage: `ctrl-z` faults, `X` explain, `E` events | done | #10 |
 | 9 | Find things faster: `/-l`, `/-f`, command args, history, jump to owner, copy | done | #11, #12 |
 | 10 | Bulk and node operations: marks, bulk delete, kill, cordon/drain, trigger, rollback | done | #13 |
-| 11 | Port-forwards: `shift-f`, background forwards, `:pf` | in progress | |
+| 11 | Port-forwards: `shift-f`, background forwards, `:pf` | done | #14 |
 | 12 | Config and safety: config file, aliases, per-context read-only, guardrails, skins | not started | |
 
 ---
@@ -475,7 +475,7 @@ streams don't come back, and a kubeconfig without a usable context is a hard err
   survive navigation; `:pf` lists them (target, local → remote, connections, state) and
   `ctrl-d` stops one. They stop on context switch and exit. The header shows the count.
 - Allowed in read-only (nothing in the cluster changes).
-- **Notes:** a pod that declares no ports (e.g. made by `kubectl create deployment`) asks for
+- **Notes (done, #14):** a pod that declares no ports (e.g. made by `kubectl create deployment`) asks for
   the remote port. One port skips the picker. Choices and service resolution come from the
   executor; like M10 plans they are dropped after a `:ctx` switch or while a dialog is open. A
   bind failure reopens the local-port input with the error. Errors the pod reports (nothing
