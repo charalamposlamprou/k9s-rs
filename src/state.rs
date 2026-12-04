@@ -31,9 +31,11 @@ pub struct State {
 }
 
 /// `$XDG_STATE_HOME/k9s-rs/state.toml`, falling back to `~/.local/state`,
-/// like the log.
-pub fn state_path() -> PathBuf {
-    crate::logging::default_log_path().with_file_name("state.toml")
+/// like the log; `None` when neither variable is set (nothing is
+/// remembered then).
+pub fn state_path() -> Option<PathBuf> {
+    let base = crate::config::base_dir(std::env::var_os("XDG_STATE_HOME"), std::env::var_os("HOME"), ".local/state")?;
+    Some(base.join("k9s-rs").join("state.toml"))
 }
 
 /// The state at `path`; empty if the file is missing or broken (logged).
@@ -136,7 +138,9 @@ mod tests {
 
     #[test]
     fn state_lives_next_to_the_log() {
-        assert_eq!(state_path().file_name().unwrap(), "state.toml");
-        assert_eq!(state_path().parent(), crate::logging::default_log_path().parent());
+        // The test environment has HOME.
+        let path = state_path().unwrap();
+        assert_eq!(path.file_name().unwrap(), "state.toml");
+        assert_eq!(path.parent(), crate::logging::default_log_path().parent());
     }
 }

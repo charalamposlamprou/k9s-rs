@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
 
-use crate::cluster::{ClusterInfo, LogOpts, LogTarget, WatchParams};
+use crate::cluster::{Cluster, ClusterInfo, LogOpts, LogTarget, WatchParams};
 use crate::config::{GuardAction, Settings, Skin};
 use crate::explain_gather::ExplainKinds;
 use crate::feed::WatchHealth;
@@ -51,6 +51,22 @@ const MAX_LISTED: usize = 5;
 const MAX_TYPED: usize = 253;
 /// Log lines asked for when a log view opens.
 const LOG_TAIL: i64 = 200;
+
+/// The answer to one `:ctx` connect: the cluster and its settings, or why
+/// not. `generation` numbers the switch, so an older one finishing late is
+/// dropped.
+pub struct Connected {
+    pub generation: u64,
+    pub result: Result<(Arc<dyn Cluster>, Settings), String>,
+    pub remembered: Remembered,
+}
+
+impl std::fmt::Debug for Connected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let context = self.result.as_ref().map(|(c, _)| &c.info().context);
+        f.debug_struct("Connected").field("generation", &self.generation).field("context", &context).finish()
+    }
+}
 
 /// Everything the UI loop reacts to.
 #[derive(Debug)]
@@ -113,6 +129,10 @@ pub enum AppEvent {
         remembered: Remembered,
     },
     ContextFailed(String),
+    /// A `:ctx` connect came back. For the runtime only: it adopts the
+    /// cluster if this is still the newest switch, and tells the app with
+    /// `ContextSwitched` or `ContextFailed`.
+    Connected(Box<Connected>),
     /// What draining a node would do, or why that couldn't be found out.
     DrainPlanned {
         /// The context the plan was made in: one from before a switch is
@@ -673,7 +693,7 @@ impl App {
                 return self.context_switched(info, contexts, *settings, remembered);
             }
             AppEvent::ContextFailed(e) => self.flash_error(format!("switching context: {e}")),
-            AppEvent::CopyFallback(_) => {}
+            AppEvent::CopyFallback(_) | AppEvent::Connected(_) => {}
             AppEvent::RollbackPlanned { context, target, plan } => {
                 if context != self.info.context {
                     return Vec::new();
@@ -978,7 +998,7 @@ impl App {
                 };
                 let namespaces: Vec<Option<&str>> = targets.iter().map(guard_scope).collect();
                 let action = if force { GuardAction::Kill } else { GuardAction::Delete };
-                let Some(typed) = self.guard(action, &kind.plural, &namespaces) else { return Vec::new() };
+                let Some(typed) = self.guard(action, &kind, &namespaces) else { return Vec::new() };
                 // Several targets: their count is what's typed.
                 let typed = typed.then(|| match &targets[..] {
                     [one] => one.name.clone(),
@@ -1121,10 +1141,11 @@ impl App {
     /// Consults the guardrails before `action` on `resource` objects in each
     /// of `namespaces` (`None` for a cluster-scoped one). A deny is flashed
     /// and gives `None`; otherwise whether the dialog needs something typed.
-    fn guard(&mut self, action: GuardAction, resource: &str, namespaces: &[Option<&str>]) -> Option<bool> {
+    fn guard(&mut self, action: GuardAction, kind: &ResourceKind, namespaces: &[Option<&str>]) -> Option<bool> {
         let mut typed = false;
+        let names = kind.names();
         for ns in namespaces {
-            match evaluate(&self.settings.guardrails, &self.info.context, *ns, resource, action) {
+            match evaluate(&self.settings.guardrails, &self.info.context, *ns, &names, action) {
                 Verdict::Allow => {}
                 Verdict::TypeName => typed = true,
                 Verdict::Deny(reason) => {
@@ -1138,7 +1159,7 @@ impl App {
 
     /// [`Self::guard`] for one object: the name to type, if any.
     fn guard_one(&mut self, action: GuardAction, target: &ObjectRef) -> Option<Option<String>> {
-        let typed = self.guard(action, &target.kind.plural, &[guard_scope(target)])?;
+        let typed = self.guard(action, &target.kind, &[guard_scope(target)])?;
         Some(typed.then(|| target.name.clone()))
     }
 
@@ -1195,7 +1216,11 @@ impl App {
             self.flash_error("pods aren't known to this cluster");
             return;
         };
-        let Some(typed) = self.guard(GuardAction::Drain, "nodes", &[None]) else { return };
+        let Some(nodes_kind) = self.registry.lookup("nodes").cloned() else {
+            self.flash_error("nodes aren't known to this cluster");
+            return;
+        };
+        let Some(typed) = self.guard(GuardAction::Drain, &nodes_kind, &[None]) else { return };
         let typed = typed.then(|| node.clone());
         let mut lines =
             vec![format!("Drain node {node}?"), format!("cordon it, then evict {}", count(plan.evict.len(), "pod"))];

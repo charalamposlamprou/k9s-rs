@@ -47,6 +47,14 @@ impl ResourceKind {
     pub fn is(&self, group: &str, plural: &str) -> bool {
         self.group == group && self.plural == plural
     }
+
+    /// Every name the kind goes by: plural, singular, kind and short names.
+    pub fn names(&self) -> Vec<&str> {
+        let mut names = vec![self.plural.as_str(), self.singular.as_str(), self.kind.as_str()];
+        names.extend(self.short_names.iter().map(String::as_str));
+        names.retain(|n| !n.is_empty());
+        names
+    }
 }
 
 /// Our own short names, on top of what the API server advertises.

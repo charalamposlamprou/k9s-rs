@@ -126,6 +126,8 @@ pub struct Settings {
     pub guardrails: Vec<Guardrail>,
 }
 
+/// The top level; the `[[context]]` and `[[guardrail]]` sections are
+/// taken out first and read one by one, so an error names its section.
 #[derive(Deserialize)]
 struct RawConfig {
     default_namespace: Option<String>,
@@ -134,10 +136,6 @@ struct RawConfig {
     skin: Option<String>,
     #[serde(default)]
     aliases: BTreeMap<String, String>,
-    #[serde(default)]
-    context: Vec<RawContext>,
-    #[serde(default)]
-    guardrail: Vec<RawGuardrail>,
 }
 
 #[derive(Deserialize)]
@@ -175,6 +173,11 @@ fn unknown_keys(table: &toml::Table, known: &[&str], place: &str, warnings: &mut
     }
 }
 
+/// One section's values, with the section named in an error.
+fn section<T: serde::de::DeserializeOwned>(place: &str, table: toml::Table) -> Result<T, String> {
+    table.try_into().map_err(|e: toml::de::Error| format!("{place}: {e}"))
+}
+
 fn guardrail(raw: RawGuardrail, n: usize) -> Result<Guardrail, String> {
     let place = format!("guardrail {n}");
     let rule = match (raw.deny, raw.confirm.as_deref()) {
@@ -203,17 +206,26 @@ fn guardrail(raw: RawGuardrail, n: usize) -> Result<Guardrail, String> {
 /// the caller to log; the error names the line for broken TOML and the
 /// section for a bad value.
 pub fn parse(text: &str) -> Result<(Config, Vec<String>), String> {
-    let table: toml::Table = text.parse().map_err(|e: toml::de::Error| e.to_string())?;
+    let mut table: toml::Table = text.parse().map_err(|e: toml::de::Error| e.to_string())?;
     let mut warnings = Vec::new();
     unknown_keys(&table, TOP_KEYS, "config", &mut warnings);
-    for (key, known, label) in [("context", CONTEXT_KEYS, "context"), ("guardrail", GUARDRAIL_KEYS, "guardrail")] {
-        for (i, t) in table.get(key).and_then(|v| v.as_array()).into_iter().flatten().enumerate() {
-            if let Some(t) = t.as_table() {
-                unknown_keys(t, known, &format!("{label} {}", i + 1), &mut warnings);
-            }
-        }
-    }
-    let raw: RawConfig = table.try_into().map_err(|e: toml::de::Error| e.to_string())?;
+    let mut sections = |key: &str, known: &[&str]| -> Result<Vec<(String, toml::Table)>, String> {
+        let Some(value) = table.remove(key) else { return Ok(Vec::new()) };
+        let toml::Value::Array(items) = value else { return Err(format!("config: {key} must be [[{key}]] sections")) };
+        items
+            .into_iter()
+            .enumerate()
+            .map(|(i, item)| {
+                let place = format!("{key} {}", i + 1);
+                let toml::Value::Table(t) = item else { return Err(format!("{place}: not a table")) };
+                unknown_keys(&t, known, &place, &mut warnings);
+                Ok((place, t))
+            })
+            .collect()
+    };
+    let contexts = sections("context", CONTEXT_KEYS)?;
+    let guardrails = sections("guardrail", GUARDRAIL_KEYS)?;
+    let raw: RawConfig = section("config", table)?;
 
     let mut config = Config {
         default_namespace: raw.default_namespace,
@@ -223,8 +235,8 @@ pub fn parse(text: &str) -> Result<(Config, Vec<String>), String> {
         aliases: raw.aliases,
         ..Config::default()
     };
-    for (i, c) in raw.context.into_iter().enumerate() {
-        let place = format!("context {}", i + 1);
+    for (place, t) in contexts {
+        let c: RawContext = section(&place, t)?;
         config.contexts.push(ContextSection {
             pattern: c.pattern,
             readonly: c.readonly,
@@ -232,31 +244,44 @@ pub fn parse(text: &str) -> Result<(Config, Vec<String>), String> {
             default_namespace: c.default_namespace,
         });
     }
-    for (i, g) in raw.guardrail.into_iter().enumerate() {
-        config.guardrails.push(guardrail(g, i + 1)?);
+    for (i, (place, t)) in guardrails.into_iter().enumerate() {
+        config.guardrails.push(guardrail(section(&place, t)?, i + 1)?);
     }
     Ok((config, warnings))
 }
 
+/// `xdg` if it is set and absolute, else `home`/`home_rel`; `None` rather
+/// than a path relative to the current directory, where a checked-out repo
+/// could supply the file.
+pub(crate) fn base_dir(
+    xdg: Option<std::ffi::OsString>,
+    home: Option<std::ffi::OsString>,
+    home_rel: &str,
+) -> Option<PathBuf> {
+    let absolute = |v: std::ffi::OsString| Some(PathBuf::from(v)).filter(|p| p.is_absolute());
+    xdg.and_then(absolute).or_else(|| home.and_then(absolute).map(|h| h.join(home_rel)))
+}
+
 /// `--config`, else `$XDG_CONFIG_HOME/k9s-rs/config.toml`, else
-/// `~/.config/k9s-rs/config.toml` (also on macOS).
-pub fn config_path(explicit: Option<&Path>) -> PathBuf {
+/// `~/.config/k9s-rs/config.toml` (also on macOS); `None` when neither
+/// variable is set.
+pub fn config_path(explicit: Option<&Path>) -> Option<PathBuf> {
     if let Some(p) = explicit {
-        return p.to_path_buf();
+        return Some(p.to_path_buf());
     }
-    let base = std::env::var_os("XDG_CONFIG_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
-        .unwrap_or_default();
-    base.join("k9s-rs").join("config.toml")
+    let base = base_dir(std::env::var_os("XDG_CONFIG_HOME"), std::env::var_os("HOME"), ".config")?;
+    Some(base.join("k9s-rs").join("config.toml"))
 }
 
 /// Load the config; unknown-key warnings go to the log, and are returned
 /// for the app to mention. A missing file is an empty config, unless the
-/// path was given explicitly.
+/// path was given explicitly; so is having nowhere to look (with a warning).
 pub fn load(explicit: Option<&Path>) -> Result<(Config, Vec<String>), String> {
-    let path = config_path(explicit);
+    let Some(path) = config_path(explicit) else {
+        let w = "neither HOME nor XDG_CONFIG_HOME is set: no config file read".to_string();
+        tracing::warn!("{w}");
+        return Ok((Config::default(), vec![w]));
+    };
     let text = match std::fs::read_to_string(&path) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound && explicit.is_none() => {
@@ -407,8 +432,32 @@ confirm = "type-name"
     }
 
     #[test]
+    fn type_errors_name_their_section() {
+        let e = err("[[context]]\nmatch = \"a\"\n[[context]]\nmatch = \"b\"\nreadonly = \"yes\"\n");
+        assert!(e.starts_with("context 2: "), "{e}");
+        let e = err("[[guardrail]]\ndeny = true\nresources = \"pods\"\n");
+        assert!(e.starts_with("guardrail 1: "), "{e}");
+        let e = err("readonly = \"yes\"\n");
+        assert!(e.starts_with("config: "), "{e}");
+        assert!(err("context = 1\n").starts_with("config: "));
+    }
+
+    #[test]
+    fn the_base_directory_is_never_relative() {
+        let os = |s: &str| Some(std::ffi::OsString::from(s));
+        assert_eq!(base_dir(os("/xdg"), os("/home/me"), ".config"), Some(PathBuf::from("/xdg")));
+        assert_eq!(base_dir(os(""), os("/home/me"), ".config"), Some(PathBuf::from("/home/me/.config")));
+        assert_eq!(base_dir(None, os("/home/me"), ".config"), Some(PathBuf::from("/home/me/.config")));
+        // Neither set, or set to something relative: no file at all, rather
+        // than one in the current directory.
+        assert_eq!(base_dir(None, None, ".config"), None);
+        assert_eq!(base_dir(os(""), os(""), ".config"), None);
+        assert_eq!(base_dir(os("rel"), os("home"), ".config"), None);
+    }
+
+    #[test]
     fn explicit_path_is_used_as_is() {
-        assert_eq!(config_path(Some(Path::new("/x/c.toml"))), PathBuf::from("/x/c.toml"));
+        assert_eq!(config_path(Some(Path::new("/x/c.toml"))), Some(PathBuf::from("/x/c.toml")));
     }
 
     #[test]

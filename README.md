@@ -145,8 +145,10 @@ mode too.
 
 Optional. k9s-rs reads `--config PATH`, else
 `$XDG_CONFIG_HOME/k9s-rs/config.toml`, else `~/.config/k9s-rs/config.toml`.
-A missing file is fine. A broken file stops startup with the line that's
-wrong. An unknown key is only a warning, shown once at startup.
+A missing file is fine; with neither `HOME` nor `XDG_CONFIG_HOME` set, none is
+read (with a warning). Broken TOML stops startup with the line that's wrong,
+and a value of the wrong type with its section (`context 2: …`). An unknown
+key is only a warning, shown once at startup.
 
 ```toml
 default_namespace = "shop"     # where to start (-n / -A still win)
@@ -170,11 +172,14 @@ every `:ctx` switch, so moving from a read-only context to a writable one
 brings the write keys back, unless you started with `--readonly`. The cluster
 client gets the same read-only setting the header shows.
 
-An alias can't replace a built-in name: that alias is ignored, with a warning.
+An alias can't replace a built-in name: that alias is ignored, with a warning
+at startup. One hidden by a custom resource found later is ignored too, but
+silently.
 
 The namespaces in the hint bar, and the one you were last in, are remembered
 per context in `$XDG_STATE_HOME/k9s-rs/state.toml` (`~/.local/state/…`). The
-remembered namespace is used when neither `-n` nor the config names one.
+remembered namespace is used when neither `-n` nor the config names one. With
+neither `HOME` nor `XDG_STATE_HOME` set, nothing is remembered.
 
 ### Guardrails
 
@@ -185,7 +190,7 @@ any dialog opens:
 [[guardrail]]
 contexts = ["*prod*"]         # globs; omitted = any
 namespaces = ["*"]            # a node or other cluster-scoped object matches only "*" or omitted
-resources = ["deployments"]   # plural names
+resources = ["deployments"]   # any name of the kind (deploy, Deployment); case is ignored
 actions = ["delete", "kill"]  # delete kill edit shell scale restart cordon drain trigger rollback
 deny = true                   # or: confirm = "type-name"
 reason = "never delete in prod"
@@ -194,21 +199,30 @@ reason = "never delete in prod"
 Every matching rule applies and a deny wins: the action is refused with
 `blocked by guardrail: <reason>`, and a drain or rollback asks the cluster
 nothing. A rule for `delete` covers `kill` too (a kill is a delete with a
-grace period of 0); one for `kill` covers only kill. Deleting a namespace is
-matched by its own name, so `namespaces = ["payments"]` protects deleting
-`payments` as well as what is in it. `confirm = "type-name"` makes the dialog's button wait until the
-object's name is typed (for marked rows, their count); edit and shell, which
-otherwise don't ask, get that dialog too. Rules only add caution: with none
-matching, everything works as above, and read-only mode still refuses first.
+grace period of 0); one for `kill` covers only kill. Likewise a rule for
+`cordon` covers `drain`, which cordons first; one for `drain` covers only
+drain. A drain is checked against the node, not the pods it evicts: their
+namespaces' `delete` rules don't apply (an eviction still respects
+PodDisruptionBudgets). Deleting a namespace is matched by its own name, so
+`namespaces = ["payments"]` protects deleting `payments` as well as what is in
+it. `confirm = "type-name"` makes the dialog's button wait until the object's
+name is typed (for marked rows, their count); edit and shell, which otherwise
+don't ask, get that dialog too. Rules only add caution: with none matching,
+everything works as above, and read-only mode still refuses first.
 
 ### Skins
 
 `skin = "auto"` (the default), `"dark"`, `"light"` or `"high-contrast"`, at
 the top of the config file or in a `[[context]]` section; a context's skin
 applies whenever you switch to it. `auto` asks the terminal for its
-background color (OSC 11) once at startup, waiting at most 100 ms, and uses
-`dark` when it gets no answer (tmux, some terminals). `high-contrast` sticks
-to the 16 basic colors, with bold on the selection and errors.
+background color (OSC 11) once at startup and uses `dark` when no answer comes
+within 100 ms (tmux, some terminals). The query ends with a request every
+terminal answers, so the wait stops at that answer, after at most 1 s, and a
+slow reply (over SSH) is read rather than left on screen. When every
+configured skin is set explicitly the terminal isn't asked, and a later
+`:skin auto` means `dark`. `high-contrast` sticks to the 16 basic colors, with
+bold on the selection and errors; it is meant for dark backgrounds, and on a
+light one its grey and light hues depend on your terminal's theme.
 
 `:skin <name>` switches live, until the next `:ctx`; `:skin` alone says which
 is on.

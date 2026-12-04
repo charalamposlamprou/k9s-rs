@@ -9,7 +9,7 @@ use k9s_rs::app::{App, ServerVersion, StartView, alias_warnings};
 use k9s_rs::cli::{Args, Sub};
 use k9s_rs::cluster::Cluster;
 use k9s_rs::cluster::disconnected::Disconnected;
-use k9s_rs::cluster::kube::{ConnectOpts, KubeCluster, Startup, load_contexts, startup};
+use k9s_rs::cluster::kube::{ConnectOpts, KubeCluster, Startup, connect_opts, load_contexts, startup};
 use k9s_rs::ui::theme::{self, Palette};
 use k9s_rs::{config, logging, state, tui};
 
@@ -27,7 +27,8 @@ fn main() -> Result<()> {
     let (config, mut warnings) = match config::load(args.config.as_deref()) {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("k9s-rs: config {}: {e}", config::config_path(args.config.as_deref()).display());
+            let path = config::config_path(args.config.as_deref()).unwrap_or_default();
+            eprintln!("k9s-rs: config {}: {e}", path.display());
             std::process::exit(1);
         }
     };
@@ -38,7 +39,15 @@ fn main() -> Result<()> {
     }
     let config = Arc::new(config);
     let state_path = state::state_path();
-    let state = state::load_state(&state_path);
+    let state = match &state_path {
+        Some(path) => state::load_state(path),
+        None => {
+            let w = "neither HOME nor XDG_STATE_HOME is set: namespaces won't be remembered".to_string();
+            tracing::warn!("{w}");
+            warnings.push(w);
+            state::State::default()
+        }
+    };
 
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     let opts =
@@ -60,8 +69,7 @@ fn main() -> Result<()> {
     // read-only mode the app shows.
     let (kubeconfig, cli_readonly, cfg) = (args.kubeconfig.clone(), args.readonly, config.clone());
     let connector: tui::Connector = Arc::new(move |context| {
-        let settings = cfg.settings_for(&context, cli_readonly);
-        let opts = ConnectOpts { kubeconfig: kubeconfig.clone(), context: Some(context), readonly: settings.readonly };
+        let (opts, settings) = connect_opts(&cfg, kubeconfig.clone(), &context, cli_readonly);
         Box::pin(async move { Ok((Arc::new(KubeCluster::connect(opts).await?) as Arc<dyn Cluster>, settings)) })
     });
     let start_view = StartView {
@@ -71,8 +79,7 @@ fn main() -> Result<()> {
     };
     let (cluster, mut app): (Arc<dyn Cluster>, App) = match start {
         Startup::Connect(name) => {
-            let settings = config.settings_for(&name, args.readonly);
-            let opts = ConnectOpts { context: Some(name), readonly: settings.readonly, ..opts };
+            let (opts, settings) = connect_opts(&config, args.kubeconfig.clone(), &name, args.readonly);
             let cluster = rt.block_on(KubeCluster::connect(opts)).context("connecting")?;
             let remembered = state.contexts.get(&cluster.info().context).cloned().unwrap_or_default();
             let mut app = App::connected(cluster.info().clone(), settings, remembered, start_view);

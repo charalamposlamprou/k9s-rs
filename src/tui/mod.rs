@@ -64,7 +64,8 @@ pub type Connector =
 
 /// The remembered namespaces, and the file they're saved to.
 pub struct Memory {
-    pub path: PathBuf,
+    /// `None`: remembered for this run only.
+    pub path: Option<PathBuf>,
     pub state: State,
 }
 /// Don't hold a CRD's table back for long waiting on its columns.
@@ -149,7 +150,7 @@ async fn event_loop(
     let mut exec = Executor {
         cluster,
         connector,
-        switched: Arc::default(),
+        switch_gen: 0,
         tx: tx.clone(),
         tasks: HashMap::new(),
         version: None,
@@ -326,8 +327,8 @@ async fn crd_columns(
 struct Executor {
     cluster: Arc<dyn Cluster>,
     connector: Connector,
-    /// A cluster connected for `:ctx`, adopted when the app hears of it.
-    switched: Arc<Mutex<Option<Arc<dyn Cluster>>>>,
+    /// The number of the newest `:ctx`: only its answer is adopted.
+    switch_gen: u64,
     tx: UnboundedSender<AppEvent>,
     /// What runs for each view: a watch or a log stream.
     tasks: HashMap<ViewId, JoinHandle<()>>,
@@ -364,7 +365,8 @@ impl Saver {
         self.memory.state.contexts.insert(context, remembered);
         self.seq += 1;
         let (seq, written) = (self.seq, self.written.clone());
-        let (path, state) = (self.memory.path.clone(), self.memory.state.clone());
+        let Some(path) = self.memory.path.clone() else { return };
+        let state = self.memory.state.clone();
         self.last = Some(tokio::task::spawn_blocking(move || {
             let mut newest = written.lock().expect("not poisoned");
             if *newest > seq {
@@ -480,12 +482,13 @@ impl Executor {
     /// Updates the app and runs its effects, except the ones that take the
     /// terminal over, which are returned for the loop to run.
     fn handle(&mut self, app: &mut App, event: AppEvent) -> Vec<Effect> {
-        if matches!(event, AppEvent::ContextSwitched { .. }) {
-            self.stop_all();
-            if let Some(cluster) = self.switched.lock().expect("not poisoned").take() {
-                self.cluster = cluster;
-            }
-        }
+        let event = match event {
+            AppEvent::Connected(connected) => match self.adopt(*connected) {
+                Some(event) => event,
+                None => return Vec::new(),
+            },
+            event => event,
+        };
         if let AppEvent::CopyFallback(text) = &event {
             // On the loop thread, between frames.
             let _ = self.tx.send(AppEvent::Done(match clipboard::write_osc52(text) {
@@ -503,6 +506,26 @@ impl Executor {
             }
         }
         takeovers
+    }
+
+    /// A `:ctx` answer. One superseded by a newer `:ctx` is dropped, cluster
+    /// and all; the newest one's cluster is installed here, in the same step
+    /// as the app hears of it, so the two can't disagree.
+    fn adopt(&mut self, connected: crate::app::Connected) -> Option<AppEvent> {
+        let crate::app::Connected { generation, result, remembered } = connected;
+        if generation != self.switch_gen {
+            tracing::info!(generation, newest = self.switch_gen, "dropping a superseded context switch");
+            return None;
+        }
+        Some(match result {
+            Ok((cluster, settings)) => {
+                self.stop_all();
+                let (info, contexts) = (cluster.info().clone(), cluster.contexts());
+                self.cluster = cluster;
+                AppEvent::ContextSwitched { info, contexts, settings: Box::new(settings), remembered }
+            }
+            Err(e) => AppEvent::ContextFailed(e),
+        })
     }
 
     fn run(&mut self, effect: Effect) {
@@ -712,20 +735,13 @@ impl Executor {
             }
             Effect::SetSkin(skin) => ui::theme::set(ui::theme::Palette::for_skin(skin, self.dark_background)),
             Effect::SwitchContext(name) => {
-                let (connector, switched) = (self.connector.clone(), self.switched.clone());
+                self.switch_gen += 1;
+                let (connector, generation) = (self.connector.clone(), self.switch_gen);
                 let remembered = self.saver.remembered(&name);
                 tokio::spawn(async move {
-                    match connector(name.clone()).await {
-                        Ok((cluster, settings)) => {
-                            let (info, contexts) = (cluster.info().clone(), cluster.contexts());
-                            *switched.lock().expect("not poisoned") = Some(cluster);
-                            let settings = Box::new(settings);
-                            let _ = tx.send(AppEvent::ContextSwitched { info, contexts, settings, remembered });
-                        }
-                        Err(e) => {
-                            let _ = tx.send(AppEvent::ContextFailed(format!("{e:#}")));
-                        }
-                    }
+                    let result = connector(name).await.map_err(|e| format!("{e:#}"));
+                    let connected = crate::app::Connected { generation, result, remembered };
+                    let _ = tx.send(AppEvent::Connected(Box::new(connected)));
                 });
             }
         }
@@ -1250,11 +1266,12 @@ mod tests {
     fn executor(cluster: Arc<FakeCluster>) -> (Executor, mpsc::UnboundedReceiver<AppEvent>) {
         let (tx, rx) = mpsc::unbounded_channel();
         let connector: Connector = Arc::new(|_| Box::pin(async { Err(anyhow::anyhow!("no")) }));
-        let memory = Memory { path: std::env::temp_dir().join("k9s-rs-unused-state.toml"), state: State::default() };
+        let memory =
+            Memory { path: Some(std::env::temp_dir().join("k9s-rs-unused-state.toml")), state: State::default() };
         let exec = Executor {
             cluster,
             connector,
-            switched: Arc::default(),
+            switch_gen: 0,
             tx,
             tasks: HashMap::new(),
             version: None,
@@ -1505,7 +1522,7 @@ mod tests {
     async fn namespace_saves_reach_the_state_file_newest_last() {
         let path = temp_state("save");
         let (mut exec, _rx) = executor(Arc::new(FakeCluster::new()));
-        exec.saver = Saver::new(Memory { path: path.clone(), state: State::default() });
+        exec.saver = Saver::new(Memory { path: Some(path.clone()), state: State::default() });
         exec.run(save("kind-dev", &["shop"], "shop"));
         exec.run(save("prod", &["payments"], "payments"));
         exec.run(save("kind-dev", &["shop", "infra"], "infra"));
@@ -1527,7 +1544,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("file"), "").unwrap();
         let (mut exec, _rx) = executor(Arc::new(FakeCluster::new()));
-        exec.saver = Saver::new(Memory { path: dir.join("file").join("state.toml"), state: State::default() });
+        exec.saver = Saver::new(Memory { path: Some(dir.join("file").join("state.toml")), state: State::default() });
         exec.run(save("kind-dev", &["shop"], "shop"));
         exec.saver.flush().await;
         // Still remembered for this run.
@@ -1546,14 +1563,50 @@ mod tests {
         });
         let mut state = State::default();
         state.contexts.insert("prod".into(), Remembered { favorites: vec!["payments".into()], namespace: None });
-        exec.saver = Saver::new(Memory { path: temp_state("switch"), state });
+        exec.saver = Saver::new(Memory { path: Some(temp_state("switch")), state });
         exec.run(Effect::SwitchContext("prod".into()));
         match rx.recv().await {
-            Some(AppEvent::ContextSwitched { settings, remembered, .. }) => {
+            Some(AppEvent::Connected(c)) => {
+                let (generation, Ok((_, settings)), remembered) = (c.generation, c.result, c.remembered) else {
+                    panic!("not connected")
+                };
+                assert_eq!(generation, 1);
                 assert!(settings.readonly);
                 assert_eq!(remembered.favorites, vec!["payments".to_string()]);
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_the_newest_context_switch_is_adopted() {
+        let (mut exec, mut rx) = executor(Arc::new(FakeCluster::new()));
+        // `a` is slow: it is asked for first and answers last.
+        exec.connector = Arc::new(|context| {
+            Box::pin(async move {
+                if context == "a" {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+                let mut cluster = FakeCluster::new();
+                cluster.info.context = context.clone();
+                let settings = Settings { readonly: context == "a", ..Settings::default() };
+                Ok((Arc::new(cluster) as Arc<dyn Cluster>, settings))
+            })
+        });
+        let start = crate::app::StartView::default();
+        let mut app = App::connected(FakeCluster::info(), Settings::default(), Remembered::default(), start);
+        exec.run(Effect::SwitchContext("a".into()));
+        exec.run(Effect::SwitchContext("b".into()));
+        // Everything that comes back in the next few seconds, a's late
+        // answer included.
+        let _ = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(event) = rx.recv().await {
+                exec.handle(&mut app, event);
+            }
+        })
+        .await;
+        assert_eq!(app.info.context, "b");
+        assert!(!app.settings.readonly);
+        assert_eq!(exec.cluster.info().context, "b");
     }
 }

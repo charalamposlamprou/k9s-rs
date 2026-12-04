@@ -684,7 +684,7 @@ fn help_describes_the_command_arguments_and_the_dash_key() {
     let app = app("default", false);
     let help = help_for(&app);
     let colon = help.iter().find(|(k, _)| *k == ":").expect(":").1;
-    for word in ["/filter", "label selector", "ns", "all"] {
+    for word in ["/filter", "label selector", "ns", "all", ":ctx", ":skin"] {
         assert!(colon.contains(word), "{word}: {colon}");
     }
     assert_eq!(help.iter().find(|(k, _)| *k == "-").expect("-").1, "the view you were on before");

@@ -10,10 +10,17 @@ use crossterm::terminal;
 /// so its reply means no OSC 11 answer is coming and we needn't wait.
 const QUERY: &[u8] = b"\x1b]11;?\x07\x1b[c";
 
+/// The longest we wait for the DA1 reply: only a terminal that answers
+/// nothing at all waits this long.
+const CAP: Duration = Duration::from_secs(1);
+
 /// Whether the terminal's background is dark; `None` when it can't be asked
-/// or doesn't answer within `timeout`.
-pub fn detect(timeout: Duration) -> Option<bool> {
-    if std::env::var("TERM").is_ok_and(|t| t == "dumb") {
+/// or its OSC 11 answer doesn't come within `budget`. Either way, the
+/// replies are read up to the DA1 one (at most [`CAP`]) in raw mode, so a
+/// slow one (over SSH) is neither echoed nor left for the key reader.
+pub fn detect(budget: Duration) -> Option<bool> {
+    // The Linux console doesn't parse OSC and may print part of the query.
+    if std::env::var("TERM").is_ok_and(|t| t == "dumb" || t == "linux") {
         return None;
     }
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
@@ -24,52 +31,92 @@ pub fn detect(timeout: Duration) -> Option<bool> {
         // Raw, so the reply isn't echoed and arrives without a newline.
         terminal::enable_raw_mode().ok()?;
     }
-    let reply = ask(timeout);
+    let dark = ask(budget);
     if !was_raw {
         let _ = terminal::disable_raw_mode();
     }
-    let dark = parse_osc11(&reply?);
     tracing::info!(?dark, "terminal background");
     dark
 }
 
-fn ask(timeout: Duration) -> Option<Vec<u8>> {
+fn ask(budget: Duration) -> Option<bool> {
     let mut out = io::stdout();
     out.write_all(QUERY).ok()?;
     out.flush().ok()?;
-    let deadline = Instant::now() + timeout;
-    let mut reply = Vec::new();
-    loop {
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() || !read_some(&mut reply, left.as_millis().max(1) as i32) {
-            break;
-        }
-        if has_da1(&reply) {
+    let start = Instant::now();
+    let mut reply = Reply::default();
+    // Keys typed meanwhile are read and dropped with the replies: they
+    // can't be told apart, and startup is short.
+    while let Some(chunk) = read_some(start + CAP) {
+        if reply.feed(&chunk, start.elapsed() <= budget) {
             break;
         }
     }
-    // Whatever is already in flight (a reply that just missed the deadline)
-    // goes too, so the key reader never sees it.
-    while read_some(&mut reply, 0) {}
-    Some(reply)
+    reply.dark
 }
 
-/// Appends what stdin has within `wait_ms`; false if nothing came.
-fn read_some(buf: &mut Vec<u8>, wait_ms: i32) -> bool {
-    let mut fds = libc::pollfd { fd: libc::STDIN_FILENO, events: libc::POLLIN, revents: 0 };
-    // SAFETY: one valid pollfd, for the length given.
-    if unsafe { libc::poll(&mut fds, 1, wait_ms) } <= 0 {
-        return false;
+/// What the replies read so far say.
+#[derive(Debug, PartialEq, Eq)]
+struct ScanState {
+    /// From a complete OSC 11 reply.
+    dark: Option<bool>,
+    /// The DA1 reply is in: nothing more is coming.
+    da1: bool,
+}
+
+fn scan(buf: &[u8]) -> ScanState {
+    ScanState { dark: parse_osc11(buf), da1: has_da1(buf) }
+}
+
+/// The replies as they come in.
+#[derive(Default)]
+struct Reply {
+    buf: Vec<u8>,
+    /// Set only by an OSC 11 reply complete within the budget.
+    dark: Option<bool>,
+}
+
+impl Reply {
+    /// Adds a chunk read `in_time` (within the OSC 11 budget, or not);
+    /// true once the DA1 reply is in, when reading stops.
+    fn feed(&mut self, chunk: &[u8], in_time: bool) -> bool {
+        self.buf.extend_from_slice(chunk);
+        let state = scan(&self.buf);
+        if in_time && self.dark.is_none() {
+            self.dark = state.dark;
+        }
+        state.da1
     }
-    let mut chunk = [0u8; 256];
-    // SAFETY: reads at most `chunk.len()` bytes into `chunk`; poll said
-    // stdin is readable, so this doesn't block.
-    let n = unsafe { libc::read(libc::STDIN_FILENO, chunk.as_mut_ptr().cast(), chunk.len()) };
-    if n <= 0 {
-        return false;
+}
+
+/// What stdin has before `deadline`; `None` if nothing came. A signal (a
+/// resize) doesn't end the wait early.
+fn read_some(deadline: Instant) -> Option<Vec<u8>> {
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let mut fds = libc::pollfd { fd: libc::STDIN_FILENO, events: libc::POLLIN, revents: 0 };
+        // Round up, so a sub-millisecond rest still waits.
+        let wait_ms = left.as_micros().div_ceil(1000).min(i32::MAX as u128) as i32;
+        // SAFETY: one valid pollfd, for the length given.
+        let ready = unsafe { libc::poll(&mut fds, 1, wait_ms) };
+        if ready < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        if ready <= 0 {
+            return None;
+        }
+        let mut chunk = [0u8; 256];
+        // SAFETY: reads at most `chunk.len()` bytes into `chunk`; poll said
+        // stdin is readable, so this doesn't block.
+        let n = unsafe { libc::read(libc::STDIN_FILENO, chunk.as_mut_ptr().cast(), chunk.len()) };
+        if n < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        if n <= 0 {
+            return None;
+        }
+        return Some(chunk[..n as usize].to_vec());
     }
-    buf.extend_from_slice(&chunk[..n as usize]);
-    true
 }
 
 /// A DA1 reply: `ESC [ ? <digits and ;> c`.
@@ -151,6 +198,61 @@ mod tests {
         ] {
             assert_eq!(parse_osc11(bad), None, "{bad:?}");
         }
+    }
+
+    /// Feeds `chunks`, each marked with whether it came within the OSC 11
+    /// budget; what was decided, and how many chunks were read.
+    fn feed(chunks: &[(&[u8], bool)]) -> (Option<bool>, bool, usize) {
+        let mut reply = Reply::default();
+        for (i, (chunk, in_time)) in chunks.iter().enumerate() {
+            if reply.feed(chunk, *in_time) {
+                return (reply.dark, true, i + 1);
+            }
+        }
+        (reply.dark, false, chunks.len())
+    }
+
+    #[test]
+    fn scan_finds_each_reply() {
+        let both = b"\x1b]11;rgb:ffff/ffff/ffff\x07\x1b[?62;22c";
+        assert_eq!(scan(both), ScanState { dark: Some(false), da1: true });
+        assert_eq!(scan(b"\x1b[?62;22c"), ScanState { dark: None, da1: true });
+        assert_eq!(scan(b"\x1b]11;rgb:0/0/0\x07"), ScanState { dark: Some(true), da1: false });
+        assert_eq!(scan(b""), ScanState { dark: None, da1: false });
+    }
+
+    #[test]
+    fn osc11_then_da1_ends_at_da1() {
+        let (dark, done, read) = feed(&[(b"\x1b]11;rgb:0/0/0\x07\x1b[?62;22c", true), (b"never read", true)]);
+        assert_eq!((dark, done, read), (Some(true), true, 1));
+    }
+
+    #[test]
+    fn da1_alone_ends_at_once() {
+        assert_eq!(feed(&[(b"\x1b[?62;22c", true), (b"x", true)]), (None, true, 1));
+    }
+
+    #[test]
+    fn replies_split_across_chunks() {
+        let chunks: &[(&[u8], bool)] =
+            &[(b"\x1b]11;rgb:ff", true), (b"ff/ffff/ffff\x1b", true), (b"\\\x1b[?6", true), (b"2;22c", true)];
+        assert_eq!(feed(chunks), (Some(false), true, 4));
+    }
+
+    #[test]
+    fn a_late_osc11_is_drained_but_not_used() {
+        // Past the budget: the reply is read (so nothing reaches the shell
+        // or the key reader), but doesn't count, and the wait goes on to DA1.
+        let chunks: &[(&[u8], bool)] = &[(b"\x1b]11;rgb:ffff/ffff/ffff\x07", false), (b"\x1b[?62;22c", false)];
+        assert_eq!(feed(chunks), (None, true, 2));
+        // In time, then DA1 late: still used.
+        let chunks: &[(&[u8], bool)] = &[(b"\x1b]11;rgb:ffff/ffff/ffff\x07", true), (b"\x1b[?62;22c", false)];
+        assert_eq!(feed(chunks), (Some(false), true, 2));
+    }
+
+    #[test]
+    fn no_da1_keeps_waiting() {
+        assert_eq!(feed(&[(b"\x1b]11;rgb:0/0/0\x07", true), (b"j", true)]), (Some(true), false, 2));
     }
 
     #[test]

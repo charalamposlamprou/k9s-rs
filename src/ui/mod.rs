@@ -335,7 +335,7 @@ fn hints_for(app: &App) -> Vec<Hint> {
 /// Every key of the view on top, for `?`.
 pub fn help_for(app: &App) -> Vec<(&'static str, &'static str)> {
     let mut keys = vec![
-        (":", "command: a resource with arguments (:po shop /web app=web: ns, /filter, label selector; all), :ctx, :q"),
+        (":", "command: a resource (:po shop /web app=web: ns, /filter, label selector; all), :ctx, :skin, :q"),
         ("/", "filter (search in YAML/describe); !x inverts"),
         ("/-l sel", "filter by label selector, applied on enter (/-l app=web,tier!=db)"),
         ("/-f text", "fuzzy filter on names: the letters in order (/-f wb1 finds web-1)"),

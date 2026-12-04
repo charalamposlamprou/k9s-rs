@@ -2829,6 +2829,32 @@ fn a_denied_drain_or_rollback_plans_nothing() {
 }
 
 #[test]
+fn a_cordon_rule_blocks_drain_too() {
+    let mut app = nodes_app("Ready");
+    app.info.context = "prod".into();
+    app.settings.guardrails = guarded("prod", GuardRule::Deny, |g| {
+        g.resources = vec!["Node".into()];
+        g.actions = vec![GuardAction::Cordon];
+    })
+    .settings
+    .guardrails;
+    assert!(type_str(&mut app, "r").is_empty());
+    assert!(app.overlay.is_none());
+    assert_eq!(app.flash.take().unwrap().text, "blocked by guardrail: never delete in prod");
+    // A plan already on its way is checked again.
+    app.update(AppEvent::DrainPlanned { context: "prod".into(), node: "n1".into(), plan: Ok(DrainPlan::default()) });
+    assert!(app.overlay.is_none());
+}
+
+#[test]
+fn a_short_name_in_resources_guards_its_kind() {
+    let mut app = guarded("prod", GuardRule::Deny, |g| g.resources = vec!["po".into()]);
+    set_rows(&mut app, vec![row_with("web-1", "shop", |_| {})]);
+    assert!(app.update(ctrl('d')).is_empty());
+    assert_eq!(app.flash.take().unwrap().text, "blocked by guardrail: never delete in prod");
+}
+
+#[test]
 fn a_cluster_scoped_node_needs_a_rule_for_any_namespace() {
     let mut app = nodes_app("Ready");
     app.info.context = "prod".into();

@@ -34,6 +34,19 @@ pub struct ConnectOpts {
     pub readonly: bool,
 }
 
+/// How to connect to `context`, and the config's settings for it. One place
+/// for the startup connect and `:ctx`: the cluster refuses changes exactly
+/// when the app shows read-only (`--readonly`, else the config).
+pub fn connect_opts(
+    config: &crate::config::Config,
+    kubeconfig: Option<PathBuf>,
+    context: &str,
+    cli_readonly: bool,
+) -> (ConnectOpts, crate::config::Settings) {
+    let settings = config.settings_for(context, cli_readonly);
+    (ConnectOpts { kubeconfig, context: Some(context.to_owned()), readonly: settings.readonly }, settings)
+}
+
 pub struct KubeCluster {
     info: ClusterInfo,
     contexts: Vec<ClusterInfo>,
@@ -798,5 +811,21 @@ users:
         assert!(matches!(c.cordon("n1", true).await, Err(ClusterError::ReadOnly)));
         assert!(matches!(c.evict("shop", "x").await, Err(ClusterError::ReadOnly)));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_cluster_is_read_only_exactly_when_the_settings_say_so() {
+        let (config, _) = crate::config::parse(
+            "[[context]]\nmatch = \"*prod*\"\nreadonly = true\n[[context]]\nmatch = \"dev\"\nreadonly = false\n",
+        )
+        .unwrap();
+        for (context, cli, readonly) in
+            [("eu-prod", false, true), ("dev", false, false), ("dev", true, true), ("other", false, false)]
+        {
+            let (opts, settings) = connect_opts(&config, Some("/k".into()), context, cli);
+            assert_eq!((opts.readonly, settings.readonly), (readonly, readonly), "{context} --readonly={cli}");
+            assert_eq!(opts.context.as_deref(), Some(context));
+            assert_eq!(opts.kubeconfig, Some(PathBuf::from("/k")));
+        }
     }
 }

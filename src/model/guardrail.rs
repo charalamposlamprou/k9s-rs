@@ -14,16 +14,23 @@ pub enum Verdict {
 
 /// Every rule that matches applies, and a deny beats a type-name. A
 /// cluster-scoped object (`namespace` is `None`) is only matched by a rule
-/// for any namespace: no `namespaces`, or `"*"` among them. A rule for
-/// delete covers kill too: it is a delete with a grace period of 0.
+/// for any namespace: no `namespaces`, or `"*"` among them. `resource` is
+/// every name of the object's kind (plural, singular, kind, short names): a
+/// rule's `resources` match any of them, ignoring case, so `deploy` and
+/// `Deployment` mean deployments. A rule for delete covers kill too (a
+/// delete with a grace period of 0), and one for cordon covers drain (which
+/// cordons first).
 pub fn evaluate(
     rules: &[Guardrail],
     context: &str,
     namespace: Option<&str>,
-    resource: &str,
+    resource: &[&str],
     action: GuardAction,
 ) -> Verdict {
     let any = |globs: &[String], text: &str| globs.is_empty() || globs.iter().any(|g| glob(g, text));
+    let names: Vec<String> = resource.iter().map(|n| n.to_lowercase()).collect();
+    let any_name =
+        |globs: &[String]| globs.is_empty() || globs.iter().any(|g| names.iter().any(|n| glob(&g.to_lowercase(), n)));
     let mut verdict = Verdict::Allow;
     for r in rules {
         let in_namespace = match namespace {
@@ -32,10 +39,11 @@ pub fn evaluate(
         };
         if !(any(&r.contexts, context)
             && in_namespace
-            && any(&r.resources, resource)
+            && any_name(&r.resources)
             && (r.actions.is_empty()
                 || r.actions.contains(&action)
-                || (action == GuardAction::Kill && r.actions.contains(&GuardAction::Delete))))
+                || (action == GuardAction::Kill && r.actions.contains(&GuardAction::Delete))
+                || (action == GuardAction::Drain && r.actions.contains(&GuardAction::Cordon))))
         {
             continue;
         }
@@ -71,7 +79,14 @@ mod tests {
     }
 
     fn eval(rules: &[Guardrail], ctx: &str, ns: Option<&str>, res: &str, action: GuardAction) -> Verdict {
-        evaluate(rules, ctx, ns, res, action)
+        evaluate(rules, ctx, ns, &[res], action)
+    }
+
+    /// Every name the built-in registry has for `plural`.
+    fn names_of(plural: &str) -> Vec<String> {
+        let registry = crate::model::registry::Registry::builtin();
+        let kind = registry.kinds().iter().find(|k| k.plural == plural).unwrap();
+        kind.names().into_iter().map(str::to_owned).collect()
     }
 
     #[test]
@@ -107,6 +122,26 @@ mod tests {
         assert_eq!(eval(&rules, "dev", Some("shop"), "deployments", GuardAction::Scale), deny());
         assert_eq!(eval(&rules, "dev", Some("shop"), "statefulsets", GuardAction::Scale), deny());
         assert_eq!(eval(&rules, "dev", Some("shop"), "replicasets", GuardAction::Scale), Verdict::Allow);
+    }
+
+    #[test]
+    fn resources_match_any_name_of_the_kind_in_any_case() {
+        let names = names_of("deployments");
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        for written in ["deploy", "Deployments", "deployment", "Deployment", "DEPLOY*"] {
+            let rules = [Guardrail { resources: strings(&[written]), ..rule(GuardRule::Deny) }];
+            assert_eq!(evaluate(&rules, "dev", Some("shop"), &names, GuardAction::Delete), deny(), "{written}");
+        }
+        let pods = [Guardrail { resources: strings(&["pods"]), ..rule(GuardRule::Deny) }];
+        assert_eq!(evaluate(&pods, "dev", Some("shop"), &names, GuardAction::Delete), Verdict::Allow);
+    }
+
+    #[test]
+    fn a_cordon_rule_covers_drain_but_not_the_other_way_round() {
+        let cordon = [Guardrail { actions: vec![GuardAction::Cordon], ..rule(GuardRule::Deny) }];
+        assert_eq!(eval(&cordon, "dev", None, "nodes", GuardAction::Drain), deny());
+        let drain = [Guardrail { actions: vec![GuardAction::Drain], ..rule(GuardRule::Deny) }];
+        assert_eq!(eval(&drain, "dev", None, "nodes", GuardAction::Cordon), Verdict::Allow);
     }
 
     #[test]

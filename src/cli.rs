@@ -33,7 +33,7 @@ pub struct Args {
     #[arg(long, global = true)]
     pub readonly: bool,
 
-    /// Config file (default: $XDG_CONFIG_HOME/k9s-rs/config.toml)
+    /// Config file (default: $XDG_CONFIG_HOME/k9s-rs/config.toml, else ~/.config/k9s-rs/config.toml)
     #[arg(long, value_name = "PATH", global = true)]
     pub config: Option<PathBuf>,
 
