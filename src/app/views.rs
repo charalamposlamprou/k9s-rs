@@ -53,6 +53,9 @@ pub struct TableView {
     pub pod_counts: Option<PodCounts>,
     pub model: TableModel,
     pub health: WatchHealth,
+    /// When its watch started reconnecting, by the event clock (`None`
+    /// while live, or before the clock's first reading).
+    pub reconnecting_since: Option<std::time::Instant>,
     /// When it was opened, by the event clock (`None` before its first
     /// reading), for how long it has been loading.
     pub opened: Option<std::time::Instant>,

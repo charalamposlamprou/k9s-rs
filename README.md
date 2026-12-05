@@ -144,8 +144,8 @@ listed, and `?` if you may not list pods (the nodes still show). `enter` on a
 node lists those same pods, across namespaces, so its count matches PODS.
 
 When the API server stops answering, the table keeps its last rows, dimmed,
-and the title shows `⟳ reconnecting <age>`; the header says `unreachable` once
-every watch has failed to reach the server. A refusal (a forbidden namespace)
+and the title shows `⟳ reconnecting <age>`, as does the header; the header says
+`✗ unreachable` once every watch has failed to reach the server. A refusal (a forbidden namespace)
 isn't called unreachable: the title says `[no access]`, the server's reason
 shows in full, wrapped, and the row keys do nothing there (the hint bar
 drops them). Watches retry with a growing
@@ -192,7 +192,7 @@ match = "*prod*"               # for each key, the first section that sets it wi
 readonly = true
 skin = "light"
 default_namespace = "payments"
-badge = "prod"                 # shown as [PROD] in the header, before READONLY
+badge = "prod"                 # the TAG on the header's context pill: PROD
 badge_color = "red"            # red (the default) | amber | green | blue
 alias = "payments-eu"          # a short name for a long context name
 ```
@@ -205,11 +205,16 @@ turns the badge off, and with it the guess of the environment (`PROD` and
 `badge` also stops a later matching section from setting one.
 
 A context's badge is uppercased and cut to 12 characters, so you can tell
-at a glance which cluster you are in. On a narrow header the user, cluster
-and server version give way first, then a long context name loses its start
-(`ctx …:cluster/prod-eu`, the end tells clusters apart), then k9s-rs's own
-version and name go; the namespace always shows. The terminal's title says the same:
-`k9s-rs: <context>/<namespace>` (`all` for all namespaces); the old title is
+at a glance which cluster you are in. The header has two zones: on the left,
+the context pill (` PROD payments-eu `, on the environment's colour) and the
+namespace pill; on the right, the connection (`● live`, `⟳ reconnecting 12s`
+or `✗ unreachable`), `READONLY`, `pf <n>`, then the user and cluster when
+they differ from the context, and `k8s 1.31`. On a narrow header the k8s
+version, cluster and user give way first, then `pf` and the connection
+shorten, the alias loses its start (`…ments-eu`), and `STAGING` becomes `STG`;
+the pills, `READONLY` and the connection symbol always show. k9s-rs's own
+version is in the `?` help title. The terminal's title says the same:
+`k9s-rs: <alias>/<namespace>` (`all` for all namespaces); the old title is
 restored on exit, and while a shell or an editor has the terminal (the title
 it sets there doesn't outlive it).
 

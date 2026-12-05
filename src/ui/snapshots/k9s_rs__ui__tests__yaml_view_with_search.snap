@@ -2,7 +2,7 @@
 source: src/ui/tests.rs
 expression: render(&mut app)
 ---
-" k9s-rs  ctx kind-dev │ cluster kind-dev │ user kind-dev │ k8s … │ ns shop                   vX.Y.Z "
+" dev   shop                                                                             ○ connecting"
 "╭ yaml shop/web-1 </node> 1/1 ─────────────────────────────────────────────────────────────────────╮"
 "│metadata:                                                                                         │"
 "│  name: web-1                                                                                     │"

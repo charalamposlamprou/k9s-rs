@@ -2,7 +2,7 @@
 source: src/ui/tests.rs
 expression: out
 ---
-" k9s-rs  ctx kind-dev │ cluster kind-dev │ k8s … │ ns shop               vX.Y.Z "
+" dev   shop                                                         ○ connecting"
 "╭ pods(shop)[3] › ─────────────────────────────────────────────────────────────╮"
 "│NAME↑                     READY    STATUS       RESTARTS  IP           AGE    │"
 "▌api-5d8f7b9c4-p8m2n       1/1      Running             0  10.0.1.21    60m    │"

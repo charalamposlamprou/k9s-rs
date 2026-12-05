@@ -133,9 +133,9 @@ fn help_box(frame: &mut Frame, sections: &[Section], help: &HelpState, scroll: &
 
     let block = boxed(
         if total + 2 > area.height as usize {
-            "keys (/ search, ] [ sections, j k scroll, esc to close)"
+            concat!("keys · k9s-rs ", env!("CARGO_PKG_VERSION"), " (/ search, ] [ sections, j k scroll, esc to close)")
         } else {
-            "keys (/ search, ] [ sections, esc to close)"
+            concat!("keys · k9s-rs ", env!("CARGO_PKG_VERSION"), " (/ search, ] [ sections, esc to close)")
         },
         false,
     );

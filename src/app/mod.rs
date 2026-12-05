@@ -665,7 +665,8 @@ impl App {
         if self.server_version == ServerVersion::NoContext {
             return "k9s-rs".into();
         }
-        format!("k9s-rs: {}/{}", self.info.context, self.namespace.as_deref().unwrap_or("all"))
+        let alias = crate::model::identity::pill(&self.info.context, &self.settings).alias;
+        format!("k9s-rs: {alias}/{}", self.namespace.as_deref().unwrap_or("all"))
     }
 
     /// What kind of view is on top, as a small key that compares without
@@ -853,7 +854,14 @@ impl App {
                 }
             }
             AppEvent::WatchHealth { view, health } => {
+                let clock = self.clock;
                 if let Some(t) = self.table_by_id(view) {
+                    // A retry keeps the time the trouble started.
+                    t.reconnecting_since = match (&health, &t.health) {
+                        (WatchHealth::Reconnecting { .. }, WatchHealth::Reconnecting { .. }) => t.reconnecting_since,
+                        (WatchHealth::Reconnecting { .. }, _) => clock,
+                        _ => None,
+                    };
                     t.health = health;
                     self.dirty = true;
                 }
@@ -1063,6 +1071,9 @@ impl App {
         for v in &mut self.views {
             if let View::Table(t) = v {
                 t.opened.get_or_insert(clock);
+                if matches!(t.health, WatchHealth::Reconnecting { .. }) {
+                    t.reconnecting_since.get_or_insert(clock);
+                }
             }
         }
         clock
@@ -2035,6 +2046,7 @@ impl App {
             pod_counts: None,
             model,
             health: WatchHealth::Live,
+            reconnecting_since: None,
             opened: self.clock,
             col_offset: 0,
             hidden_cols: (false, false),
@@ -2388,6 +2400,7 @@ impl App {
             pod_counts: counts_pods.then_some(PodCounts::Loading),
             model: TableModel::new(columns),
             health: WatchHealth::Live,
+            reconnecting_since: None,
             opened: self.clock,
             col_offset: 0,
             hidden_cols: (false, false),
@@ -2662,6 +2675,7 @@ impl App {
             pod_counts: None,
             model,
             health: WatchHealth::Live,
+            reconnecting_since: None,
             opened: self.clock,
             col_offset: 0,
             hidden_cols: (false, false),

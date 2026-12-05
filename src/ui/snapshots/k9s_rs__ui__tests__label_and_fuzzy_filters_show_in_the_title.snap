@@ -2,7 +2,7 @@
 source: src/ui/tests.rs
 expression: screen
 ---
-" k9s-rs  ctx kind-dev │ cluster kind-dev │ user kind-dev │ k8s … │ ns shop                   vX.Y.Z "
+" dev   shop                                                                             ○ connecting"
 "╭ pods(shop)[1/2] <-l app=web> </-f w2> ───────────────────────────────────────────────────────────╮"
 "│NAME↑    READY    STATUS       RESTARTS  IP          NODE      AGE                                │"
 "▌web-2    1/1      Running             1  10.0.0.1    node-a    45s                                │"

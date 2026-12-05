@@ -2,7 +2,7 @@
 source: src/ui/tests.rs
 expression: render(&mut app)
 ---
-" k9s-rs  ctx kind-dev │ cluster kind-dev │ user kind-dev │ k8s … │ ns all                    vX.Y.Z "
+" dev   all                                                                              ○ connecting"
 "╭ pods(all)[2] ────────────────────────────────────────────────────────────────────────────────────╮"
 "│NAMESPACE      NAME↑          READY    STATUS       RESTARTS  IP          NODE      AGE           │"
 "▌kube-system    coredns-abc    1/1      Running             1  10.0.0.1    node-a    24h           │"

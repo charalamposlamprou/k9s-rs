@@ -1,8 +1,8 @@
 ---
 source: src/ui/tests.rs
-expression: "screen.replace(concat!(\"v\", env!(\"CARGO_PKG_VERSION\")), \"vX.Y.Z\")"
+expression: screen
 ---
-" k9s-rs  ctx kind-dev │ cluster kind-dev │ k8s … │ ns kube-system        vX.Y.Z "
+" dev   kube-system                                                  ○ connecting"
 "╭ pods(kube-system)[no access] ────────────────────────────────────────────────╮"
 "│NAME↑   READY    STATUS      RESTARTS  IP    NODE    AGE                      │"
 "│no access: list pods in kube-system                                           │"

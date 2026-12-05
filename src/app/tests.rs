@@ -3283,15 +3283,22 @@ fn flashes_have_levels() {
 fn the_title_is_set_at_start_on_ctx_and_on_namespace_change() {
     let mut app = App::new(FakeCluster::info(), "shop".into(), false);
     let effects = app.start();
-    let ctx = FakeCluster::info().context;
-    assert_eq!(titles(&effects), vec![format!("k9s-rs: {ctx}/shop")]);
+    // The alias: `kind-dev` is shown as `dev`.
+    assert_eq!(titles(&effects), vec!["k9s-rs: dev/shop"]);
     // Nothing changed, nothing sent.
     assert!(titles(&type_str(&mut app, "j")).is_empty());
     // All namespaces.
-    assert_eq!(titles(&type_str(&mut app, "0")), vec![format!("k9s-rs: {ctx}/all")]);
-    assert_eq!(titles(&type_str(&mut app, ":po kube-system\n")), vec![format!("k9s-rs: {ctx}/kube-system")]);
+    assert_eq!(titles(&type_str(&mut app, "0")), vec!["k9s-rs: dev/all"]);
+    assert_eq!(titles(&type_str(&mut app, ":po kube-system\n")), vec!["k9s-rs: dev/kube-system"]);
     let effects = app.update(switched("prod", Settings::default(), Remembered::default()));
     assert_eq!(titles(&effects), vec!["k9s-rs: prod/kubens"]);
+    // A long name is shortened; a configured alias wins.
+    let arn = "arn:aws:eks:eu-west-1:123456789012:cluster/prod-eu";
+    let effects = app.update(switched(arn, Settings::default(), Remembered::default()));
+    assert_eq!(titles(&effects), vec!["k9s-rs: prod-eu/kubens"]);
+    let s = Settings { alias: Some("payments".into()), ..Settings::default() };
+    let effects = app.update(switched(arn, s, Remembered::default()));
+    assert_eq!(titles(&effects), vec!["k9s-rs: payments/kubens"]);
 }
 
 #[test]
