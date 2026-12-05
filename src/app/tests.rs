@@ -2309,6 +2309,7 @@ fn forwards_events_replace_the_list() {
     let info = ForwardInfo {
         id: 1,
         target: "pod shop/web-1".into(),
+        kind: crate::model::ports::ForwardTarget::Pod { namespace: "shop".into(), name: "web-1".into() },
         local: 8080,
         remote: 80,
         connections: 0,
@@ -2378,7 +2379,15 @@ fn clear_input(app: &mut App) {
 }
 
 fn start(ns: &str, pod: &str, remote: u16, local: u16, label: &str) -> Effect {
-    Effect::StartForward { namespace: ns.into(), pod: pod.into(), remote, local, target_label: label.into() }
+    use crate::model::ports::ForwardTarget;
+    let kind = match label.strip_prefix("svc ") {
+        Some(svc) => {
+            let name = svc.split(" → ").next().unwrap().split_once('/').unwrap().1;
+            ForwardTarget::Service { namespace: ns.into(), name: name.into() }
+        }
+        None => ForwardTarget::Pod { namespace: ns.into(), name: pod.into() },
+    };
+    Effect::StartForward { namespace: ns.into(), pod: pod.into(), remote, local, target_label: label.into(), kind }
 }
 
 fn assert_start(effects: &[Effect], want: Effect) {
@@ -2390,6 +2399,7 @@ fn forward_info(id: u64, local: u16, connections: u64) -> ForwardInfo {
     ForwardInfo {
         id,
         target: format!("pod shop/web-{id}"),
+        kind: crate::model::ports::ForwardTarget::Pod { namespace: "shop".into(), name: format!("web-{id}") },
         local,
         remote: 80,
         connections,
@@ -2544,6 +2554,65 @@ fn a_taken_local_port_reopens_the_input_with_the_error() {
     app.update(AppEvent::Forwards(vec![ok]));
     app.update(AppEvent::ForwardFailed("127.0.0.1:1: denied".into()));
     assert!(app.overlay.is_none());
+}
+
+#[test]
+fn a_started_forward_is_confirmed_once() {
+    let mut app = forward_app("po", "web-abc", false);
+    app.update(forward_planned(object("po", "shop", "web-abc"), vec![port_choice("web/http/TCP", 80, None)]));
+    clear_input(&mut app);
+    type_str(&mut app, "9998\n");
+    assert!(app.flash.is_none(), "nothing before it is bound");
+    let mut ok = forward_info(7, 9998, 0);
+    ok.target = "pod shop/web-abc".into();
+    app.update(AppEvent::Forwards(vec![ok.clone()]));
+    let flash = app.flash.take().expect("confirmed");
+    assert_eq!(flash.level, FlashLevel::Info);
+    assert_eq!(flash.text, "forwarding 127.0.0.1:9998 → pod shop/web-abc:80 · :pf to manage");
+    // Later updates (a connection opening) say nothing more.
+    ok.connections = 1;
+    app.update(AppEvent::Forwards(vec![ok.clone()]));
+    app.update(AppEvent::Forwards(vec![ok, forward_info(8, 7000, 0)]));
+    assert!(app.flash.is_none(), "{:?}", app.flash);
+}
+
+#[test]
+fn a_bind_failure_is_not_confirmed() {
+    let mut app = forward_app("po", "web-abc", false);
+    app.update(forward_planned(object("po", "shop", "web-abc"), vec![port_choice("web/http/TCP", 80, None)]));
+    app.update(key(KeyCode::Enter));
+    app.update(AppEvent::ForwardFailed("127.0.0.1:8080: address already in use".into()));
+    assert!(app.flash.take().unwrap().is_error());
+    // Another forward's update is not this one starting.
+    app.update(AppEvent::Forwards(vec![forward_info(1, 9000, 0)]));
+    assert!(app.flash.is_none(), "{:?}", app.flash);
+}
+
+#[test]
+fn a_forward_that_starts_failing_is_flashed_once() {
+    use crate::model::ports::ForwardState;
+    let mut app = forward_app("po", "web-abc", false);
+    let mut f = forward_info(1, 8080, 0);
+    app.update(AppEvent::Forwards(vec![f.clone(), forward_info(2, 9090, 0)]));
+    assert!(app.flash.is_none());
+    f.state = ForwardState::Error("pod web-1 not found".into());
+    app.update(AppEvent::Forwards(vec![f.clone(), forward_info(2, 9090, 0)]));
+    let flash = app.flash.take().expect("flashed");
+    assert_eq!(flash.level, FlashLevel::Warn);
+    assert_eq!(flash.text, "forward :8080 → pod shop/web-1: pod web-1 not found");
+    // Still failing: said already.
+    f.connections = 1;
+    app.update(AppEvent::Forwards(vec![f.clone(), forward_info(2, 9090, 0)]));
+    f.state = ForwardState::Error("connection refused".into());
+    app.update(AppEvent::Forwards(vec![f.clone(), forward_info(2, 9090, 0)]));
+    assert!(app.flash.is_none(), "{:?}", app.flash);
+    // Recovering says nothing; failing again is said again.
+    f.state = ForwardState::Listening;
+    app.update(AppEvent::Forwards(vec![f.clone()]));
+    assert!(app.flash.is_none(), "{:?}", app.flash);
+    f.state = ForwardState::Error("connection refused".into());
+    app.update(AppEvent::Forwards(vec![f]));
+    assert!(app.flash.take().is_some_and(|fl| fl.text.ends_with("connection refused")));
 }
 
 #[test]

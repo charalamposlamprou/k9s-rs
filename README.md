@@ -105,7 +105,7 @@ Logs never go to the terminal.
 | `c` | copy the selected name to the clipboard (`pbcopy`, `wl-copy`, `xclip` or `xsel`; else the terminal's OSC 52, and the name is in the message either way) |
 | `F` (shift) | in YAML, describe, logs, explain and events: fullscreen, the view alone with no header, breadcrumb or hint bar; `esc` or `F` again restores it. In other tables: port-forward the selected pod or service: pick one of its TCP ports (skipped when there is one; a pod declaring none asks for the port), then the local port (pre-filled with the same number, or the number + 8000 below 1024). A service forwards to a ready pod behind it |
 | `:config` | the settings in effect for the current context and where each comes from (`--readonly`, a `[[context]]` section by number and match, the top level of the file, a guess from the context name, or the default), the config file's path (or `not created yet`), and the aliases and guardrails. A document view: `/` searches, `w` wraps, `F` is fullscreen; `e` edits the file (see [Config file](#config-file)) |
-| `:pf` | the port-forwards: target, local address, remote port, open connections, state (`listening` or `error: …`). `ctrl-d` stops the selected one (no confirmation: nothing in the cluster changes); `esc` goes back |
+| `:pf` | the port-forwards: target, local address, remote port, open connections, state (`listening` or `error: …`). Outside it, the header counts them (`⇄ 2`) and pod and service rows with one are marked ` ⇄` (` ⇄!` when it fails). `ctrl-d` stops the selected one (no confirmation: nothing in the cluster changes); `esc` goes back |
 | `ctrl-z` | faults only: hide rows that are not warning or failing; again to show all. Combines with `/` |
 | `space` / `ctrl-space` / `ctrl-\` | mark the row and move down / mark a range from the last mark to the cursor / clear all marks. Marks follow the rows across sorting, filtering and updates; only marked rows that are shown count |
 | `ctrl-d` | delete the marked rows, or the selected one (asks first, naming the count and the first five; the dialog starts on Cancel) |
@@ -162,11 +162,14 @@ describe shows sizes, and `x` decodes only after a confirmation. Tables stay fas
 `$XDG_CACHE_HOME/k9s-rs/<context>/`, so CRDs complete from the first keypress.
 
 Port-forwards listen on `127.0.0.1` only and run in the background: they
-survive navigation, the header shows `pf <n>` while any run, and they stop on a
-`:ctx` switch and on exit. If the local port is taken, the input stays open
-with the error and nothing is added. A connection that can't reach the pod
-shows `error: …` in `:pf`; the forward keeps listening and the next connection
-retries. Forwarding changes nothing in the cluster, so it works in read-only
+survive navigation and stop on a `:ctx` switch and on exit. Once the listener
+is bound, a flash confirms it (`forwarding 127.0.0.1:8080 → pod shop/web-1:80 ·
+:pf to manage`). While any run, the header shows `⇄ <n>`, and a pod or service
+with a forward has ` ⇄` after its name. If the local port is taken, the input
+stays open with the error and nothing is added. A connection that can't reach
+the pod flashes a warning once, turns the row's mark into ` ⇄!` and the header
+into `⇄ <n> · 1 error` (in the warn colour), and shows `error: …` in `:pf`; the
+forward keeps listening and the next connection retries. Forwarding changes nothing in the cluster, so it works in read-only
 mode too.
 
 ### Config file
@@ -236,11 +239,11 @@ at a glance which cluster you are in. The header has two zones: on the left,
 the context pill (` PROD payments-eu `, on the environment's colour) and the
 namespace, in bold accent text; on the right, the connection (`● live`, `⟳ reconnecting 12s`,
 `✗ unreachable`, `○ connecting` before anything has answered, or `○ no context`
-on the `:ctx` picker before you pick one), `READONLY`, `pf <n>`, then the user and cluster when
+on the `:ctx` picker before you pick one), `READONLY`, `⇄ <n>` (`⇄ <n> · 1 error` when a forward fails), then the user and cluster when
 they differ from the context, and `k8s 1.31`. On a narrow header the k8s
-version, cluster and user give way first, then `pf` and the connection
+version, cluster and user give way first, then the forwards' error words and the connection
 shorten, the alias loses its start (`…ments-eu`), and `STAGING` becomes `STG`;
-then `pf` goes and a long namespace loses its start too. The context pill, the
+then `⇄ <n>` goes and a long namespace loses its start too. The context pill, the
 namespace, `READONLY` and the connection symbol always show. The connection follows the watches,
 those of the nearest table below on a view without one (YAML, describe, logs,
 explain, `:ctx`, `:pf`): a version call that failed doesn't make it red once rows arrive, and it is

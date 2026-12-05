@@ -13,7 +13,7 @@ expression: screen
 "│    │               c  copy the selected name to the clipboard                                                   │    │"
 "│    │           space  mark the row and move down; ^space marks a range, ^\ clears the marks                     │    │"
 "│    │             l p  logs, previous logs                                                                       │    │"
-"│    │               F  port-forward a port to 127.0.0.1; :pf lists them                                          │    │"
+"│    │               F  port-forward a port to 127.0.0.1; ⇄ marks the row, :pf lists them                         │    │"
 "│    │               e  edit in $KUBE_EDITOR / $EDITOR                                                            │    │"
 "│    │              ^d  delete the marked rows, or the selected one (asks first)                                  │    │"
 "│    │              ^k  kill: delete with grace period 0 (asks first)                                             │    │"

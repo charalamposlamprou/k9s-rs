@@ -532,7 +532,7 @@ impl Forwards {
     }
 
     fn start(&mut self, cluster: Arc<dyn Cluster>, tx: UnboundedSender<AppEvent>, effect: Effect) {
-        let Effect::StartForward { namespace, pod, remote, local, target_label } = effect else { return };
+        let Effect::StartForward { namespace, pod, remote, local, target_label, kind } = effect else { return };
         // Bound here, so a taken port is reported and nothing is added.
         let listener = match forward::bind_now(local) {
             Ok(l) => l,
@@ -547,6 +547,7 @@ impl Forwards {
         let info = ForwardInfo {
             id,
             target: target_label.clone(),
+            kind: kind.clone(),
             local,
             remote,
             connections: 0,
@@ -564,7 +565,8 @@ impl Forwards {
                 Self::publish(&infos, &report_tx);
             }
         };
-        let handle = tokio::spawn(forward::serve(listener, cluster, namespace, pod, remote, id, target_label, report));
+        let handle =
+            tokio::spawn(forward::serve(listener, cluster, namespace, pod, remote, id, (target_label, kind), report));
         self.tasks.insert(id, handle);
         Self::publish(&self.infos, &tx);
     }
@@ -2103,6 +2105,7 @@ mod tests {
             remote: 80,
             local,
             target_label: "pod shop/web-1".into(),
+            kind: crate::model::ports::ForwardTarget::Pod { namespace: "shop".into(), name: "web-1".into() },
         }
     }
 

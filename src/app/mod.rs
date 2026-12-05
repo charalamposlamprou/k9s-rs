@@ -28,7 +28,7 @@ use crate::model::explain::Finding;
 use crate::model::filter::Filter;
 use crate::model::guardrail::{Verdict, evaluate};
 use crate::model::identity;
-use crate::model::ports::{ForwardInfo, ForwardState, default_local};
+use crate::model::ports::{ForwardInfo, ForwardState, ForwardTarget, default_local};
 use crate::model::registry::{Registry, ResourceKind};
 use crate::model::rollout::RollbackTarget;
 use crate::model::row::{Health, Row, RowRef};
@@ -339,6 +339,7 @@ pub enum Effect {
         remote: u16,
         local: u16,
         target_label: String,
+        kind: ForwardTarget,
     },
     StopForward(u64),
     /// Gets a pod or service and lists the ports it offers; the answer is
@@ -983,12 +984,29 @@ impl App {
                 }
             }
             AppEvent::Forwards(forwards) => {
-                let started = self.pending_forward.as_ref().is_some_and(|(i, local)| {
-                    let InputFor::LocalPort(s) = &i.action else { return false };
-                    forwards.iter().any(|f| f.local == *local && f.remote == s.remote && f.target == s.target_label)
+                let known = |id: u64| self.forwards.iter().find(|o| o.id == id);
+                // The pending forward is bound once a new one like it shows up.
+                let started = self.pending_forward.as_ref().and_then(|(i, local)| {
+                    let InputFor::LocalPort(s) = &i.action else { return None };
+                    forwards.iter().find(|f| {
+                        f.local == *local && f.remote == s.remote && f.target == s.target_label && known(f.id).is_none()
+                    })
                 });
-                if started {
+                let started = started
+                    .map(|f| format!("forwarding 127.0.0.1:{} → {}:{} · :pf to manage", f.local, f.target, f.remote));
+                // A forward that was listening and now fails, said once.
+                let failed = forwards.iter().rev().find_map(|f| {
+                    let ForwardState::Error(e) = &f.state else { return None };
+                    known(f.id)
+                        .is_some_and(|o| o.state == ForwardState::Listening)
+                        .then(|| format!("forward :{} → {}: {e}", f.local, f.target))
+                });
+                if let Some(text) = started {
                     self.pending_forward = None;
+                    self.flash_info(text);
+                }
+                if let Some(text) = failed {
+                    self.flash_warn(text);
                 }
                 self.forwards = forwards;
                 self.refresh_forwards();
@@ -1027,12 +1045,9 @@ impl App {
                             service.name
                         );
                         let title = format!("Port-forward {label}:{port} (pod {pod}:{remote})");
-                        let start = ForwardStart {
-                            namespace: service.namespace.unwrap_or_default(),
-                            pod,
-                            remote,
-                            target_label: label,
-                        };
+                        let namespace = service.namespace.unwrap_or_default();
+                        let kind = ForwardTarget::Service { namespace: namespace.clone(), name: service.name };
+                        let start = ForwardStart { namespace, pod, remote, target_label: label, kind };
                         self.ask_local_port(title, start, default_local(port));
                     }
                     Err(e) => self.flash_error(e),
@@ -1962,6 +1977,7 @@ impl App {
                         remote: start.remote,
                         local,
                         target_label: start.target_label.clone(),
+                        kind: start.kind.clone(),
                     };
                     self.pending_forward = Some((Input { error: None, ..i }, local));
                     return vec![effect];
@@ -2038,12 +2054,9 @@ impl App {
         }
         let label = forward_label(&target);
         let title = format!("Port-forward {label}:{remote}");
-        let start = ForwardStart {
-            namespace: target.namespace.unwrap_or_default(),
-            pod: target.name,
-            remote,
-            target_label: label,
-        };
+        let namespace = target.namespace.unwrap_or_default();
+        let kind = ForwardTarget::Pod { namespace: namespace.clone(), name: target.name.clone() };
+        let start = ForwardStart { namespace, pod: target.name, remote, target_label: label, kind };
         self.ask_local_port(title, start, default_local(remote));
         Vec::new()
     }

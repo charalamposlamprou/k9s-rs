@@ -2,4 +2,4 @@
 source: src/ui/tests.rs
 expression: narrow
 ---
-" PROD payments-eu   payments           ● live  READONLY  pf 2  user ops-readonly"
+" PROD payments-eu   payments            ● live  READONLY  ⇄ 2  user ops-readonly"
