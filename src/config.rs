@@ -144,6 +144,10 @@ pub struct Config {
     pub guardrails: Vec<Guardrail>,
 }
 
+/// The config as last loaded or saved from `:config`, shared with the
+/// `:ctx` connector, so a switch after a reload uses the new file.
+pub type SharedConfig = std::sync::Arc<std::sync::RwLock<Config>>;
+
 /// The effective settings for one context.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Settings {
@@ -351,6 +355,79 @@ pub fn load(explicit: Option<&Path>) -> Result<(Config, Vec<String>), String> {
         tracing::warn!(path = %path.display(), "{w}");
     }
     Ok((config, warnings))
+}
+
+/// What `e` in `:config` opens when there is no file yet: every setting,
+/// commented out, so as saved it is an empty config.
+pub const TEMPLATE: &str = r##"# k9s-rs config. Every setting below is commented out: remove the "# " in
+# front of one to turn it on. Saved from k9s-rs (e in :config), it applies at
+# once; a file that doesn't parse is never saved.
+
+# Colours: auto (ask the terminal), dark, light or high-contrast.
+# skin = "auto"
+
+# Refuse every change to the cluster. --readonly always wins.
+# readonly = false
+
+# Where to start (-n and -A still win), and what to open (a RESOURCE on the
+# command line still wins).
+# default_namespace = "default"
+# default_view = "pods"
+
+# Your own names: :dp opens deployments, :web opens pods in shop with app=web.
+# [aliases]
+# dp = "deployments"
+# web = "pods shop app=web"
+
+# Per context, matched by glob on its name. For each key, the first
+# matching section that sets it wins.
+# [[context]]
+# match = "*prod*"
+# alias = "payments-eu"
+# badge = "prod"
+# badge_color = "red"
+# readonly = true
+# skin = "light"
+# default_namespace = "payments"
+
+# Stop or slow down changes. Empty or left out means any; entries are globs.
+# Actions: delete kill edit shell scale restart cordon drain trigger rollback.
+# Use deny = true to refuse, or (instead) confirm = "type-name" to ask for
+# the object's name.
+# [[guardrail]]
+# contexts = ["*prod*"]
+# namespaces = ["*"]
+# resources = ["deployments"]
+# actions = ["delete", "kill"]
+# deny = true
+# reason = "never delete in prod"
+"##;
+
+/// Writes the config file atomically: a temp file in the same directory,
+/// then a rename, so the file is either the old text or the new. Creates
+/// the directory if needed. A symlink is written through (the file it
+/// points at is replaced, the link stays), and the old file's mode is kept.
+pub fn save(path: &Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let name = target.file_name().ok_or_else(|| std::io::Error::other("no file name"))?.to_string_lossy().into_owned();
+    let dir = target.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    std::fs::create_dir_all(dir)?;
+    let tmp = dir.join(format!(".{name}.k9s-rs-save-{}", std::process::id()));
+    let write = || -> std::io::Result<()> {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(text.as_bytes())?;
+        if let Ok(old) = std::fs::metadata(&target) {
+            f.set_permissions(old.permissions())?;
+        }
+        f.sync_all()?;
+        std::fs::rename(&tmp, &target)
+    };
+    let res = write();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
 }
 
 impl Config {
@@ -835,5 +912,84 @@ badge_color = "blue"
         assert!(glob("*", "anything"));
         assert!(glob("a*b*c", "aXbYbZc"));
         assert!(!glob("a*b", "abc"));
+    }
+
+    /// A temp dir of this test's own.
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("k9srs-config-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// The template with its example settings turned on: a `# ` before a
+    /// `key = ` or a `[section]` removed, prose left alone.
+    fn uncommented(text: &str) -> String {
+        text.lines()
+            .map(|l| match l.strip_prefix("# ") {
+                Some(rest)
+                    if rest.starts_with('[')
+                        || rest.split_once(" = ").is_some_and(|(k, _)| {
+                            !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                        }) =>
+                {
+                    format!("{rest}\n")
+                }
+                _ => format!("{l}\n"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_template_is_an_empty_config() {
+        assert_eq!(parse(TEMPLATE), Ok((Config::default(), Vec::new())));
+        assert!(TEMPLATE.lines().all(|l| l.is_empty() || l.starts_with('#')), "{TEMPLATE}");
+    }
+
+    #[test]
+    fn the_template_shows_every_key() {
+        let (c, warnings) = parse(&uncommented(TEMPLATE)).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(c.skin.is_some() && c.readonly.is_some());
+        assert!(c.default_namespace.is_some() && c.default_view.is_some());
+        assert!(!c.aliases.is_empty());
+        let ctx = &c.contexts[0];
+        assert!(!ctx.pattern.is_empty());
+        assert!(ctx.alias.is_some() && ctx.badge.is_some() && ctx.badge_color.is_some());
+        assert!(ctx.readonly.is_some() && ctx.skin.is_some() && ctx.default_namespace.is_some());
+        let g = &c.guardrails[0];
+        assert!(!g.contexts.is_empty() && !g.namespaces.is_empty() && !g.resources.is_empty());
+        assert!(!g.actions.is_empty() && g.reason.is_some());
+    }
+
+    #[test]
+    fn save_creates_the_directory_and_leaves_no_temp_file() {
+        let dir = scratch("save-new");
+        let path = dir.join("k9s-rs").join("config.toml");
+        save(&path, "skin = \"dark\"\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "skin = \"dark\"\n");
+        save(&path, "skin = \"light\"\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "skin = \"light\"\n");
+        let names: Vec<_> =
+            std::fs::read_dir(path.parent().unwrap()).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(names, ["config.toml"]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn save_keeps_the_mode_and_writes_through_a_symlink() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("save-link");
+        let real = dir.join("dotfiles").join("k9s.toml");
+        std::fs::create_dir_all(real.parent().unwrap()).unwrap();
+        std::fs::write(&real, "").unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let link = dir.join("config.toml");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        save(&link, "readonly = true\n").unwrap();
+        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::read_to_string(&real).unwrap(), "readonly = true\n");
+        assert_eq!(std::fs::metadata(&real).unwrap().permissions().mode() & 0o777, 0o600);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

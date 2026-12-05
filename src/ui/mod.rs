@@ -667,6 +667,9 @@ fn hints_for(app: &App) -> Vec<Hint> {
                 hints.push(h("n/N", "next/prev"));
             }
             hints.extend([h("w", "wrap"), hp("esc", if t.search.is_some() { "clear search" } else { "back" }, ALWAYS)]);
+            if t.what == TextKind::Config {
+                hints.push(h("e", "edit"));
+            }
             if t.target.kind.is("", "secrets") && matches!(t.what, TextKind::Yaml { .. }) {
                 hints.push(h("x", if matches!(t.what, TextKind::Yaml { reveal: true }) { "mask" } else { "reveal" }));
             }

@@ -35,8 +35,9 @@ use tokio::task::JoinHandle;
 use crate::app::overlay::ForwardChoice;
 use crate::app::views::ObjectRef;
 use crate::app::{App, AppEvent, Effect, TextKind, ViewId};
+use crate::cluster::kube::{KubeCluster, connect_opts};
 use crate::cluster::{Cluster, ClusterError, WatchParams, cache};
-use crate::config::Settings;
+use crate::config::{Settings, SharedConfig};
 use crate::explain_gather::gather;
 use crate::model::age;
 use crate::model::columns::ColumnSet;
@@ -61,6 +62,19 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 /// sets for it (the cluster already enforces its read-only mode).
 pub type Connector =
     Arc<dyn Fn(String) -> BoxFuture<'static, anyhow::Result<(Arc<dyn Cluster>, Settings)>> + Send + Sync>;
+
+/// The `:ctx` connector for real clusters. It reads the config at each
+/// switch, so one after a reload from `:config` uses the new file; the
+/// cluster refuses changes exactly when the settings say read-only.
+pub fn kube_connector(config: SharedConfig, kubeconfig: Option<PathBuf>, cli_readonly: bool) -> Connector {
+    Arc::new(move |context| {
+        let (opts, settings) = {
+            let config = config.read().unwrap_or_else(|e| e.into_inner());
+            connect_opts(&config, kubeconfig.clone(), &context, cli_readonly)
+        };
+        Box::pin(async move { Ok((Arc::new(KubeCluster::connect(opts).await?) as Arc<dyn Cluster>, settings)) })
+    })
+}
 
 /// The remembered namespaces, and the file they're saved to.
 pub struct Memory {
@@ -172,7 +186,8 @@ impl Drop for TuiGuard {
 }
 
 /// `dark_background` is what [`background::detect`] found (dark if it
-/// found nothing), for the `auto` skin on every `:ctx`.
+/// found nothing), for the `auto` skin on every `:ctx`. `config` is the
+/// connector's: a config saved from `:config` is put there.
 pub fn run(
     rt: &Runtime,
     cluster: Arc<dyn Cluster>,
@@ -180,6 +195,7 @@ pub fn run(
     app: App,
     memory: Memory,
     dark_background: bool,
+    config: SharedConfig,
 ) -> Result<()> {
     // Restore the terminal before the panic message prints, or it lands in
     // the alternate screen in raw mode and the shell is left unusable.
@@ -194,7 +210,7 @@ pub fn run(
     save_title();
     let _guard = TuiGuard;
     let mut term = Terminal::new(CrosstermBackend::new(io::stdout()))?;
-    rt.block_on(event_loop(&mut term, cluster, connector, app, memory, dark_background))
+    rt.block_on(event_loop(&mut term, cluster, connector, app, memory, dark_background, config))
 }
 
 async fn event_loop(
@@ -204,6 +220,7 @@ async fn event_loop(
     mut app: App,
     memory: Memory,
     dark_background: bool,
+    config: SharedConfig,
 ) -> Result<()> {
     let (tx, mut rx) = mpsc::unbounded_channel();
     let mut input = Some(InputThread::start(tx.clone()));
@@ -259,12 +276,13 @@ async fn event_loop(
             let saved = TITLE_SAVED.load(Ordering::SeqCst);
             let _ = title_to_takeover(&mut io::stdout(), saved);
             let cluster = exec.cluster.clone();
-            let res = match effect {
-                Effect::Edit(target) => suspend::edit(&*cluster, &target).await,
-                Effect::Shell(target) => suspend::shell(&*cluster, &target).await,
+            let event = match effect {
+                Effect::Edit(target) => AppEvent::Resumed(suspend::edit(&*cluster, &target).await),
+                Effect::Shell(target) => AppEvent::Resumed(suspend::shell(&*cluster, &target).await),
+                Effect::EditConfig { path } => config_edited(&config, &path, suspend::edit_config(&path).await),
                 _ => unreachable!("only takeovers"),
             };
-            if let Err(e) = &res {
+            if let AppEvent::Resumed(Err(e)) = &event {
                 tracing::warn!("{e}");
             }
             if let Err(e) = resume(term) {
@@ -275,7 +293,7 @@ async fn event_loop(
                 tracing::warn!("setting the terminal title: {e}");
             }
             input = Some(InputThread::start(tx.clone()));
-            exec.handle(&mut app, AppEvent::Resumed(res));
+            exec.handle(&mut app, event);
             for effect in std::mem::take(&mut exec.takeovers) {
                 tracing::warn!("ignoring {effect:?} on resume");
             }
@@ -292,6 +310,27 @@ async fn event_loop(
     // The last namespace change should make it to disk.
     exec.saver.flush().await;
     res
+}
+
+/// What a config edit tells the app. A saved config goes to the connector
+/// first, so a switch the app asks for on hearing of it already uses it.
+fn config_edited(shared: &SharedConfig, path: &std::path::Path, res: Result<suspend::ConfigEdit, String>) -> AppEvent {
+    match res {
+        Ok(suspend::ConfigEdit::Saved(config, warnings)) => {
+            for w in &warnings {
+                tracing::warn!(path = %path.display(), "{w}");
+            }
+            tracing::info!(path = %path.display(), "config saved");
+            *shared.write().unwrap_or_else(|e| e.into_inner()) = config.clone();
+            AppEvent::ConfigReloaded { config, warnings }
+        }
+        Ok(suspend::ConfigEdit::Unchanged) => AppEvent::Resumed(Ok("config unchanged".into())),
+        Ok(suspend::ConfigEdit::Discarded(e)) => {
+            tracing::warn!(path = %path.display(), "config edit discarded: {e}");
+            AppEvent::ConfigDiscarded(e)
+        }
+        Err(e) => AppEvent::Resumed(Err(e)),
+    }
 }
 
 /// Reads terminal input on a thread, polling so it can be stopped between
@@ -833,7 +872,7 @@ impl Executor {
                     let _ = tx.send(AppEvent::CopyFallback(text));
                 }
             },
-            Effect::Edit(_) | Effect::Shell(_) => unreachable!("run by the event loop"),
+            Effect::Edit(_) | Effect::Shell(_) | Effect::EditConfig { .. } => unreachable!("run by the event loop"),
             Effect::SaveNamespaces { context, favorites, namespace } => {
                 self.saver.save(context, Remembered { favorites, namespace: Some(namespace) });
             }
@@ -2399,5 +2438,40 @@ mod tests {
         exec.handle(&mut app, connected);
         assert_eq!(exec.cluster.info().context, "prod");
         assert!(exec.takeovers.is_empty(), "{:?}", exec.takeovers);
+    }
+
+    #[tokio::test]
+    async fn the_connector_reads_the_config_as_it_is_now() {
+        let dir = std::env::temp_dir().join(format!("k9srs-connector-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let kubeconfig = dir.join("kubeconfig");
+        // Nothing listens on port 1: a write that isn't refused fails fast.
+        std::fs::write(
+            &kubeconfig,
+            "apiVersion: v1\nkind: Config\ncurrent-context: dev\ncontexts:\n  - name: dev\n    context: { cluster: c, user: u }\n\
+             clusters:\n  - name: c\n    cluster: { server: \"https://127.0.0.1:1\" }\nusers:\n  - name: u\n    user: { token: x }\n",
+        )
+        .unwrap();
+        let parse = |t: &str| crate::config::parse(t).unwrap().0;
+        let shared: crate::config::SharedConfig = Arc::new(std::sync::RwLock::new(parse("readonly = true\n")));
+        let connector = kube_connector(shared.clone(), Some(kubeconfig.clone()), false);
+        let cm = crate::model::registry::Registry::builtin().lookup("cm").unwrap().clone();
+
+        let (cluster, settings) = connector("dev".into()).await.unwrap();
+        assert!(settings.readonly);
+        assert!(matches!(cluster.delete(&cm, Some("shop"), "x", false).await, Err(ClusterError::ReadOnly)));
+
+        // A reload: the next :ctx gets the new config, cluster and all.
+        *shared.write().unwrap() = parse("readonly = false\n[[context]]\nmatch = \"dev\"\nbadge = \"lab\"\n");
+        let (cluster, settings) = connector("dev".into()).await.unwrap();
+        assert!(!settings.readonly);
+        assert_eq!(settings.badge.map(|b| b.0).as_deref(), Some("LAB"));
+        let res = cluster.delete(&cm, Some("shop"), "x", false).await;
+        assert!(!matches!(res, Err(ClusterError::ReadOnly)), "{res:?}");
+
+        // --readonly still wins.
+        let flagged = kube_connector(shared, Some(kubeconfig), true);
+        assert!(flagged("dev".into()).await.unwrap().1.readonly);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

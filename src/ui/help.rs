@@ -139,7 +139,9 @@ fn view_section(app: &App) -> Section {
             if t.target.kind.is("", "secrets") && matches!(t.what, TextKind::Yaml { .. }) {
                 keys.push(("x", "reveal or mask the Secret's values"));
             }
-            if !app.readonly && t.what != TextKind::Config {
+            if t.what == TextKind::Config {
+                keys.push(("e", "edit the config file; applied when saved, never saved broken"));
+            } else if !app.readonly {
                 keys.push(("e", "edit"));
             }
             keys.push(("F", "fullscreen: the view alone (esc or F again restores)"));

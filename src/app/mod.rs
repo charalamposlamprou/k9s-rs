@@ -192,6 +192,15 @@ pub enum AppEvent {
     },
     /// Back from a shell or the editor.
     Resumed(Result<String, String>),
+    /// The config file was edited and saved: the new config, and its
+    /// warnings.
+    ConfigReloaded {
+        config: Config,
+        warnings: Vec<String>,
+    },
+    /// A config edit that didn't parse was given up; the file is as it
+    /// was. The error.
+    ConfigDiscarded(String),
     /// The clipboard command failed or stalled: the runtime tries OSC 52.
     CopyFallback(String),
     /// The running port-forwards, by id, whenever one is added, stopped or
@@ -307,9 +316,14 @@ pub enum Effect {
         node: String,
         pods_kind: Box<ResourceKind>,
     },
-    /// These two take over the terminal: the TUI is suspended meanwhile.
+    /// These take over the terminal: the TUI is suspended meanwhile.
     Edit(Box<ObjectRef>),
     Shell(LogTarget),
+    /// Edits the config file in the editor; a valid result is saved and
+    /// comes back as [`AppEvent::ConfigReloaded`].
+    EditConfig {
+        path: std::path::PathBuf,
+    },
     /// Puts text on the clipboard; reports the result as [`AppEvent::Done`].
     Copy(String),
     /// Listens on 127.0.0.1:`local` and forwards each connection to a pod
@@ -339,7 +353,7 @@ pub enum Effect {
 impl Effect {
     /// Runs with the TUI suspended, on the UI thread.
     pub fn takes_terminal(&self) -> bool {
-        matches!(self, Effect::Edit(_) | Effect::Shell(_))
+        matches!(self, Effect::Edit(_) | Effect::Shell(_) | Effect::EditConfig { .. })
     }
 }
 
@@ -930,6 +944,8 @@ impl App {
                 return self.context_switched(info, contexts, *settings, remembered);
             }
             AppEvent::ContextFailed(e) => self.flash_error(format!("switching context: {e}")),
+            AppEvent::ConfigReloaded { config, warnings } => return self.reload_config(config, warnings),
+            AppEvent::ConfigDiscarded(e) => self.flash_warn(format!("config edit discarded: {e}")),
             AppEvent::CopyFallback(_) | AppEvent::Connected(_) => {}
             AppEvent::RollbackPlanned { context, target, plan } => {
                 if context != self.info.context {
@@ -1619,8 +1635,11 @@ impl App {
                 let current = t.search.as_ref().map(|s| s.raw.clone()).unwrap_or_default();
                 self.prompt = Some(Prompt::filter(&current));
             }
-            // The config view is edited in a later change.
-            Action::Edit if t.what == TextKind::Config => {}
+            // The file, not the cluster: read-only mode doesn't apply.
+            Action::Edit if t.what == TextKind::Config => match &self.config_path {
+                Some(path) => return vec![Effect::EditConfig { path: path.clone() }],
+                None => self.flash_warn("no config file: neither HOME nor XDG_CONFIG_HOME is set"),
+            },
             Action::Edit => {
                 if self.readonly {
                     self.flash_warn("read-only mode: changes are disabled");
@@ -2740,12 +2759,17 @@ impl App {
         // command line's view; later switches open the default view.
         let start_view = if self.first_context { std::mem::take(&mut self.start_view) } else { StartView::default() };
         let compact = self.compact;
-        // The config file is the same for every context.
+        // The config file and the command line are the same for every context.
         let config = std::mem::take(&mut self.config);
+        let (cli_readonly, config_path, config_exists) =
+            (self.cli_readonly, self.config_path.take(), self.config_exists);
         *self = App::connected(info, settings, remembered, start_view);
         self.next_view = next_view;
         self.compact = compact;
         self.config = config;
+        self.cli_readonly = cli_readonly;
+        self.config_path = config_path;
+        self.config_exists = config_exists;
         self.contexts = contexts;
         self.flash_info(format!("switched to {}", self.info.context));
         effects.extend(self.start());

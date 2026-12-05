@@ -104,7 +104,7 @@ Logs never go to the terminal.
 | `J` | jump to the controller that owns the selected object (pod to replicaset, replicaset to deployment), filtered to it; `esc` comes back |
 | `c` | copy the selected name to the clipboard (`pbcopy`, `wl-copy`, `xclip` or `xsel`; else the terminal's OSC 52, and the name is in the message either way) |
 | `F` (shift) | in YAML, describe, logs, explain and events: fullscreen, the view alone with no header, breadcrumb or hint bar; `esc` or `F` again restores it. In other tables: port-forward the selected pod or service: pick one of its TCP ports (skipped when there is one; a pod declaring none asks for the port), then the local port (pre-filled with the same number, or the number + 8000 below 1024). A service forwards to a ready pod behind it |
-| `:config` | the settings in effect for the current context and where each comes from (`--readonly`, a `[[context]]` section by number and match, the top level of the file, a guess from the context name, or the default), the config file's path (or `not created yet`), and the aliases and guardrails. A document view: `/` searches, `w` wraps, `F` is fullscreen |
+| `:config` | the settings in effect for the current context and where each comes from (`--readonly`, a `[[context]]` section by number and match, the top level of the file, a guess from the context name, or the default), the config file's path (or `not created yet`), and the aliases and guardrails. A document view: `/` searches, `w` wraps, `F` is fullscreen; `e` edits the file (see [Config file](#config-file)) |
 | `:pf` | the port-forwards: target, local address, remote port, open connections, state (`listening` or `error: …`). `ctrl-d` stops the selected one (no confirmation: nothing in the cluster changes); `esc` goes back |
 | `ctrl-z` | faults only: hide rows that are not warning or failing; again to show all. Combines with `/` |
 | `space` / `ctrl-space` / `ctrl-\` | mark the row and move down / mark a range from the last mark to the cursor / clear all marks. Marks follow the rows across sorting, filtering and updates; only marked rows that are shown count |
@@ -177,6 +177,20 @@ A missing file is fine; with neither `HOME` nor `XDG_CONFIG_HOME` set, none is
 read (with a warning). Broken TOML stops startup with the line that's wrong,
 and a value of the wrong type with its section (`context 2: …`). An unknown
 key is only a warning, shown once at startup.
+
+`:config` shows the file's path (or `not created yet`) and the settings in
+effect with where each comes from. `e` there opens the file in
+`$KUBE_EDITOR`, `$EDITOR` or `vi` (a missing file starts as a commented
+example of every key, and its directory is made when you save). The editor
+works on a copy: the real file is replaced, atomically, only by text that
+parses, so a broken edit is never saved. One that doesn't parse reopens with
+the error at the top (`# error: …`, naming the line); fix it, or save it
+again unchanged to give up, which leaves the file as it was and flashes
+`config edit discarded: <error>`. A saved file applies at once, without a
+restart: aliases, guardrails, the context's badge and alias, the skin and
+`readonly` (a change to `readonly` reconnects to the same context, so the
+cluster client follows it). `--readonly` still wins. `e` works in read-only
+mode too: it changes the file, not the cluster.
 
 ```toml
 default_namespace = "shop"     # where to start (-n / -A still win)

@@ -2699,3 +2699,14 @@ fn help_lists_the_config_command() {
     let app = app("shop", false);
     assert!(crate::ui::help::flat(&app).iter().any(|(k, _)| *k == ":config"));
 }
+
+#[test]
+fn the_config_view_offers_e_even_when_read_only() {
+    let mut app = app("shop", true);
+    app.config_path = Some("/x/config.toml".into());
+    keys(&mut app, ":config\n");
+    let hints = render_at(&mut app, 160, 24).lines().last().unwrap().to_owned();
+    assert!(hints.contains("<e> edit"), "{hints}");
+    let help = crate::ui::help::flat(&app);
+    assert!(help.iter().any(|(k, what)| *k == "e" && what.contains("config file")), "{help:?}");
+}

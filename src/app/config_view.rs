@@ -1,8 +1,8 @@
 //! `:config`: the settings in effect for the current context, and where
 //! each one comes from, as a document view (search, wrap, fullscreen).
 
-use super::{App, Effect, ObjectRef, ServerVersion, TextKind, TextView, View};
-use crate::config::{GuardRule, Guardrail};
+use super::{App, Effect, ObjectRef, ServerVersion, TextKind, TextView, View, alias_warnings};
+use crate::config::{Config, GuardRule, Guardrail, Settings};
 use crate::model::registry::ResourceKind;
 
 impl App {
@@ -34,6 +34,55 @@ impl App {
             reveal_match: false,
         }));
         Vec::new()
+    }
+
+    /// The config file was edited and saved: its settings for this context
+    /// apply at once (aliases, guardrails, the pill, the skin, read-only),
+    /// as on a `:ctx` switch but without one. When read-only changes, the
+    /// same context is switched to, so the cluster client is rebuilt with
+    /// it; the app already refuses or allows changes meanwhile.
+    pub fn reload_config(&mut self, config: Config, mut warnings: Vec<String>) -> Vec<Effect> {
+        let aliases: Vec<_> = config.aliases.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        warnings.extend(alias_warnings(&aliases));
+        let connected = self.server_version != ServerVersion::NoContext;
+        let settings = if connected {
+            config.settings_for(&self.info.context, self.cli_readonly)
+        } else {
+            // No context yet: the top level, as at a picker start.
+            Settings {
+                readonly: self.cli_readonly,
+                skin: config.skin.unwrap_or_default(),
+                aliases,
+                guardrails: config.guardrails.clone(),
+                ..Settings::default()
+            }
+        };
+        let was_readonly = self.readonly;
+        self.config = config;
+        self.config_exists = true;
+        self.apply_settings(settings);
+        let mut effects = vec![Effect::SetSkin(self.settings.skin)];
+        if connected && self.readonly != was_readonly {
+            effects.push(Effect::SwitchContext(self.info.context.clone()));
+        }
+        let lines = self.config_lines();
+        for view in &mut self.views {
+            if let View::Text(t) = view
+                && t.what == TextKind::Config
+            {
+                t.lines = lines.clone();
+                if let Some(raw) = t.search.as_ref().map(|s| s.raw.clone()) {
+                    t.set_search(&raw);
+                }
+                t.scroll(0);
+            }
+        }
+        match warnings.split_first() {
+            None => self.flash_info("config reloaded"),
+            Some((first, [])) => self.flash_warn(first.clone()),
+            Some((first, rest)) => self.flash_warn(format!("{first} (+{} more)", rest.len())),
+        }
+        effects
     }
 
     fn config_lines(&self) -> Vec<String> {
