@@ -6,7 +6,7 @@ use regex::{Regex, RegexBuilder};
 
 use super::ViewId;
 use crate::cluster::LogTarget;
-use crate::feed::WatchHealth;
+use crate::feed::{PodCounts, WatchHealth};
 use crate::model::explain::Finding;
 use crate::model::filter::Filter;
 use crate::model::registry::ResourceKind;
@@ -48,6 +48,9 @@ pub struct TableView {
     pub field_selector: Option<String>,
     /// What this was opened from, e.g. "deployment/web".
     pub parent: Option<String>,
+    /// A nodes table's pods per node, for its PODS column; `None` on any
+    /// other table.
+    pub pod_counts: Option<PodCounts>,
     pub model: TableModel,
     pub health: WatchHealth,
     /// When it was opened, by the event clock (`None` before its first

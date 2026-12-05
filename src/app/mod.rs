@@ -19,7 +19,7 @@ use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
 use crate::cluster::{Cluster, ClusterInfo, LogOpts, LogTarget, WatchParams};
 use crate::config::{GuardAction, Settings, Skin};
 use crate::explain_gather::ExplainKinds;
-use crate::feed::WatchHealth;
+use crate::feed::{PodCounts, WatchHealth};
 use crate::model::age;
 use crate::model::columns::{ColKind, ColumnSet};
 use crate::model::drain::{DrainPlan, count};
@@ -115,6 +115,11 @@ pub enum AppEvent {
     WatchHealth {
         view: ViewId,
         health: WatchHealth,
+    },
+    /// A nodes table's pods per node, for its PODS column.
+    PodCounts {
+        view: ViewId,
+        counts: PodCounts,
     },
     /// YAML or describe output.
     Text {
@@ -217,6 +222,10 @@ pub enum Effect {
         kind: Box<ResourceKind>,
         params: WatchParams,
         columns: Arc<ColumnSet>,
+        /// A nodes table's: also watch these pods (all of them) and report
+        /// how many run on each node, as [`AppEvent::PodCounts`]. It runs
+        /// and stops with the view's watch.
+        count_pods: Option<Box<ResourceKind>>,
     },
     /// Stops whatever runs for the view: a watch or a log stream.
     Unwatch(ViewId),
@@ -819,6 +828,10 @@ impl App {
             }
             AppEvent::Rows { view, rows, relist, at } => {
                 if let Some(t) = self.table_by_id(view) {
+                    let rows = match &t.pod_counts {
+                        Some(counts) => with_pod_counts(&t.model, rows, counts),
+                        None => rows,
+                    };
                     if relist {
                         t.model.set_rows(rows);
                     } else {
@@ -842,6 +855,18 @@ impl App {
             AppEvent::WatchHealth { view, health } => {
                 if let Some(t) = self.table_by_id(view) {
                     t.health = health;
+                    self.dirty = true;
+                }
+            }
+            AppEvent::PodCounts { view, counts } => {
+                if let Some(t) = self.table_by_id(view)
+                    && t.pod_counts.is_some()
+                {
+                    if t.model.loaded() {
+                        let rows = with_pod_counts(&t.model, t.model.rows().to_vec(), &counts);
+                        t.model.set_rows(rows);
+                    }
+                    t.pod_counts = Some(counts);
                     self.dirty = true;
                 }
             }
@@ -2004,6 +2029,7 @@ impl App {
             label_filter: None,
             field_selector: None,
             parent: None,
+            pod_counts: None,
             model,
             health: WatchHealth::Live,
             opened: self.clock,
@@ -2338,8 +2364,15 @@ impl App {
         parent: Option<String>,
     ) -> Effect {
         let id = self.next_id();
-        let effect =
-            Effect::Watch { view: id, kind: Box::new(kind.clone()), params: params.clone(), columns: columns.clone() };
+        let counts_pods = mode == TableMode::Resource && kind.is("", "nodes");
+        let count_pods = counts_pods.then(|| self.registry.lookup("pods").cloned().expect("builtin")).map(Box::new);
+        let effect = Effect::Watch {
+            view: id,
+            kind: Box::new(kind.clone()),
+            params: params.clone(),
+            columns: columns.clone(),
+            count_pods,
+        };
         self.views.push(View::Table(TableView {
             id,
             kind,
@@ -2349,6 +2382,7 @@ impl App {
             label_filter: None,
             field_selector: params.field_selector,
             parent,
+            pod_counts: counts_pods.then_some(PodCounts::Loading),
             model: TableModel::new(columns),
             health: WatchHealth::Live,
             opened: self.clock,
@@ -2459,6 +2493,18 @@ impl App {
                 }
             }
             TableMode::Resource if kind.is("", "pods") => self.open_containers(&row),
+            // The pods on the node, in every namespace.
+            TableMode::Resource if kind.is("", "nodes") => {
+                let pods = self.registry.lookup("pods").cloned().expect("builtin");
+                let columns = Arc::new(ColumnSet::for_kind(&pods));
+                let params = WatchParams {
+                    namespace: None,
+                    label_selector: None,
+                    field_selector: Some(format!("spec.nodeName={}", row.name)),
+                };
+                let parent = format!("{}/{}", kind.singular, row.name);
+                vec![self.push_watched(pods, TableMode::Resource, params, columns, None, Some(parent))]
+            }
             TableMode::Resource if row.selector.is_some() => {
                 let pods = self.registry.lookup("pods").cloned().expect("builtin");
                 let parent = format!("{}/{}", kind.singular, row.name);
@@ -2610,6 +2656,7 @@ impl App {
             label_filter: None,
             field_selector: None,
             parent: None,
+            pod_counts: None,
             model,
             health: WatchHealth::Live,
             opened: self.clock,
@@ -2669,6 +2716,27 @@ impl App {
         effects.push(Effect::SetSkin(self.settings.skin));
         effects
     }
+}
+
+/// `rows` with their PODS cell showing `counts`: `…` while they load, `?`
+/// when the pods can't be listed.
+fn with_pod_counts(model: &TableModel, rows: Vec<RowRef>, counts: &PodCounts) -> Vec<RowRef> {
+    let Some(col) = model.column("PODS") else { return rows };
+    rows.into_iter()
+        .map(|r| {
+            let text = match counts {
+                PodCounts::Loading => "…".to_owned(),
+                PodCounts::Forbidden => "?".to_owned(),
+                PodCounts::Counted(by_node) => by_node.get(&r.name).copied().unwrap_or(0).to_string(),
+            };
+            if r.cells.get(col).is_none_or(|c| *c == text) {
+                return r;
+            }
+            let mut row = Row::clone(&r);
+            row.cells[col] = text;
+            Arc::new(row)
+        })
+        .collect()
 }
 
 /// The namespace a guardrail sees `target` in: a Namespace is in itself, so

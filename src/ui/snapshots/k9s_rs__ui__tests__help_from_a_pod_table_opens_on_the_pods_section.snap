@@ -4,7 +4,7 @@ expression: screen
 ---
 " k9s-╭ keys (/ search, ] [ sections, j k scroll, esc to close) ───────────────────────────────────────────────────╮.Y.Z "
 "╭ pod│ Pods                                                                                                       │────╮"
-"│NAME│           enter  open: pods of a workload or namespace, containers of a pod, logs of a container           │    │"
+"│NAME│           enter  open: pods of a workload, namespace or node, containers of a pod, logs of a container     │    │"
 "▌web-│               y  YAML                                                                                      │    │"
 "│    │               d  describe                                                                                  │    │"
 "│    │               X  explain: what is wrong with the object, worst first                                       │    │"

@@ -81,8 +81,12 @@ fn view_section(app: &App) -> Section {
             }
             TableMode::Resource => {
                 let k = KindKeys::of(&t.kind);
+                keys.push(if k.drain {
+                    ("enter", "pods on the node, in every namespace")
+                } else {
+                    ("enter", "open: pods of a workload, namespace or node, containers of a pod, logs of a container")
+                });
                 keys.extend([
-                    ("enter", "open: pods of a workload or namespace, containers of a pod, logs of a container"),
                     ("y", "YAML"),
                     ("d", "describe"),
                     ("X", "explain: what is wrong with the object, worst first"),

@@ -94,7 +94,7 @@ Logs never go to the terminal.
 | Key | |
 |---|---|
 | `:` | command: a resource (`:po`, `:deploy kube-system`, `:svc all`, any CRD by name or short name; add a `/filter` and/or a label selector in any order: `:po shop /web app=web,tier!=db`, `:po -A env in (a,b)`), `:ctx [name]`, `:pf`, `:skin [name]`, or `:q`. `tab` completes |
-| `enter` | open: a workload's or service's pods, a namespace's pods, a pod's containers, a container's logs, a CRD's objects, a context |
+| `enter` | open: a workload's or service's pods, a namespace's pods, a node's pods (in every namespace), a pod's containers, a container's logs, a CRD's objects, a context |
 | `y` / `d` | YAML / describe (with events). `/` searches, `n`/`N` jump between matches, `w` wraps |
 | `x` | in a Secret's YAML: reveal the decoded values (asks first); again to mask |
 | `l` / `p` | logs / previous logs of a pod (asks which container) or container. In logs: `f` follow (scrolling up pauses, the title counts the new lines; `G` or `f` follows again), `t` timestamps, `w` wrap, `/` filter, `!` only warnings and errors (with `/` too), `1`-`5` the last 1m, 5m, 15m, 1h, 6h, `0` the tail again |
@@ -136,6 +136,12 @@ health: amber for progressing, red for failing, grey for finished. On a narrow
 terminal, optional columns (IP, NODE…) give way first, then the rest scroll
 sideways; either way the title shows `›` and `→` reaches them. A column cut
 to the space left ends in `…`.
+
+`:nodes` adds a PODS column: how many pods that haven't finished (neither
+Succeeded nor Failed) each node runs, counted from a pod watch that runs only
+while the nodes table is open (or a view opened from it). It shows `…` until the
+pods are listed, and `?` if you may not list pods (the nodes still show).
+`enter` on a node lists every pod on it, finished ones too, across namespaces.
 
 When the API server stops answering, the table keeps its last rows, dimmed,
 and the title shows `⟳ reconnecting <age>`; the header says `unreachable` once

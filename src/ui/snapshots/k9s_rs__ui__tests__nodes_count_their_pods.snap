@@ -1,0 +1,14 @@
+---
+source: src/ui/tests.rs
+expression: out
+---
+" k9s-rs  ctx kind-dev │ cluster kind-dev │ user kind-dev │ k8s … │ ns shop                   vX.Y.Z "
+"╭ nodes[3] ────────────────────────────────────────────────────────────────────────────────────────╮"
+"│NAME↑   STATUS    ROLES              PODS  VERSION    INTERNAL-IP    AGE                          │"
+"▌cp      Ready     control-plane         9  v1.35.0    172.18.0.2     25h                          │"
+"│w1      Ready     <none>              112  v1.35.0    172.18.0.3     25h                          │"
+"│w2      Ready     <none>                0  v1.35.0    172.18.0.4     25h                          │"
+"│                                                                                                  │"
+"╰──────────────────────────────────────────────────────────────────────────────────────────────────╯"
+" nodes                                                                                              "
+" <:> command  <?> help  </> filter  <enter> pods  <e> edit  <^d> delete  <^z> faults  <q> quit      "

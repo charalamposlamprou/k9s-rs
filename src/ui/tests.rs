@@ -2049,3 +2049,58 @@ fn a_breadcrumb_with_wide_characters_is_cut_by_cells() {
     assert!(text.width() <= 30 && text.width() >= 29, "{text}");
     assert!(text.starts_with(" …") && text.ends_with("九十"), "{text}");
 }
+
+fn nodes(app: &mut App) {
+    keys(app, ":nodes\n");
+    let rows = [("cp", "control-plane", "172.18.0.2"), ("w1", "<none>", "172.18.0.3"), ("w2", "<none>", "172.18.0.4")]
+        .iter()
+        .map(|(name, roles, ip)| {
+            let cells: Vec<String> =
+                vec!["Ready".into(), roles.to_string(), "…".into(), "v1.35.0".into(), ip.to_string(), String::new()];
+            Arc::new(Row {
+                key: format!("uid-{name}"),
+                name: name.to_string(),
+                cells: cells.into(),
+                created: Some(T0),
+                ..Row::default()
+            })
+        })
+        .collect();
+    app.update(AppEvent::Rows { view: top_id(app), rows, relist: true, at: std::time::Instant::now() });
+}
+
+#[test]
+fn nodes_count_their_pods() {
+    let mut app = app("shop", false);
+    nodes(&mut app);
+    assert!(render(&mut app).contains('…'), "loading counts");
+    let counts = crate::feed::PodCounts::Counted([("cp".to_owned(), 9), ("w1".to_owned(), 112)].into());
+    app.update(AppEvent::PodCounts { view: top_id(&app), counts });
+    let out = render(&mut app);
+    assert!(out.contains("PODS"), "{out}");
+    assert!(out.contains("<enter> pods"), "the hint says what enter does: {out}");
+    insta::assert_snapshot!(out);
+}
+
+#[test]
+fn a_nodes_pods_name_the_node() {
+    let mut app = app("shop", false);
+    nodes(&mut app);
+    keys(&mut app, "j\n");
+    pods(&mut app, &[]);
+    let out = render(&mut app);
+    assert!(out.contains("no pods for node/w1") && out.contains("nodes › pods(all) node/w1"), "{out}");
+    pods(&mut app, &[("shop", "web-1", 60), ("kube-system", "proxy-w1", 3600)]);
+    let out = render(&mut app);
+    assert!(out.contains("pods(all) node/w1"), "{out}");
+    insta::assert_snapshot!(out);
+}
+
+#[test]
+fn help_on_nodes_says_enter_opens_its_pods() {
+    let mut app = app("shop", false);
+    nodes(&mut app);
+    keys(&mut app, "?");
+    let out = render_at(&mut app, 120, 40);
+    assert!(out.contains("pods on the node"), "{out}");
+}

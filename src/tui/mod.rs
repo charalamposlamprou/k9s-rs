@@ -35,7 +35,7 @@ use tokio::task::JoinHandle;
 use crate::app::overlay::ForwardChoice;
 use crate::app::views::ObjectRef;
 use crate::app::{App, AppEvent, Effect, TextKind, ViewId};
-use crate::cluster::{Cluster, ClusterError, cache};
+use crate::cluster::{Cluster, ClusterError, WatchParams, cache};
 use crate::config::Settings;
 use crate::explain_gather::gather;
 use crate::model::age;
@@ -661,12 +661,24 @@ impl Executor {
                     }
                 });
             }
-            Effect::Watch { view, kind, params, columns } => {
+            Effect::Watch { view, kind, params, columns, count_pods } => {
                 tracing::debug!(view, kind = %kind.full_name(), ?params, "watch");
+                // A nodes table's pod count runs in the same task, so it
+                // stops with the view's watch.
+                let counting = count_pods.map(|pods| {
+                    let events = cluster.watch(&pods, &WatchParams::default());
+                    feed::count_pods(view, events, tx.clone())
+                });
                 let handle = tokio::spawn(async move {
-                    let columns = crd_columns(&*cluster, &kind, view, columns, &tx).await;
-                    let events = cluster.watch(&kind, &params);
-                    feed::run(view, events, columns, tx).await
+                    let feed = async {
+                        let columns = crd_columns(&*cluster, &kind, view, columns, &tx).await;
+                        let events = cluster.watch(&kind, &params);
+                        feed::run(view, events, columns, tx).await
+                    };
+                    match counting {
+                        Some(counting) => _ = tokio::join!(feed, counting),
+                        None => feed.await,
+                    }
                 });
                 self.track(view, handle);
             }
@@ -1300,7 +1312,10 @@ fn delete_count(force: bool, finished: usize, total: usize, what: &str) -> Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cluster::WatchEvent;
     use crate::cluster::fake::FakeCluster;
+    use crate::feed::PodCounts;
+    use kube::core::DynamicObject;
 
     fn target(name: &str) -> ObjectRef {
         let kind = crate::model::registry::Registry::builtin().lookup("po").unwrap().clone();
@@ -1563,6 +1578,74 @@ mod tests {
         );
         assert_eq!(start.elapsed(), REQUEST_TIMEOUT);
         assert_eq!(cluster.changes.lock().unwrap().len(), 4);
+    }
+
+    /// A pod in `phase` on `node`.
+    fn pod_on(name: &str, node: &str, phase: &str) -> DynamicObject {
+        serde_json::from_value(serde_json::json!({
+            "apiVersion": "v1", "kind": "Pod",
+            "metadata": {"name": name, "namespace": "shop", "uid": format!("uid-{name}")},
+            "spec": {"nodeName": node, "containers": []},
+            "status": {"phase": phase}
+        }))
+        .unwrap()
+    }
+
+    /// Watches nodes, counting pods, and returns the first pod counts.
+    async fn next_counts(rx: &mut mpsc::UnboundedReceiver<AppEvent>) -> PodCounts {
+        loop {
+            match rx.recv().await.expect("an event") {
+                AppEvent::PodCounts { view: 7, counts } => return counts,
+                AppEvent::Rows { .. } | AppEvent::WatchHealth { .. } => {}
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+    }
+
+    fn watch_nodes() -> Effect {
+        let registry = crate::model::registry::Registry::builtin();
+        let nodes = registry.lookup("nodes").unwrap().clone();
+        Effect::Watch {
+            view: 7,
+            columns: Arc::new(ColumnSet::for_kind(&nodes)),
+            kind: Box::new(nodes),
+            params: WatchParams::default(),
+            count_pods: Some(Box::new(pods_kind())),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_nodes_watch_counts_the_running_pods_on_each_node() {
+        let cluster = FakeCluster::new();
+        for (name, node, phase) in
+            [("a", "n1", "Running"), ("b", "n1", "Pending"), ("done", "n1", "Succeeded"), ("c", "n2", "Running")]
+        {
+            cluster.insert("pods", pod_on(name, node, phase));
+        }
+        let cluster = Arc::new(cluster);
+        let (mut exec, mut rx) = executor(cluster.clone());
+        exec.run(watch_nodes());
+        let counted =
+            |pairs: &[(&str, usize)]| PodCounts::Counted(pairs.iter().map(|(n, c)| (n.to_string(), *c)).collect());
+        assert_eq!(next_counts(&mut rx).await, counted(&[("n1", 2), ("n2", 1)]));
+
+        // A pod added, one finishing, one deleted.
+        cluster.push("pods", WatchEvent::Apply(pod_on("d", "n2", "Running")));
+        assert_eq!(next_counts(&mut rx).await, counted(&[("n1", 2), ("n2", 2)]));
+        cluster.push("pods", WatchEvent::Apply(pod_on("b", "n1", "Failed")));
+        assert_eq!(next_counts(&mut rx).await, counted(&[("n1", 1), ("n2", 2)]));
+        cluster.push("pods", WatchEvent::Delete(pod_on("c", "n2", "Running")));
+        assert_eq!(next_counts(&mut rx).await, counted(&[("n1", 1), ("n2", 1)]));
+
+        // Refused: the counts say so.
+        cluster.push("pods", WatchEvent::Forbidden("pods is forbidden".into()));
+        assert_eq!(next_counts(&mut rx).await, PodCounts::Forbidden);
+
+        // Leaving the view stops the pod watch with the nodes'.
+        exec.run(Effect::Unwatch(7));
+        cluster.push("pods", WatchEvent::Apply(pod_on("e", "n1", "Running")));
+        tokio::time::sleep(crate::feed::DEBOUNCE * 3).await;
+        assert!(rx.try_recv().is_err(), "nothing counted after the view is gone");
     }
 
     /// An executor on `cluster`, and the events its tasks send back.
