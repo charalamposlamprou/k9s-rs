@@ -2647,7 +2647,11 @@ fn forwarding_works_in_read_only_mode() {
 fn shift_f_elsewhere_says_what_it_is_for() {
     let mut app = forward_app("deploy", "web", false);
     assert!(app.update(shift_f()).is_empty());
-    assert!(app.flash.as_ref().unwrap().text.contains("pod or service"));
+    let flash = app.flash.as_ref().unwrap();
+    assert_eq!(
+        (flash.text.as_str(), flash.level),
+        ("F works on pods and services only (port-forward)", FlashLevel::Warn)
+    );
 }
 
 // ---- config and remembered namespaces --------------------------------------
@@ -2839,6 +2843,22 @@ fn the_first_context_picked_gets_its_settings() {
     assert!(app.readonly);
     assert_eq!(top_table(&app).title(), "deployments(payments)");
     assert_eq!(app.settings.default_view.as_deref(), Some("deploy"));
+}
+
+#[test]
+fn a_key_on_the_wrong_kind_warns_where_it_works() {
+    let mut app = app();
+    set_rows(&mut app, vec![row_with("web-1", "default", |_| {})]);
+    for (key, says) in
+        [("t", "t works on cronjobs only (run one now)"), ("u", "u works on nodes only (cordon or uncordon)")]
+    {
+        assert!(type_str(&mut app, key).is_empty(), "{key}");
+        let flash = app.flash.as_ref().unwrap();
+        assert_eq!((flash.text.as_str(), flash.level), (says, FlashLevel::Warn), "{key}");
+    }
+    assert!(app.update(ctrl('l')).is_empty());
+    let flash = app.flash.as_ref().unwrap();
+    assert_eq!((flash.text.as_str(), flash.level), ("ctrl-l works on deployments only (roll back)", FlashLevel::Warn));
 }
 
 #[test]

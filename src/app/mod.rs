@@ -1372,7 +1372,7 @@ impl App {
                 let lines = vec![format!("{verb} node {}?", row.name), line.into()];
                 self.confirm(verb, lines, verb, typed, Pending::Cordon { node: row.name.clone(), on });
             }
-            Action::Cordon => self.flash_info("u cordons or uncordons a node"),
+            Action::Cordon => self.flash_warn("u works on nodes only (cordon or uncordon)"),
             Action::Trigger if kind.is("batch", "cronjobs") => {
                 let Some(typed) = self.guard_one(GuardAction::Trigger, &target) else { return Vec::new() };
                 let Some(jobs_kind) = self.registry.lookup_kind("batch", "Job").cloned() else {
@@ -1383,7 +1383,7 @@ impl App {
                     vec![format!("Trigger {} now?", target.label()), "It runs once, outside its schedule.".into()];
                 self.confirm("Trigger", lines, "Trigger", typed, Pending::Trigger { target, jobs_kind });
             }
-            Action::Trigger => self.flash_info("t triggers a cronjob"),
+            Action::Trigger => self.flash_warn("t works on cronjobs only (run one now)"),
             Action::Rollback if kind.is("apps", "deployments") => {
                 if self.guard_one(GuardAction::Rollback, &target).is_none() {
                     return Vec::new();
@@ -1397,12 +1397,12 @@ impl App {
                     replicasets_kind: Box::new(replicasets_kind),
                 }];
             }
-            Action::Rollback => self.flash_info("ctrl-l rolls a deployment back"),
+            Action::Rollback => self.flash_warn("ctrl-l works on deployments only (roll back)"),
             Action::Restart => {
                 if !(kind.group == "apps"
                     && ["deployments", "statefulsets", "daemonsets"].contains(&kind.plural.as_str()))
                 {
-                    self.flash_info("r restarts deployments, statefulsets and daemonsets, or drains a node");
+                    self.flash_warn("r works on deployments, statefulsets and daemonsets (restart) or nodes (drain)");
                     return Vec::new();
                 }
                 let Some(typed) = self.guard_one(GuardAction::Restart, &target) else { return Vec::new() };
@@ -1441,9 +1441,9 @@ impl App {
                     action: InputFor::Scale { target, current },
                 }));
             }
-            Action::ShellOrScale => {
-                self.flash_info("s opens a shell in a pod, or scales a deployment, statefulset or replicaset")
-            }
+            Action::ShellOrScale => self.flash_warn(
+                "s works on pods and containers (shell) or deployments, statefulsets and replicasets (scale)",
+            ),
             _ => {}
         }
         Vec::new()
@@ -1630,7 +1630,7 @@ impl App {
                         t.what = TextKind::Yaml { reveal: false };
                         return vec![self.refetch()];
                     }
-                    _ => self.flash_info("x reveals a Secret's values in its YAML"),
+                    _ => self.flash_warn("x works in a Secret's YAML only (reveal its values)"),
                 }
             }
             _ => {}
@@ -1929,7 +1929,7 @@ impl App {
             }
             TableMode::Containers { pod } => ObjectRef { kind: t.kind.clone(), namespace, name: pod.clone() },
             _ => {
-                self.flash_info("F forwards a port of a pod or service");
+                self.flash_warn("F works on pods and services only (port-forward)");
                 return Vec::new();
             }
         };
@@ -2415,7 +2415,7 @@ impl App {
         };
         let Some(View::Table(t)) = self.views.last() else { return Vec::new() };
         if t.mode != TableMode::Resource || t.parent.is_some() {
-            self.flash_info("switch namespaces from a resource list");
+            self.flash_warn("namespace keys work in a resource list only");
             return Vec::new();
         }
         self.namespace = ns;
