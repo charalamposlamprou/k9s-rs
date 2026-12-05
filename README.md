@@ -116,7 +116,7 @@ Logs never go to the terminal.
 | `ctrl-l` | on a deployment: roll back to the ReplicaSet with the highest earlier revision, replacing the pod template; the dialog names the revision and its images (asks first); a paused deployment is refused, and so is a rollback if another rollout lands while the dialog is open |
 | `u` | on a node: cordon it (mark it unschedulable), or uncordon it if it is cordoned (asks first) |
 | `ctrl-e` | compact: hide the header and the hint bar in every view (the breadcrumb and messages stay); again to show them |
-| `?` | every key of the current view |
+| `?` | help, opened on the current view's keys (titled by what you are looking at: Pods, Nodes, YAML, Logs…), then Global, Tables, Documents, Logs and `:` commands. `/` searches the keys and descriptions (`enter` keeps the search, `esc` clears it, then closes); `]` / `[` jump to the next / previous section |
 | `/` | filter rows as you type: a case-insensitive regex over name, namespace and columns; `/!x` inverts. `/-f text` matches names fuzzily (letters in order); `/-l app=web` filters by label selector on the server (on enter; `esc` clears it) |
 | `0`…`9` | namespace: `0` all, `1`–`9` the ones shown in the hint bar |
 | `N` `A` `S` `P` (shift) | sort by name, age, status, namespace; again to reverse |

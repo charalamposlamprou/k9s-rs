@@ -411,9 +411,11 @@ fn a_long_name_to_type_wraps_inside_the_dialog() {
 fn help_lists_the_views_keys() {
     let mut app = app("shop", false);
     keys(&mut app, "?");
-    let screen = render_at(&mut app, 120, 40);
+    let screen = render_at(&mut app, 120, 70);
     assert!(
-        screen.contains("keys (esc to close)") && screen.contains("describe") && screen.contains("sort by name"),
+        screen.contains("keys (/ search, ] [ sections, esc to close)")
+            && screen.contains("describe")
+            && screen.contains("sort by name"),
         "{screen}"
     );
 }
@@ -426,7 +428,7 @@ fn help_scrolls_when_the_screen_is_too_short() {
     assert!(top.contains("j k scroll") && top.contains("describe") && !top.contains("sort by name"), "{top}");
     keys(&mut app, "j".repeat(40).as_str());
     let end = render_at(&mut app, 120, 24);
-    assert!(end.contains("sort by name") && end.contains("quit") && !end.contains("describe"), "{end}");
+    assert!(end.contains("sort by name") && end.contains("quit") && !end.contains("open: pods of"), "{end}");
     keys(&mut app, "k");
     assert!(render_at(&mut app, 120, 24).contains("sort by name"));
 }
@@ -683,7 +685,8 @@ fn table_hints_offer_owner_and_copy() {
 fn help_describes_the_command_arguments_and_the_dash_key() {
     let app = app("default", false);
     let help = help_for(&app);
-    let colon = help.iter().find(|(k, _)| *k == ":").expect(":").1;
+    let colon =
+        help.iter().filter(|(k, _)| k.starts_with(':')).map(|(k, d)| format!("{k} {d}")).collect::<Vec<_>>().join(" ");
     for word in ["/filter", "label selector", "ns", "all", ":ctx", ":skin"] {
         assert!(colon.contains(word), "{word}: {colon}");
     }
@@ -966,4 +969,148 @@ fn help_lists_compact_and_fullscreen() {
     pods(&mut app, &[("shop", "web-1", 45)]);
     keys(&mut app, "y");
     assert!(help_for(&app).iter().any(|(k, w)| *k == "F" && w.starts_with("fullscreen")));
+}
+
+// ---- help: sections, search, jumps ---------------------------------------
+
+/// One pod with a uid for a key, which `E` needs.
+fn pod_with_uid(app: &mut App) {
+    let id = match app.top() {
+        Some(View::Table(t)) => t.id,
+        _ => panic!(),
+    };
+    let row = Row { key: "uid-1".into(), namespace: "shop".into(), name: "web-1".into(), ..Row::default() };
+    app.update(AppEvent::Rows { view: id, rows: vec![Arc::new(row)] });
+}
+
+fn help_screen(app: &mut App) -> String {
+    render_at(app, 120, 40)
+}
+
+#[test]
+fn help_from_a_pod_table_opens_on_the_pods_section() {
+    let mut app = app("shop", false);
+    pods(&mut app, &[("shop", "web-1", 45)]);
+    keys(&mut app, "?");
+    let screen = help_screen(&mut app);
+    let first = screen.lines().find(|l| l.contains("keys (")).map(|_| ()).and(screen.lines().nth(1));
+    assert!(first.is_some_and(|l| l.contains("Pods")), "{screen}");
+    assert!(!screen.contains("drain") && !screen.contains("trigger"), "only this view's keys: {screen}");
+    insta::assert_snapshot!(screen);
+}
+
+#[test]
+fn help_from_logs_opens_on_the_logs_section() {
+    let mut app = app("shop", false);
+    pods(&mut app, &[("shop", "web-1", 45)]);
+    press(&mut app, KeyCode::Char('l'));
+    keys(&mut app, "?");
+    let screen = help_screen(&mut app);
+    assert!(screen.lines().nth(1).is_some_and(|l| l.contains("Logs")), "{screen}");
+    insta::assert_snapshot!(screen);
+}
+
+#[test]
+fn the_sections_are_titled_by_what_you_are_looking_at() {
+    for (cmd, title) in
+        [(":no\n", "Nodes"), (":cj\n", "CronJobs"), (":deploy\n", "Deployments"), (":pf\n", "Port-forwards (:pf)")]
+    {
+        let mut app = app("shop", false);
+        keys(&mut app, cmd);
+        keys(&mut app, "?");
+        let screen = help_screen(&mut app);
+        assert!(screen.lines().nth(1).is_some_and(|l| l.contains(title)), "{title}: {screen}");
+    }
+}
+
+#[test]
+fn searching_help_for_drain_shows_only_the_node_drain_line_and_its_section() {
+    let mut app = app("shop", false);
+    keys(&mut app, ":no\n");
+    keys(&mut app, "?/DRAIN");
+    let screen = help_screen(&mut app);
+    assert!(screen.contains("Nodes") && screen.contains("drain the node"), "{screen}");
+    for gone in ["Global", "Tables", "uncordon", "quit", "YAML"] {
+        assert!(!screen.contains(gone), "{gone}: {screen}");
+    }
+    assert!(screen.contains("/ DRAIN"), "the input sits on help's own line: {screen}");
+}
+
+#[test]
+fn bracket_keys_jump_between_sections() {
+    let mut app = app("shop", false);
+    pods(&mut app, &[("shop", "web-1", 45)]);
+    keys(&mut app, "?");
+    let at = |app: &mut App| render_at(app, 120, 14).lines().nth(1).unwrap().to_owned();
+    assert!(at(&mut app).contains("Pods"));
+    keys(&mut app, "]");
+    assert!(at(&mut app).contains("Global"), "{}", at(&mut app));
+    keys(&mut app, "]");
+    assert!(at(&mut app).contains("Tables"));
+    keys(&mut app, "[");
+    assert!(at(&mut app).contains("Global"));
+    keys(&mut app, "[");
+    assert!(at(&mut app).contains("Pods"));
+}
+
+#[test]
+fn esc_clears_the_help_search_before_it_closes_help() {
+    let mut app = app("shop", false);
+    keys(&mut app, "?/yaml");
+    press(&mut app, KeyCode::Esc);
+    assert!(app.overlay.is_some() && app.help.query.is_empty() && !app.help.typing);
+    press(&mut app, KeyCode::Esc);
+    assert!(app.overlay.is_none());
+    // enter keeps the search and leaves the input; esc clears it, then closes.
+    keys(&mut app, "?/yaml\n");
+    assert!(app.overlay.is_some() && app.help.query == "yaml" && !app.help.typing);
+    assert!(help_screen(&mut app).contains("/ yaml"));
+    press(&mut app, KeyCode::Esc);
+    assert!(app.overlay.is_some() && app.help.query.is_empty());
+    press(&mut app, KeyCode::Esc);
+    assert!(app.overlay.is_none());
+}
+
+#[test]
+fn the_events_table_hints_fullscreen_at_low_priority() {
+    let mut app = app("shop", false);
+    pod_with_uid(&mut app);
+    keys(&mut app, "E");
+    let hints = render_at(&mut app, 240, 6).lines().last().unwrap().to_owned();
+    assert!(hints.contains("<F> fullscreen") && hints.contains("<^z> faults"), "{hints}");
+    let narrow = render_at(&mut app, 60, 6).lines().last().unwrap().to_owned();
+    assert!(!narrow.contains("<F> fullscreen") && narrow.contains("<?> help"), "{narrow}");
+}
+
+#[test]
+fn fullscreen_resets_when_the_top_view_changes_kind() {
+    let mut app = app("shop", false);
+    pods(&mut app, &[("shop", "web-1", 45)]);
+    keys(&mut app, "yF");
+    assert!(app.fullscreen);
+    keys(&mut app, ":no\n");
+    assert!(!app.fullscreen, "a command to another view");
+    keys(&mut app, ":po\n");
+    pod_with_uid(&mut app);
+    keys(&mut app, "E");
+    keys(&mut app, "F");
+    assert!(app.fullscreen);
+    press(&mut app, KeyCode::Esc);
+    press(&mut app, KeyCode::Esc);
+    assert!(!app.fullscreen);
+    keys(&mut app, "yF");
+    keys(&mut app, "w");
+    assert!(app.fullscreen, "it stays while you stay in the document");
+}
+
+#[test]
+fn the_hundred_column_table_bars_keep_faults() {
+    // `^z` is the last of the LOW hints, so it is the first of them to go on
+    // a table crowded with write keys; these bars have room for it.
+    for cmd in [":ctx\n", ":pf\n"] {
+        let mut app = app("shop", false);
+        keys(&mut app, cmd);
+        let hints = render_at(&mut app, 100, 6).lines().last().unwrap().to_owned();
+        assert!(hints.contains("<^z> faults"), "{cmd}: {hints}");
+    }
 }

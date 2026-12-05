@@ -35,7 +35,7 @@ use crate::model::table::{SortKey, TableModel};
 use crate::state::Remembered;
 use command::{Command, NsArg};
 use keymap::Action;
-use overlay::{Confirm, ForwardChoice, ForwardStart, Input, InputFor, Overlay, Pending, PickFor, Picker};
+use overlay::{Confirm, ForwardChoice, ForwardStart, HelpState, Input, InputFor, Overlay, Pending, PickFor, Picker};
 use prompt::{Prompt, PromptKind};
 pub use views::{ExplainView, LogView, ObjectRef, TableMode, TableView, TextKind, TextView, View, combined_selector};
 
@@ -367,6 +367,8 @@ pub struct App {
     pub flash: Option<Flash>,
     /// Rows `?` is scrolled by; the view clamps it to what the screen allows.
     pub help_scroll: Cell<u16>,
+    /// The search and pending section jump of `?`.
+    pub help: HelpState,
     /// The running port-forwards, as the runtime last reported them.
     pub forwards: Vec<ForwardInfo>,
     /// The local-port input of the forward just asked for, and the port
@@ -422,6 +424,7 @@ impl App {
             overlay: None,
             flash: None,
             help_scroll: Cell::new(0),
+            help: HelpState::default(),
             forwards: Vec::new(),
             pending_forward: None,
             history: Vec::new(),
@@ -573,9 +576,20 @@ impl App {
         format!("k9s-rs: {}/{}", self.info.context, self.namespace.as_deref().unwrap_or("all"))
     }
 
+    /// What kind of view is on top: a table of one kind and mode, a YAML or
+    /// describe, logs, explain.
+    fn view_kind(&self) -> Option<String> {
+        self.top().map(|v| match v {
+            View::Table(t) => format!("table {:?} {}", t.mode, t.kind.plural),
+            View::Text(_) => "text".into(),
+            View::Logs(_) => "logs".into(),
+            View::Explain(_) => "explain".into(),
+        })
+    }
+
     /// Whether the view on top is a document (YAML, describe, logs,
     /// explain, events), where `F` is fullscreen.
-    fn document_on_top(&self) -> bool {
+    pub fn document_on_top(&self) -> bool {
         match self.top() {
             Some(View::Text(_) | View::Logs(_) | View::Explain(_)) => true,
             Some(View::Table(t)) => t.mode == TableMode::Resource && t.kind.plural == "events",
@@ -624,7 +638,12 @@ impl App {
     }
 
     pub fn update(&mut self, event: AppEvent) -> Vec<Effect> {
+        let before = self.view_kind();
         let mut effects = self.handle(event);
+        // Fullscreen holds only while you stay in that kind of view.
+        if self.view_kind() != before {
+            self.fullscreen = false;
+        }
         effects.extend(self.save_namespaces());
         if self.titled_ns != self.namespace {
             self.titled_ns.clone_from(&self.namespace);
@@ -917,6 +936,7 @@ impl App {
             Action::Command => self.prompt = Some(Prompt::new(&self.registry)),
             Action::Help => {
                 self.help_scroll.set(0);
+                self.help = HelpState::default();
                 self.overlay = Some(Overlay::Help);
             }
             _ => {
@@ -1440,20 +1460,55 @@ impl App {
         Vec::new()
     }
 
+    fn help_key(&mut self, key: KeyEvent) {
+        let reset = |app: &mut Self| app.help_scroll.set(0);
+        if self.help.typing {
+            match key.code {
+                KeyCode::Esc => {
+                    self.help.query.clear();
+                    self.help.typing = false;
+                    reset(self);
+                }
+                KeyCode::Enter => self.help.typing = false,
+                KeyCode::Backspace => {
+                    self.help.query.pop();
+                    reset(self);
+                }
+                KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    if self.help.query.chars().count() < MAX_TYPED {
+                        self.help.query.push(ch);
+                    }
+                    reset(self);
+                }
+                _ => {}
+            }
+            return;
+        }
+        let scroll = self.help_scroll.get();
+        match key.code {
+            KeyCode::Esc if !self.help.query.is_empty() => {
+                self.help.query.clear();
+                reset(self);
+            }
+            KeyCode::Esc | KeyCode::Char('?' | 'q') | KeyCode::Enter => self.overlay = None,
+            KeyCode::Char('/') => self.help.typing = true,
+            KeyCode::Char(']') => self.help.jump.set(1),
+            KeyCode::Char('[') => self.help.jump.set(-1),
+            KeyCode::Char('j') | KeyCode::Down => self.help_scroll.set(scroll.saturating_add(1)),
+            KeyCode::Char('k') | KeyCode::Up => self.help_scroll.set(scroll.saturating_sub(1)),
+            KeyCode::PageDown => self.help_scroll.set(scroll.saturating_add(10)),
+            KeyCode::PageUp => self.help_scroll.set(scroll.saturating_sub(10)),
+            KeyCode::Char('g') => reset(self),
+            // Clamped to the end at draw time.
+            KeyCode::Char('G') => self.help_scroll.set(u16::MAX),
+            _ => {}
+        }
+    }
+
     fn overlay_key(&mut self, key: KeyEvent) -> Vec<Effect> {
         let Some(overlay) = self.overlay.as_mut() else { return Vec::new() };
         match overlay {
-            Overlay::Help => {
-                if matches!(key.code, KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q') | KeyCode::Enter) {
-                    self.overlay = None;
-                }
-                let scroll = self.help_scroll.get();
-                match key.code {
-                    KeyCode::Char('j') | KeyCode::Down => self.help_scroll.set(scroll.saturating_add(1)),
-                    KeyCode::Char('k') | KeyCode::Up => self.help_scroll.set(scroll.saturating_sub(1)),
-                    _ => {}
-                }
-            }
+            Overlay::Help => self.help_key(key),
             Overlay::Confirm(c) => match key.code {
                 KeyCode::Esc => self.overlay = None,
                 KeyCode::Tab | KeyCode::BackTab | KeyCode::Left | KeyCode::Right => c.focus_yes = !c.focus_yes,

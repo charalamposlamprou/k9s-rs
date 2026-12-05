@@ -1,0 +1,240 @@
+//! The sections of `?`: the keys of the view on top first, then the
+//! general ones. The kind-specific predicates are shared with the hint bar
+//! (see [`KindKeys`]), so the two can't drift apart.
+
+use crate::app::{App, TableMode, TextKind, View};
+use crate::model::registry::ResourceKind;
+
+pub type Keys = Vec<(&'static str, &'static str)>;
+
+pub struct Section {
+    pub title: String,
+    pub keys: Keys,
+}
+
+/// Which kind-specific keys a resource table has.
+#[derive(Debug, Clone, Copy)]
+pub struct KindKeys {
+    pub pods: bool,
+    pub forward: bool,
+    pub scale: bool,
+    pub drain: bool,
+    pub trigger: bool,
+    pub rollback: bool,
+    pub restart: bool,
+    /// An events table is a document: `F` is fullscreen there.
+    pub events: bool,
+}
+
+impl KindKeys {
+    pub fn of(k: &ResourceKind) -> Self {
+        Self {
+            pods: k.is("", "pods"),
+            forward: k.is("", "pods") || k.is("", "services"),
+            scale: k.group == "apps" && k.plural != "daemonsets",
+            drain: k.is("", "nodes"),
+            trigger: k.is("batch", "cronjobs"),
+            rollback: k.is("apps", "deployments"),
+            restart: k.group == "apps" && k.plural != "replicasets",
+            events: k.plural == "events",
+        }
+    }
+}
+
+/// "Pods", "CronJobs", "Ingresses", "NetworkPolicies".
+fn plural_title(kind: &str) -> String {
+    if kind.ends_with('s') || kind.ends_with("sh") || kind.ends_with("ch") || kind.ends_with('x') {
+        format!("{kind}es")
+    } else if let Some(stem) = kind.strip_suffix('y').filter(|_| !kind.ends_with("ay") && !kind.ends_with("ey")) {
+        format!("{stem}ies")
+    } else {
+        format!("{kind}s")
+    }
+}
+
+/// The section of the view on top: its title and only the keys valid there.
+fn view_section(app: &App) -> Section {
+    let mut keys: Keys = Vec::new();
+    let title = match app.top() {
+        Some(View::Table(t)) => match &t.mode {
+            TableMode::Contexts => {
+                keys.push(("enter", "switch to the selected context"));
+                "Contexts".to_owned()
+            }
+            TableMode::Forwards => {
+                keys.push(("^d", "stop the selected port-forward (nothing in the cluster changes)"));
+                "Port-forwards (:pf)".to_owned()
+            }
+            TableMode::Containers { .. } => {
+                keys.extend([
+                    ("enter", "logs of the container"),
+                    ("l p", "logs, previous logs"),
+                    ("y", "YAML"),
+                    ("X", "explain: what is wrong with the object, worst first"),
+                    ("E", "events of the selected object"),
+                    ("c", "copy the selected name to the clipboard"),
+                ]);
+                if !app.readonly {
+                    keys.push(("s", "shell in the container"));
+                }
+                "Containers".to_owned()
+            }
+            TableMode::Resource => {
+                let k = KindKeys::of(&t.kind);
+                keys.extend([
+                    ("enter", "open: pods of a workload or namespace, containers of a pod, logs of a container"),
+                    ("y", "YAML"),
+                    ("d", "describe"),
+                    ("X", "explain: what is wrong with the object, worst first"),
+                    ("E", "events of the selected object"),
+                    ("J", "jump to the controller that owns the object (pod to replicaset, replicaset to deployment)"),
+                    ("c", "copy the selected name to the clipboard"),
+                    ("space", "mark the row and move down; ^space marks a range, ^\\ clears the marks"),
+                ]);
+                if k.pods {
+                    keys.push(("l p", "logs, previous logs"));
+                }
+                if k.forward {
+                    keys.push(("F", "port-forward a port to 127.0.0.1; :pf lists them"));
+                }
+                if k.events {
+                    keys.push(("F", "fullscreen: the events alone (esc or F again restores)"));
+                }
+                if !app.readonly {
+                    keys.extend([
+                        ("e", "edit in $KUBE_EDITOR / $EDITOR"),
+                        ("^d", "delete the marked rows, or the selected one (asks first)"),
+                        ("^k", "kill: delete with grace period 0 (asks first)"),
+                    ]);
+                    if k.pods {
+                        keys.push(("s", "shell in a pod or container"));
+                    } else if k.scale {
+                        keys.push(("s", "scale (asks for the count, then confirms)"));
+                    }
+                    if k.drain {
+                        keys.extend([
+                            ("u", "cordon or uncordon the node (asks first)"),
+                            ("r", "drain the node: cordon, then evict its pods (asks first)"),
+                        ]);
+                    }
+                    if k.trigger {
+                        keys.push(("t", "trigger the cronjob now (asks first)"));
+                    }
+                    if k.rollback {
+                        keys.push(("^l", "roll the deployment back to its previous revision (asks first)"));
+                    }
+                    if k.restart {
+                        keys.push(("r", "restart (asks first)"));
+                    }
+                }
+                plural_title(&t.kind.kind)
+            }
+        },
+        Some(View::Text(t)) => {
+            keys.extend([("/", "search (a regex)"), ("n N", "next, previous match"), ("w", "wrap lines")]);
+            if t.target.kind.is("", "secrets") && matches!(t.what, TextKind::Yaml { .. }) {
+                keys.push(("x", "reveal or mask the Secret's values"));
+            }
+            if !app.readonly {
+                keys.push(("e", "edit"));
+            }
+            keys.push(("F", "fullscreen: the view alone (esc or F again restores)"));
+            match t.what {
+                TextKind::Describe => "Describe".to_owned(),
+                TextKind::Yaml { .. } => "YAML".to_owned(),
+            }
+        }
+        Some(View::Logs(_)) => {
+            keys.extend([
+                ("/", "filter the lines"),
+                ("f", "follow (G too)"),
+                ("t", "timestamps"),
+                ("w", "wrap lines"),
+                ("F", "fullscreen: the view alone (esc or F again restores)"),
+            ]);
+            "Logs".to_owned()
+        }
+        Some(View::Explain(_)) => {
+            keys.extend([
+                ("enter", "describe the object a finding points at"),
+                ("l", "logs (the previous ones for a crash loop)"),
+                ("E", "events behind a finding"),
+                ("r", "refresh the report"),
+                ("w", "clip or wrap the details"),
+                ("F", "fullscreen: the view alone (esc or F again restores)"),
+            ]);
+            "Explain".to_owned()
+        }
+        None => "Resources".to_owned(),
+    };
+    Section { title, keys }
+}
+
+/// The view's section, then Global, Tables, Documents, Logs, Commands.
+pub fn sections(app: &App) -> Vec<Section> {
+    let s = |title: &str, keys: Keys| Section { title: title.to_owned(), keys };
+    vec![
+        view_section(app),
+        s(
+            "Global",
+            vec![
+                (":", "command prompt (the forms are under Commands)"),
+                ("?", "this help"),
+                ("^e", "compact: hide the header and the hint bar (again: show them)"),
+                ("q ^c", "quit"),
+            ],
+        ),
+        s(
+            "Tables",
+            vec![
+                ("/", "filter; !x inverts"),
+                ("/-l sel", "filter by label selector, applied on enter (/-l app=web,tier!=db)"),
+                ("/-f text", "fuzzy filter on names: the letters in order (/-f wb1 finds web-1)"),
+                ("esc", "clear the filter, then labels, then faults, then back"),
+                ("j k ↑ ↓", "move"),
+                ("pgup pgdn ^b ^f", "page"),
+                ("g G", "top, bottom"),
+                ("[ ]", "back, forward through the commands you typed"),
+                ("-", "the view you were on before"),
+                ("^z", "show only rows that need attention"),
+                ("0 1-9", "all namespaces, a namespace from the hint bar"),
+                ("N A S P", "sort by name, age, status, namespace (again: reverse)"),
+            ],
+        ),
+        s(
+            "Documents",
+            vec![
+                ("/", "search (a regex); n N jump between matches"),
+                ("j k ↑ ↓", "scroll"),
+                ("pgup pgdn g G", "page, top, bottom"),
+                ("F", "fullscreen in YAML, describe, logs, explain and events"),
+            ],
+        ),
+        s(
+            "Logs",
+            vec![
+                ("/", "filter the lines"),
+                ("f", "follow; G jumps to the newest line"),
+                ("t", "timestamps"),
+                ("w", "wrap lines"),
+                ("l p", "logs, previous logs, from a pod or container"),
+            ],
+        ),
+        s(
+            "Commands",
+            vec![
+                (":", "a resource (:po shop /web app=web: ns, /filter, label selector; all)"),
+                (":pf", "the port-forwards"),
+                (":ctx", "the contexts; :ctx name switches"),
+                (":explain", "explain the selected row, as X does"),
+                (":skin", "a color skin; :skin name sets it"),
+                (":q", "quit"),
+            ],
+        ),
+    ]
+}
+
+/// Every key line, flat.
+pub fn flat(app: &App) -> Keys {
+    sections(app).into_iter().flat_map(|s| s.keys).collect()
+}

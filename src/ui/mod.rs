@@ -2,6 +2,7 @@
 //! position and page size, which depend on the terminal's size.
 
 pub mod explain;
+pub mod help;
 pub mod logs;
 pub mod overlay;
 pub mod table;
@@ -12,6 +13,7 @@ use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Layout, Position, Rect};
 use ratatui::text::{Line, Span};
 
+use crate::app::overlay::Overlay;
 use crate::app::prompt::PromptKind;
 use crate::app::{App, Flash, FlashLevel, ServerVersion, TableMode, TextKind, View};
 use crate::feed::WatchHealth;
@@ -66,7 +68,8 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         draw_hints(frame, hints, fit_hints(hints_for(app), hints.width as usize));
     }
     if let Some(o) = &app.overlay {
-        overlay::draw(frame, o, &help_for(app), &app.help_scroll);
+        let sections = if matches!(o, Overlay::Help) { help::sections(app) } else { Vec::new() };
+        overlay::draw(frame, o, &sections, &app.help, &app.help_scroll);
     }
 }
 
@@ -311,30 +314,34 @@ fn hints_for(app: &App) -> Vec<Hint> {
                         hp("J", "owner", LOW),
                     ]);
                     // Lowest, so it goes before `^z` on a narrow bar; `?` lists it.
-                    if t.kind.is("", "pods") || t.kind.is("", "services") {
+                    let kk = help::KindKeys::of(&t.kind);
+                    if kk.forward {
                         hints.push(hp("F", "port-forward", LOWEST));
                     }
+                    if kk.events {
+                        hints.push(hp("F", "fullscreen", LOWEST));
+                    }
                     hints.push(hp("space", "mark", LOWEST));
-                    if t.kind.is("", "pods") {
+                    if kk.pods {
                         hints.push(h("l", "logs"));
                     }
                     if !app.readonly {
                         hints.extend([h("e", "edit"), h("^d", "delete"), h("^k", "kill")]);
-                        if t.kind.is("", "pods") {
+                        if kk.pods {
                             hints.push(h("s", "shell"));
-                        } else if t.kind.group == "apps" && t.kind.plural != "daemonsets" {
+                        } else if kk.scale {
                             hints.push(hp("s", "scale", LOW));
                         }
-                        if t.kind.is("", "nodes") {
+                        if kk.drain {
                             hints.extend([hp("u", "cordon", MEDIUM), hp("r", "drain", MEDIUM)]);
                         }
-                        if t.kind.is("batch", "cronjobs") {
+                        if kk.trigger {
                             hints.push(hp("t", "trigger", LOW));
                         }
-                        if t.kind.is("apps", "deployments") {
+                        if kk.rollback {
                             hints.push(hp("^l", "rollback", MEDIUM));
                         }
-                        if t.kind.group == "apps" && t.kind.plural != "replicasets" {
+                        if kk.restart {
                             hints.push(hp("r", "restart", LOW));
                         }
                     }
@@ -374,85 +381,9 @@ fn hints_for(app: &App) -> Vec<Hint> {
     hints
 }
 
-/// Every key of the view on top, for `?`.
+/// Every key `?` lists for the view on top, flat.
 pub fn help_for(app: &App) -> Vec<(&'static str, &'static str)> {
-    let mut keys = vec![
-        (":", "command: a resource (:po shop /web app=web: ns, /filter, label selector; all), :ctx, :skin, :q"),
-        ("/", "filter (search in YAML/describe); !x inverts"),
-        ("/-l sel", "filter by label selector, applied on enter (/-l app=web,tier!=db)"),
-        ("/-f text", "fuzzy filter on names: the letters in order (/-f wb1 finds web-1)"),
-        ("esc", "clear the filter, then labels, then faults, then back"),
-        ("j k ↑ ↓", "move"),
-        ("pgup pgdn ^b ^f", "page"),
-        ("g G", "top, bottom"),
-    ];
-    let forwards = matches!(app.top(), Some(View::Table(t)) if t.mode == TableMode::Forwards);
-    let events =
-        matches!(app.top(), Some(View::Table(t)) if t.mode == TableMode::Resource && t.kind.plural == "events");
-    match app.top() {
-        _ if forwards => keys.push(("^d", "stop the selected port-forward (nothing in the cluster changes)")),
-        Some(View::Table(_)) | None => keys.extend([
-            ("enter", "open: pods of a workload or namespace, containers of a pod, logs of a container"),
-            ("y", "YAML"),
-            ("d", "describe"),
-            ("X", "explain: what is wrong with the object, worst first"),
-            ("E", "events of the selected object"),
-            ("J", "jump to the controller that owns the object (pod to replicaset, replicaset to deployment)"),
-            ("c", "copy the selected name to the clipboard"),
-            if events {
-                ("F", "fullscreen: the events alone (esc or F again restores)")
-            } else {
-                ("F", "port-forward a pod's or service's port to 127.0.0.1; :pf lists them")
-            },
-            ("l p", "logs, previous logs (pods and containers)"),
-            ("[ ]", "back, forward through the commands you typed"),
-            ("-", "the view you were on before"),
-            ("space", "mark the row and move down; ^space marks a range, ^\\ clears the marks"),
-            ("^z", "show only rows that need attention"),
-            ("0 1-9", "all namespaces, a namespace from the hint bar"),
-            ("N A S P", "sort by name, age, status, namespace (again: reverse)"),
-        ]),
-        _ => {}
-    }
-    if !app.readonly && !forwards {
-        match app.top() {
-            Some(View::Table(_)) | None => keys.extend([
-                ("e", "edit in $KUBE_EDITOR / $EDITOR"),
-                ("^d", "delete the marked rows, or the selected one (asks first)"),
-                ("^k", "kill: delete with grace period 0 (asks first)"),
-                ("s", "shell in a pod or container; scale a deployment, statefulset, replicaset"),
-                ("r", "restart a deployment, statefulset, daemonset; drain a node (asks first)"),
-                ("u", "cordon or uncordon a node (asks first)"),
-                ("t", "trigger a cronjob now (asks first)"),
-                ("^l", "roll a deployment back to its previous revision (asks first)"),
-            ]),
-            Some(View::Text(_)) => keys.push(("e", "edit")),
-            _ => {}
-        }
-    }
-    match app.top() {
-        Some(View::Table(_)) | None => {}
-        Some(View::Text(_)) => {
-            keys.extend([("n N", "next, previous match"), ("w", "wrap lines"), ("x", "reveal or mask a Secret")])
-        }
-        Some(View::Logs(_)) => keys.extend([("f", "follow (G too)"), ("t", "timestamps"), ("w", "wrap lines")]),
-        Some(View::Explain(_)) => keys.extend([
-            ("enter", "describe the object a finding points at"),
-            ("l", "logs (the previous ones for a crash loop)"),
-            ("E", "events behind a finding"),
-            ("r", "refresh the report"),
-            ("w", "clip or wrap the details"),
-        ]),
-    }
-    if matches!(app.top(), Some(View::Text(_) | View::Logs(_) | View::Explain(_))) {
-        keys.push(("F", "fullscreen: the view alone (esc or F again restores)"));
-    }
-    keys.extend([
-        ("^e", "compact: hide the header and the hint bar (again: show them)"),
-        ("?", "this help"),
-        ("q ^c", "quit"),
-    ]);
-    keys
+    help::flat(app)
 }
 
 fn draw_hints(frame: &mut Frame, area: Rect, hints: Vec<Hint>) {
