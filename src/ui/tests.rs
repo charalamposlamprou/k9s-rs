@@ -1212,16 +1212,27 @@ fn high_contrast_underlines_the_cursor_instead_of_tinting_it() {
 }
 
 #[test]
-fn an_ok_row_under_the_cursor_has_an_explicit_colour_in_every_palette() {
+/// An Ok row under a tinted cursor gets an explicit colour that reads on
+/// the tint. High contrast has no tint, so it keeps the terminal's own
+/// colour (readable on light and dark terminals), bold and underlined.
+fn an_ok_row_under_the_cursor_has_an_explicit_colour_on_a_tint() {
     for palette in [theme::Palette::dark(), theme::Palette::light(), theme::Palette::high_contrast()] {
         let mut app = app("shop", false);
         pods(&mut app, &[("shop", "api-1", 45), ("shop", "web-crash", 60)]);
         let buf = buffer_with(palette, &mut app);
         let (x, y) = find(&buf, "api-1");
-        assert_ne!(palette.cursor_fg, Color::Reset, "{palette:?}");
-        assert_eq!(buf[(x, y)].fg, palette.cursor_fg, "{palette:?}");
-        assert_eq!(buf[(x, y)].bg, palette.cursor_bg.unwrap_or(Color::Reset));
-        assert_ne!(Some(palette.cursor_fg), palette.cursor_bg, "readable");
+        let cell = &buf[(x, y)];
+        match palette.cursor_bg {
+            Some(tint) => {
+                assert_ne!(palette.cursor_fg, Color::Reset, "{palette:?}");
+                assert_ne!(palette.cursor_fg, tint, "readable");
+                assert_eq!((cell.fg, cell.bg), (palette.cursor_fg, tint), "{palette:?}");
+            }
+            None => {
+                assert_eq!((cell.fg, cell.bg), (Color::Reset, Color::Reset), "the terminal's own colour");
+                assert!(cell.modifier.contains(Modifier::BOLD | Modifier::UNDERLINED));
+            }
+        }
     }
 }
 

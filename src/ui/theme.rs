@@ -31,7 +31,8 @@ pub struct Palette {
     /// and `cursor_fg` stay readable on. None: no tint (see `cursor_modifier`).
     pub cursor_bg: Option<Color>,
     /// The text of an Ok row under the cursor; other rows keep their
-    /// health colour. Explicit, so it never depends on the terminal's own.
+    /// health colour. Explicit where there is a tint, so it reads on it;
+    /// `Reset` (the terminal's own) where there is none.
     pub cursor_fg: Color,
     /// Added to the cursor row.
     pub cursor_modifier: Modifier,
@@ -106,7 +107,8 @@ impl Palette {
             // No 16-color tint keeps red, yellow and grey text readable
             // everywhere, so the cursor is underlined instead.
             cursor_bg: None,
-            cursor_fg: Color::White,
+            // Untinted, so the terminal's own text colour reads on any background.
+            cursor_fg: Color::Reset,
             cursor_modifier: Modifier::BOLD.union(Modifier::UNDERLINED),
             changed: Color::LightMagenta,
             badges: [
