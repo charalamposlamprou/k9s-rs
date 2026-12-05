@@ -4,9 +4,9 @@ expression: render(&mut app)
 ---
 " —   default                                                                            ○ no context"
 "╭ contexts[2] ─────────────────────────────────────────────────────────────────────────────────────╮"
-"│NAME↑         CURRENT    CLUSTER       USER        NAMESPACE    SERVER                            │"
-"▌kind-dev                 kind-dev      kind-dev    default      https://127.0.0.1:6443/           │"
-"│kind-other               kind-other    kind-dev    default      https://127.0.0.1:6443/           │"
+"│NAME↑                 CURRENT    CLUSTER       USER        NAMESPACE    SERVER                    │"
+"▌ dev    kind-dev                 kind-dev      kind-dev    default      https://127.0.0.1:6443/   │"
+"│ other  kind-other               kind-other    kind-dev    default      https://127.0.0.1:6443/   │"
 "│                                                                                                  │"
 "╰──────────────────────────────────────────────────────────────────────────────────────────────────╯"
 " contexts                                                                                           "

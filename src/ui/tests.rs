@@ -2352,3 +2352,59 @@ fn a_user_or_cluster_differing_by_case_or_a_kind_prefix_is_not_repeated() {
     let first = header_at(&mut app, 160);
     assert!(!first.contains("user") && !first.contains("cluster"), "{first}");
 }
+
+fn picker_app() -> App {
+    let info = |name: &str| crate::cluster::ClusterInfo {
+        context: name.into(),
+        cluster: name.into(),
+        user: "u".into(),
+        ..FakeCluster::info()
+    };
+    let mut app = app("shop", false);
+    app.config = crate::config::parse("[[context]]\nmatch = \"sandbox\"\nalias = \"play\"\n").unwrap().0;
+    app.contexts =
+        vec![info("arn:aws:eks:eu-west-1:123456789012:cluster/prod-payments"), info("kind-dev"), info("sandbox")];
+    app.server_version = ServerVersion::Known("v1.35.0".into());
+    keys(&mut app, ":ctx\n");
+    app
+}
+
+#[test]
+fn the_ctx_picker_shows_each_contexts_pill_before_its_full_name() {
+    let mut app = picker_app();
+    let screen = render_at(&mut app, 170, 10);
+    let line =
+        |needle: &str| screen.lines().find(|l| l.contains(needle)).unwrap_or_else(|| panic!("{needle}\n{screen}"));
+    let prod = line("arn:aws:eks");
+    assert!(prod.contains(" PROD prod-payments  arn:aws:eks:eu-west-1:123456789012:cluster/prod-payments"), "{screen}");
+    let kind = line("kind-dev");
+    assert!(kind.contains(" dev ") && !kind.contains("PROD") && kind.contains('*'), "{screen}");
+    // An alias from the config, no TAG.
+    assert!(line("sandbox").contains(" play "), "{screen}");
+    insta::assert_snapshot!(screen);
+}
+
+#[test]
+fn the_ctx_picker_colours_a_prod_pill_red_in_dark() {
+    let mut app = picker_app();
+    let dark = theme::Palette::dark();
+    let buf = theme::with(dark, || {
+        let mut term = Terminal::new(TestBackend::new(120, 10)).unwrap();
+        term.draw(|f| draw(f, &mut app)).unwrap();
+        term.backend().buffer().clone()
+    });
+    let find = |name: &str| {
+        (0..buf.area.height)
+            .flat_map(|y| (0..buf.area.width).map(move |x| (x, y)))
+            .find(|&(x, y)| (0..name.len() as u16).all(|i| buf[(x + i, y)].symbol() == &name[i as usize..=i as usize]))
+            .expect(name)
+    };
+    let (x, y) = find("PROD");
+    assert_eq!((buf[(x, y)].bg, buf[(x, y)].fg), (dark.env_prod, dark.on_env));
+    assert!(buf[(x, y)].modifier.contains(Modifier::BOLD));
+    // The full name next to it is plain row text, not on the pill's colour.
+    let (x, y) = find("arn:aws:eks");
+    assert_ne!(buf[(x, y)].bg, dark.env_prod);
+    let (x, y) = find("play");
+    assert_eq!(buf[(x, y)].bg, dark.env_neutral);
+}

@@ -9,12 +9,14 @@ use ratatui::layout::Rect;
 use ratatui::style::Modifier;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Paragraph, Widget, Wrap};
+use unicode_width::UnicodeWidthStr;
 
 use super::theme;
 use crate::app::{TableMode, TableView};
 use crate::feed::WatchHealth;
 use crate::model::age::{self, AgeBuf};
 use crate::model::columns::ColKind;
+use crate::model::identity::Pill;
 use crate::model::table::SortKey;
 
 /// Space between columns.
@@ -66,6 +68,16 @@ pub fn draw(buf: &mut Buffer, area: Rect, view: &mut TableView, now: i64, clock:
     for (i, c) in cols.iter().enumerate() {
         layout.push((c.name.as_str(), widths[i + 2] as u16, c.kind, SortKey::Column(i), Some(i), c.optional));
     }
+    // The picker's pills come before each context's name, in the NAME
+    // column: wide enough for the longest, and a cell between.
+    let pill_w = if view.mode == TableMode::Contexts {
+        (0..model.len()).filter_map(|i| model.row(i)?.pill.as_ref().map(pill_text)).map(|t| t.width() as u16).max()
+    } else {
+        None
+    };
+    if let Some(w) = pill_w {
+        layout[usize::from(show_ns)].1 += w + 1;
+    }
     // Too wide? Shrink the widest of NAME (not below NAME_FLOOR) and the
     // text columns (not below their header). If that is not enough, hide
     // optional columns from the right first: they count as hidden on the
@@ -86,7 +98,8 @@ pub fn draw(buf: &mut Buffer, area: Rect, view: &mut TableView, now: i64, clock:
                 }
             }
         }
-        let name_floor = layout[name_col].1.min(NAME_FLOOR);
+        // The picker keeps the full context name: the other columns give way.
+        let name_floor = if pill_w.is_some() { layout[name_col].1 } else { layout[name_col].1.min(NAME_FLOOR) };
         // Scrolling, NAME never shrinks so far that every column fits: the
         // optional columns stay out of sight on the right, to scroll to.
         while overflow > u16::from(!fit) {
@@ -315,7 +328,14 @@ pub fn draw(buf: &mut Buffer, area: Rect, view: &mut TableView, now: i64, clock:
             };
             let start = if *kind == ColKind::Number { x + w.saturating_sub(text.chars().count() as u16) } else { x };
             let style = if cell.is_none() && i == name_col { name_style } else { style };
-            let room = (x + w - start) as usize;
+            let (mut start, mut w_left) = (start, x + w - start);
+            if let (Some(pw), Some(pill), true) = (pill_w, &row.pill, cell.is_none() && i == name_col) {
+                let shown = pill_text(pill);
+                buf.set_stringn(start, y, &shown, w_left as usize, theme::env_pill(pill.env));
+                let used = (pw + 1).min(w_left);
+                (start, w_left) = (start + used, w_left - used);
+            }
+            let room = w_left as usize;
             if cut.contains(&layout[i].0) && text.chars().count() > room && room > 0 {
                 let head: String = text.chars().take(room - 1).collect();
                 buf.set_stringn(start, y, format!("{head}…"), room, style);
@@ -326,6 +346,14 @@ pub fn draw(buf: &mut Buffer, area: Rect, view: &mut TableView, now: i64, clock:
         }
     }
     height
+}
+
+/// A context's pill as the header draws it: ` TAG alias `.
+fn pill_text(p: &Pill) -> String {
+    match &p.tag {
+        Some(t) => format!(" {t} {} ", p.alias),
+        None => format!(" {} ", p.alias),
+    }
 }
 
 /// What a table lists, in the plural: "pods", "nodes", "containers".

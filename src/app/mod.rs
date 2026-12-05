@@ -17,7 +17,7 @@ use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
 
 use crate::cluster::{Cluster, ClusterInfo, LogOpts, LogTarget, WatchParams};
-use crate::config::{GuardAction, Settings, Skin};
+use crate::config::{Config, GuardAction, Settings, Skin};
 use crate::explain_gather::ExplainKinds;
 use crate::feed::{PodCounts, WatchHealth};
 use crate::model::age;
@@ -26,6 +26,7 @@ use crate::model::drain::{DrainPlan, count};
 use crate::model::explain::Finding;
 use crate::model::filter::Filter;
 use crate::model::guardrail::{Verdict, evaluate};
+use crate::model::identity;
 use crate::model::ports::{ForwardInfo, ForwardState, default_local};
 use crate::model::registry::{Registry, ResourceKind};
 use crate::model::rollout::RollbackTarget;
@@ -437,6 +438,9 @@ pub struct App {
     pub info: ClusterInfo,
     /// The kubeconfig's contexts, for `:ctx`.
     pub contexts: Vec<ClusterInfo>,
+    /// The loaded config, for each context's own pill in `:ctx` (its badge
+    /// and alias come from that context's section, not the current one's).
+    pub config: Config,
     /// The namespace new views open in; `None` is all namespaces.
     pub namespace: Option<String>,
     pub readonly: bool,
@@ -504,6 +508,7 @@ impl App {
         let mut app = Self {
             info,
             contexts: Vec::new(),
+            config: Config::default(),
             namespace: Some(namespace.clone()),
             readonly,
             settings: Settings { readonly, ..Settings::default() },
@@ -2633,7 +2638,9 @@ impl App {
             .iter()
             .map(|c| {
                 let current = if c.context == self.info.context { "*" } else { "" };
+                let pill = identity::pill(&c.context, &self.config.settings_for(&c.context, false));
                 Arc::new(Row {
+                    pill: Some(pill),
                     key: c.context.clone(),
                     name: c.context.clone(),
                     cells: vec![

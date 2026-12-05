@@ -20,7 +20,7 @@ The header has one job above all others: before you press a key that changes som
 
 ## Non-goals and anti-goals
 
-- No CPU or memory figures. They belong in pulses (M17).
+- No CPU or memory figures. They belong in pulses (M18).
 - No multi-line header and no key menu. Keys live in `?` and the hint bar.
 - **Anti-goal:** prod and non-prod looking alike. If a design makes them look the same in a quick glance, it has failed, however clean it is.
 

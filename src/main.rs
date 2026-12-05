@@ -96,6 +96,7 @@ fn main() -> Result<()> {
     } else {
         app.settings.skin
     };
+    app.config = (*config).clone();
     theme::set(Palette::for_skin(skin, dark_background));
     app.flash_config_warnings(&warnings);
     let res = tui::run(&rt, cluster, connector, app, tui::Memory { path: state_path, state }, dark_background);
