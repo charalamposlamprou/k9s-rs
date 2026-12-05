@@ -10,4 +10,4 @@ expression: screen
 "╰──────────────────────────────────────────────────────────────────────────────────────────────────╯"
 " pods(shop)                                         <0> all  <1> shop  <2> default  <3> kube-system "
 " ✓ deleted 5 pods                                                                                   "
-" <:> command  <?> help  </> filter  <enter> open  <l> logs  <e> edit  <^d> delete  <q> quit         "
+" <:> command  <?> help  </> filter  <enter> open  <l> logs  <e> edit  <^z> faults  <q> quit         "

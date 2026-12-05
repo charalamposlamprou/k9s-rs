@@ -557,7 +557,7 @@ fn explain_hints_and_help() {
     assert!(screen.contains("refresh the report") && screen.contains("events behind a finding"), "{screen}");
     let mut app = app_rw();
     pods(&mut app, &[("shop", "web-1", 45)]);
-    let hints = render_at(&mut app, 160, 6).lines().last().unwrap().to_owned();
+    let hints = render_at(&mut app, 200, 6).lines().last().unwrap().to_owned();
     assert!(hints.contains("<d> describe  <X> explain"), "{hints}");
 }
 
@@ -647,7 +647,7 @@ fn containers_table_hints_offer_events() {
     press(&mut app, KeyCode::Enter);
     let hints = hints_for(&app);
     assert!(hints.iter().any(|h| h.key == "E" && h.what == "events"), "{hints:?}");
-    assert!(render_at(&mut app, 120, 10).contains("<E> events"));
+    assert!(render_at(&mut app, 160, 10).contains("<E> events"));
 }
 
 #[test]
@@ -1072,7 +1072,7 @@ fn esc_clears_the_help_search_before_it_closes_help() {
 }
 
 #[test]
-fn the_events_table_hints_fullscreen_at_low_priority() {
+fn the_events_table_hints_fullscreen_at_the_lowest_priority() {
     let mut app = app("shop", false);
     pod_with_uid(&mut app);
     keys(&mut app, "E");
@@ -1105,12 +1105,25 @@ fn fullscreen_resets_when_the_top_view_changes_kind() {
 
 #[test]
 fn the_hundred_column_table_bars_keep_faults() {
-    // `^z` is the last of the LOW hints, so it is the first of them to go on
-    // a table crowded with write keys; these bars have room for it.
+    // `^z` is never dropped, however crowded the table's bar is.
+    {
+        let mut app = app("shop", false);
+        pods(&mut app, &[("shop", "web-1", 45)]);
+        let hints = render_at(&mut app, 100, 6).lines().last().unwrap().to_owned();
+        assert!(hints.contains("<^z> faults"), "read-write pods: {hints}");
+    }
     for cmd in [":ctx\n", ":pf\n"] {
         let mut app = app("shop", false);
         keys(&mut app, cmd);
         let hints = render_at(&mut app, 100, 6).lines().last().unwrap().to_owned();
         assert!(hints.contains("<^z> faults"), "{cmd}: {hints}");
     }
+}
+
+#[test]
+fn two_bracket_presses_between_draws_move_two_sections() {
+    let mut app = app("shop", false);
+    pods(&mut app, &[("shop", "web-1", 45)]);
+    keys(&mut app, "?]]");
+    assert!(render_at(&mut app, 120, 14).lines().nth(1).unwrap().contains("Tables"));
 }

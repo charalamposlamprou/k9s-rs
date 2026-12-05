@@ -104,7 +104,8 @@ fn help_box(frame: &mut Frame, sections: &[Section], help: &HelpState, scroll: &
     let width = all().map(|(_, d)| d.chars().count()).max().unwrap_or(20) + key_w + 6;
     let total = sections.iter().map(|s| s.keys.len() + 1).sum::<usize>();
     let searching = help.typing || !help.query.is_empty();
-    // The box keeps its size while a search narrows the lines.
+    // Sized for every line, so it doesn't shrink while a search narrows them;
+    // the search line adds one row.
     let area = centered(frame.area(), width.max(40) as u16, (total + 2 + usize::from(searching)) as u16);
     frame.render_widget(Clear, area);
 
@@ -144,10 +145,13 @@ fn help_box(frame: &mut Frame, sections: &[Section], help: &HelpState, scroll: &
     let body = Rect { height: body_h, ..inner };
     // `]` and `[` were pressed since the last draw: move to a section title.
     let mut offset = scroll.get() as usize;
-    match help.jump.take() {
-        1 => offset = titles.iter().copied().find(|t| *t > offset).unwrap_or(offset),
-        -1 => offset = titles.iter().copied().rev().find(|t| *t < offset).unwrap_or(offset),
-        _ => {}
+    let jump = help.jump.take();
+    for _ in 0..jump.unsigned_abs() {
+        offset = if jump > 0 {
+            titles.iter().copied().find(|t| *t > offset).unwrap_or(offset)
+        } else {
+            titles.iter().copied().rev().find(|t| *t < offset).unwrap_or(offset)
+        };
     }
     // Too tall for the screen: j and k scroll it.
     let hidden = lines.len().saturating_sub(body_h as usize);

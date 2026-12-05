@@ -151,6 +151,7 @@ pub struct HelpState {
     pub query: String,
     /// The search input has the keys.
     pub typing: bool,
-    /// 1: to the next section title, -1: to the previous one.
+    /// Section titles to move by since the last draw: `]` adds one, `[`
+    /// takes one.
     pub jump: Cell<i8>,
 }

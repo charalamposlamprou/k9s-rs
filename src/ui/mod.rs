@@ -372,7 +372,7 @@ fn hints_for(app: &App) -> Vec<Hint> {
         None => {}
     }
     if matches!(app.top(), Some(View::Table(_))) {
-        hints.push(hp("^z", "faults", LOW));
+        hints.push(hp("^z", "faults", ALWAYS));
     }
     if matches!(app.top(), Some(View::Text(_) | View::Logs(_) | View::Explain(_))) {
         hints.push(hp("F", "fullscreen", LOWEST));

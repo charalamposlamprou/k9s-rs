@@ -576,14 +576,25 @@ impl App {
         format!("k9s-rs: {}/{}", self.info.context, self.namespace.as_deref().unwrap_or("all"))
     }
 
-    /// What kind of view is on top: a table of one kind and mode, a YAML or
-    /// describe, logs, explain.
-    fn view_kind(&self) -> Option<String> {
+    /// What kind of view is on top, as a small key that compares without
+    /// allocating: the view's type, a table's mode, a hash of its kind.
+    fn view_kind(&self) -> Option<(u8, u8, u64)> {
+        use std::hash::{Hash, Hasher};
         self.top().map(|v| match v {
-            View::Table(t) => format!("table {:?} {}", t.mode, t.kind.plural),
-            View::Text(_) => "text".into(),
-            View::Logs(_) => "logs".into(),
-            View::Explain(_) => "explain".into(),
+            View::Table(t) => {
+                let mode = match t.mode {
+                    TableMode::Resource => 0,
+                    TableMode::Containers { .. } => 1,
+                    TableMode::Contexts => 2,
+                    TableMode::Forwards => 3,
+                };
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                t.kind.plural.hash(&mut h);
+                (0, mode, h.finish())
+            }
+            View::Text(_) => (1, 0, 0),
+            View::Logs(_) => (2, 0, 0),
+            View::Explain(_) => (3, 0, 0),
         })
     }
 
@@ -1492,8 +1503,8 @@ impl App {
             }
             KeyCode::Esc | KeyCode::Char('?' | 'q') | KeyCode::Enter => self.overlay = None,
             KeyCode::Char('/') => self.help.typing = true,
-            KeyCode::Char(']') => self.help.jump.set(1),
-            KeyCode::Char('[') => self.help.jump.set(-1),
+            KeyCode::Char(']') => self.help.jump.set(self.help.jump.get().saturating_add(1)),
+            KeyCode::Char('[') => self.help.jump.set(self.help.jump.get().saturating_sub(1)),
             KeyCode::Char('j') | KeyCode::Down => self.help_scroll.set(scroll.saturating_add(1)),
             KeyCode::Char('k') | KeyCode::Up => self.help_scroll.set(scroll.saturating_sub(1)),
             KeyCode::PageDown => self.help_scroll.set(scroll.saturating_add(10)),
