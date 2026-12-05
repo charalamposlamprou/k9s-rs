@@ -87,7 +87,12 @@ fn header_flags_readonly_and_unreachable() {
 
 #[test]
 fn picker_shows_contexts_without_claiming_unreachable() {
-    let mut app = App::picker(FakeCluster::new().contexts_list(), false, Some("no context named \"x\"".into()));
+    let mut app = App::picker(
+        FakeCluster::new().contexts_list(),
+        false,
+        Some("no context named \"x\"".into()),
+        Default::default(),
+    );
     app.start();
     insta::assert_snapshot!(render(&mut app));
 }
@@ -1482,8 +1487,12 @@ fn two_bracket_presses_between_draws_move_two_sections() {
 // ---- M13: health under the cursor, recent changes -------------------------
 
 fn buffer_with(palette: theme::Palette, app: &mut App) -> ratatui::buffer::Buffer {
+    buffer_at(app, palette, 100, 10)
+}
+
+fn buffer_at(app: &mut App, palette: theme::Palette, width: u16, height: u16) -> ratatui::buffer::Buffer {
     theme::with(palette, || {
-        let mut term = Terminal::new(TestBackend::new(100, 10)).unwrap();
+        let mut term = Terminal::new(TestBackend::new(width, height)).unwrap();
         term.draw(|f| draw(f, app)).unwrap();
         term.backend().buffer().clone()
     })
@@ -1493,8 +1502,16 @@ fn buffer_with(palette: theme::Palette, app: &mut App) -> ratatui::buffer::Buffe
 fn find(buf: &ratatui::buffer::Buffer, text: &str) -> (u16, u16) {
     (0..buf.area.height)
         .flat_map(|y| (0..buf.area.width).map(move |x| (x, y)))
-        .find(|&(x, y)| (0..text.len() as u16).all(|i| buf[(x + i, y)].symbol() == &text[i as usize..=i as usize]))
+        .find(|&(x, y)| {
+            x as usize + text.len() <= buf.area.width as usize
+                && (0..text.len() as u16).all(|i| buf[(x + i, y)].symbol() == &text[i as usize..=i as usize])
+        })
         .expect(text)
+}
+
+/// The red badge, (background, text), which a guessed prod also uses.
+fn red(p: &theme::Palette) -> (Color, Color) {
+    p.badges[crate::config::BadgeColor::Red as usize]
 }
 
 /// `pods`, then a live update in which `name` restarted, as of `at`.
@@ -2334,7 +2351,7 @@ fn product_catalog_dev_is_green_and_not_prod() {
     let buf = buffer_with(dark, &mut app);
     let (x, y) = find(&buf, "product-catalog-dev");
     assert_eq!((buf[(x, y)].bg, buf[(x, y)].fg), (dark.env_dev, dark.on_env));
-    assert_ne!(buf[(x, y)].bg, dark.env_prod);
+    assert_ne!(buf[(x, y)].bg, red(&dark).0);
     assert!(!header_at(&mut app, 120).contains("PROD"));
 }
 
@@ -2348,12 +2365,12 @@ fn every_palette_draws_the_prod_pill_with_its_tag() {
         assert_eq!((x, y), (1, 0), "{palette:?}");
         for cx in 0..=x + 16 {
             let c = &buf[(cx, y)];
-            assert_eq!((c.bg, c.fg), (palette.env_prod, palette.on_env), "{palette:?} at {cx}");
+            assert_eq!((c.bg, c.fg), red(&palette), "{palette:?} at {cx}");
             assert!(c.modifier.contains(Modifier::BOLD));
         }
         // The namespace pill is drawn apart from it.
         let (nx, _) = find(&buf, "payments ");
-        assert_ne!(buf[(nx, y)].bg, palette.env_prod);
+        assert_ne!(buf[(nx, y)].bg, red(&palette).0);
     }
 }
 
@@ -2373,17 +2390,22 @@ fn a_user_or_cluster_differing_by_case_or_a_kind_prefix_is_not_repeated() {
     assert!(!first.contains("user") && !first.contains("cluster"), "{first}");
 }
 
+/// Started on the picker with a config, then switched to `kind-dev`, then
+/// back on `:ctx`: the config reaches the pills the way it does at runtime.
 fn picker_app() -> App {
-    let info = |name: &str| crate::cluster::ClusterInfo {
-        context: name.into(),
-        cluster: name.into(),
-        user: "u".into(),
-        ..FakeCluster::info()
-    };
-    let mut app = app("shop", false);
-    app.config = crate::config::parse("[[context]]\nmatch = \"sandbox\"\nalias = \"play\"\n").unwrap().0;
-    app.contexts =
-        vec![info("arn:aws:eks:eu-west-1:123456789012:cluster/prod-payments"), info("kind-dev"), info("sandbox")];
+    let config = crate::config::parse("[[context]]\nmatch = \"sandbox\"\nalias = \"play\"\n").unwrap().0;
+    let contexts = vec![
+        ctx_info("arn:aws:eks:eu-west-1:123456789012:cluster/prod-payments"),
+        ctx_info("kind-dev"),
+        ctx_info("sandbox"),
+    ];
+    let settings = Box::new(config.settings_for("kind-dev", false));
+    let mut app = App::picker(contexts.clone(), false, None, config);
+    app.start();
+    let remembered = crate::state::Remembered { namespace: Some("shop".into()), ..Default::default() };
+    app.update(AppEvent::ContextSwitched { info: FakeCluster::info(), contexts, settings, remembered });
+    app.now = T0 + 25 * 3600;
+    app.flash = None;
     app.server_version = ServerVersion::Known("v1.35.0".into());
     keys(&mut app, ":ctx\n");
     app
@@ -2420,11 +2442,11 @@ fn the_ctx_picker_colours_a_prod_pill_red_in_dark() {
             .expect(name)
     };
     let (x, y) = find("PROD");
-    assert_eq!((buf[(x, y)].bg, buf[(x, y)].fg), (dark.env_prod, dark.on_env));
+    assert_eq!((buf[(x, y)].bg, buf[(x, y)].fg), red(&dark));
     assert!(buf[(x, y)].modifier.contains(Modifier::BOLD));
     // The full name next to it is plain row text, not on the pill's colour.
     let (x, y) = find("arn:aws:eks");
-    assert_ne!(buf[(x, y)].bg, dark.env_prod);
+    assert_ne!(buf[(x, y)].bg, red(&dark).0);
     // The neutral pill: the first cell of the `sandbox` row, by position.
     let (_, y) = find("sandbox");
     assert_eq!(buf[(2, y)].bg, dark.env_neutral);
@@ -2457,4 +2479,108 @@ fn the_ctx_filter_matches_an_alias_and_a_tag() {
     keys(&mut app, "/PROD\n");
     let screen = render_at(&mut app, 170, 10);
     assert!(screen.contains("arn:aws:eks") && !screen.contains("sandbox"), "{screen}");
+}
+
+// ---- the config on every path, live state on every view ------------------
+
+fn ctx_info(name: &str) -> crate::cluster::ClusterInfo {
+    crate::cluster::ClusterInfo { context: name.into(), cluster: name.into(), user: "u".into(), ..FakeCluster::info() }
+}
+
+#[test]
+fn a_picker_start_shows_the_configured_badge_and_alias() {
+    let config = crate::config::parse(
+        "[[context]]\nmatch = \"payments-eu\"\nbadge = \"prod\"\n[[context]]\nmatch = \"sandbox\"\nalias = \"play\"\n",
+    )
+    .unwrap()
+    .0;
+    let mut app = App::picker(vec![ctx_info("payments-eu"), ctx_info("sandbox")], false, None, config);
+    app.start();
+    let dark = theme::Palette::dark();
+    let buf = buffer_at(&mut app, dark, 120, 10);
+    let (x, y) = find(&buf, "PROD");
+    assert_eq!((buf[(x, y)].bg, buf[(x, y)].fg), red(&dark), "PROD on the prod red");
+    let (_, y) = find(&buf, "sandbox");
+    let row: String = (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect();
+    assert!(row.contains(" play "), "{row}");
+}
+
+#[test]
+fn a_ctx_switch_keeps_the_config_for_the_next_picker() {
+    let config = crate::config::parse(
+        "[[context]]\nmatch = \"payments-eu\"\nbadge = \"prod\"\n[[context]]\nmatch = \"sandbox\"\nalias = \"play\"\n",
+    )
+    .unwrap()
+    .0;
+    let contexts = vec![ctx_info("payments-eu"), ctx_info("sandbox")];
+    let settings = Box::new(config.settings_for("sandbox", false));
+    let mut app = App::picker(contexts.clone(), false, None, config);
+    app.start();
+    app.update(AppEvent::ContextSwitched {
+        info: ctx_info("sandbox"),
+        contexts,
+        settings,
+        remembered: Default::default(),
+    });
+    keys(&mut app, ":ctx\n");
+    let screen = render_at(&mut app, 120, 10);
+    let line =
+        |needle: &str| screen.lines().find(|l| l.contains(needle)).unwrap_or_else(|| panic!("{needle}\n{screen}"));
+    assert!(line("payments-eu").contains("PROD"), "{screen}");
+    assert!(line("sandbox").contains(" play "), "{screen}");
+    keys(&mut app, "/play\n");
+    let screen = render_at(&mut app, 120, 10);
+    assert!(screen.contains("sandbox") && !screen.contains("payments-eu"), "{screen}");
+}
+
+#[test]
+fn document_views_speak_for_the_watched_table_below() {
+    for key in ["y", "d", "l"] {
+        let mut app = app("shop", false);
+        app.server_version = ServerVersion::Known("v1.35.0".into());
+        three_pods(&mut app);
+        let id = top_id(&app);
+        let health =
+            WatchHealth::Reconnecting { since: app.now - 12, error: "Unauthorized".into(), unreachable: false };
+        app.update(AppEvent::WatchHealth { view: id, health });
+        keys(&mut app, key);
+        assert!(!matches!(app.top(), Some(View::Table(_))), "{key} opens a document view");
+        let first = header_at(&mut app, 80);
+        assert!(first.contains("⟳ reconnecting 12s") && !first.contains("live"), "{key}: {first}");
+        // Back to live, with no word left over.
+        app.update(AppEvent::WatchHealth { view: id, health: WatchHealth::Live });
+        let first = header_at(&mut app, 80);
+        assert!(first.contains("● live") && !first.contains("reconnecting"), "{key}: {first}");
+    }
+}
+
+#[test]
+fn a_guessed_and_a_configured_env_share_one_colour() {
+    use crate::model::identity::{Env, pill};
+    let settings = |toml: &str| crate::config::parse(toml).unwrap().0.settings_for("x", false);
+    let prod = pill("x", &settings("[[context]]\nmatch = \"x\"\nbadge = \"prod\"\n"));
+    let staging = pill("x", &settings("[[context]]\nmatch = \"x\"\nbadge = \"staging\"\n"));
+    let blue = pill("x", &settings("[[context]]\nmatch = \"x\"\nbadge = \"prod\"\nbadge_color = \"blue\"\n"));
+    for palette in [theme::Palette::dark(), theme::Palette::light(), theme::Palette::high_contrast()] {
+        theme::with(palette, || {
+            assert_eq!(theme::env_pill(prod.env), theme::env_pill(Env::Prod), "{palette:?}");
+            assert_eq!(theme::env_pill(staging.env), theme::env_pill(Env::Staging), "{palette:?}");
+            assert_ne!(theme::env_pill(Env::Prod), theme::env_pill(Env::Staging), "{palette:?}");
+            assert_eq!(theme::env_pill(blue.env), theme::badge(crate::config::BadgeColor::Blue), "{palette:?}");
+            assert_ne!(theme::env_pill(blue.env), theme::env_pill(Env::Prod), "{palette:?}");
+        });
+    }
+}
+
+#[test]
+fn a_narrow_help_title_drops_the_version_before_esc_to_close() {
+    for w in [60, 64, 70, 75] {
+        let mut app = app("shop", false);
+        keys(&mut app, "?");
+        let screen = render_at(&mut app, w, 24);
+        assert!(screen.contains("esc to close"), "{w}: {screen}");
+    }
+    let mut app = app("shop", false);
+    keys(&mut app, "?");
+    assert!(render_at(&mut app, 120, 24).contains("k9s-rs X.Y.Z"));
 }

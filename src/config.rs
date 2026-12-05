@@ -365,7 +365,7 @@ impl Config {
     /// and guardrails are global. The badge and its colour are only set
     /// per context, each by the first matching section that sets it (so
     /// the colour may come from another section than the badge); with no
-    /// colour set anywhere, the badge is red.
+    /// colour set anywhere, a staging badge is amber and any other red.
     pub fn settings_for(&self, context: &str, cli_readonly: bool) -> Settings {
         let matching = || self.contexts.iter().filter(|c| glob(&c.pattern, context));
         Settings {
@@ -377,11 +377,21 @@ impl Config {
             skin: matching().find_map(|c| c.skin).or(self.skin).unwrap_or_default(),
             aliases: self.aliases.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
             guardrails: self.guardrails.clone(),
-            badge: matching()
-                .find_map(|c| c.badge.clone())
-                .map(|b| (b, matching().find_map(|c| c.badge_color).unwrap_or_default())),
+            badge: matching().find_map(|c| c.badge.clone()).map(|b| {
+                let color = matching().find_map(|c| c.badge_color).unwrap_or_else(|| default_badge_color(&b));
+                (b, color)
+            }),
             alias: matching().find_map(|c| c.alias.clone()),
         }
+    }
+}
+
+/// A badge's colour when none is set: amber for a staging badge, as a
+/// guessed STAGING gets, and red for anything else.
+fn default_badge_color(badge: &str) -> BadgeColor {
+    match badge.to_lowercase().as_str() {
+        "stag" | "stage" | "staging" | "stg" => BadgeColor::Amber,
+        _ => BadgeColor::Red,
     }
 }
 

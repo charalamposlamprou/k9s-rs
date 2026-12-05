@@ -747,7 +747,12 @@ fn results_are_flashed() {
 
 #[test]
 fn picker_start_then_switch() {
-    let mut app = App::picker(FakeCluster::new().contexts_list(), false, Some("no context named \"x\"".into()));
+    let mut app = App::picker(
+        FakeCluster::new().contexts_list(),
+        false,
+        Some("no context named \"x\"".into()),
+        Default::default(),
+    );
     // Nothing reaches a cluster: only the title is set.
     assert!(matches!(&app.start()[..], [Effect::SetTitle(t)] if t == "k9s-rs"));
     assert_eq!(top_table(&app).title(), "contexts");
@@ -775,7 +780,7 @@ fn picker_start_then_switch() {
 
 #[test]
 fn picker_quits_on_q() {
-    let mut app = App::picker(FakeCluster::new().contexts_list(), false, None);
+    let mut app = App::picker(FakeCluster::new().contexts_list(), false, None, Default::default());
     app.start();
     assert!(app.flash.is_none());
     type_str(&mut app, "q");
@@ -851,7 +856,7 @@ fn start_resource_still_unknown_after_fresh_discovery_opens_pods() {
 
 #[test]
 fn picker_start_applies_the_start_view_to_the_first_context_only() {
-    let mut app = App::picker(FakeCluster::new().contexts_list(), false, None);
+    let mut app = App::picker(FakeCluster::new().contexts_list(), false, None, Default::default());
     app.start_view =
         StartView { resource: Some("deploy".into()), namespace: Some("shop".into()), all_namespaces: false };
     app.start();
@@ -875,7 +880,7 @@ fn picker_start_applies_the_start_view_to_the_first_context_only() {
 
 #[test]
 fn picker_start_with_all_namespaces() {
-    let mut app = App::picker(FakeCluster::new().contexts_list(), false, None);
+    let mut app = App::picker(FakeCluster::new().contexts_list(), false, None, Default::default());
     app.start_view = StartView { resource: None, namespace: None, all_namespaces: true };
     app.start();
     let other = ClusterInfo { context: "kind-other".into(), namespace: "infra".into(), ..FakeCluster::info() };
@@ -1102,7 +1107,7 @@ fn view_ids_stay_unique_across_a_context_switch() {
 
 #[test]
 fn the_picker_refuses_resource_commands_but_not_ctx_or_quit() {
-    let mut app = App::picker(FakeCluster::new().contexts_list(), false, None);
+    let mut app = App::picker(FakeCluster::new().contexts_list(), false, None, Default::default());
     app.start();
     assert!(app.update(AppEvent::Tick(Instant::now())).is_empty());
     type_str(&mut app, ":pods\n");
@@ -1117,7 +1122,7 @@ fn the_picker_refuses_resource_commands_but_not_ctx_or_quit() {
 
 #[test]
 fn the_picker_stays_usable_after_a_failed_switch() {
-    let mut app = App::picker(FakeCluster::new().contexts_list(), false, None);
+    let mut app = App::picker(FakeCluster::new().contexts_list(), false, None, Default::default());
     app.start();
     type_str(&mut app, "j");
     let effects = app.update(key(KeyCode::Enter));
@@ -2801,7 +2806,7 @@ fn a_namespace_change_is_saved() {
         vec![("kind-dev".into(), vec!["shop".into(), "default".into(), "infra".into()], "shop".into())]
     );
     // The picker has no context to save for.
-    let mut picker = App::picker(FakeCluster::new().contexts_list(), false, None);
+    let mut picker = App::picker(FakeCluster::new().contexts_list(), false, None, Default::default());
     picker.start();
     assert!(saves(&type_str(&mut picker, "j")).is_empty());
 }
@@ -2836,7 +2841,7 @@ fn the_readonly_flag_wins_over_a_writable_context() {
 
 #[test]
 fn the_first_context_picked_gets_its_settings() {
-    let mut app = App::picker(FakeCluster::new().contexts_list(), false, None);
+    let mut app = App::picker(FakeCluster::new().contexts_list(), false, None, Default::default());
     app.start();
     let s = settings(|s| (s.readonly, s.default_view) = (true, Some("deploy".into())));
     app.update(switched("prod", s, remembered(&["payments"], Some("payments"))));
@@ -3303,7 +3308,7 @@ fn the_title_is_set_at_start_on_ctx_and_on_namespace_change() {
 
 #[test]
 fn the_picker_titles_itself_without_a_context() {
-    let mut app = App::picker(FakeCluster::new().contexts_list(), false, None);
+    let mut app = App::picker(FakeCluster::new().contexts_list(), false, None, Default::default());
     assert_eq!(titles(&app.start()), vec!["k9s-rs"]);
 }
 

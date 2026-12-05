@@ -42,13 +42,13 @@ pub struct Palette {
     /// Context badges, (background, text), by [`BadgeColor`]: red, amber,
     /// green, blue.
     pub badges: [(Color, Color); 4],
-    /// The context pill's background, by guessed environment.
-    pub env_prod: Color,
-    pub env_staging: Color,
+    /// The context pill's background, by guessed environment. A guessed
+    /// prod or staging uses the red or amber badge, so it matches a
+    /// configured `badge = "prod"` or `"staging"`.
     pub env_dev: Color,
     /// Subtle: a context that says nothing about its environment.
     pub env_neutral: Color,
-    /// Text on the prod, staging and dev pills.
+    /// Text on the dev pill.
     pub on_env: Color,
     /// Text on the neutral pill.
     pub on_env_neutral: Color,
@@ -76,8 +76,6 @@ impl Palette {
                 (Color::Indexed(28), Color::Indexed(231)),
                 (Color::Indexed(25), Color::Indexed(231)),
             ],
-            env_prod: Color::Indexed(203),    // red
-            env_staging: Color::Indexed(214), // amber
             env_dev: Color::Indexed(114),     // green
             env_neutral: Color::Indexed(240), // grey
             on_env: Color::Black,
@@ -106,8 +104,6 @@ impl Palette {
                 (Color::Indexed(28), Color::Indexed(231)),
                 (Color::Indexed(25), Color::Indexed(231)),
             ],
-            env_prod: Color::Indexed(203),
-            env_staging: Color::Indexed(214),
             env_dev: Color::Indexed(114),
             env_neutral: Color::Indexed(250), // light grey
             on_env: Color::Black,
@@ -140,9 +136,7 @@ impl Palette {
                 (Color::Green, Color::Black),
                 (Color::Blue, Color::White),
             ],
-            // Black reads on all three; the TAG says the rest.
-            env_prod: Color::LightRed,
-            env_staging: Color::LightYellow,
+            // Black reads on green; the TAG says the rest.
             env_dev: Color::LightGreen,
             env_neutral: Color::DarkGray,
             on_env: Color::Black,
@@ -228,8 +222,8 @@ pub fn badge(color: BadgeColor) -> Style {
 pub fn env_pill(env: Env) -> Style {
     let p = current();
     let (bg, fg) = match env {
-        Env::Prod => (p.env_prod, p.on_env),
-        Env::Staging => (p.env_staging, p.on_env),
+        Env::Prod => return badge(BadgeColor::Red),
+        Env::Staging => return badge(BadgeColor::Amber),
         Env::Dev => (p.env_dev, p.on_env),
         Env::Neutral => (p.env_neutral, p.on_env_neutral),
         Env::Custom(color) => return badge(color),

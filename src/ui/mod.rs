@@ -119,13 +119,10 @@ fn connection(app: &App) -> Connection {
     if app.server_version == ServerVersion::NoContext {
         return Connection::NoContext;
     }
-    // On `:ctx` or `:pf`, which have no watch, the nearest watched table
-    // below speaks for the cluster.
-    let top = match app.top() {
-        Some(View::Table(_)) => watched().next_back(),
-        _ => None,
-    };
-    if let Some(t) = top {
+    // The nearest watched table speaks for the cluster: the top view's
+    // own, or for a view with no watch (`:ctx`, `:pf`, YAML, describe,
+    // logs, explain) the one below it. With none, the version decides.
+    if let Some(t) = watched().next_back() {
         match t.health {
             WatchHealth::Reconnecting { since, .. } => return Connection::Reconnecting(since),
             WatchHealth::Live if t.model.loaded() => return Connection::Live,

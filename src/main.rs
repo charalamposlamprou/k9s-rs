@@ -82,10 +82,11 @@ fn main() -> Result<()> {
             let remembered = state.contexts.get(&cluster.info().context).cloned().unwrap_or_default();
             let mut app = App::connected(cluster.info().clone(), settings, remembered, start_view);
             app.contexts = cluster.contexts();
+            app.config = (*config).clone();
             (Arc::new(cluster), app)
         }
         Startup::Pick { reason } => {
-            let mut app = App::picker(contexts.all.clone(), args.readonly, reason);
+            let mut app = App::picker(contexts.all.clone(), args.readonly, reason, (*config).clone());
             app.start_view = start_view;
             (Arc::new(Disconnected::new(contexts.all)), app)
         }
@@ -96,7 +97,6 @@ fn main() -> Result<()> {
     } else {
         app.settings.skin
     };
-    app.config = (*config).clone();
     theme::set(Palette::for_skin(skin, dark_background));
     app.flash_config_warnings(&warnings);
     let res = tui::run(&rt, cluster, connector, app, tui::Memory { path: state_path, state }, dark_background);

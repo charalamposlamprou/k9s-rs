@@ -193,7 +193,7 @@ readonly = true
 skin = "light"
 default_namespace = "payments"
 badge = "prod"                 # the TAG on the header's context pill: PROD
-badge_color = "red"            # red (the default) | amber | green | blue
+badge_color = "red"            # red | amber | green | blue (default: amber for a staging badge, else red)
 alias = "payments-eu"          # a short name for a long context name
 ```
 
@@ -202,19 +202,26 @@ a GKE name or a `kind-` context is shortened to its cluster name. `badge = ""`
 turns the badge off, and with it the guess of the environment (`PROD` and
 `STAGING` from whole words in the name, such as `prod`, `production`, `prd`,
 `stg` or `staging`, with or without trailing digits like `prod01`). An empty
-`badge` also stops a later matching section from setting one.
+`badge` also stops a later matching section from setting one. The pill's
+colour is the environment's: prod red, staging amber, dev green (`dev`, `local`
+or `minikube` in the name, or a `kind-`, `k3d-` or `docker-desktop` context,
+with no TAG), anything else neutral grey. A guessed `PROD` and a configured
+`badge = "prod"` are the same red, as `STAGING` and `badge = "staging"` are the
+same amber; `badge_color` overrides either.
 
 A context's badge is uppercased and cut to 12 characters, so you can tell
 at a glance which cluster you are in. The header has two zones: on the left,
 the context pill (` PROD payments-eu `, on the environment's colour) and the
-namespace, in bold accent text; on the right, the connection (`● live`, `⟳ reconnecting 12s`
-or `✗ unreachable`), `READONLY`, `pf <n>`, then the user and cluster when
+namespace, in bold accent text; on the right, the connection (`● live`, `⟳ reconnecting 12s`,
+`✗ unreachable`, `○ connecting` before anything has answered, or `○ no context`
+on the `:ctx` picker before you pick one), `READONLY`, `pf <n>`, then the user and cluster when
 they differ from the context, and `k8s 1.31`. On a narrow header the k8s
 version, cluster and user give way first, then `pf` and the connection
 shorten, the alias loses its start (`…ments-eu`), and `STAGING` becomes `STG`;
 then `pf` goes and a long namespace loses its start too. The context pill, the
-namespace, `READONLY` and the connection symbol always show. The connection follows the watches: a
-version call that failed doesn't make it red once rows arrive, and it is
+namespace, `READONLY` and the connection symbol always show. The connection follows the watches,
+those of the nearest table below on a view without one (YAML, describe, logs,
+explain, `:ctx`, `:pf`): a version call that failed doesn't make it red once rows arrive, and it is
 retried until `k8s` shows. k9s-rs's own
 version is in the `?` help title. The `:ctx` picker shows each context's
 pill (its TAG, alias and colour) before the full name, so you see what you

@@ -610,8 +610,10 @@ impl App {
 
     /// Launches without a cluster, on the contexts table; picking one
     /// connects ([`Effect::SwitchContext`]). `reason` says why we're asking.
-    pub fn picker(contexts: Vec<ClusterInfo>, readonly: bool, reason: Option<String>) -> Self {
+    /// The config comes first: the pills are built from it.
+    pub fn picker(contexts: Vec<ClusterInfo>, readonly: bool, reason: Option<String>, config: Config) -> Self {
         let mut app = Self::new(crate::cluster::disconnected::placeholder_info(), "default".into(), readonly);
+        app.config = config;
         app.server_version = ServerVersion::NoContext;
         app.first_context = true;
         app.contexts = contexts;
@@ -2718,9 +2720,12 @@ impl App {
         // command line's view; later switches open the default view.
         let start_view = if self.first_context { std::mem::take(&mut self.start_view) } else { StartView::default() };
         let compact = self.compact;
+        // The config file is the same for every context.
+        let config = std::mem::take(&mut self.config);
         *self = App::connected(info, settings, remembered, start_view);
         self.next_view = next_view;
         self.compact = compact;
+        self.config = config;
         self.contexts = contexts;
         self.flash_info(format!("switched to {}", self.info.context));
         effects.extend(self.start());
