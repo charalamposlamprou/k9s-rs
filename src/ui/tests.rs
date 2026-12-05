@@ -2224,15 +2224,16 @@ fn long_alias() -> App {
 
 #[test]
 fn readonly_and_the_connection_symbol_are_never_cut() {
-    type Case = (&'static str, fn() -> App, char);
+    // (name, app, connection symbol, the TAG: wide, narrow)
+    type Case = (&'static str, fn() -> App, char, &'static str, &'static str);
     let cases: [Case; 5] = [
-        ("eks", eks_prod, '●'),
-        ("gke", gke_staging, '●'),
-        ("badge", || badged(true), '●'),
-        ("long ns", long_ns_reconnecting, '⟳'),
-        ("long alias", long_alias, '●'),
+        ("eks", eks_prod, '●', "PROD", "PROD"),
+        ("gke", gke_staging, '●', "STAGING", "STG"),
+        ("badge", || badged(true), '●', "PRODUCTION-E", "PRODUCTION-E"),
+        ("long ns", long_ns_reconnecting, '⟳', "PROD", "PROD"),
+        ("long alias", long_alias, '●', "PROD", "PROD"),
     ];
-    for (name, make, symbol) in cases {
+    for (name, make, symbol, wide, narrow) in cases {
         let mut app = make();
         for w in 40..=160u16 {
             let first = header_at(&mut app, w);
@@ -2240,10 +2241,10 @@ fn readonly_and_the_connection_symbol_are_never_cut() {
             // The right zone is whole: the connection, then READONLY.
             let right = first.rfind(symbol).map(|at| &first[at..]).unwrap_or_else(|| panic!("{name} {w}: {first}"));
             assert!(right.contains("  READONLY"), "{name} {w}: {first}");
-            // The TAG is never cut.
-            assert!(
-                first.starts_with("\" PROD ") || first.starts_with("\" ST") || first.starts_with("\" PRODUCTION-E ")
-            );
+            // The TAG is whole at every width: never cut, only shortened
+            // from STAGING to STG.
+            let tag_shown = [wide, narrow].iter().any(|t| first.starts_with(&format!("\" {t} ")));
+            assert!(tag_shown, "{name} {w}: {first}");
         }
     }
 }
@@ -2262,7 +2263,8 @@ fn at_40_columns_pf_then_the_age_go_before_the_namespace_then_the_alias_is_cut()
     // …but is only cut below that once the namespace is down to 8 cells.
     let alias_9 = last_whole(&mut app, &|l| l.contains("ments-eu"));
     assert!(alias > pf && pf > age && age > ns && ns > alias_9, "{alias} {pf} {age} {ns} {alias_9}");
-    // At 40: the namespace is cut first, to 8 cells, then the alias.
+    // At 40: the alias has given up its early cells, then the namespace is
+    // cut (to no less than 8 cells) before the alias is cut any further.
     let narrow = header_at(&mut app, 40);
     assert!(narrow.starts_with("\" PROD "), "{narrow}");
     assert!(narrow.ends_with("  ⟳  READONLY\""), "{narrow}");
@@ -2280,6 +2282,24 @@ fn a_failed_version_call_is_not_unreachable_once_the_watch_has_rows() {
     // The retry answers later: the version shows.
     app.update(AppEvent::ServerVersion(Ok("v1.35.0".into())));
     assert!(header_at(&mut app, 100).ends_with(" ● live  k8s 1.35\""));
+}
+
+#[test]
+fn the_ctx_picker_after_a_failed_version_says_unreachable_not_live() {
+    let mut picker = app("shop", false);
+    picker.contexts = FakeCluster::new().contexts_list();
+    picker.update(AppEvent::ServerVersion(Err("connection refused".into())));
+    keys(&mut picker, ":ctx\n");
+    assert!(matches!(picker.top(), Some(View::Table(t)) if t.mode == TableMode::Contexts));
+    let first = header_at(&mut picker, 100);
+    assert!(first.ends_with(" ✗ unreachable\"") && !first.contains("live"), "{first}");
+    // Over a watched table with rows, the picker shows that table's state.
+    let mut over_rows = app("shop", false);
+    over_rows.contexts = FakeCluster::new().contexts_list();
+    over_rows.update(AppEvent::ServerVersion(Err("connection refused".into())));
+    three_pods(&mut over_rows);
+    keys(&mut over_rows, ":ctx\n");
+    assert!(header_at(&mut over_rows, 100).ends_with(" ● live\""));
 }
 
 #[test]

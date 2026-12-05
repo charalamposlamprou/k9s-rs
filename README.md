@@ -207,13 +207,13 @@ turns the badge off, and with it the guess of the environment (`PROD` and
 A context's badge is uppercased and cut to 12 characters, so you can tell
 at a glance which cluster you are in. The header has two zones: on the left,
 the context pill (` PROD payments-eu `, on the environment's colour) and the
-namespace pill; on the right, the connection (`● live`, `⟳ reconnecting 12s`
+namespace, in bold accent text; on the right, the connection (`● live`, `⟳ reconnecting 12s`
 or `✗ unreachable`), `READONLY`, `pf <n>`, then the user and cluster when
 they differ from the context, and `k8s 1.31`. On a narrow header the k8s
 version, cluster and user give way first, then `pf` and the connection
 shorten, the alias loses its start (`…ments-eu`), and `STAGING` becomes `STG`;
-then `pf` goes and a long namespace loses its start too. The pills, `READONLY`
-and the connection symbol always show. The connection follows the watches: a
+then `pf` goes and a long namespace loses its start too. The context pill, the
+namespace, `READONLY` and the connection symbol always show. The connection follows the watches: a
 version call that failed doesn't make it red once rows arrive, and it is
 retried until `k8s` shows. k9s-rs's own
 version is in the `?` help title. The `:ctx` picker shows each context's
