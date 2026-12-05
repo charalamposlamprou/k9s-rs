@@ -2627,16 +2627,23 @@ fn several_new_errors_flash_the_first_and_count_the_rest() {
     failing[2].state = ForwardState::Error("ApiError: connection refused".into());
     app.update(AppEvent::Forwards(failing));
     let flash = app.flash.take().expect("flashed");
-    assert_eq!(
-        flash.text,
-        "forward :8001 → pod shop/web-1: pods \"web-1\" not found: NotFound (ErrorResponse) (+2 more)"
-    );
+    assert_eq!(flash.text, "forward :8001 → pod shop/web-1: pod is gone (+2 more)");
 }
 
 #[test]
 fn a_forward_error_drops_the_api_prefix_and_a_missing_pod_is_gone() {
     assert_eq!(forward_error("ApiError: pods \"web-1\" not found: NotFound"), "pod is gone");
     assert_eq!(forward_error("ApiError: connection refused"), "connection refused");
+    // As kube reports it on kind.
+    let real = r#"pods "web-7dd566fbcc-7rdlc" not found: NotFound (Status { status: Some("Failure"), message: Some("pods \"web-7dd566fbcc-7rdlc\" not found"), reason: Some("NotFound"), code: 404 })"#;
+    assert_eq!(forward_error(real), "pod is gone");
+    assert_eq!(forward_error(&format!("ApiError: {real}")), "pod is gone");
+    assert_eq!(forward_error(r#"services "web" not found: NotFound (ErrorResponse { code: 404 })"#), "service is gone");
+    assert_eq!(
+        forward_error("ApiError: upgrade failed: Forbidden (Status { code: 403 })"),
+        "upgrade failed: Forbidden"
+    );
+    assert_eq!(forward_error("bad gateway (ErrorResponse { code: 502 })"), "bad gateway");
     assert_eq!(forward_error("timed out"), "timed out");
 }
 

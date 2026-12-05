@@ -2869,14 +2869,18 @@ fn forward_label(target: &ObjectRef) -> String {
     format!("{what} {}/{}", target.namespace.as_deref().unwrap_or_default(), target.name)
 }
 
-/// A forward's error as said in a flash: kube's `ApiError: ` prefix
-/// dropped, and a pod that no longer exists said plainly.
+/// A forward's error as said in a flash: kube's `ApiError: ` prefix and
+/// trailing `(Status { … })` struct dropped, and a pod or service that no
+/// longer exists said plainly.
 fn forward_error(e: &str) -> String {
     let e = e.strip_prefix("ApiError: ").unwrap_or(e);
-    if e.starts_with("pods \"") && e.ends_with(": NotFound") {
-        return "pod is gone".to_owned();
+    for (prefix, gone) in [("pods \"", "pod is gone"), ("services \"", "service is gone")] {
+        if e.starts_with(prefix) && e.contains("\" not found") {
+            return gone.to_owned();
+        }
     }
-    e.to_owned()
+    let end = [" (Status {", " (ErrorResponse {"].iter().filter_map(|m| e.find(m)).min().unwrap_or(e.len());
+    e[..end].to_owned()
 }
 
 /// A port typed by the user.
