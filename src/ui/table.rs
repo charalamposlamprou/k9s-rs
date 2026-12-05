@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use ratatui::style::Modifier;
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Paragraph, Widget, Wrap};
 use unicode_width::UnicodeWidthStr;
@@ -16,8 +16,8 @@ use crate::app::{TableMode, TableView};
 use crate::feed::WatchHealth;
 use crate::model::age::{self, AgeBuf};
 use crate::model::columns::ColKind;
-use crate::model::identity::Pill;
-use crate::model::table::SortKey;
+use crate::model::row::Row;
+use crate::model::table::{SortKey, TableModel};
 
 /// Space between columns.
 const GAP: u16 = 2;
@@ -25,8 +25,11 @@ const GAP: u16 = 2;
 const NAME_FLOOR: u16 = 32;
 /// …and, as a last resort, down to this.
 const MIN_NAME: u16 = 20;
-/// In the picker, the cells of a context's name that stay beside its pill.
-const PICKER_NAME: u16 = 16;
+/// In the picker, the column before CONTEXT that marks the current
+/// context: ` ● `.
+const LEAD: u16 = 3;
+/// In the picker, FULL NAME shrinks down to this before it goes.
+const FULL_NAME_MIN: u16 = 12;
 
 /// (header, width, kind, sort key, cell index or None for NAMESPACE/NAME, optional)
 type Col<'a> = (&'a str, u16, ColKind, SortKey, Option<usize>, bool);
@@ -53,138 +56,18 @@ pub fn draw(buf: &mut Buffer, area: Rect, view: &mut TableView, now: i64, clock:
     let inner = Block::bordered().inner(area);
     // One column for the mark, only while something is marked.
     let gutter = u16::from(marked > 0);
-    let body = Rect { x: inner.x + gutter, width: inner.width.saturating_sub(gutter), ..inner };
+    let picker = view.mode == TableMode::Contexts;
+    let lead = if picker { LEAD } else { 0 };
+    let body = Rect { x: inner.x + gutter + lead, width: inner.width.saturating_sub(gutter + lead), ..inner };
 
     let show_ns = view.shows_namespace();
-    let cols = &model.columns.columns;
-    let widths = model.widths();
-    let sort = model.sort();
-    let mut layout: Vec<Col> = Vec::with_capacity(cols.len() + 2);
-    if show_ns {
-        layout.push(("NAMESPACE", widths[0] as u16, ColKind::Text, SortKey::Namespace, None, false));
-    }
-    // A port-forward's name is what it reaches.
-    let name = if view.mode == TableMode::Forwards { "TARGET" } else { "NAME" };
-    // +2: room for the sort arrow; an empty table measures no wider than NAME.
-    layout.push((name, widths[1].max(name.len() + 2) as u16, ColKind::Text, SortKey::Name, None, false));
-    for (i, c) in cols.iter().enumerate() {
-        layout.push((c.name.as_str(), widths[i + 2] as u16, c.kind, SortKey::Column(i), Some(i), c.optional));
-    }
-    // The picker's pills come before each context's name, in the NAME
-    // column: wide enough for the longest, and a cell between.
-    let pill_w = if view.mode == TableMode::Contexts {
-        (0..model.len()).filter_map(|i| model.row(i)?.pill.as_ref().map(pill_text)).map(|t| t.width() as u16).max()
-    } else {
-        None
-    };
-    if let Some(w) = pill_w {
-        layout[usize::from(show_ns)].1 += w + 1;
-    }
-    // Too wide? Shrink the widest of NAME (not below NAME_FLOOR) and the
-    // text columns (not below their header). If that is not enough, hide
-    // optional columns from the right first: they count as hidden on the
-    // right, and `→` (an offset past 0) reaches them by scrolling. If even
-    // that is not enough, NAME (and NAMESPACE) stay while every other
-    // column, at its full width, scrolls sideways from `col_offset`.
     let name_col = usize::from(show_ns);
-    let squeeze = |layout: &mut Vec<Col>, fit: bool| -> u16 {
-        let mut overflow = layout.iter().map(|c| c.1 + GAP).sum::<u16>().saturating_sub(body.width + GAP);
-        if fit {
-            for i in (name_col + 1..layout.len()).rev() {
-                if overflow == 0 {
-                    break;
-                }
-                if layout[i].1 > 0 && layout[i].5 {
-                    overflow = overflow.saturating_sub(layout[i].1 + GAP);
-                    layout[i].1 = 0;
-                }
-            }
-        }
-        // The picker's NAME keeps its pill and the end of the context name.
-        let floor = pill_w.map_or(NAME_FLOOR, |w| w + 1 + PICKER_NAME);
-        let name_floor = layout[name_col].1.min(floor);
-        // Scrolling, NAME never shrinks so far that every column fits: the
-        // optional columns stay out of sight on the right, to scroll to.
-        while overflow > u16::from(!fit) {
-            let others_shrink = fit
-                && layout
-                    .iter()
-                    .enumerate()
-                    .any(|(i, c)| i != name_col && c.1 > 0 && c.2 == ColKind::Text && c.1 > c.0.len() as u16 + 1);
-            let widest = layout
-                .iter()
-                .enumerate()
-                .filter(|(i, c)| match *i {
-                    // The picker's NAME gives way last: the other text columns first.
-                    i if i == name_col => c.1 > name_floor && !(pill_w.is_some() && others_shrink),
-                    _ => fit && c.1 > 0 && c.2 == ColKind::Text && c.1 > c.0.len() as u16 + 1,
-                })
-                .max_by_key(|(_, c)| c.1)
-                .map(|(i, _)| i);
-            let Some(i) = widest else { break };
-            layout[i].1 -= 1;
-            overflow -= 1;
-        }
-        overflow
-    };
-    // (hidden on the left, hidden on the right)
-    let mut hidden = (false, false);
-    let mut fitted = layout.clone();
-    let mut overflow = squeeze(&mut fitted, true);
-    // Optional columns hidden to fit: hidden on the right.
-    let dropped = fitted.iter().zip(&layout).any(|(f, l)| f.1 == 0 && l.1 > 0);
-    if overflow == 0 && !(dropped && view.col_offset > 0) {
-        layout = fitted;
-        hidden.1 = dropped;
+    let sort = model.sort();
+    let (layout, cut, col_offset, hidden) = if picker {
+        (picker_layout(model, body.width), Vec::new(), 0, (false, false))
     } else {
-        overflow = squeeze(&mut layout, false);
-    }
-    let mut col_offset = 0;
-    // Headers of the columns cut to the space left: their cells end in `…`.
-    let mut cut: Vec<&str> = Vec::new();
-    if overflow > 0 {
-        let pinned = |l: &[Col]| l[..=name_col].iter().map(|c| c.1 + GAP).sum::<u16>();
-        let excess = pinned(&layout).saturating_sub(body.width);
-        if excess > 0 {
-            layout[name_col].1 = layout[name_col].1.saturating_sub(excess).max(MIN_NAME);
-        }
-        let avail = body.width.saturating_sub(pinned(&layout));
-        // A column wider than the space left is cut, so it can be reached.
-        for c in &mut layout[name_col + 1..] {
-            if c.1 > avail {
-                c.1 = avail;
-                cut.push(c.0);
-            }
-        }
-        let tail: Vec<usize> = (name_col + 1..layout.len()).filter(|&i| layout[i].1 > 0).collect();
-        let span =
-            |from: usize, to: usize| tail[from..to].iter().map(|&i| layout[i].1 + GAP).sum::<u16>().saturating_sub(GAP);
-        // The furthest the view can scroll: the last column fills the edge.
-        let max = (0..tail.len()).find(|&k| span(k, tail.len()) <= avail).unwrap_or(tail.len().saturating_sub(1));
-        col_offset = view.col_offset.min(max);
-        let mut end = col_offset;
-        while end < tail.len() && span(col_offset, end + 1) <= avail {
-            end += 1;
-        }
-        // Pinned columns that fill the width leave nothing to scroll to:
-        // no arrow, as only a wider terminal helps.
-        hidden = (col_offset > 0, end < tail.len());
-        // The next column, cut into the space left (with "…"), rather than
-        // a blank edge.
-        let used = if end > col_offset { span(col_offset, end) + GAP } else { 0 };
-        let left = avail.saturating_sub(used);
-        if end < tail.len() && left >= 2 {
-            let i = tail[end];
-            layout[i].1 = left;
-            cut.push(layout[i].0);
-            end += 1;
-        }
-        for (n, &i) in tail.iter().enumerate() {
-            if n < col_offset || n >= end {
-                layout[i].1 = 0;
-            }
-        }
-    }
+        fit_columns(model, &view.mode, body.width, show_ns, view.col_offset)
+    };
     view.col_offset = col_offset;
     view.hidden_cols = hidden;
 
@@ -318,6 +201,14 @@ pub fn draw(buf: &mut Buffer, area: Rect, view: &mut TableView, now: i64, clock:
             let mark = if selected { dim(theme::cursor_tint(theme::marker())) } else { theme::marker() };
             buf.set_string(inner.x, y, "●", mark);
         }
+        // The picker's current context: marked in the lead, and bold.
+        if picker && row.current {
+            if inner.width > gutter + 1 {
+                let mark = if selected { dim(theme::cursor_tint(theme::marker())) } else { theme::marker() };
+                buf.set_string(body.x - LEAD + 1, y, "●", mark);
+            }
+            style = style.add_modifier(Modifier::BOLD);
+        }
         let name_style =
             if clock.is_some_and(|c| model.recent(&row.key, c)) { style.patch(theme::changed()) } else { style };
         let mut x = body.x;
@@ -337,23 +228,12 @@ pub fn draw(buf: &mut Buffer, area: Rect, view: &mut TableView, now: i64, clock:
             };
             let start = if *kind == ColKind::Number { x + w.saturating_sub(text.chars().count() as u16) } else { x };
             let style = if cell.is_none() && i == name_col { name_style } else { style };
-            let (mut start, mut w_left) = (start, x + w - start);
-            if let (Some(pw), Some(pill), true) = (pill_w, &row.pill, cell.is_none() && i == name_col) {
-                let shown = pill_text(pill);
-                buf.set_stringn(start, y, &shown, w_left as usize, theme::env_pill(pill.env));
-                let used = (pw + 1).min(w_left);
-                (start, w_left) = (start + used, w_left - used);
-            }
-            let room = w_left as usize;
-            // A context name too long for its cell loses its start: its end
-            // is what tells contexts apart.
-            if pill_w.is_some() && cell.is_none() && i == name_col && text.chars().count() > room && room > 0 {
-                let n = text.chars().count();
-                let tail: String = text.chars().skip(n - (room - 1)).collect();
-                buf.set_stringn(start, y, format!("…{tail}"), room, style);
+            if picker {
+                picker_cell(buf, (x, y, w), row, *cell, i + 1 == layout.len(), style);
                 x += w + GAP;
                 continue;
             }
+            let room = (x + w - start) as usize;
             if cut.contains(&layout[i].0) && text.chars().count() > room && room > 0 {
                 let head: String = text.chars().take(room - 1).collect();
                 buf.set_stringn(start, y, format!("{head}…"), room, style);
@@ -366,11 +246,198 @@ pub fn draw(buf: &mut Buffer, area: Rect, view: &mut TableView, now: i64, clock:
     height
 }
 
-/// A context's pill as the header draws it: ` TAG alias `.
-fn pill_text(p: &Pill) -> String {
-    match &p.tag {
-        Some(t) => format!(" {t} {} ", p.alias),
-        None => format!(" {} ", p.alias),
+/// The columns of a resource table, fitted to `width`: (columns, headers
+/// of the columns cut to the space left, column offset, hidden on the
+/// left/right).
+fn fit_columns<'a>(
+    model: &'a TableModel,
+    mode: &TableMode,
+    width: u16,
+    show_ns: bool,
+    want_offset: usize,
+) -> (Vec<Col<'a>>, Vec<&'a str>, usize, (bool, bool)) {
+    let cols = &model.columns.columns;
+    let widths = model.widths();
+    let mut layout: Vec<Col> = Vec::with_capacity(cols.len() + 2);
+    if show_ns {
+        layout.push(("NAMESPACE", widths[0] as u16, ColKind::Text, SortKey::Namespace, None, false));
+    }
+    // A port-forward's name is what it reaches.
+    let name = if *mode == TableMode::Forwards { "TARGET" } else { "NAME" };
+    // +2: room for the sort arrow; an empty table measures no wider than NAME.
+    layout.push((name, widths[1].max(name.len() + 2) as u16, ColKind::Text, SortKey::Name, None, false));
+    for (i, c) in cols.iter().enumerate() {
+        layout.push((c.name.as_str(), widths[i + 2] as u16, c.kind, SortKey::Column(i), Some(i), c.optional));
+    }
+    // Too wide? Shrink the widest of NAME (not below NAME_FLOOR) and the
+    // text columns (not below their header). If that is not enough, hide
+    // optional columns from the right first: they count as hidden on the
+    // right, and `→` (an offset past 0) reaches them by scrolling. If even
+    // that is not enough, NAME (and NAMESPACE) stay while every other
+    // column, at its full width, scrolls sideways from `col_offset`.
+    let name_col = usize::from(show_ns);
+    let squeeze = |layout: &mut Vec<Col>, fit: bool| -> u16 {
+        let mut overflow = layout.iter().map(|c| c.1 + GAP).sum::<u16>().saturating_sub(width + GAP);
+        if fit {
+            for i in (name_col + 1..layout.len()).rev() {
+                if overflow == 0 {
+                    break;
+                }
+                if layout[i].1 > 0 && layout[i].5 {
+                    overflow = overflow.saturating_sub(layout[i].1 + GAP);
+                    layout[i].1 = 0;
+                }
+            }
+        }
+        let name_floor = layout[name_col].1.min(NAME_FLOOR);
+        // Scrolling, NAME never shrinks so far that every column fits: the
+        // optional columns stay out of sight on the right, to scroll to.
+        while overflow > u16::from(!fit) {
+            let widest = layout
+                .iter()
+                .enumerate()
+                .filter(|(i, c)| match *i {
+                    i if i == name_col => c.1 > name_floor,
+                    _ => fit && c.1 > 0 && c.2 == ColKind::Text && c.1 > c.0.len() as u16 + 1,
+                })
+                .max_by_key(|(_, c)| c.1)
+                .map(|(i, _)| i);
+            let Some(i) = widest else { break };
+            layout[i].1 -= 1;
+            overflow -= 1;
+        }
+        overflow
+    };
+    // (hidden on the left, hidden on the right)
+    let mut hidden = (false, false);
+    let mut fitted = layout.clone();
+    let mut overflow = squeeze(&mut fitted, true);
+    // Optional columns hidden to fit: hidden on the right.
+    let dropped = fitted.iter().zip(&layout).any(|(f, l)| f.1 == 0 && l.1 > 0);
+    if overflow == 0 && !(dropped && want_offset > 0) {
+        layout = fitted;
+        hidden.1 = dropped;
+    } else {
+        overflow = squeeze(&mut layout, false);
+    }
+    let mut col_offset = 0;
+    // Headers of the columns cut to the space left: their cells end in `…`.
+    let mut cut: Vec<&str> = Vec::new();
+    if overflow > 0 {
+        let pinned = |l: &[Col]| l[..=name_col].iter().map(|c| c.1 + GAP).sum::<u16>();
+        let excess = pinned(&layout).saturating_sub(width);
+        if excess > 0 {
+            layout[name_col].1 = layout[name_col].1.saturating_sub(excess).max(MIN_NAME);
+        }
+        let avail = width.saturating_sub(pinned(&layout));
+        // A column wider than the space left is cut, so it can be reached.
+        for c in &mut layout[name_col + 1..] {
+            if c.1 > avail {
+                c.1 = avail;
+                cut.push(c.0);
+            }
+        }
+        let tail: Vec<usize> = (name_col + 1..layout.len()).filter(|&i| layout[i].1 > 0).collect();
+        let span =
+            |from: usize, to: usize| tail[from..to].iter().map(|&i| layout[i].1 + GAP).sum::<u16>().saturating_sub(GAP);
+        // The furthest the view can scroll: the last column fills the edge.
+        let max = (0..tail.len()).find(|&k| span(k, tail.len()) <= avail).unwrap_or(tail.len().saturating_sub(1));
+        col_offset = want_offset.min(max);
+        let mut end = col_offset;
+        while end < tail.len() && span(col_offset, end + 1) <= avail {
+            end += 1;
+        }
+        // Pinned columns that fill the width leave nothing to scroll to:
+        // no arrow, as only a wider terminal helps.
+        hidden = (col_offset > 0, end < tail.len());
+        // The next column, cut into the space left (with "…"), rather than
+        // a blank edge.
+        let used = if end > col_offset { span(col_offset, end) + GAP } else { 0 };
+        let left = avail.saturating_sub(used);
+        if end < tail.len() && left >= 2 {
+            let i = tail[end];
+            layout[i].1 = left;
+            cut.push(layout[i].0);
+            end += 1;
+        }
+        for (n, &i) in tail.iter().enumerate() {
+            if n < col_offset || n >= end {
+                layout[i].1 = 0;
+            }
+        }
+    }
+    (layout, cut, col_offset, hidden)
+}
+
+/// The picker's columns: CONTEXT (the chip, then the alias), then
+/// NAMESPACE, CLUSTER and FULL NAME, as wide as their content; a column
+/// with nothing in it (no context needs its full name) is left out. Too
+/// wide, FULL NAME gives way first (cut, then gone), then CLUSTER and
+/// NAMESPACE (cut down to their header, then gone), and CONTEXT last.
+/// Nothing scrolls sideways.
+fn picker_layout(model: &TableModel, width: u16) -> Vec<Col<'_>> {
+    let rows = model.rows();
+    let context = |r: &Row| {
+        let alias = r.pill.as_ref().map_or(r.name.width(), |p| p.alias.width());
+        alias + r.pill.as_ref().and_then(|p| p.chip()).map_or(0, |c| c.width() + 3)
+    };
+    // +2: room for the sort arrow.
+    let ctx_w = rows.iter().map(|r| context(r)).max().unwrap_or(0).max("CONTEXT".len() + 2);
+    let mut layout: Vec<Col> = vec![("CONTEXT", ctx_w as u16, ColKind::Text, SortKey::Name, None, false)];
+    for (i, c) in model.columns.columns.iter().enumerate() {
+        let content = rows.iter().map(|r| r.cells.get(i).map_or(0, |s| s.width())).max().unwrap_or(0);
+        let w = if content == 0 { 0 } else { content.max(c.name.len()) as u16 };
+        layout.push((c.name.as_str(), w, c.kind, SortKey::Column(i), Some(i), false));
+    }
+    let over = |l: &[Col]| {
+        l.iter().filter(|c| c.1 > 0).map(|c| c.1 + GAP).sum::<u16>().saturating_sub(GAP).saturating_sub(width)
+    };
+    let full = layout.len() - 1;
+    let excess = over(&layout);
+    if excess > 0 && layout[full].1 > 0 {
+        let w = layout[full].1.saturating_sub(excess);
+        layout[full].1 = if w >= FULL_NAME_MIN { w } else { 0 };
+    }
+    while over(&layout) > 0 {
+        let widest = (1..full).filter(|&i| layout[i].1 > layout[i].0.len() as u16).max_by_key(|&i| layout[i].1);
+        let Some(i) = widest else { break };
+        layout[i].1 -= 1;
+    }
+    for i in (1..full).rev() {
+        if over(&layout) == 0 {
+            break;
+        }
+        layout[i].1 = 0;
+    }
+    layout[0].1 = layout[0].1.min(width);
+    layout
+}
+
+/// A cell of the picker, at (x, y, width). CONTEXT is the chip on its
+/// colour, a space, then the alias in the row's style, which loses its
+/// start if it must. FULL NAME is dim and loses its start too: its end
+/// tells contexts apart. The others lose their end.
+fn picker_cell(buf: &mut Buffer, (x, y, w): (u16, u16, u16), row: &Row, cell: Option<usize>, last: bool, style: Style) {
+    let Some(c) = cell else {
+        let (mut x, mut room) = (x, w);
+        if let Some((chip, env)) = row.pill.as_ref().and_then(|p| Some((p.chip()?, p.env))) {
+            buf.set_stringn(x, y, format!(" {chip} "), room as usize, theme::env_pill(env));
+            let used = (chip.width() as u16 + 3).min(room);
+            (x, room) = (x + used, room - used);
+        }
+        let alias = row.pill.as_ref().map_or(row.name.as_str(), |p| p.alias.as_str());
+        buf.set_stringn(x, y, super::cut_start(alias, room as usize), room as usize, style);
+        return;
+    };
+    let text = row.cells.get(c).map_or("", String::as_str);
+    let room = w as usize;
+    if last {
+        buf.set_stringn(x, y, super::cut_start(text, room), room, style.add_modifier(Modifier::DIM));
+    } else if text.width() > room && room > 0 {
+        let head: String = text.chars().take(room - 1).collect();
+        buf.set_stringn(x, y, format!("{head}…"), room, style);
+    } else {
+        buf.set_stringn(x, y, text, room, style);
     }
 }
 

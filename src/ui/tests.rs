@@ -16,8 +16,7 @@ const T0: i64 = 1_767_225_600;
 fn render_at(app: &mut App, width: u16, height: u16) -> String {
     let mut term = Terminal::new(TestBackend::new(width, height)).unwrap();
     term.draw(|f| draw(f, app)).unwrap();
-    // Strip the version, so a release bump doesn't break snapshots.
-    term.backend().to_string().replace(env!("CARGO_PKG_VERSION"), "X.Y.Z")
+    term.backend().to_string()
 }
 
 fn render(app: &mut App) -> String {
@@ -2390,20 +2389,29 @@ fn a_user_or_cluster_differing_by_case_or_a_kind_prefix_is_not_repeated() {
     assert!(!first.contains("user") && !first.contains("cluster"), "{first}");
 }
 
-/// Started on the picker with a config, then switched to `kind-dev`, then
-/// back on `:ctx`: the config reaches the pills the way it does at runtime.
-fn picker_app() -> App {
+/// A 74-character EKS ARN: its alias (the cluster name) is 28.
+const PICKER_ARN: &str = "arn:aws:eks:eu-central-1:123456789012:cluster/payments-prod-eu-central-001";
+const PICKER_ALIAS: &str = "payments-prod-eu-central-001";
+
+/// Started on the picker with a config, then switched to `current`, then
+/// back on `:ctx`: the config reaches the chips the way it does at runtime.
+fn picker_app_on(current: &str) -> App {
     let config = crate::config::parse("[[context]]\nmatch = \"sandbox\"\nalias = \"play\"\n").unwrap().0;
+    let mut prod = ctx_info(PICKER_ARN);
+    prod.namespace = "billing".into();
     let contexts = vec![
-        ctx_info("arn:aws:eks:eu-west-1:123456789012:cluster/prod-payments"),
-        ctx_info("kind-dev"),
+        prod,
+        ctx_info("kind-local-k8s-cluster"),
+        ctx_info("product-catalog-dev"),
+        ctx_info("staging-eu-1"),
         ctx_info("sandbox"),
     ];
-    let settings = Box::new(config.settings_for("kind-dev", false));
+    let info = contexts.iter().find(|c| c.context == current).unwrap().clone();
+    let settings = Box::new(config.settings_for(current, false));
     let mut app = App::picker(contexts.clone(), false, None, config);
     app.start();
     let remembered = crate::state::Remembered { namespace: Some("shop".into()), ..Default::default() };
-    app.update(AppEvent::ContextSwitched { info: FakeCluster::info(), contexts, settings, remembered });
+    app.update(AppEvent::ContextSwitched { info, contexts, settings, remembered });
     app.now = T0 + 25 * 3600;
     app.flash = None;
     app.server_version = ServerVersion::Known("v1.35.0".into());
@@ -2411,74 +2419,161 @@ fn picker_app() -> App {
     app
 }
 
-#[test]
-fn the_ctx_picker_shows_each_contexts_pill_before_its_full_name() {
-    let mut app = picker_app();
-    let screen = render_at(&mut app, 170, 10);
-    let line =
-        |needle: &str| screen.lines().find(|l| l.contains(needle)).unwrap_or_else(|| panic!("{needle}\n{screen}"));
-    let prod = line("arn:aws:eks");
-    assert!(prod.contains(" PROD prod-payments  arn:aws:eks:eu-west-1:123456789012:cluster/prod-payments"), "{screen}");
-    let kind = line("kind-dev");
-    assert!(kind.contains(" dev ") && !kind.contains("PROD") && kind.contains('*'), "{screen}");
-    // An alias from the config, no TAG.
-    assert!(line("sandbox").contains(" play "), "{screen}");
-    insta::assert_snapshot!(screen);
+fn picker_app() -> App {
+    picker_app_on("kind-local-k8s-cluster")
+}
+
+/// Row `y` of the screen, as text.
+fn buf_line(buf: &ratatui::buffer::Buffer, y: u16) -> String {
+    (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect()
+}
+
+/// The line of the table (below the header) holding `needle`.
+fn line_of<'a>(screen: &'a str, needle: &str) -> &'a str {
+    screen
+        .lines()
+        .skip_while(|l| !l.contains('╭'))
+        .find(|l| l.contains(needle))
+        .unwrap_or_else(|| panic!("{needle}\n{screen}"))
 }
 
 #[test]
-fn the_ctx_picker_colours_a_prod_pill_red_in_dark() {
-    let mut app = picker_app();
+fn the_current_context_is_marked_and_bold_at_every_width() {
     let dark = theme::Palette::dark();
-    let buf = theme::with(dark, || {
-        let mut term = Terminal::new(TestBackend::new(170, 10)).unwrap();
-        term.draw(|f| draw(f, &mut app)).unwrap();
-        term.backend().buffer().clone()
-    });
-    let find = |name: &str| {
-        (0..buf.area.height)
-            .flat_map(|y| (0..buf.area.width).map(move |x| (x, y)))
-            .find(|&(x, y)| (0..name.len() as u16).all(|i| buf[(x + i, y)].symbol() == &name[i as usize..=i as usize]))
-            .expect(name)
-    };
-    let (x, y) = find("PROD");
-    assert_eq!((buf[(x, y)].bg, buf[(x, y)].fg), red(&dark));
-    assert!(buf[(x, y)].modifier.contains(Modifier::BOLD));
-    // The full name next to it is plain row text, not on the pill's colour.
-    let (x, y) = find("arn:aws:eks");
-    assert_ne!(buf[(x, y)].bg, red(&dark).0);
-    // The neutral pill: the first cell of the `sandbox` row, by position.
-    let (_, y) = find("sandbox");
-    assert_eq!(buf[(2, y)].bg, dark.env_neutral);
-    assert_eq!(buf[(2, y)].symbol(), "p");
+    for current in ["kind-local-k8s-cluster", PICKER_ARN] {
+        for w in [60, 80, 120] {
+            let mut app = picker_app_on(current);
+            // The cursor starts on the current context.
+            let Some(View::Table(t)) = app.top() else { panic!() };
+            assert_eq!(t.model.selected().unwrap().name, current, "{w}");
+            // Off it, so its bold is its own and not the cursor's.
+            keys(&mut app, "j");
+            let buf = buffer_at(&mut app, dark, w, 12);
+            let marked: Vec<u16> = (0..buf.area.height).filter(|&y| buf[(2, y)].symbol() == "●").collect();
+            let screen: Vec<String> = (0..buf.area.height).map(|y| buf_line(&buf, y)).collect();
+            assert_eq!(marked.len(), 1, "{current} at {w}:\n{}", screen.join("\n"));
+            let y = marked[0];
+            assert_eq!(buf[(2, y)].fg, dark.accent, "{current} at {w}");
+            let alias = crate::model::identity::short_name(current);
+            let row = &screen[y as usize];
+            assert!(row.contains(&alias), "{current} at {w}: {row}");
+            let x = row.find(&alias).unwrap();
+            let x = row[..x].chars().count() as u16;
+            assert!(buf[(x, y)].modifier.contains(Modifier::BOLD), "{current} at {w}: {row}");
+            // Only that row.
+            let (x, y) = find(&buf, "product-catalog-dev");
+            assert!(!buf[(x, y)].modifier.contains(Modifier::BOLD), "{current} at {w}");
+            assert_eq!(buf[(2, y)].symbol(), " ", "{current} at {w}");
+        }
+    }
 }
 
 #[test]
-fn the_ctx_picker_at_80_columns_keeps_the_marker_and_the_end_of_the_name() {
+fn the_full_name_shows_only_when_it_differs_from_the_alias() {
     let mut app = picker_app();
-    let arn = "arn:aws:eks:eu-central-1:123456789012:cluster/prod-payments-eu-central-1";
-    app.contexts[0].context = arn.into();
-    app.contexts[0].cluster = arn.into();
-    app.info.context = arn.into();
-    app.views.truncate(1);
-    keys(&mut app, ":ctx\n");
-    let screen = render_at(&mut app, 80, 10);
-    let current = screen.lines().find(|l| l.contains("PROD") && l.contains('▌')).unwrap();
-    assert!(current.contains('*') && current.contains('…') && current.contains("eu-central-1"), "{screen}");
-    assert!(screen.contains("CLUSTER"), "{screen}");
+    let screen = render_at(&mut app, 120, 12);
+    let header = line_of(&screen, "CONTEXT");
+    let at = header[..header.find("FULL NAME").expect(&screen)].chars().count();
+    let full = |needle: &str| -> String {
+        line_of(&screen, needle).chars().skip(at).collect::<String>().trim_end_matches(['"', '│']).trim().to_owned()
+    };
+    assert_eq!(full("staging-eu-1"), "", "{screen}");
+    assert_eq!(full("product-catalog-dev"), "", "{screen}");
+    // `kind-` is all that differs: no full name.
+    assert_eq!(full("local-k8s-cluster"), "", "{screen}");
+    // A configured alias: the full name says what it stands for.
+    assert_eq!(full(" play "), "sandbox", "{screen}");
+    // The ARN loses its start, never its end.
+    let prod = full("PROD");
+    assert!(prod.starts_with('…') && prod.ends_with("cluster/payments-prod-eu-central-001"), "{screen}");
+    assert!(!prod.contains("arn:aws"), "{screen}");
+    // With room, all of it.
+    let wide = render_at(&mut app, 170, 12);
+    assert!(line_of(&wide, "PROD").contains(PICKER_ARN), "{wide}");
+}
+
+#[test]
+fn the_prod_chip_is_red_and_nothing_else_has_an_env_background() {
+    let dark = theme::Palette::dark();
+    let mut app = picker_app();
+    let buf = buffer_at(&mut app, dark, 120, 12);
+    let red = red(&dark);
+    let amber = dark.badges[crate::config::BadgeColor::Amber as usize];
+    let envs = [red.0, amber.0, dark.env_dev, dark.env_neutral];
+    let (x, y) = find(&buf, "PROD");
+    for cx in x - 1..x + 5 {
+        assert_eq!((buf[(cx, y)].bg, buf[(cx, y)].fg), red, "chip cell {cx}");
+    }
+    // A space, then the alias in plain row text.
+    assert_eq!(buf[(x + 5, y)].symbol(), " ");
+    assert_eq!(buf[(x + 6, y)].symbol(), "p");
+    for cx in x + 5..buf.area.width {
+        assert!(!envs.contains(&buf[(cx, y)].bg), "alias row cell {cx}: {}", buf_line(&buf, y));
+    }
+    let (x, y) = find(&buf, "STG");
+    assert_eq!((buf[(x, y)].bg, buf[(x, y)].fg), amber);
+    assert!(!buf_line(&buf, y).contains("STAGING"));
+    // Dev and neutral: no chip, no colour.
+    for name in ["product-catalog-dev", " play "] {
+        let (_, y) = find(&buf, name);
+        for cx in 0..buf.area.width {
+            assert!(!envs.contains(&buf[(cx, y)].bg), "{name} cell {cx}: {}", buf_line(&buf, y));
+        }
+    }
+}
+
+#[test]
+fn the_ctx_picker_at_80_columns_shows_the_namespace_and_cluster() {
+    let mut app = picker_app_on(PICKER_ARN);
+    let screen = render_at(&mut app, 80, 12);
+    let col = |line: &str, x: usize| line.chars().skip(x).collect::<String>();
+    let header = line_of(&screen, "CONTEXT");
+    let at = |name: &str| header[..header.find(name).unwrap()].chars().count();
+    let (ns, cluster) = (at("NAMESPACE"), at("CLUSTER"));
+    let prod = line_of(&screen, "PROD");
+    assert!(col(prod, ns).starts_with("billing "), "{screen}");
+    assert!(col(prod, cluster).starts_with("payments-prod-eu"), "{screen}");
+    let current = line_of(&screen, "▌");
+    assert!(current.contains("▌ ● ") && current.contains("PROD"), "{screen}");
+    let local = line_of(&screen, "local-k8s-cluster");
+    assert!(col(local, ns).starts_with("default "), "{screen}");
+    assert!(col(local, cluster).starts_with("local-k8s-cluster"), "{screen}");
     insta::assert_snapshot!(screen);
 }
 
 #[test]
-fn the_ctx_filter_matches_an_alias_and_a_tag() {
+fn the_ctx_picker_at_120_columns() {
     let mut app = picker_app();
-    keys(&mut app, "/play\n");
-    let screen = render_at(&mut app, 170, 10);
-    assert!(screen.contains("sandbox") && !screen.contains("kind-dev  "), "{screen}");
-    let mut app = picker_app();
-    keys(&mut app, "/PROD\n");
-    let screen = render_at(&mut app, 170, 10);
-    assert!(screen.contains("arn:aws:eks") && !screen.contains("sandbox"), "{screen}");
+    let screen = render_at(&mut app, 120, 12);
+    // Sorted by alias, the arrow on CONTEXT; the cursor on the current context.
+    assert!(line_of(&screen, "CONTEXT").contains("CONTEXT↑"), "{screen}");
+    let order: Vec<usize> = ["local-k8s-cluster", PICKER_ALIAS, " play ", "product-catalog-dev", "staging-eu-1"]
+        .iter()
+        .map(|n| screen.lines().skip(1).position(|l| l.contains(n)).unwrap())
+        .collect();
+    assert!(order.is_sorted(), "{screen}");
+    assert!(line_of(&screen, "▌").contains("● local-k8s-cluster"), "{screen}");
+    assert!(!screen.contains("USER") && !screen.contains("SERVER") && !screen.contains("CURRENT"), "{screen}");
+    insta::assert_snapshot!(screen);
+}
+
+#[test]
+fn the_ctx_filter_matches_an_alias_a_tag_and_a_full_name() {
+    let filtered = |f: &str| {
+        let mut app = picker_app();
+        keys(&mut app, &format!("/{f}\n"));
+        render_at(&mut app, 170, 12)
+    };
+    let screen = filtered("payments");
+    assert!(screen.contains("contexts[1/5]") && screen.contains(PICKER_ALIAS), "{screen}");
+    let screen = filtered("play");
+    assert!(screen.contains("sandbox") && !screen.contains("staging"), "{screen}");
+    let screen = filtered("PROD");
+    assert!(screen.contains(PICKER_ALIAS) && !screen.contains("sandbox"), "{screen}");
+    let screen = filtered("STG");
+    assert!(screen.contains("staging-eu-1") && !screen.contains("sandbox"), "{screen}");
+    let screen = filtered("sandbox");
+    assert!(screen.contains("contexts[1/5]") && screen.contains(" play "), "{screen}");
 }
 
 // ---- the config on every path, live state on every view ------------------

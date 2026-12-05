@@ -1,0 +1,16 @@
+---
+source: src/ui/tests.rs
+expression: screen
+---
+" local-k8s-cluster   shop                                                                       ● live  user u  k8s 1.35"
+"╭ contexts[5] ─────────────────────────────────────────────────────────────────────────────────────────────────────────╮"
+"│   CONTEXT↑                             NAMESPACE  CLUSTER                       FULL NAME                            │"
+"▌ ● local-k8s-cluster                    default    local-k8s-cluster                                                  │"
+"│    PROD  payments-prod-eu-central-001  billing    payments-prod-eu-central-001  …cluster/payments-prod-eu-central-001│"
+"│   play                                 default    sandbox                       sandbox                              │"
+"│   product-catalog-dev                  default    product-catalog-dev                                                │"
+"│    STG  staging-eu-1                   default    staging-eu-1                                                       │"
+"│                                                                                                                      │"
+"╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯"
+" pods(shop) › contexts                                                                                                  "
+" <:> command  <?> help  </> filter  <esc> back  <enter> switch  <^z> faults  <q> quit                                   "

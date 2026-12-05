@@ -223,9 +223,13 @@ namespace, `READONLY` and the connection symbol always show. The connection foll
 those of the nearest table below on a view without one (YAML, describe, logs,
 explain, `:ctx`, `:pf`): a version call that failed doesn't make it red once rows arrive, and it is
 retried until `k8s` shows. k9s-rs's own
-version is in the `?` help title. The `:ctx` picker shows each context's
-pill (its TAG, alias and colour) before the full name, so you see what you
-are switching into before you switch. The terminal's title says the same:
+version is in the `?` help title. The `:ctx` picker marks the
+current context with `●` (and in bold, with the cursor starting on it), and
+lists each context by its alias after a small coloured chip for its TAG
+(`PROD`, `STG`, or a configured badge), then its namespace, its cluster and,
+dim, the full name when the alias doesn't already say it (an EKS ARN loses its
+start first on a narrow terminal), so you see what you are switching into
+before you switch. The terminal's title says the same:
 `k9s-rs: <alias>/<namespace>` (`all` for all namespaces); the old title is
 restored on exit, and while a shell or an editor has the terminal (the title
 it sets there doesn't outlive it).

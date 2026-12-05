@@ -34,8 +34,10 @@ pub struct Row {
     pub containers: Box<[String]>,
     /// The controller that owns the object, if any.
     pub owner: Option<OwnerRef>,
-    /// For a context in the `:ctx` picker: its pill, drawn before its name.
+    /// For a context in the `:ctx` picker: its TAG, alias and colour.
     pub pill: Option<crate::model::identity::Pill>,
+    /// For a context in the `:ctx` picker: the one in use.
+    pub current: bool,
 }
 
 /// An `ownerReferences` entry with `controller: true`.

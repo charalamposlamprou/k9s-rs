@@ -2634,31 +2634,37 @@ impl App {
             namespaced: false,
             verbs: Vec::new(),
         };
-        let columns = Arc::new(ColumnSet::fixed(&["CURRENT", "CLUSTER", "USER", "NAMESPACE", "SERVER"]));
+        // The user and server stay out: the header and the details say who
+        // and where, and the picker is for telling contexts apart.
+        let columns = Arc::new(ColumnSet::fixed(&["NAMESPACE", "CLUSTER", "FULL NAME"]));
         let rows = self
             .contexts
             .iter()
             .map(|c| {
-                let current = if c.context == self.info.context { "*" } else { "" };
                 let pill = identity::pill(&c.context, &self.config.settings_for(&c.context, false));
+                // The full name only when the alias doesn't already say it
+                // (`kind-dev` is `dev`; an EKS ARN is not its cluster name).
+                let same = c.context.eq_ignore_ascii_case(&pill.alias)
+                    || (c.context.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("kind-"))
+                        && identity::short_name(&c.context).eq_ignore_ascii_case(&pill.alias));
+                let full = if same { String::new() } else { c.context.clone() };
+                let namespace = if c.namespace.is_empty() { "default".to_owned() } else { c.namespace.clone() };
                 Arc::new(Row {
                     pill: Some(pill),
+                    current: c.context == self.info.context,
                     key: c.context.clone(),
                     name: c.context.clone(),
-                    cells: vec![
-                        current.into(),
-                        c.cluster.clone(),
-                        c.user.clone(),
-                        c.namespace.clone(),
-                        c.server.clone(),
-                    ]
-                    .into(),
+                    cells: vec![namespace, identity::short_name(&c.cluster), full].into(),
                     ..Row::default()
                 })
             })
             .collect();
         let mut model = TableModel::new(columns);
         model.set_rows(rows);
+        // The cursor starts on the context in use.
+        if let Some(pos) = (0..model.len()).find(|&i| model.row(i).is_some_and(|r| r.current)) {
+            model.move_to(pos);
+        }
         let id = self.next_id();
         self.views.push(View::Table(TableView {
             id,
