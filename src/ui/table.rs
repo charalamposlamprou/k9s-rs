@@ -144,8 +144,9 @@ pub fn draw(buf: &mut Buffer, area: Rect, view: &mut TableView, now: i64, clock:
         while end < tail.len() && span(col_offset, end + 1) <= avail {
             end += 1;
         }
-        // Pinned columns that fill the width hide every other column.
-        hidden = (col_offset > 0, end < tail.len() || (avail == 0 && layout.len() > name_col + 1));
+        // Pinned columns that fill the width leave nothing to scroll to:
+        // no arrow, as only a wider terminal helps.
+        hidden = (col_offset > 0, end < tail.len());
         // The next column, cut into the space left (with "…"), rather than
         // a blank edge.
         let used = if end > col_offset { span(col_offset, end) + GAP } else { 0 };

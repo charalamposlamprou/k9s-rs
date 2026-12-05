@@ -25,4 +25,4 @@ expression: "screen.replace(concat!(\"v\", env!(\"CARGO_PKG_VERSION\")), \"vX.Y.
 "│                                                                              │"
 "╰──────────────────────────────────────────────────────────────────────────────╯"
 " pods(kube-system)                        <0> all  <1> kube-system  <2> default "
-" <:> command  <?> help  </> filter  <enter> open  <^z> faults  <q> quit         "
+" <:> command  <?> help  </> filter  <^z> faults  <q> quit                       "

@@ -1258,11 +1258,16 @@ fn badge_readonly_and_a_flash_fit_80_columns() {
 #[test]
 fn the_badge_comes_before_readonly_on_a_narrow_header() {
     let mut app = badged(true);
+    let first = render_at(&mut app, 56, 6).lines().next().unwrap().to_owned();
+    assert!(first.starts_with("\" k9s-rs  [PRODUCTION-E] READONLY  ctx kind-dev"), "{first}");
+    assert!(!first.contains("vX.Y.Z"), "the version goes first: {first}");
+    // Then the brand, before the context is cut further.
     let first = render_at(&mut app, 46, 6).lines().next().unwrap().to_owned();
-    assert!(first.starts_with("\" k9s-rs  [PRODUCTION-E] READONLY"), "{first}");
-    // Narrower still, the brand and the version give way to the namespace.
+    assert!(first.starts_with("\"[PRODUCTION-E] READONLY  ctx …nd-dev │ ns shop"), "{first}");
+    // Then the context; the version comes back once there is room for it.
     let first = render_at(&mut app, 40, 6).lines().next().unwrap().to_owned();
     assert!(first.starts_with("\"[PRODUCTION-E] READONLY  ns shop"), "{first}");
+    assert!(first.contains(" vX.Y.Z"), "{first}");
 }
 
 /// The header line at `w` columns.
@@ -1272,12 +1277,15 @@ fn header_at(app: &mut App, w: u16) -> String {
 
 #[test]
 fn a_50_column_header_keeps_a_gap_before_the_version() {
+    let mut plain = app("shop", false);
+    let first = header_at(&mut plain, 50);
+    assert!(first.contains("ns shop vX.Y.Z") || first.contains("ns shop  "), "{first}");
+    assert!(first.contains(" vX.Y.Z"), "a space before the version: {first}");
+    // With a badge and READONLY the version gives way, never run into.
     let mut badged_app = badged(true);
     let first = header_at(&mut badged_app, 50);
-    assert!(first.contains("ns shop"), "{first}");
-    assert!(first.contains(" vX.Y.Z"), "a space before the version: {first}");
+    assert!(first.contains("ns shop") && !first.contains("shopv"), "{first}");
     // Nothing fits flush against it, whatever the width.
-    let mut plain = app("shop", false);
     for w in 30..=100 {
         let first = header_at(&mut plain, w);
         if let Some(at) = first.find("vX.Y.Z") {
@@ -1295,12 +1303,13 @@ fn a_long_context_is_cut_so_the_namespace_still_shows_at_80_columns() {
         let first = header_at(&mut app, w);
         assert!(first.contains("[PRODUCTION-E] READONLY"), "{w}: {first}");
         assert!(first.contains("ns shop"), "{w}: {first}");
-        assert!(first.contains("ctx arn:aws:eks"), "{w}: {first}");
+        // The end tells clusters apart: the start is cut.
+        assert!(first.contains("cluster/prod-eu"), "{w}: {first}");
         // The namespace isn't run into: it ends before a gap and the version.
         assert!(first.contains("ns shop ") && first.contains(" vX.Y.Z"), "{w}: {first}");
     }
     let first = header_at(&mut app, 80);
-    assert!(first.contains("…"), "the context is cut: {first}");
+    assert!(first.contains("ctx …") && !first.contains("arn:aws"), "the context is cut from the left: {first}");
     insta::assert_snapshot!(first);
 }
 
@@ -1911,6 +1920,8 @@ fn optional_columns_hidden_to_fit_count_as_hidden_and_arrow_right_reaches_node()
     assert!(!out.contains("NODE"), "NODE gives way at 80 columns: {out}");
     assert!(title_line(&out).contains(" ›") && !title_line(&out).contains('‹'), "{out}");
     assert!(hint_text(&app).contains("<→> more columns"), "{out}");
+    // On the drawn bar too, not just in the list.
+    assert!(out.lines().last().unwrap().contains("<→> more columns"), "{out}");
     insta::assert_snapshot!(out);
     let mut seen = false;
     for _ in 0..6 {
@@ -1954,13 +1965,31 @@ fn scrolling_cuts_the_next_column_into_the_space_left_at_50_columns() {
 }
 
 #[test]
-fn pinned_columns_filling_the_width_still_show_the_right_arrow() {
+fn pinned_columns_filling_the_width_promise_no_scrolling() {
     let mut app = app("shop", false);
     keys(&mut app, ":po all\n");
     pods(&mut app, &[("kube-system-with-a-long-namespace", "coredns-7db6d8ff4d-abcde", 86400)]);
     let out = render_at(&mut app, 40, 10);
     assert!(out.contains("NAMESPACE") && !out.contains("READY"), "{out}");
-    assert!(title_line(&out).contains('›'), "every data column is out of sight: {out}");
+    // Nothing can scroll into view: only a wider terminal helps.
+    assert!(!title_line(&out).contains('›'), "{out}");
+    assert!(!hint_text(&app).contains("columns"), "{out}");
+}
+
+#[test]
+fn a_refused_table_offers_no_row_keys() {
+    let mut app = app("shop", false);
+    three_pods(&mut app);
+    app.update(AppEvent::WatchHealth { view: top_id(&app), health: WatchHealth::Forbidden { message: "no".into() } });
+    let out = render_at(&mut app, 200, 24);
+    let hints = hint_text(&app);
+    for key in
+        ["<enter>", "<y>", "<d>", "<l>", "<e>", "<^d>", "<^k>", "<s>", "<c>", "<J>", "<space>", "<F>", "<X>", "<E>"]
+    {
+        assert!(!hints.contains(key), "{key}: {hints}");
+    }
+    assert!(hints.contains("<:> command") && hints.contains("<?> help") && hints.contains("<q> quit"), "{hints}");
+    assert!(!out.lines().last().unwrap().contains("<enter>"), "{out}");
 }
 
 #[test]
@@ -1979,4 +2008,32 @@ fn a_long_breadcrumb_is_cut_from_the_left_so_the_current_view_shows() {
     keys(&mut app, "y");
     let out = render_at(&mut app, 80, 24);
     assert!(out.lines().nth(22).unwrap().starts_with("\" pods(shop) › "), "{out}");
+}
+
+#[test]
+fn cutting_from_the_start_counts_screen_cells() {
+    use unicode_width::UnicodeWidthStr;
+    assert_eq!(cut_start("arn:aws:eks:eu-west-1:123456789012:cluster/prod-eu", 16), "…cluster/prod-eu");
+    assert_eq!(cut_start("short", 16), "short");
+    // Two cells per character: the cut never overruns.
+    for cells in 2..12 {
+        let cut = cut_start("集群生产环境-eu", cells);
+        assert!(cut.width() <= cells, "{cells}: {cut}");
+        assert!(cut.starts_with('…') && cut.width() + 1 >= cells, "{cells}: {cut}");
+    }
+}
+
+#[test]
+fn a_breadcrumb_with_wide_characters_is_cut_by_cells() {
+    use unicode_width::UnicodeWidthStr;
+    let line = Line::from(vec![
+        Span::raw(" "),
+        Span::raw("pods(生产)"),
+        Span::raw(" › "),
+        Span::raw("yaml 生产/网站-一二三四五六七八九十"),
+    ]);
+    let cut = cut_left(line, 30);
+    let text: String = cut.spans.iter().map(|s| s.content.as_ref()).collect();
+    assert!(text.width() <= 30 && text.width() >= 29, "{text}");
+    assert!(text.starts_with(" …") && text.ends_with("九十"), "{text}");
 }

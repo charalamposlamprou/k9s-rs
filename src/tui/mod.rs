@@ -120,15 +120,16 @@ fn write_title(out: &mut impl Write, tty: bool, title: &str) -> io::Result<()> {
 }
 
 /// A shell or editor is about to take the terminal: it gets the title the
-/// terminal had before k9s-rs (`saved`: that one was saved).
+/// terminal had before k9s-rs (`saved`: that one was saved). Pushed again
+/// at once, so a copy stays saved: whatever title the shell sets is not
+/// what quitting restores.
 fn title_to_takeover(out: &mut impl Write, saved: bool) -> io::Result<()> {
-    write_title_op(out, saved, POP_TITLE)
+    write_title_op(out, saved, POP_TITLE)?;
+    write_title_op(out, saved, PUSH_TITLE)
 }
 
-/// Back from a shell or editor: save the terminal's title again, and put
-/// ours (the last one set) back.
+/// Back from a shell or editor: ours (the last one set) again.
 fn title_from_takeover(out: &mut impl Write, saved: bool, title: Option<&str>) -> io::Result<()> {
-    write_title_op(out, saved, PUSH_TITLE)?;
     match title {
         Some(t) => write_title(out, saved, t),
         None => Ok(()),
@@ -253,8 +254,9 @@ async fn event_loop(
                 i.stop();
             }
             let _ = leave_tui();
-            // Unsaved while away: a panic meanwhile mustn't pop it twice.
-            let saved = TITLE_SAVED.swap(false, Ordering::SeqCst);
+            // The saved copy stays on the stack, so a panic meanwhile, or
+            // quitting later, still restores the user's own title.
+            let saved = TITLE_SAVED.load(Ordering::SeqCst);
             let _ = title_to_takeover(&mut io::stdout(), saved);
             let cluster = exec.cluster.clone();
             let res = match effect {
@@ -269,8 +271,8 @@ async fn event_loop(
                 tracing::error!("restoring the TUI: {e}");
                 return Err(e.into());
             }
-            if title_from_takeover(&mut io::stdout(), saved, exec.title.as_deref()).is_ok() && saved {
-                TITLE_SAVED.store(true, Ordering::SeqCst);
+            if let Err(e) = title_from_takeover(&mut io::stdout(), saved, exec.title.as_deref()) {
+                tracing::warn!("setting the terminal title: {e}");
             }
             input = Some(InputThread::start(tx.clone()));
             exec.handle(&mut app, AppEvent::Resumed(res));
@@ -1738,13 +1740,16 @@ mod tests {
 
     #[test]
     fn a_takeover_gets_the_terminals_title_back_and_ours_returns_after() {
+        // Pop shows the user's own title; the push right after keeps a copy
+        // saved, so whatever the shell sets is never what quitting restores.
         let mut out = Vec::new();
         title_to_takeover(&mut out, true).unwrap();
-        assert_eq!(String::from_utf8(out).unwrap(), POP_TITLE, "popped before the shell or editor");
+        assert_eq!(String::from_utf8(out).unwrap(), format!("{POP_TITLE}{PUSH_TITLE}"));
         let mut out = Vec::new();
         title_from_takeover(&mut out, true, Some("k9s-rs: kind/shop")).unwrap();
         let out = String::from_utf8(out).unwrap();
-        assert!(out.starts_with(PUSH_TITLE) && out.contains("k9s-rs: kind/shop"), "{out:?}");
+        assert!(!out.contains(PUSH_TITLE) && !out.contains(POP_TITLE), "only ours again: {out:?}");
+        assert!(out.contains("k9s-rs: kind/shop"), "{out:?}");
         // Off a terminal, or with no title saved: nothing.
         let mut out = Vec::new();
         title_to_takeover(&mut out, false).unwrap();

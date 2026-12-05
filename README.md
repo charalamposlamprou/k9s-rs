@@ -141,7 +141,8 @@ When the API server stops answering, the table keeps its last rows, dimmed,
 and the title shows `⟳ reconnecting <age>`; the header says `unreachable` once
 every watch has failed to reach the server. A refusal (a forbidden namespace)
 isn't called unreachable: the title says `[no access]`, the server's reason
-shows in full, wrapped, and the row keys do nothing there. Watches retry with a growing
+shows in full, wrapped, and the row keys do nothing there (the hint bar
+drops them). Watches retry with a growing
 delay of up to about 10 seconds and the rows go live again as soon as the server is back.
 
 Logs follow through the same trouble: if the stream drops, it reopens where it
@@ -191,10 +192,12 @@ badge_color = "red"            # red (the default) | amber | green | blue
 
 A context's badge is uppercased and cut to 12 characters, so you can tell
 at a glance which cluster you are in. On a narrow header the user, cluster
-and server version give way first, then a long context name is cut with `…`;
-the namespace always shows. The terminal's title says the same:
+and server version give way first, then a long context name loses its start
+(`ctx …:cluster/prod-eu`, the end tells clusters apart), then k9s-rs's own
+version and name go; the namespace always shows. The terminal's title says the same:
 `k9s-rs: <context>/<namespace>` (`all` for all namespaces); the old title is
-restored on exit, and while a shell or an editor has the terminal.
+restored on exit, and while a shell or an editor has the terminal (the title
+it sets there doesn't outlive it).
 
 A context's `readonly`, `skin`, `default_namespace` and badge are applied again on
 every `:ctx` switch, so moving from a read-only context to a writable one

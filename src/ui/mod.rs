@@ -12,6 +12,7 @@ pub mod theme;
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Layout, Position, Rect};
 use ratatui::text::{Line, Span};
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::app::overlay::Overlay;
 use crate::app::prompt::PromptKind;
@@ -95,8 +96,9 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &App) {
 /// The header's fields, dropping the least important ones (user, then
 /// cluster, then the server version) until the rest fit in `room`, the
 /// width left beside k9s-rs's own version. Still too wide, the context is
-/// cut with "…", then dropped, then the own version (`false`) and the
-/// brand give way: the namespace always shows.
+/// cut from the start (down to [`CTX_MIN`] cells), then the own version
+/// (`false`) and the brand give way, then the context is cut further and
+/// at last dropped: the namespace always shows.
 fn header_line(app: &App, room: usize, width: usize) -> (Line<'static>, bool) {
     let info = &app.info;
     // Every watch retrying means the cluster is gone, even if the version
@@ -167,21 +169,47 @@ fn header_line(app: &App, room: usize, width: usize) -> (Line<'static>, bool) {
     if let Some(line) = (0..=3).map(|p| build(p, Some(ctx), true)).find(|l| l.width() <= room) {
         return (line, true);
     }
-    // Cut the context, keeping a few characters of it.
-    let over = build(3, Some(ctx), true).width() - room;
-    let keep = ctx.chars().count().saturating_sub(over + 1);
-    if keep >= 4 {
-        let cut: String = ctx.chars().take(keep).chain(['…']).collect();
-        return (build(3, Some(&cut), true), true);
+    // The context, cut from the start to fit `target`, if that leaves at
+    // least `min` cells of it: its end tells clusters apart.
+    let ctx_w = ctx.width();
+    let fit = |brand: bool, target: usize, min: usize| {
+        let over = build(3, Some(ctx), brand).width().saturating_sub(target);
+        let cells = ctx_w.checked_sub(over)?;
+        (over == 0 || cells >= min.min(ctx_w)).then(|| build(3, Some(&cut_start(ctx, cells)), brand))
+    };
+    let line = fit(true, room, CTX_MIN)
+        .or_else(|| fit(true, width, CTX_MIN))
+        .or_else(|| fit(false, width, CTX_MIN))
+        .or_else(|| fit(false, width, CTX_LAST))
+        .unwrap_or_else(|| build(3, None, false));
+    // The version too, whenever it still fits.
+    let own = line.width() <= room;
+    (line, own)
+}
+
+/// How far the header cuts the context before the version and the brand
+/// give way…
+const CTX_MIN: usize = 16;
+/// …and how far after, before the context is dropped.
+const CTX_LAST: usize = 4;
+
+/// "…cluster/prod-eu": `s` cut from the start to at most `cells` screen
+/// cells, keeping its end.
+fn cut_start(s: &str, cells: usize) -> String {
+    if s.width() <= cells {
+        return s.to_owned();
     }
-    let line = build(3, None, true);
-    if line.width() <= room {
-        return (line, true);
+    let mut room = cells.saturating_sub(1);
+    let mut tail: Vec<char> = Vec::new();
+    for c in s.chars().rev() {
+        let w = c.width().unwrap_or(0);
+        if w > room {
+            break;
+        }
+        room -= w;
+        tail.push(c);
     }
-    if line.width() <= width {
-        return (line, false);
-    }
-    (build(3, None, false), false)
+    std::iter::once('…').chain(tail.into_iter().rev()).collect()
 }
 
 fn draw_prompt(frame: &mut Frame, area: Rect, app: &App) {
@@ -257,19 +285,27 @@ fn cut_left(line: Line<'static>, width: usize) -> Line<'static> {
     if total <= width || width < 3 {
         return line;
     }
-    // Drop `over` characters after the leading space, and one more for "…".
+    // Drop `over` cells after the leading space, and one more for "…".
     let mut over = total - width + 1;
     let mut spans = line.spans.into_iter();
     let mut out = vec![spans.next().unwrap_or_default(), Span::styled("…", theme::border())];
     for span in spans {
-        let n = span.content.chars().count();
-        if over >= n {
-            over -= n;
+        if over == 0 {
+            out.push(span);
             continue;
         }
-        let rest: String = span.content.chars().skip(over).collect();
-        over = 0;
-        out.push(Span::styled(rest, span.style));
+        let mut chars = span.content.chars();
+        // A wide character half in the cut goes whole.
+        for c in chars.by_ref() {
+            over = over.saturating_sub(c.width().unwrap_or(0));
+            if over == 0 {
+                break;
+            }
+        }
+        let rest: String = chars.collect();
+        if !rest.is_empty() {
+            out.push(Span::styled(rest, span.style));
+        }
     }
     Line::from(out)
 }
@@ -378,7 +414,10 @@ fn hints_for(app: &App) -> Vec<Hint> {
                     ALWAYS,
                 ));
             }
+            // Refused, its rows are out of sight: no row keys.
+            let refused = matches!(t.health, WatchHealth::Forbidden { .. });
             match &t.mode {
+                _ if refused => {}
                 TableMode::Contexts => hints.push(h("enter", "switch")),
                 TableMode::Forwards => hints.push(h("^d", "stop")),
                 TableMode::Containers { .. } => {
@@ -462,11 +501,19 @@ fn hints_for(app: &App) -> Vec<Hint> {
         None => {}
     }
     if let Some(View::Table(t)) = app.top() {
-        match t.hidden_cols {
-            (true, true) => hints.push(hp("←→", "columns", LOW)),
-            (false, true) => hints.push(hp("→", "more columns", LOW)),
-            (true, false) => hints.push(hp("←", "more columns", LOW)),
-            (false, false) => {}
+        let columns = match t.hidden_cols {
+            (true, true) => Some(h("←→", "columns")),
+            (false, true) => Some(h("→", "more columns")),
+            (true, false) => Some(h("←", "more columns")),
+            (false, false) => None,
+        };
+        // Right after `enter`, then `/`: the latest of a priority goes
+        // first, so it outlasts the write keys and `/` (at 80 columns there
+        // is room for only one of the two, and `?` lists `/`), not `enter`.
+        if let Some(c) = columns {
+            let slash = hints.iter().position(|x| x.key == "/").map(|i| hints.remove(i));
+            let at = hints.iter().position(|x| x.key == "enter").map_or(hints.len(), |i| i + 1);
+            hints.splice(at..at, std::iter::once(c).chain(slash));
         }
         hints.push(hp("^z", "faults", ALWAYS));
     }

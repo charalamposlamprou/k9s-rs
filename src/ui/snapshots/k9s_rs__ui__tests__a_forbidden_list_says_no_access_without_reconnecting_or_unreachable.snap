@@ -11,4 +11,4 @@ expression: out
 "│                                                                                                                                          │"
 "╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯"
 " pods(shop)                                                                                 <0> all  <1> shop  <2> default  <3> kube-system "
-" <:> command  <?> help  </> filter  <enter> open  <y> yaml  <l> logs  <e> edit  <^d> delete  <^k> kill  <s> shell  <^z> faults  <q> quit    "
+" <:> command  <?> help  </> filter  <^z> faults  <q> quit                                                                                   "
