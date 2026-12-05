@@ -1920,9 +1920,18 @@ fn optional_columns_hidden_to_fit_count_as_hidden_and_arrow_right_reaches_node()
     assert!(!out.contains("NODE"), "NODE gives way at 80 columns: {out}");
     assert!(title_line(&out).contains(" ›") && !title_line(&out).contains('‹'), "{out}");
     assert!(hint_text(&app).contains("<→> more columns"), "{out}");
-    // On the drawn bar too, not just in the list.
-    assert!(out.lines().last().unwrap().contains("<→> more columns"), "{out}");
+    // `/` and enter outrank it: at 80 columns the bar has no room, and
+    // the title's › says so…
+    let bar = out.lines().last().unwrap();
+    assert!(bar.contains("</> filter") && bar.contains("<enter> open") && !bar.contains("<→>"), "{out}");
     insta::assert_snapshot!(out);
+    // …while at 100 the drawn bar has the hint, before the write keys.
+    let wide = render_at(&mut app, 100, 24);
+    assert!(title_line(&wide).contains('›'), "{wide}");
+    let bar = wide.lines().last().unwrap();
+    assert!(bar.contains("</> filter  <enter> open  <→> more columns"), "{wide}");
+    assert!(!bar.contains("<^d>"), "the write keys give way first: {wide}");
+    render_at(&mut app, 80, 24);
     let mut seen = false;
     for _ in 0..6 {
         press_mod(&mut app, KeyCode::Right, KeyModifiers::NONE);

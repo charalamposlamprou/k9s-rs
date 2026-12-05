@@ -507,13 +507,12 @@ fn hints_for(app: &App) -> Vec<Hint> {
             (true, false) => Some(h("←", "more columns")),
             (false, false) => None,
         };
-        // Right after `enter`, then `/`: the latest of a priority goes
-        // first, so it outlasts the write keys and `/` (at 80 columns there
-        // is room for only one of the two, and `?` lists `/`), not `enter`.
+        // Right after `enter` (or `/`): the latest of a priority goes
+        // first, so it outlasts the write keys but not `/` or `enter`. On a
+        // narrow bar it gives way; the title's › still says so.
         if let Some(c) = columns {
-            let slash = hints.iter().position(|x| x.key == "/").map(|i| hints.remove(i));
-            let at = hints.iter().position(|x| x.key == "enter").map_or(hints.len(), |i| i + 1);
-            hints.splice(at..at, std::iter::once(c).chain(slash));
+            let at = hints.iter().position(|x| x.key == "enter").or_else(|| hints.iter().position(|x| x.key == "/"));
+            hints.insert(at.map_or(hints.len(), |i| i + 1), c);
         }
         hints.push(hp("^z", "faults", ALWAYS));
     }
