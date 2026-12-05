@@ -2,7 +2,7 @@
 source: src/ui/tests.rs
 expression: screen
 ---
-" dev   shop                                                                             ○ connecting"
+" dev   shop                                                                                   ● live"
 "╭ logs shop/web-1 warn+ follow timestamps wrap ────────────────────────────────────────────────────╮"
 "│WARN cache cold                                                                                   │"
 "│{"level":"error","msg":"db down"}                                                                 │"

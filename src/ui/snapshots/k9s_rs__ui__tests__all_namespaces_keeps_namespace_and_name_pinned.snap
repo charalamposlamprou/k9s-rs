@@ -2,7 +2,7 @@
 source: src/ui/tests.rs
 expression: out
 ---
-" dev   all                                  ○ connecting"
+" dev   all                                        ● live"
 "╭ pods(all)[2] ‹ ──────────────────────────────────────╮"
 "│NAMESPACE      NAME↑          NODE      AGE           │"
 "▌kube-system    coredns-abc    node-a    24h           │"

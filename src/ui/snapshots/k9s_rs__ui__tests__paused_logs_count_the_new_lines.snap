@@ -2,7 +2,7 @@
 source: src/ui/tests.rs
 expression: screen
 ---
-" dev   shop                                                                             ○ connecting"
+" dev   shop                                                                                   ● live"
 "╭ logs shop/web-1 paused · G to follow +3 new follow timestamps wrap ──────────────────────────────╮"
 "│line 21                                                                                           │"
 "│line 22                                                                                           │"

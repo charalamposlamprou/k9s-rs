@@ -2,7 +2,7 @@
 source: src/ui/tests.rs
 expression: render(&mut app)
 ---
-" dev   shop                                                                             ○ connecting"
+" dev   shop                                                                                   ● live"
 "╭ yaml shop/web-1 </node> 1/1 ─────────────────────────────────────────────────────────────────────╮"
 "│metadata:                                                                                         │"
 "│  name: web-1                                                                                     │"

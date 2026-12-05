@@ -2,7 +2,7 @@
 source: src/ui/tests.rs
 expression: "render_at(&mut app, 100, 14)"
 ---
-" dev   shop                                                                             ○ connecting"
+" dev   shop                                                                                   ● live"
 "╭ yaml shop/db ────────────────────────────────────────────────────────────────────────────────────╮"
 "│loading…                                                                                          │"
 "│                                                                                                  │"

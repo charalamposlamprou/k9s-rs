@@ -2,7 +2,7 @@
 source: src/ui/tests.rs
 expression: screen
 ---
-" dev ╭ keys · k9s-rs X.Y.Z (/ search, ] [ sections, j k scroll, esc to close) ────────────────────────────────────╮cting"
+" dev ╭ keys · k9s-rs X.Y.Z (/ search, ] [ sections, j k scroll, esc to close) ────────────────────────────────────╮ live"
 "╭ pod│ Pods                                                                                                       │────╮"
 "│NAME│           enter  open: pods of a workload, namespace or node, containers of a pod, logs of a container     │    │"
 "▌web-│               y  YAML                                                                                      │    │"

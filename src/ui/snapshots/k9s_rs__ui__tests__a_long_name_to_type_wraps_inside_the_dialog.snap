@@ -2,7 +2,7 @@
 source: src/ui/tests.rs
 expression: "render_at(&mut app, 100, 20)"
 ---
-" dev   shop                                                                             ○ connecting"
+" dev   shop                                                                                   ● live"
 "╭ pods(shop)[1] › ─────────────────────────────────────────────────────────────────────────────────╮"
 "│NAME↑                                                      READY    STATUS       RESTARTS  AGE    │"
 "▌web-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx  1/1      Running             0  45s    │"

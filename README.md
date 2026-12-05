@@ -212,7 +212,10 @@ or `✗ unreachable`), `READONLY`, `pf <n>`, then the user and cluster when
 they differ from the context, and `k8s 1.31`. On a narrow header the k8s
 version, cluster and user give way first, then `pf` and the connection
 shorten, the alias loses its start (`…ments-eu`), and `STAGING` becomes `STG`;
-the pills, `READONLY` and the connection symbol always show. k9s-rs's own
+then `pf` goes and a long namespace loses its start too. The pills, `READONLY`
+and the connection symbol always show. The connection follows the watches: a
+version call that failed doesn't make it red once rows arrive, and it is
+retried until `k8s` shows. k9s-rs's own
 version is in the `?` help title. The terminal's title says the same:
 `k9s-rs: <alias>/<namespace>` (`all` for all namespaces); the old title is
 restored on exit, and while a shell or an editor has the terminal (the title

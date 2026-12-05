@@ -2134,19 +2134,19 @@ fn header_for_an_eks_prod_context_at_120_and_80_columns() {
 }
 
 #[test]
-fn header_shows_the_top_views_reconnect_by_the_event_clock_and_its_recovery() {
+fn header_shows_the_top_views_reconnect_with_the_titles_age_and_its_recovery() {
     let mut app = app("shop", false);
     app.server_version = ServerVersion::Known("v1.35.0".into());
     three_pods(&mut app);
-    let t0 = std::time::Instant::now();
-    app.clock = Some(t0);
     let id = top_id(&app);
     let health =
         WatchHealth::Reconnecting { since: app.now - 12, error: "connection refused".into(), unreachable: false };
     app.update(AppEvent::WatchHealth { view: id, health });
-    app.clock = Some(t0 + std::time::Duration::from_secs(12));
-    let first = header_at(&mut app, 80);
+    let screen = render_at(&mut app, 80, 10);
+    let first = screen.lines().next().unwrap();
     assert!(first.ends_with(" ⟳ reconnecting 12s  k8s 1.35\""), "{first}");
+    // The same age as the table's title, from the same clock.
+    assert!(screen.lines().nth(1).unwrap().contains("⟳ reconnecting 12s"), "{screen}");
     insta::assert_snapshot!(first);
     // Back to live on the next frame, with no word left over.
     app.update(AppEvent::WatchHealth { view: id, health: WatchHealth::Live });
@@ -2203,16 +2203,106 @@ fn the_header_gives_way_in_order_and_never_overlaps() {
     // The alias is cut from the left, down to 12 cells, before STAGING shortens.
     let at_tag = header_at(&mut app, tag);
     assert!(at_tag.contains(" STAGING …europe-west   shop "), "{at_tag}");
-    for w in 40..=160 {
-        for app in [&mut eks_prod(), &mut gke_staging(), &mut badged(true)] {
-            let first = header_at(app, w);
-            assert!(cells(&first) <= w as usize, "{w}: {first}");
-            assert!(first.contains("READONLY") && first.contains('●'), "{w}: {first}");
-            // Nothing runs into the namespace pill.
-            let ns = if first.contains(" payments ") { " payments " } else { " shop " };
-            let after = &first[first.find(ns).unwrap() + ns.len()..];
-            assert!(after.is_empty() || after.starts_with(' ') || after == "\"", "{w}: {first}");
+}
+
+/// `eks_prod` in a 30-character namespace, its watch reconnecting for 3m20s.
+fn long_ns_reconnecting() -> App {
+    let mut app = eks_prod();
+    app.namespace = Some("payments-processing-eu-west-01".into());
+    three_pods(&mut app);
+    let health = WatchHealth::Reconnecting { since: app.now - 200, error: "refused".into(), unreachable: false };
+    app.update(AppEvent::WatchHealth { view: top_id(&app), health });
+    app
+}
+
+/// `eks_prod` with a 42-character alias.
+fn long_alias() -> App {
+    let mut app = eks_prod();
+    app.settings.alias = Some("payments-eu-west-1-primary-cluster-blue-01".into());
+    app
+}
+
+#[test]
+fn readonly_and_the_connection_symbol_are_never_cut() {
+    type Case = (&'static str, fn() -> App, char);
+    let cases: [Case; 5] = [
+        ("eks", eks_prod, '●'),
+        ("gke", gke_staging, '●'),
+        ("badge", || badged(true), '●'),
+        ("long ns", long_ns_reconnecting, '⟳'),
+        ("long alias", long_alias, '●'),
+    ];
+    for (name, make, symbol) in cases {
+        let mut app = make();
+        for w in 40..=160u16 {
+            let first = header_at(&mut app, w);
+            assert!(cells(&first) <= w as usize, "{name} {w}: {first}");
+            // The right zone is whole: the connection, then READONLY.
+            let right = first.rfind(symbol).map(|at| &first[at..]).unwrap_or_else(|| panic!("{name} {w}: {first}"));
+            assert!(right.contains("  READONLY"), "{name} {w}: {first}");
+            // The TAG is never cut.
+            assert!(
+                first.starts_with("\" PROD ") || first.starts_with("\" ST") || first.starts_with("\" PRODUCTION-E ")
+            );
         }
+    }
+}
+
+#[test]
+fn at_40_columns_pf_then_the_age_go_before_the_namespace_then_the_alias_is_cut() {
+    let mut app = long_ns_reconnecting();
+    let last_whole = |app: &mut App, shown: &dyn Fn(&str) -> bool| {
+        (40..=160u16).rev().take_while(|w| shown(&header_at(app, *w))).last().unwrap_or(161)
+    };
+    let pf = last_whole(&mut app, &|l| l.contains("pf"));
+    let age = last_whole(&mut app, &|l| l.contains("3m20s"));
+    let ns = last_whole(&mut app, &|l| l.contains(" payments-processing-eu-west-01 "));
+    // A short alias gives up a cell or two early, before `pf` goes…
+    let alias = last_whole(&mut app, &|l| l.contains("payments-eu"));
+    // …but is only cut below that once the namespace is down to 8 cells.
+    let alias_9 = last_whole(&mut app, &|l| l.contains("ments-eu"));
+    assert!(alias > pf && pf > age && age > ns && ns > alias_9, "{alias} {pf} {age} {ns} {alias_9}");
+    // At 40: the namespace is cut first, to 8 cells, then the alias.
+    let narrow = header_at(&mut app, 40);
+    assert!(narrow.starts_with("\" PROD "), "{narrow}");
+    assert!(narrow.ends_with("  ⟳  READONLY\""), "{narrow}");
+    insta::assert_snapshot!(narrow);
+}
+
+#[test]
+fn a_failed_version_call_is_not_unreachable_once_the_watch_has_rows() {
+    let mut app = app("shop", false);
+    app.update(AppEvent::ServerVersion(Err("connection refused".into())));
+    assert!(header_at(&mut app, 100).contains("✗ unreachable"), "nothing has answered yet");
+    three_pods(&mut app);
+    let first = header_at(&mut app, 100);
+    assert!(first.ends_with(" ● live\"") && !first.contains("k8s"), "{first}");
+    // The retry answers later: the version shows.
+    app.update(AppEvent::ServerVersion(Ok("v1.35.0".into())));
+    assert!(header_at(&mut app, 100).ends_with(" ● live  k8s 1.35\""));
+}
+
+#[test]
+fn connecting_turns_live_once_the_top_table_has_rows() {
+    let mut app = app("shop", false);
+    assert!(header_at(&mut app, 100).ends_with(" ○ connecting\""));
+    three_pods(&mut app);
+    assert!(header_at(&mut app, 100).ends_with(" ● live\""));
+}
+
+#[test]
+fn a_neutral_context_pill_reads_apart_from_the_namespace_pill() {
+    use theme::Palette;
+    for palette in [Palette::dark(), Palette::light(), Palette::high_contrast()] {
+        let mut app = app("shop", false);
+        app.info.context = "team-a".into();
+        let buf = buffer_with(palette, &mut app);
+        let ((cx, cy), (nx, ny)) = (find(&buf, "team-a"), find(&buf, "shop "));
+        let (ctx, ns) = (&buf[(cx, cy)], &buf[(nx, ny)]);
+        assert_eq!(ctx.bg, palette.env_neutral);
+        assert_ne!((ctx.bg, ctx.fg), (ns.bg, ns.fg), "{palette:?}");
+        // The cell between them is bare.
+        assert_eq!(buf[(nx - 2, ny)].bg, Color::Reset);
     }
 }
 

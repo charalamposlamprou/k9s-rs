@@ -2,7 +2,7 @@
 source: src/ui/tests.rs
 expression: out
 ---
-" dev   shop                                                                             ○ connecting"
+" dev   shop                                                                                   ● live"
 "╭ nodes[3] ────────────────────────────────────────────────────────────────────────────────────────╮"
 "│NAME↑   STATUS    ROLES              PODS  VERSION    INTERNAL-IP    AGE                          │"
 "▌cp      Ready     control-plane         9  v1.35.0    172.18.0.2     25h                          │"

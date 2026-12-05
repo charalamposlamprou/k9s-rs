@@ -2,7 +2,7 @@
 source: src/ui/tests.rs
 expression: screen
 ---
-" dev   shop                                                                             ○ connecting"
+" dev   shop                                                                                   ● live"
 "╭ logs shop/web-1 last 5m follow timestamps wrap ──────────────────────────────────────────────────╮"
 "│— last 5m —                                                                                       │"
 "│recent 0                                                                                          │"

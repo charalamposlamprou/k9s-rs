@@ -52,8 +52,6 @@ pub struct Palette {
     pub on_env: Color,
     /// Text on the neutral pill.
     pub on_env_neutral: Color,
-    /// The namespace pill, (background, text).
-    pub ns_pill: (Color, Color),
 }
 
 impl Palette {
@@ -84,7 +82,6 @@ impl Palette {
             env_neutral: Color::Indexed(240), // grey
             on_env: Color::Black,
             on_env_neutral: Color::Indexed(255),
-            ns_pill: (Color::Indexed(237), Color::Indexed(255)),
         }
     }
 
@@ -115,7 +112,6 @@ impl Palette {
             env_neutral: Color::Indexed(250), // light grey
             on_env: Color::Black,
             on_env_neutral: Color::Indexed(235),
-            ns_pill: (Color::Indexed(254), Color::Indexed(235)),
         }
     }
 
@@ -151,7 +147,6 @@ impl Palette {
             env_neutral: Color::DarkGray,
             on_env: Color::Black,
             on_env_neutral: Color::White,
-            ns_pill: (Color::White, Color::Black),
         }
     }
 
@@ -242,10 +237,10 @@ pub fn env_pill(env: Env) -> Style {
     Style::new().fg(fg).bg(bg).add_modifier(Modifier::BOLD)
 }
 
-/// The header's namespace pill: a neutral emphasis.
+/// The header's namespace pill: bold in the accent, on no background, so
+/// it never runs into a context pill, a neutral one included.
 pub fn ns_pill() -> Style {
-    let (bg, fg) = current().ns_pill;
-    Style::new().fg(fg).bg(bg).add_modifier(Modifier::BOLD)
+    Style::new().fg(current().accent).add_modifier(Modifier::BOLD)
 }
 
 /// `● live` in the header.
