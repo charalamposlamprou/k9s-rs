@@ -718,6 +718,7 @@ impl Executor {
                             .await
                             .map_err(|e| e.to_string())?;
                         match what {
+                            TextKind::Config => Err("the config view is not fetched".into()),
                             TextKind::Yaml { reveal } => render::yaml::render(&obj, reveal),
                             TextKind::Describe => {
                                 let uid = obj.metadata.uid.clone().unwrap_or_default();

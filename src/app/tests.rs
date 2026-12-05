@@ -3738,3 +3738,67 @@ fn counts_for_a_view_gone_are_dropped() {
     app.update(AppEvent::PodCounts { view: id, counts: PodCounts::Counted([("n1".to_owned(), 1)].into()) });
     assert_eq!(top_table(&app).kind.plural, "pods");
 }
+
+// ---- :config ----------------------------------------------------------------
+
+fn config_lines(app: &App) -> Vec<String> {
+    match app.top() {
+        Some(View::Text(t)) if t.what == TextKind::Config => t.lines.clone(),
+        _ => panic!("no config view on top"),
+    }
+}
+
+fn configured(toml: &str) -> App {
+    let mut app = app();
+    app.config = crate::config::parse(toml).unwrap().0;
+    app.config_path = Some("/home/me/.config/k9s-rs/config.toml".into());
+    app.config_exists = true;
+    app
+}
+
+#[test]
+fn config_opens_a_view_with_the_file_the_context_and_each_setting() {
+    let mut app = configured(
+        "[aliases]\ndp = \"deployments\"\n[[context]]\nmatch = \"*fake*\"\nreadonly = true\n[[guardrail]]\ndeny = true\nactions = [\"delete\"]\ncontexts = [\"*prod*\"]\nreason = \"no\"\n",
+    );
+    app.config.contexts[0].pattern = format!("*{}*", app.info.context);
+    assert!(type_str(&mut app, ":config\n").is_empty());
+    let lines = config_lines(&app);
+    assert!(lines[0].ends_with("/home/me/.config/k9s-rs/config.toml"), "{lines:?}");
+    assert!(lines[1].ends_with(&app.info.context), "{lines:?}");
+    let readonly = lines.iter().find(|l| l.starts_with("readonly")).unwrap();
+    assert!(
+        readonly.contains(&format!("true    (from [[context]] #1 match \"*{}*\")", app.info.context)),
+        "{readonly}"
+    );
+    assert!(lines.iter().any(|l| l == "  dp = deployments"), "{lines:?}");
+    assert!(lines.iter().any(|l| l == "  #1 deny delete on contexts *prod*: no"), "{lines:?}");
+}
+
+#[test]
+fn config_says_when_the_file_is_not_created_yet_and_the_flag_wins() {
+    let mut app = app();
+    app.config_path = Some("/x/config.toml".into());
+    app.cli_readonly = true;
+    type_str(&mut app, ":config\n");
+    let lines = config_lines(&app);
+    assert!(lines[0].contains("/x/config.toml (not created yet)"), "{lines:?}");
+    assert!(lines.iter().any(|l| l.starts_with("readonly") && l.contains("(from --readonly)")), "{lines:?}");
+}
+
+#[test]
+fn config_is_a_document_view_that_goes_back() {
+    let mut app = configured("");
+    type_str(&mut app, ":config\n");
+    type_str(&mut app, "e");
+    assert!(matches!(app.top(), Some(View::Text(_))), "e does nothing yet");
+    app.update(key(KeyCode::Esc));
+    assert!(matches!(app.top(), Some(View::Table(_))));
+}
+
+#[test]
+fn config_completes_at_the_prompt() {
+    let mut app = app();
+    type_str(&mut app, ":conf");
+    assert!(app.prompt.as_ref().unwrap().suggestions.iter().any(|s| s == "config"));
+}

@@ -109,8 +109,12 @@ impl ObjectRef {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TextKind {
-    Yaml { reveal: bool },
+    Yaml {
+        reveal: bool,
+    },
     Describe,
+    /// `:config`: built in the app, never fetched.
+    Config,
 }
 
 /// `/` in a text view: matches are highlighted, `n`/`N` jump between them.
@@ -162,6 +166,7 @@ impl TextView {
             TextKind::Yaml { reveal: false } => "yaml",
             TextKind::Yaml { reveal: true } => "yaml, decoded",
             TextKind::Describe => "describe",
+            TextKind::Config => return "config".into(),
         };
         format!("{what} {}", self.target.label().split_once(' ').map_or("", |(_, n)| n))
     }

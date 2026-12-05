@@ -83,6 +83,7 @@ fn main() -> Result<()> {
             let mut app = App::connected(cluster.info().clone(), settings, remembered, start_view);
             app.contexts = cluster.contexts();
             app.config = (*config).clone();
+            app.cli_readonly = args.readonly;
             (Arc::new(cluster), app)
         }
         Startup::Pick { reason } => {
@@ -98,6 +99,8 @@ fn main() -> Result<()> {
         app.settings.skin
     };
     theme::set(Palette::for_skin(skin, dark_background));
+    app.config_path = config::config_path(args.config.as_deref());
+    app.config_exists = app.config_path.as_ref().is_some_and(|p| p.exists());
     app.flash_config_warnings(&warnings);
     let res = tui::run(&rt, cluster, connector, app, tui::Memory { path: state_path, state }, dark_background);
     // Don't wait on a hung API request on the way out.

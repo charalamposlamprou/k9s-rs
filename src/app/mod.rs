@@ -3,6 +3,7 @@
 //! results come back as further [`AppEvent`]s.
 
 pub mod command;
+mod config_view;
 mod explain;
 pub mod keymap;
 pub mod overlay;
@@ -444,6 +445,12 @@ pub struct App {
     /// The namespace new views open in; `None` is all namespaces.
     pub namespace: Option<String>,
     pub readonly: bool,
+    /// `--readonly` was passed: it overrides the file.
+    pub cli_readonly: bool,
+    /// The config file's path (`--config` or the default); `None` with nowhere to look.
+    pub config_path: Option<std::path::PathBuf>,
+    /// Whether that file exists.
+    pub config_exists: bool,
     /// The config as it applies to this context.
     pub settings: Settings,
     pub server_version: ServerVersion,
@@ -511,6 +518,9 @@ impl App {
             config: Config::default(),
             namespace: Some(namespace.clone()),
             readonly,
+            cli_readonly: false,
+            config_path: None,
+            config_exists: false,
             settings: Settings { readonly, ..Settings::default() },
             server_version: ServerVersion::Loading,
             registry: Registry::builtin(),
@@ -614,6 +624,7 @@ impl App {
     pub fn picker(contexts: Vec<ClusterInfo>, readonly: bool, reason: Option<String>, config: Config) -> Self {
         let mut app = Self::new(crate::cluster::disconnected::placeholder_info(), "default".into(), readonly);
         app.config = config;
+        app.cli_readonly = readonly;
         app.server_version = ServerVersion::NoContext;
         app.first_context = true;
         app.contexts = contexts;
@@ -1608,6 +1619,8 @@ impl App {
                 let current = t.search.as_ref().map(|s| s.raw.clone()).unwrap_or_default();
                 self.prompt = Some(Prompt::filter(&current));
             }
+            // The config view is edited in a later change.
+            Action::Edit if t.what == TextKind::Config => {}
             Action::Edit => {
                 if self.readonly {
                     self.flash_warn("read-only mode: changes are disabled");
@@ -2281,6 +2294,7 @@ impl App {
             }
             Ok(Some(Command::Context(None))) => (self.open_contexts(), false),
             Ok(Some(Command::Forwards)) => (self.open_forwards(), false),
+            Ok(Some(Command::Config)) => (self.open_config(), false),
             Ok(Some(Command::Skin(name))) => (self.set_skin(name.as_deref()), false),
             Ok(Some(Command::Context(Some(name)))) => (self.switch_context(&name), false),
             Ok(Some(Command::Resource { .. })) if self.server_version == ServerVersion::NoContext => {

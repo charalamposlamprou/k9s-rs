@@ -93,7 +93,7 @@ Logs never go to the terminal.
 
 | Key | |
 |---|---|
-| `:` | command: a resource (`:po`, `:deploy kube-system`, `:svc all`, any CRD by name or short name; add a `/filter` and/or a label selector in any order: `:po shop /web app=web,tier!=db`, `:po -A env in (a,b)`), `:ctx [name]`, `:pf`, `:skin [name]`, or `:q`. `tab` completes |
+| `:` | command: a resource (`:po`, `:deploy kube-system`, `:svc all`, any CRD by name or short name; add a `/filter` and/or a label selector in any order: `:po shop /web app=web,tier!=db`, `:po -A env in (a,b)`), `:ctx [name]`, `:pf`, `:skin [name]`, `:config`, or `:q`. `tab` completes |
 | `enter` | open: a workload's or service's pods, a namespace's pods, a node's pods (in every namespace), a pod's containers, a container's logs, a CRD's objects, a context |
 | `y` / `d` | YAML / describe (with events). `/` searches, `n`/`N` jump between matches, `w` wraps |
 | `x` | in a Secret's YAML: reveal the decoded values (asks first); again to mask |
@@ -104,6 +104,7 @@ Logs never go to the terminal.
 | `J` | jump to the controller that owns the selected object (pod to replicaset, replicaset to deployment), filtered to it; `esc` comes back |
 | `c` | copy the selected name to the clipboard (`pbcopy`, `wl-copy`, `xclip` or `xsel`; else the terminal's OSC 52, and the name is in the message either way) |
 | `F` (shift) | in YAML, describe, logs, explain and events: fullscreen, the view alone with no header, breadcrumb or hint bar; `esc` or `F` again restores it. In other tables: port-forward the selected pod or service: pick one of its TCP ports (skipped when there is one; a pod declaring none asks for the port), then the local port (pre-filled with the same number, or the number + 8000 below 1024). A service forwards to a ready pod behind it |
+| `:config` | the settings in effect for the current context and where each comes from (`--readonly`, a `[[context]]` section by number and match, the top level of the file, a guess from the context name, or the default), the config file's path (or `not created yet`), and the aliases and guardrails. A document view: `/` searches, `w` wraps, `F` is fullscreen |
 | `:pf` | the port-forwards: target, local address, remote port, open connections, state (`listening` or `error: …`). `ctrl-d` stops the selected one (no confirmation: nothing in the cluster changes); `esc` goes back |
 | `ctrl-z` | faults only: hide rows that are not warning or failing; again to show all. Combines with `/` |
 | `space` / `ctrl-space` / `ctrl-\` | mark the row and move down / mark a range from the last mark to the cursor / clear all marks. Marks follow the rows across sorting, filtering and updates; only marked rows that are shown count |

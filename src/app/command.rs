@@ -15,6 +15,8 @@ pub enum Command {
     Explain,
     /// `:pf`: the running port-forwards.
     Forwards,
+    /// `:config`: the settings in effect and where each comes from.
+    Config,
     /// `:skin [name]`
     Skin(Option<String>),
     /// `:<resource> [namespace|all|-A] [/filter] [label=selector]`, in any order.
@@ -29,7 +31,7 @@ pub enum Command {
 }
 
 /// Words `:` completes besides resource names.
-pub const KEYWORDS: &[&str] = &["ctx", "context", "contexts", "q", "quit", "explain", "pf", "skin"];
+pub const KEYWORDS: &[&str] = &["ctx", "context", "contexts", "q", "quit", "explain", "pf", "skin", "config"];
 
 /// Whether `word` is one of the commands above (not a resource name).
 pub fn is_command_word(word: &str) -> bool {
@@ -46,6 +48,7 @@ pub fn is_command_word(word: &str) -> bool {
             | "context"
             | "contexts"
             | "skin"
+            | "config"
     )
 }
 
@@ -174,6 +177,10 @@ pub fn parse(input: &str) -> Result<Option<Command>, String> {
             unexpected(rest)?;
             Command::Explain
         }
+        "config" => {
+            unexpected(rest)?;
+            Command::Config
+        }
         "pf" | "portforward" | "portforwards" => {
             unexpected(rest)?;
             Command::Forwards
@@ -272,6 +279,8 @@ mod tests {
         assert_eq!(parse("quit"), Ok(Some(Command::Quit)));
         assert_eq!(parse("explain"), Ok(Some(Command::Explain)));
         assert_eq!(parse(" EXPLAIN "), Ok(Some(Command::Explain)));
+        assert_eq!(parse("config"), Ok(Some(Command::Config)));
+        assert!(parse("config x").is_err());
         assert_eq!(parse("pf"), Ok(Some(Command::Forwards)));
         assert_eq!(parse("portforwards"), Ok(Some(Command::Forwards)));
         assert_eq!(parse("ctx"), Ok(Some(Command::Context(None))));

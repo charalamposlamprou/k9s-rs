@@ -139,13 +139,14 @@ fn view_section(app: &App) -> Section {
             if t.target.kind.is("", "secrets") && matches!(t.what, TextKind::Yaml { .. }) {
                 keys.push(("x", "reveal or mask the Secret's values"));
             }
-            if !app.readonly {
+            if !app.readonly && t.what != TextKind::Config {
                 keys.push(("e", "edit"));
             }
             keys.push(("F", "fullscreen: the view alone (esc or F again restores)"));
             match t.what {
                 TextKind::Describe => "Describe".to_owned(),
                 TextKind::Yaml { .. } => "YAML".to_owned(),
+                TextKind::Config => "Config".to_owned(),
             }
         }
         Some(View::Logs(_)) => {
@@ -238,6 +239,7 @@ pub fn sections(app: &App) -> Vec<Section> {
                 (":ctx", "the contexts; :ctx name switches"),
                 (":explain", "explain the selected row, as X does"),
                 (":skin", "a color skin; :skin name sets it"),
+                (":config", "the settings in effect, and where each comes from"),
                 (":q", "quit"),
             ],
         ),

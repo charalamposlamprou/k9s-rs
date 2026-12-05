@@ -386,6 +386,89 @@ impl Config {
     }
 }
 
+/// Where a setting's value comes from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Source {
+    /// `--readonly`.
+    Flag,
+    /// A `[[context]]` section: its number (from 1, as in the file) and its `match`.
+    Context(usize, String),
+    TopLevel,
+    /// The environment guessed from the context's name.
+    Guess,
+    /// Nothing sets it.
+    Default,
+}
+
+impl Source {
+    /// "from [[context]] #1 match \"*payments*\"".
+    pub fn describe(&self) -> String {
+        match self {
+            Source::Flag => "from --readonly".into(),
+            Source::Context(n, pattern) => format!("from [[context]] #{n} match \"{pattern}\""),
+            Source::TopLevel => "from the top level of the file".into(),
+            Source::Guess => "guessed from the context name".into(),
+            Source::Default => "default".into(),
+        }
+    }
+}
+
+/// One setting in effect, and where it comes from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Explained {
+    pub key: &'static str,
+    pub value: String,
+    pub source: Source,
+}
+
+impl Config {
+    /// The settings [`Config::settings_for`] gives for `context`, each with
+    /// where it comes from. Aliases and guardrails are counted.
+    pub fn explain(&self, context: &str, cli_readonly: bool) -> Vec<Explained> {
+        let first = |get: &dyn Fn(&ContextSection) -> Option<String>| {
+            self.contexts
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| glob(&c.pattern, context))
+                .find_map(|(i, c)| get(c).map(|v| (v, Source::Context(i + 1, c.pattern.clone()))))
+        };
+        let none = || ("(none)".to_string(), Source::Default);
+        let top = |v: Option<String>| v.map(|v| (v, Source::TopLevel));
+        let settings = self.settings_for(context, cli_readonly);
+        let readonly = if cli_readonly {
+            ("true".to_string(), Source::Flag)
+        } else {
+            first(&|c| c.readonly.map(|b| b.to_string()))
+                .or_else(|| top(self.readonly.map(|b| b.to_string())))
+                .unwrap_or(("false".into(), Source::Default))
+        };
+        let skin = first(&|c| c.skin.map(|s| s.name().to_string()))
+            .or_else(|| top(self.skin.map(|s| s.name().to_string())))
+            .unwrap_or(("auto".into(), Source::Default));
+        let namespace = first(&|c| c.default_namespace.clone()).or_else(|| top(self.default_namespace.clone()));
+        let badge = match first(&|c| c.badge.clone()) {
+            Some((b, src)) if b.is_empty() => ("(off)".to_string(), src),
+            Some(found) => found,
+            None => match crate::model::identity::guess_env(context).0 {
+                Some(tag) => (tag.to_string(), Source::Guess),
+                None => none(),
+            },
+        };
+        let count = |n: usize| (n.to_string(), if n > 0 { Source::TopLevel } else { Source::Default });
+        let row = |key, (value, source)| Explained { key, value, source };
+        vec![
+            row("readonly", readonly),
+            row("skin", skin),
+            row("default_namespace", namespace.unwrap_or_else(none)),
+            row("default_view", top(settings.default_view).unwrap_or_else(none)),
+            row("alias", first(&|c| c.alias.clone()).unwrap_or_else(none)),
+            row("badge", badge),
+            row("aliases", count(self.aliases.len())),
+            row("guardrails", count(self.guardrails.len())),
+        ]
+    }
+}
+
 /// A badge's colour when none is set: amber for a staging badge, as a
 /// guessed STAGING gets, and red for anything else.
 fn default_badge_color(badge: &str) -> BadgeColor {
@@ -428,6 +511,57 @@ pub fn glob(pattern: &str, text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn explained(toml: &str, ctx: &str, cli: bool) -> Vec<Explained> {
+        parse(toml).unwrap().0.explain(ctx, cli)
+    }
+
+    fn of<'a>(all: &'a [Explained], key: &str) -> &'a Explained {
+        all.iter().find(|e| e.key == key).unwrap()
+    }
+
+    #[test]
+    fn explain_says_where_readonly_comes_from() {
+        let toml = "readonly = false\n[[context]]\nmatch = \"*payments*\"\nreadonly = true\n";
+        let e = explained(toml, "payments-prod", false);
+        assert_eq!(of(&e, "readonly").value, "true");
+        assert_eq!(of(&e, "readonly").source, Source::Context(1, "*payments*".into()));
+        assert_eq!(of(&e, "readonly").source.describe(), "from [[context]] #1 match \"*payments*\"");
+        assert_eq!(of(&explained(toml, "other", false), "readonly").source, Source::TopLevel);
+        assert_eq!(of(&explained(toml, "payments-prod", true), "readonly").source, Source::Flag);
+        assert_eq!(of(&explained("", "x", false), "readonly").source, Source::Default);
+    }
+
+    #[test]
+    fn explain_agrees_with_settings_for() {
+        let toml = "skin = \"dark\"\ndefault_namespace = \"a\"\n[[context]]\nmatch = \"x*\"\nskin = \"light\"\n\
+                    [[context]]\nmatch = \"x*\"\nskin = \"auto\"\ndefault_namespace = \"b\"\nalias = \"xx\"\n";
+        let e = explained(toml, "x1", false);
+        assert_eq!(of(&e, "skin").value, "light");
+        assert_eq!(of(&e, "default_namespace").source, Source::Context(2, "x*".into()));
+        assert_eq!(of(&e, "alias").value, "xx");
+        assert_eq!(of(&explained(toml, "y", false), "skin").source, Source::TopLevel);
+    }
+
+    #[test]
+    fn explain_guesses_the_badge_from_the_name() {
+        let e = explained("", "payments-prod", false);
+        assert_eq!((of(&e, "badge").value.as_str(), &of(&e, "badge").source), ("PROD", &Source::Guess));
+        assert_eq!(of(&explained("", "team-a", false), "badge").source, Source::Default);
+        let set = "[[context]]\nmatch = \"*\"\nbadge = \"ops\"\n";
+        assert_eq!(of(&explained(set, "payments-prod", false), "badge").value, "OPS");
+        let off = "[[context]]\nmatch = \"*\"\nbadge = \"\"\n";
+        assert_eq!(of(&explained(off, "payments-prod", false), "badge").value, "(off)");
+    }
+
+    #[test]
+    fn explain_counts_aliases_and_guardrails() {
+        let toml = "[aliases]\ndp = \"deployments\"\n[[guardrail]]\ndeny = true\n";
+        let e = explained(toml, "x", false);
+        assert_eq!((of(&e, "aliases").value.as_str(), &of(&e, "aliases").source), ("1", &Source::TopLevel));
+        assert_eq!(of(&e, "guardrails").value, "1");
+        assert_eq!(of(&explained("", "x", false), "guardrails").source, Source::Default);
+    }
 
     const FULL: &str = r#"
 default_namespace = "shop"
