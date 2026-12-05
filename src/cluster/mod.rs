@@ -83,6 +83,9 @@ pub struct LogOpts {
     /// Only lines from this instant on (RFC 3339, as kubelet stamps them);
     /// how a dropped stream is picked up again.
     pub since_time: Option<String>,
+    /// Only lines from the last this many seconds: a time window. Ignored
+    /// when `since_time` is set (the API takes one or the other).
+    pub since_seconds: Option<i64>,
 }
 
 /// kube's watcher events, minus its type parameter, plus errors (the
@@ -96,6 +99,9 @@ pub enum WatchEvent {
     Apply(DynamicObject),
     Delete(DynamicObject),
     Error(String),
+    /// The server refused to list (HTTP 403), with its message. Retried
+    /// like any error, in case access is granted.
+    Forbidden(String),
 }
 
 /// A byte stream to a port on a pod.

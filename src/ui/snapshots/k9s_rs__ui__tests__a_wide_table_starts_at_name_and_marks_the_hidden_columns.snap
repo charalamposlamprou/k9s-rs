@@ -1,0 +1,14 @@
+---
+source: src/ui/tests.rs
+expression: out
+---
+" k9s-rs  ctx kind-dev │ ns shop  vX.Y.Z "
+"╭ pods(shop)[3] › ─────────────────────╮"
+"│NAME↑       READY    STATUS     RESTA…│"
+"▌api-7f9c    1/1      Running         1│"
+"│db-0        1/1      Running         2│"
+"│web-1       1/1      Running         0│"
+"│                                      │"
+"╰──────────────────────────────────────╯"
+" pods(shop)           <0> all  <1> shop "
+" <:> command  <?> help  <^z> faults  <q>"

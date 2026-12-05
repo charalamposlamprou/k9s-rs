@@ -1,5 +1,7 @@
 //! Things drawn over the view: confirmations, pickers, help.
 
+use std::cell::Cell;
+
 use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
 
 use super::ViewId;
@@ -140,4 +142,16 @@ pub enum Overlay {
     Pick(Picker),
     Input(Input),
     Help,
+}
+
+/// `?`: what is typed in its search, and a section jump waiting for the
+/// next draw (which knows where the sections lie).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HelpState {
+    pub query: String,
+    /// The search input has the keys.
+    pub typing: bool,
+    /// Section titles to move by since the last draw: `]` adds one, `[`
+    /// takes one.
+    pub jump: Cell<i8>,
 }

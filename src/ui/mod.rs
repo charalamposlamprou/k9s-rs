@@ -2,6 +2,7 @@
 //! position and page size, which depend on the terminal's size.
 
 pub mod explain;
+pub mod help;
 pub mod logs;
 pub mod overlay;
 pub mod table;
@@ -11,29 +12,44 @@ pub mod theme;
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Layout, Position, Rect};
 use ratatui::text::{Line, Span};
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+use crate::app::overlay::Overlay;
 use crate::app::prompt::PromptKind;
-use crate::app::{App, ServerVersion, TableMode, TextKind, View};
+use crate::app::{App, Flash, FlashLevel, ProgressLine, ServerVersion, TableMode, TextKind, View};
 use crate::feed::WatchHealth;
 
+/// Top to bottom: header, prompt, the view, the breadcrumb, progress
+/// (only while an action runs), a flash (only while one shows), the hint
+/// bar. Compact mode drops the header and the hints; fullscreen drops the
+/// breadcrumb too.
 pub fn draw(frame: &mut Frame, app: &mut App) {
+    let fullscreen = app.fullscreen_now();
+    let chrome = u16::from(!app.compact && !fullscreen);
     let prompt_h = u16::from(app.prompt.is_some());
-    let [header, prompt, body, crumbs, hints] = Layout::vertical([
-        Constraint::Length(1),
+    let crumbs_h = u16::from(!fullscreen);
+    let progress_h = u16::from(!app.in_flight.is_empty());
+    let flash_h = u16::from(app.flash.is_some());
+    let [header, prompt, body, crumbs, progress_area, flash, hints] = Layout::vertical([
+        Constraint::Length(chrome),
         Constraint::Length(prompt_h),
         Constraint::Min(0),
-        Constraint::Length(1),
-        Constraint::Length(1),
+        Constraint::Length(crumbs_h),
+        Constraint::Length(progress_h),
+        Constraint::Length(flash_h),
+        Constraint::Length(chrome),
     ])
     .areas(frame.area());
-    draw_header(frame, header, app);
+    if chrome > 0 {
+        draw_header(frame, header, app);
+    }
     if prompt_h > 0 {
         draw_prompt(frame, prompt, app);
     }
-    let now = app.now;
+    let (now, clock) = (app.now, app.clock);
     match app.top_mut() {
         Some(View::Table(t)) => {
-            let page = table::draw(frame.buffer_mut(), body, t, now);
+            let page = table::draw(frame.buffer_mut(), body, t, now, clock);
             app.page = page;
         }
         Some(View::Text(t)) => text::draw(frame.buffer_mut(), body, t),
@@ -46,23 +62,44 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             }
         }
     }
-    draw_crumbs(frame, crumbs, app);
-    draw_hints(frame, hints, fit_hints(hints_for(app), hints.width as usize));
+    if crumbs_h > 0 {
+        draw_crumbs(frame, crumbs, app);
+    }
+    if let Some(p) = app.progress() {
+        draw_progress(frame, progress_area, &p);
+    }
+    if let Some(f) = &app.flash {
+        draw_flash(frame, flash, f);
+    }
+    if chrome > 0 {
+        draw_hints(frame, hints, fit_hints(hints_for(app), hints.width as usize));
+    }
     if let Some(o) = &app.overlay {
-        overlay::draw(frame, o, &help_for(app), &app.help_scroll);
+        let sections = if matches!(o, Overlay::Help) { help::sections(app) } else { Vec::new() };
+        overlay::draw(frame, o, &sections, &app.help, &app.help_scroll);
     }
 }
 
 fn draw_header(frame: &mut Frame, area: Rect, app: &App) {
     const OWN: &str = concat!("v", env!("CARGO_PKG_VERSION"), " ");
-    let [left, right] = Layout::horizontal([Constraint::Min(0), Constraint::Length(OWN.len() as u16)]).areas(area);
-    frame.render_widget(header_line(app, left.width as usize), left);
-    frame.render_widget(Line::styled(OWN, theme::label()).alignment(Alignment::Right), right);
+    let width = area.width as usize;
+    // At least one space between the fields and the version.
+    let (line, own) = header_line(app, width.saturating_sub(OWN.len() + 1), width);
+    frame.render_widget(line, area);
+    if own {
+        let w = (OWN.len() as u16).min(area.width);
+        let right = Rect { x: area.right() - w, width: w, ..area };
+        frame.render_widget(Line::styled(OWN, theme::label()).alignment(Alignment::Right), right);
+    }
 }
 
 /// The header's fields, dropping the least important ones (user, then
-/// cluster) until the rest fit in `width`.
-fn header_line(app: &App, width: usize) -> Line<'static> {
+/// cluster, then the server version) until the rest fit in `room`, the
+/// width left beside k9s-rs's own version. Still too wide, the context is
+/// cut from the start (down to [`CTX_MIN`] cells), then the own version
+/// (`false`) and the brand give way, then the context is cut further and
+/// at last dropped: the namespace always shows.
+fn header_line(app: &App, room: usize, width: usize) -> (Line<'static>, bool) {
     let info = &app.info;
     // Every watch retrying means the cluster is gone, even if the version
     // answered once.
@@ -94,9 +131,17 @@ fn header_line(app: &App, width: usize) -> Line<'static> {
         ("k8s", version, 2),
         ("ns", Span::styled(ns, theme::value()), 3),
     ];
-    let build = |min_priority: u8| {
-        let mut spans = vec![Span::styled(" k9s-rs ", theme::brand()), Span::raw(" ")];
-        // Up front, so even a very narrow terminal shows it.
+    // `ctx`: the context's value, `None` to drop it.
+    let build = |min_priority: u8, ctx: Option<&str>, brand: bool| {
+        let mut spans = Vec::new();
+        if brand {
+            spans.extend([Span::styled(" k9s-rs ", theme::brand()), Span::raw(" ")]);
+        }
+        // Up front, so even a very narrow terminal shows them.
+        if let Some((text, color)) = &app.settings.badge {
+            spans.push(Span::styled(format!("[{text}]"), theme::badge(*color)));
+            spans.push(Span::raw(" "));
+        }
         if app.readonly {
             spans.push(Span::styled("READONLY", theme::warn()));
             spans.push(Span::raw("  "));
@@ -107,15 +152,64 @@ fn header_line(app: &App, width: usize) -> Line<'static> {
             spans.push(Span::raw("  "));
         }
         for (label, value, _) in fields.iter().filter(|f| f.2 >= min_priority && f.1.width() > 0) {
+            let value = match (*label, ctx) {
+                ("ctx", None) => continue,
+                ("ctx", Some(c)) => Span::styled(c.to_owned(), value.style),
+                _ => value.clone(),
+            };
             spans.push(Span::styled(*label, theme::label()));
             spans.push(Span::raw(" "));
-            spans.push(value.clone());
+            spans.push(value);
             spans.push(Span::styled(" │ ", theme::border()));
         }
         spans.pop();
         Line::from(spans)
     };
-    (0..3).map(build).find(|line| line.width() <= width).unwrap_or_else(|| build(3))
+    let ctx = info.context.as_str();
+    if let Some(line) = (0..=3).map(|p| build(p, Some(ctx), true)).find(|l| l.width() <= room) {
+        return (line, true);
+    }
+    // The context, cut from the start to fit `target`, if that leaves at
+    // least `min` cells of it: its end tells clusters apart.
+    let ctx_w = ctx.width();
+    let fit = |brand: bool, target: usize, min: usize| {
+        let over = build(3, Some(ctx), brand).width().saturating_sub(target);
+        let cells = ctx_w.checked_sub(over)?;
+        (over == 0 || cells >= min.min(ctx_w)).then(|| build(3, Some(&cut_start(ctx, cells)), brand))
+    };
+    let line = fit(true, room, CTX_MIN)
+        .or_else(|| fit(true, width, CTX_MIN))
+        .or_else(|| fit(false, width, CTX_MIN))
+        .or_else(|| fit(false, width, CTX_LAST))
+        .unwrap_or_else(|| build(3, None, false));
+    // The version too, whenever it still fits.
+    let own = line.width() <= room;
+    (line, own)
+}
+
+/// How far the header cuts the context before the version and the brand
+/// give way…
+const CTX_MIN: usize = 16;
+/// …and how far after, before the context is dropped.
+const CTX_LAST: usize = 4;
+
+/// "…cluster/prod-eu": `s` cut from the start to at most `cells` screen
+/// cells, keeping its end.
+fn cut_start(s: &str, cells: usize) -> String {
+    if s.width() <= cells {
+        return s.to_owned();
+    }
+    let mut room = cells.saturating_sub(1);
+    let mut tail: Vec<char> = Vec::new();
+    for c in s.chars().rev() {
+        let w = c.width().unwrap_or(0);
+        if w > room {
+            break;
+        }
+        room -= w;
+        tail.push(c);
+    }
+    std::iter::once('…').chain(tail.into_iter().rev()).collect()
 }
 
 fn draw_prompt(frame: &mut Frame, area: Rect, app: &App) {
@@ -151,21 +245,10 @@ fn namespace_keys(app: &App) -> Option<Line<'static>> {
     Some(Line::from(spans))
 }
 
+/// The breadcrumb, with the namespace keys on the right. On a narrow
+/// line the keys give way, the last favorite first: the breadcrumb says
+/// where you are.
 fn draw_crumbs(frame: &mut Frame, area: Rect, app: &App) {
-    let area = match namespace_keys(app) {
-        Some(keys) => {
-            let w = keys.width() as u16;
-            let [left, right] = Layout::horizontal([Constraint::Min(0), Constraint::Length(w)]).areas(area);
-            frame.render_widget(keys, right);
-            left
-        }
-        None => area,
-    };
-    if let Some(f) = &app.flash {
-        let style = if f.error { theme::error() } else { theme::warn() };
-        frame.render_widget(Line::styled(format!(" {}", f.text), style), area);
-        return;
-    }
     let mut spans = vec![Span::raw(" ")];
     for (i, v) in app.views.iter().enumerate() {
         if i > 0 {
@@ -174,7 +257,92 @@ fn draw_crumbs(frame: &mut Frame, area: Rect, app: &App) {
         let style = if i + 1 == app.views.len() { theme::title() } else { theme::label() };
         spans.push(Span::styled(v.title(), style));
     }
-    frame.render_widget(Line::from(spans), area);
+    let crumbs = Line::from(spans);
+    let room = (area.width as usize).saturating_sub(crumbs.width() + 1);
+    let area = match namespace_keys(app) {
+        Some(mut keys) => {
+            while keys.width() > room && keys.spans.len() > 2 {
+                keys.spans.truncate(keys.spans.len() - 2);
+            }
+            if keys.width() > room {
+                area
+            } else {
+                let w = keys.width() as u16;
+                let [left, right] = Layout::horizontal([Constraint::Min(0), Constraint::Length(w)]).areas(area);
+                frame.render_widget(keys, right);
+                left
+            }
+        }
+        None => area,
+    };
+    frame.render_widget(cut_left(crumbs, area.width as usize), area);
+}
+
+/// " …ml shop/web-1": a line too wide for `width` loses its start, after
+/// the leading space, so its end (the current view) still shows.
+fn cut_left(line: Line<'static>, width: usize) -> Line<'static> {
+    let total = line.width();
+    if total <= width || width < 3 {
+        return line;
+    }
+    // Drop `over` cells after the leading space, and one more for "…".
+    let mut over = total - width + 1;
+    let mut spans = line.spans.into_iter();
+    let mut out = vec![spans.next().unwrap_or_default(), Span::styled("…", theme::border())];
+    for span in spans {
+        if over == 0 {
+            out.push(span);
+            continue;
+        }
+        let mut chars = span.content.chars();
+        // A wide character half in the cut goes whole.
+        for c in chars.by_ref() {
+            over = over.saturating_sub(c.width().unwrap_or(0));
+            if over == 0 {
+                break;
+            }
+        }
+        let rest: String = chars.collect();
+        if !rest.is_empty() {
+            out.push(Span::styled(rest, span.style));
+        }
+    }
+    Line::from(out)
+}
+
+/// "✓ deleted 5 pods", "! read-only mode…", "✗ forbidden": the marker says
+/// the level, so it never rests on colour alone.
+fn draw_flash(frame: &mut Frame, area: Rect, f: &Flash) {
+    let style = match f.level {
+        FlashLevel::Info => theme::info(),
+        FlashLevel::Warn => theme::warn(),
+        FlashLevel::Error => theme::error(),
+    };
+    // A result from a context since left says where it happened.
+    let origin = f.origin.as_ref().map(|c| format!(" [{c}]")).unwrap_or_default();
+    frame.render_widget(Line::styled(format!("{origin} {} {}", f.level.marker(), f.text), style), area);
+}
+
+/// "⠹ draining node-a · evicted 7/11 · 14s": the spinner stands out, the
+/// rest reads like a flash that hasn't landed yet. Too long, the text is
+/// cut (with "…") so the time and the count still show.
+fn draw_progress(frame: &mut Frame, area: Rect, p: &ProgressLine) {
+    // " ⠹ " before the text.
+    let room = (area.width as usize).saturating_sub(3 + p.tail.chars().count());
+    let text = if p.text.chars().count() > room {
+        let mut cut: String = p.text.chars().take(room.saturating_sub(1)).collect();
+        cut.push('…');
+        cut
+    } else {
+        p.text.to_owned()
+    };
+    let line = Line::from(vec![
+        Span::raw(" "),
+        Span::styled(p.frame.to_string(), theme::key()),
+        Span::styled(format!(" {text}"), theme::value()),
+        Span::styled(p.tail.clone(), theme::value()),
+    ]);
+    frame.render_widget(line, area);
 }
 
 /// A hint-bar entry; `priority` 0 is never dropped, higher drops first.
@@ -246,7 +414,10 @@ fn hints_for(app: &App) -> Vec<Hint> {
                     ALWAYS,
                 ));
             }
+            // Refused, its rows are out of sight: no row keys.
+            let refused = matches!(t.health, WatchHealth::Forbidden { .. });
             match &t.mode {
+                _ if refused => {}
                 TableMode::Contexts => hints.push(h("enter", "switch")),
                 TableMode::Forwards => hints.push(h("^d", "stop")),
                 TableMode::Containers { .. } => {
@@ -272,30 +443,34 @@ fn hints_for(app: &App) -> Vec<Hint> {
                         hp("J", "owner", LOW),
                     ]);
                     // Lowest, so it goes before `^z` on a narrow bar; `?` lists it.
-                    if t.kind.is("", "pods") || t.kind.is("", "services") {
+                    let kk = help::KindKeys::of(&t.kind);
+                    if kk.forward {
                         hints.push(hp("F", "port-forward", LOWEST));
                     }
+                    if kk.events {
+                        hints.push(hp("F", "fullscreen", LOWEST));
+                    }
                     hints.push(hp("space", "mark", LOWEST));
-                    if t.kind.is("", "pods") {
+                    if kk.pods {
                         hints.push(h("l", "logs"));
                     }
                     if !app.readonly {
                         hints.extend([h("e", "edit"), h("^d", "delete"), h("^k", "kill")]);
-                        if t.kind.is("", "pods") {
+                        if kk.pods {
                             hints.push(h("s", "shell"));
-                        } else if t.kind.group == "apps" && t.kind.plural != "daemonsets" {
+                        } else if kk.scale {
                             hints.push(hp("s", "scale", LOW));
                         }
-                        if t.kind.is("", "nodes") {
+                        if kk.drain {
                             hints.extend([hp("u", "cordon", MEDIUM), hp("r", "drain", MEDIUM)]);
                         }
-                        if t.kind.is("batch", "cronjobs") {
+                        if kk.trigger {
                             hints.push(hp("t", "trigger", LOW));
                         }
-                        if t.kind.is("apps", "deployments") {
+                        if kk.rollback {
                             hints.push(hp("^l", "rollback", MEDIUM));
                         }
-                        if t.kind.group == "apps" && t.kind.plural != "replicasets" {
+                        if kk.restart {
                             hints.push(hp("r", "restart", LOW));
                         }
                     }
@@ -325,79 +500,32 @@ fn hints_for(app: &App) -> Vec<Hint> {
         ]),
         None => {}
     }
-    if matches!(app.top(), Some(View::Table(_))) {
-        hints.push(hp("^z", "faults", LOW));
+    if let Some(View::Table(t)) = app.top() {
+        let columns = match t.hidden_cols {
+            (true, true) => Some(h("←→", "columns")),
+            (false, true) => Some(h("→", "more columns")),
+            (true, false) => Some(h("←", "more columns")),
+            (false, false) => None,
+        };
+        // Right after `enter` (or `/`): the latest of a priority goes
+        // first, so it outlasts the write keys but not `/` or `enter`. On a
+        // narrow bar it gives way; the title's › still says so.
+        if let Some(c) = columns {
+            let at = hints.iter().position(|x| x.key == "enter").or_else(|| hints.iter().position(|x| x.key == "/"));
+            hints.insert(at.map_or(hints.len(), |i| i + 1), c);
+        }
+        hints.push(hp("^z", "faults", ALWAYS));
+    }
+    if matches!(app.top(), Some(View::Text(_) | View::Logs(_) | View::Explain(_))) {
+        hints.push(hp("F", "fullscreen", LOWEST));
     }
     hints.push(hp("q", "quit", ALWAYS));
     hints
 }
 
-/// Every key of the view on top, for `?`.
+/// Every key `?` lists for the view on top, flat.
 pub fn help_for(app: &App) -> Vec<(&'static str, &'static str)> {
-    let mut keys = vec![
-        (":", "command: a resource (:po shop /web app=web: ns, /filter, label selector; all), :ctx, :skin, :q"),
-        ("/", "filter (search in YAML/describe); !x inverts"),
-        ("/-l sel", "filter by label selector, applied on enter (/-l app=web,tier!=db)"),
-        ("/-f text", "fuzzy filter on names: the letters in order (/-f wb1 finds web-1)"),
-        ("esc", "clear the filter, then labels, then faults, then back"),
-        ("j k ↑ ↓", "move"),
-        ("pgup pgdn ^b ^f", "page"),
-        ("g G", "top, bottom"),
-    ];
-    let forwards = matches!(app.top(), Some(View::Table(t)) if t.mode == TableMode::Forwards);
-    match app.top() {
-        _ if forwards => keys.push(("^d", "stop the selected port-forward (nothing in the cluster changes)")),
-        Some(View::Table(_)) | None => keys.extend([
-            ("enter", "open: pods of a workload or namespace, containers of a pod, logs of a container"),
-            ("y", "YAML"),
-            ("d", "describe"),
-            ("X", "explain: what is wrong with the object, worst first"),
-            ("E", "events of the selected object"),
-            ("J", "jump to the controller that owns the object (pod to replicaset, replicaset to deployment)"),
-            ("c", "copy the selected name to the clipboard"),
-            ("F", "port-forward a pod's or service's port to 127.0.0.1; :pf lists them"),
-            ("l p", "logs, previous logs (pods and containers)"),
-            ("[ ]", "back, forward through the commands you typed"),
-            ("-", "the view you were on before"),
-            ("space", "mark the row and move down; ^space marks a range, ^\\ clears the marks"),
-            ("^z", "show only rows that need attention"),
-            ("0 1-9", "all namespaces, a namespace from the hint bar"),
-            ("N A S P", "sort by name, age, status, namespace (again: reverse)"),
-        ]),
-        _ => {}
-    }
-    if !app.readonly && !forwards {
-        match app.top() {
-            Some(View::Table(_)) | None => keys.extend([
-                ("e", "edit in $KUBE_EDITOR / $EDITOR"),
-                ("^d", "delete the marked rows, or the selected one (asks first)"),
-                ("^k", "kill: delete with grace period 0 (asks first)"),
-                ("s", "shell in a pod or container; scale a deployment, statefulset, replicaset"),
-                ("r", "restart a deployment, statefulset, daemonset; drain a node (asks first)"),
-                ("u", "cordon or uncordon a node (asks first)"),
-                ("t", "trigger a cronjob now (asks first)"),
-                ("^l", "roll a deployment back to its previous revision (asks first)"),
-            ]),
-            Some(View::Text(_)) => keys.push(("e", "edit")),
-            _ => {}
-        }
-    }
-    match app.top() {
-        Some(View::Table(_)) | None => {}
-        Some(View::Text(_)) => {
-            keys.extend([("n N", "next, previous match"), ("w", "wrap lines"), ("x", "reveal or mask a Secret")])
-        }
-        Some(View::Logs(_)) => keys.extend([("f", "follow (G too)"), ("t", "timestamps"), ("w", "wrap lines")]),
-        Some(View::Explain(_)) => keys.extend([
-            ("enter", "describe the object a finding points at"),
-            ("l", "logs (the previous ones for a crash loop)"),
-            ("E", "events behind a finding"),
-            ("r", "refresh the report"),
-            ("w", "clip or wrap the details"),
-        ]),
-    }
-    keys.extend([("?", "this help"), ("q ^c", "quit")]);
-    keys
+    help::flat(app)
 }
 
 fn draw_hints(frame: &mut Frame, area: Rect, hints: Vec<Hint>) {

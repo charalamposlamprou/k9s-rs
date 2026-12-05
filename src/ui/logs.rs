@@ -13,15 +13,30 @@ pub fn draw(buf: &mut Buffer, area: Rect, view: &mut LogView) {
     let flag = |on: bool, name: &'static str| {
         Span::styled(format!("{name} "), if on { theme::filter() } else { theme::label() })
     };
-    let mut title = vec![
-        Span::styled(format!(" {} ", view.title()), theme::title()),
-        flag(view.follow, "follow"),
-        flag(view.timestamps, "timestamps"),
-        flag(view.wrap, "wrap"),
-    ];
+    // What changes the lines shown comes first, so a narrow title keeps
+    // it; the plain switches go last, and the name gives way to the state.
+    let mut title: Vec<Span> = Vec::new();
+    if !view.follow {
+        title.push(Span::styled("paused · G to follow ", theme::warn()));
+        let new = view.new_lines();
+        if new > 0 {
+            title.push(Span::styled(format!("+{new} new "), theme::warn()));
+        }
+    }
+    if let Some(secs) = view.window {
+        title.push(Span::styled(format!("last {} ", LogView::window_label(secs)), theme::filter()));
+    }
+    if view.severe {
+        title.push(Span::styled("warn+ ", theme::filter()));
+    }
     if let Some(f) = &view.filter {
         title.push(Span::styled(format!("</{}> ", f.raw), theme::filter()));
     }
+    let state: usize = title.iter().map(|s| s.content.chars().count()).sum();
+    // Inside the corners, with a space either side of the name.
+    let room = (area.width as usize).saturating_sub(2 + state + 2).max(12);
+    title.insert(0, Span::styled(format!(" {} ", fit(&view.title(), room)), theme::title()));
+    title.extend([flag(view.follow, "follow"), flag(view.timestamps, "timestamps"), flag(view.wrap, "wrap")]);
     let block =
         Block::bordered().border_type(BorderType::Rounded).border_style(theme::border()).title(Line::from(title));
     let inner = block.inner(area);
@@ -55,7 +70,8 @@ pub fn draw(buf: &mut Buffer, area: Rect, view: &mut LogView) {
     };
 
     if visible.is_empty() && view.ended.is_none() {
-        let what = if view.filter.is_some() { "no line matches the filter" } else { "waiting for logs…" };
+        let what =
+            if view.filter.is_some() || view.severe { "no line matches the filter" } else { "waiting for logs…" };
         buf.set_stringn(inner.x, inner.y, what, inner.width as usize, theme::label());
         return;
     }
@@ -63,8 +79,8 @@ pub fn draw(buf: &mut Buffer, area: Rect, view: &mut LogView) {
         .iter()
         .take(room)
         .map(|l| {
-            if LogView::is_mark(l) {
-                Line::styled("— reconnected —", theme::label())
+            if let Some(mark) = LogView::mark_text(l) {
+                Line::styled(format!("— {mark} —"), theme::label())
             } else if view.timestamps {
                 match l.split_once(' ') {
                     Some((ts, rest)) if LogView::message(l) == rest => {
@@ -89,4 +105,14 @@ pub fn draw(buf: &mut Buffer, area: Rect, view: &mut LogView) {
 
 fn text(line: &str, timestamps: bool) -> &str {
     if timestamps { line } else { LogView::message(line) }
+}
+
+/// `s` in at most `room` characters, cut with "…".
+fn fit(s: &str, room: usize) -> String {
+    if s.chars().count() <= room {
+        return s.to_owned();
+    }
+    let mut cut: String = s.chars().take(room.saturating_sub(1)).collect();
+    cut.push('…');
+    cut
 }

@@ -143,7 +143,7 @@ fn unknown_resource_flashes_and_keeps_the_view() {
     let mut app = app();
     let effects = type_str(&mut app, ":nope\n");
     assert!(effects.is_empty());
-    assert!(app.flash.as_ref().unwrap().error);
+    assert!(app.flash.as_ref().unwrap().is_error());
     assert_eq!(top_table(&app).kind.plural, "pods");
 }
 
@@ -198,8 +198,8 @@ fn discovered_crds_become_commands() {
 fn rows_go_to_their_view_and_keys_move_the_cursor() {
     let mut app = app();
     let id = top_table(&app).id;
-    app.update(AppEvent::Rows { view: id, rows: rows(&["a", "b", "c"]) });
-    app.update(AppEvent::Rows { view: id + 100, rows: rows(&["x"]) });
+    app.update(AppEvent::Rows { view: id, rows: rows(&["a", "b", "c"]), relist: true, at: Instant::now() });
+    app.update(AppEvent::Rows { view: id + 100, rows: rows(&["x"]), relist: true, at: Instant::now() });
     assert_eq!(top_table(&app).model.len(), 3);
     type_str(&mut app, "jj");
     assert_eq!(top_table(&app).model.selected().unwrap().name, "c");
@@ -212,10 +212,40 @@ fn rows_go_to_their_view_and_keys_move_the_cursor() {
 }
 
 #[test]
+fn live_changes_highlight_until_a_tick_expires_them_relists_never_do() {
+    let mut app = app();
+    let id = top_table(&app).id;
+    let status = top_table(&app).model.column("STATUS").expect("pods have STATUS");
+    let pod = |name: &str, s: &str| {
+        row_with(name, "default", |r| {
+            let mut cells = vec![String::new(); status + 1];
+            cells[status] = s.into();
+            r.cells = cells.into();
+        })
+    };
+    assert_eq!(app.clock, None, "no clock until an event brings one");
+    let t0 = Instant::now();
+    let rows = |app: &mut App, rows: Vec<RowRef>, relist: bool, at: Instant| {
+        app.update(AppEvent::Rows { view: id, rows, relist, at })
+    };
+    rows(&mut app, vec![pod("web", "Running"), pod("db", "Running")], true, t0);
+    rows(&mut app, vec![pod("web", "Error"), pod("db", "Running")], true, t0);
+    assert!(!top_table(&app).model.recent("default/web", t0), "a relist marks nothing");
+    rows(&mut app, vec![pod("web", "Running"), pod("db", "Running")], false, t0);
+    assert!(top_table(&app).model.recent("default/web", t0));
+    assert!(!top_table(&app).model.recent("default/db", t0));
+    assert_eq!(app.clock, Some(t0), "the clock is the events' time");
+    app.update(AppEvent::Tick(t0 + Duration::from_secs(2)));
+    assert!(top_table(&app).model.recent("default/web", app.clock.unwrap()));
+    app.update(AppEvent::Tick(t0 + crate::model::table::HIGHLIGHT_FOR));
+    assert!(!top_table(&app).model.recent("default/web", app.clock.unwrap()), "expired after 3 s");
+}
+
+#[test]
 fn reconnecting_keeps_rows_and_sets_health() {
     let mut app = app();
     let id = top_table(&app).id;
-    app.update(AppEvent::Rows { view: id, rows: rows(&["a"]) });
+    app.update(AppEvent::Rows { view: id, rows: rows(&["a"]), relist: true, at: Instant::now() });
     let health = WatchHealth::Reconnecting { since: 100, error: "forbidden".into(), unreachable: false };
     app.update(AppEvent::WatchHealth { view: id, health: health.clone() });
     assert_eq!(top_table(&app).health, health);
@@ -232,7 +262,7 @@ fn row_with(name: &str, ns: &str, f: impl FnOnce(&mut Row)) -> RowRef {
 
 fn set_rows(app: &mut App, rows: Vec<RowRef>) {
     let id = top_table(app).id;
-    app.update(AppEvent::Rows { view: id, rows });
+    app.update(AppEvent::Rows { view: id, rows, relist: true, at: Instant::now() });
 }
 
 fn top(app: &App) -> &View {
@@ -422,7 +452,7 @@ fn ctx_lists_contexts_and_enter_switches() {
     let effects = app.update(key(KeyCode::Enter));
     assert!(matches!(&effects[..], [Effect::SwitchContext(n)] if n == "kind-other"), "{effects:?}");
     assert!(type_str(&mut app, ":ctx nope\n").is_empty());
-    assert!(app.flash.as_ref().unwrap().error);
+    assert!(app.flash.as_ref().unwrap().is_error());
 }
 
 #[test]
@@ -709,19 +739,20 @@ fn readonly_refuses_every_change() {
 fn results_are_flashed() {
     let mut app = app();
     app.update(AppEvent::Done(Ok("deleted pod default/web-1".into())));
-    assert_eq!(app.flash.as_ref().map(|f| (f.text.as_str(), f.error)), Some(("deleted pod default/web-1", false)));
+    assert_eq!(app.flash.as_ref().map(|f| (f.text.as_str(), f.is_error())), Some(("deleted pod default/web-1", false)));
     app.update(AppEvent::Resumed(Err("edit cancelled; the last attempt failed: conflict".into())));
-    assert!(app.flash.as_ref().unwrap().error);
+    assert!(app.flash.as_ref().unwrap().is_error());
 }
 
 #[test]
 fn picker_start_then_switch() {
     let mut app = App::picker(FakeCluster::new().contexts_list(), false, Some("no context named \"x\"".into()));
-    assert!(app.start().is_empty());
+    // Nothing reaches a cluster: only the title is set.
+    assert!(matches!(&app.start()[..], [Effect::SetTitle(t)] if t == "k9s-rs"));
     assert_eq!(top_table(&app).title(), "contexts");
     assert_eq!(top_table(&app).model.len(), 2);
     let flash = app.flash.as_ref().unwrap();
-    assert!(!flash.error && flash.text.contains("no context named"), "{flash:?}");
+    assert!(!flash.is_error() && flash.text.contains("no context named"), "{flash:?}");
     // Esc doesn't pop the only view.
     app.update(key(KeyCode::Esc));
     assert_eq!(app.views.len(), 1);
@@ -782,17 +813,17 @@ fn start_opens_the_requested_view() {
 #[test]
 fn unknown_start_resource_waits_for_discovery() {
     let (mut app, effects) = started(Some("ct"), true);
-    assert_eq!(effects.len(), 2, "only version + discovery: {effects:?}");
+    assert_eq!(effects.len(), 3, "only version + discovery + title: {effects:?}");
     assert!(app.views.is_empty());
-    let flash = app.flash.as_ref().unwrap();
-    assert!(!flash.error && flash.text.contains("\"ct\""), "{flash:?}");
+    assert!(app.progress_line().is_some_and(|l| l.contains("\"ct\"")), "{:?}", app.in_flight);
     // The disk cache doesn't know it: keep waiting.
     let effects = app.update(AppEvent::Discovered { kinds: Registry::builtin().kinds().to_vec(), fresh: false });
     assert!(effects.is_empty() && app.views.is_empty());
+    assert_eq!(app.in_flight.len(), 1, "still waiting");
     // Fresh discovery does.
     let effects = app.update(AppEvent::Discovered { kinds: with_crontab(), fresh: true });
     assert!(
-        matches!(&effects[..], [Effect::Watch { kind, params, .. }]
+        matches!(&effects[..], [Effect::Watch { kind, params, .. }, Effect::SetTitle(_)]
         if kind.group == "stable.example.com" && params.namespace.is_none()),
         "{effects:?}"
     );
@@ -814,7 +845,7 @@ fn start_resource_still_unknown_after_fresh_discovery_opens_pods() {
     let effects = app.update(AppEvent::Discovered { kinds: Registry::builtin().kinds().to_vec(), fresh: true });
     assert!(matches!(&effects[..], [Effect::Watch { kind, .. }] if kind.plural == "pods"), "{effects:?}");
     let flash = app.flash.as_ref().unwrap();
-    assert!(flash.error && flash.text.contains("unknown resource \"nope\""), "{flash:?}");
+    assert!(flash.is_error() && flash.text.contains("unknown resource \"nope\""), "{flash:?}");
 }
 
 #[test]
@@ -861,12 +892,12 @@ fn discovery_failure_opens_pods_instead_of_waiting_forever() {
     let (mut app, _) = started(Some("ct"), true);
     let effects = app.update(AppEvent::DiscoveryFailed { error: "boom".into(), quiet: false });
     assert!(
-        matches!(&effects[..], [Effect::Watch { kind, params, .. }]
-        if kind.plural == "pods" && params.namespace.is_none()),
+        matches!(&effects[..], [Effect::Watch { kind, params, .. }, Effect::SetTitle(t)]
+        if kind.plural == "pods" && params.namespace.is_none() && t.ends_with("/all")),
         "{effects:?}"
     );
     let flash = app.flash.as_ref().unwrap();
-    assert!(flash.error && flash.text.contains("discovery failed"), "{flash:?}");
+    assert!(flash.is_error() && flash.text.contains("discovery failed"), "{flash:?}");
     // Nothing pending any more.
     assert!(app.update(AppEvent::Discovered { kinds: with_crontab(), fresh: true }).is_empty());
     assert_eq!(top_table(&app).title(), "pods(all)");
@@ -903,13 +934,151 @@ fn quiet_discovery_failure_still_resolves_the_start_without_flashing() {
 }
 
 #[test]
-fn the_waiting_flash_goes_when_the_start_view_opens() {
+fn waiting_for_discovery_is_in_flight_until_the_start_view_opens() {
     let (mut app, _) = started(Some("ct"), false);
-    assert!(app.flash.as_ref().unwrap().text.contains("waiting for discovery"));
+    // Pending, not done: a spinner, not a ✓.
+    assert!(app.flash.is_none(), "{:?}", app.flash);
+    assert_eq!(app.progress_line().as_deref(), Some("⠋ waiting for discovery to find \"ct\"… · 0s"));
     assert_eq!(app.waiting_for(), Some("ct"));
     app.update(AppEvent::Discovered { kinds: with_crontab(), fresh: true });
     assert!(app.flash.is_none(), "{:?}", app.flash);
+    assert_eq!(app.progress_line(), None);
     assert_eq!(app.waiting_for(), None);
+}
+
+#[test]
+fn waiting_for_discovery_that_fails_ends_in_the_error_flash() {
+    let (mut app, _) = started(Some("ct"), false);
+    app.update(AppEvent::DiscoveryFailed { error: "boom".into(), quiet: false });
+    assert!(app.in_flight.is_empty());
+    assert!(app.flash.as_ref().is_some_and(|f| f.is_error() && f.text.contains("boom")), "{:?}", app.flash);
+}
+
+#[test]
+fn progress_shows_until_its_action_finishes_even_on_error() {
+    let mut app = app();
+    let t0 = Instant::now();
+    app.update(AppEvent::Tick(t0));
+    app.update(AppEvent::Progress { id: 7, text: "deleting 0/5 pods".into() });
+    assert_eq!(app.progress_line().as_deref(), Some("⠋ deleting 0/5 pods · 0s"));
+    app.update(AppEvent::Progress { id: 7, text: "deleting 3/5 pods".into() });
+    app.update(AppEvent::Tick(t0 + Duration::from_secs(3)));
+    assert_eq!(app.progress_line().as_deref(), Some("⠸ deleting 3/5 pods · 3s"));
+    app.update(AppEvent::Finished {
+        context: "kind-dev".into(),
+        id: 7,
+        result: Err("deleted 4 of 5 pods: p3: timed out".into()),
+    });
+    assert_eq!(app.progress_line(), None);
+    assert!(app.flash.as_ref().is_some_and(|f| f.is_error() && f.text.starts_with("deleted 4 of 5")));
+    app.update(AppEvent::Progress { id: 8, text: "restarting deployment default/web…".into() });
+    app.take_dirty();
+    app.update(AppEvent::Finished {
+        context: "kind-dev".into(),
+        id: 8,
+        result: Ok("restarting deployment default/web".into()),
+    });
+    assert!(app.take_dirty());
+    assert!(app.in_flight.is_empty());
+    assert_eq!(
+        app.flash.as_ref().map(|f| (f.level, f.text.as_str())),
+        Some((FlashLevel::Info, "restarting deployment default/web"))
+    );
+}
+
+#[test]
+fn a_long_minute_reads_as_minutes() {
+    let mut app = app();
+    let t0 = Instant::now();
+    app.update(AppEvent::Tick(t0));
+    app.update(AppEvent::Progress { id: 1, text: "draining n1".into() });
+    app.update(AppEvent::Tick(t0 + Duration::from_secs(65)));
+    assert_eq!(app.progress_line().as_deref(), Some("⠴ draining n1 · 1m05s"));
+}
+
+#[test]
+fn several_actions_show_the_newest_and_how_many_more() {
+    let mut app = app();
+    let t0 = Instant::now();
+    app.update(AppEvent::Tick(t0));
+    app.update(AppEvent::Progress { id: 1, text: "draining n1".into() });
+    app.update(AppEvent::Tick(t0 + Duration::from_secs(5)));
+    app.update(AppEvent::Progress { id: 2, text: "deleting 0/2 pods".into() });
+    assert_eq!(app.progress_line().as_deref(), Some("⠋ deleting 0/2 pods · 0s · +1 more"));
+    // An update to the older one doesn't make it the newest.
+    app.update(AppEvent::Progress { id: 1, text: "draining n1 · evicted 1/4".into() });
+    assert_eq!(app.progress_line().as_deref(), Some("⠋ deleting 0/2 pods · 0s · +1 more"));
+    app.update(AppEvent::Finished { context: "kind-dev".into(), id: 2, result: Ok("deleted 2 pods".into()) });
+    assert_eq!(app.progress_line().as_deref(), Some("⠴ draining n1 · evicted 1/4 · 5s"));
+}
+
+#[test]
+fn the_spinner_turns_with_the_actions_own_age_not_the_ticks() {
+    let mut app = app();
+    let t0 = Instant::now();
+    app.update(AppEvent::Tick(t0));
+    app.update(AppEvent::Progress { id: 1, text: "x".into() });
+    let frame = |app: &App| app.progress_line().unwrap().chars().next().unwrap();
+    // Ticks without time passing don't turn it.
+    app.update(AppEvent::Tick(t0));
+    app.update(AppEvent::Tick(t0));
+    assert_eq!(frame(&app), '⠋');
+    for (secs, want) in [(1, '⠙'), (2, '⠹'), (9, '⠏'), (10, '⠋'), (12, '⠹')] {
+        app.update(AppEvent::Tick(t0 + Duration::from_secs(secs)));
+        assert_eq!(frame(&app), want, "after {secs}s");
+    }
+    // Started before any clock: counted from the first one.
+    let mut app = App::new(FakeCluster::info(), "default".into(), false);
+    app.update(AppEvent::Progress { id: 1, text: "x".into() });
+    assert_eq!(app.progress_line().as_deref(), Some("⠋ x · 0s"));
+    app.update(AppEvent::Tick(t0));
+    app.update(AppEvent::Tick(t0 + Duration::from_secs(2)));
+    assert_eq!(app.progress_line().as_deref(), Some("⠹ x · 2s"));
+}
+
+#[test]
+fn a_result_from_another_context_is_flashed_with_its_name() {
+    let mut app = app();
+    app.update(AppEvent::Finished {
+        id: 3,
+        context: "staging".into(),
+        result: Ok("restarting deployment shop/web".into()),
+    });
+    let f = app.flash.as_ref().unwrap();
+    assert_eq!(
+        (f.level, f.origin.as_deref(), f.text.as_str()),
+        (FlashLevel::Info, Some("staging"), "restarting deployment shop/web")
+    );
+    app.update(AppEvent::Finished { id: 4, context: "staging".into(), result: Err("p3: timed out".into()) });
+    let f = app.flash.as_ref().unwrap();
+    assert_eq!((f.level, f.origin.as_deref()), (FlashLevel::Error, Some("staging")));
+    // This context's own results carry no name.
+    app.update(AppEvent::Finished { id: 5, context: "kind-dev".into(), result: Ok("scaled".into()) });
+    assert_eq!(app.flash.as_ref().unwrap().origin, None);
+}
+
+#[test]
+fn progress_parts_keep_the_time_and_count_apart_from_the_text() {
+    let mut app = app();
+    app.update(AppEvent::Progress { id: 1, text: "a".into() });
+    app.update(AppEvent::Progress { id: 2, text: "draining n1".into() });
+    let p = app.progress().unwrap();
+    assert_eq!((p.frame, p.text, p.tail.as_str()), ('⠋', "draining n1", " · 0s · +1 more"));
+}
+
+#[test]
+fn progress_is_cleared_by_a_context_switch() {
+    let mut app = app();
+    app.update(AppEvent::Progress { id: 1, text: "draining n1".into() });
+    app.update(AppEvent::Progress { id: 2, text: "deleting 0/2 pods".into() });
+    app.update(AppEvent::ContextSwitched {
+        info: FakeCluster::info(),
+        contexts: Vec::new(),
+        settings: Box::default(),
+        remembered: Remembered::default(),
+    });
+    assert!(app.in_flight.is_empty());
+    assert_eq!(app.progress_line(), None);
 }
 
 #[test]
@@ -926,7 +1095,7 @@ fn view_ids_stay_unique_across_a_context_switch() {
     assert!(new > old, "{new} vs {old}");
     // A stale event for the old view reaches nothing.
     let stale = vec![std::sync::Arc::new(crate::model::row::Row { name: "ghost".into(), ..Default::default() })];
-    app.update(AppEvent::Rows { view: old, rows: stale });
+    app.update(AppEvent::Rows { view: old, rows: stale, relist: true, at: Instant::now() });
     assert_eq!(top_table(&app).model.len(), 0);
 }
 
@@ -934,11 +1103,11 @@ fn view_ids_stay_unique_across_a_context_switch() {
 fn the_picker_refuses_resource_commands_but_not_ctx_or_quit() {
     let mut app = App::picker(FakeCluster::new().contexts_list(), false, None);
     app.start();
-    assert!(app.update(AppEvent::Tick).is_empty());
+    assert!(app.update(AppEvent::Tick(Instant::now())).is_empty());
     type_str(&mut app, ":pods\n");
     assert_eq!(app.views.len(), 1);
     let flash = app.flash.as_ref().unwrap();
-    assert!(flash.error && flash.text == "pick a context first", "{flash:?}");
+    assert!(flash.is_error() && flash.text == "pick a context first", "{flash:?}");
     type_str(&mut app, ":ctx\n");
     assert_eq!(top_table(&app).title(), "contexts");
     type_str(&mut app, ":q\n");
@@ -953,7 +1122,7 @@ fn the_picker_stays_usable_after_a_failed_switch() {
     let effects = app.update(key(KeyCode::Enter));
     assert!(matches!(&effects[..], [Effect::SwitchContext(_)]));
     app.update(AppEvent::ContextFailed("connection refused".into()));
-    assert!(app.flash.as_ref().unwrap().error);
+    assert!(app.flash.as_ref().unwrap().is_error());
     assert_eq!(top_table(&app).title(), "contexts");
     type_str(&mut app, "k");
     let effects = app.update(key(KeyCode::Enter));
@@ -1257,7 +1426,7 @@ fn e_without_a_uid_flashes() {
     let effects = type_str(&mut app, "E");
     assert!(effects.is_empty());
     let f = app.flash.as_ref().unwrap();
-    assert!(f.error && f.text.contains("no uid for this object"));
+    assert!(f.is_error() && f.text.contains("no uid for this object"));
 }
 
 #[test]
@@ -1293,9 +1462,9 @@ fn ctrl_u(app: &mut App) {
     app.update(AppEvent::Input(Event::Key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL))));
 }
 
-/// The last watch asked for (a namespace save may follow it).
+/// The last watch asked for (a namespace save and a title may follow it).
 fn watch_params(effects: &[Effect]) -> &WatchParams {
-    match effects.iter().rfind(|e| !matches!(e, Effect::SaveNamespaces { .. })) {
+    match effects.iter().rfind(|e| !matches!(e, Effect::SaveNamespaces { .. } | Effect::SetTitle(_))) {
         Some(Effect::Watch { params, .. }) => params,
         other => panic!("{other:?}"),
     }
@@ -1513,7 +1682,7 @@ fn history_toggle_does_nothing_without_a_previous_view() {
     let mut a = three_commands();
     a.history_prev = None;
     // `run` bypasses `update`: let the namespace save it owes go out first.
-    a.update(AppEvent::Tick);
+    a.update(AppEvent::Tick(Instant::now()));
     assert!(a.update(key(KeyCode::Char('-'))).is_empty());
     assert_eq!(top_table(&a).title(), "configmaps(shop)");
 }
@@ -1595,7 +1764,9 @@ fn history_position_stays_when_a_replay_fails() {
     let mut a = three_commands();
     assert_eq!(a.history_pos, 3);
     a.server_version = ServerVersion::NoContext;
-    assert!(a.update(key(KeyCode::Char('['))).is_empty());
+    // (`run` above bypassed `update`, so the title only catches up now.)
+    let effects = a.update(key(KeyCode::Char('[')));
+    assert!(effects.iter().all(|e| matches!(e, Effect::SetTitle(_))), "{effects:?}");
     assert_eq!(a.history_pos, 3, "the view did not change, neither does the position");
     assert!(a.flash.is_some());
 }
@@ -1630,7 +1801,7 @@ fn owned_pod(owner: Option<(&str, &str, &str)>) -> RowRef {
 fn app_with_row(row: RowRef) -> App {
     let mut app = app();
     let id = top_table(&app).id;
-    app.update(AppEvent::Rows { view: id, rows: vec![row] });
+    app.update(AppEvent::Rows { view: id, rows: vec![row], relist: true, at: Instant::now() });
     app
 }
 
@@ -1672,7 +1843,7 @@ fn j_on_a_container_row_asks_for_the_pod() {
     let effects = type_str(&mut app, "\n");
     assert!(matches!(effects[0], Effect::Watch { .. }));
     let id = top_table(&app).id;
-    app.update(AppEvent::Rows { view: id, rows: rows(&["app"]) });
+    app.update(AppEvent::Rows { view: id, rows: rows(&["app"]), relist: true, at: Instant::now() });
     let effects = type_str(&mut app, "J");
     assert!(effects.is_empty());
     assert_eq!(app.flash.as_ref().unwrap().text, "select the pod to jump to its owner");
@@ -2126,7 +2297,7 @@ fn a_failed_forward_flashes_an_error() {
     let mut app = app();
     app.update(AppEvent::ForwardFailed("127.0.0.1:8080: address already in use".into()));
     let flash = app.flash.as_ref().unwrap();
-    assert!(flash.error);
+    assert!(flash.is_error());
     assert!(flash.text.contains("8080"));
 }
 
@@ -2300,7 +2471,7 @@ fn a_service_with_one_port_resolves_at_once_and_one_with_none_is_an_error() {
     assert_eq!(target_port, &IntOrString::Int(80), "no targetPort: the port itself");
     assert!(app.update(forward_planned(object("svc", "shop", "web"), Vec::new())).is_empty());
     assert!(app.overlay.is_none());
-    assert!(app.flash.as_ref().is_some_and(|f| f.error && f.text.contains("no TCP ports")), "{:?}", app.flash);
+    assert!(app.flash.as_ref().is_some_and(|f| f.is_error() && f.text.contains("no TCP ports")), "{:?}", app.flash);
 }
 
 #[test]
@@ -2309,7 +2480,7 @@ fn a_service_that_does_not_resolve_is_flashed() {
     app.update(service_resolved(Err("no ready pod behind this service".into())));
     assert!(app.overlay.is_none());
     let flash = app.flash.as_ref().unwrap();
-    assert!(flash.error && flash.text == "no ready pod behind this service", "{flash:?}");
+    assert!(flash.is_error() && flash.text == "no ready pod behind this service", "{flash:?}");
 }
 
 #[test]
@@ -2334,7 +2505,7 @@ fn a_taken_local_port_reopens_the_input_with_the_error() {
     app.update(AppEvent::ForwardFailed(msg.into()));
     let i = input(&app);
     assert_eq!((i.label.as_str(), i.input.as_str(), i.error.as_deref()), ("local port", "9999", Some(msg)));
-    assert!(app.flash.as_ref().is_some_and(|f| f.error && f.text == msg));
+    assert!(app.flash.as_ref().is_some_and(|f| f.is_error() && f.text == msg));
     assert!(app.forwards.is_empty(), "nothing added");
     clear_input(&mut app);
     let effects = type_str(&mut app, "9998\n");
@@ -2588,7 +2759,7 @@ fn a_namespace_change_is_saved() {
         App::connected(FakeCluster::info(), Settings::default(), remembered(&["shop"], None), StartView::default());
     app.start();
     // Nothing changed yet.
-    assert!(saves(&app.update(AppEvent::Tick)).is_empty());
+    assert!(saves(&app.update(AppEvent::Tick(Instant::now()))).is_empty());
     let effects = type_str(&mut app, ":pods infra\n");
     assert_eq!(
         saves(&effects),
@@ -2656,7 +2827,7 @@ fn config_warnings_are_flashed_once() {
     assert_eq!(app.flash.as_ref().unwrap().text, "config: unknown key \"colour\" ignored");
     app.flash_config_warnings(&["a".into(), "b".into(), "c".into()]);
     let flash = app.flash.as_ref().unwrap();
-    assert!(flash.error);
+    assert_eq!(flash.level, FlashLevel::Warn);
     assert_eq!(flash.text, "a (+2 more in the log)");
 }
 
@@ -2712,7 +2883,7 @@ fn a_deny_guardrail_blocks_delete_before_any_dialog() {
     assert!(app.update(ctrl('d')).is_empty());
     assert!(app.overlay.is_none());
     let flash = app.flash.as_ref().unwrap();
-    assert_eq!((flash.text.as_str(), flash.error), ("blocked by guardrail: never delete in prod", true));
+    assert_eq!((flash.text.as_str(), flash.level), ("blocked by guardrail: never delete in prod", FlashLevel::Warn));
     // Kill is a delete too; other actions go ahead as usual.
     app.flash = None;
     assert!(app.update(ctrl('k')).is_empty());
@@ -3007,10 +3178,10 @@ fn skin_switches_live_and_names_unknown_ones() {
     // No argument: the current one.
     assert!(type_str(&mut app, ":skin\n").is_empty());
     let flash = app.flash.clone().unwrap();
-    assert_eq!((flash.text.as_str(), flash.error), ("skin: high-contrast", false));
+    assert_eq!((flash.text.as_str(), flash.is_error()), ("skin: high-contrast", false));
     assert!(type_str(&mut app, ":skin nope\n").is_empty());
     let flash = app.flash.clone().unwrap();
-    assert!(flash.error && flash.text.contains("nope"), "{flash:?}");
+    assert!(flash.is_error() && flash.text.contains("nope"), "{flash:?}");
     assert_eq!(app.settings.skin, Skin::HighContrast);
 }
 
@@ -3031,4 +3202,349 @@ fn a_context_switch_applies_that_contexts_skin() {
     type_str(&mut app, ":skin dark\n");
     let effects = app.update(switched("dev", Settings::default(), Remembered::default()));
     assert!(effects.iter().any(|e| matches!(e, Effect::SetSkin(Skin::Auto))), "{effects:?}");
+}
+
+// ---- M13: flash levels, terminal title, compact and fullscreen ----------
+
+fn titles(effects: &[Effect]) -> Vec<&str> {
+    effects
+        .iter()
+        .filter_map(|e| match e {
+            Effect::SetTitle(t) => Some(t.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn flashes_have_levels() {
+    let mut app = app();
+    app.update(AppEvent::Done(Ok("deleted pod default/web-1".into())));
+    assert_eq!(app.flash.as_ref().unwrap().level, FlashLevel::Info);
+    app.update(AppEvent::Done(Err("forbidden".into())));
+    assert_eq!(app.flash.as_ref().unwrap().level, FlashLevel::Error);
+    app.flash_warn("careful");
+    assert_eq!(app.flash.as_ref().unwrap().level, FlashLevel::Warn);
+    assert_eq!(FlashLevel::Info.marker(), "✓");
+    assert_eq!(FlashLevel::Warn.marker(), "!");
+    assert_eq!(FlashLevel::Error.marker(), "✗");
+    // Read-only refusals are warnings, not failures.
+    let mut ro = readonly_app();
+    set_rows(&mut ro, vec![row_with("web-1", "default", |_| {})]);
+    ro.update(ctrl('d'));
+    let flash = ro.flash.as_ref().unwrap();
+    assert_eq!((flash.text.as_str(), flash.level), ("read-only mode: changes are disabled", FlashLevel::Warn));
+}
+
+#[test]
+fn the_title_is_set_at_start_on_ctx_and_on_namespace_change() {
+    let mut app = App::new(FakeCluster::info(), "shop".into(), false);
+    let effects = app.start();
+    let ctx = FakeCluster::info().context;
+    assert_eq!(titles(&effects), vec![format!("k9s-rs: {ctx}/shop")]);
+    // Nothing changed, nothing sent.
+    assert!(titles(&type_str(&mut app, "j")).is_empty());
+    // All namespaces.
+    assert_eq!(titles(&type_str(&mut app, "0")), vec![format!("k9s-rs: {ctx}/all")]);
+    assert_eq!(titles(&type_str(&mut app, ":po kube-system\n")), vec![format!("k9s-rs: {ctx}/kube-system")]);
+    let effects = app.update(switched("prod", Settings::default(), Remembered::default()));
+    assert_eq!(titles(&effects), vec!["k9s-rs: prod/kubens"]);
+}
+
+#[test]
+fn the_picker_titles_itself_without_a_context() {
+    let mut app = App::picker(FakeCluster::new().contexts_list(), false, None);
+    assert_eq!(titles(&app.start()), vec!["k9s-rs"]);
+}
+
+#[test]
+fn ctrl_e_toggles_compact_in_every_view_and_survives_ctx() {
+    let mut app = app();
+    assert!(!app.compact);
+    app.update(ctrl('e'));
+    assert!(app.compact);
+    set_rows(&mut app, vec![row_with("web-1", "default", |_| {})]);
+    type_str(&mut app, "y");
+    app.update(ctrl('e'));
+    assert!(!app.compact);
+    app.update(ctrl('e'));
+    app.update(switched("prod", Settings::default(), Remembered::default()));
+    assert!(app.compact, "a preference, not a view's state");
+}
+
+#[test]
+fn shift_f_is_fullscreen_in_document_views_and_esc_restores() {
+    let mut app = app();
+    set_rows(&mut app, vec![row_with("web-1", "default", |_| {})]);
+    type_str(&mut app, "y");
+    type_str(&mut app, "F");
+    assert!(app.fullscreen && app.fullscreen_now());
+    // esc restores before it goes back.
+    app.update(key(KeyCode::Esc));
+    assert!(!app.fullscreen);
+    assert!(matches!(top(&app), View::Text(_)));
+    type_str(&mut app, "F");
+    type_str(&mut app, "F");
+    assert!(!app.fullscreen, "F again restores");
+    // Logs and explain too.
+    app.update(key(KeyCode::Esc));
+    type_str(&mut app, "X");
+    type_str(&mut app, "F");
+    assert!(app.fullscreen_now());
+    app.update(key(KeyCode::Esc));
+    app.update(key(KeyCode::Esc));
+    // In a table F stays port-forward, and fullscreen doesn't apply.
+    assert!(matches!(top(&app), View::Table(_)));
+    let effects = type_str(&mut app, "F");
+    assert!(matches!(&effects[..], [Effect::PlanForward(_)]), "{effects:?}");
+    assert!(!app.fullscreen);
+}
+
+#[test]
+fn shift_f_is_fullscreen_in_an_events_table() {
+    let mut app = app();
+    set_rows(&mut app, vec![row_with("web-1", "default", |r| r.key = "uid-1".into())]);
+    type_str(&mut app, "E");
+    assert!(top_table(&app).kind.plural == "events");
+    assert!(titles(&type_str(&mut app, "F")).is_empty());
+    assert!(app.fullscreen_now());
+    app.update(key(KeyCode::Esc));
+    assert!(!app.fullscreen);
+    assert_eq!(top_table(&app).kind.plural, "events");
+}
+
+fn open_test_logs(app: &mut App, previous: bool) -> ViewId {
+    set_rows(app, vec![row_with("web-1", "default", |r| r.containers = vec!["app".into()].into())]);
+    let effects = type_str(app, if previous { "p" } else { "l" });
+    let Effect::Logs { view, .. } = effects[0] else { panic!("{effects:?}") };
+    view
+}
+
+fn top_logs(app: &App) -> &LogView {
+    let View::Logs(l) = top(app) else { panic!("no logs on top") };
+    l
+}
+
+#[test]
+fn k_pauses_following_without_moving_the_view() {
+    let mut app = app();
+    let view = open_test_logs(&mut app, false);
+    app.update(AppEvent::LogLines { view, lines: (0..100).map(|i| format!("l{i}")).collect() });
+    let before = top_logs(&app).height;
+    type_str(&mut app, "k");
+    let l = top_logs(&app);
+    assert!(!l.follow, "paused");
+    assert_eq!(l.top, 100 - before, "the viewport stays on the newest page");
+    assert_eq!(l.new_lines(), 0);
+    app.update(AppEvent::LogLines { view, lines: vec!["l100".into(), "l101".into()] });
+    let l = top_logs(&app);
+    assert_eq!(l.top, 100 - before, "new lines don't move a paused view");
+    assert_eq!(l.new_lines(), 2);
+}
+
+#[test]
+fn new_lines_while_paused_count_only_those_the_filters_show() {
+    let mut app = app();
+    let view = open_test_logs(&mut app, false);
+    app.update(AppEvent::LogLines { view, lines: (0..50).map(|i| format!("l{i}")).collect() });
+    type_str(&mut app, "/keep\n");
+    type_str(&mut app, "k");
+    assert!(!top_logs(&app).follow);
+    app.update(AppEvent::LogLines {
+        view,
+        lines: vec!["keep a".into(), "drop b".into(), "keep c".into(), "ERROR keep d".into()],
+    });
+    app.update(AppEvent::LogResumed { view });
+    assert_eq!(top_logs(&app).new_lines(), 3, "matching lines, not the marker");
+    type_str(&mut app, "!");
+    assert_eq!(top_logs(&app).new_lines(), 1, "the warn+ filter counts too");
+}
+
+#[test]
+fn g_and_f_resume_following_at_the_newest_line() {
+    let mut app = app();
+    let view = open_test_logs(&mut app, false);
+    app.update(AppEvent::LogLines { view, lines: (0..100).map(|i| format!("l{i}")).collect() });
+    type_str(&mut app, "k");
+    app.update(AppEvent::LogLines { view, lines: vec!["l100".into()] });
+    type_str(&mut app, "G");
+    let l = top_logs(&app);
+    assert!(l.follow);
+    assert_eq!(l.new_lines(), 0);
+    type_str(&mut app, "gf");
+    assert!(top_logs(&app).follow, "f resumes too");
+}
+
+#[test]
+fn a_digit_reopens_the_stream_with_a_time_window_and_keeps_the_options() {
+    let mut app = app();
+    let view = open_test_logs(&mut app, false);
+    app.update(AppEvent::LogLines { view, lines: vec!["old".into()] });
+    type_str(&mut app, "tw/x\n!");
+    let effects = type_str(&mut app, "2");
+    assert!(effects.iter().any(|e| matches!(e, Effect::Unwatch(v) if *v == view)), "{effects:?}");
+    let Some(Effect::Logs { view: new, target, opts }) = effects.iter().find(|e| matches!(e, Effect::Logs { .. }))
+    else {
+        panic!("{effects:?}")
+    };
+    assert_eq!(target.container.as_deref(), Some("app"));
+    assert_eq!(opts.since_seconds, Some(300));
+    assert!(opts.follow && !opts.previous && opts.since_time.is_none());
+    let l = top_logs(&app);
+    assert_eq!(l.id, *new, "lines the old stream still had in flight are dropped");
+    assert_ne!(*new, view);
+    assert!(l.timestamps && l.wrap && l.severe);
+    assert_eq!(l.filter.as_ref().unwrap().raw, "x");
+    assert_eq!(l.window, Some(300));
+    assert_eq!(l.lines.len(), 1, "only the marker: {:?}", l.lines);
+    assert!(LogView::is_mark(&l.lines[0]));
+    assert!(l.follow);
+    // Old lines don't land in the new buffer.
+    app.update(AppEvent::LogLines { view, lines: vec!["late".into()] });
+    assert_eq!(top_logs(&app).lines.len(), 1);
+    // 0 goes back to the tail.
+    let effects = type_str(&mut app, "0");
+    let Some(Effect::Logs { opts, .. }) = effects.iter().find(|e| matches!(e, Effect::Logs { .. })) else {
+        panic!("{effects:?}")
+    };
+    assert_eq!(opts.since_seconds, None);
+    assert_eq!(opts.tail_lines, Some(LOG_TAIL));
+    assert_eq!(top_logs(&app).window, None);
+}
+
+#[test]
+fn time_windows_do_not_apply_to_previous_logs() {
+    let mut app = app();
+    open_test_logs(&mut app, true);
+    let effects = type_str(&mut app, "2");
+    assert!(effects.is_empty(), "{effects:?}");
+    let flash = app.flash.as_ref().unwrap();
+    assert_eq!(flash.level, FlashLevel::Warn);
+    assert_eq!(flash.text, "time windows don't apply to previous logs");
+    assert_eq!(top_logs(&app).window, None);
+}
+
+#[test]
+fn bang_shows_warnings_and_errors_and_combines_with_the_filter() {
+    let mut app = app();
+    let view = open_test_logs(&mut app, false);
+    let lines = ["db: error connecting", "web: error 500", "web: ok", "db: warn slow", "db: fine"];
+    app.update(AppEvent::LogLines { view, lines: lines.iter().map(|s| s.to_string()).collect() });
+    type_str(&mut app, "!");
+    let l = top_logs(&app);
+    assert!(l.severe);
+    assert_eq!(l.lines.iter().filter(|x| l.visible(x)).count(), 3);
+    type_str(&mut app, "/db\n");
+    let l = top_logs(&app);
+    let shown: Vec<_> = l.lines.iter().filter(|x| l.visible(x)).collect();
+    assert_eq!(shown, ["db: error connecting", "db: warn slow"]);
+    type_str(&mut app, "!");
+    let l = top_logs(&app);
+    assert_eq!(l.lines.iter().filter(|x| l.visible(x)).count(), 3, "off again: db lines");
+}
+
+#[test]
+fn bang_while_paused_keeps_the_first_line_shown() {
+    let mut app = app();
+    let view = open_test_logs(&mut app, false);
+    let lines = (0..100).map(|i| if i % 3 == 0 { format!("error {i}") } else { format!("info {i}") }).collect();
+    app.update(AppEvent::LogLines { view, lines });
+    type_str(&mut app, "g");
+    for _ in 0..31 {
+        type_str(&mut app, "j");
+    }
+    let first = |app: &App| {
+        let l = top_logs(app);
+        l.lines.iter().filter(|x| l.visible(x)).nth(l.top).cloned().unwrap()
+    };
+    assert_eq!(first(&app), "info 31");
+    type_str(&mut app, "!");
+    assert!(!top_logs(&app).follow);
+    assert_eq!(first(&app), "error 33", "the next line that still shows");
+    type_str(&mut app, "kk");
+    assert_eq!(first(&app), "error 27");
+    type_str(&mut app, "!");
+    assert_eq!(first(&app), "error 27", "the same line, unfiltered");
+}
+
+#[test]
+fn zero_on_the_tail_does_nothing() {
+    let mut app = app();
+    let view = open_test_logs(&mut app, false);
+    app.update(AppEvent::LogLines { view, lines: vec!["kept".into()] });
+    assert!(type_str(&mut app, "0").is_empty());
+    assert_eq!(top_logs(&app).lines.len(), 1);
+    assert_eq!(top_logs(&app).id, view);
+}
+
+#[test]
+fn a_table_refused_after_loading_acts_on_none_of_its_stale_rows() {
+    let mut app = app();
+    set_rows(&mut app, pod_rows(3));
+    space(&mut app);
+    assert_eq!(top_table(&app).model.marked_count(), 1);
+    let id = top_table(&app).id;
+    app.update(AppEvent::WatchHealth {
+        view: id,
+        health: crate::feed::WatchHealth::Forbidden { message: "pods is forbidden".into() },
+    });
+    for ev in [
+        ctrl('d'),
+        ctrl('k'),
+        key(KeyCode::Char('y')),
+        key(KeyCode::Char('d')),
+        key(KeyCode::Char('e')),
+        key(KeyCode::Char('l')),
+        key(KeyCode::Char('s')),
+        key(KeyCode::Char('c')),
+        key(KeyCode::Char('J')),
+        key(KeyCode::Char('E')),
+        key(KeyCode::Char('X')),
+        key(KeyCode::Char('F')),
+        key(KeyCode::Enter),
+        key(KeyCode::Char(' ')),
+    ] {
+        let what = format!("{ev:?}");
+        let effects = app.update(ev);
+        assert!(effects.is_empty(), "{what}: {effects:?}");
+        assert!(app.overlay.is_none(), "{what}: {:?}", app.overlay);
+        assert!(matches!(app.top(), Some(View::Table(t)) if t.id == id), "{what} opened a view");
+    }
+    assert_eq!(top_table(&app).model.marked_count(), 1, "marks don't change on rows out of sight");
+    // Allowed again, the rows act as before.
+    app.update(AppEvent::WatchHealth { view: id, health: crate::feed::WatchHealth::Live });
+    assert!(!app.update(key(KeyCode::Char('y'))).is_empty());
+}
+
+#[test]
+fn a_silent_result_from_another_context_labels_no_other_flash() {
+    let mut app = app();
+    app.flash_info("switched to prod");
+    app.update(AppEvent::Finished { id: 1, context: "staging".into(), result: Ok(String::new()) });
+    let f = app.flash.as_ref().expect("the flash stays");
+    assert_eq!((f.text.as_str(), f.origin.as_deref()), ("switched to prod", None));
+    app.update(AppEvent::Finished { id: 2, context: "staging".into(), result: Ok("restarted web".into()) });
+    assert_eq!(app.flash.as_ref().unwrap().origin.as_deref(), Some("staging"));
+}
+
+#[test]
+fn esc_clearing_the_filter_while_paused_keeps_the_first_line_shown() {
+    let mut app = app();
+    let view = open_test_logs(&mut app, false);
+    let lines = (0..100).map(|i| if i % 3 == 0 { format!("error {i}") } else { format!("info {i}") }).collect();
+    app.update(AppEvent::LogLines { view, lines });
+    type_str(&mut app, "/error\n");
+    type_str(&mut app, "g");
+    for _ in 0..10 {
+        type_str(&mut app, "j");
+    }
+    let first = |app: &App| {
+        let l = top_logs(app);
+        l.lines.iter().filter(|x| l.visible(x)).nth(l.top).cloned().unwrap()
+    };
+    assert_eq!(first(&app), "error 30");
+    app.update(key(KeyCode::Esc));
+    let l = top_logs(&app);
+    assert!(l.filter.is_none() && !l.follow, "cleared, still paused");
+    assert_eq!(first(&app), "error 30", "the same line, unfiltered");
 }

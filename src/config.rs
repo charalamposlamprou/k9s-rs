@@ -10,7 +10,9 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 
 const TOP_KEYS: &[&str] = &["default_namespace", "default_view", "readonly", "skin", "aliases", "context", "guardrail"];
-const CONTEXT_KEYS: &[&str] = &["match", "readonly", "skin", "default_namespace"];
+const CONTEXT_KEYS: &[&str] = &["match", "readonly", "skin", "default_namespace", "badge", "badge_color"];
+/// The longest badge shown; longer text is cut.
+const BADGE_MAX: usize = 12;
 const GUARDRAIL_KEYS: &[&str] = &["contexts", "namespaces", "resources", "actions", "deny", "confirm", "reason"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -40,6 +42,28 @@ impl Skin {
             Skin::Light => "light",
             Skin::HighContrast => "high-contrast",
         }
+    }
+}
+
+/// A context badge's colour.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BadgeColor {
+    #[default]
+    Red,
+    Amber,
+    Green,
+    Blue,
+}
+
+impl BadgeColor {
+    pub fn parse(name: &str) -> Option<BadgeColor> {
+        Some(match name {
+            "red" => BadgeColor::Red,
+            "amber" => BadgeColor::Amber,
+            "green" => BadgeColor::Green,
+            "blue" => BadgeColor::Blue,
+            _ => return None,
+        })
     }
 }
 
@@ -102,6 +126,9 @@ pub struct ContextSection {
     pub readonly: Option<bool>,
     pub skin: Option<Skin>,
     pub default_namespace: Option<String>,
+    /// Shown in the header, uppercased and cut to 12 characters.
+    pub badge: Option<String>,
+    pub badge_color: Option<BadgeColor>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -124,6 +151,8 @@ pub struct Settings {
     pub skin: Skin,
     pub aliases: Vec<(String, String)>,
     pub guardrails: Vec<Guardrail>,
+    /// The context's badge, as shown, and its colour.
+    pub badge: Option<(String, BadgeColor)>,
 }
 
 /// The top level; the `[[context]]` and `[[guardrail]]` sections are
@@ -145,6 +174,8 @@ struct RawContext {
     readonly: Option<bool>,
     skin: Option<String>,
     default_namespace: Option<String>,
+    badge: Option<String>,
+    badge_color: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -165,6 +196,18 @@ struct RawGuardrail {
 fn parse_skin(name: &str, place: &str) -> Result<Skin, String> {
     Skin::parse(name)
         .ok_or_else(|| format!("{place}: unknown skin \"{name}\" (expected auto, dark, light or high-contrast)"))
+}
+
+fn parse_badge_color(name: &str, place: &str) -> Result<BadgeColor, String> {
+    BadgeColor::parse(name)
+        .ok_or_else(|| format!("{place}: unknown badge_color \"{name}\" (expected red, amber, green or blue)"))
+}
+
+/// The badge as the header shows it: trimmed, uppercased, at most
+/// [`BADGE_MAX`] characters; `None` if that leaves nothing.
+fn badge_text(raw: &str) -> Option<String> {
+    let text: String = raw.trim().to_uppercase().chars().take(BADGE_MAX).collect();
+    (!text.is_empty()).then_some(text)
 }
 
 fn unknown_keys(table: &toml::Table, known: &[&str], place: &str, warnings: &mut Vec<String>) {
@@ -242,6 +285,8 @@ pub fn parse(text: &str) -> Result<(Config, Vec<String>), String> {
             readonly: c.readonly,
             skin: c.skin.as_deref().map(|s| parse_skin(s, &place)).transpose()?,
             default_namespace: c.default_namespace,
+            badge: c.badge.as_deref().and_then(badge_text),
+            badge_color: c.badge_color.as_deref().map(|s| parse_badge_color(s, &place)).transpose()?,
         });
     }
     for (i, (place, t)) in guardrails.into_iter().enumerate() {
@@ -305,7 +350,10 @@ impl Config {
 
     /// Precedence per key: `--readonly`, the first matching `[[context]]`
     /// that sets it, the top level, the default. Aliases, the default view
-    /// and guardrails are global.
+    /// and guardrails are global. The badge and its colour are only set
+    /// per context, each by the first matching section that sets it (so
+    /// the colour may come from another section than the badge); with no
+    /// colour set anywhere, the badge is red.
     pub fn settings_for(&self, context: &str, cli_readonly: bool) -> Settings {
         let matching = || self.contexts.iter().filter(|c| glob(&c.pattern, context));
         Settings {
@@ -317,6 +365,9 @@ impl Config {
             skin: matching().find_map(|c| c.skin).or(self.skin).unwrap_or_default(),
             aliases: self.aliases.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
             guardrails: self.guardrails.clone(),
+            badge: matching()
+                .find_map(|c| c.badge.clone())
+                .map(|b| (b, matching().find_map(|c| c.badge_color).unwrap_or_default())),
         }
     }
 }
@@ -558,6 +609,39 @@ readonly = false
         let s = Config::default().settings_for("y", false);
         assert_eq!(s, Settings::default());
         assert_eq!((s.skin, s.readonly, s.default_namespace), (Skin::Auto, false, None));
+    }
+
+    #[test]
+    fn badges_parse_per_context() {
+        let c = ok(r#"
+[[context]]
+match = "*prod*"
+badge = "prod"
+badge_color = "amber"
+[[context]]
+match = "kind-*"
+badge = "  a-very-long-badge-name "
+[[context]]
+match = "*"
+badge_color = "blue"
+"#);
+        assert_eq!(c.contexts[0].badge.as_deref(), Some("PROD"));
+        assert_eq!(c.contexts[0].badge_color, Some(BadgeColor::Amber));
+        assert_eq!(c.settings_for("eu-prod", false).badge, Some(("PROD".into(), BadgeColor::Amber)));
+        // Cut to 12, and a later section's colour applies when the first
+        // badge has none.
+        assert_eq!(c.settings_for("kind-a", false).badge, Some(("A-VERY-LONG-".into(), BadgeColor::Blue)));
+        assert_eq!(c.settings_for("other", false).badge, None, "a colour alone is no badge");
+        let red = ok("[[context]]\nmatch = \"x\"\nbadge = \"dev\"\n");
+        assert_eq!(red.settings_for("x", false).badge, Some(("DEV".into(), BadgeColor::Red)));
+        assert_eq!(ok("[[context]]\nmatch = \"x\"\nbadge = \"  \"\n").settings_for("x", false).badge, None);
+    }
+
+    #[test]
+    fn a_bad_badge_color_names_its_section() {
+        let e = err("[[context]]\nmatch = \"a\"\n[[context]]\nmatch = \"b\"\nbadge = \"x\"\nbadge_color = \"pink\"\n");
+        assert_eq!(e, "context 2: unknown badge_color \"pink\" (expected red, amber, green or blue)");
+        assert!(err("[[context]]\nmatch = \"a\"\nbadge = 3\n").starts_with("context 1: "));
     }
 
     #[test]

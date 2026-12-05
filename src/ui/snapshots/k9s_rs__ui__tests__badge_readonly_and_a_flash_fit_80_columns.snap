@@ -1,0 +1,28 @@
+---
+source: src/ui/tests.rs
+expression: screen
+---
+" k9s-rs  [PRODUCTION-E] READONLY  ctx kind-dev │ k8s v1.35.0 │ ns shop   vX.Y.Z "
+"╭ pods(shop)[3] ───────────────────────────────────────────────────────────────╮"
+"│NAME↑       READY    STATUS       RESTARTS  IP          NODE      AGE         │"
+"▌api-7f9c    1/1      Running             1  10.0.0.1    node-a    3d          │"
+"│db-0        1/1      Running             2  10.0.0.2    node-a    5h2m        │"
+"│web-1       1/1      Running             0  10.0.0.0    node-a    45s         │"
+"│                                                                              │"
+"│                                                                              │"
+"│                                                                              │"
+"│                                                                              │"
+"│                                                                              │"
+"│                                                                              │"
+"│                                                                              │"
+"│                                                                              │"
+"│                                                                              │"
+"│                                                                              │"
+"│                                                                              │"
+"│                                                                              │"
+"│                                                                              │"
+"│                                                                              │"
+"╰──────────────────────────────────────────────────────────────────────────────╯"
+" pods(shop)                     <0> all  <1> shop  <2> default  <3> kube-system "
+" ! blocked by guardrail: never delete in prod, use the change process instead   "
+" <:> command  <?> help  </> filter  <enter> open  <^z> faults  <q> quit         "

@@ -1,0 +1,14 @@
+---
+source: src/ui/tests.rs
+expression: screen
+---
+"╭ pods(shop)[3] ───────────────────────────────────────────────────────────────────────────────────╮"
+"│NAME↑       READY    STATUS       RESTARTS  IP          NODE      AGE                             │"
+"▌api-7f9c    1/1      Running             1  10.0.0.1    node-a    3d                              │"
+"│db-0        1/1      Running             2  10.0.0.2    node-a    5h2m                            │"
+"│web-1       1/1      Running             0  10.0.0.0    node-a    45s                             │"
+"│                                                                                                  │"
+"│                                                                                                  │"
+"╰──────────────────────────────────────────────────────────────────────────────────────────────────╯"
+" pods(shop)                                         <0> all  <1> shop  <2> default  <3> kube-system "
+" ✓ copied web-1                                                                                     "

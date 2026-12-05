@@ -1,0 +1,14 @@
+---
+source: src/ui/tests.rs
+expression: out
+---
+" k9s-rs  ctx kind-dev │ cluster kind-dev │ user kind-dev │ k8s … │ ns shop                   vX.Y.Z "
+"╭ nodes[0] ────────────────────────────────────────────────────────────────────────────────────────╮"
+"│NAME↑   STATUS    ROLES    VERSION    INTERNAL-IP    AGE                                          │"
+"│no nodes                                                                                          │"
+"│                                                                                                  │"
+"│                                                                                                  │"
+"│                                                                                                  │"
+"╰──────────────────────────────────────────────────────────────────────────────────────────────────╯"
+" nodes                                                                                              "
+" <:> command  <?> help  </> filter  <enter> open  <e> edit  <^d> delete  <^z> faults  <q> quit      "

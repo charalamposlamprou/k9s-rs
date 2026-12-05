@@ -5,7 +5,7 @@ expression: screen
 " k9s-rs  pf 2  ctx kind-dev │ cluster kind-dev │ user kind-dev │ k8s … │ ns shop             vX.Y.Z "
 "╭ portforwards[2] ─────────────────────────────────────────────────────────────────────────────────╮"
 "│TARGET↑           LOCAL             REMOTE    CONNECTIONS    STATE                                │"
-"│pod shop/web-1    127.0.0.1:8080    80        2              listening                            │"
+"▌pod shop/web-1    127.0.0.1:8080    80        2              listening                            │"
 "│svc shop/api      127.0.0.1:9090    8080      0              error: connection refused            │"
 "│                                                                                                  │"
 "│                                                                                                  │"

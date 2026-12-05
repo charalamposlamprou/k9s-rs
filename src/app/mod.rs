@@ -10,7 +10,6 @@ pub mod prompt;
 pub mod views;
 
 use std::cell::Cell;
-use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -35,7 +34,7 @@ use crate::model::table::{SortKey, TableModel};
 use crate::state::Remembered;
 use command::{Command, NsArg};
 use keymap::Action;
-use overlay::{Confirm, ForwardChoice, ForwardStart, Input, InputFor, Overlay, Pending, PickFor, Picker};
+use overlay::{Confirm, ForwardChoice, ForwardStart, HelpState, Input, InputFor, Overlay, Pending, PickFor, Picker};
 use prompt::{Prompt, PromptKind};
 pub use views::{ExplainView, LogView, ObjectRef, TableMode, TableView, TextKind, TextView, View, combined_selector};
 
@@ -51,6 +50,20 @@ const MAX_LISTED: usize = 5;
 const MAX_TYPED: usize = 253;
 /// Log lines asked for when a log view opens.
 const LOG_TAIL: i64 = 200;
+
+/// The time windows `1`-`5` pick in logs, in seconds; `0` is the tail.
+const LOG_WINDOWS: [i64; 5] = [60, 5 * 60, 15 * 60, 3600, 6 * 3600];
+
+/// How a log stream is opened: the tail, or everything in a time window.
+fn log_opts(previous: bool, window: Option<i64>) -> LogOpts {
+    LogOpts {
+        follow: !previous,
+        tail_lines: if window.is_some() { None } else { Some(LOG_TAIL) },
+        previous,
+        since_time: None,
+        since_seconds: window,
+    }
+}
 
 /// The answer to one `:ctx` connect: the cluster and its settings, or why
 /// not. `generation` numbers the switch, so an older one finishing late is
@@ -72,8 +85,9 @@ impl std::fmt::Debug for Connected {
 #[derive(Debug)]
 pub enum AppEvent {
     Input(Event),
-    /// Once a second: ages and clocks move on.
-    Tick,
+    /// Once a second: ages and clocks move on, and change highlights
+    /// expire, as of this instant.
+    Tick(Instant),
     ServerVersion(Result<String, String>),
     /// Discovery results: `fresh` is false for the on-disk cache.
     Discovered {
@@ -85,9 +99,13 @@ pub enum AppEvent {
         error: String,
         quiet: bool,
     },
+    /// A table's rows. `relist`: a full (re)list, which marks nothing as
+    /// changed; otherwise live changes, which highlight as of `at`.
     Rows {
         view: ViewId,
         rows: Vec<RowRef>,
+        relist: bool,
+        at: Instant,
     },
     /// A CRD's printer columns, found before its watch started.
     Columns {
@@ -150,6 +168,21 @@ pub enum AppEvent {
     /// A change to the cluster went through (a message for the user) or
     /// didn't.
     Done(Result<String, String>),
+    /// A long action (a drain, a bulk delete, a restart…) is running:
+    /// what it is doing now. The runtime numbers its actions; the first
+    /// `Progress` of an id starts it, and its `Finished` ends it.
+    Progress {
+        id: u64,
+        text: String,
+    },
+    /// A long action ended: as [`AppEvent::Done`], and its progress goes.
+    /// `context` is where it ran: a result from a context since left is
+    /// flashed with that context's name, so it isn't taken for this one's.
+    Finished {
+        id: u64,
+        context: String,
+        result: Result<String, String>,
+    },
     /// Back from a shell or the editor.
     Resumed(Result<String, String>),
     /// The clipboard command failed or stalled: the runtime tries OSC 52.
@@ -206,6 +239,9 @@ pub enum Effect {
     SwitchContext(String),
     /// Switches the palette; the runtime resolves `auto`.
     SetSkin(Skin),
+    /// Sets the terminal's title (the runtime saved the old one at start,
+    /// and restores it on exit).
+    SetTitle(String),
     /// Remembers the context's namespaces for the next run.
     SaveNamespaces {
         context: String,
@@ -213,8 +249,9 @@ pub enum Effect {
         /// The last namespace used; all namespaces is never saved.
         namespace: String,
     },
-    /// Deletes (or, with `force`, kills) every target; one summary comes
-    /// back as [`AppEvent::Done`].
+    /// Deletes (or, with `force`, kills) every target, reporting
+    /// [`AppEvent::Progress`] as it goes; one summary comes back as
+    /// [`AppEvent::Finished`].
     DeleteMany {
         targets: Vec<ObjectRef>,
         force: bool,
@@ -252,8 +289,9 @@ pub enum Effect {
         pods_kind: Box<ResourceKind>,
     },
     /// Cordons the node, then lists its pods again and evicts them,
-    /// retrying the ones a disruption budget refuses; one summary comes
-    /// back as [`AppEvent::Done`].
+    /// retrying the ones a disruption budget refuses, reporting
+    /// [`AppEvent::Progress`]; one summary comes back as
+    /// [`AppEvent::Finished`].
     Drain {
         node: String,
         pods_kind: Box<ResourceKind>,
@@ -303,11 +341,76 @@ pub enum ServerVersion {
     NoContext,
 }
 
+/// How a flash reads: a success or a hint, a refusal (read-only, a
+/// guardrail), or a failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlashLevel {
+    Info,
+    Warn,
+    Error,
+}
+
+impl FlashLevel {
+    /// Shown before the text, so the level never rests on colour alone.
+    pub fn marker(self) -> &'static str {
+        match self {
+            FlashLevel::Info => "✓",
+            FlashLevel::Warn => "!",
+            FlashLevel::Error => "✗",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Flash {
     pub text: String,
-    pub error: bool,
+    pub level: FlashLevel,
+    /// The context it came from, when that isn't the current one.
+    pub origin: Option<String>,
     until: Instant,
+}
+
+impl Flash {
+    pub fn is_error(&self) -> bool {
+        self.level == FlashLevel::Error
+    }
+}
+
+/// A long action that hasn't finished: a drain, a bulk delete, a restart,
+/// or the app itself waiting for discovery.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InFlight {
+    pub id: u64,
+    pub text: String,
+    /// When it started, by the event clock; `None` if it started before
+    /// the clock's first reading, which then stands in.
+    pub started: Option<Instant>,
+}
+
+/// The progress line: spinner frame, the newest action's text, and
+/// " · 14s · +1 more".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProgressLine<'a> {
+    pub frame: char,
+    pub text: &'a str,
+    pub tail: String,
+}
+
+/// The id of the app's own wait for discovery; the runtime numbers its
+/// actions from 1.
+pub const DISCOVERY_WAIT: u64 = 0;
+
+/// A braille spinner, one frame per second of an action's age.
+const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+
+/// "14s", "1m05s", "1h02m".
+fn elapsed_text(d: Duration) -> String {
+    let s = d.as_secs();
+    match s {
+        0..60 => format!("{s}s"),
+        60..3600 => format!("{}m{:02}s", s / 60, s % 60),
+        _ => format!("{}h{:02}m", s / 3600, s / 60 % 60),
+    }
 }
 
 /// What the command line asked to open first.
@@ -338,8 +441,13 @@ pub struct App {
     pub flash: Option<Flash>,
     /// Rows `?` is scrolled by; the view clamps it to what the screen allows.
     pub help_scroll: Cell<u16>,
+    /// The search and pending section jump of `?`.
+    pub help: HelpState,
     /// The running port-forwards, as the runtime last reported them.
     pub forwards: Vec<ForwardInfo>,
+    /// Long actions still running, oldest first; the progress line shows
+    /// the newest.
+    pub in_flight: Vec<InFlight>,
     /// The local-port input of the forward just asked for, and the port
     /// typed: reopened, with the error, if the bind fails.
     pending_forward: Option<(Input, u16)>,
@@ -351,6 +459,10 @@ pub struct App {
     pub history_prev: Option<usize>,
     /// Unix seconds, refreshed every tick; ages are drawn against it.
     pub now: i64,
+    /// The latest instant a tick or row update brought; change highlights
+    /// are drawn against it. None until the first one: the App never reads
+    /// the clock itself.
+    pub clock: Option<Instant>,
     /// Rows the table showed in the last frame, for page up/down.
     pub page: usize,
     /// Namespaces for 1-9, in the order they were first used.
@@ -366,6 +478,13 @@ pub struct App {
     last_namespace: String,
     /// What was last saved (or loaded) of the favorites and last namespace.
     saved: (Vec<String>, String),
+    /// `ctrl-e`: no header and no hint bar, in every view.
+    pub compact: bool,
+    /// `F` in a document view: the view alone (see [`App::fullscreen_now`]).
+    pub fullscreen: bool,
+    /// The namespace the terminal title last named: a change sends a new
+    /// title. (A context switch starts over, and sends one from `start`.)
+    titled_ns: Option<String>,
     next_view: ViewId,
     quit: bool,
     dirty: bool,
@@ -386,12 +505,15 @@ impl App {
             overlay: None,
             flash: None,
             help_scroll: Cell::new(0),
+            help: HelpState::default(),
             forwards: Vec::new(),
+            in_flight: Vec::new(),
             pending_forward: None,
             history: Vec::new(),
             history_pos: 0,
             history_prev: None,
             now: age::now(),
+            clock: None,
             page: 20,
             favorites: Vec::new(),
             start_view: StartView::default(),
@@ -399,6 +521,9 @@ impl App {
             first_context: false,
             last_namespace: namespace.clone(),
             saved: (Vec::new(), String::new()),
+            compact: false,
+            fullscreen: false,
+            titled_ns: Some(namespace.clone()),
             next_view: 1,
             quit: false,
             dirty: true,
@@ -448,7 +573,7 @@ impl App {
     pub fn flash_config_warnings(&mut self, warnings: &[String]) {
         let Some(first) = warnings.first() else { return };
         let more = warnings.len() - 1;
-        self.flash_error(if more == 0 { first.clone() } else { format!("{first} (+{more} more in the log)") });
+        self.flash_warn(if more == 0 { first.clone() } else { format!("{first} (+{more} more in the log)") });
     }
 
     /// Asks for the favorites and last namespace to be saved if they changed.
@@ -477,8 +602,9 @@ impl App {
         app.first_context = true;
         app.contexts = contexts;
         app.open_contexts();
+        // Why there's no context yet: something to fix, not a success.
         if let Some(reason) = reason {
-            app.flash_info(reason);
+            app.flash_warn(reason);
         }
         app
     }
@@ -497,7 +623,7 @@ impl App {
     pub fn start(&mut self) -> Vec<Effect> {
         // The picker is already showing; nothing can reach a cluster yet.
         if self.server_version == ServerVersion::NoContext {
-            return Vec::new();
+            return vec![Effect::SetTitle(self.title_text())];
         }
         let mut effects = vec![Effect::FetchServerVersion, Effect::Discover];
         let name = (self.start_view.resource.clone())
@@ -514,11 +640,60 @@ impl App {
         } else if self.registry.lookup(&name).is_some() {
             effects.extend(self.open_start(&name));
         } else {
-            // A CRD's name: discovery may know it.
-            self.flash_info(waiting_text(&name));
+            // A CRD's name: discovery may know it. Pending, so a spinner.
+            self.start_action(DISCOVERY_WAIT, waiting_text(&name));
             self.pending_start = Some(name);
         }
+        // Last, with the namespace the start view settled on.
+        self.titled_ns.clone_from(&self.namespace);
+        effects.push(Effect::SetTitle(self.title_text()));
         effects
+    }
+
+    /// "k9s-rs: ctx/ns", "k9s-rs: ctx/all"; just "k9s-rs" before a context
+    /// is picked.
+    fn title_text(&self) -> String {
+        if self.server_version == ServerVersion::NoContext {
+            return "k9s-rs".into();
+        }
+        format!("k9s-rs: {}/{}", self.info.context, self.namespace.as_deref().unwrap_or("all"))
+    }
+
+    /// What kind of view is on top, as a small key that compares without
+    /// allocating: the view's type, a table's mode, a hash of its kind.
+    fn view_kind(&self) -> Option<(u8, u8, u64)> {
+        use std::hash::{Hash, Hasher};
+        self.top().map(|v| match v {
+            View::Table(t) => {
+                let mode = match t.mode {
+                    TableMode::Resource => 0,
+                    TableMode::Containers { .. } => 1,
+                    TableMode::Contexts => 2,
+                    TableMode::Forwards => 3,
+                };
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                t.kind.plural.hash(&mut h);
+                (0, mode, h.finish())
+            }
+            View::Text(_) => (1, 0, 0),
+            View::Logs(_) => (2, 0, 0),
+            View::Explain(_) => (3, 0, 0),
+        })
+    }
+
+    /// Whether the view on top is a document (YAML, describe, logs,
+    /// explain, events), where `F` is fullscreen.
+    pub fn document_on_top(&self) -> bool {
+        match self.top() {
+            Some(View::Text(_) | View::Logs(_) | View::Explain(_)) => true,
+            Some(View::Table(t)) => t.mode == TableMode::Resource && t.kind.plural == "events",
+            None => false,
+        }
+    }
+
+    /// Fullscreen applies: it is on and the view on top is a document.
+    pub fn fullscreen_now(&self) -> bool {
+        self.fullscreen && self.document_on_top()
     }
 
     fn open_start(&mut self, name: &str) -> Vec<Effect> {
@@ -537,9 +712,7 @@ impl App {
     /// Opens a start view discovery was holding back, unless the user has
     /// already opened something meanwhile.
     fn open_pending_start(&mut self, name: &str) -> Vec<Effect> {
-        if self.flash.as_ref().is_some_and(|f| f.text.starts_with(WAITING)) {
-            self.flash = None;
-        }
+        self.finish_action(DISCOVERY_WAIT);
         if self.views.is_empty() { self.open_start(name) } else { Vec::new() }
     }
 
@@ -557,8 +730,17 @@ impl App {
     }
 
     pub fn update(&mut self, event: AppEvent) -> Vec<Effect> {
+        let before = self.view_kind();
         let mut effects = self.handle(event);
+        // Fullscreen holds only while you stay in that kind of view.
+        if self.view_kind() != before {
+            self.fullscreen = false;
+        }
         effects.extend(self.save_namespaces());
+        if self.titled_ns != self.namespace {
+            self.titled_ns.clone_from(&self.namespace);
+            effects.push(Effect::SetTitle(self.title_text()));
+        }
         effects
     }
 
@@ -580,8 +762,14 @@ impl App {
             }
             AppEvent::Input(Event::Resize(..)) => self.dirty = true,
             AppEvent::Input(_) => {}
-            AppEvent::Tick => {
+            AppEvent::Tick(at) => {
                 self.now = age::now();
+                let clock = self.advance_clock(at);
+                for v in &mut self.views {
+                    if let View::Table(t) = v {
+                        t.model.prune(clock);
+                    }
+                }
                 if self.flash.as_ref().is_some_and(|f| f.until <= Instant::now()) {
                     self.flash = None;
                 }
@@ -629,9 +817,14 @@ impl App {
                 self.dirty = true;
                 return effects;
             }
-            AppEvent::Rows { view, rows } => {
+            AppEvent::Rows { view, rows, relist, at } => {
                 if let Some(t) = self.table_by_id(view) {
-                    t.model.set_rows(rows);
+                    if relist {
+                        t.model.set_rows(rows);
+                    } else {
+                        t.model.apply_rows(rows, at);
+                    }
+                    self.advance_clock(at);
                     self.dirty = true;
                 }
             }
@@ -770,6 +963,28 @@ impl App {
                     Err(e) => self.flash_error(e),
                 }
             }
+            AppEvent::Progress { id, text } => self.start_action(id, text),
+            AppEvent::Finished { id, context, result } => {
+                self.finish_action(id);
+                let flashed = match result {
+                    Ok(msg) if !msg.is_empty() => {
+                        self.flash_info(msg);
+                        true
+                    }
+                    Ok(_) => false,
+                    Err(e) => {
+                        self.flash_error(e);
+                        true
+                    }
+                };
+                // Only on its own flash, never on one already showing.
+                if flashed
+                    && context != self.info.context
+                    && let Some(f) = &mut self.flash
+                {
+                    f.origin = Some(context);
+                }
+            }
             AppEvent::Done(res) | AppEvent::Resumed(res) => match res {
                 Ok(msg) if !msg.is_empty() => self.flash_info(msg),
                 Ok(_) => self.dirty = true,
@@ -788,20 +1003,83 @@ impl App {
         std::mem::take(&mut self.dirty)
     }
 
-    pub fn flash_info(&mut self, text: impl Into<String>) {
-        self.flash = Some(Flash { text: text.into(), error: false, until: Instant::now() + FLASH_FOR });
+    fn flash_at(&mut self, level: FlashLevel, text: impl Into<String>) {
+        self.flash = Some(Flash { text: text.into(), level, origin: None, until: Instant::now() + FLASH_FOR });
         self.dirty = true;
     }
 
+    pub fn flash_info(&mut self, text: impl Into<String>) {
+        self.flash_at(FlashLevel::Info, text);
+    }
+
+    /// A refusal rather than a failure: read-only mode, a guardrail.
+    pub fn flash_warn(&mut self, text: impl Into<String>) {
+        self.flash_at(FlashLevel::Warn, text);
+    }
+
     pub fn flash_error(&mut self, text: impl Into<String>) {
-        self.flash = Some(Flash { text: text.into(), error: true, until: Instant::now() + FLASH_FOR });
-        self.dirty = true;
+        self.flash_at(FlashLevel::Error, text);
     }
 
     fn next_id(&mut self) -> ViewId {
         let id = self.next_view;
         self.next_view += 1;
         id
+    }
+
+    /// Moves the clock on to `at` (never back) and returns it.
+    fn advance_clock(&mut self, at: Instant) -> Instant {
+        let clock = self.clock.map_or(at, |c| c.max(at));
+        self.clock = Some(clock);
+        // What started before the first reading starts now.
+        for a in &mut self.in_flight {
+            a.started.get_or_insert(clock);
+        }
+        for v in &mut self.views {
+            if let View::Table(t) = v {
+                t.opened.get_or_insert(clock);
+            }
+        }
+        clock
+    }
+
+    /// A long action started, or says what it's doing now.
+    fn start_action(&mut self, id: u64, text: String) {
+        match self.in_flight.iter_mut().find(|a| a.id == id) {
+            Some(a) => a.text = text,
+            None => self.in_flight.push(InFlight { id, text, started: self.clock }),
+        }
+        self.dirty = true;
+    }
+
+    fn finish_action(&mut self, id: u64) {
+        let before = self.in_flight.len();
+        self.in_flight.retain(|a| a.id != id);
+        self.dirty |= self.in_flight.len() != before;
+    }
+
+    /// "⠹ draining node-a · evicted 7/11 · 14s", the newest action with
+    /// how many more run; `None` while nothing does. The spinner turns
+    /// with the action's own age, so only the clock moves it.
+    pub fn progress_line(&self) -> Option<String> {
+        let p = self.progress()?;
+        Some(format!("{} {}{}", p.frame, p.text, p.tail))
+    }
+
+    /// The progress line in parts, so a narrow screen can cut the text
+    /// and keep the time and count.
+    pub fn progress(&self) -> Option<ProgressLine<'_>> {
+        let newest = self.in_flight.last()?;
+        let elapsed = match (self.clock, newest.started) {
+            (Some(now), Some(started)) => now.saturating_duration_since(started),
+            _ => Duration::ZERO,
+        };
+        let frame = SPINNER[(elapsed.as_secs() % SPINNER.len() as u64) as usize];
+        let mut tail = format!(" · {}", elapsed_text(elapsed));
+        if self.in_flight.len() > 1 {
+            tail.push_str(&format!(" · +{} more", self.in_flight.len() - 1));
+        }
+        Some(ProgressLine { frame, text: &newest.text, tail })
     }
 
     fn table_by_id(&mut self, id: ViewId) -> Option<&mut TableView> {
@@ -829,10 +1107,16 @@ impl App {
         };
         let Some(action) = action else { return Vec::new() };
         match action {
+            Action::Back if self.fullscreen_now() => self.fullscreen = false,
+            Action::Compact => self.compact = !self.compact,
+            Action::Fullscreen => self.fullscreen = !self.fullscreen_now(),
+            // F is port-forward in tables, except an events table, a document.
+            Action::PortForward if self.document_on_top() => self.fullscreen = !self.fullscreen_now(),
             Action::Quit => self.quit = true,
             Action::Command => self.prompt = Some(Prompt::new(&self.registry)),
             Action::Help => {
                 self.help_scroll.set(0);
+                self.help = HelpState::default();
                 self.overlay = Some(Overlay::Help);
             }
             _ => {
@@ -869,6 +1153,7 @@ impl App {
         }
         let page = self.page.max(1) as isize;
         let resource_table = self.top_table().is_none_or(|t| t.mode == TableMode::Resource);
+        let refused = self.top_table().is_some_and(|t| matches!(t.health, WatchHealth::Forbidden { .. }));
         let model = self.top_table().map(|t| &mut t.model);
         match action {
             Action::Back => {
@@ -888,6 +1173,18 @@ impl App {
             Action::PageDown => model.into_iter().for_each(|m| m.move_by(page)),
             Action::Top => model.into_iter().for_each(|m| m.move_to(0)),
             Action::Bottom => model.into_iter().for_each(TableModel::move_to_end),
+            // The table clamps the offset as it draws.
+            Action::ColumnsRight | Action::ColumnsLeft | Action::ColumnsEnd | Action::ColumnsStart => {
+                if let Some(t) = self.top_table() {
+                    t.col_offset = match action {
+                        Action::ColumnsRight if t.hidden_cols.1 => t.col_offset + 1,
+                        Action::ColumnsLeft => t.col_offset.saturating_sub(1),
+                        Action::ColumnsEnd => usize::MAX,
+                        Action::ColumnsStart => 0,
+                        _ => t.col_offset,
+                    };
+                }
+            }
             Action::Filter => {
                 let current = model.and_then(|m| m.filter()).map(|f| f.raw.clone()).unwrap_or_default();
                 self.prompt = Some(Prompt::filter(&current));
@@ -934,6 +1231,8 @@ impl App {
             Action::PortForward => return self.plan_forward(),
             // Marks are for resource lists, not contexts or containers.
             Action::Mark | Action::MarkRange | Action::ClearMarks if !resource_table => {}
+            // A refused table's rows are out of sight.
+            Action::Mark | Action::MarkRange if refused => {}
             Action::Mark => model.into_iter().for_each(TableModel::toggle_mark),
             Action::MarkRange => model.into_iter().for_each(TableModel::mark_range),
             Action::ClearMarks => model.into_iter().for_each(TableModel::clear_marks),
@@ -957,7 +1256,7 @@ impl App {
     /// confirmation.
     fn write_action(&mut self, action: Action) -> Vec<Effect> {
         if self.readonly {
-            self.flash_error("read-only mode: changes are disabled");
+            self.flash_warn("read-only mode: changes are disabled");
             return Vec::new();
         }
         let Some((t, row)) = self.selected() else { return Vec::new() };
@@ -1150,7 +1449,7 @@ impl App {
                 Verdict::Allow => {}
                 Verdict::TypeName => typed = true,
                 Verdict::Deny(reason) => {
-                    self.flash_error(format!("blocked by guardrail: {reason}"));
+                    self.flash_warn(format!("blocked by guardrail: {reason}"));
                     return None;
                 }
             }
@@ -1275,7 +1574,7 @@ impl App {
             }
             Action::Edit => {
                 if self.readonly {
-                    self.flash_error("read-only mode: changes are disabled");
+                    self.flash_warn("read-only mode: changes are disabled");
                     return Vec::new();
                 }
                 let target = t.target.clone();
@@ -1316,16 +1615,33 @@ impl App {
         let page = l.height.max(1) as isize;
         let visible = l.lines.iter().filter(|x| l.visible(x)).count();
         let last_top = visible.saturating_sub(l.height.max(1));
+        // Where the view is: while following, the last frame put its top
+        // line in `top` (with wrapping, below `last_top`).
+        let pause_here = |l: &mut LogView| {
+            if l.follow {
+                l.top = l.top.max(last_top).min(visible.saturating_sub(1));
+                l.pause();
+            }
+        };
         let scroll = |l: &mut LogView, delta: isize| {
+            if l.follow && delta < 0 {
+                pause_here(l);
+                // The first step up only pauses, so nothing jumps.
+                if delta == -1 {
+                    return;
+                }
+            }
             let from = if l.follow { last_top } else { l.top };
-            l.top = (from as isize + delta).clamp(0, last_top as isize) as usize;
+            l.top = (from as isize + delta).clamp(0, last_top.max(from) as isize) as usize;
             // Scrolling to the end resumes following, as a terminal does.
-            l.follow = delta > 0 && l.top == last_top;
+            if delta > 0 && l.top >= last_top {
+                l.resume();
+            }
         };
         match action {
             Action::Back => {
                 if l.filter.is_some() {
-                    l.filter = None;
+                    l.clear_filter();
                 } else {
                     return self.back();
                 }
@@ -1335,18 +1651,38 @@ impl App {
             Action::PageUp => scroll(l, -page),
             Action::PageDown => scroll(l, page),
             Action::Top => {
-                l.follow = false;
+                l.pause();
                 l.top = 0;
             }
-            Action::Bottom => l.follow = true,
+            Action::Bottom => l.resume(),
             Action::Follow => {
-                l.follow = !l.follow;
-                if !l.follow {
-                    l.top = last_top;
+                if l.follow {
+                    pause_here(l);
+                } else {
+                    l.resume();
                 }
             }
             Action::Timestamps => l.timestamps = !l.timestamps,
             Action::Wrap => l.wrap = !l.wrap,
+            // A paused view stays paused: `+N new` recounts with it.
+            Action::Severity => l.toggle_severe(),
+            Action::Since(n) => {
+                if l.previous {
+                    self.flash_warn("time windows don't apply to previous logs".to_owned());
+                    return Vec::new();
+                }
+                let window = n.checked_sub(1).and_then(|i| LOG_WINDOWS.get(i as usize)).copied();
+                // Already on the tail: keep the scrollback.
+                if window.is_none() && l.window.is_none() {
+                    return Vec::new();
+                }
+                let old = l.id;
+                let target = l.target.clone();
+                let id = self.next_id();
+                let Some(View::Logs(l)) = self.views.last_mut() else { return Vec::new() };
+                l.reopen(id, window);
+                return vec![Effect::Unwatch(old), Effect::Logs { view: id, target, opts: log_opts(false, window) }];
+            }
             Action::Filter => {
                 let current = l.filter.as_ref().map(|f| f.raw.clone()).unwrap_or_default();
                 self.prompt = Some(Prompt::filter(&current));
@@ -1356,20 +1692,55 @@ impl App {
         Vec::new()
     }
 
+    fn help_key(&mut self, key: KeyEvent) {
+        let reset = |app: &mut Self| app.help_scroll.set(0);
+        if self.help.typing {
+            match key.code {
+                KeyCode::Esc => {
+                    self.help.query.clear();
+                    self.help.typing = false;
+                    reset(self);
+                }
+                KeyCode::Enter => self.help.typing = false,
+                KeyCode::Backspace => {
+                    self.help.query.pop();
+                    reset(self);
+                }
+                KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    if self.help.query.chars().count() < MAX_TYPED {
+                        self.help.query.push(ch);
+                    }
+                    reset(self);
+                }
+                _ => {}
+            }
+            return;
+        }
+        let scroll = self.help_scroll.get();
+        match key.code {
+            KeyCode::Esc if !self.help.query.is_empty() => {
+                self.help.query.clear();
+                reset(self);
+            }
+            KeyCode::Esc | KeyCode::Char('?' | 'q') | KeyCode::Enter => self.overlay = None,
+            KeyCode::Char('/') => self.help.typing = true,
+            KeyCode::Char(']') => self.help.jump.set(self.help.jump.get().saturating_add(1)),
+            KeyCode::Char('[') => self.help.jump.set(self.help.jump.get().saturating_sub(1)),
+            KeyCode::Char('j') | KeyCode::Down => self.help_scroll.set(scroll.saturating_add(1)),
+            KeyCode::Char('k') | KeyCode::Up => self.help_scroll.set(scroll.saturating_sub(1)),
+            KeyCode::PageDown => self.help_scroll.set(scroll.saturating_add(10)),
+            KeyCode::PageUp => self.help_scroll.set(scroll.saturating_sub(10)),
+            KeyCode::Char('g') => reset(self),
+            // Clamped to the end at draw time.
+            KeyCode::Char('G') => self.help_scroll.set(u16::MAX),
+            _ => {}
+        }
+    }
+
     fn overlay_key(&mut self, key: KeyEvent) -> Vec<Effect> {
         let Some(overlay) = self.overlay.as_mut() else { return Vec::new() };
         match overlay {
-            Overlay::Help => {
-                if matches!(key.code, KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q') | KeyCode::Enter) {
-                    self.overlay = None;
-                }
-                let scroll = self.help_scroll.get();
-                match key.code {
-                    KeyCode::Char('j') | KeyCode::Down => self.help_scroll.set(scroll.saturating_add(1)),
-                    KeyCode::Char('k') | KeyCode::Up => self.help_scroll.set(scroll.saturating_sub(1)),
-                    _ => {}
-                }
-            }
+            Overlay::Help => self.help_key(key),
             Overlay::Confirm(c) => match key.code {
                 KeyCode::Esc => self.overlay = None,
                 KeyCode::Tab | KeyCode::BackTab | KeyCode::Left | KeyCode::Right => c.focus_yes = !c.focus_yes,
@@ -1635,6 +2006,9 @@ impl App {
             parent: None,
             model,
             health: WatchHealth::Live,
+            opened: self.clock,
+            col_offset: 0,
+            hidden_cols: (false, false),
         }));
         Vec::new()
     }
@@ -1772,7 +2146,7 @@ impl App {
             Some(View::Logs(l)) => {
                 l.filter = Filter::new(raw);
                 l.top = 0;
-                l.follow = true;
+                l.resume();
             }
             Some(View::Explain(_)) | None => {}
         }
@@ -1977,6 +2351,9 @@ impl App {
             parent,
             model: TableModel::new(columns),
             health: WatchHealth::Live,
+            opened: self.clock,
+            col_offset: 0,
+            hidden_cols: (false, false),
         }));
         effect
     }
@@ -2012,8 +2389,12 @@ impl App {
         self.rewatch_top(ns, label)
     }
 
+    /// The row under the cursor. None on a table the server refused: its
+    /// rows (from before the refusal) are out of sight, so nothing acts on
+    /// them.
     fn selected(&self) -> Option<(&TableView, RowRef)> {
         match self.views.last() {
+            Some(View::Table(t)) if matches!(t.health, WatchHealth::Forbidden { .. }) => None,
             Some(View::Table(t)) => t.model.selected().map(|r| (t, r.clone())),
             _ => None,
         }
@@ -2181,21 +2562,8 @@ impl App {
 
     fn open_logs(&mut self, target: LogTarget, previous: bool) -> Vec<Effect> {
         let id = self.next_id();
-        self.views.push(View::Logs(LogView {
-            id,
-            target: target.clone(),
-            previous,
-            lines: VecDeque::new(),
-            follow: true,
-            timestamps: false,
-            wrap: false,
-            filter: None,
-            top: 0,
-            height: 20,
-            ended: None,
-        }));
-        let opts = LogOpts { follow: !previous, tail_lines: Some(LOG_TAIL), previous, since_time: None };
-        vec![Effect::Logs { view: id, target, opts }]
+        self.views.push(View::Logs(LogView::new(id, target.clone(), previous)));
+        vec![Effect::Logs { view: id, target, opts: log_opts(previous, None) }]
     }
 
     fn open_contexts(&mut self) -> Vec<Effect> {
@@ -2244,6 +2612,9 @@ impl App {
             parent: None,
             model,
             health: WatchHealth::Live,
+            opened: self.clock,
+            col_offset: 0,
+            hidden_cols: (false, false),
         }));
         Vec::new()
     }
@@ -2288,8 +2659,10 @@ impl App {
         // Only the first context picked from a picker start gets the
         // command line's view; later switches open the default view.
         let start_view = if self.first_context { std::mem::take(&mut self.start_view) } else { StartView::default() };
+        let compact = self.compact;
         *self = App::connected(info, settings, remembered, start_view);
         self.next_view = next_view;
+        self.compact = compact;
         self.contexts = contexts;
         self.flash_info(format!("switched to {}", self.info.context));
         effects.extend(self.start());

@@ -1,0 +1,14 @@
+---
+source: src/ui/tests.rs
+expression: out
+---
+" k9s-rs  ctx kind-dev │ cluster kind-dev │ user kind-dev │ k8s … │ ns shop                   vX.Y.Z "
+"╭ pods(shop)[1] ───────────────────────────────────────────────────────────────────────────────────╮"
+"│NAME↑    READY    STATUS       RESTARTS  IP          NODE      AGE                                │"
+"▌web-1    1/1      Running             0  10.0.0.0    node-a    45s                                │"
+"│                                                                                                  │"
+"╰──────────────────────────────────────────────────────────────────────────────────────────────────╯"
+" pods(shop)                                         <0> all  <1> shop  <2> default  <3> kube-system "
+" ⠼ draining node-a · evicted 7/11 · 2 refused (429), retrying · 14s · +1 more                       "
+" ✓ copied web-1                                                                                     "
+" <:> command  <?> help  </> filter  <enter> open  <l> logs  <e> edit  <^z> faults  <q> quit         "

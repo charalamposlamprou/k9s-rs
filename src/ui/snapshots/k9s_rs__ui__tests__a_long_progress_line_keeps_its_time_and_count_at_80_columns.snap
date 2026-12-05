@@ -1,0 +1,16 @@
+---
+source: src/ui/tests.rs
+expression: out
+---
+" k9s-rs  ctx kind-dev │ cluster kind-dev │ k8s … │ ns shop               vX.Y.Z "
+"╭ pods(shop)[…] ───────────────────────────────────────────────────────────────╮"
+"│NAME↑   READY    STATUS      RESTARTS  IP    NODE    AGE                      │"
+"│                                                                              │"
+"│                                                                              │"
+"│                               loading pods… 0s                               │"
+"│                                                                              │"
+"│                                                                              │"
+"╰──────────────────────────────────────────────────────────────────────────────╯"
+" pods(shop)                     <0> all  <1> shop  <2> default  <3> kube-system "
+" ⠋ draining ip-10-0-123-45.eu-west-1.compute.internal · evicted … · 0s · +1 more"
+" <:> command  <?> help  </> filter  <enter> open  <^z> faults  <q> quit         "

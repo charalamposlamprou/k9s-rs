@@ -8,6 +8,10 @@ pub enum Action {
     Quit,
     Command,
     Help,
+    /// `ctrl-e`: hide the header and the hint bar.
+    Compact,
+    /// `F` in a document view: the view alone.
+    Fullscreen,
     Back,
     Up,
     Down,
@@ -17,6 +21,11 @@ pub enum Action {
     Bottom,
     Filter,
     // Tables
+    /// Scroll the columns by one, or to the end / the start.
+    ColumnsRight,
+    ColumnsLeft,
+    ColumnsEnd,
+    ColumnsStart,
     SortName,
     SortAge,
     SortStatus,
@@ -69,6 +78,10 @@ pub enum Action {
     Reveal,
     Follow,
     Timestamps,
+    /// Logs: `!`, only warnings and errors.
+    Severity,
+    /// Logs: 0 is the tail, 1-5 a time window.
+    Since(u8),
     // Explain
     Events,
     Refresh,
@@ -106,6 +119,7 @@ fn common(key: KeyEvent) -> Option<Action> {
         KeyCode::Char('b') if ctrl => Action::PageUp,
         KeyCode::PageDown => Action::PageDown,
         KeyCode::Char('f') if ctrl => Action::PageDown,
+        KeyCode::Char('e') if ctrl => Action::Compact,
         KeyCode::Home => Action::Top,
         KeyCode::Char('g') if plain(&key) => Action::Top,
         KeyCode::End => Action::Bottom,
@@ -139,6 +153,13 @@ pub fn table(key: KeyEvent) -> Option<Action> {
     }
     if key.modifiers == KeyModifiers::CONTROL && key.code == KeyCode::Char('z') {
         return Some(Action::Faults);
+    }
+    match (key.code, key.modifiers) {
+        (KeyCode::Right, KeyModifiers::NONE) => return Some(Action::ColumnsRight),
+        (KeyCode::Left, KeyModifiers::NONE) => return Some(Action::ColumnsLeft),
+        (KeyCode::Right, KeyModifiers::SHIFT) => return Some(Action::ColumnsEnd),
+        (KeyCode::Left, KeyModifiers::SHIFT) => return Some(Action::ColumnsStart),
+        _ => {}
     }
     if !plain(&key) {
         return None;
@@ -187,6 +208,7 @@ pub fn text(key: KeyEvent) -> Option<Action> {
         KeyCode::Char('w') => Action::Wrap,
         KeyCode::Char('x') => Action::Reveal,
         KeyCode::Char('e') => Action::Edit,
+        KeyCode::Char('F') => Action::Fullscreen,
         _ => return None,
     };
     Some(action)
@@ -204,6 +226,9 @@ pub fn logs(key: KeyEvent) -> Option<Action> {
         KeyCode::Char('f') => Action::Follow,
         KeyCode::Char('t') => Action::Timestamps,
         KeyCode::Char('w') => Action::Wrap,
+        KeyCode::Char('F') => Action::Fullscreen,
+        KeyCode::Char('!') => Action::Severity,
+        KeyCode::Char(c @ '0'..='5') => Action::Since(c as u8 - b'0'),
         _ => return None,
     };
     Some(action)
@@ -223,6 +248,7 @@ pub fn explain(key: KeyEvent) -> Option<Action> {
         KeyCode::Char('E') => Action::Events,
         KeyCode::Char('r') => Action::Refresh,
         KeyCode::Char('w') => Action::Wrap,
+        KeyCode::Char('F') => Action::Fullscreen,
         _ => return None,
     };
     Some(action)
@@ -268,6 +294,19 @@ mod tests {
     }
 
     #[test]
+    fn arrows_scroll_table_columns_and_shift_jumps() {
+        let shifted = |code| KeyEvent::new(code, KeyModifiers::SHIFT);
+        assert_eq!(table(k(KeyCode::Right)), Some(Action::ColumnsRight));
+        assert_eq!(table(k(KeyCode::Left)), Some(Action::ColumnsLeft));
+        assert_eq!(table(shifted(KeyCode::Right)), Some(Action::ColumnsEnd));
+        assert_eq!(table(shifted(KeyCode::Left)), Some(Action::ColumnsStart));
+        // H and L are not column keys, and l is still logs.
+        assert_eq!(table(shift('L')), None);
+        assert_eq!(table(c('l')), Some(Action::Logs));
+        assert_eq!(text(k(KeyCode::Right)), None);
+    }
+
+    #[test]
     fn navigation_everywhere() {
         for map in [table, text, logs] {
             assert_eq!(map(c('j')), Some(Action::Down));
@@ -296,7 +335,9 @@ mod tests {
         assert_eq!(table(c('p')), Some(Action::PreviousLogs));
         assert_eq!(table(shift('J')), Some(Action::JumpToOwner));
         assert_eq!(table(shift('F')), Some(Action::PortForward));
-        assert_eq!(logs(shift('F')), None);
+        assert_eq!(logs(shift('F')), Some(Action::Fullscreen));
+        assert_eq!(text(shift('F')), Some(Action::Fullscreen));
+        assert_eq!(explain(shift('F')), Some(Action::Fullscreen));
         assert_eq!(text(shift('J')), None);
         assert_eq!(text(c('c')), None);
         assert_eq!(table(ctrl('d')), Some(Action::Delete));
@@ -313,6 +354,14 @@ mod tests {
         assert_eq!(table(c('s')), Some(Action::ShellOrScale));
         assert_eq!(table(c('r')), Some(Action::Restart));
         assert_eq!(logs(ctrl('d')), None, "no delete from logs");
+    }
+
+    #[test]
+    fn ctrl_e_is_compact_everywhere() {
+        for map in [table, text, logs, explain] {
+            assert_eq!(map(ctrl('e')), Some(Action::Compact));
+        }
+        assert_eq!(table(c('e')), Some(Action::Edit), "plain e still edits");
     }
 
     #[test]
@@ -351,5 +400,17 @@ mod tests {
         assert_eq!(logs(c('w')), Some(Action::Wrap));
         assert_eq!(logs(c('x')), None);
         assert_eq!(text(c('f')), None);
+    }
+
+    #[test]
+    fn log_windows_and_severity() {
+        assert_eq!(logs(c('0')), Some(Action::Since(0)));
+        assert_eq!(logs(c('5')), Some(Action::Since(5)));
+        assert_eq!(logs(c('6')), None, "only 0-5 are windows");
+        assert_eq!(logs(c('!')), Some(Action::Severity));
+        assert_eq!(logs(shift('!')), Some(Action::Severity), "shift is how ! is typed");
+        assert_eq!(table(c('2')), Some(Action::Namespace(2)), "digits in tables stay namespaces");
+        assert_eq!(text(c('2')), None);
+        assert_eq!(text(c('!')), None);
     }
 }

@@ -1,0 +1,18 @@
+---
+source: src/ui/tests.rs
+expression: screen
+---
+" k9s-rs  ctx kind-dev │ cluster kind-dev │ user kind-dev │ k8s … │ ns shop                   vX.Y.Z "
+"╭ logs shop/web-1 warn+ follow timestamps wrap ────────────────────────────────────────────────────╮"
+"│WARN cache cold                                                                                   │"
+"│{"level":"error","msg":"db down"}                                                                 │"
+"│panic: nil map                                                                                    │"
+"│                                                                                                  │"
+"│                                                                                                  │"
+"│                                                                                                  │"
+"│                                                                                                  │"
+"│                                                                                                  │"
+"│                                                                                                  │"
+"╰──────────────────────────────────────────────────────────────────────────────────────────────────╯"
+" pods(shop) › logs shop/web-1                                                                       "
+" <:> command  <?> help  </> filter  <f> follow  <t> timestamps  <w> wrap  <esc> back  <q> quit      "

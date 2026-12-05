@@ -97,13 +97,13 @@ Logs never go to the terminal.
 | `enter` | open: a workload's or service's pods, a namespace's pods, a pod's containers, a container's logs, a CRD's objects, a context |
 | `y` / `d` | YAML / describe (with events). `/` searches, `n`/`N` jump between matches, `w` wraps |
 | `x` | in a Secret's YAML: reveal the decoded values (asks first); again to mask |
-| `l` / `p` | logs / previous logs of a pod (asks which container) or container. In logs: `f` follow, `t` timestamps, `w` wrap, `/` filter |
+| `l` / `p` | logs / previous logs of a pod (asks which container) or container. In logs: `f` follow (scrolling up pauses, the title counts the new lines; `G` or `f` follows again), `t` timestamps, `w` wrap, `/` filter, `!` only warnings and errors (with `/` too), `1`-`5` the last 1m, 5m, 15m, 1h, 6h, `0` the tail again |
 | `X` | explain: what is wrong with the object, worst first (pods; deployments, statefulsets, daemonsets, replicasets; jobs, cronjobs; PVCs; nodes; recent Warning events for anything else). `enter` shows the evidence, `l` the logs, `E` the events, `r` refreshes, `w` wraps |
 | `[` / `]` / `-` | back / forward through the resource commands you typed at `:` (up to 50, repeats stored once); `-` jumps to the view you were on before your last move, and again to return |
 | `E` | events of the selected object (a container row: of its pod), newest first |
 | `J` | jump to the controller that owns the selected object (pod to replicaset, replicaset to deployment), filtered to it; `esc` comes back |
 | `c` | copy the selected name to the clipboard (`pbcopy`, `wl-copy`, `xclip` or `xsel`; else the terminal's OSC 52, and the name is in the message either way) |
-| `F` (shift) | port-forward the selected pod or service: pick one of its TCP ports (skipped when there is one; a pod declaring none asks for the port), then the local port (pre-filled with the same number, or the number + 8000 below 1024). A service forwards to a ready pod behind it |
+| `F` (shift) | in YAML, describe, logs, explain and events: fullscreen, the view alone with no header, breadcrumb or hint bar; `esc` or `F` again restores it. In other tables: port-forward the selected pod or service: pick one of its TCP ports (skipped when there is one; a pod declaring none asks for the port), then the local port (pre-filled with the same number, or the number + 8000 below 1024). A service forwards to a ready pod behind it |
 | `:pf` | the port-forwards: target, local address, remote port, open connections, state (`listening` or `error: …`). `ctrl-d` stops the selected one (no confirmation: nothing in the cluster changes); `esc` goes back |
 | `ctrl-z` | faults only: hide rows that are not warning or failing; again to show all. Combines with `/` |
 | `space` / `ctrl-space` / `ctrl-\` | mark the row and move down / mark a range from the last mark to the cursor / clear all marks. Marks follow the rows across sorting, filtering and updates; only marked rows that are shown count |
@@ -115,22 +115,34 @@ Logs never go to the terminal.
 | `t` | on a cronjob: run it now, as a Job named `<cronjob>-manual-<time>` with the cronjob's template and owner (asks first) |
 | `ctrl-l` | on a deployment: roll back to the ReplicaSet with the highest earlier revision, replacing the pod template; the dialog names the revision and its images (asks first); a paused deployment is refused, and so is a rollback if another rollout lands while the dialog is open |
 | `u` | on a node: cordon it (mark it unschedulable), or uncordon it if it is cordoned (asks first) |
-| `?` | every key of the current view |
+| `ctrl-e` | compact: hide the header and the hint bar in every view (the breadcrumb and messages stay); again to show them |
+| `?` | help, opened on the current view's keys (titled by what you are looking at: Pods, Nodes, YAML, Logs…), then Global, Tables, Documents, Logs and `:` commands. `/` searches the keys and descriptions (`enter` keeps the search, `esc` clears it, then closes); `]` / `[` jump to the next / previous section |
 | `/` | filter rows as you type: a case-insensitive regex over name, namespace and columns; `/!x` inverts. `/-f text` matches names fuzzily (letters in order); `/-l app=web` filters by label selector on the server (on enter; `esc` clears it) |
 | `0`…`9` | namespace: `0` all, `1`–`9` the ones shown in the hint bar |
 | `N` `A` `S` `P` (shift) | sort by name, age, status, namespace; again to reverse |
 | `j`/`k`, `↑`/`↓`, `pgup`/`pgdn`, `g`/`G` | move |
+| `←` / `→`, `shift-←` / `shift-→` | in a table with columns out of sight (the title shows `‹` / `›`): scroll the columns sideways, NAME (and NAMESPACE) pinned / jump to either end |
 | `esc` | clear the filter (then faults), then back |
 | `q`, `ctrl-c` | quit |
 
+Below the view, the breadcrumb says where you are (too long, it loses its
+start, so the current view stays); a message shows on its
+own line under it for a few seconds, marked `✓` (done), `!` (refused: read-only
+mode, a guardrail) or `✗` (failed).
+
 Tables update live (Kubernetes watches, no polling) and show the columns
 `kubectl get` does; CRDs show their printer columns. Rows are colored by
-health: amber for progressing, red for failing, grey for finished.
+health: amber for progressing, red for failing, grey for finished. On a narrow
+terminal, optional columns (IP, NODE…) give way first, then the rest scroll
+sideways; either way the title shows `›` and `→` reaches them. A column cut
+to the space left ends in `…`.
 
 When the API server stops answering, the table keeps its last rows, dimmed,
 and the title shows `⟳ reconnecting <age>`; the header says `unreachable` once
 every watch has failed to reach the server. A refusal (a forbidden namespace)
-shows the error but isn't called unreachable. Watches retry with a growing
+isn't called unreachable: the title says `[no access]`, the server's reason
+shows in full, wrapped, and the row keys do nothing there (the hint bar
+drops them). Watches retry with a growing
 delay of up to about 10 seconds and the rows go live again as soon as the server is back.
 
 Logs follow through the same trouble: if the stream drops, it reopens where it
@@ -174,9 +186,20 @@ match = "*prod*"               # for each key, the first section that sets it wi
 readonly = true
 skin = "light"
 default_namespace = "payments"
+badge = "prod"                 # shown as [PROD] in the header, before READONLY
+badge_color = "red"            # red (the default) | amber | green | blue
 ```
 
-A context's `readonly`, `skin` and `default_namespace` are applied again on
+A context's badge is uppercased and cut to 12 characters, so you can tell
+at a glance which cluster you are in. On a narrow header the user, cluster
+and server version give way first, then a long context name loses its start
+(`ctx …:cluster/prod-eu`, the end tells clusters apart), then k9s-rs's own
+version and name go; the namespace always shows. The terminal's title says the same:
+`k9s-rs: <context>/<namespace>` (`all` for all namespaces); the old title is
+restored on exit, and while a shell or an editor has the terminal (the title
+it sets there doesn't outlive it).
+
+A context's `readonly`, `skin`, `default_namespace` and badge are applied again on
 every `:ctx` switch, so moving from a read-only context to a writable one
 brings the write keys back, unless you started with `--readonly`. The cluster
 client gets the same read-only setting the header shows.

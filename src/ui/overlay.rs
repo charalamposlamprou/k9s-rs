@@ -7,15 +7,16 @@ use ratatui::layout::{Constraint, Flex, Layout, Rect};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear, Paragraph, Wrap};
 
+use super::help::Section;
 use super::theme;
-use crate::app::overlay::{Confirm, Input, Overlay, Picker};
+use crate::app::overlay::{Confirm, HelpState, Input, Overlay, Picker};
 
-pub fn draw(frame: &mut Frame, overlay: &Overlay, help: &[(&str, &str)], scroll: &Cell<u16>) {
+pub fn draw(frame: &mut Frame, overlay: &Overlay, sections: &[Section], help: &HelpState, scroll: &Cell<u16>) {
     match overlay {
         Overlay::Confirm(c) => confirm(frame, c),
         Overlay::Pick(p) => picker(frame, p),
         Overlay::Input(i) => input(frame, i),
-        Overlay::Help => help_box(frame, help, scroll),
+        Overlay::Help => help_box(frame, sections, help, scroll),
     }
 }
 
@@ -97,21 +98,78 @@ fn picker(frame: &mut Frame, p: &Picker) {
     frame.render_widget(Paragraph::new(lines).block(boxed(&p.title, false)), area);
 }
 
-fn help_box(frame: &mut Frame, help: &[(&str, &str)], scroll: &Cell<u16>) {
-    let key_w = help.iter().map(|(k, _)| k.chars().count()).max().unwrap_or(4);
-    let width = help.iter().map(|(_, d)| d.chars().count()).max().unwrap_or(20) + key_w + 6;
-    let area = centered(frame.area(), width as u16, help.len() as u16 + 2);
+fn help_box(frame: &mut Frame, sections: &[Section], help: &HelpState, scroll: &Cell<u16>) {
+    let all = || sections.iter().flat_map(|s| s.keys.iter());
+    let key_w = all().map(|(k, _)| k.chars().count()).max().unwrap_or(4);
+    let width = all().map(|(_, d)| d.chars().count()).max().unwrap_or(20) + key_w + 6;
+    let total = sections.iter().map(|s| s.keys.len() + 1).sum::<usize>();
+    let searching = help.typing || !help.query.is_empty();
+    // Sized for every line, so it doesn't shrink while a search narrows them;
+    // the search line adds one row.
+    let area = centered(frame.area(), width.max(40) as u16, (total + 2 + usize::from(searching)) as u16);
     frame.render_widget(Clear, area);
-    let lines: Vec<Line> = help
-        .iter()
-        .map(|(k, d)| Line::from(vec![Span::styled(format!(" {k:>key_w$}  "), theme::key()), Span::raw(*d)]))
-        .collect();
+
+    let query = help.query.to_lowercase();
+    let mut lines: Vec<Line> = Vec::new();
+    let mut titles: Vec<usize> = Vec::new();
+    for s in sections {
+        let shown: Vec<_> = s
+            .keys
+            .iter()
+            .filter(|(k, d)| query.is_empty() || k.to_lowercase().contains(&query) || d.to_lowercase().contains(&query))
+            .collect();
+        if shown.is_empty() {
+            continue;
+        }
+        titles.push(lines.len());
+        lines.push(Line::styled(format!(" {}", s.title), theme::title()));
+        for (k, d) in shown {
+            lines.push(Line::from(vec![Span::styled(format!(" {k:>key_w$}  "), theme::key()), Span::raw(*d)]));
+        }
+    }
+    if lines.is_empty() {
+        lines.push(Line::styled(" no key matches", theme::label()));
+    }
+
+    let block = boxed(
+        if total + 2 > area.height as usize {
+            "keys (/ search, ] [ sections, j k scroll, esc to close)"
+        } else {
+            "keys (/ search, ] [ sections, esc to close)"
+        },
+        false,
+    );
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let body_h = inner.height.saturating_sub(u16::from(searching));
+    let body = Rect { height: body_h, ..inner };
+    // `]` and `[` were pressed since the last draw: move to a section title.
+    let mut offset = scroll.get() as usize;
+    let jump = help.jump.take();
+    for _ in 0..jump.unsigned_abs() {
+        offset = if jump > 0 {
+            titles.iter().copied().find(|t| *t > offset).unwrap_or(offset)
+        } else {
+            titles.iter().copied().rev().find(|t| *t < offset).unwrap_or(offset)
+        };
+    }
     // Too tall for the screen: j and k scroll it.
-    let hidden = (help.len() as u16).saturating_sub(area.height.saturating_sub(2));
-    let offset = scroll.get().min(hidden);
-    scroll.set(offset);
-    let title = if hidden > 0 { "keys (j k scroll, esc to close)" } else { "keys (esc to close)" };
-    frame.render_widget(Paragraph::new(lines).scroll((offset, 0)).block(boxed(title, false)), area);
+    let hidden = lines.len().saturating_sub(body_h as usize);
+    let offset = offset.min(hidden);
+    scroll.set(offset as u16);
+    frame.render_widget(Paragraph::new(lines).scroll((offset as u16, 0)), body);
+    if searching {
+        let row = Rect { y: inner.y + body_h, height: inner.height.min(1), ..inner };
+        let mut spans = vec![Span::styled("/ ", theme::label()), Span::styled(help.query.as_str(), theme::value())];
+        if !help.typing {
+            spans.push(Span::styled("  (esc clears)", theme::label()));
+        }
+        frame.render_widget(Line::from(spans), row);
+        if help.typing {
+            let x = row.x + 2 + help.query.chars().count() as u16;
+            frame.set_cursor_position((x.min(row.right().saturating_sub(1)), row.y));
+        }
+    }
 }
 
 fn input(frame: &mut Frame, i: &Input) {
