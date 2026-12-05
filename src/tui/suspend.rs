@@ -21,6 +21,7 @@ use tokio::sync::mpsc;
 
 use crate::app::ObjectRef;
 use crate::cluster::{Cluster, LogTarget, error_chain};
+use crate::config::{self, Config, TEMPLATE};
 use crate::render;
 
 const HEADER: &str = "\
@@ -117,6 +118,131 @@ async fn edit_loop(cluster: &dyn Cluster, target: &ObjectRef, path: &Path, origi
         content = format!("{HEADER}{}{body}", error_header(&err));
         last = Some((body, err));
     }
+}
+
+/// What editing the config file came to.
+#[derive(Debug, PartialEq)]
+pub enum ConfigEdit {
+    /// It parsed and the file now holds it: the config and its warnings.
+    Saved(Config, Vec<String>),
+    /// Nothing changed: nothing was written.
+    Unchanged,
+    /// The user saved a broken file, then gave up (saved it again with no
+    /// change): nothing was written. The first line of the error.
+    Discarded(String),
+}
+
+const CONFIG_ERROR: &str = "# error: ";
+
+/// The config file, edited in the editor on a copy. The file is replaced
+/// (atomically) only by text that parses; a broken one reopens with the
+/// error on top until it parses, is put back as it was, or is saved again
+/// unchanged (given up). A missing file starts from [`TEMPLATE`]; its
+/// directory is made only when the result is saved.
+pub async fn edit_config(path: &Path) -> Result<ConfigEdit, String> {
+    edit_config_with(&editor(), path)
+}
+
+fn edit_config_with(editor: &[String], path: &Path) -> Result<ConfigEdit, String> {
+    let original = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => TEMPLATE.to_owned(),
+        Err(e) => return Err(format!("reading {}: {e}", path.display())),
+    };
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "config.toml".into());
+    // Beside the file when its directory exists (the same disk and the
+    // same permissions), else in a private temp dir, so that a missing
+    // directory is only made by a save.
+    let (copy, temp_dir) = match path.parent().filter(|d| d.is_dir()) {
+        Some(dir) => (dir.join(format!(".{name}.k9s-rs-edit-{}.toml", std::process::id())), None),
+        None => {
+            let dir = private_dir().map_err(|e| format!("creating a temp dir: {e}"))?;
+            (dir.join(&name), Some(dir))
+        }
+    };
+    // Set when a failed save left the edit in the copy: it stays.
+    let mut keep_copy = false;
+    let res = config_loop(editor, path, &copy, &original, &mut keep_copy);
+    if !keep_copy {
+        let _ = fs::remove_file(&copy);
+        if let Some(dir) = temp_dir {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+    res
+}
+
+/// A save that failed after the text parsed: the edit is kept for the
+/// user, as `<file>.k9srs-failed` beside the config, else in the editor's
+/// copy (`keep_copy`). The error names where it is.
+fn keep_failed_edit(path: &Path, copy: &Path, body: &str, err: io::Error, keep_copy: &mut bool) -> String {
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "config.toml".into());
+    let beside = path.with_file_name(format!("{name}.k9srs-failed"));
+    let kept = match write_private(&beside, body) {
+        Ok(()) => Some(beside),
+        Err(_) => {
+            *keep_copy = true;
+            write_private(copy, body).ok().map(|()| copy.to_path_buf())
+        }
+    };
+    let saving = format!("saving {}: {err}", path.display());
+    match kept {
+        Some(at) => format!("{saving}; the config was not changed; your edit is in {}", at.display()),
+        None => format!("{saving}; the config was not changed, and the edit couldn't be kept"),
+    }
+}
+
+fn config_loop(
+    editor: &[String],
+    path: &Path,
+    copy: &Path,
+    original: &str,
+    keep_copy: &mut bool,
+) -> Result<ConfigEdit, String> {
+    let (program, args) = editor.split_first().ok_or("no editor set")?;
+    let mut content = original.to_owned();
+    // What the user last tried, and why it failed.
+    let mut last: Option<(String, String)> = None;
+    loop {
+        write_private(copy, &content).map_err(|e| format!("writing {}: {e}", copy.display()))?;
+        let status =
+            Command::new(program).args(args).arg(copy).status().map_err(|e| format!("starting {program}: {e}"))?;
+        if !status.success() {
+            return Err(format!("{program} exited with {status}; the config was not changed"));
+        }
+        let edited = fs::read_to_string(copy).map_err(|e| format!("reading {}: {e}", copy.display()))?;
+        let body = strip_config_errors(&edited);
+        if body.trim_end() == original.trim_end() {
+            return Ok(ConfigEdit::Unchanged);
+        }
+        if let Some((tried, err)) = &last
+            && body == *tried
+        {
+            return Ok(ConfigEdit::Discarded(err.lines().next().unwrap_or_default().to_owned()));
+        }
+        match config::parse(&body) {
+            Ok((config, warnings)) => {
+                if let Err(e) = config::save(path, &body) {
+                    return Err(keep_failed_edit(path, copy, &body, e, keep_copy));
+                }
+                return Ok(ConfigEdit::Saved(config, warnings));
+            }
+            Err(err) => {
+                let header: String = err.lines().map(|l| format!("{CONFIG_ERROR}{l}\n")).collect();
+                content = format!("{header}{body}");
+                last = Some((body, err));
+            }
+        }
+    }
+}
+
+/// The text without the `# error:` lines put on top of it.
+fn strip_config_errors(text: &str) -> String {
+    let mut rest = text;
+    while rest.starts_with(CONFIG_ERROR.trim_end()) {
+        rest = rest.split_once('\n').map_or("", |(_, r)| r);
+    }
+    rest.to_owned()
 }
 
 /// Reads stdin on a thread until stopped. The usual async stdin can't be
@@ -300,5 +426,225 @@ mod tests {
         let err = res.unwrap_err();
         assert!(err.starts_with("edit cancelled; the last attempt failed: not valid YAML"), "{err}");
         assert!(fake.changes.lock().unwrap().is_empty());
+    }
+
+    // ---- edit_config ----------------------------------------------------
+
+    /// A config dir and a fake editor. Round `n` of the editor copies what
+    /// it was shown to `saw<n>`, then writes `<n>` over the file if that
+    /// fixture exists (else saves it as it was), and exits with the code
+    /// in `exit` if there is one. No environment variable: the editor is
+    /// passed in, so tests can run in parallel.
+    struct Fake {
+        dir: PathBuf,
+        editor: Vec<String>,
+    }
+
+    impl Fake {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("k9srs-cfged-{}-{name}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(dir.join("ed")).unwrap();
+            let script = dir.join("ed").join("ed.sh");
+            fs::write(
+                &script,
+                "#!/bin/sh\nd=$(dirname \"$0\")\nn=$(( $(cat \"$d/n\" 2>/dev/null || echo 0) + 1 ))\necho $n > \"$d/n\"\n\
+                 cp \"$1\" \"$d/saw$n\"\n[ -f \"$d/$n\" ] && cat \"$d/$n\" > \"$1\"\n\
+                 [ -f \"$d/exit\" ] && exit $(cat \"$d/exit\")\nexit 0\n",
+            )
+            .unwrap();
+            Command::new("chmod").arg("+x").arg(&script).status().unwrap();
+            Fake { editor: vec![script.display().to_string()], dir }
+        }
+
+        /// What round `n` saves.
+        fn round(&self, n: usize, text: &str) -> &Self {
+            fs::write(self.dir.join("ed").join(n.to_string()), text).unwrap();
+            self
+        }
+
+        fn saw(&self, n: usize) -> String {
+            fs::read_to_string(self.dir.join("ed").join(format!("saw{n}"))).unwrap()
+        }
+
+        fn rounds(&self) -> usize {
+            fs::read_to_string(self.dir.join("ed").join("n")).map(|s| s.trim().parse().unwrap()).unwrap_or(0)
+        }
+
+        fn edit(&self, path: &Path) -> Result<ConfigEdit, String> {
+            edit_config_with(&self.editor, path)
+        }
+
+        /// The files left in `dir`, but the editor's.
+        fn left_in(&self, dir: &Path) -> Vec<String> {
+            let mut names: Vec<_> = fs::read_dir(dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .filter(|n| n != "ed")
+                .collect();
+            names.sort();
+            names
+        }
+    }
+
+    impl Drop for Fake {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[test]
+    fn a_valid_config_is_saved_and_returned() {
+        let fake = Fake::new("valid");
+        let path = fake.dir.join("config.toml");
+        fs::write(&path, "skin = \"dark\"\n").unwrap();
+        fake.round(1, "skin = \"light\"\nnope = 1\n");
+        let Ok(ConfigEdit::Saved(config, warnings)) = fake.edit(&path) else { panic!() };
+        assert_eq!(config.skin, Some(crate::config::Skin::Light));
+        assert_eq!(warnings, ["config: unknown key \"nope\" ignored"]);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "skin = \"light\"\nnope = 1\n");
+        assert_eq!(fake.saw(1), "skin = \"dark\"\n", "the editor starts from the file");
+        assert_eq!(fake.left_in(&fake.dir), ["config.toml"], "no temp file left");
+    }
+
+    #[test]
+    fn an_unchanged_config_is_not_written() {
+        let fake = Fake::new("unchanged");
+        let path = fake.dir.join("config.toml");
+        fs::write(&path, "skin = \"dark\"\n").unwrap();
+        let before = fs::metadata(&path).unwrap().modified().unwrap();
+        assert_eq!(fake.edit(&path), Ok(ConfigEdit::Unchanged));
+        assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), before);
+        assert_eq!(fake.left_in(&fake.dir), ["config.toml"]);
+    }
+
+    #[test]
+    fn an_invalid_config_reopens_with_the_error_and_giving_up_writes_nothing() {
+        let fake = Fake::new("give-up");
+        let path = fake.dir.join("config.toml");
+        let original = "# mine\nskin = \"dark\"\n";
+        fs::write(&path, original).unwrap();
+        fake.round(1, "skin = \"pink\"\n");
+        let res = fake.edit(&path);
+        assert_eq!(fake.rounds(), 2);
+        let second = fake.saw(2);
+        assert!(
+            second.starts_with("# error: skin: unknown skin \"pink\" (expected auto, dark, light or high-contrast)\n"),
+            "{second}"
+        );
+        assert!(second.ends_with("\nskin = \"pink\"\n"), "{second}");
+        assert_eq!(
+            res,
+            Ok(ConfigEdit::Discarded(
+                "skin: unknown skin \"pink\" (expected auto, dark, light or high-contrast)".into()
+            ))
+        );
+        assert_eq!(fs::read(&path).unwrap(), original.as_bytes(), "byte-identical");
+        assert_eq!(fake.left_in(&fake.dir), ["config.toml"]);
+    }
+
+    #[test]
+    fn broken_toml_names_the_line_and_a_fix_is_saved() {
+        let fake = Fake::new("fixed");
+        let path = fake.dir.join("config.toml");
+        fs::write(&path, "skin = \"dark\"\n").unwrap();
+        // Round 2 keeps the old error lines: they are dropped before parsing.
+        fake.round(1, "skin = \n").round(2, "# error: old\nreadonly = true\n");
+        let Ok(ConfigEdit::Saved(config, _)) = fake.edit(&path) else { panic!() };
+        assert_eq!(config.readonly, Some(true));
+        let second = fake.saw(2);
+        assert!(second.starts_with("# error: TOML parse error at line 1"), "{second}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "readonly = true\n");
+    }
+
+    #[test]
+    fn errors_are_replaced_not_stacked() {
+        let fake = Fake::new("stacked");
+        let path = fake.dir.join("config.toml");
+        fs::write(&path, "").unwrap();
+        fake.round(1, "skin = \"pink\"\n").round(2, "# error: anything\nskin = \"blue\"\n");
+        let res = fake.edit(&path);
+        let third = fake.saw(3);
+        assert!(!third.contains("pink"), "{third}");
+        assert!(third.starts_with("# error: skin: unknown skin \"blue\""), "{third}");
+        assert_eq!(third.lines().filter(|l| l.starts_with("# error:")).count(), 1, "{third}");
+        assert!(matches!(res, Ok(ConfigEdit::Discarded(e)) if e.contains("\"blue\"")));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "");
+    }
+
+    #[test]
+    fn a_missing_file_starts_from_the_template_and_its_dir_is_made_only_on_save() {
+        let fake = Fake::new("missing");
+        let path = fake.dir.join("k9s-rs").join("config.toml");
+        assert_eq!(fake.edit(&path), Ok(ConfigEdit::Unchanged));
+        assert_eq!(fake.saw(1), crate::config::TEMPLATE);
+        assert!(!path.parent().unwrap().exists(), "no dir for an unchanged template");
+        fake.round(2, "skin = \"pink\"\n");
+        assert!(matches!(fake.edit(&path), Ok(ConfigEdit::Discarded(_))));
+        assert!(!path.parent().unwrap().exists(), "no dir for a discarded edit");
+        fake.round(4, "readonly = true\n");
+        let Ok(ConfigEdit::Saved(config, _)) = fake.edit(&path) else { panic!() };
+        assert_eq!(config.readonly, Some(true));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "readonly = true\n");
+        assert_eq!(fake.left_in(&fake.dir), ["k9s-rs"]);
+    }
+
+    #[test]
+    fn a_failing_or_missing_editor_is_an_error_and_writes_nothing() {
+        let fake = Fake::new("exit1");
+        let path = fake.dir.join("config.toml");
+        fs::write(&path, "skin = \"dark\"\n").unwrap();
+        fake.round(1, "readonly = true\n");
+        fs::write(fake.dir.join("ed").join("exit"), "1").unwrap();
+        let err = fake.edit(&path).unwrap_err();
+        assert!(err.contains("exited with") && err.contains("the config was not changed"), "{err}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "skin = \"dark\"\n");
+        let missing = edit_config_with(&["/nonexistent/editor".into()], &path).unwrap_err();
+        assert!(missing.starts_with("starting /nonexistent/editor"), "{missing}");
+        assert_eq!(fake.left_in(&fake.dir), ["config.toml"]);
+    }
+
+    #[test]
+    fn a_failed_save_keeps_the_edit_beside_the_config() {
+        use std::os::unix::fs::PermissionsExt;
+        let fake = Fake::new("save-fails");
+        // A link into a directory that can't be written (a read-only
+        // store): the edit parses, the save can't land.
+        let store = fake.dir.join("store");
+        fs::create_dir_all(&store).unwrap();
+        fs::write(store.join("k9s.toml"), "skin = \"dark\"\n").unwrap();
+        fs::set_permissions(&store, fs::Permissions::from_mode(0o555)).unwrap();
+        let path = fake.dir.join("config.toml");
+        std::os::unix::fs::symlink(store.join("k9s.toml"), &path).unwrap();
+        fake.round(1, "skin = \"light\"\n");
+        let err = fake.edit(&path).unwrap_err();
+        fs::set_permissions(&store, fs::Permissions::from_mode(0o755)).unwrap();
+        let kept = fake.dir.join("config.toml.k9srs-failed");
+        assert!(err.contains(&format!("saving {}", path.display())), "{err}");
+        assert!(err.contains(&format!("your edit is in {}", kept.display())), "{err}");
+        assert_eq!(fs::read_to_string(&kept).unwrap(), "skin = \"light\"\n");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "skin = \"dark\"\n", "the real file is untouched");
+        assert_eq!(fake.left_in(&fake.dir), ["config.toml", "config.toml.k9srs-failed", "store"]);
+    }
+
+    #[test]
+    fn a_failed_save_with_nowhere_beside_it_keeps_the_editor_copy() {
+        use std::os::unix::fs::PermissionsExt;
+        let fake = Fake::new("save-fails-copy");
+        let store = fake.dir.join("store");
+        fs::create_dir_all(&store).unwrap();
+        fs::write(store.join("k9s.toml"), "skin = \"dark\"\n").unwrap();
+        fs::set_permissions(&store, fs::Permissions::from_mode(0o555)).unwrap();
+        let path = fake.dir.join("config.toml");
+        std::os::unix::fs::symlink(store.join("k9s.toml"), &path).unwrap();
+        // The usual place is taken by a directory.
+        fs::create_dir_all(fake.dir.join("config.toml.k9srs-failed")).unwrap();
+        fake.round(1, "skin = \"light\"\n");
+        let err = fake.edit(&path).unwrap_err();
+        fs::set_permissions(&store, fs::Permissions::from_mode(0o755)).unwrap();
+        let copy = fake.dir.join(format!(".config.toml.k9s-rs-edit-{}.toml", std::process::id()));
+        assert!(err.contains(&format!("your edit is in {}", copy.display())), "{err}");
+        assert_eq!(fs::read_to_string(&copy).unwrap(), "skin = \"light\"\n");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "skin = \"dark\"\n");
     }
 }

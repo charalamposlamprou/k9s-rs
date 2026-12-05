@@ -43,6 +43,9 @@ impl Cluster for Disconnected {
         &self.info
     }
 
+    /// Nothing to write to: everything is refused anyway.
+    fn set_readonly(&self, _on: bool) {}
+
     async fn server_version(&self) -> Result<String, ClusterError> {
         none()
     }

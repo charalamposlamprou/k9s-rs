@@ -10,6 +10,7 @@ use k9s_rs::cli::{Args, Sub};
 use k9s_rs::cluster::Cluster;
 use k9s_rs::cluster::disconnected::Disconnected;
 use k9s_rs::cluster::kube::{ConnectOpts, KubeCluster, Startup, connect_opts, load_contexts, startup};
+use k9s_rs::config::SharedConfig;
 use k9s_rs::ui::theme::{self, Palette};
 use k9s_rs::{config, logging, state, tui};
 
@@ -37,7 +38,8 @@ fn main() -> Result<()> {
         tracing::warn!("config: {w}");
         warnings.push(w);
     }
-    let config = Arc::new(config);
+    // Shared with the connector: a config saved from `:config` replaces it.
+    let shared: SharedConfig = Arc::new(std::sync::RwLock::new(config.clone()));
     let state_path = state::state_path();
     let state = match &state_path {
         Some(path) => state::load_state(path),
@@ -50,8 +52,12 @@ fn main() -> Result<()> {
     };
 
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
-    let opts =
-        ConnectOpts { kubeconfig: args.kubeconfig.clone(), context: args.context.clone(), readonly: args.readonly };
+    let opts = ConnectOpts {
+        kubeconfig: args.kubeconfig.clone(),
+        context: args.context.clone(),
+        readonly: args.readonly,
+        cli_readonly: args.readonly,
+    };
     let contexts = load_contexts(&opts).context("loading kubeconfig")?;
     let force_picker = args.command == Some(Sub::Ctx);
     let start = startup(&contexts, args.context.as_deref(), force_picker)?;
@@ -65,11 +71,7 @@ fn main() -> Result<()> {
 
     // Each context gets its own settings; the cluster enforces the same
     // read-only mode the app shows.
-    let (kubeconfig, cli_readonly, cfg) = (args.kubeconfig.clone(), args.readonly, config.clone());
-    let connector: tui::Connector = Arc::new(move |context| {
-        let (opts, settings) = connect_opts(&cfg, kubeconfig.clone(), &context, cli_readonly);
-        Box::pin(async move { Ok((Arc::new(KubeCluster::connect(opts).await?) as Arc<dyn Cluster>, settings)) })
-    });
+    let connector = tui::kube_connector(shared.clone(), args.kubeconfig.clone(), args.readonly);
     let start_view = StartView {
         resource: args.resource.clone(),
         namespace: args.namespace.clone(),
@@ -82,11 +84,12 @@ fn main() -> Result<()> {
             let remembered = state.contexts.get(&cluster.info().context).cloned().unwrap_or_default();
             let mut app = App::connected(cluster.info().clone(), settings, remembered, start_view);
             app.contexts = cluster.contexts();
-            app.config = (*config).clone();
+            app.config = config.clone();
+            app.cli_readonly = args.readonly;
             (Arc::new(cluster), app)
         }
         Startup::Pick { reason } => {
-            let mut app = App::picker(contexts.all.clone(), args.readonly, reason, (*config).clone());
+            let mut app = App::picker(contexts.all.clone(), args.readonly, reason, config.clone());
             app.start_view = start_view;
             (Arc::new(Disconnected::new(contexts.all)), app)
         }
@@ -98,8 +101,11 @@ fn main() -> Result<()> {
         app.settings.skin
     };
     theme::set(Palette::for_skin(skin, dark_background));
+    app.config_path = config::config_path(args.config.as_deref());
+    app.config_exists = app.config_path.as_ref().is_some_and(|p| p.exists());
     app.flash_config_warnings(&warnings);
-    let res = tui::run(&rt, cluster, connector, app, tui::Memory { path: state_path, state }, dark_background);
+    let memory = tui::Memory { path: state_path, state };
+    let res = tui::run(&rt, cluster, connector, app, memory, dark_background, shared);
     // Don't wait on a hung API request on the way out.
     rt.shutdown_timeout(Duration::from_millis(200));
     tracing::info!("exiting");

@@ -2679,3 +2679,34 @@ fn a_narrow_help_title_drops_the_version_before_esc_to_close() {
     keys(&mut app, "?");
     assert!(render_at(&mut app, 120, 24).contains("k9s-rs X.Y.Z"));
 }
+
+#[test]
+fn the_config_view_lists_each_setting_with_its_source() {
+    let mut app = app("shop", false);
+    app.config = crate::config::parse(
+        "[aliases]\ndp = \"deployments\"\n[[context]]\nmatch = \"*\"\nreadonly = true\nbadge = \"ops\"\n[[guardrail]]\ndeny = true\nactions = [\"delete\"]\n",
+    )
+    .unwrap()
+    .0;
+    app.config_path = Some("/home/me/.config/k9s-rs/config.toml".into());
+    app.config_exists = true;
+    keys(&mut app, ":config\n");
+    insta::assert_snapshot!(render_at(&mut app, 100, 24));
+}
+
+#[test]
+fn help_lists_the_config_command() {
+    let app = app("shop", false);
+    assert!(crate::ui::help::flat(&app).iter().any(|(k, _)| *k == ":config"));
+}
+
+#[test]
+fn the_config_view_offers_e_even_when_read_only() {
+    let mut app = app("shop", true);
+    app.config_path = Some("/x/config.toml".into());
+    keys(&mut app, ":config\n");
+    let hints = render_at(&mut app, 160, 24).lines().last().unwrap().to_owned();
+    assert!(hints.contains("<e> edit"), "{hints}");
+    let help = crate::ui::help::flat(&app);
+    assert!(help.iter().any(|(k, what)| *k == "e" && what.contains("config file")), "{help:?}");
+}

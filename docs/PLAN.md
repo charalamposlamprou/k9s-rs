@@ -577,6 +577,11 @@ snapshots and a kind run pasted into its PR.
   picker shows each context's pill before its full name. Spec:
   [docs/superpowers/specs/2026-12-05-header-design.md](superpowers/specs/2026-12-05-header-design.md);
   plan: [docs/superpowers/plans/2026-12-05-header.md](superpowers/plans/2026-12-05-header.md).
+- **Follow-ups (done):** #24 the `:ctx` picker (current-context `●` that never scrolls away,
+  small PROD/STG chips, no repeated names, NAMESPACE and CLUSTER columns). #25 `:config`: shows
+  the settings in effect and where each comes from, and `e` edits the file in `$EDITOR`. Edits
+  are checked before they replace the file, apply without a restart, and a read-only change is
+  applied to the live client in place (no reconnect); `--readonly` still wins.
 
 ### M15: Polish
 - **Drain removes finished pods** (Succeeded/Failed) as kubectl does; the dialog counts them.

@@ -3,6 +3,7 @@
 //! results come back as further [`AppEvent`]s.
 
 pub mod command;
+mod config_view;
 mod explain;
 pub mod keymap;
 pub mod overlay;
@@ -191,6 +192,15 @@ pub enum AppEvent {
     },
     /// Back from a shell or the editor.
     Resumed(Result<String, String>),
+    /// The config file was edited and saved: the new config, and its
+    /// warnings.
+    ConfigReloaded {
+        config: Config,
+        warnings: Vec<String>,
+    },
+    /// A config edit that didn't parse was given up; the file is as it
+    /// was. The error.
+    ConfigDiscarded(String),
     /// The clipboard command failed or stalled: the runtime tries OSC 52.
     CopyFallback(String),
     /// The running port-forwards, by id, whenever one is added, stopped or
@@ -247,6 +257,10 @@ pub enum Effect {
         kinds: Box<ExplainKinds>,
     },
     SwitchContext(String),
+    /// Makes the current cluster refuse every change (or allow them again)
+    /// in place, after a config reload: no reconnect, so the views,
+    /// port-forwards and running actions stay. `--readonly` can't be lowered.
+    SetClusterReadonly(bool),
     /// Switches the palette; the runtime resolves `auto`.
     SetSkin(Skin),
     /// Sets the terminal's title (the runtime saved the old one at start,
@@ -306,9 +320,14 @@ pub enum Effect {
         node: String,
         pods_kind: Box<ResourceKind>,
     },
-    /// These two take over the terminal: the TUI is suspended meanwhile.
+    /// These take over the terminal: the TUI is suspended meanwhile.
     Edit(Box<ObjectRef>),
     Shell(LogTarget),
+    /// Edits the config file in the editor; a valid result is saved and
+    /// comes back as [`AppEvent::ConfigReloaded`].
+    EditConfig {
+        path: std::path::PathBuf,
+    },
     /// Puts text on the clipboard; reports the result as [`AppEvent::Done`].
     Copy(String),
     /// Listens on 127.0.0.1:`local` and forwards each connection to a pod
@@ -338,7 +357,7 @@ pub enum Effect {
 impl Effect {
     /// Runs with the TUI suspended, on the UI thread.
     pub fn takes_terminal(&self) -> bool {
-        matches!(self, Effect::Edit(_) | Effect::Shell(_))
+        matches!(self, Effect::Edit(_) | Effect::Shell(_) | Effect::EditConfig { .. })
     }
 }
 
@@ -444,6 +463,18 @@ pub struct App {
     /// The namespace new views open in; `None` is all namespaces.
     pub namespace: Option<String>,
     pub readonly: bool,
+    /// `--readonly` was passed: it overrides the file.
+    pub cli_readonly: bool,
+    /// The config file's path (`--config` or the default); `None` with nowhere to look.
+    pub config_path: Option<std::path::PathBuf>,
+    /// Whether that file exists.
+    pub config_exists: bool,
+    /// A `:ctx` switch is on its way: its connector read the config when it
+    /// started.
+    switch_pending: bool,
+    /// The config was reloaded while a switch was on its way, so the
+    /// settings it brings may be the old file's.
+    reloaded_mid_switch: bool,
     /// The config as it applies to this context.
     pub settings: Settings,
     pub server_version: ServerVersion,
@@ -511,6 +542,11 @@ impl App {
             config: Config::default(),
             namespace: Some(namespace.clone()),
             readonly,
+            cli_readonly: false,
+            config_path: None,
+            config_exists: false,
+            switch_pending: false,
+            reloaded_mid_switch: false,
             settings: Settings { readonly, ..Settings::default() },
             server_version: ServerVersion::Loading,
             registry: Registry::builtin(),
@@ -614,6 +650,7 @@ impl App {
     pub fn picker(contexts: Vec<ClusterInfo>, readonly: bool, reason: Option<String>, config: Config) -> Self {
         let mut app = Self::new(crate::cluster::disconnected::placeholder_info(), "default".into(), readonly);
         app.config = config;
+        app.cli_readonly = readonly;
         app.server_version = ServerVersion::NoContext;
         app.first_context = true;
         app.contexts = contexts;
@@ -918,7 +955,12 @@ impl App {
             AppEvent::ContextSwitched { info, contexts, settings, remembered } => {
                 return self.context_switched(info, contexts, *settings, remembered);
             }
-            AppEvent::ContextFailed(e) => self.flash_error(format!("switching context: {e}")),
+            AppEvent::ContextFailed(e) => {
+                (self.switch_pending, self.reloaded_mid_switch) = (false, false);
+                self.flash_error(format!("switching context: {e}"));
+            }
+            AppEvent::ConfigReloaded { config, warnings } => return self.reload_config(config, warnings),
+            AppEvent::ConfigDiscarded(e) => self.flash_warn(format!("config edit discarded: {e}")),
             AppEvent::CopyFallback(_) | AppEvent::Connected(_) => {}
             AppEvent::RollbackPlanned { context, target, plan } => {
                 if context != self.info.context {
@@ -1608,6 +1650,11 @@ impl App {
                 let current = t.search.as_ref().map(|s| s.raw.clone()).unwrap_or_default();
                 self.prompt = Some(Prompt::filter(&current));
             }
+            // The file, not the cluster: read-only mode doesn't apply.
+            Action::Edit if t.what == TextKind::Config => match &self.config_path {
+                Some(path) => return vec![Effect::EditConfig { path: path.clone() }],
+                None => self.flash_warn("no config file: neither HOME nor XDG_CONFIG_HOME is set"),
+            },
             Action::Edit => {
                 if self.readonly {
                     self.flash_warn("read-only mode: changes are disabled");
@@ -2281,6 +2328,7 @@ impl App {
             }
             Ok(Some(Command::Context(None))) => (self.open_contexts(), false),
             Ok(Some(Command::Forwards)) => (self.open_forwards(), false),
+            Ok(Some(Command::Config)) => (self.open_config(), false),
             Ok(Some(Command::Skin(name))) => (self.set_skin(name.as_deref()), false),
             Ok(Some(Command::Context(Some(name)))) => (self.switch_context(&name), false),
             Ok(Some(Command::Resource { .. })) if self.server_version == ServerVersion::NoContext => {
@@ -2623,22 +2671,10 @@ impl App {
         vec![Effect::Logs { view: id, target, opts: log_opts(previous, None) }]
     }
 
-    fn open_contexts(&mut self) -> Vec<Effect> {
-        let kind = ResourceKind {
-            group: String::new(),
-            version: String::new(),
-            kind: "Context".into(),
-            plural: "contexts".into(),
-            singular: "context".into(),
-            short_names: Vec::new(),
-            namespaced: false,
-            verbs: Vec::new(),
-        };
-        // The user and server stay out: the header and the details say who
-        // and where, and the picker is for telling contexts apart.
-        let columns = Arc::new(ColumnSet::fixed(&["NAMESPACE", "CLUSTER", "FULL NAME"]));
-        let rows = self
-            .contexts
+    /// The `:ctx` rows: each context with its own pill, from its own
+    /// config sections.
+    pub(super) fn context_rows(&self) -> Vec<RowRef> {
+        self.contexts
             .iter()
             .map(|c| {
                 let pill = identity::pill(&c.context, &self.config.settings_for(&c.context, false));
@@ -2658,7 +2694,24 @@ impl App {
                     ..Row::default()
                 })
             })
-            .collect();
+            .collect()
+    }
+
+    fn open_contexts(&mut self) -> Vec<Effect> {
+        let kind = ResourceKind {
+            group: String::new(),
+            version: String::new(),
+            kind: "Context".into(),
+            plural: "contexts".into(),
+            singular: "context".into(),
+            short_names: Vec::new(),
+            namespaced: false,
+            verbs: Vec::new(),
+        };
+        // The user and server stay out: the header and the details say who
+        // and where, and the picker is for telling contexts apart.
+        let columns = Arc::new(ColumnSet::fixed(&["NAMESPACE", "CLUSTER", "FULL NAME"]));
+        let rows = self.context_rows();
         let mut model = TableModel::new(columns);
         model.set_rows(rows);
         // The cursor starts on the context in use.
@@ -2691,6 +2744,7 @@ impl App {
             return Vec::new();
         }
         self.flash_info(format!("switching to {name}…"));
+        self.switch_pending = true;
         vec![Effect::SwitchContext(name.to_owned())]
     }
 
@@ -2726,12 +2780,28 @@ impl App {
         // command line's view; later switches open the default view.
         let start_view = if self.first_context { std::mem::take(&mut self.start_view) } else { StartView::default() };
         let compact = self.compact;
-        // The config file is the same for every context.
+        // The config file and the command line are the same for every context.
         let config = std::mem::take(&mut self.config);
+        let (cli_readonly, config_path, config_exists) =
+            (self.cli_readonly, self.config_path.take(), self.config_exists);
+        // A reload while the switch was on its way: the connector may have
+        // read the old file, so the new context gets the new file's
+        // settings, and its cluster the new file's read-only.
+        let mut settings = settings;
+        if self.reloaded_mid_switch {
+            let fresh = config.settings_for(&info.context, cli_readonly);
+            if fresh.readonly != settings.readonly {
+                effects.push(Effect::SetClusterReadonly(fresh.readonly));
+            }
+            settings = fresh;
+        }
         *self = App::connected(info, settings, remembered, start_view);
         self.next_view = next_view;
         self.compact = compact;
         self.config = config;
+        self.cli_readonly = cli_readonly;
+        self.config_path = config_path;
+        self.config_exists = config_exists;
         self.contexts = contexts;
         self.flash_info(format!("switched to {}", self.info.context));
         effects.extend(self.start());

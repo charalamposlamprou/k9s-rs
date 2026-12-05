@@ -3738,3 +3738,331 @@ fn counts_for_a_view_gone_are_dropped() {
     app.update(AppEvent::PodCounts { view: id, counts: PodCounts::Counted([("n1".to_owned(), 1)].into()) });
     assert_eq!(top_table(&app).kind.plural, "pods");
 }
+
+// ---- :config ----------------------------------------------------------------
+
+fn config_lines(app: &App) -> Vec<String> {
+    match app.top() {
+        Some(View::Text(t)) if t.what == TextKind::Config => t.lines.clone(),
+        _ => panic!("no config view on top"),
+    }
+}
+
+fn configured(toml: &str) -> App {
+    let mut app = app();
+    app.config = crate::config::parse(toml).unwrap().0;
+    app.config_path = Some("/home/me/.config/k9s-rs/config.toml".into());
+    app.config_exists = true;
+    app
+}
+
+#[test]
+fn config_opens_a_view_with_the_file_the_context_and_each_setting() {
+    let mut app = configured(
+        "[aliases]\ndp = \"deployments\"\n[[context]]\nmatch = \"*fake*\"\nreadonly = true\n[[guardrail]]\ndeny = true\nactions = [\"delete\"]\ncontexts = [\"*prod*\"]\nreason = \"no\"\n",
+    );
+    app.config.contexts[0].pattern = format!("*{}*", app.info.context);
+    assert!(type_str(&mut app, ":config\n").is_empty());
+    let lines = config_lines(&app);
+    assert!(lines[0].ends_with("/home/me/.config/k9s-rs/config.toml"), "{lines:?}");
+    assert!(lines[1].ends_with(&app.info.context), "{lines:?}");
+    let readonly = lines.iter().find(|l| l.starts_with("readonly")).unwrap();
+    assert!(
+        readonly.contains(&format!("true    (from [[context]] #1 match \"*{}*\")", app.info.context)),
+        "{readonly}"
+    );
+    assert!(lines.iter().any(|l| l == "  dp = deployments"), "{lines:?}");
+    assert!(lines.iter().any(|l| l == "  #1 deny delete on contexts *prod*: no"), "{lines:?}");
+}
+
+#[test]
+fn config_says_when_the_file_is_not_created_yet_and_the_flag_wins() {
+    let mut app = app();
+    app.config_path = Some("/x/config.toml".into());
+    app.cli_readonly = true;
+    type_str(&mut app, ":config\n");
+    let lines = config_lines(&app);
+    assert!(lines[0].contains("/x/config.toml (not created yet)"), "{lines:?}");
+    assert!(lines.iter().any(|l| l.starts_with("readonly") && l.contains("(from --readonly)")), "{lines:?}");
+}
+
+#[test]
+fn config_is_a_document_view_that_goes_back() {
+    let mut app = configured("");
+    type_str(&mut app, ":config\n");
+    assert!(matches!(app.top(), Some(View::Text(_))));
+    app.update(key(KeyCode::Esc));
+    assert!(matches!(app.top(), Some(View::Table(_))));
+}
+
+#[test]
+fn config_completes_at_the_prompt() {
+    let mut app = app();
+    type_str(&mut app, ":conf");
+    assert!(app.prompt.as_ref().unwrap().suggestions.iter().any(|s| s == "config"));
+}
+
+// ---- editing the config -----------------------------------------------------
+
+use std::path::PathBuf;
+
+fn reloaded(app: &mut App, toml: &str, warnings: &[&str]) -> Vec<Effect> {
+    let config = crate::config::parse(toml).unwrap().0;
+    app.update(AppEvent::ConfigReloaded { config, warnings: warnings.iter().map(|w| w.to_string()).collect() })
+}
+
+fn switches(effects: &[Effect]) -> Vec<&str> {
+    effects.iter().filter_map(|e| if let Effect::SwitchContext(c) = e { Some(c.as_str()) } else { None }).collect()
+}
+
+#[test]
+fn e_in_config_edits_the_file_even_when_read_only() {
+    let mut app = configured("");
+    app.readonly = true;
+    type_str(&mut app, ":config\n");
+    let effects = type_str(&mut app, "e");
+    let [Effect::EditConfig { path }] = &effects[..] else { panic!("{effects:?}") };
+    assert_eq!(path, &PathBuf::from("/home/me/.config/k9s-rs/config.toml"));
+    assert!(Effect::EditConfig { path: path.clone() }.takes_terminal());
+}
+
+#[test]
+fn e_in_config_with_nowhere_to_keep_the_file_says_so() {
+    let mut app = app();
+    type_str(&mut app, ":config\n");
+    assert!(type_str(&mut app, "e").is_empty());
+    let flash = app.flash.as_ref().unwrap();
+    assert_eq!(flash.level, FlashLevel::Warn);
+    assert!(flash.text.contains("HOME"), "{}", flash.text);
+}
+
+#[test]
+fn e_elsewhere_still_edits_the_object() {
+    let mut app = configured("");
+    set_rows(&mut app, vec![row_with("web-1", "shop", |_| {})]);
+    assert!(matches!(&type_str(&mut app, "e")[..], [Effect::Edit(_)]));
+    app.readonly = true;
+    assert!(type_str(&mut app, "e").is_empty());
+    assert_eq!(app.flash.as_ref().unwrap().text, "read-only mode: changes are disabled");
+}
+
+#[test]
+fn a_reloaded_config_applies_at_once() {
+    let mut app = configured("");
+    let effects = reloaded(
+        &mut app,
+        "skin = \"light\"\n[aliases]\nweb = \"pods shop app=web\"\n[[context]]\nmatch = \"kind-dev\"\nbadge = \"lab\"\nbadge_color = \"blue\"\nalias = \"devbox\"\n[[guardrail]]\ndeny = true\nactions = [\"delete\"]\n",
+        &[],
+    );
+    assert_eq!(app.settings.badge, Some(("LAB".into(), crate::config::BadgeColor::Blue)));
+    assert_eq!(app.settings.alias.as_deref(), Some("devbox"));
+    assert_eq!(app.settings.guardrails.len(), 1);
+    assert!(app.registry.is_alias("web"));
+    assert_eq!(app.config.aliases.len(), 1);
+    assert!(effects.iter().any(|e| matches!(e, Effect::SetSkin(Skin::Light))), "{effects:?}");
+    assert!(switches(&effects).is_empty(), "readonly didn't change: {effects:?}");
+    let flash = app.flash.as_ref().unwrap();
+    assert_eq!((flash.text.as_str(), flash.level), ("config reloaded", FlashLevel::Info));
+    assert_eq!(format!("{} {}", flash.level.marker(), flash.text), "✓ config reloaded");
+    // The guardrail is live.
+    set_rows(&mut app, vec![row_with("web-1", "shop", |_| {})]);
+    assert!(app.update(ctrl('d')).is_empty());
+    assert!(app.flash.as_ref().unwrap().text.starts_with("blocked by guardrail"));
+    // And dropped aliases go.
+    reloaded(&mut app, "", &[]);
+    assert!(!app.registry.is_alias("web"));
+    assert!(app.settings.guardrails.is_empty() && app.settings.badge.is_none());
+}
+
+#[test]
+fn a_reload_with_warnings_flashes_the_first() {
+    let mut app = configured("");
+    reloaded(&mut app, "", &["config: unknown key \"a\" ignored", "config: unknown key \"b\" ignored"]);
+    let flash = app.flash.as_ref().unwrap();
+    assert_eq!(flash.level, FlashLevel::Warn);
+    assert_eq!(flash.text, "config: unknown key \"a\" ignored (+1 more)");
+    // A shadowing alias is warned about too, as at startup.
+    reloaded(&mut app, "[aliases]\npo = \"deployments\"\n", &[]);
+    let flash = app.flash.as_ref().unwrap();
+    assert_eq!(
+        (flash.text.as_str(), flash.level),
+        ("alias \"po\" shadows a built-in name and is ignored", FlashLevel::Warn)
+    );
+}
+
+fn cluster_readonly(effects: &[Effect]) -> Vec<bool> {
+    effects.iter().filter_map(|e| if let Effect::SetClusterReadonly(on) = e { Some(*on) } else { None }).collect()
+}
+
+#[test]
+fn a_readonly_change_applies_in_place_without_a_reconnect() {
+    let mut app = configured("");
+    type_str(
+        &mut app,
+        ":po shop
+",
+    );
+    app.forwards.push(forward_info(1, 8080, 2));
+    app.in_flight.push(InFlight { id: 9, text: "deleting web-1".into(), started: None });
+    type_str(
+        &mut app, ":config
+",
+    );
+    let depth = app.views.len();
+
+    let effects = reloaded(&mut app, "readonly = true\n", &[]);
+    assert_eq!(cluster_readonly(&effects), [true], "{effects:?}");
+    assert!(switches(&effects).is_empty(), "no reconnect: {effects:?}");
+    assert!(app.readonly, "the app refuses changes at once");
+    // The user stays where they were.
+    assert_eq!(app.views.len(), depth);
+    assert!(matches!(app.top(), Some(View::Text(t)) if t.what == TextKind::Config));
+    assert_eq!(app.namespace.as_deref(), Some("shop"));
+    assert_eq!(app.forwards.len(), 1);
+    assert_eq!(app.in_flight.len(), 1);
+    let flash = app.flash.as_ref().unwrap();
+    assert_eq!(format!("{} {}", flash.level.marker(), flash.text), "✓ config reloaded");
+
+    // No change to readonly: nothing for the cluster.
+    let effects = reloaded(&mut app, "readonly = true\nskin = \"dark\"\n", &[]);
+    assert!(cluster_readonly(&effects).is_empty(), "{effects:?}");
+
+    // Back off; a warning still shows.
+    let effects = reloaded(
+        &mut app,
+        "[[context]]\nmatch = \"kind-*\"\nreadonly = false\n",
+        &["config: unknown key \"x\" ignored"],
+    );
+    assert_eq!(cluster_readonly(&effects), [false], "{effects:?}");
+    assert!(switches(&effects).is_empty(), "{effects:?}");
+    assert!(!app.readonly);
+    let flash = app.flash.as_ref().unwrap();
+    assert_eq!((flash.text.as_str(), flash.level), ("config: unknown key \"x\" ignored", FlashLevel::Warn));
+    assert_eq!(app.views.len(), depth);
+}
+
+#[test]
+fn with_the_flag_a_reload_never_turns_readonly_off() {
+    let mut app = configured("");
+    app.cli_readonly = true;
+    app.apply_settings(app.config.settings_for(&app.info.context, true));
+    let effects = reloaded(&mut app, "readonly = false\n", &[]);
+    assert!(switches(&effects).is_empty(), "{effects:?}");
+    assert!(cluster_readonly(&effects).iter().all(|on| *on), "{effects:?}");
+    assert!(app.readonly);
+}
+
+#[test]
+fn a_reload_refreshes_the_open_config_view_and_the_file_exists() {
+    let mut app = configured("");
+    app.config_exists = false;
+    type_str(&mut app, ":config\n");
+    assert!(config_lines(&app)[0].contains("not created yet"));
+    reloaded(&mut app, "skin = \"light\"\n", &[]);
+    assert!(app.config_exists);
+    let lines = config_lines(&app);
+    assert!(!lines[0].contains("not created yet"), "{lines:?}");
+    assert!(lines.iter().any(|l| l.starts_with("skin") && l.contains("light")), "{lines:?}");
+}
+
+#[test]
+fn a_reload_on_the_picker_switches_nothing() {
+    let contexts = vec![FakeCluster::info()];
+    let mut app = App::picker(contexts, false, None, Config::default());
+    let effects = reloaded(&mut app, "readonly = true\nskin = \"light\"\n[aliases]\nweb = \"pods\"\n", &[]);
+    assert!(switches(&effects).is_empty(), "{effects:?}");
+    assert!(effects.iter().any(|e| matches!(e, Effect::SetSkin(Skin::Light))), "{effects:?}");
+    assert_eq!(app.config.readonly, Some(true));
+    assert!(app.registry.is_alias("web"));
+}
+
+#[test]
+fn a_context_switch_keeps_the_flag_and_the_config_file() {
+    let mut app = configured("");
+    app.cli_readonly = true;
+    app.update(AppEvent::ContextSwitched {
+        info: ClusterInfo { context: "kind-other".into(), ..FakeCluster::info() },
+        contexts: Vec::new(),
+        settings: Box::default(),
+        remembered: Remembered::default(),
+    });
+    assert!(app.cli_readonly);
+    assert_eq!(app.config_path, Some(PathBuf::from("/home/me/.config/k9s-rs/config.toml")));
+    assert!(app.config_exists);
+}
+
+#[test]
+fn a_reload_during_a_ctx_switch_applies_to_the_new_context() {
+    let mut app = configured("");
+    app.contexts = vec![FakeCluster::info(), ClusterInfo { context: "prod".into(), ..FakeCluster::info() }];
+    let effects = type_str(&mut app, ":ctx prod\n");
+    assert_eq!(switches(&effects), ["prod"]);
+    // The connector read the old file; the new one makes prod read-only.
+    reloaded(&mut app, "[[context]]\nmatch = \"prod\"\nreadonly = true\nbadge = \"live\"\n", &[]);
+    let old = Settings::default();
+    let effects = app.update(AppEvent::ContextSwitched {
+        info: ClusterInfo { context: "prod".into(), ..FakeCluster::info() },
+        contexts: Vec::new(),
+        settings: Box::new(old),
+        remembered: Remembered::default(),
+    });
+    assert!(app.readonly, "the app follows the new file");
+    assert_eq!(app.settings.badge.as_ref().map(|b| b.0.as_str()), Some("LIVE"));
+    assert_eq!(cluster_readonly(&effects), [true], "and the cluster too: {effects:?}");
+}
+
+#[test]
+fn a_switch_without_a_reload_keeps_the_connectors_settings() {
+    let mut app = configured("readonly = true\n");
+    app.contexts = vec![FakeCluster::info(), ClusterInfo { context: "prod".into(), ..FakeCluster::info() }];
+    type_str(&mut app, ":ctx prod\n");
+    let settings = app.config.settings_for("prod", false);
+    let effects = app.update(AppEvent::ContextSwitched {
+        info: ClusterInfo { context: "prod".into(), ..FakeCluster::info() },
+        contexts: Vec::new(),
+        settings: Box::new(settings),
+        remembered: Remembered::default(),
+    });
+    assert!(app.readonly);
+    assert!(cluster_readonly(&effects).is_empty(), "{effects:?}");
+}
+
+#[test]
+fn a_reload_refreshes_the_pills_of_an_open_contexts_table() {
+    let contexts = vec![
+        ClusterInfo { context: "payments-eu".into(), ..FakeCluster::info() },
+        ClusterInfo { context: "sandbox".into(), ..FakeCluster::info() },
+    ];
+    let mut app = App::picker(contexts, false, None, Config::default());
+    let pill = |app: &App, name: &str| match app.top() {
+        Some(View::Table(t)) => (0..t.model.len())
+            .filter_map(|i| t.model.row(i))
+            .find(|r| r.name == name)
+            .and_then(|r| r.pill.clone())
+            .unwrap(),
+        _ => panic!("no table"),
+    };
+    assert_eq!(pill(&app, "payments-eu").tag, None);
+    reloaded(&mut app, "[[context]]\nmatch = \"payments-*\"\nbadge = \"prod\"\nalias = \"pay\"\n", &[]);
+    let p = pill(&app, "payments-eu");
+    assert_eq!((p.tag.as_deref(), p.alias.as_str()), (Some("PROD"), "pay"));
+    assert_eq!(pill(&app, "sandbox").tag, None);
+}
+
+#[test]
+fn at_a_picker_start_config_shows_the_top_level_only() {
+    let mut app = App::picker(vec![FakeCluster::info()], false, None, Config::default());
+    app.config = crate::config::parse("skin = \"light\"\n[[context]]\nmatch = \"*\"\nreadonly = true\nalias = \"x\"\n")
+        .unwrap()
+        .0;
+    app.config_path = Some("/x/config.toml".into());
+    app.config_exists = true;
+    type_str(&mut app, ":config\n");
+    let lines = config_lines(&app);
+    assert_eq!(lines[1], "context  (none picked yet)");
+    let line = |key: &str| lines.iter().find(|l| l.starts_with(key)).unwrap().clone();
+    assert!(line("readonly").contains("false") && line("readonly").contains("(default)"), "{lines:?}");
+    assert!(line("alias").contains("(none)"), "{lines:?}");
+    assert!(line("skin").contains("light") && line("skin").contains("top level"), "{lines:?}");
+    assert!(!lines.iter().any(|l| l.contains("[[context]]")), "{lines:?}");
+}
