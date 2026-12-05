@@ -995,11 +995,15 @@ impl App {
                 let started = started
                     .map(|f| format!("forwarding 127.0.0.1:{} → {}:{} · :pf to manage", f.local, f.target, f.remote));
                 // A forward that was listening and now fails, said once.
-                let failed = forwards.iter().rev().find_map(|f| {
+                let mut failed = forwards.iter().filter_map(|f| {
                     let ForwardState::Error(e) = &f.state else { return None };
                     known(f.id)
                         .is_some_and(|o| o.state == ForwardState::Listening)
-                        .then(|| format!("forward :{} → {}: {e}", f.local, f.target))
+                        .then(|| format!("forward :{} → {}: {}", f.local, f.target, forward_error(e)))
+                });
+                let failed = failed.next().map(|first| match failed.count() {
+                    0 => first,
+                    more => format!("{first} (+{more} more)"),
                 });
                 if let Some(text) = started {
                     self.pending_forward = None;
@@ -2863,6 +2867,16 @@ fn current_replicas(kind: &ResourceKind, row: &Row, model: &TableModel) -> Optio
 fn forward_label(target: &ObjectRef) -> String {
     let what = if target.kind.is("", "services") { "svc" } else { "pod" };
     format!("{what} {}/{}", target.namespace.as_deref().unwrap_or_default(), target.name)
+}
+
+/// A forward's error as said in a flash: kube's `ApiError: ` prefix
+/// dropped, and a pod that no longer exists said plainly.
+fn forward_error(e: &str) -> String {
+    let e = e.strip_prefix("ApiError: ").unwrap_or(e);
+    if e.starts_with("pods \"") && e.ends_with(": NotFound") {
+        return "pod is gone".to_owned();
+    }
+    e.to_owned()
 }
 
 /// A port typed by the user.

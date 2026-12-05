@@ -1170,6 +1170,17 @@ fn pods_and_services_with_a_forward_are_marked_after_their_name() {
 }
 
 #[test]
+fn a_cut_marked_name_ends_in_an_ellipsis_before_its_mark() {
+    let mut app = app("shop", false);
+    let long = "checkout-api-7f9c8d6b5-abcde-0123456789-very-long-replica-name";
+    pods(&mut app, &[("shop", long, 45)]);
+    app.update(AppEvent::Forwards(vec![forward(1, &format!("pod shop/{long}"), 8080, 80, 0)]));
+    let screen = render_at(&mut app, 60, 10);
+    let line = screen.lines().find(|l| l.contains("checkout")).unwrap();
+    assert!(line.contains("… ⇄") && !line.contains(long), "{screen}");
+}
+
+#[test]
 fn the_mark_never_takes_the_place_of_the_name() {
     let mut app = app("shop", false);
     let long = "checkout-api-7f9c8d6b5-abcde";

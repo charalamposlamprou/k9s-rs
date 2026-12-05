@@ -259,8 +259,24 @@ pub fn draw(
                 _ => None,
             };
             if let Some(mark) = mark {
-                // The name, then its mark in what is left.
-                let (end, _) = buf.set_stringn(start, y, text, room.saturating_sub(mark.width()), style);
+                // The name, cut with `…` to what the mark leaves, then the mark.
+                let name_room = room.saturating_sub(mark.width());
+                let end = if text.width() > name_room && name_room > 0 {
+                    let mut head = String::new();
+                    let mut left = name_room - 1;
+                    for c in text.chars() {
+                        let cw = unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
+                        if cw > left {
+                            break;
+                        }
+                        left -= cw;
+                        head.push(c);
+                    }
+                    head.push('…');
+                    buf.set_stringn(start, y, head, name_room, style).0
+                } else {
+                    buf.set_stringn(start, y, text, name_room, style).0
+                };
                 let mut mark_style = if mark == FORWARD_FAILING { theme::warn() } else { theme::marker() };
                 if selected {
                     mark_style = dim(theme::cursor_tint(mark_style));

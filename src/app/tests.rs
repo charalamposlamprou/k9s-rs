@@ -2616,6 +2616,31 @@ fn a_forward_that_starts_failing_is_flashed_once() {
 }
 
 #[test]
+fn several_new_errors_flash_the_first_and_count_the_rest() {
+    use crate::model::ports::ForwardState;
+    let mut app = forward_app("po", "web-abc", false);
+    let all: Vec<_> = (1..=3).map(|id| forward_info(id, 8000 + id as u16, 0)).collect();
+    app.update(AppEvent::Forwards(all.clone()));
+    let mut failing = all;
+    failing[0].state = ForwardState::Error("ApiError: pods \"web-1\" not found: NotFound (ErrorResponse)".into());
+    failing[1].state = ForwardState::Error("ApiError: pods \"web-2\" not found: NotFound".into());
+    failing[2].state = ForwardState::Error("ApiError: connection refused".into());
+    app.update(AppEvent::Forwards(failing));
+    let flash = app.flash.take().expect("flashed");
+    assert_eq!(
+        flash.text,
+        "forward :8001 → pod shop/web-1: pods \"web-1\" not found: NotFound (ErrorResponse) (+2 more)"
+    );
+}
+
+#[test]
+fn a_forward_error_drops_the_api_prefix_and_a_missing_pod_is_gone() {
+    assert_eq!(forward_error("ApiError: pods \"web-1\" not found: NotFound"), "pod is gone");
+    assert_eq!(forward_error("ApiError: connection refused"), "connection refused");
+    assert_eq!(forward_error("timed out"), "timed out");
+}
+
+#[test]
 fn a_bind_failure_while_busy_only_flashes() {
     let mut app = forward_app("po", "web-abc", false);
     app.update(forward_planned(object("po", "shop", "web-abc"), vec![port_choice("web/http/TCP", 80, None)]));
