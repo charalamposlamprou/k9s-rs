@@ -223,6 +223,7 @@ fn live_changes_highlight_until_a_tick_expires_them_relists_never_do() {
             r.cells = cells.into();
         })
     };
+    assert_eq!(app.clock, None, "no clock until an event brings one");
     let t0 = Instant::now();
     let rows = |app: &mut App, rows: Vec<RowRef>, relist: bool, at: Instant| {
         app.update(AppEvent::Rows { view: id, rows, relist, at })
@@ -233,11 +234,11 @@ fn live_changes_highlight_until_a_tick_expires_them_relists_never_do() {
     rows(&mut app, vec![pod("web", "Running"), pod("db", "Running")], false, t0);
     assert!(top_table(&app).model.recent("default/web", t0));
     assert!(!top_table(&app).model.recent("default/db", t0));
-    assert!(app.clock >= t0, "the clock follows the events");
+    assert_eq!(app.clock, Some(t0), "the clock is the events' time");
     app.update(AppEvent::Tick(t0 + Duration::from_secs(2)));
-    assert!(top_table(&app).model.recent("default/web", app.clock));
+    assert!(top_table(&app).model.recent("default/web", app.clock.unwrap()));
     app.update(AppEvent::Tick(t0 + crate::model::table::HIGHLIGHT_FOR));
-    assert!(!top_table(&app).model.recent("default/web", app.clock), "expired after 3 s");
+    assert!(!top_table(&app).model.recent("default/web", app.clock.unwrap()), "expired after 3 s");
 }
 
 #[test]

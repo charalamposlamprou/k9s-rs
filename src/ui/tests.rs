@@ -8,6 +8,7 @@ use crate::model::row::{Health, Row};
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
+use ratatui::style::{Color, Modifier};
 
 /// 2026-01-01T00:00:00Z; "now" is a day and an hour later.
 const T0: i64 = 1_767_225_600;
@@ -839,7 +840,7 @@ fn the_light_palette_colors_the_screen() {
     };
     // The selected row is on the cursor tint; a failing one is in the error color.
     let (x, y) = find("api-1");
-    assert_eq!((buf[(x, y)].fg, buf[(x, y)].bg), (ratatui::style::Color::Reset, light.cursor_bg));
+    assert_eq!((buf[(x, y)].fg, Some(buf[(x, y)].bg)), (light.cursor_fg, light.cursor_bg));
     let (x, y) = find("web-crash");
     assert_eq!(buf[(x, y)].fg, light.error);
     assert_ne!(light.accent, theme::Palette::dark().accent);
@@ -1175,18 +1176,73 @@ fn the_cursor_keeps_a_failing_rows_colour_in_every_palette() {
         let buf = buffer_with(palette, &mut app);
         let (x, y) = find(&buf, "web-crash");
         let cell = &buf[(x, y)];
-        assert_eq!((cell.fg, cell.bg), (palette.error, palette.cursor_bg), "{palette:?}");
-        assert!(cell.modifier.contains(ratatui::style::Modifier::BOLD));
+        let tint = palette.cursor_bg.unwrap_or(Color::Reset);
+        assert_eq!((cell.fg, cell.bg), (palette.error, tint), "{palette:?}");
+        assert!(cell.modifier.contains(Modifier::BOLD));
         // The status cell too, not just the name.
         let (sx, sy) = find(&buf, "CrashLoopBackOff");
-        assert_eq!((buf[(sx, sy)].fg, buf[(sx, sy)].bg), (palette.error, palette.cursor_bg));
+        assert_eq!((buf[(sx, sy)].fg, buf[(sx, sy)].bg), (palette.error, tint));
         // The bar in the gutter, in the accent.
         assert_eq!(buf[(0, y)].symbol(), "▌");
         assert_eq!(buf[(0, y)].fg, palette.accent);
-        // Readable: the tint is neither the error colour nor the accent.
-        assert_ne!(palette.cursor_bg, palette.error);
-        assert_ne!(palette.cursor_bg, palette.accent);
+        // Readable: a tint is neither the error colour nor the accent.
+        assert_ne!(palette.cursor_bg, Some(palette.error));
+        assert_ne!(palette.cursor_bg, Some(palette.accent));
     }
+}
+
+#[test]
+fn high_contrast_underlines_the_cursor_instead_of_tinting_it() {
+    let hc = theme::Palette::high_contrast();
+    assert_eq!(hc.cursor_bg, None);
+    let mut app = app("shop", false);
+    pods(&mut app, &[("shop", "api-1", 45), ("shop", "web-crash", 60)]);
+    keys(&mut app, "j");
+    let buf = buffer_with(hc, &mut app);
+    let (x, y) = find(&buf, "web-crash");
+    for cx in [x, find(&buf, "CrashLoopBackOff").0] {
+        let cell = &buf[(cx, y)];
+        assert_eq!((cell.fg, cell.bg), (hc.error, Color::Reset), "no tint");
+        assert!(cell.modifier.contains(Modifier::BOLD | Modifier::UNDERLINED), "{:?}", cell.modifier);
+    }
+    assert_eq!(buf[(0, y)].symbol(), "▌", "the bar stays");
+    // Rows off the cursor are not underlined.
+    let (x, y) = find(&buf, "api-1");
+    assert!(!buf[(x, y)].modifier.contains(Modifier::UNDERLINED));
+}
+
+#[test]
+fn an_ok_row_under_the_cursor_has_an_explicit_colour_in_every_palette() {
+    for palette in [theme::Palette::dark(), theme::Palette::light(), theme::Palette::high_contrast()] {
+        let mut app = app("shop", false);
+        pods(&mut app, &[("shop", "api-1", 45), ("shop", "web-crash", 60)]);
+        let buf = buffer_with(palette, &mut app);
+        let (x, y) = find(&buf, "api-1");
+        assert_ne!(palette.cursor_fg, Color::Reset, "{palette:?}");
+        assert_eq!(buf[(x, y)].fg, palette.cursor_fg, "{palette:?}");
+        assert_eq!(buf[(x, y)].bg, palette.cursor_bg.unwrap_or(Color::Reset));
+        assert_ne!(Some(palette.cursor_fg), palette.cursor_bg, "readable");
+    }
+}
+
+#[test]
+fn reconnecting_dims_the_cursor_bar_and_mark_too() {
+    let mut app = app("shop", false);
+    three_pods(&mut app);
+    keys(&mut app, " k");
+    let id = match app.top() {
+        Some(View::Table(t)) => t.id,
+        _ => panic!(),
+    };
+    let health = WatchHealth::Reconnecting { since: T0, error: "connection refused".into(), unreachable: true };
+    app.update(AppEvent::WatchHealth { view: id, health });
+    let buf = buffer_with(theme::Palette::dark(), &mut app);
+    let (x, y) = find(&buf, "api-7f9c");
+    assert_eq!(buf[(0, y)].symbol(), "▌");
+    assert!(buf[(0, y)].modifier.contains(Modifier::DIM), "the bar");
+    assert_eq!(buf[(x - 1, y)].symbol(), "●");
+    assert!(buf[(x - 1, y)].modifier.contains(Modifier::DIM), "the mark");
+    assert!(buf[(x, y)].modifier.contains(Modifier::DIM), "the row");
 }
 
 #[test]
@@ -1221,7 +1277,8 @@ fn a_relist_highlights_nothing() {
     // As after a reconnect: a whole new list, with a restart in it.
     pods(&mut app, &[("shop", "web-1", 45), ("shop", "api-7f9c", 3 * 86400), ("shop", "db-0", 5 * 3600 + 120)]);
     let Some(View::Table(t)) = app.top() else { panic!() };
-    assert!((0..t.model.total()).all(|i| !t.model.recent(&t.model.row(i).unwrap().key, app.clock)));
+    let clock = app.clock.expect("rows set the clock");
+    assert!((0..t.model.total()).all(|i| !t.model.recent(&t.model.row(i).unwrap().key, clock)));
 }
 
 #[test]

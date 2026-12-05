@@ -28,8 +28,13 @@ pub struct Palette {
     /// A success flash.
     pub ok: Color,
     /// The cursor row's background: a subtle tint that every health colour
-    /// (and the default text) stays readable on.
-    pub cursor_bg: Color,
+    /// and `cursor_fg` stay readable on. None: no tint (see `cursor_modifier`).
+    pub cursor_bg: Option<Color>,
+    /// The text of an Ok row under the cursor; other rows keep their
+    /// health colour. Explicit, so it never depends on the terminal's own.
+    pub cursor_fg: Color,
+    /// Added to the cursor row.
+    pub cursor_modifier: Modifier,
     /// The name of a row that just changed.
     pub changed: Color,
     /// Context badges, (background, text), by [`BadgeColor`]: red, amber,
@@ -48,9 +53,11 @@ impl Palette {
             on_accent: Color::Black,
             on_warn: Color::Black,
             emphasis: Modifier::empty(),
-            ok: Color::Indexed(71),         // green
-            cursor_bg: Color::Indexed(236), // near-black grey
-            changed: Color::Indexed(177),   // violet
+            ok: Color::Indexed(71),               // green
+            cursor_bg: Some(Color::Indexed(235)), // near-black grey
+            cursor_fg: Color::Indexed(255),       // near-white
+            cursor_modifier: Modifier::BOLD,
+            changed: Color::Indexed(177), // violet
             badges: [
                 (Color::Indexed(160), Color::Indexed(231)),
                 (Color::Indexed(214), Color::Black),
@@ -70,9 +77,11 @@ impl Palette {
             on_accent: Color::Indexed(231),
             on_warn: Color::Indexed(231),
             emphasis: Modifier::empty(),
-            ok: Color::Indexed(28),         // dark green
-            cursor_bg: Color::Indexed(254), // pale grey
-            changed: Color::Indexed(90),    // dark magenta
+            ok: Color::Indexed(28),               // dark green
+            cursor_bg: Some(Color::Indexed(254)), // pale grey
+            cursor_fg: Color::Indexed(235),       // near-black
+            cursor_modifier: Modifier::BOLD,
+            changed: Color::Indexed(90), // dark magenta
             badges: [
                 (Color::Indexed(160), Color::Indexed(231)),
                 (Color::Indexed(172), Color::Black),
@@ -94,7 +103,11 @@ impl Palette {
             on_warn: Color::Black,
             emphasis: Modifier::BOLD,
             ok: Color::LightGreen,
-            cursor_bg: Color::DarkGray,
+            // No 16-color tint keeps red, yellow and grey text readable
+            // everywhere, so the cursor is underlined instead.
+            cursor_bg: None,
+            cursor_fg: Color::White,
+            cursor_modifier: Modifier::BOLD.union(Modifier::UNDERLINED),
             changed: Color::LightMagenta,
             badges: [
                 (Color::Red, Color::White),
@@ -212,9 +225,23 @@ pub fn selected() -> Style {
     Style::new().fg(p.on_accent).bg(p.accent).add_modifier(p.emphasis)
 }
 
-/// The cursor row in a table: its health colour, bold, on the cursor tint.
+/// The cursor row in a table: its health colour (`cursor_fg` when Ok),
+/// on the cursor tint if the palette has one, plus `cursor_modifier`.
 pub fn cursor(h: Health) -> Style {
-    health(h).bg(current().cursor_bg).add_modifier(Modifier::BOLD)
+    let p = current();
+    let style = match h {
+        Health::Ok => Style::new().fg(p.cursor_fg),
+        _ => health(h),
+    };
+    cursor_tint(style.add_modifier(p.cursor_modifier))
+}
+
+/// `style` on the cursor tint, if the palette has one.
+pub fn cursor_tint(style: Style) -> Style {
+    match current().cursor_bg {
+        Some(bg) => style.bg(bg),
+        None => style,
+    }
 }
 
 /// The bar that marks the cursor row, at the table's left edge.

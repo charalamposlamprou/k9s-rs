@@ -29,8 +29,9 @@ type Col<'a> = (&'a str, u16, ColKind, SortKey, Option<usize>, bool);
 
 /// Draws `view` and returns how many rows fit, for paging.
 ///
-/// `now` is for ages; `clock` for which rows changed recently.
-pub fn draw(buf: &mut Buffer, area: Rect, view: &mut TableView, now: i64, clock: Instant) -> usize {
+/// `now` is for ages; `clock` for which rows changed recently (none
+/// before the first tick or rows).
+pub fn draw(buf: &mut Buffer, area: Rect, view: &mut TableView, now: i64, clock: Option<Instant>) -> usize {
     // Rows below the border and the header line.
     let height = area.height.saturating_sub(3) as usize;
     let offset = view.model.scroll(height);
@@ -174,21 +175,20 @@ pub fn draw(buf: &mut Buffer, area: Rect, view: &mut TableView, now: i64, clock:
             style =
                 if selected { style.add_modifier(Modifier::DIM) } else { theme::label().add_modifier(Modifier::DIM) };
         }
+        // While reconnecting, the bar and the mark dim with the row.
+        let dim = |s: ratatui::style::Style| if reconnecting { s.add_modifier(Modifier::DIM) } else { s };
         if selected {
             buf.set_style(Rect::new(inner.x, y, inner.width, 1), style);
             // The bar takes the left border's place on the cursor row, so
             // it costs no column; a mark keeps its own gutter next to it.
-            buf.set_string(area.x, y, "▌", theme::cursor_bar());
+            buf.set_string(area.x, y, "▌", dim(theme::cursor_bar()));
         }
         if model.is_marked(row) {
-            buf.set_string(
-                inner.x,
-                y,
-                "●",
-                if selected { theme::marker().bg(theme::current().cursor_bg) } else { theme::marker() },
-            );
+            let mark = if selected { dim(theme::cursor_tint(theme::marker())) } else { theme::marker() };
+            buf.set_string(inner.x, y, "●", mark);
         }
-        let name_style = if model.recent(&row.key, clock) { style.patch(theme::changed()) } else { style };
+        let name_style =
+            if clock.is_some_and(|c| model.recent(&row.key, c)) { style.patch(theme::changed()) } else { style };
         let mut x = body.x;
         for (i, (_, w, kind, _, cell, _)) in layout.iter().enumerate() {
             if *w == 0 {

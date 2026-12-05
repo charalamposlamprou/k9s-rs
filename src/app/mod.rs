@@ -387,9 +387,10 @@ pub struct App {
     pub history_prev: Option<usize>,
     /// Unix seconds, refreshed every tick; ages are drawn against it.
     pub now: i64,
-    /// The instant of the last tick or row update; change highlights are
-    /// drawn against it.
-    pub clock: Instant,
+    /// The latest instant a tick or row update brought; change highlights
+    /// are drawn against it. None until the first one: the App never reads
+    /// the clock itself.
+    pub clock: Option<Instant>,
     /// Rows the table showed in the last frame, for page up/down.
     pub page: usize,
     /// Namespaces for 1-9, in the order they were first used.
@@ -439,7 +440,7 @@ impl App {
             history_pos: 0,
             history_prev: None,
             now: age::now(),
-            clock: Instant::now(),
+            clock: None,
             page: 20,
             favorites: Vec::new(),
             start_view: StartView::default(),
@@ -692,10 +693,10 @@ impl App {
             AppEvent::Input(_) => {}
             AppEvent::Tick(at) => {
                 self.now = age::now();
-                self.clock = self.clock.max(at);
+                let clock = self.advance_clock(at);
                 for v in &mut self.views {
                     if let View::Table(t) = v {
-                        t.model.prune(self.clock);
+                        t.model.prune(clock);
                     }
                 }
                 if self.flash.as_ref().is_some_and(|f| f.until <= Instant::now()) {
@@ -752,7 +753,7 @@ impl App {
                     } else {
                         t.model.apply_rows(rows, at);
                     }
-                    self.clock = self.clock.max(at);
+                    self.advance_clock(at);
                     self.dirty = true;
                 }
             }
@@ -931,6 +932,13 @@ impl App {
         let id = self.next_view;
         self.next_view += 1;
         id
+    }
+
+    /// Moves the clock on to `at` (never back) and returns it.
+    fn advance_clock(&mut self, at: Instant) -> Instant {
+        let clock = self.clock.map_or(at, |c| c.max(at));
+        self.clock = Some(clock);
+        clock
     }
 
     fn table_by_id(&mut self, id: ViewId) -> Option<&mut TableView> {
