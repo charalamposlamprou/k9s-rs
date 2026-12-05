@@ -455,8 +455,8 @@ streams don't come back, and a kubeconfig without a usable context is a hard err
   grace period 0) act on marks, else on the cursor row; the confirmation names the count and
   the first objects. Kill asks too (unlike k9s).
 - **Nodes**: `u` cordon/uncordon; `r` drain = cordon + evictions via the Eviction API,
-  skipping DaemonSet and static pods, retrying PDB refusals up to 60 s and reporting what
-  stayed. The confirmation lists what would be evicted and how many pods use emptyDir.
+  skipping DaemonSet and static pods, retrying PDB refusals up to 60 s, waiting up to 5 min
+  for evicted pods to terminate, and reporting what stayed. The confirmation lists what would be evicted and how many pods use emptyDir.
 - **CronJob `t` trigger**: a Job from the jobTemplate, owned by the CronJob, annotated as a
   manual run. **Deployment `ctrl-l` rollback** to the previous ReplicaSet revision.
 - All confirmed, all refused in read-only (app and client).
@@ -465,7 +465,11 @@ streams don't come back, and a kubeconfig without a usable context is a hard err
   concurrently, retrying every 2 s until a 60 s deadline, and a 404 counts as evicted. The drain
   dialog also warns about pods that have no controller and lists the first five it will evict.
   The drain lists the node's pods again after cordoning, so pods that arrived since the plan
-  are evicted too. Rollback writes `spec.template` with a JSON Patch guarded by a `test` on the
+  are evicted too. Each accepted eviction is followed by a `get` every 2 s until the pod is
+  gone (NotFound, or a new uid under the same name, as a StatefulSet recreates it), up to 5 min
+  from the start; the progress line adds `waiting for <n> to terminate`, the result is
+  `drained <node>: <n> pods gone`, and pods still there at the cap (`, <t> still terminating`)
+  make it an error. Rollback writes `spec.template` with a JSON Patch guarded by a `test` on the
   current revision (a rollout that landed meanwhile rejects it), so the server assigns a new
   revision the way `kubectl rollout undo` does; a paused deployment is refused. Plans from a
   context that was switched away from, or that arrive while a dialog is open, are dropped.

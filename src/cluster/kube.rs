@@ -241,7 +241,12 @@ impl Cluster for KubeCluster {
         namespace: Option<&str>,
         name: &str,
     ) -> Result<DynamicObject, ClusterError> {
-        Ok(self.dynamic_api(kind, namespace).get(name).await?)
+        match self.dynamic_api(kind, namespace).get(name).await {
+            Err(e) if matches!(&e, ::kube::Error::Api(s) if s.code == 404) => {
+                Err(ClusterError::NotFound(error_chain(&e)))
+            }
+            done => Ok(done?),
+        }
     }
 
     async fn list(

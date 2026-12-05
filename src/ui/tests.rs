@@ -1365,7 +1365,10 @@ fn pod_with_uid(app: &mut App) {
 }
 
 fn help_screen(app: &mut App) -> String {
-    render_at(app, 120, 40)
+    // The overlay hides the start of the version; strip what peeks out.
+    let v = env!("CARGO_PKG_VERSION");
+    let tail = &v[v.find('.').unwrap_or(0)..];
+    render_at(app, 120, 40).replace(&format!("╮{tail} "), "╮.Y.Z ")
 }
 
 #[test]

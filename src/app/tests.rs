@@ -2024,7 +2024,7 @@ fn r_on_a_node_plans_a_drain_and_the_confirmation_lists_the_plan() {
     let [Effect::PlanDrain { node, pods_kind }] = &effects[..] else { panic!("{effects:?}") };
     assert_eq!((node.as_str(), pods_kind.plural.as_str()), ("n1", "pods"));
     let plan = DrainPlan {
-        evict: vec![("shop".into(), "a".into()), ("shop".into(), "b".into())],
+        evict: vec![("shop".into(), "a".into(), "u-a".into()), ("shop".into(), "b".into(), "u-b".into())],
         daemonset: 3,
         mirror: 1,
         terminating: 1,
@@ -2072,7 +2072,7 @@ fn a_drain_dialog_with_only_static_pods_skipped_does_not_mention_daemonsets() {
 #[test]
 fn a_drain_dialog_lists_the_first_five_pods_and_counts_the_rest() {
     let mut app = nodes_app("Ready");
-    let evict = (0..8).map(|i| ("shop".to_owned(), format!("p{i}"))).collect();
+    let evict = (0..8).map(|i| ("shop".to_owned(), format!("p{i}"), format!("u{i}"))).collect();
     app.update(AppEvent::DrainPlanned {
         context: "kind-dev".into(),
         node: "n1".into(),
@@ -2099,7 +2099,7 @@ fn a_plan_that_arrives_after_a_context_switch_opens_no_dialog() {
     app.update(AppEvent::DrainPlanned {
         context: old.clone(),
         node: "n1".into(),
-        plan: Ok(DrainPlan { evict: vec![("shop".into(), "a".into())], ..DrainPlan::default() }),
+        plan: Ok(DrainPlan { evict: vec![("shop".into(), "a".into(), "u-a".into())], ..DrainPlan::default() }),
     });
     assert!(app.overlay.is_none());
     let t = ObjectRef {

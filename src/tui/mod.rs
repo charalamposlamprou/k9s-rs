@@ -40,7 +40,7 @@ use crate::config::Settings;
 use crate::explain_gather::gather;
 use crate::model::age;
 use crate::model::columns::ColumnSet;
-use crate::model::drain::{DrainPlan, drain_plan};
+use crate::model::drain::{DrainPlan, count, drain_plan};
 use crate::model::explain::explain;
 use crate::model::ports::{ForwardInfo, ForwardState, pod_ports, resolve_service, service_ports};
 use crate::model::registry::ResourceKind;
@@ -1069,6 +1069,8 @@ async fn resolve_service_pod(
 const DRAIN_RETRY: Duration = Duration::from_secs(2);
 /// ...until this long after the drain started.
 const DRAIN_GIVE_UP: Duration = Duration::from_secs(60);
+/// Evicted pods are waited for until this long after the drain started.
+const TERMINATE_WAIT: Duration = Duration::from_secs(5 * 60);
 
 /// The pods on `node` and what draining it does to them.
 async fn plan_drain(cluster: &dyn Cluster, pods_kind: &ResourceKind, node: &str) -> Result<DrainPlan, String> {
@@ -1083,18 +1085,32 @@ async fn plan_drain(cluster: &dyn Cluster, pods_kind: &ResourceKind, node: &str)
 
 /// How one eviction ended, when it didn't fail.
 enum Eviction {
-    Done,
+    /// Evicted, and the pod is gone.
+    Gone,
+    /// Evicted, but the pod was still there when the drain stopped waiting.
+    Terminating,
     /// Still refused (429) when the drain gave up; `budget` if the refusal
     /// says a disruption budget did it.
-    Refused {
-        budget: bool,
-    },
+    Refused { budget: bool },
+}
+
+/// Whether the pod `uid` named `ns/name` is gone: not found, or the name
+/// now belongs to a new pod (a StatefulSet's). A failed or slow lookup
+/// says it isn't.
+async fn pod_gone(cluster: &dyn Cluster, pods_kind: &ResourceKind, ns: &str, name: &str, uid: &str) -> bool {
+    match tokio::time::timeout(REQUEST_TIMEOUT, cluster.get(pods_kind, Some(ns), name)).await {
+        Ok(Err(ClusterError::NotFound(_))) => true,
+        Ok(Ok(pod)) => !uid.is_empty() && pod.metadata.uid.as_deref() != Some(uid),
+        Ok(Err(_)) | Err(_) => false,
+    }
 }
 
 /// Cordons `node`, then lists its pods again (some may have arrived since
 /// the plan) and evicts them all at once. An eviction a disruption budget
-/// refuses is retried every `retry` until `give_up` after the start.
-/// Cordoning failing is an error; so is any other failed eviction.
+/// refuses is retried every `retry` until `give_up` after the start. Each
+/// evicted pod is then polled every `retry` until it is gone, up to
+/// [`TERMINATE_WAIT`] after the start; pods still there then make it an
+/// error. Cordoning failing is an error; so is any other failed eviction.
 async fn drain_node(
     cluster: Arc<dyn Cluster>,
     node: &str,
@@ -1108,42 +1124,49 @@ async fn drain_node(
         Ok(Err(e)) => return Err(format!("cordoning {node}: {e}")),
         Err(_) => return Err(format!("cordoning {node}: timed out")),
     }
-    let deadline = tokio::time::Instant::now() + give_up;
+    let started = tokio::time::Instant::now();
+    let deadline = started + give_up;
+    let stop_waiting = started + TERMINATE_WAIT;
     let plan = tokio::time::timeout(REQUEST_TIMEOUT, plan_drain(&*cluster, pods_kind, node))
         .await
         .unwrap_or_else(|_| Err("timed out".into()))
         .map_err(|e| format!("cordoned {node}, but listing its pods: {e}"))?;
-    // (evicted, refused for now and retrying), for the progress line.
-    let counts = Mutex::new((0usize, 0usize));
+    // (evicted, refused for now and retrying, evicted and waiting to go),
+    // for the progress line.
+    let counts = Mutex::new((0usize, 0usize, 0usize));
     let total = plan.evict.len();
-    let tell = |change: &dyn Fn(&mut (usize, usize))| {
+    let tell = |change: &dyn Fn(&mut (usize, usize, usize))| {
         let mut c = counts.lock().expect("not poisoned");
         change(&mut c);
         let mut text = format!("draining {node} · evicted {}/{total}", c.0);
         if c.1 > 0 {
             text.push_str(&format!(" · {} refused (429), retrying", c.1));
         }
+        if c.2 > 0 {
+            text.push_str(&format!(" · waiting for {} to terminate", c.2));
+        }
         status.set(text);
     };
     tell(&|_| {});
     // All at once: every pod retries until the shared deadline, so pods a
     // budget holds back can't starve the ones queued behind them.
-    let calls = plan.evict.iter().map(|(ns, name)| {
-        let (cluster, ns, name, tell) = (cluster.clone(), ns.clone(), name.clone(), &tell);
+    let calls = plan.evict.iter().map(|(ns, name, uid)| {
+        let (cluster, tell) = (cluster.clone(), &tell);
         async move {
             let mut refused = false;
-            // Out of the retrying count, however this pod ends.
+            // Out of the retrying count, however this pod's eviction ends.
             let settle = |refused: bool, evicted: bool| {
                 tell(&|c| {
                     c.1 -= usize::from(refused);
                     c.0 += usize::from(evicted);
+                    c.2 += usize::from(evicted);
                 })
             };
             loop {
-                match tokio::time::timeout(REQUEST_TIMEOUT, cluster.evict(&ns, &name)).await {
+                match tokio::time::timeout(REQUEST_TIMEOUT, cluster.evict(ns, name)).await {
                     Ok(Ok(())) => {
                         settle(refused, true);
-                        return Ok(Eviction::Done);
+                        break;
                     }
                     Ok(Err(ClusterError::Blocked(_))) if tokio::time::Instant::now() + retry <= deadline => {
                         if !refused {
@@ -1166,18 +1189,35 @@ async fn drain_node(
                     }
                 }
             }
+            // Evicted: wait for the pod to go.
+            let ended = loop {
+                if pod_gone(&*cluster, pods_kind, ns, name, uid).await {
+                    break Eviction::Gone;
+                }
+                let now = tokio::time::Instant::now();
+                if now >= stop_waiting {
+                    break Eviction::Terminating;
+                }
+                tokio::time::sleep_until((now + retry).min(stop_waiting)).await;
+            };
+            tell(&|c| c.2 -= 1);
+            Ok(ended)
         }
     });
     let results: Vec<Result<Eviction, String>> = futures::future::join_all(calls).await;
-    let evicted = results.iter().filter(|r| matches!(r, Ok(Eviction::Done))).count();
+    let gone = results.iter().filter(|r| matches!(r, Ok(Eviction::Gone))).count();
+    let terminating = results.iter().filter(|r| matches!(r, Ok(Eviction::Terminating))).count();
     let refused = results.iter().filter(|r| matches!(r, Ok(Eviction::Refused { .. }))).count();
     let budget = results.iter().any(|r| matches!(r, Ok(Eviction::Refused { budget: true })));
     let failed = results.iter().filter(|r| r.is_err()).count();
     let mut msg = if plan.evict.is_empty() {
         format!("drained {node}: nothing to evict")
     } else {
-        format!("drained {node}: evicted {evicted}")
+        format!("drained {node}: {} gone", count(gone, "pod"))
     };
+    if terminating > 0 {
+        msg.push_str(&format!(", {terminating} still terminating"));
+    }
     if refused > 0 {
         let why = if budget { "blocked by a disruption budget" } else { "refused (429)" };
         msg.push_str(&format!(", {refused} still {why}"));
@@ -1187,6 +1227,7 @@ async fn drain_node(
     }
     match results.into_iter().find_map(Result::err) {
         Some(first) => Err(format!("{msg}; {failed} failed: {first}")),
+        None if terminating > 0 => Err(msg),
         None => Ok(msg),
     }
 }
@@ -1318,7 +1359,7 @@ mod tests {
             "pods",
             serde_json::from_value(serde_json::json!({
                 "apiVersion": "v1", "kind": "Pod",
-                "metadata": {"name": name, "namespace": "shop", "ownerReferences": owners},
+                "metadata": {"name": name, "namespace": "shop", "uid": format!("uid-{name}"), "ownerReferences": owners},
                 "spec": {"nodeName": node, "containers": []}
             }))
             .unwrap(),
@@ -1345,7 +1386,7 @@ mod tests {
         let cluster = Arc::new(cluster);
         let start = tokio::time::Instant::now();
         let res = drain(cluster.clone()).await;
-        assert_eq!(res, Ok("drained n1: evicted 2, 1 still blocked by a disruption budget".into()));
+        assert_eq!(res, Ok("drained n1: 2 pods gone, 1 still blocked by a disruption budget".into()));
         assert_eq!(start.elapsed(), Duration::from_secs(60));
         let changes = cluster.changes.lock().unwrap().clone();
         assert_eq!(changes[0], "cordon nodes n1 on");
@@ -1359,7 +1400,7 @@ mod tests {
         let mut cluster = cluster_with(&["a", "b"]);
         cluster.evict_throttled = vec!["shop/b".into()];
         let res = drain(Arc::new(cluster)).await;
-        assert_eq!(res, Ok("drained n1: evicted 1, 1 still refused (429)".into()));
+        assert_eq!(res, Ok("drained n1: 1 pod gone, 1 still refused (429)".into()));
     }
 
     #[tokio::test(start_paused = true)]
@@ -1369,7 +1410,7 @@ mod tests {
         assert_eq!(planned.evict.len(), 1);
         put_pod(&cluster, "late", "n1", Some("ReplicaSet"));
         let res = drain(cluster.clone()).await;
-        assert_eq!(res, Ok("drained n1: evicted 2".into()));
+        assert_eq!(res, Ok("drained n1: 2 pods gone".into()));
         let changes = cluster.changes.lock().unwrap().clone();
         assert!(changes.contains(&"evict pods shop/late".to_owned()), "{changes:?}");
     }
@@ -1380,7 +1421,7 @@ mod tests {
         put_pod(&cluster, "ds1", "n1", Some("DaemonSet"));
         put_pod(&cluster, "ds2", "n1", Some("DaemonSet"));
         let res = drain(Arc::new(cluster)).await;
-        assert_eq!(res, Ok("drained n1: evicted 1; skipped 2 DaemonSet pods".into()));
+        assert_eq!(res, Ok("drained n1: 1 pod gone; skipped 2 DaemonSet pods".into()));
     }
 
     #[tokio::test(start_paused = true)]
@@ -1392,7 +1433,7 @@ mod tests {
             cluster.evict_blocked.lock().unwrap().insert(format!("shop/{n}"), 15); // 15 x 2 s = 30 s
         }
         let res = drain(Arc::new(cluster)).await;
-        assert_eq!(res, Ok("drained n1: evicted 7".into()));
+        assert_eq!(res, Ok("drained n1: 7 pods gone".into()));
     }
 
     #[tokio::test(start_paused = true)]
@@ -1400,7 +1441,7 @@ mod tests {
         let mut cluster = cluster_with(&["a", "hung"]);
         cluster.evict_hanging = vec!["shop/hung".into()];
         let res = drain(Arc::new(cluster)).await;
-        assert_eq!(res, Err("drained n1: evicted 1; 1 failed: shop/hung: timed out".into()));
+        assert_eq!(res, Err("drained n1: 1 pod gone; 1 failed: shop/hung: timed out".into()));
     }
 
     #[tokio::test(start_paused = true)]
@@ -1499,7 +1540,7 @@ mod tests {
         cluster.insert("pods", pod("elsewhere", "n2"));
         let kind = crate::model::registry::Registry::builtin().lookup("po").unwrap().clone();
         let plan = plan_drain(&cluster, &kind, "n1").await.unwrap();
-        assert_eq!(plan.evict, [("shop".to_owned(), "here".to_owned())]);
+        assert_eq!(plan.evict, [("shop".to_owned(), "here".to_owned(), String::new())]);
     }
 
     #[tokio::test]
@@ -1583,13 +1624,74 @@ mod tests {
         let (mut exec, mut rx) = executor(Arc::new(cluster));
         exec.run(Effect::Drain { node: "n1".into(), pods_kind: Box::new(pods_kind()) });
         let (_, texts, result) = progress_until_finished(&mut rx).await;
-        assert_eq!(result, Ok("drained n1: evicted 3".into()));
+        assert_eq!(result, Ok("drained n1: 3 pods gone".into()));
         assert_eq!(texts[0], "draining n1", "{texts:?}");
         assert!(texts.contains(&"draining n1 · evicted 2/3 · 1 refused (429), retrying".to_owned()), "{texts:?}");
         let counts: Vec<usize> = texts[1..].iter().map(|t| done_count(t)).collect();
         assert!(counts.windows(2).all(|w| w[0] <= w[1]), "{texts:?}");
         // Throttled: a 6 s drain doesn't send a Progress per poll.
         assert!(texts.len() <= 6 * 4 + 2, "{}", texts.len());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_drain_waits_for_an_evicted_pod_to_terminate() {
+        let cluster = cluster_with(&["a", "slow"]);
+        cluster.evict_lingering.lock().unwrap().insert("shop/slow".into(), 3);
+        let cluster = Arc::new(cluster);
+        let (mut exec, mut rx) = executor(cluster.clone());
+        let start = tokio::time::Instant::now();
+        exec.run(Effect::Drain { node: "n1".into(), pods_kind: Box::new(pods_kind()) });
+        let (_, texts, result) = progress_until_finished(&mut rx).await;
+        assert_eq!(result, Ok("drained n1: 2 pods gone".into()));
+        assert!(texts.contains(&"draining n1 · evicted 2/2 · waiting for 1 to terminate".to_owned()), "{texts:?}");
+        // Found by three polls 2 s apart, gone at the fourth.
+        assert_eq!(start.elapsed(), Duration::from_secs(6));
+        assert!(cluster.get(&pods_kind(), Some("shop"), "slow").await.is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_pod_that_never_goes_away_is_reported_after_five_minutes() {
+        let cluster = cluster_with(&["a", "forever"]);
+        cluster.evict_lingering.lock().unwrap().insert("shop/forever".into(), usize::MAX);
+        let start = tokio::time::Instant::now();
+        let res = drain(Arc::new(cluster)).await;
+        assert_eq!(res, Err("drained n1: 1 pod gone, 1 still terminating".into()));
+        assert_eq!(start.elapsed(), TERMINATE_WAIT);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_pod_recreated_under_the_same_name_counts_as_gone() {
+        let mut cluster = cluster_with(&["db-0"]);
+        cluster.evict_recreates = vec!["shop/db-0".into()];
+        let cluster = Arc::new(cluster);
+        let res = drain(cluster.clone()).await;
+        assert_eq!(res, Ok("drained n1: 1 pod gone".into()));
+        let again = cluster.get(&pods_kind(), Some("shop"), "db-0").await.unwrap();
+        assert_ne!(again.metadata.uid.as_deref(), Some("uid-db-0"), "a new pod took the name");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_pod_refused_then_evicted_waits_like_the_others() {
+        let cluster = cluster_with(&["slow"]);
+        cluster.evict_blocked.lock().unwrap().insert("shop/slow".into(), 2);
+        cluster.evict_lingering.lock().unwrap().insert("shop/slow".into(), 2);
+        let (mut exec, mut rx) = executor(Arc::new(cluster));
+        let start = tokio::time::Instant::now();
+        exec.run(Effect::Drain { node: "n1".into(), pods_kind: Box::new(pods_kind()) });
+        let (_, texts, result) = progress_until_finished(&mut rx).await;
+        assert_eq!(result, Ok("drained n1: 1 pod gone".into()));
+        assert!(texts.contains(&"draining n1 · evicted 0/1 · 1 refused (429), retrying".to_owned()), "{texts:?}");
+        assert!(texts.contains(&"draining n1 · evicted 1/1 · waiting for 1 to terminate".to_owned()), "{texts:?}");
+        // Refused twice (4 s), then found by two polls (4 s).
+        assert_eq!(start.elapsed(), Duration::from_secs(8));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failing_get_counts_as_still_terminating() {
+        let cluster = Arc::new(cluster_with(&["a"]));
+        *cluster.get_failing.lock().unwrap() = true;
+        let res = drain(cluster).await;
+        assert_eq!(res, Err("drained n1: 0 pods gone, 1 still terminating".into()));
     }
 
     #[tokio::test(start_paused = true)]

@@ -41,6 +41,15 @@ pub struct FakeCluster {
     pub evict_blocked: Mutex<HashMap<String, usize>>,
     /// "namespace/pod"s whose eviction never answers.
     pub evict_hanging: Vec<String>,
+    /// How many `get`s still find a pod after its eviction is accepted, by
+    /// "namespace/pod"; `usize::MAX` is forever. Any other evicted pod is
+    /// gone at once.
+    pub evict_lingering: Mutex<HashMap<String, usize>>,
+    /// "namespace/pod"s that a new pod (with a new uid) replaces under the
+    /// same name when evicted, as a StatefulSet does.
+    pub evict_recreates: Vec<String>,
+    /// While set, every `get` fails with an error other than NotFound.
+    pub get_failing: Mutex<bool>,
     /// Cordoning never answers.
     pub cordon_hanging: bool,
     /// "namespace/pod"s whose eviction is refused with a 429 that isn't a
@@ -62,6 +71,9 @@ pub struct FakeCluster {
     pub patches: Mutex<Vec<serde_json::Value>>,
     /// Every object created, in order.
     pub created: Mutex<Vec<DynamicObject>>,
+    /// Evicted pods `get` still finds, with how many more times, by
+    /// "namespace/pod".
+    terminating: Mutex<HashMap<String, usize>>,
     /// By plural.
     objects: Mutex<HashMap<String, Vec<DynamicObject>>>,
     live: broadcast::Sender<(String, WatchEvent)>,
@@ -85,6 +97,10 @@ impl FakeCluster {
             port_forward_hanging: false,
             evict_blocked: Mutex::default(),
             evict_hanging: Vec::new(),
+            evict_lingering: Mutex::default(),
+            evict_recreates: Vec::new(),
+            get_failing: Mutex::default(),
+            terminating: Mutex::default(),
             cordon_hanging: false,
             evict_throttled: Vec::new(),
             failing_deletes: Vec::new(),
@@ -104,6 +120,12 @@ impl FakeCluster {
             user: "kind-dev".into(),
             namespace: "default".into(),
             server: "https://127.0.0.1:6443/".into(),
+        }
+    }
+
+    fn remove_pod(&self, key: &str) {
+        if let Some(pods) = self.objects.lock().unwrap().get_mut("pods") {
+            pods.retain(|o| pod_key(o) != key);
         }
     }
 
@@ -131,6 +153,11 @@ impl Default for FakeCluster {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// "namespace/name".
+fn pod_key(obj: &DynamicObject) -> String {
+    format!("{}/{}", obj.metadata.namespace.as_deref().unwrap_or(""), obj.metadata.name.as_deref().unwrap_or(""))
 }
 
 fn in_scope(obj: &DynamicObject, params: &WatchParams) -> bool {
@@ -182,6 +209,21 @@ impl Cluster for FakeCluster {
         namespace: Option<&str>,
         name: &str,
     ) -> Result<DynamicObject, ClusterError> {
+        if *self.get_failing.lock().unwrap() {
+            return Err(ClusterError::Other("the server is unavailable".into()));
+        }
+        let key = format!("{}/{name}", namespace.unwrap_or(""));
+        if kind.plural == "pods" {
+            let mut terminating = self.terminating.lock().unwrap();
+            if let Some(n) = terminating.get_mut(&key) {
+                if *n == 0 {
+                    terminating.remove(&key);
+                    self.remove_pod(&key);
+                } else if *n != usize::MAX {
+                    *n -= 1;
+                }
+            }
+        }
         let objects = self.objects.lock().unwrap();
         objects
             .get(&kind.plural)
@@ -192,7 +234,7 @@ impl Cluster for FakeCluster {
                     && (namespace.is_none() || o.metadata.namespace.as_deref() == namespace)
             })
             .cloned()
-            .ok_or_else(|| ClusterError::Other(format!("{} {name:?} not found", kind.plural)))
+            .ok_or_else(|| ClusterError::NotFound(format!("{} {name:?} not found", kind.plural)))
     }
 
     /// Filters by namespace and an equality-only label selector
@@ -311,6 +353,16 @@ impl Cluster for FakeCluster {
             }
         }
         self.change(format!("evict pods {key}"));
+        if self.evict_recreates.contains(&key) {
+            let mut objects = self.objects.lock().unwrap();
+            for pod in objects.get_mut("pods").into_iter().flatten().filter(|o| pod_key(o) == key) {
+                pod.metadata.uid = Some(format!("{}-next", pod.metadata.uid.as_deref().unwrap_or("")));
+            }
+        } else if let Some(n) = self.evict_lingering.lock().unwrap().get(&key) {
+            self.terminating.lock().unwrap().insert(key, *n);
+        } else {
+            self.remove_pod(&key);
+        }
         Ok(())
     }
 

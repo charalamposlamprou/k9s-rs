@@ -1524,7 +1524,7 @@ impl App {
         let typed = typed.then(|| node.clone());
         let mut lines =
             vec![format!("Drain node {node}?"), format!("cordon it, then evict {}", count(plan.evict.len(), "pod"))];
-        lines.extend(plan.evict.iter().take(MAX_LISTED).map(|(ns, name)| format!("{ns}/{name}")));
+        lines.extend(plan.evict.iter().take(MAX_LISTED).map(|(ns, name, _)| format!("{ns}/{name}")));
         if plan.evict.len() > MAX_LISTED {
             lines.push(format!("…and {} more", plan.evict.len() - MAX_LISTED));
         }

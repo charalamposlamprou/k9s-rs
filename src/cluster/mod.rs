@@ -35,6 +35,9 @@ pub enum ClusterError {
     /// An eviction a disruption budget refuses for now (HTTP 429).
     #[error("{0}")]
     Blocked(String),
+    /// What was asked for isn't there (HTTP 404).
+    #[error("{0}")]
+    NotFound(String),
     #[error("{0}")]
     Other(String),
 }
