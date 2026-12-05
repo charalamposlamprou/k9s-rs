@@ -194,7 +194,13 @@ skin = "light"
 default_namespace = "payments"
 badge = "prod"                 # shown as [PROD] in the header, before READONLY
 badge_color = "red"            # red (the default) | amber | green | blue
+alias = "payments-eu"          # a short name for a long context name
 ```
+
+A context's `alias` is the short name shown for it; without one, an EKS ARN,
+a GKE name or a `kind-` context is shortened to its cluster name. `badge = ""`
+turns the badge off, and with it the guess of the environment (`PROD` and
+`STAGING` from whole words in the name, such as `prod`, `prd` or `stg`).
 
 A context's badge is uppercased and cut to 12 characters, so you can tell
 at a glance which cluster you are in. On a narrow header the user, cluster

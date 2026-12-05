@@ -138,7 +138,7 @@ fn header_line(app: &App, room: usize, width: usize) -> (Line<'static>, bool) {
             spans.extend([Span::styled(" k9s-rs ", theme::brand()), Span::raw(" ")]);
         }
         // Up front, so even a very narrow terminal shows them.
-        if let Some((text, color)) = &app.settings.badge {
+        if let Some((text, color)) = app.settings.badge.as_ref().filter(|(t, _)| !t.is_empty()) {
             spans.push(Span::styled(format!("[{text}]"), theme::badge(*color)));
             spans.push(Span::raw(" "));
         }

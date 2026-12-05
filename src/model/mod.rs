@@ -6,6 +6,7 @@ pub mod drain;
 pub mod explain;
 pub mod filter;
 pub mod guardrail;
+pub mod identity;
 pub mod jsonpath;
 pub mod pod_status;
 pub mod ports;
