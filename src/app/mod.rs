@@ -206,6 +206,9 @@ pub enum Effect {
     SwitchContext(String),
     /// Switches the palette; the runtime resolves `auto`.
     SetSkin(Skin),
+    /// Sets the terminal's title (the runtime saved the old one at start,
+    /// and restores it on exit).
+    SetTitle(String),
     /// Remembers the context's namespaces for the next run.
     SaveNamespaces {
         context: String,
@@ -303,11 +306,37 @@ pub enum ServerVersion {
     NoContext,
 }
 
+/// How a flash reads: a success or a hint, a refusal (read-only, a
+/// guardrail), or a failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlashLevel {
+    Info,
+    Warn,
+    Error,
+}
+
+impl FlashLevel {
+    /// Shown before the text, so the level never rests on colour alone.
+    pub fn marker(self) -> &'static str {
+        match self {
+            FlashLevel::Info => "✓",
+            FlashLevel::Warn => "!",
+            FlashLevel::Error => "✗",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Flash {
     pub text: String,
-    pub error: bool,
+    pub level: FlashLevel,
     until: Instant,
+}
+
+impl Flash {
+    pub fn is_error(&self) -> bool {
+        self.level == FlashLevel::Error
+    }
 }
 
 /// What the command line asked to open first.
@@ -366,6 +395,13 @@ pub struct App {
     last_namespace: String,
     /// What was last saved (or loaded) of the favorites and last namespace.
     saved: (Vec<String>, String),
+    /// `ctrl-e`: no header and no hint bar, in every view.
+    pub compact: bool,
+    /// `F` in a document view: the view alone (see [`App::fullscreen_now`]).
+    pub fullscreen: bool,
+    /// The namespace the terminal title last named: a change sends a new
+    /// title. (A context switch starts over, and sends one from `start`.)
+    titled_ns: Option<String>,
     next_view: ViewId,
     quit: bool,
     dirty: bool,
@@ -399,6 +435,9 @@ impl App {
             first_context: false,
             last_namespace: namespace.clone(),
             saved: (Vec::new(), String::new()),
+            compact: false,
+            fullscreen: false,
+            titled_ns: Some(namespace.clone()),
             next_view: 1,
             quit: false,
             dirty: true,
@@ -448,7 +487,7 @@ impl App {
     pub fn flash_config_warnings(&mut self, warnings: &[String]) {
         let Some(first) = warnings.first() else { return };
         let more = warnings.len() - 1;
-        self.flash_error(if more == 0 { first.clone() } else { format!("{first} (+{more} more in the log)") });
+        self.flash_warn(if more == 0 { first.clone() } else { format!("{first} (+{more} more in the log)") });
     }
 
     /// Asks for the favorites and last namespace to be saved if they changed.
@@ -477,8 +516,9 @@ impl App {
         app.first_context = true;
         app.contexts = contexts;
         app.open_contexts();
+        // Why there's no context yet: something to fix, not a success.
         if let Some(reason) = reason {
-            app.flash_info(reason);
+            app.flash_warn(reason);
         }
         app
     }
@@ -497,7 +537,7 @@ impl App {
     pub fn start(&mut self) -> Vec<Effect> {
         // The picker is already showing; nothing can reach a cluster yet.
         if self.server_version == ServerVersion::NoContext {
-            return Vec::new();
+            return vec![Effect::SetTitle(self.title_text())];
         }
         let mut effects = vec![Effect::FetchServerVersion, Effect::Discover];
         let name = (self.start_view.resource.clone())
@@ -518,7 +558,34 @@ impl App {
             self.flash_info(waiting_text(&name));
             self.pending_start = Some(name);
         }
+        // Last, with the namespace the start view settled on.
+        self.titled_ns.clone_from(&self.namespace);
+        effects.push(Effect::SetTitle(self.title_text()));
         effects
+    }
+
+    /// "k9s-rs: ctx/ns", "k9s-rs: ctx/all"; just "k9s-rs" before a context
+    /// is picked.
+    fn title_text(&self) -> String {
+        if self.server_version == ServerVersion::NoContext {
+            return "k9s-rs".into();
+        }
+        format!("k9s-rs: {}/{}", self.info.context, self.namespace.as_deref().unwrap_or("all"))
+    }
+
+    /// Whether the view on top is a document (YAML, describe, logs,
+    /// explain, events), where `F` is fullscreen.
+    fn document_on_top(&self) -> bool {
+        match self.top() {
+            Some(View::Text(_) | View::Logs(_) | View::Explain(_)) => true,
+            Some(View::Table(t)) => t.mode == TableMode::Resource && t.kind.plural == "events",
+            None => false,
+        }
+    }
+
+    /// Fullscreen applies: it is on and the view on top is a document.
+    pub fn fullscreen_now(&self) -> bool {
+        self.fullscreen && self.document_on_top()
     }
 
     fn open_start(&mut self, name: &str) -> Vec<Effect> {
@@ -559,6 +626,10 @@ impl App {
     pub fn update(&mut self, event: AppEvent) -> Vec<Effect> {
         let mut effects = self.handle(event);
         effects.extend(self.save_namespaces());
+        if self.titled_ns != self.namespace {
+            self.titled_ns.clone_from(&self.namespace);
+            effects.push(Effect::SetTitle(self.title_text()));
+        }
         effects
     }
 
@@ -788,14 +859,22 @@ impl App {
         std::mem::take(&mut self.dirty)
     }
 
-    pub fn flash_info(&mut self, text: impl Into<String>) {
-        self.flash = Some(Flash { text: text.into(), error: false, until: Instant::now() + FLASH_FOR });
+    fn flash_at(&mut self, level: FlashLevel, text: impl Into<String>) {
+        self.flash = Some(Flash { text: text.into(), level, until: Instant::now() + FLASH_FOR });
         self.dirty = true;
     }
 
+    pub fn flash_info(&mut self, text: impl Into<String>) {
+        self.flash_at(FlashLevel::Info, text);
+    }
+
+    /// A refusal rather than a failure: read-only mode, a guardrail.
+    pub fn flash_warn(&mut self, text: impl Into<String>) {
+        self.flash_at(FlashLevel::Warn, text);
+    }
+
     pub fn flash_error(&mut self, text: impl Into<String>) {
-        self.flash = Some(Flash { text: text.into(), error: true, until: Instant::now() + FLASH_FOR });
-        self.dirty = true;
+        self.flash_at(FlashLevel::Error, text);
     }
 
     fn next_id(&mut self) -> ViewId {
@@ -829,6 +908,11 @@ impl App {
         };
         let Some(action) = action else { return Vec::new() };
         match action {
+            Action::Back if self.fullscreen_now() => self.fullscreen = false,
+            Action::Compact => self.compact = !self.compact,
+            Action::Fullscreen => self.fullscreen = !self.fullscreen_now(),
+            // F is port-forward in tables, except an events table, a document.
+            Action::PortForward if self.document_on_top() => self.fullscreen = !self.fullscreen_now(),
             Action::Quit => self.quit = true,
             Action::Command => self.prompt = Some(Prompt::new(&self.registry)),
             Action::Help => {
@@ -957,7 +1041,7 @@ impl App {
     /// confirmation.
     fn write_action(&mut self, action: Action) -> Vec<Effect> {
         if self.readonly {
-            self.flash_error("read-only mode: changes are disabled");
+            self.flash_warn("read-only mode: changes are disabled");
             return Vec::new();
         }
         let Some((t, row)) = self.selected() else { return Vec::new() };
@@ -1150,7 +1234,7 @@ impl App {
                 Verdict::Allow => {}
                 Verdict::TypeName => typed = true,
                 Verdict::Deny(reason) => {
-                    self.flash_error(format!("blocked by guardrail: {reason}"));
+                    self.flash_warn(format!("blocked by guardrail: {reason}"));
                     return None;
                 }
             }
@@ -1275,7 +1359,7 @@ impl App {
             }
             Action::Edit => {
                 if self.readonly {
-                    self.flash_error("read-only mode: changes are disabled");
+                    self.flash_warn("read-only mode: changes are disabled");
                     return Vec::new();
                 }
                 let target = t.target.clone();
@@ -2288,8 +2372,10 @@ impl App {
         // Only the first context picked from a picker start gets the
         // command line's view; later switches open the default view.
         let start_view = if self.first_context { std::mem::take(&mut self.start_view) } else { StartView::default() };
+        let compact = self.compact;
         *self = App::connected(info, settings, remembered, start_view);
         self.next_view = next_view;
+        self.compact = compact;
         self.contexts = contexts;
         self.flash_info(format!("switched to {}", self.info.context));
         effects.extend(self.start());

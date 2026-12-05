@@ -10,7 +10,7 @@ use std::sync::RwLock;
 
 use ratatui::style::{Color, Modifier, Style};
 
-use crate::config::Skin;
+use crate::config::{BadgeColor, Skin};
 use crate::model::row::Health;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -25,6 +25,11 @@ pub struct Palette {
     pub on_warn: Color,
     /// Added to the selection and errors.
     pub emphasis: Modifier,
+    /// A success flash.
+    pub ok: Color,
+    /// Context badges, (background, text), by [`BadgeColor`]: red, amber,
+    /// green, blue.
+    pub badges: [(Color, Color); 4],
 }
 
 impl Palette {
@@ -38,6 +43,13 @@ impl Palette {
             on_accent: Color::Black,
             on_warn: Color::Black,
             emphasis: Modifier::empty(),
+            ok: Color::Indexed(71), // green
+            badges: [
+                (Color::Indexed(160), Color::Indexed(231)),
+                (Color::Indexed(214), Color::Black),
+                (Color::Indexed(28), Color::Indexed(231)),
+                (Color::Indexed(25), Color::Indexed(231)),
+            ],
         }
     }
 
@@ -51,6 +63,13 @@ impl Palette {
             on_accent: Color::Indexed(231),
             on_warn: Color::Indexed(231),
             emphasis: Modifier::empty(),
+            ok: Color::Indexed(28), // dark green
+            badges: [
+                (Color::Indexed(160), Color::Indexed(231)),
+                (Color::Indexed(172), Color::Black),
+                (Color::Indexed(28), Color::Indexed(231)),
+                (Color::Indexed(25), Color::Indexed(231)),
+            ],
         }
     }
 
@@ -65,6 +84,13 @@ impl Palette {
             on_accent: Color::Black,
             on_warn: Color::Black,
             emphasis: Modifier::BOLD,
+            ok: Color::LightGreen,
+            badges: [
+                (Color::Red, Color::White),
+                (Color::Yellow, Color::Black),
+                (Color::Green, Color::Black),
+                (Color::Blue, Color::White),
+            ],
         }
     }
 
@@ -134,6 +160,17 @@ pub fn title() -> Style {
 
 pub fn warn() -> Style {
     Style::new().fg(current().warn).add_modifier(Modifier::BOLD)
+}
+
+/// A success flash.
+pub fn info() -> Style {
+    Style::new().fg(current().ok).add_modifier(Modifier::BOLD)
+}
+
+/// A context badge: bold text on its colour.
+pub fn badge(color: BadgeColor) -> Style {
+    let (bg, fg) = current().badges[color as usize];
+    Style::new().fg(fg).bg(bg).add_modifier(Modifier::BOLD)
 }
 
 pub fn error() -> Style {

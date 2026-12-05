@@ -854,3 +854,116 @@ fn high_contrast_is_bold_where_it_matters() {
     });
     assert!(!theme::selected().add_modifier.contains(ratatui::style::Modifier::BOLD));
 }
+
+// ---- M13: the frame -----------------------------------------------------
+
+fn three_pods(app: &mut App) {
+    pods(app, &[("shop", "web-1", 45), ("shop", "api-7f9c", 3 * 86400), ("shop", "db-0", 5 * 3600 + 120)]);
+}
+
+#[test]
+fn a_flash_gets_its_own_line_and_the_breadcrumb_stays() {
+    let mut app = app("shop", false);
+    three_pods(&mut app);
+    // Just tall enough for the three rows without a flash.
+    let before = render_at(&mut app, 100, 9);
+    app.flash_info("deleted 5 pods");
+    let screen = render_at(&mut app, 100, 9);
+    assert!(screen.contains(" pods(shop) ") && screen.contains(" ✓ deleted 5 pods"), "{screen}");
+    // The table gives up a row while the flash shows, and gets it back.
+    assert!(!screen.contains("web-1") && before.contains("web-1"), "{before}\n{screen}");
+    insta::assert_snapshot!(screen);
+    app.flash = None;
+    assert_eq!(render_at(&mut app, 100, 9), before);
+}
+
+#[test]
+fn a_warn_flash_is_marked() {
+    let mut app = app("shop", true);
+    three_pods(&mut app);
+    app.update(AppEvent::Input(Event::Key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL))));
+    let screen = render(&mut app);
+    assert!(screen.contains(" ! read-only mode: changes are disabled"), "{screen}");
+    insta::assert_snapshot!(screen);
+}
+
+#[test]
+fn an_error_flash_is_marked() {
+    let mut app = app("shop", false);
+    app.update(AppEvent::Done(Err("forbidden".into())));
+    assert!(render(&mut app).contains(" ✗ forbidden"));
+}
+
+fn badged(readonly: bool) -> App {
+    use crate::config::BadgeColor;
+    let mut app = app("shop", readonly);
+    app.settings.badge = Some(("PRODUCTION-EU".chars().take(12).collect(), BadgeColor::Red));
+    app.server_version = ServerVersion::Known("v1.35.0".into());
+    three_pods(&mut app);
+    app
+}
+
+#[test]
+fn badge_readonly_and_a_flash_fit_80_columns() {
+    let mut app = badged(true);
+    app.flash_warn("blocked by guardrail: never delete in prod, use the change process instead");
+    let screen = render_at(&mut app, 80, 24);
+    let lines: Vec<&str> = screen.lines().collect();
+    assert!(lines[0].contains("[PRODUCTION-E] READONLY") && lines[0].contains("ns shop"), "{}", lines[0]);
+    // The breadcrumb keeps its line; the namespace keys give way if need be.
+    assert!(lines[21].contains("pods(shop)"), "{}", lines[21]);
+    assert!(lines[22].contains("! blocked by guardrail"), "{}", lines[22]);
+    insta::assert_snapshot!(screen);
+    for (w, h) in [(120, 36), (200, 50)] {
+        let screen = render_at(&mut app, w, h);
+        let lines: Vec<&str> = screen.lines().collect();
+        assert!(lines[0].contains("[PRODUCTION-E] READONLY"), "{w}: {}", lines[0]);
+        assert!(lines[h as usize - 3].contains("pods(shop)"), "{w}");
+    }
+}
+
+#[test]
+fn the_badge_comes_before_readonly_on_a_narrow_header() {
+    let mut app = badged(true);
+    let first = render_at(&mut app, 40, 6).lines().next().unwrap().to_owned();
+    assert!(first.starts_with("\" k9s-rs  [PRODUCTION-E] READONLY"), "{first}");
+}
+
+#[test]
+fn compact_mode_hides_the_header_and_hints() {
+    let mut app = app("shop", false);
+    three_pods(&mut app);
+    app.update(AppEvent::Input(Event::Key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::CONTROL))));
+    app.flash_info("copied web-1");
+    let screen = render(&mut app);
+    assert!(!screen.contains("k9s-rs") && !screen.contains("<q> quit"), "{screen}");
+    assert!(screen.contains("pods(shop)") && screen.contains("✓ copied web-1"), "{screen}");
+    insta::assert_snapshot!(screen);
+}
+
+#[test]
+fn fullscreen_yaml_is_the_document_alone() {
+    let mut app = app("shop", false);
+    pods(&mut app, &[("shop", "web-1", 45)]);
+    let effects = press(&mut app, KeyCode::Char('y'));
+    let crate::app::Effect::Fetch { view, .. } = effects[0] else { panic!() };
+    let yaml = "apiVersion: v1\nkind: Pod\nmetadata:\n  name: web-1\n  namespace: shop\nspec:\n  nodeName: node-a\n";
+    app.update(AppEvent::Text { view, text: Ok(yaml.into()) });
+    let normal = render(&mut app);
+    assert!(normal.contains("<F> fullscreen"), "{normal}");
+    keys(&mut app, "F");
+    let screen = render(&mut app);
+    assert!(!screen.contains("k9s-rs") && !screen.contains("<esc>") && !screen.contains(" › "), "{screen}");
+    insta::assert_snapshot!(screen);
+    press(&mut app, KeyCode::Esc);
+    assert_eq!(render(&mut app), normal);
+}
+
+#[test]
+fn help_lists_compact_and_fullscreen() {
+    let mut app = app("shop", false);
+    assert!(help_for(&app).iter().any(|(k, _)| *k == "^e"));
+    pods(&mut app, &[("shop", "web-1", 45)]);
+    keys(&mut app, "y");
+    assert!(help_for(&app).iter().any(|(k, w)| *k == "F" && w.starts_with("fullscreen")));
+}

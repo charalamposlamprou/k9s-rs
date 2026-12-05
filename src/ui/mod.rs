@@ -13,20 +13,30 @@ use ratatui::layout::{Alignment, Constraint, Layout, Position, Rect};
 use ratatui::text::{Line, Span};
 
 use crate::app::prompt::PromptKind;
-use crate::app::{App, ServerVersion, TableMode, TextKind, View};
+use crate::app::{App, Flash, FlashLevel, ServerVersion, TableMode, TextKind, View};
 use crate::feed::WatchHealth;
 
+/// Top to bottom: header, prompt, the view, the breadcrumb, a flash (only
+/// while one shows), the hint bar. Compact mode drops the header and the
+/// hints; fullscreen drops the breadcrumb too.
 pub fn draw(frame: &mut Frame, app: &mut App) {
+    let fullscreen = app.fullscreen_now();
+    let chrome = u16::from(!app.compact && !fullscreen);
     let prompt_h = u16::from(app.prompt.is_some());
-    let [header, prompt, body, crumbs, hints] = Layout::vertical([
-        Constraint::Length(1),
+    let crumbs_h = u16::from(!fullscreen);
+    let flash_h = u16::from(app.flash.is_some());
+    let [header, prompt, body, crumbs, flash, hints] = Layout::vertical([
+        Constraint::Length(chrome),
         Constraint::Length(prompt_h),
         Constraint::Min(0),
-        Constraint::Length(1),
-        Constraint::Length(1),
+        Constraint::Length(crumbs_h),
+        Constraint::Length(flash_h),
+        Constraint::Length(chrome),
     ])
     .areas(frame.area());
-    draw_header(frame, header, app);
+    if chrome > 0 {
+        draw_header(frame, header, app);
+    }
     if prompt_h > 0 {
         draw_prompt(frame, prompt, app);
     }
@@ -46,8 +56,15 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             }
         }
     }
-    draw_crumbs(frame, crumbs, app);
-    draw_hints(frame, hints, fit_hints(hints_for(app), hints.width as usize));
+    if crumbs_h > 0 {
+        draw_crumbs(frame, crumbs, app);
+    }
+    if let Some(f) = &app.flash {
+        draw_flash(frame, flash, f);
+    }
+    if chrome > 0 {
+        draw_hints(frame, hints, fit_hints(hints_for(app), hints.width as usize));
+    }
     if let Some(o) = &app.overlay {
         overlay::draw(frame, o, &help_for(app), &app.help_scroll);
     }
@@ -96,7 +113,11 @@ fn header_line(app: &App, width: usize) -> Line<'static> {
     ];
     let build = |min_priority: u8| {
         let mut spans = vec![Span::styled(" k9s-rs ", theme::brand()), Span::raw(" ")];
-        // Up front, so even a very narrow terminal shows it.
+        // Up front, so even a very narrow terminal shows them.
+        if let Some((text, color)) = &app.settings.badge {
+            spans.push(Span::styled(format!("[{text}]"), theme::badge(*color)));
+            spans.push(Span::raw(" "));
+        }
         if app.readonly {
             spans.push(Span::styled("READONLY", theme::warn()));
             spans.push(Span::raw("  "));
@@ -151,21 +172,10 @@ fn namespace_keys(app: &App) -> Option<Line<'static>> {
     Some(Line::from(spans))
 }
 
+/// The breadcrumb, with the namespace keys on the right. On a narrow
+/// line the keys give way, the last favorite first: the breadcrumb says
+/// where you are.
 fn draw_crumbs(frame: &mut Frame, area: Rect, app: &App) {
-    let area = match namespace_keys(app) {
-        Some(keys) => {
-            let w = keys.width() as u16;
-            let [left, right] = Layout::horizontal([Constraint::Min(0), Constraint::Length(w)]).areas(area);
-            frame.render_widget(keys, right);
-            left
-        }
-        None => area,
-    };
-    if let Some(f) = &app.flash {
-        let style = if f.error { theme::error() } else { theme::warn() };
-        frame.render_widget(Line::styled(format!(" {}", f.text), style), area);
-        return;
-    }
     let mut spans = vec![Span::raw(" ")];
     for (i, v) in app.views.iter().enumerate() {
         if i > 0 {
@@ -174,7 +184,36 @@ fn draw_crumbs(frame: &mut Frame, area: Rect, app: &App) {
         let style = if i + 1 == app.views.len() { theme::title() } else { theme::label() };
         spans.push(Span::styled(v.title(), style));
     }
-    frame.render_widget(Line::from(spans), area);
+    let crumbs = Line::from(spans);
+    let room = (area.width as usize).saturating_sub(crumbs.width() + 1);
+    let area = match namespace_keys(app) {
+        Some(mut keys) => {
+            while keys.width() > room && keys.spans.len() > 2 {
+                keys.spans.truncate(keys.spans.len() - 2);
+            }
+            if keys.width() > room {
+                area
+            } else {
+                let w = keys.width() as u16;
+                let [left, right] = Layout::horizontal([Constraint::Min(0), Constraint::Length(w)]).areas(area);
+                frame.render_widget(keys, right);
+                left
+            }
+        }
+        None => area,
+    };
+    frame.render_widget(crumbs, area);
+}
+
+/// "✓ deleted 5 pods", "! read-only mode…", "✗ forbidden": the marker says
+/// the level, so it never rests on colour alone.
+fn draw_flash(frame: &mut Frame, area: Rect, f: &Flash) {
+    let style = match f.level {
+        FlashLevel::Info => theme::info(),
+        FlashLevel::Warn => theme::warn(),
+        FlashLevel::Error => theme::error(),
+    };
+    frame.render_widget(Line::styled(format!(" {} {}", f.level.marker(), f.text), style), area);
 }
 
 /// A hint-bar entry; `priority` 0 is never dropped, higher drops first.
@@ -328,6 +367,9 @@ fn hints_for(app: &App) -> Vec<Hint> {
     if matches!(app.top(), Some(View::Table(_))) {
         hints.push(hp("^z", "faults", LOW));
     }
+    if matches!(app.top(), Some(View::Text(_) | View::Logs(_) | View::Explain(_))) {
+        hints.push(hp("F", "fullscreen", LOWEST));
+    }
     hints.push(hp("q", "quit", ALWAYS));
     hints
 }
@@ -345,6 +387,8 @@ pub fn help_for(app: &App) -> Vec<(&'static str, &'static str)> {
         ("g G", "top, bottom"),
     ];
     let forwards = matches!(app.top(), Some(View::Table(t)) if t.mode == TableMode::Forwards);
+    let events =
+        matches!(app.top(), Some(View::Table(t)) if t.mode == TableMode::Resource && t.kind.plural == "events");
     match app.top() {
         _ if forwards => keys.push(("^d", "stop the selected port-forward (nothing in the cluster changes)")),
         Some(View::Table(_)) | None => keys.extend([
@@ -355,7 +399,11 @@ pub fn help_for(app: &App) -> Vec<(&'static str, &'static str)> {
             ("E", "events of the selected object"),
             ("J", "jump to the controller that owns the object (pod to replicaset, replicaset to deployment)"),
             ("c", "copy the selected name to the clipboard"),
-            ("F", "port-forward a pod's or service's port to 127.0.0.1; :pf lists them"),
+            if events {
+                ("F", "fullscreen: the events alone (esc or F again restores)")
+            } else {
+                ("F", "port-forward a pod's or service's port to 127.0.0.1; :pf lists them")
+            },
             ("l p", "logs, previous logs (pods and containers)"),
             ("[ ]", "back, forward through the commands you typed"),
             ("-", "the view you were on before"),
@@ -396,7 +444,14 @@ pub fn help_for(app: &App) -> Vec<(&'static str, &'static str)> {
             ("w", "clip or wrap the details"),
         ]),
     }
-    keys.extend([("?", "this help"), ("q ^c", "quit")]);
+    if matches!(app.top(), Some(View::Text(_) | View::Logs(_) | View::Explain(_))) {
+        keys.push(("F", "fullscreen: the view alone (esc or F again restores)"));
+    }
+    keys.extend([
+        ("^e", "compact: hide the header and the hint bar (again: show them)"),
+        ("?", "this help"),
+        ("q ^c", "quit"),
+    ]);
     keys
 }
 

@@ -8,6 +8,10 @@ pub enum Action {
     Quit,
     Command,
     Help,
+    /// `ctrl-e`: hide the header and the hint bar.
+    Compact,
+    /// `F` in a document view: the view alone.
+    Fullscreen,
     Back,
     Up,
     Down,
@@ -106,6 +110,7 @@ fn common(key: KeyEvent) -> Option<Action> {
         KeyCode::Char('b') if ctrl => Action::PageUp,
         KeyCode::PageDown => Action::PageDown,
         KeyCode::Char('f') if ctrl => Action::PageDown,
+        KeyCode::Char('e') if ctrl => Action::Compact,
         KeyCode::Home => Action::Top,
         KeyCode::Char('g') if plain(&key) => Action::Top,
         KeyCode::End => Action::Bottom,
@@ -187,6 +192,7 @@ pub fn text(key: KeyEvent) -> Option<Action> {
         KeyCode::Char('w') => Action::Wrap,
         KeyCode::Char('x') => Action::Reveal,
         KeyCode::Char('e') => Action::Edit,
+        KeyCode::Char('F') => Action::Fullscreen,
         _ => return None,
     };
     Some(action)
@@ -204,6 +210,7 @@ pub fn logs(key: KeyEvent) -> Option<Action> {
         KeyCode::Char('f') => Action::Follow,
         KeyCode::Char('t') => Action::Timestamps,
         KeyCode::Char('w') => Action::Wrap,
+        KeyCode::Char('F') => Action::Fullscreen,
         _ => return None,
     };
     Some(action)
@@ -223,6 +230,7 @@ pub fn explain(key: KeyEvent) -> Option<Action> {
         KeyCode::Char('E') => Action::Events,
         KeyCode::Char('r') => Action::Refresh,
         KeyCode::Char('w') => Action::Wrap,
+        KeyCode::Char('F') => Action::Fullscreen,
         _ => return None,
     };
     Some(action)
@@ -296,7 +304,9 @@ mod tests {
         assert_eq!(table(c('p')), Some(Action::PreviousLogs));
         assert_eq!(table(shift('J')), Some(Action::JumpToOwner));
         assert_eq!(table(shift('F')), Some(Action::PortForward));
-        assert_eq!(logs(shift('F')), None);
+        assert_eq!(logs(shift('F')), Some(Action::Fullscreen));
+        assert_eq!(text(shift('F')), Some(Action::Fullscreen));
+        assert_eq!(explain(shift('F')), Some(Action::Fullscreen));
         assert_eq!(text(shift('J')), None);
         assert_eq!(text(c('c')), None);
         assert_eq!(table(ctrl('d')), Some(Action::Delete));
@@ -313,6 +323,14 @@ mod tests {
         assert_eq!(table(c('s')), Some(Action::ShellOrScale));
         assert_eq!(table(c('r')), Some(Action::Restart));
         assert_eq!(logs(ctrl('d')), None, "no delete from logs");
+    }
+
+    #[test]
+    fn ctrl_e_is_compact_everywhere() {
+        for map in [table, text, logs, explain] {
+            assert_eq!(map(ctrl('e')), Some(Action::Compact));
+        }
+        assert_eq!(table(c('e')), Some(Action::Edit), "plain e still edits");
     }
 
     #[test]

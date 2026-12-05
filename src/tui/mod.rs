@@ -14,7 +14,7 @@ mod logstream;
 mod suspend;
 
 use std::collections::{BTreeMap, HashMap};
-use std::io;
+use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -93,6 +93,44 @@ fn leave_tui() -> io::Result<()> {
     r
 }
 
+/// Whether the terminal's title was saved at start, to restore on exit.
+static TITLE_SAVED: AtomicBool = AtomicBool::new(false);
+/// xterm's window-ops: push the title on the terminal's stack, pop it back.
+const PUSH_TITLE: &str = "\x1b[22;0t";
+const POP_TITLE: &str = "\x1b[23;0t";
+
+/// Writes `seq` (a title push or pop) unless the output isn't a terminal.
+fn write_title_op(out: &mut impl Write, tty: bool, seq: &str) -> io::Result<()> {
+    if !tty {
+        return Ok(());
+    }
+    out.write_all(seq.as_bytes())?;
+    out.flush()
+}
+
+/// Sets the title, unless the output isn't a terminal.
+fn write_title(out: &mut impl Write, tty: bool, title: &str) -> io::Result<()> {
+    if !tty {
+        return Ok(());
+    }
+    execute!(out, terminal::SetTitle(title))
+}
+
+/// Saves the terminal's title, once, if stdout is a terminal.
+fn save_title() {
+    let tty = io::stdout().is_terminal();
+    if write_title_op(&mut io::stdout(), tty, PUSH_TITLE).is_ok() && tty {
+        TITLE_SAVED.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Puts back the title [`save_title`] saved; a second call does nothing.
+fn restore_title() {
+    if TITLE_SAVED.swap(false, Ordering::SeqCst) {
+        let _ = write_title_op(&mut io::stdout(), true, POP_TITLE);
+    }
+}
+
 /// Back from the editor or a shell: a fresh `Terminal` has an empty back
 /// buffer, so the next frame redraws everything. (`Terminal::clear` would
 /// ask the terminal where its cursor is, which not every terminal answers.)
@@ -109,6 +147,7 @@ struct TuiGuard;
 impl Drop for TuiGuard {
     fn drop(&mut self) {
         let _ = leave_tui();
+        restore_title();
     }
 }
 
@@ -127,10 +166,12 @@ pub fn run(
     let prev = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let _ = leave_tui();
+        restore_title();
         tracing::error!("panic: {info}");
         prev(info);
     }));
     enter_tui()?;
+    save_title();
     let _guard = TuiGuard;
     let mut term = Terminal::new(CrosstermBackend::new(io::stdout()))?;
     rt.block_on(event_loop(&mut term, cluster, connector, app, memory, dark_background))
@@ -158,6 +199,7 @@ async fn event_loop(
         forwards: Forwards::default(),
         saver: Saver::new(memory),
         dark_background,
+        titles: TITLE_SAVED.load(Ordering::SeqCst),
     };
     // Test hook for the terminal-restore check in scripts/: panic once the
     // first frame is on screen.
@@ -344,6 +386,9 @@ struct Executor {
     saver: Saver,
     /// What the terminal said its background is, for the `auto` skin.
     dark_background: bool,
+    /// Whether to set the terminal's title: only on a terminal, whose
+    /// title was saved at start.
+    titles: bool,
 }
 
 /// Saves the remembered namespaces off the loop, newest last.
@@ -742,6 +787,11 @@ impl Executor {
                 self.saver.save(context, Remembered { favorites, namespace: Some(namespace) });
             }
             Effect::SetSkin(skin) => ui::theme::set(ui::theme::Palette::for_skin(skin, self.dark_background)),
+            Effect::SetTitle(title) => {
+                if let Err(e) = write_title(&mut io::stdout(), self.titles, &title) {
+                    tracing::warn!("setting the terminal title: {e}");
+                }
+            }
             Effect::SwitchContext(name) => {
                 self.switch_gen += 1;
                 let (connector, generation) = (self.connector.clone(), self.switch_gen);
@@ -1287,8 +1337,30 @@ mod tests {
             forwards: Forwards::default(),
             saver: Saver::new(memory),
             dark_background: true,
+            titles: false,
         };
         (exec, rx)
+    }
+
+    #[test]
+    fn titles_are_written_only_to_a_terminal() {
+        let mut out = Vec::new();
+        write_title_op(&mut out, false, PUSH_TITLE).unwrap();
+        write_title(&mut out, false, "k9s-rs: kind/shop").unwrap();
+        write_title_op(&mut out, false, POP_TITLE).unwrap();
+        assert!(out.is_empty());
+        write_title_op(&mut out, true, PUSH_TITLE).unwrap();
+        write_title(&mut out, true, "k9s-rs: kind/shop").unwrap();
+        write_title_op(&mut out, true, POP_TITLE).unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.starts_with("\x1b[22;0t") && out.ends_with("\x1b[23;0t"), "{out:?}");
+        assert!(out.contains("k9s-rs: kind/shop"), "{out:?}");
+    }
+
+    #[test]
+    fn a_title_effect_off_a_terminal_writes_nothing() {
+        let (mut exec, _rx) = executor(Arc::new(FakeCluster::new()));
+        exec.run(Effect::SetTitle("k9s-rs: x/y".into()));
     }
 
     fn start_forward(local: u16) -> Effect {
