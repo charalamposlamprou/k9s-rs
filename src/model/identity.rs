@@ -25,14 +25,15 @@ pub struct Pill {
 /// ARN or a GKE context, or a kind context without its prefix. Any other
 /// name is returned unchanged.
 pub fn short_name(name: &str) -> String {
-    if let Some(rest) = name.strip_prefix("arn:aws:eks:") {
-        let mut parts = rest.splitn(3, ':');
-        if let (Some(_region), Some(_account), Some(resource)) = (parts.next(), parts.next(), parts.next())
-            && let Some(cluster) = resource.strip_prefix("cluster/")
-            && !cluster.is_empty()
-        {
-            return cluster.to_string();
-        }
+    // arn:<partition>:eks:<region>:<account>:cluster/<name>
+    let parts: Vec<&str> = name.splitn(6, ':').collect();
+    if let [arn, partition, "eks", _region, _account, resource] = parts[..]
+        && arn == "arn"
+        && partition.starts_with("aws")
+        && let Some(cluster) = resource.strip_prefix("cluster/")
+        && !cluster.is_empty()
+    {
+        return cluster.to_string();
     }
     if let Some(rest) = name.strip_prefix("gke_") {
         let mut parts = rest.splitn(3, '_');
@@ -42,20 +43,22 @@ pub fn short_name(name: &str) -> String {
             return cluster.to_string();
         }
     }
-    match name.strip_prefix("kind-") {
-        Some(rest) if !rest.is_empty() => rest.to_string(),
+    match name.get(..5) {
+        Some(prefix) if prefix.eq_ignore_ascii_case("kind-") && name.len() > 5 => name[5..].to_string(),
         _ => name.to_string(),
     }
 }
 
 /// A guess at the environment from the whole words of a context name
-/// (split on `-`, `_`, `.`, `/` and `:`, ignoring case). Prod beats
+/// (split on `-`, `_`, `.`, `/`, `:` and `@`, ignoring case, and ignoring
+/// digits at the end of a word, so `prod01` counts as `prod`). Prod beats
 /// staging beats dev.
 pub fn guess_env(name: &str) -> (Option<&'static str>, Env) {
     let lower = name.to_lowercase();
-    let words: Vec<&str> = lower.split(['-', '_', '.', '/', ':']).collect();
+    let words: Vec<&str> =
+        lower.split(['-', '_', '.', '/', ':', '@']).map(|w| w.trim_end_matches(|c: char| c.is_ascii_digit())).collect();
     let has = |set: &[&str]| words.iter().any(|w| set.contains(w));
-    if has(&["prod", "prd"]) {
+    if has(&["prod", "prd", "production"]) {
         (Some("PROD"), Env::Prod)
     } else if has(&["stag", "stage", "staging", "stg"]) {
         (Some("STAGING"), Env::Staging)
@@ -96,6 +99,10 @@ mod tests {
         assert_eq!(short_name("arn:aws:eks:eu-west-1:123456789012:cluster/payments-eu"), "payments-eu");
         assert_eq!(short_name("gke_my-proj_europe-west1_gke-main"), "gke-main");
         assert_eq!(short_name("kind-local-k8s-cluster"), "local-k8s-cluster");
+        assert_eq!(short_name("arn:aws-cn:eks:cn-north-1:1:cluster/c1"), "c1");
+        assert_eq!(short_name("arn:aws-us-gov:eks:us-gov-west-1:1:cluster/g1"), "g1");
+        assert_eq!(short_name("Kind-x"), "x");
+        assert_eq!(short_name("gke_p_l_my_cluster_2"), "my_cluster_2");
         assert_eq!(short_name("team-a"), "team-a");
         assert_eq!(short_name("kind-"), "kind-");
         assert_eq!(short_name("arn:aws:eks:eu-west-1:1:cluster/"), "arn:aws:eks:eu-west-1:1:cluster/");
@@ -110,6 +117,19 @@ mod tests {
         assert_eq!(guess_env("stg"), (Some("STAGING"), Env::Staging));
         assert_eq!(guess_env("kind-x"), (None, Env::Dev));
         assert_eq!(guess_env("docker-desktop"), (None, Env::Dev));
+        assert_eq!(guess_env("gke_acme_us_production"), prod);
+        assert_eq!(guess_env("production-like"), prod);
+        assert_eq!(guess_env("prod01"), prod);
+        assert_eq!(guess_env("prd2"), prod);
+        assert_eq!(guess_env("user@prod-cluster.eu-west-1.eksctl.io"), prod);
+        let stg = (Some("STAGING"), Env::Staging);
+        assert_eq!(guess_env("stg2"), stg);
+        assert_eq!(guess_env("staging3"), stg);
+        assert_eq!(guess_env("stage1"), stg);
+        assert_eq!(guess_env("dev2"), (None, Env::Dev));
+        for name in ["prodigy", "product", "reproduce", "productions", "1234"] {
+            assert_eq!(guess_env(name), (None, Env::Neutral), "{name}");
+        }
         assert_eq!(guess_env("team-a"), (None, Env::Neutral));
         assert_eq!(guess_env("prod-dev-mix"), prod);
         assert_eq!(guess_env("a-staging-dev"), (Some("STAGING"), Env::Staging));

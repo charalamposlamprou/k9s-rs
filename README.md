@@ -200,7 +200,9 @@ alias = "payments-eu"          # a short name for a long context name
 A context's `alias` is the short name shown for it; without one, an EKS ARN,
 a GKE name or a `kind-` context is shortened to its cluster name. `badge = ""`
 turns the badge off, and with it the guess of the environment (`PROD` and
-`STAGING` from whole words in the name, such as `prod`, `prd` or `stg`).
+`STAGING` from whole words in the name, such as `prod`, `production`, `prd`,
+`stg` or `staging`, with or without trailing digits like `prod01`). An empty
+`badge` also stops a later matching section from setting one.
 
 A context's badge is uppercased and cut to 12 characters, so you can tell
 at a glance which cluster you are in. On a narrow header the user, cluster
