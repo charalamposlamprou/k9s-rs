@@ -16,6 +16,7 @@ use crate::app::{TableMode, TableView};
 use crate::feed::WatchHealth;
 use crate::model::age::{self, AgeBuf};
 use crate::model::columns::ColKind;
+use crate::model::ports::{ForwardInfo, ForwardState};
 use crate::model::row::Row;
 use crate::model::table::{SortKey, TableModel};
 
@@ -30,6 +31,10 @@ const MIN_NAME: u16 = 20;
 const LEAD: u16 = 3;
 /// In the picker, FULL NAME shrinks down to this before it goes.
 const FULL_NAME_MIN: u16 = 12;
+/// After the name of a pod or service a port-forward reaches…
+const FORWARDED: &str = " ⇄";
+/// …and when one of those forwards fails: the `!` says so without colour.
+const FORWARD_FAILING: &str = " ⇄!";
 
 /// (header, width, kind, sort key, cell index or None for NAMESPACE/NAME, optional)
 type Col<'a> = (&'a str, u16, ColKind, SortKey, Option<usize>, bool);
@@ -37,8 +42,16 @@ type Col<'a> = (&'a str, u16, ColKind, SortKey, Option<usize>, bool);
 /// Draws `view` and returns how many rows fit, for paging.
 ///
 /// `now` is for ages; `clock` for which rows changed recently (none
-/// before the first tick or rows).
-pub fn draw(buf: &mut Buffer, area: Rect, view: &mut TableView, now: i64, clock: Option<Instant>) -> usize {
+/// before the first tick or rows); `forwards` to mark the pods and
+/// services they reach.
+pub fn draw(
+    buf: &mut Buffer,
+    area: Rect,
+    view: &mut TableView,
+    now: i64,
+    clock: Option<Instant>,
+    forwards: &[ForwardInfo],
+) -> usize {
     // Rows below the border and the header line.
     let height = area.height.saturating_sub(3) as usize;
     let offset = view.model.scroll(height);
@@ -63,10 +76,17 @@ pub fn draw(buf: &mut Buffer, area: Rect, view: &mut TableView, now: i64, clock:
     let show_ns = view.shows_namespace();
     let name_col = usize::from(show_ns);
     let sort = model.sort();
+    let forward_mark = forward_marks(view, forwards);
+    // NAME is as wide as a marked name with its mark, so the mark never
+    // takes the name's place.
+    let marked_name = match &forward_mark {
+        Some(mark) => model.rows().iter().filter_map(|r| Some(r.name.width() + mark(r)?.width())).max().unwrap_or(0),
+        None => 0,
+    };
     let (layout, cut, col_offset, hidden) = if picker {
         (picker_layout(model, body.width), Vec::new(), 0, (false, false))
     } else {
-        fit_columns(model, &view.mode, body.width, show_ns, view.col_offset)
+        fit_columns(model, &view.mode, body.width, show_ns, view.col_offset, marked_name)
     };
     view.col_offset = col_offset;
     view.hidden_cols = hidden;
@@ -234,7 +254,37 @@ pub fn draw(buf: &mut Buffer, area: Rect, view: &mut TableView, now: i64, clock:
                 continue;
             }
             let room = (x + w - start) as usize;
-            if cut.contains(&layout[i].0) && text.chars().count() > room && room > 0 {
+            let mark = match &forward_mark {
+                Some(mark) if cell.is_none() && i == name_col => mark(row),
+                _ => None,
+            };
+            if let Some(mark) = mark {
+                // The name, cut with `…` to what the mark leaves, then the mark.
+                let name_room = room.saturating_sub(mark.width());
+                let end = if text.width() > name_room && name_room > 0 {
+                    let mut head = String::new();
+                    let mut left = name_room - 1;
+                    for c in text.chars() {
+                        let cw = unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
+                        if cw > left {
+                            break;
+                        }
+                        left -= cw;
+                        head.push(c);
+                    }
+                    head.push('…');
+                    buf.set_stringn(start, y, head, name_room, style).0
+                } else {
+                    buf.set_stringn(start, y, text, name_room, style).0
+                };
+                let mut mark_style = if mark == FORWARD_FAILING { theme::warn() } else { theme::marker() };
+                if selected {
+                    mark_style = dim(theme::cursor_tint(mark_style));
+                } else if reconnecting {
+                    mark_style = mark_style.add_modifier(Modifier::DIM);
+                }
+                buf.set_stringn(end, y, mark, (x + w).saturating_sub(end) as usize, mark_style);
+            } else if cut.contains(&layout[i].0) && text.chars().count() > room && room > 0 {
                 let head: String = text.chars().take(room - 1).collect();
                 buf.set_stringn(start, y, format!("{head}…"), room, style);
             } else {
@@ -255,6 +305,7 @@ fn fit_columns<'a>(
     width: u16,
     show_ns: bool,
     want_offset: usize,
+    marked_name: usize,
 ) -> (Vec<Col<'a>>, Vec<&'a str>, usize, (bool, bool)) {
     let cols = &model.columns.columns;
     let widths = model.widths();
@@ -265,7 +316,8 @@ fn fit_columns<'a>(
     // A port-forward's name is what it reaches.
     let name = if *mode == TableMode::Forwards { "TARGET" } else { "NAME" };
     // +2: room for the sort arrow; an empty table measures no wider than NAME.
-    layout.push((name, widths[1].max(name.len() + 2) as u16, ColKind::Text, SortKey::Name, None, false));
+    let name_w = widths[1].max(marked_name).max(name.len() + 2);
+    layout.push((name, name_w as u16, ColKind::Text, SortKey::Name, None, false));
     for (i, c) in cols.iter().enumerate() {
         layout.push((c.name.as_str(), widths[i + 2] as u16, c.kind, SortKey::Column(i), Some(i), c.optional));
     }
@@ -439,6 +491,29 @@ fn picker_cell(buf: &mut Buffer, (x, y, w): (u16, u16, u16), row: &Row, cell: Op
     } else {
         buf.set_stringn(x, y, text, room, style);
     }
+}
+
+/// In a pod or service table with forwards: what marks a row's name,
+/// if anything. A pod is marked by the forwards started on it, a service
+/// by those started on it.
+fn forward_marks<'f>(
+    view: &TableView,
+    forwards: &'f [ForwardInfo],
+) -> Option<impl Fn(&Row) -> Option<&'static str> + use<'f>> {
+    let service = match view.mode {
+        TableMode::Resource if view.kind.is("", "pods") => false,
+        TableMode::Resource if view.kind.is("", "services") => true,
+        _ => return None,
+    };
+    if forwards.is_empty() {
+        return None;
+    }
+    Some(move |row: &Row| {
+        let mut reaching = forwards.iter().filter(|f| f.kind.is(service, &row.namespace, &row.name)).peekable();
+        reaching.peek()?;
+        let failing = reaching.any(|f| matches!(f.state, ForwardState::Error(_)));
+        Some(if failing { FORWARD_FAILING } else { FORWARDED })
+    })
 }
 
 /// What a table lists, in the plural: "pods", "nodes", "containers".

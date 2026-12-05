@@ -99,7 +99,7 @@ fn view_section(app: &App) -> Section {
                     keys.push(("l p", "logs, previous logs"));
                 }
                 if k.forward {
-                    keys.push(("F", "port-forward a port to 127.0.0.1; :pf lists them"));
+                    keys.push(("F", "port-forward a port to 127.0.0.1; ⇄ marks the row, :pf lists them"));
                 }
                 if k.events {
                     keys.push(("F", "fullscreen: the events alone (esc or F again restores)"));
@@ -237,7 +237,7 @@ pub fn sections(app: &App) -> Vec<Section> {
             "Commands",
             vec![
                 (":", "a resource (:po shop /web app=web: ns, /filter, label selector; all)"),
-                (":pf", "the port-forwards"),
+                (":pf", "the port-forwards: ⇄ N in the header, ⇄! where one fails"),
                 (":ctx", "the contexts; :ctx name switches"),
                 (":explain", "explain the selected row, as X does"),
                 (":skin", "a color skin; :skin name sets it"),

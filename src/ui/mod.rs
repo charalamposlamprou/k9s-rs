@@ -46,10 +46,10 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     if prompt_h > 0 {
         draw_prompt(frame, prompt, app);
     }
-    let (now, clock) = (app.now, app.clock);
-    match app.top_mut() {
+    let (now, clock, forwards) = (app.now, app.clock, &app.forwards);
+    match app.views.last_mut() {
         Some(View::Table(t)) => {
-            let page = table::draw(frame.buffer_mut(), body, t, now, clock);
+            let page = table::draw(frame.buffer_mut(), body, t, now, clock, forwards);
             app.page = page;
         }
         Some(View::Text(t)) => text::draw(frame.buffer_mut(), body, t),
@@ -156,7 +156,8 @@ struct Shape {
     k8s: bool,
     cluster: bool,
     user: bool,
-    pf_count: bool,
+    /// `· E error` after the forwards' `⇄ N`.
+    pf_errors: bool,
     pf: bool,
     words: bool,
     /// The reconnect age beside `⟳`.
@@ -236,9 +237,10 @@ fn clip(spans: Vec<Span<'static>>, mut cells: usize) -> Vec<Span<'static>> {
 
 /// The header: where you are on the left (the context pill, the namespace
 /// pill), the state on the right. As the width shrinks, the k8s version,
-/// the cluster and the user give way, `pf <n>` becomes `pf`, the
-/// connection drops to its symbol, the alias is cut from the left,
-/// `STAGING` becomes `STG`; then `pf` goes, the reconnect age goes, and
+/// the cluster and the user give way, `⇄ N · E errors` loses its error
+/// words (staying in the warn colour), the connection drops to its symbol,
+/// the alias is cut from the left, `STAGING` becomes `STG`; then `⇄ N`
+/// goes, the reconnect age goes, and
 /// the namespace and the alias are cut further (see [`share`]). The
 /// connection symbol and `READONLY` are never cut: whatever is still too
 /// wide comes off the left zone's end. Measured in cells.
@@ -262,6 +264,8 @@ fn header_line(app: &App, width: usize) -> Line<'static> {
     let cluster =
         (new(&cluster_short) && !cluster_short.eq_ignore_ascii_case(&user_short)).then_some(cluster_short.as_str());
     let forwards = app.forwards.len();
+    let failing =
+        app.forwards.iter().filter(|f| matches!(f.state, crate::model::ports::ForwardState::Error(_))).count();
 
     let right = |s: &Shape| {
         let mut items: Vec<Vec<Span<'static>>> = Vec::new();
@@ -285,11 +289,14 @@ fn header_line(app: &App, width: usize) -> Line<'static> {
             items.push(vec![Span::styled("READONLY", theme::warn())]);
         }
         if forwards > 0 && s.pf {
-            let mut pf = vec![Span::styled("pf", theme::label())];
-            if s.pf_count {
-                pf.extend([Span::raw(" "), Span::styled(forwards.to_string(), theme::value())]);
-            }
-            items.push(pf);
+            let text = match failing {
+                0 => format!("⇄ {forwards}"),
+                _ if !s.pf_errors => format!("⇄ {forwards}"),
+                1 => format!("⇄ {forwards} · 1 error"),
+                n => format!("⇄ {forwards} · {n} errors"),
+            };
+            let style = if failing > 0 { theme::warn() } else { theme::live() };
+            items.push(vec![Span::styled(text, style)]);
         }
         for (shown, label, value) in [(s.user, "user", user), (s.cluster, "cluster", cluster)] {
             if let (true, Some(v)) = (shown, value) {
@@ -325,7 +332,7 @@ fn header_line(app: &App, width: usize) -> Line<'static> {
         |s| s.k8s = false,
         |s| s.cluster = false,
         |s| s.user = false,
-        |s| s.pf_count = false,
+        |s| s.pf_errors = false,
         |s| s.words = false,
         |s| s.cut = 1,
         |s| s.short_tag = true,
@@ -339,7 +346,7 @@ fn header_line(app: &App, width: usize) -> Line<'static> {
         k8s: true,
         cluster: true,
         user: true,
-        pf_count: true,
+        pf_errors: true,
         pf: true,
         words: true,
         age: true,

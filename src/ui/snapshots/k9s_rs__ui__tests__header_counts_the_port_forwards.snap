@@ -2,7 +2,7 @@
 source: src/ui/tests.rs
 expression: screen
 ---
-" dev   shop                                                                   ● live  pf 1  k8s 1.35"
+" dev   shop                                                                    ● live  ⇄ 1  k8s 1.35"
 "╭ pods(shop)[…] ───────────────────────────────────────────────────────────────────────────────────╮"
 "│NAME↑   READY    STATUS      RESTARTS  IP    NODE    AGE                                          │"
 "│                                                                                                  │"

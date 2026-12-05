@@ -103,6 +103,8 @@ pub struct ForwardStart {
     pub remote: u16,
     /// "pod shop/web-1", "svc shop/web".
     pub target_label: String,
+    /// The pod or service it was started on.
+    pub kind: crate::model::ports::ForwardTarget,
 }
 
 /// What a number typed in an [`Input`] is for.

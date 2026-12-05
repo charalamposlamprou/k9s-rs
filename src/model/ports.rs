@@ -115,11 +115,32 @@ pub struct ForwardInfo {
     pub id: u64,
     /// What it reaches, e.g. "pod shop/web-1".
     pub target: String,
+    /// The object it was started on, to find its rows.
+    pub kind: ForwardTarget,
     pub local: u16,
     pub remote: u16,
     /// Connections open right now.
     pub connections: u64,
     pub state: ForwardState,
+}
+
+/// The object a forward was started on: a pod, or a service (pinned to
+/// one of its pods, which the label names).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ForwardTarget {
+    Pod { namespace: String, name: String },
+    Service { namespace: String, name: String },
+}
+
+impl ForwardTarget {
+    /// Whether this is the pod (`service` false) or the service named
+    /// `namespace`/`name`.
+    pub fn is(&self, service: bool, namespace: &str, name: &str) -> bool {
+        match self {
+            Self::Pod { namespace: ns, name: n } => !service && ns == namespace && n == name,
+            Self::Service { namespace: ns, name: n } => service && ns == namespace && n == name,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

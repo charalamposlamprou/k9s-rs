@@ -1053,10 +1053,20 @@ fn nodes_offer_cordon_and_drain_unless_read_only() {
 
 // ---- port-forwards ------------------------------------------------------
 
+/// A listening forward; `target` is "pod ns/name" or "svc ns/name → pod".
 fn forward(id: u64, target: &str, local: u16, remote: u16, connections: u64) -> crate::model::ports::ForwardInfo {
+    use crate::model::ports::ForwardTarget;
+    let (what, rest) = target.split_once(' ').unwrap();
+    let (namespace, name) = rest.split(" → ").next().unwrap().split_once('/').unwrap();
+    let (namespace, name) = (namespace.to_owned(), name.to_owned());
+    let kind = match what {
+        "svc" => ForwardTarget::Service { namespace, name },
+        _ => ForwardTarget::Pod { namespace, name },
+    };
     crate::model::ports::ForwardInfo {
         id,
         target: target.into(),
+        kind,
         local,
         remote,
         connections,
@@ -1070,10 +1080,114 @@ fn header_counts_the_port_forwards() {
     app.server_version = ServerVersion::Known("v1.35.0".into());
     app.update(AppEvent::Forwards(vec![forward(1, "pod shop/web-1", 8080, 80, 0)]));
     let screen = render(&mut app);
-    assert!(screen.lines().next().unwrap().contains("pf 1"), "{screen}");
+    assert!(screen.lines().next().unwrap().contains("⇄ 1"), "{screen}");
     insta::assert_snapshot!(screen);
     app.update(AppEvent::Forwards(Vec::new()));
-    assert!(!render(&mut app).lines().next().unwrap().contains("pf "));
+    assert!(!render(&mut app).lines().next().unwrap().contains('⇄'));
+}
+
+fn failing(mut f: crate::model::ports::ForwardInfo) -> crate::model::ports::ForwardInfo {
+    f.state = crate::model::ports::ForwardState::Error("connection refused".into());
+    f
+}
+
+#[test]
+fn header_counts_forwards_in_the_accent_and_errors_in_warn() {
+    let dark = theme::Palette::dark();
+    let mut app = app("shop", false);
+    app.server_version = ServerVersion::Known("v1.35.0".into());
+    let (web, api) = (forward(1, "pod shop/web-1", 8080, 80, 0), forward(2, "svc shop/api → api-1", 9090, 80, 0));
+    app.update(AppEvent::Forwards(vec![web.clone(), api.clone()]));
+    let first = header_at(&mut app, 100);
+    assert!(first.ends_with(" ● live  ⇄ 2  k8s 1.35\""), "{first}");
+    let buf = buffer_with(dark, &mut app);
+    let (x, y) = find(&buf, "k8s");
+    assert_eq!(buf[(x - 5, y)].symbol(), "⇄");
+    assert_eq!(buf[(x - 5, y)].fg, dark.accent);
+
+    app.update(AppEvent::Forwards(vec![web.clone(), failing(api.clone())]));
+    let first = header_at(&mut app, 100);
+    assert!(first.ends_with(" ● live  ⇄ 2 · 1 error  k8s 1.35\""), "{first}");
+    let buf = buffer_with(dark, &mut app);
+    let (x, y) = find(&buf, "error");
+    assert_eq!(buf[(x, y)].fg, dark.warn);
+    app.update(AppEvent::Forwards(vec![failing(web), failing(api)]));
+    assert!(header_at(&mut app, 100).contains("⇄ 2 · 2 errors"));
+}
+
+/// The cell where `text` starts on the row that contains `row`.
+fn find_on(buf: &ratatui::buffer::Buffer, row: &str, text: &str) -> (u16, u16) {
+    let line = |y: u16| (0..buf.area.width).map(|x| buf[(x, y)].symbol().to_owned()).collect::<String>();
+    let y = (0..buf.area.height).find(|&y| line(y).contains(row)).expect(row);
+    let cells: Vec<String> = (0..buf.area.width).map(|x| buf[(x, y)].symbol().to_owned()).collect();
+    let want: Vec<String> = text.chars().map(String::from).collect();
+    let x = (0..cells.len()).find(|&x| cells[x..].starts_with(&want)).expect(text);
+    (x as u16, y)
+}
+
+#[test]
+fn pods_and_services_with_a_forward_are_marked_after_their_name() {
+    let dark = theme::Palette::dark();
+    let mut app = app("shop", false);
+    pods(&mut app, &[("shop", "web-1", 45), ("shop", "api-7f9c", 3 * 86400), ("shop", "db-0", 5 * 3600 + 120)]);
+    app.update(AppEvent::Forwards(vec![
+        forward(1, "pod shop/web-1", 8080, 80, 0),
+        failing(forward(2, "pod shop/db-0", 5432, 5432, 0)),
+        forward(3, "pod other/api-7f9c", 9000, 9000, 0),
+        forward(4, "svc shop/api-7f9c → web-1", 9001, 80, 0),
+    ]));
+    let screen = render(&mut app);
+    let line = |name: &str| screen.lines().find(|l| l.contains(name)).unwrap().to_owned();
+    assert!(line("web-1").contains("web-1 ⇄ ") && !line("web-1").contains("⇄!"), "{screen}");
+    assert!(line("db-0").contains("db-0 ⇄!"), "{screen}");
+    // Another namespace's pod, and a service of the same name: unmarked.
+    assert!(!line("api-7f9c").contains('⇄'), "{screen}");
+    insta::assert_snapshot!(screen);
+    let buf = buffer_with(dark, &mut app);
+    let (x, y) = find_on(&buf, "web-1", "⇄");
+    assert_eq!(buf[(x, y)].fg, dark.accent);
+    let (x, y) = find_on(&buf, "db-0", "⇄!");
+    assert_eq!((buf[(x, y)].fg, buf[(x + 1, y)].fg), (dark.warn, dark.warn));
+    let (x, y) = find_on(&buf, "db-0", "db-0");
+    assert_ne!(buf[(x, y)].fg, dark.warn, "only the mark");
+
+    keys(&mut app, ":svc\n");
+    let rows = vec![
+        Arc::new(Row {
+            key: "shop/api-7f9c".into(),
+            namespace: "shop".into(),
+            name: "api-7f9c".into(),
+            ..Row::default()
+        }),
+        Arc::new(Row { key: "shop/web-1".into(), namespace: "shop".into(), name: "web-1".into(), ..Row::default() }),
+    ];
+    let id = top_id(&app);
+    app.update(AppEvent::Rows { view: id, rows, relist: true, at: std::time::Instant::now() });
+    let screen = render(&mut app);
+    let line = |name: &str| screen.lines().find(|l| l.contains(name)).unwrap().to_owned();
+    assert!(line("api-7f9c").contains("api-7f9c ⇄"), "{screen}");
+    assert!(!line("web-1").contains('⇄'), "a pod's forward doesn't mark a service: {screen}");
+}
+
+#[test]
+fn a_cut_marked_name_ends_in_an_ellipsis_before_its_mark() {
+    let mut app = app("shop", false);
+    let long = "checkout-api-7f9c8d6b5-abcde-0123456789-very-long-replica-name";
+    pods(&mut app, &[("shop", long, 45)]);
+    app.update(AppEvent::Forwards(vec![forward(1, &format!("pod shop/{long}"), 8080, 80, 0)]));
+    let screen = render_at(&mut app, 60, 10);
+    let line = screen.lines().find(|l| l.contains("checkout")).unwrap();
+    assert!(line.contains("… ⇄") && !line.contains(long), "{screen}");
+}
+
+#[test]
+fn the_mark_never_takes_the_place_of_the_name() {
+    let mut app = app("shop", false);
+    let long = "checkout-api-7f9c8d6b5-abcde";
+    pods(&mut app, &[("shop", long, 45), ("shop", "db-0", 60)]);
+    app.update(AppEvent::Forwards(vec![failing(forward(1, &format!("pod shop/{long}"), 8080, 80, 0))]));
+    let screen = render_at(&mut app, 120, 10);
+    assert!(screen.contains(&format!("{long} ⇄!")), "{screen}");
 }
 
 #[test]
@@ -1130,6 +1244,7 @@ fn the_local_port_input_shows_why_it_was_refused() {
             pod: "web-1".into(),
             remote: 80,
             target_label: "pod shop/web-1".into(),
+            kind: crate::model::ports::ForwardTarget::Pod { namespace: "shop".into(), name: "web-1".into() },
         }),
     }));
     let screen = render(&mut app);
@@ -2141,11 +2256,11 @@ fn header_for_an_eks_prod_context_at_120_and_80_columns() {
     let mut app = eks_prod();
     let wide = header_at(&mut app, 120);
     assert!(wide.starts_with("\" PROD payments-eu   payments "), "{wide}");
-    assert!(wide.ends_with(" ● live  READONLY  pf 2  user ops-readonly  cluster payments-main  k8s 1.31\""), "{wide}");
+    assert!(wide.ends_with(" ● live  READONLY  ⇄ 2  user ops-readonly  cluster payments-main  k8s 1.31\""), "{wide}");
     insta::assert_snapshot!("eks_prod_120", wide);
     let narrow = header_at(&mut app, 80);
     assert!(narrow.starts_with("\" PROD payments-eu   payments "), "{narrow}");
-    assert!(narrow.ends_with(" ● live  READONLY  pf 2  user ops-readonly\""), "{narrow}");
+    assert!(narrow.ends_with(" ● live  READONLY  ⇄ 2  user ops-readonly\""), "{narrow}");
     insta::assert_snapshot!("eks_prod_80", narrow);
 }
 
@@ -2208,14 +2323,24 @@ fn the_header_gives_way_in_order_and_never_overlaps() {
     let k8s = last_whole(&mut app, &|l| l.contains("k8s 1.31"));
     let cluster = last_whole(&mut app, &|l| l.contains("cluster payments-main"));
     let user = last_whole(&mut app, &|l| l.contains("user ops-readonly"));
-    let pf = last_whole(&mut app, &|l| l.contains("pf 2"));
+    let pf = last_whole(&mut app, &|l| l.contains("⇄ 2"));
     let live = last_whole(&mut app, &|l| l.contains("● live"));
-    assert!(k8s > cluster && cluster > user && user > pf && pf > live, "{k8s} {cluster} {user} {pf} {live}");
+    assert!(k8s > cluster && cluster > user && user > live && live > pf, "{k8s} {cluster} {user} {live} {pf}");
+    // A failing forward loses its words after the user, then `⇄ 2` stays
+    // longer than the whole alias.
+    let mut app = eks_prod();
+    let forwards = app.forwards.clone();
+    app.update(AppEvent::Forwards(vec![forwards[0].clone(), failing(forwards[1].clone())]));
+    let user = last_whole(&mut app, &|l| l.contains("user ops-readonly"));
+    let words = last_whole(&mut app, &|l| l.contains("⇄ 2 · 1 error"));
+    let count = last_whole(&mut app, &|l| l.contains("⇄ 2"));
+    let alias = last_whole(&mut app, &|l| l.contains("payments-eu "));
+    assert!(user > words && words > alias && alias > count, "{user} {words} {alias} {count}");
     let mut app = gke_staging();
-    let pf = last_whole(&mut app, &|l| l.contains("pf 1"));
+    let pf = last_whole(&mut app, &|l| l.contains("⇄ 1"));
     let alias = last_whole(&mut app, &|l| l.contains("checkout-staging-europe-west"));
     let tag = last_whole(&mut app, &|l| l.contains("STAGING"));
-    assert!(pf > alias && alias > tag, "{pf} {alias} {tag}");
+    assert!(alias > tag && tag > pf, "{pf} {alias} {tag}");
     // The alias is cut from the left, down to 12 cells, before STAGING shortens.
     let at_tag = header_at(&mut app, tag);
     assert!(at_tag.contains(" STAGING …europe-west   shop "), "{at_tag}");
@@ -2271,10 +2396,10 @@ fn at_40_columns_pf_then_the_age_go_before_the_namespace_then_the_alias_is_cut()
     let last_whole = |app: &mut App, shown: &dyn Fn(&str) -> bool| {
         (40..=160u16).rev().take_while(|w| shown(&header_at(app, *w))).last().unwrap_or(161)
     };
-    let pf = last_whole(&mut app, &|l| l.contains("pf"));
+    let pf = last_whole(&mut app, &|l| l.contains('⇄'));
     let age = last_whole(&mut app, &|l| l.contains("3m20s"));
     let ns = last_whole(&mut app, &|l| l.contains(" payments-processing-eu-west-01 "));
-    // A short alias gives up a cell or two early, before `pf` goes…
+    // A short alias gives up a cell or two early, before `⇄ 2` goes…
     let alias = last_whole(&mut app, &|l| l.contains("payments-eu"));
     // …but is only cut below that once the namespace is down to 8 cells.
     let alias_9 = last_whole(&mut app, &|l| l.contains("ments-eu"));

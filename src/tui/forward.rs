@@ -9,7 +9,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinSet;
 
 use crate::cluster::Cluster;
-use crate::model::ports::{ForwardInfo, ForwardState};
+use crate::model::ports::{ForwardInfo, ForwardState, ForwardTarget};
 
 /// Listens on 127.0.0.1 only; `0` lets the OS pick the port. Not async, so
 /// the executor can bind from its synchronous `run`.
@@ -38,7 +38,7 @@ pub async fn serve(
     pod: String,
     remote: u16,
     id: u64,
-    target: String,
+    (target, kind): (String, ForwardTarget),
     report: impl Fn(ForwardInfo) + Send + Sync + 'static,
 ) {
     let local = listener.local_addr().map(|a| a.port()).unwrap_or_default();
@@ -47,6 +47,7 @@ pub async fn serve(
         report(ForwardInfo {
             id,
             target: target.clone(),
+            kind: kind.clone(),
             local,
             remote,
             connections: s.connections,
@@ -163,7 +164,7 @@ pub mod tests {
             "web-1".into(),
             80,
             7,
-            "pod shop/web-1".into(),
+            ("pod shop/web-1".into(), ForwardTarget::Pod { namespace: "shop".into(), name: "web-1".into() }),
             move |info| sink.lock().unwrap().push(info),
         ));
         (port, reports, handle)
