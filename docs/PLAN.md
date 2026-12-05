@@ -25,13 +25,14 @@ clean-room rewrite: no k9s code, config formats or visuals are copied.
 | 10 | Bulk and node operations: marks, bulk delete, kill, cordon/drain, trigger, rollback | done | #13 |
 | 11 | Port-forwards: `shift-f`, background forwards, `:pf` | done | #14 |
 | 12 | Config and safety: config file, aliases, per-context read-only, guardrails, skins | done | #15 |
-| 13 | Polish: the five known gaps, benchmarks | not started | |
-| 14 | Pod tools: attach, wide columns, PVC browser | not started | |
-| 15 | Xray: a workload's object tree | not started | |
-| 16 | Pulses: a cluster summary dashboard | not started | |
-| 17 | Helm inspector | not started | |
-| 18 | Flux and Argo CD actions | not started | |
-| 19 | Plugins, hotkeys, session timeline | not started | |
+| 13 | UI/UX pass: learn from k9s and sofka, then make it better | in progress | |
+| 14 | Polish: the five known gaps, benchmarks | not started | |
+| 15 | Pod tools: attach, wide columns, PVC browser | not started | |
+| 16 | Xray: a workload's object tree | not started | |
+| 17 | Pulses: a cluster summary dashboard | not started | |
+| 18 | Helm inspector | not started | |
+| 19 | Flux and Argo CD actions | not started | |
+| 20 | Plugins, hotkeys, session timeline | not started | |
 
 ---
 
@@ -529,7 +530,7 @@ streams don't come back, and a kubeconfig without a usable context is a hard err
   context still deletes; a per-context read-only follows `:ctx`; aliases work; the light skin
   renders.
 
-## Next: M13–M19 (requested 2026-12-05; M14–M19 scopes are proposals until approved)
+## Next: M13–M20 (requested 2026-12-05; M15–M20 scopes are proposals until approved)
 
 Same rules as M7–M12: one PR per milestone, each merged PR is a release; `App::update` stays
 pure, the `Cluster` trait is the only door to Kubernetes, every change to the cluster asks
@@ -537,7 +538,20 @@ first (Cancel by default), honours `--readonly` and the guardrails; ideas only f
 other tools, never their code, config formats or visuals. Each milestone ships tests,
 snapshots and a kind run pasted into its PR.
 
-### M13: Polish
+### M13: UI/UX pass (picked first, 2026-12-05)
+- **Research:** what k9s and sofka (github.com/nklmilojevic/sofka) do well in UI and UX:
+  layout and information density, header and breadcrumbs, how keys are discovered (hints,
+  help, menus), feedback (flashes, progress, errors), navigation and focus, colour and
+  emphasis, empty, loading and error states, consistency between views. Ideas only, never
+  their code, config formats or visuals.
+- **Audit:** the same list against k9s-rs today, from real screens (snapshots and a kind
+  run), at 80x24, 120x36 and wide terminals.
+- **Gap table:** idea | k9s | sofka | k9s-rs today | user value | effort, then a short list
+  of improvements approved before building, each with before/after screens.
+- **Exit:** the approved improvements are built, every changed screen has a snapshot, and
+  the PR shows before/after captures from kind.
+
+### M14: Polish
 - **Drain removes finished pods** (Succeeded/Failed) as kubectl does; the dialog counts them.
 - **Trigger names keep their suffix**: the CronJob part is cut so `-manual-<unix seconds>`
   always fits in 63 characters.
@@ -550,7 +564,7 @@ snapshots and a kind run pasted into its PR.
 - **Benchmarks**: `cargo bench` for row projection, sorting and filtering at 5k and 50k pods,
   with the numbers recorded in PLAN §4.
 
-### M14: Pod tools
+### M15: Pod tools
 - **Attach** (`a`) to a running container's main process (stdin/tty when the container has
   them), detach with a key that is never sent to the container; a guarded action like shell.
 - **Wide columns** (`ctrl-w`): the extra columns `kubectl get -o wide` shows (node, IPs,
@@ -560,20 +574,20 @@ snapshots and a kind run pasted into its PR.
   a pod, so it confirms, is refused in read-only and goes through guardrails (new action
   `browse`). Refuses a ReadWriteOnce claim already mounted on another node, with the reason.
 
-### M15: Xray
+### M16: Xray
 - `:xray <kind> [ns]` (and `x` on a workload row): a tree of what an object owns and uses:
   Deployment → ReplicaSets → Pods → containers, plus the Services that select it and the
   ConfigMaps, Secrets (names only, never values), PVCs and ServiceAccounts its pods use.
 - Each node shows health with the table colours; `enter` opens the object, `X` explains it,
   the usual keys act on it. Collapse/expand, faults-only.
 
-### M16: Pulses
+### M17: Pulses
 - `:pulses`: one screen for the current context: per kind counts with ready/failing, node
   readiness, pods by phase, restarts in the last hour, recent Warning events, and CPU/memory
   from metrics-server when it is installed (says so when it isn't). Updates live from the
   existing watches; `enter` on a tile opens that view filtered to the faults.
 
-### M17: Helm inspector
+### M18: Helm inspector
 - `:helm [ns]` lists releases (read from Helm's release Secrets, decoded locally; never shows
   other Secret data): name, chart, version, app version, status, revision, updated.
 - `enter` shows the history; `v` values (user-supplied, `a` for all), `m` the manifest,
@@ -581,14 +595,14 @@ snapshots and a kind run pasted into its PR.
   refused, guardrails (actions `rollback`, `delete`). They shell out to `helm` if present;
   without it they say so and the inspector stays read-only.
 
-### M18: Flux and Argo CD
+### M19: Flux and Argo CD
 - Recognised when their CRDs are served. Flux: Kustomizations, HelmReleases, sources;
   Argo CD: Applications. Columns for ready/synced/health and the last message.
 - Actions: reconcile now (Flux annotation; Argo refresh), suspend/resume (Flux) and sync
   (Argo, by patching the operation). All confirmed, read-only refused, guardrails (new
   actions `reconcile`, `suspend`, `sync`).
 
-### M19: Plugins, hotkeys, session timeline
+### M20: Plugins, hotkeys, session timeline
 - **Plugins** in our own config schema (`[[plugin]]`: key, scopes (kinds), command, args with
   placeholders for name, namespace, context, kind; `background` or take over the terminal;
   `confirm`; `readonly_ok`). Not k9s's plugin format. A plugin that may change things is
