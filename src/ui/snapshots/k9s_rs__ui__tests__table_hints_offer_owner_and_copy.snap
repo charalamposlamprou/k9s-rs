@@ -1,5 +1,6 @@
 ---
 source: src/ui/tests.rs
-expression: screen.lines().last().unwrap()
+expression: grid(&screen)
 ---
-" <:> command  <?> help  </> filter  <enter> open  <y> yaml  <d> describe  <X> explain  <E> events  <c> copy  <J> owner  <l> logs  <e> edit  <^d> delete  <^k> kill  <s> shell  <^z> faults  <q> quit    "
+ <enter> open  </> filter   <J> owner    │ <E> events     <l> logs   <y> yaml  <F> forward │ <e> edit     <^k> kill │ <?> all keys                                                                      
+ <:> command   <^z> faults  <space> mark │ <X> explain    <s> shell  <d> desc  <c> copy    │ <^d> delete            │ <q> quit                                                                   vX.Y.Z

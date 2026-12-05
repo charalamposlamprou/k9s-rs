@@ -9,6 +9,6 @@ expression: out
 "                                                                                                    "
 "                                                                                                    "
 "                                                                                                    "
-"                                                                                                    "
 " ⠋ waiting for discovery to find "ct"… · 0s                                                         "
-" <:> command  <?> help  </> filter  <q> quit                                                        "
+" <:> command │ <?> all keys                                                                         "
+"             │ <q> quit                                                                      vX.Y.Z "

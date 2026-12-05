@@ -4,11 +4,11 @@ expression: render(&mut app)
 ---
 " dev   shop                                                                                   ● live"
 "╭ logs shop/web-1 follow timestamps wrap ──────────────────────────────────────────────────────────╮"
-"│2026-01-01T00:00:46.000000000Z line 46                                                            │"
 "│2026-01-01T00:00:47.000000000Z line 47                                                            │"
 "│2026-01-01T00:00:48.000000000Z line 48                                                            │"
 "│2026-01-01T00:00:49.000000000Z line 49                                                            │"
 "│— end of log —                                                                                    │"
 "╰──────────────────────────────────────────────────────────────────────────────────────────────────╯"
 " pods(shop) › logs shop/web-1                                                                       "
-" <:> command  <?> help  </> filter  <f> follow  <t> timestamps  <w> wrap  <esc> back  <q> quit      "
+" <:> command  </> filter  <0–5> window │ <f> follow      <w> wrap       │ <?> all keys              "
+" <esc> back   <!> warn+   <G> newest   │ <t> timestamps  <F> fullscreen │ <q> quit           vX.Y.Z "

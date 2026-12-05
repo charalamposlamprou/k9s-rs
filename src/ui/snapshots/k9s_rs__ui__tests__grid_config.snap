@@ -1,0 +1,6 @@
+---
+source: src/ui/tests.rs
+expression: g
+---
+ <:> command  </> search │ <w> wrap       │ <e> edit │ <?> all keys                                                     
+ <esc> back              │ <F> fullscreen │          │ <q> quit                                                  vX.Y.Z
