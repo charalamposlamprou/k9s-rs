@@ -1,0 +1,14 @@
+---
+source: src/ui/tests.rs
+expression: screen
+---
+" PROD prod-payments-eu-central-1   shop               ● live  user dev  k8s 1.35"
+"╭ contexts[3] › ───────────────────────────────────────────────────────────────╮"
+"│NAME↑                                               CURRENT    CLUSTER        │"
+"▌ PROD prod-payments-eu-central-1  …ts-eu-central-1  *          arn:aws:eks:eu…│"
+"│ dev                              kind-dev                     kind-dev       │"
+"│ play                             sandbox                      sandbox        │"
+"│                                                                              │"
+"╰──────────────────────────────────────────────────────────────────────────────╯"
+" pods(shop) › contexts                                                          "
+" <:> command  <?> help  </> filter  <esc> back  <^z> faults  <q> quit           "

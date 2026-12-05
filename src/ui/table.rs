@@ -25,6 +25,8 @@ const GAP: u16 = 2;
 const NAME_FLOOR: u16 = 32;
 /// …and, as a last resort, down to this.
 const MIN_NAME: u16 = 20;
+/// In the picker, the cells of a context's name that stay beside its pill.
+const PICKER_NAME: u16 = 16;
 
 /// (header, width, kind, sort key, cell index or None for NAMESPACE/NAME, optional)
 type Col<'a> = (&'a str, u16, ColKind, SortKey, Option<usize>, bool);
@@ -98,16 +100,23 @@ pub fn draw(buf: &mut Buffer, area: Rect, view: &mut TableView, now: i64, clock:
                 }
             }
         }
-        // The picker keeps the full context name: the other columns give way.
-        let name_floor = if pill_w.is_some() { layout[name_col].1 } else { layout[name_col].1.min(NAME_FLOOR) };
+        // The picker's NAME keeps its pill and the end of the context name.
+        let floor = pill_w.map_or(NAME_FLOOR, |w| w + 1 + PICKER_NAME);
+        let name_floor = layout[name_col].1.min(floor);
         // Scrolling, NAME never shrinks so far that every column fits: the
         // optional columns stay out of sight on the right, to scroll to.
         while overflow > u16::from(!fit) {
+            let others_shrink = fit
+                && layout
+                    .iter()
+                    .enumerate()
+                    .any(|(i, c)| i != name_col && c.1 > 0 && c.2 == ColKind::Text && c.1 > c.0.len() as u16 + 1);
             let widest = layout
                 .iter()
                 .enumerate()
                 .filter(|(i, c)| match *i {
-                    i if i == name_col => c.1 > name_floor,
+                    // The picker's NAME gives way last: the other text columns first.
+                    i if i == name_col => c.1 > name_floor && !(pill_w.is_some() && others_shrink),
                     _ => fit && c.1 > 0 && c.2 == ColKind::Text && c.1 > c.0.len() as u16 + 1,
                 })
                 .max_by_key(|(_, c)| c.1)
@@ -336,6 +345,15 @@ pub fn draw(buf: &mut Buffer, area: Rect, view: &mut TableView, now: i64, clock:
                 (start, w_left) = (start + used, w_left - used);
             }
             let room = w_left as usize;
+            // A context name too long for its cell loses its start: its end
+            // is what tells contexts apart.
+            if pill_w.is_some() && cell.is_none() && i == name_col && text.chars().count() > room && room > 0 {
+                let n = text.chars().count();
+                let tail: String = text.chars().skip(n - (room - 1)).collect();
+                buf.set_stringn(start, y, format!("…{tail}"), room, style);
+                x += w + GAP;
+                continue;
+            }
             if cut.contains(&layout[i].0) && text.chars().count() > room && room > 0 {
                 let head: String = text.chars().take(room - 1).collect();
                 buf.set_stringn(start, y, format!("{head}…"), room, style);

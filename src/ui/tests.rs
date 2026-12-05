@@ -2409,7 +2409,7 @@ fn the_ctx_picker_colours_a_prod_pill_red_in_dark() {
     let mut app = picker_app();
     let dark = theme::Palette::dark();
     let buf = theme::with(dark, || {
-        let mut term = Terminal::new(TestBackend::new(120, 10)).unwrap();
+        let mut term = Terminal::new(TestBackend::new(170, 10)).unwrap();
         term.draw(|f| draw(f, &mut app)).unwrap();
         term.backend().buffer().clone()
     });
@@ -2425,6 +2425,36 @@ fn the_ctx_picker_colours_a_prod_pill_red_in_dark() {
     // The full name next to it is plain row text, not on the pill's colour.
     let (x, y) = find("arn:aws:eks");
     assert_ne!(buf[(x, y)].bg, dark.env_prod);
-    let (x, y) = find("play");
-    assert_eq!(buf[(x, y)].bg, dark.env_neutral);
+    // The neutral pill: the first cell of the `sandbox` row, by position.
+    let (_, y) = find("sandbox");
+    assert_eq!(buf[(2, y)].bg, dark.env_neutral);
+    assert_eq!(buf[(2, y)].symbol(), "p");
+}
+
+#[test]
+fn the_ctx_picker_at_80_columns_keeps_the_marker_and_the_end_of_the_name() {
+    let mut app = picker_app();
+    let arn = "arn:aws:eks:eu-central-1:123456789012:cluster/prod-payments-eu-central-1";
+    app.contexts[0].context = arn.into();
+    app.contexts[0].cluster = arn.into();
+    app.info.context = arn.into();
+    app.views.truncate(1);
+    keys(&mut app, ":ctx\n");
+    let screen = render_at(&mut app, 80, 10);
+    let current = screen.lines().find(|l| l.contains("PROD") && l.contains('▌')).unwrap();
+    assert!(current.contains('*') && current.contains('…') && current.contains("eu-central-1"), "{screen}");
+    assert!(screen.contains("CLUSTER"), "{screen}");
+    insta::assert_snapshot!(screen);
+}
+
+#[test]
+fn the_ctx_filter_matches_an_alias_and_a_tag() {
+    let mut app = picker_app();
+    keys(&mut app, "/play\n");
+    let screen = render_at(&mut app, 170, 10);
+    assert!(screen.contains("sandbox") && !screen.contains("kind-dev  "), "{screen}");
+    let mut app = picker_app();
+    keys(&mut app, "/PROD\n");
+    let screen = render_at(&mut app, 170, 10);
+    assert!(screen.contains("arn:aws:eks") && !screen.contains("sandbox"), "{screen}");
 }

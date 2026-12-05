@@ -48,16 +48,19 @@ impl Filter {
     }
 
     /// A fuzzy filter looks at the name alone; a regex at the namespace and
-    /// cells too.
+    /// cells too. Either also sees a context's pill (its alias and TAG).
     pub fn matches(&self, row: &Row) -> bool {
-        let hit = match &self.how {
-            How::Fuzzy(_) => self.hit(&row.name),
-            How::Regex(_) => {
-                self.hit(&row.name)
-                    || self.hit(&row.namespace)
-                    || row.cells.iter().any(|c| !c.is_empty() && self.hit(c))
-            }
-        };
+        let pill =
+            row.pill.as_ref().is_some_and(|p| self.hit(&p.alias) || p.tag.as_deref().is_some_and(|t| self.hit(t)));
+        let hit = pill
+            || match &self.how {
+                How::Fuzzy(_) => self.hit(&row.name),
+                How::Regex(_) => {
+                    self.hit(&row.name)
+                        || self.hit(&row.namespace)
+                        || row.cells.iter().any(|c| !c.is_empty() && self.hit(c))
+                }
+            };
         hit != self.inverse
     }
 
