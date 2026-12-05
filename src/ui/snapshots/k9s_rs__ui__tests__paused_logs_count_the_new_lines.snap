@@ -1,0 +1,18 @@
+---
+source: src/ui/tests.rs
+expression: screen
+---
+" k9s-rs  ctx kind-dev │ cluster kind-dev │ user kind-dev │ k8s … │ ns shop                   vX.Y.Z "
+"╭ logs shop/web-1 paused · G to follow +3 new timestamps wrap ─────────────────────────────────────╮"
+"│line 21                                                                                           │"
+"│line 22                                                                                           │"
+"│line 23                                                                                           │"
+"│line 24                                                                                           │"
+"│line 25                                                                                           │"
+"│line 26                                                                                           │"
+"│line 27                                                                                           │"
+"│line 28                                                                                           │"
+"│line 29                                                                                           │"
+"╰──────────────────────────────────────────────────────────────────────────────────────────────────╯"
+" pods(shop) › logs shop/web-1                                                                       "
+" <:> command  <?> help  </> filter  <f> follow  <t> timestamps  <w> wrap  <esc> back  <q> quit      "

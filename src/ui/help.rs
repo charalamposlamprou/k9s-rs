@@ -147,7 +147,10 @@ fn view_section(app: &App) -> Section {
         Some(View::Logs(_)) => {
             keys.extend([
                 ("/", "filter the lines"),
-                ("f", "follow (G too)"),
+                ("!", "only warnings and errors (with / too)"),
+                ("f", "follow (G too); scrolling up pauses"),
+                ("0", "the tail (the default)"),
+                ("1-5", "the last 1m, 5m, 15m, 1h, 6h"),
                 ("t", "timestamps"),
                 ("w", "wrap lines"),
                 ("F", "fullscreen: the view alone (esc or F again restores)"),
@@ -215,7 +218,9 @@ pub fn sections(app: &App) -> Vec<Section> {
             "Logs",
             vec![
                 ("/", "filter the lines"),
-                ("f", "follow; G jumps to the newest line"),
+                ("!", "only warnings and errors (with / too)"),
+                ("f", "follow; G jumps to the newest line; scrolling up pauses"),
+                ("0 1-5", "the tail; the last 1m, 5m, 15m, 1h, 6h"),
                 ("t", "timestamps"),
                 ("w", "wrap lines"),
                 ("l p", "logs, previous logs, from a pod or container"),

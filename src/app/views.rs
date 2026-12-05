@@ -203,19 +203,48 @@ pub struct LogView {
     pub target: LogTarget,
     pub previous: bool,
     pub lines: VecDeque<String>,
-    /// Stick to the newest line.
+    /// Stick to the newest line. Off is "paused": lines keep arriving.
     pub follow: bool,
     pub timestamps: bool,
     pub wrap: bool,
     pub filter: Option<Filter>,
+    /// `!`: only lines that look like warnings or errors.
+    pub severe: bool,
+    /// The time window the stream was opened with, in seconds; `None` is
+    /// the tail.
+    pub window: Option<i64>,
     /// First line shown (into the filtered lines) when not following.
     pub top: usize,
     pub height: usize,
     /// Set when the stream stops: `None` if it simply ended.
     pub ended: Option<Option<String>>,
+    /// Lines pushed so far, and the count when following was paused: the
+    /// lines since then are the new ones.
+    pushed: u64,
+    paused_at: Option<u64>,
 }
 
 impl LogView {
+    pub fn new(id: ViewId, target: LogTarget, previous: bool) -> Self {
+        Self {
+            id,
+            target,
+            previous,
+            lines: VecDeque::new(),
+            follow: true,
+            timestamps: false,
+            wrap: false,
+            filter: None,
+            severe: false,
+            window: None,
+            top: 0,
+            height: 20,
+            ended: None,
+            pushed: 0,
+            paused_at: None,
+        }
+    }
+
     pub fn title(&self) -> String {
         let t = &self.target;
         let container = t.container.as_deref().map(|c| format!(":{c}")).unwrap_or_default();
@@ -224,12 +253,59 @@ impl LogView {
     }
 
     pub fn push(&mut self, lines: Vec<String>) {
+        self.pushed += lines.len() as u64;
         self.lines.extend(lines);
         let excess = self.lines.len().saturating_sub(LOG_LINES);
         if excess > 0 {
             self.lines.drain(..excess);
             self.top = self.top.saturating_sub(excess);
         }
+    }
+
+    /// Stops following where the view is: lines keep arriving below.
+    pub fn pause(&mut self) {
+        if self.follow {
+            self.follow = false;
+            self.paused_at = Some(self.pushed);
+        }
+    }
+
+    /// Follows again, at the newest line.
+    pub fn resume(&mut self) {
+        self.follow = true;
+        self.paused_at = None;
+    }
+
+    /// Lines that arrived while paused and the filters show (markers
+    /// aside).
+    pub fn new_lines(&self) -> usize {
+        let Some(at) = self.paused_at else { return 0 };
+        let n = usize::try_from(self.pushed - at).unwrap_or(usize::MAX).min(self.lines.len());
+        self.lines.iter().skip(self.lines.len() - n).filter(|l| !Self::is_mark(l) && self.visible(l)).count()
+    }
+
+    /// Empties the view for a stream reopened as `id` with `window`; the
+    /// container, wrap, timestamps and filters stay.
+    pub fn reopen(&mut self, id: ViewId, window: Option<i64>) {
+        self.id = id;
+        self.window = window;
+        self.lines.clear();
+        self.top = 0;
+        self.ended = None;
+        self.resume();
+        if let Some(secs) = window {
+            self.push(vec![Self::window_mark(secs)]);
+        }
+    }
+
+    /// "5m", "1h".
+    pub fn window_label(secs: i64) -> String {
+        if secs % 3600 == 0 { format!("{}h", secs / 3600) } else { format!("{}m", secs / 60) }
+    }
+
+    /// The marker at the top of a windowed stream.
+    pub fn window_mark(secs: i64) -> String {
+        format!("{MARK_PREFIX}last {}", Self::window_label(secs))
     }
 
     /// The text after the timestamp kubelet puts in front.
@@ -243,8 +319,14 @@ impl LogView {
     /// Stands in for the lines lost while the stream was down.
     pub const MARK: &'static str = "\u{1}reconnected";
 
+    /// A line the view put there itself, never filtered out.
     pub fn is_mark(line: &str) -> bool {
-        line == Self::MARK
+        line.starts_with(MARK_PREFIX)
+    }
+
+    /// What a marker says, e.g. "reconnected".
+    pub fn mark_text(line: &str) -> Option<&str> {
+        line.strip_prefix(MARK_PREFIX)
     }
 
     /// The timestamp kubelet put in front of a line, if it did.
@@ -256,8 +338,45 @@ impl LogView {
     }
 
     pub fn visible(&self, line: &str) -> bool {
-        Self::is_mark(line) || self.filter.as_ref().is_none_or(|f| f.is_match(Self::message(line)))
+        if Self::is_mark(line) {
+            return true;
+        }
+        let msg = Self::message(line);
+        (!self.severe || is_severe(msg)) && self.filter.as_ref().is_none_or(|f| f.is_match(msg))
     }
+}
+
+/// Markers start with a control character no log line does.
+const MARK_PREFIX: char = '\u{1}';
+
+/// Words, and JSON level values, that make a line a warning or worse.
+const SEVERE: [&str; 9] = ["warn", "warning", "error", "err", "fatal", "panic", "exception", "critical", "crit"];
+
+fn severe_word(word: &str) -> bool {
+    SEVERE.iter().any(|w| w.eq_ignore_ascii_case(word))
+}
+
+/// Whether a log message looks like a warning or an error: one of
+/// [`SEVERE`] as a whole word, in any case. A JSON object with a top-level
+/// `level`, `severity` or `lvl` string is judged by that alone.
+pub fn is_severe(message: &str) -> bool {
+    if message.trim_start().starts_with('{') {
+        #[derive(serde::Deserialize)]
+        struct Levels<'a> {
+            #[serde(borrow, default)]
+            level: Option<std::borrow::Cow<'a, str>>,
+            #[serde(borrow, default)]
+            severity: Option<std::borrow::Cow<'a, str>>,
+            #[serde(borrow, default)]
+            lvl: Option<std::borrow::Cow<'a, str>>,
+        }
+        if let Ok(l) = serde_json::from_str::<Levels>(message.trim())
+            && let Some(level) = l.level.or(l.severity).or(l.lvl)
+        {
+            return severe_word(&level);
+        }
+    }
+    message.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(severe_word)
 }
 
 /// What is wrong with an object, worst first.
@@ -395,19 +514,7 @@ mod tests {
 
     #[test]
     fn log_lines_are_capped_and_timestamps_stripped() {
-        let mut l = LogView {
-            id: 1,
-            target: LogTarget { namespace: "shop".into(), pod: "p".into(), container: None },
-            previous: false,
-            lines: VecDeque::new(),
-            follow: true,
-            timestamps: false,
-            wrap: false,
-            filter: None,
-            top: 0,
-            height: 10,
-            ended: None,
-        };
+        let mut l = LogView::new(1, LogTarget { namespace: "shop".into(), pod: "p".into(), container: None }, false);
         l.push((0..LOG_LINES + 5).map(|i| format!("2026-01-01T00:00:00.123456789Z line {i}")).collect());
         assert_eq!(l.lines.len(), LOG_LINES);
         assert_eq!(LogView::message(&l.lines[0]), "line 5");
@@ -418,22 +525,69 @@ mod tests {
 
     #[test]
     fn log_marker_is_not_filtered_out() {
-        let mut l = LogView {
-            id: 1,
-            target: LogTarget { namespace: "shop".into(), pod: "p".into(), container: None },
-            previous: false,
-            lines: VecDeque::new(),
-            follow: true,
-            timestamps: false,
-            wrap: false,
-            filter: Filter::new("nothing matches this"),
-            top: 0,
-            height: 10,
-            ended: None,
-        };
+        let mut l = LogView::new(1, LogTarget { namespace: "shop".into(), pod: "p".into(), container: None }, false);
+        l.filter = Filter::new("nothing matches this");
         l.push(vec!["2026-01-01T00:00:00.123456789Z a line".into(), LogView::MARK.into()]);
         let shown: Vec<_> = l.lines.iter().filter(|x| l.visible(x)).collect();
         assert_eq!(shown.len(), 1);
         assert!(LogView::is_mark(shown[0]));
+    }
+
+    #[test]
+    fn severity_matches_whole_words_in_any_case() {
+        for line in [
+            "WARN disk almost full",
+            "level=warning msg=slow",
+            "Error: connection refused",
+            "[err] boom",
+            "FATAL out of memory",
+            "goroutine panic: nil map",
+            "java.lang.NullPointerException thrown: exception in thread",
+            "CRITICAL: down",
+            "crit: down",
+            "E0101 error_code=5 failed: error",
+        ] {
+            assert!(is_severe(line), "{line}");
+        }
+        for line in ["terror in the night", "errand boy", "warned nobody", "errors", "info: all good", "", "{"] {
+            assert!(!is_severe(line), "{line}");
+        }
+    }
+
+    #[test]
+    fn severity_reads_a_json_level_field() {
+        assert!(is_severe(r#"{"level":"error","msg":"x"}"#));
+        assert!(is_severe(r#"  {"severity":"WARNING","msg":"x"}"#));
+        assert!(is_severe(r#"{"ts":1,"lvl":"crit"}"#));
+        assert!(!is_severe(r#"{"level":"info","msg":"no error here"}"#), "the level decides");
+        assert!(!is_severe(r#"{"level":"debug"}"#));
+        assert!(is_severe(r#"{"msg":"an error, no level"}"#), "words, without a level");
+        assert!(is_severe(r#"{"level":"error" truncated"#), "not JSON: words");
+        assert!(!is_severe(r#"{"nested":{"level":"error"},"level":"info"}"#), "top-level only");
+    }
+
+    #[test]
+    fn severity_ignores_the_timestamp_prefix() {
+        let mut l = LogView::new(1, LogTarget { namespace: "shop".into(), pod: "p".into(), container: None }, false);
+        l.severe = true;
+        l.push(vec![
+            "2026-01-01T00:00:00.123456789Z {\"level\":\"error\"}".into(),
+            "2026-01-01T00:00:01.123456789Z WARN slow".into(),
+            "2026-01-01T00:00:02.123456789Z fine".into(),
+            LogView::MARK.into(),
+        ]);
+        assert_eq!(l.lines.iter().filter(|x| l.visible(x)).count(), 3, "two lines and the marker");
+    }
+
+    #[test]
+    fn window_labels() {
+        assert_eq!(LogView::window_label(60), "1m");
+        assert_eq!(LogView::window_label(300), "5m");
+        assert_eq!(LogView::window_label(3600), "1h");
+        assert_eq!(LogView::window_label(6 * 3600), "6h");
+        assert_eq!(LogView::window_mark(300), "\u{1}last 5m");
+        assert!(LogView::is_mark(&LogView::window_mark(300)));
+        assert_eq!(LogView::mark_text(&LogView::window_mark(300)), Some("last 5m"));
+        assert_eq!(LogView::mark_text(LogView::MARK), Some("reconnected"));
     }
 }

@@ -278,6 +278,7 @@ impl Cluster for KubeCluster {
             tail_lines: opts.tail_lines,
             previous: opts.previous,
             since_time: opts.since_time.as_deref().and_then(|t| t.parse().ok()),
+            since_seconds: if opts.since_time.is_some() { None } else { opts.since_seconds },
             timestamps: true,
             ..LogParams::default()
         };

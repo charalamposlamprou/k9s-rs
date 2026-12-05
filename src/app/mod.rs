@@ -10,7 +10,6 @@ pub mod prompt;
 pub mod views;
 
 use std::cell::Cell;
-use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -51,6 +50,20 @@ const MAX_LISTED: usize = 5;
 const MAX_TYPED: usize = 253;
 /// Log lines asked for when a log view opens.
 const LOG_TAIL: i64 = 200;
+
+/// The time windows `1`-`5` pick in logs, in seconds; `0` is the tail.
+const LOG_WINDOWS: [i64; 5] = [60, 5 * 60, 15 * 60, 3600, 6 * 3600];
+
+/// How a log stream is opened: the tail, or everything in a time window.
+fn log_opts(previous: bool, window: Option<i64>) -> LogOpts {
+    LogOpts {
+        follow: !previous,
+        tail_lines: if window.is_some() { None } else { Some(LOG_TAIL) },
+        previous,
+        since_time: None,
+        since_seconds: window,
+    }
+}
 
 /// The answer to one `:ctx` connect: the cluster and its settings, or why
 /// not. `generation` numbers the switch, so an older one finishing late is
@@ -1591,11 +1604,28 @@ impl App {
         let page = l.height.max(1) as isize;
         let visible = l.lines.iter().filter(|x| l.visible(x)).count();
         let last_top = visible.saturating_sub(l.height.max(1));
+        // Where the view is: while following, the last frame put its top
+        // line in `top` (with wrapping, below `last_top`).
+        let pause_here = |l: &mut LogView| {
+            if l.follow {
+                l.top = l.top.max(last_top).min(visible.saturating_sub(1));
+                l.pause();
+            }
+        };
         let scroll = |l: &mut LogView, delta: isize| {
+            if l.follow && delta < 0 {
+                pause_here(l);
+                // The first step up only pauses, so nothing jumps.
+                if delta == -1 {
+                    return;
+                }
+            }
             let from = if l.follow { last_top } else { l.top };
-            l.top = (from as isize + delta).clamp(0, last_top as isize) as usize;
+            l.top = (from as isize + delta).clamp(0, last_top.max(from) as isize) as usize;
             // Scrolling to the end resumes following, as a terminal does.
-            l.follow = delta > 0 && l.top == last_top;
+            if delta > 0 && l.top >= last_top {
+                l.resume();
+            }
         };
         match action {
             Action::Back => {
@@ -1610,18 +1640,34 @@ impl App {
             Action::PageUp => scroll(l, -page),
             Action::PageDown => scroll(l, page),
             Action::Top => {
-                l.follow = false;
+                l.pause();
                 l.top = 0;
             }
-            Action::Bottom => l.follow = true,
+            Action::Bottom => l.resume(),
             Action::Follow => {
-                l.follow = !l.follow;
-                if !l.follow {
-                    l.top = last_top;
+                if l.follow {
+                    pause_here(l);
+                } else {
+                    l.resume();
                 }
             }
             Action::Timestamps => l.timestamps = !l.timestamps,
             Action::Wrap => l.wrap = !l.wrap,
+            // A paused view stays paused: `+N new` recounts with it.
+            Action::Severity => l.severe = !l.severe,
+            Action::Since(n) => {
+                if l.previous {
+                    self.flash_warn("time windows don't apply to previous logs".to_owned());
+                    return Vec::new();
+                }
+                let window = n.checked_sub(1).and_then(|i| LOG_WINDOWS.get(i as usize)).copied();
+                let old = l.id;
+                let target = l.target.clone();
+                let id = self.next_id();
+                let Some(View::Logs(l)) = self.views.last_mut() else { return Vec::new() };
+                l.reopen(id, window);
+                return vec![Effect::Unwatch(old), Effect::Logs { view: id, target, opts: log_opts(false, window) }];
+            }
             Action::Filter => {
                 let current = l.filter.as_ref().map(|f| f.raw.clone()).unwrap_or_default();
                 self.prompt = Some(Prompt::filter(&current));
@@ -2085,7 +2131,7 @@ impl App {
             Some(View::Logs(l)) => {
                 l.filter = Filter::new(raw);
                 l.top = 0;
-                l.follow = true;
+                l.resume();
             }
             Some(View::Explain(_)) | None => {}
         }
@@ -2497,21 +2543,8 @@ impl App {
 
     fn open_logs(&mut self, target: LogTarget, previous: bool) -> Vec<Effect> {
         let id = self.next_id();
-        self.views.push(View::Logs(LogView {
-            id,
-            target: target.clone(),
-            previous,
-            lines: VecDeque::new(),
-            follow: true,
-            timestamps: false,
-            wrap: false,
-            filter: None,
-            top: 0,
-            height: 20,
-            ended: None,
-        }));
-        let opts = LogOpts { follow: !previous, tail_lines: Some(LOG_TAIL), previous, since_time: None };
-        vec![Effect::Logs { view: id, target, opts }]
+        self.views.push(View::Logs(LogView::new(id, target.clone(), previous)));
+        vec![Effect::Logs { view: id, target, opts: log_opts(previous, None) }]
     }
 
     fn open_contexts(&mut self) -> Vec<Effect> {

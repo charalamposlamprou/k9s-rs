@@ -13,12 +13,24 @@ pub fn draw(buf: &mut Buffer, area: Rect, view: &mut LogView) {
     let flag = |on: bool, name: &'static str| {
         Span::styled(format!("{name} "), if on { theme::filter() } else { theme::label() })
     };
-    let mut title = vec![
-        Span::styled(format!(" {} ", view.title()), theme::title()),
-        flag(view.follow, "follow"),
-        flag(view.timestamps, "timestamps"),
-        flag(view.wrap, "wrap"),
-    ];
+    let mut title = vec![Span::styled(format!(" {} ", view.title()), theme::title())];
+    // Paused goes first, so a narrow title still shows it.
+    if view.follow {
+        title.push(flag(true, "follow"));
+    } else {
+        title.push(Span::styled("paused · G to follow ", theme::warn()));
+        let new = view.new_lines();
+        if new > 0 {
+            title.push(Span::styled(format!("+{new} new "), theme::warn()));
+        }
+    }
+    title.extend([flag(view.timestamps, "timestamps"), flag(view.wrap, "wrap")]);
+    if let Some(secs) = view.window {
+        title.push(Span::styled(format!("last {} ", LogView::window_label(secs)), theme::filter()));
+    }
+    if view.severe {
+        title.push(Span::styled("warn+ ", theme::filter()));
+    }
     if let Some(f) = &view.filter {
         title.push(Span::styled(format!("</{}> ", f.raw), theme::filter()));
     }
@@ -55,7 +67,8 @@ pub fn draw(buf: &mut Buffer, area: Rect, view: &mut LogView) {
     };
 
     if visible.is_empty() && view.ended.is_none() {
-        let what = if view.filter.is_some() { "no line matches the filter" } else { "waiting for logs…" };
+        let what =
+            if view.filter.is_some() || view.severe { "no line matches the filter" } else { "waiting for logs…" };
         buf.set_stringn(inner.x, inner.y, what, inner.width as usize, theme::label());
         return;
     }
@@ -63,8 +76,8 @@ pub fn draw(buf: &mut Buffer, area: Rect, view: &mut LogView) {
         .iter()
         .take(room)
         .map(|l| {
-            if LogView::is_mark(l) {
-                Line::styled("— reconnected —", theme::label())
+            if let Some(mark) = LogView::mark_text(l) {
+                Line::styled(format!("— {mark} —"), theme::label())
             } else if view.timestamps {
                 match l.split_once(' ') {
                     Some((ts, rest)) if LogView::message(l) == rest => {

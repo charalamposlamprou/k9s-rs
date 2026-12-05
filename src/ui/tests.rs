@@ -362,6 +362,80 @@ fn logs_show_a_marker_where_the_stream_was_reopened() {
     assert!(render(&mut app).contains("— reconnected —"));
 }
 
+fn open_logs_with(app: &mut App, n: usize) -> crate::app::ViewId {
+    pods(app, &[("shop", "web-1", 45)]);
+    let effects = press(app, KeyCode::Char('l'));
+    let crate::app::Effect::Logs { view, .. } = effects[0] else { panic!("{effects:?}") };
+    let lines = (0..n).map(|i| format!("2026-01-01T00:00:{:02}.000000000Z line {i}", i % 60)).collect();
+    app.update(AppEvent::LogLines { view, lines });
+    view
+}
+
+#[test]
+fn paused_logs_count_the_new_lines() {
+    let mut app = app("shop", false);
+    let view = open_logs_with(&mut app, 30);
+    render_at(&mut app, 100, 14);
+    keys(&mut app, "k");
+    let before = render_at(&mut app, 100, 14);
+    let lines = (30..33).map(|i| format!("2026-01-01T00:00:{i:02}.000000000Z line {i}")).collect();
+    app.update(AppEvent::LogLines { view, lines });
+    let screen = render_at(&mut app, 100, 14);
+    assert!(screen.contains("paused · G to follow") && screen.contains("+3 new"), "{screen}");
+    let body = |s: &str| s.lines().filter(|l| l.contains("line ")).map(str::to_owned).collect::<Vec<_>>();
+    assert_eq!(body(&before), body(&screen), "the paused view doesn't move");
+    insta::assert_snapshot!(screen);
+    keys(&mut app, "G");
+    let screen = render_at(&mut app, 100, 14);
+    assert!(screen.contains("line 32") && !screen.contains("paused"), "{screen}");
+}
+
+#[test]
+fn logs_in_a_time_window() {
+    let mut app = app("shop", false);
+    open_logs_with(&mut app, 3);
+    let effects = press(&mut app, KeyCode::Char('2'));
+    let Some(crate::app::Effect::Logs { view, .. }) =
+        effects.iter().find(|e| matches!(e, crate::app::Effect::Logs { .. })).cloned()
+    else {
+        panic!("{effects:?}")
+    };
+    let lines = (0..3).map(|i| format!("2026-01-01T00:01:{i:02}.000000000Z recent {i}")).collect();
+    app.update(AppEvent::LogLines { view, lines });
+    let screen = render_at(&mut app, 100, 14);
+    assert!(screen.contains("— last 5m —") && !screen.contains("line 0"), "{screen}");
+    insta::assert_snapshot!(screen);
+}
+
+#[test]
+fn logs_with_the_warn_filter() {
+    let mut app = app("shop", false);
+    pods(&mut app, &[("shop", "web-1", 45)]);
+    let effects = press(&mut app, KeyCode::Char('l'));
+    let crate::app::Effect::Logs { view, .. } = effects[0] else { panic!("{effects:?}") };
+    let lines = [
+        "INFO starting",
+        "WARN cache cold",
+        r#"{"level":"error","msg":"db down"}"#,
+        r#"{"level":"info","msg":"error budget fine"}"#,
+        "a terror story",
+        "panic: nil map",
+        "errand done",
+    ];
+    let lines = lines.iter().enumerate().map(|(i, l)| format!("2026-01-01T00:00:{i:02}.000000000Z {l}")).collect();
+    app.update(AppEvent::LogLines { view, lines });
+    keys(&mut app, "!");
+    let screen = render_at(&mut app, 100, 14);
+    assert!(
+        screen.contains("warn+")
+            && !screen.contains("starting")
+            && !screen.contains("errand")
+            && !screen.contains("terror"),
+        "{screen}"
+    );
+    insta::assert_snapshot!(screen);
+}
+
 #[test]
 fn confirm_dialog_starts_on_cancel() {
     let mut app = app("shop", false);

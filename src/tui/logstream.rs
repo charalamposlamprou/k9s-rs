@@ -107,6 +107,9 @@ pub async fn stream_logs(
         if let Some(ts) = last.as_deref().and_then(line_timestamp) {
             session_opts.tail_lines = None;
             session_opts.since_time = Some(ts.to_owned());
+            // The window applied to the first open; a resume picks up from
+            // the last line instead.
+            session_opts.since_seconds = None;
         }
         let mut lines = cluster.logs(&target, session_opts);
         let reopened = !first;
@@ -228,7 +231,7 @@ mod tests {
     }
 
     fn follow() -> LogOpts {
-        LogOpts { follow: true, tail_lines: Some(100), previous: false, since_time: None }
+        LogOpts { follow: true, tail_lines: Some(100), previous: false, since_time: None, since_seconds: None }
     }
 
     /// Scripted sessions, and a pod that is still running.
@@ -272,6 +275,20 @@ mod tests {
         assert_eq!(calls[0], follow());
         assert_eq!(calls[1].since_time.as_deref(), Some("2026-01-01T00:00:02.000000000Z"));
         assert_eq!(calls[1].tail_lines, None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_windowed_stream_resumes_from_the_last_line_not_the_window() {
+        let c = cluster(vec![vec![Ok(L1.into())], vec![Ok(L2.into())]]);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let opts = LogOpts { tail_lines: None, since_seconds: Some(300), ..follow() };
+        let handle = tokio::spawn(stream_logs(1, c.clone(), target(), opts.clone(), tx));
+        collect(&mut rx, 3).await;
+        handle.abort();
+        let calls = c.log_calls.lock().unwrap();
+        assert_eq!(calls[0], opts);
+        assert_eq!(calls[1].since_seconds, None);
+        assert_eq!(calls[1].since_time.as_deref(), Some("2026-01-01T00:00:01.000000000Z"));
     }
 
     const L2B: &str = "2026-01-01T00:00:02.000000000Z two b";

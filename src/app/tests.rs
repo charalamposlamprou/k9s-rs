@@ -3312,3 +3312,133 @@ fn shift_f_is_fullscreen_in_an_events_table() {
     assert!(!app.fullscreen);
     assert_eq!(top_table(&app).kind.plural, "events");
 }
+
+fn open_test_logs(app: &mut App, previous: bool) -> ViewId {
+    set_rows(app, vec![row_with("web-1", "default", |r| r.containers = vec!["app".into()].into())]);
+    let effects = type_str(app, if previous { "p" } else { "l" });
+    let Effect::Logs { view, .. } = effects[0] else { panic!("{effects:?}") };
+    view
+}
+
+fn top_logs(app: &App) -> &LogView {
+    let View::Logs(l) = top(app) else { panic!("no logs on top") };
+    l
+}
+
+#[test]
+fn k_pauses_following_without_moving_the_view() {
+    let mut app = app();
+    let view = open_test_logs(&mut app, false);
+    app.update(AppEvent::LogLines { view, lines: (0..100).map(|i| format!("l{i}")).collect() });
+    let before = top_logs(&app).height;
+    type_str(&mut app, "k");
+    let l = top_logs(&app);
+    assert!(!l.follow, "paused");
+    assert_eq!(l.top, 100 - before, "the viewport stays on the newest page");
+    assert_eq!(l.new_lines(), 0);
+    app.update(AppEvent::LogLines { view, lines: vec!["l100".into(), "l101".into()] });
+    let l = top_logs(&app);
+    assert_eq!(l.top, 100 - before, "new lines don't move a paused view");
+    assert_eq!(l.new_lines(), 2);
+}
+
+#[test]
+fn new_lines_while_paused_count_only_those_the_filters_show() {
+    let mut app = app();
+    let view = open_test_logs(&mut app, false);
+    app.update(AppEvent::LogLines { view, lines: (0..50).map(|i| format!("l{i}")).collect() });
+    type_str(&mut app, "/keep\n");
+    type_str(&mut app, "k");
+    assert!(!top_logs(&app).follow);
+    app.update(AppEvent::LogLines {
+        view,
+        lines: vec!["keep a".into(), "drop b".into(), "keep c".into(), "ERROR keep d".into()],
+    });
+    app.update(AppEvent::LogResumed { view });
+    assert_eq!(top_logs(&app).new_lines(), 3, "matching lines, not the marker");
+    type_str(&mut app, "!");
+    assert_eq!(top_logs(&app).new_lines(), 1, "the warn+ filter counts too");
+}
+
+#[test]
+fn g_and_f_resume_following_at_the_newest_line() {
+    let mut app = app();
+    let view = open_test_logs(&mut app, false);
+    app.update(AppEvent::LogLines { view, lines: (0..100).map(|i| format!("l{i}")).collect() });
+    type_str(&mut app, "k");
+    app.update(AppEvent::LogLines { view, lines: vec!["l100".into()] });
+    type_str(&mut app, "G");
+    let l = top_logs(&app);
+    assert!(l.follow);
+    assert_eq!(l.new_lines(), 0);
+    type_str(&mut app, "gf");
+    assert!(top_logs(&app).follow, "f resumes too");
+}
+
+#[test]
+fn a_digit_reopens_the_stream_with_a_time_window_and_keeps_the_options() {
+    let mut app = app();
+    let view = open_test_logs(&mut app, false);
+    app.update(AppEvent::LogLines { view, lines: vec!["old".into()] });
+    type_str(&mut app, "tw/x\n!");
+    let effects = type_str(&mut app, "2");
+    assert!(effects.iter().any(|e| matches!(e, Effect::Unwatch(v) if *v == view)), "{effects:?}");
+    let Some(Effect::Logs { view: new, target, opts }) = effects.iter().find(|e| matches!(e, Effect::Logs { .. }))
+    else {
+        panic!("{effects:?}")
+    };
+    assert_eq!(target.container.as_deref(), Some("app"));
+    assert_eq!(opts.since_seconds, Some(300));
+    assert!(opts.follow && !opts.previous && opts.since_time.is_none());
+    let l = top_logs(&app);
+    assert_eq!(l.id, *new, "lines the old stream still had in flight are dropped");
+    assert_ne!(*new, view);
+    assert!(l.timestamps && l.wrap && l.severe);
+    assert_eq!(l.filter.as_ref().unwrap().raw, "x");
+    assert_eq!(l.window, Some(300));
+    assert_eq!(l.lines.len(), 1, "only the marker: {:?}", l.lines);
+    assert!(LogView::is_mark(&l.lines[0]));
+    assert!(l.follow);
+    // Old lines don't land in the new buffer.
+    app.update(AppEvent::LogLines { view, lines: vec!["late".into()] });
+    assert_eq!(top_logs(&app).lines.len(), 1);
+    // 0 goes back to the tail.
+    let effects = type_str(&mut app, "0");
+    let Some(Effect::Logs { opts, .. }) = effects.iter().find(|e| matches!(e, Effect::Logs { .. })) else {
+        panic!("{effects:?}")
+    };
+    assert_eq!(opts.since_seconds, None);
+    assert_eq!(opts.tail_lines, Some(LOG_TAIL));
+    assert_eq!(top_logs(&app).window, None);
+}
+
+#[test]
+fn time_windows_do_not_apply_to_previous_logs() {
+    let mut app = app();
+    open_test_logs(&mut app, true);
+    let effects = type_str(&mut app, "2");
+    assert!(effects.is_empty(), "{effects:?}");
+    let flash = app.flash.as_ref().unwrap();
+    assert_eq!(flash.level, FlashLevel::Warn);
+    assert_eq!(flash.text, "time windows don't apply to previous logs");
+    assert_eq!(top_logs(&app).window, None);
+}
+
+#[test]
+fn bang_shows_warnings_and_errors_and_combines_with_the_filter() {
+    let mut app = app();
+    let view = open_test_logs(&mut app, false);
+    let lines = ["db: error connecting", "web: error 500", "web: ok", "db: warn slow", "db: fine"];
+    app.update(AppEvent::LogLines { view, lines: lines.iter().map(|s| s.to_string()).collect() });
+    type_str(&mut app, "!");
+    let l = top_logs(&app);
+    assert!(l.severe);
+    assert_eq!(l.lines.iter().filter(|x| l.visible(x)).count(), 3);
+    type_str(&mut app, "/db\n");
+    let l = top_logs(&app);
+    let shown: Vec<_> = l.lines.iter().filter(|x| l.visible(x)).collect();
+    assert_eq!(shown, ["db: error connecting", "db: warn slow"]);
+    type_str(&mut app, "!");
+    let l = top_logs(&app);
+    assert_eq!(l.lines.iter().filter(|x| l.visible(x)).count(), 3, "off again: db lines");
+}
