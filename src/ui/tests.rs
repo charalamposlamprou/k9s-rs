@@ -1582,13 +1582,82 @@ fn all_namespaces_keeps_namespace_and_name_pinned() {
 #[test]
 fn hidden_columns_still_filter_and_sort() {
     let mut app = wide_pods();
+    // Put one pod on another node.
+    let id = match app.top() {
+        Some(View::Table(t)) => t.id,
+        _ => panic!(),
+    };
+    let row = |name: &str, node: &str, age: i64| {
+        let cells: Vec<String> =
+            vec!["1/1".into(), "Running".into(), "0".into(), "10.0.0.1".into(), node.into(), String::new()];
+        Arc::new(Row {
+            key: format!("shop/{name}"),
+            namespace: "shop".into(),
+            name: name.into(),
+            cells: cells.into(),
+            created: Some(T0 + 25 * 3600 - age),
+            ..Row::default()
+        })
+    };
+    let rows = vec![row("web-1", "node-a", 45), row("api-7f9c", "node-b", 3 * 86400), row("db-0", "node-a", 7200)];
+    app.update(AppEvent::Rows { view: id, rows, relist: true, at: std::time::Instant::now() });
     render_at(&mut app, 40, 10);
-    // NODE is off-screen at 60 columns; the filter still matches it.
-    keys(&mut app, "/node-a\n");
+    // NODE is off-screen at 40 columns; the filter still matches it.
+    keys(&mut app, "/node-b\n");
     let out = render_at(&mut app, 40, 10);
-    assert!(title_line(&out).contains("[3/3]"), "{out}");
+    assert!(title_line(&out).contains("[1/3]") && out.contains("api-7f9c") && !out.contains("web-1"), "{out}");
+    press_mod(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    // AGE is off-screen too: sorting by it works, and the title says so.
     keys(&mut app, "A");
     let out = render_at(&mut app, 40, 10);
-    let rows: Vec<&str> = out.lines().skip(3).take(3).collect();
-    assert!(rows[0].contains("api-7f9c") || rows[2].contains("api-7f9c"), "{out}");
+    let names: Vec<&str> = out
+        .lines()
+        .skip(3)
+        .take(3)
+        .map(|l| l.trim_start_matches(['"', '│', '▌']).split_whitespace().next().unwrap())
+        .collect();
+    assert_eq!(names, ["web-1", "db-0", "api-7f9c"], "{out}");
+    assert!(title_line(&out).contains("↑age"), "{out}");
+    keys(&mut app, "A");
+    let out = render_at(&mut app, 40, 10);
+    assert!(title_line(&out).contains("↓age"), "{out}");
+    let names: Vec<&str> = out
+        .lines()
+        .skip(3)
+        .take(3)
+        .map(|l| l.trim_start_matches(['"', '│', '▌']).split_whitespace().next().unwrap())
+        .collect();
+    assert_eq!(names, ["api-7f9c", "db-0", "web-1"], "{out}");
+    // Scrolled so AGE shows, the title drops the sort.
+    press_mod(&mut app, KeyCode::Right, KeyModifiers::SHIFT);
+    let out = render_at(&mut app, 40, 10);
+    assert!(!title_line(&out).contains("age"), "{out}");
+}
+
+#[test]
+fn a_column_wider_than_the_space_left_is_cut_and_reachable() {
+    let mut app = app("shop", false);
+    let id = match app.top() {
+        Some(View::Table(t)) => t.id,
+        _ => panic!(),
+    };
+    let status = "s".repeat(90);
+    let cells: Vec<String> = vec!["1/1".into(), status, "0".into(), "10.0.0.1".into(), "node-a".into(), String::new()];
+    let rows = vec![Arc::new(Row {
+        key: "shop/web-1".into(),
+        namespace: "shop".into(),
+        name: "web-1".into(),
+        cells: cells.into(),
+        created: Some(T0 + 25 * 3600 - 45),
+        ..Row::default()
+    })];
+    app.update(AppEvent::Rows { view: id, rows, relist: true, at: std::time::Instant::now() });
+    render_at(&mut app, 30, 10);
+    let mut seen = false;
+    for _ in 0..10 {
+        press_mod(&mut app, KeyCode::Right, KeyModifiers::NONE);
+        let out = render_at(&mut app, 30, 10);
+        seen |= out.contains("STATUS") && out.contains("ssss…");
+    }
+    assert!(seen, "STATUS never showed, cut with …");
 }

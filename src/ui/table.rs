@@ -109,6 +109,8 @@ pub fn draw(buf: &mut Buffer, area: Rect, view: &mut TableView, now: i64, clock:
     // (hidden on the left, hidden on the right)
     let mut hidden = (false, false);
     let mut col_offset = 0;
+    // Headers of the columns cut to the space left: their cells end in `…`.
+    let mut cut: Vec<&str> = Vec::new();
     if overflow > 0 {
         let pinned = |l: &[Col]| l[..=name_col].iter().map(|c| c.1 + GAP).sum::<u16>();
         let excess = pinned(&layout).saturating_sub(body.width);
@@ -116,6 +118,13 @@ pub fn draw(buf: &mut Buffer, area: Rect, view: &mut TableView, now: i64, clock:
             layout[name_col].1 = layout[name_col].1.saturating_sub(excess).max(MIN_NAME);
         }
         let avail = body.width.saturating_sub(pinned(&layout));
+        // A column wider than the space left is cut, so it can be reached.
+        for c in &mut layout[name_col + 1..] {
+            if c.1 > avail {
+                c.1 = avail;
+                cut.push(c.0);
+            }
+        }
         let tail: Vec<usize> = (name_col + 1..layout.len()).filter(|&i| layout[i].1 > 0).collect();
         let span =
             |from: usize, to: usize| tail[from..to].iter().map(|&i| layout[i].1 + GAP).sum::<u16>().saturating_sub(GAP);
@@ -144,6 +153,11 @@ pub fn draw(buf: &mut Buffer, area: Rect, view: &mut TableView, now: i64, clock:
     // Columns scrolled out of sight: ‹ on the left, › on the right.
     let arrows = format!("{}{}", if hidden.0 { "‹" } else { "" }, if hidden.1 { "›" } else { "" });
     title.push(Span::styled(format!("{}{arrows} ", if arrows.is_empty() { "" } else { " " }), theme::count()));
+    // A sort on a column that is out of sight still shows.
+    if let Some((name, ..)) = layout.iter().find(|c| c.3 == sort.key && c.1 == 0) {
+        let arrow = if sort.desc { "↓" } else { "↑" };
+        title.push(Span::styled(format!("{arrow}{} ", name.to_lowercase()), theme::sort_arrow()));
+    }
     if let Some(p) = &view.parent {
         title.push(Span::styled(format!("{p} "), theme::label()));
     }
@@ -167,10 +181,6 @@ pub fn draw(buf: &mut Buffer, area: Rect, view: &mut TableView, now: i64, clock:
     let title = Line::from(title);
     let block = Block::bordered().border_type(BorderType::Rounded).border_style(theme::border()).title(title);
     block.render(area, buf);
-    if inner.height == 0 || inner.width == 0 {
-        return 0;
-    }
-
     if inner.height == 0 || inner.width == 0 {
         return 0;
     }
@@ -275,7 +285,13 @@ pub fn draw(buf: &mut Buffer, area: Rect, view: &mut TableView, now: i64, clock:
             };
             let start = if *kind == ColKind::Number { x + w.saturating_sub(text.chars().count() as u16) } else { x };
             let style = if cell.is_none() && i == name_col { name_style } else { style };
-            buf.set_stringn(start, y, text, (x + w - start) as usize, style);
+            let room = (x + w - start) as usize;
+            if cut.contains(&layout[i].0) && text.chars().count() > room && room > 0 {
+                let head: String = text.chars().take(room - 1).collect();
+                buf.set_stringn(start, y, format!("{head}…"), room, style);
+            } else {
+                buf.set_stringn(start, y, text, room, style);
+            }
             x += w + GAP;
         }
     }
