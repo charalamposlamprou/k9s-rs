@@ -2026,6 +2026,7 @@ fn r_on_a_node_plans_a_drain_and_the_confirmation_lists_the_plan() {
     assert_eq!((node.as_str(), pods_kind.plural.as_str()), ("n1", "pods"));
     let plan = DrainPlan {
         evict: vec![("shop".into(), "a".into(), "u-a".into()), ("shop".into(), "b".into(), "u-b".into())],
+        finished: vec![("shop".into(), "job-1".into(), "u-j".into())],
         daemonset: 3,
         mirror: 1,
         terminating: 1,
@@ -2042,6 +2043,7 @@ fn r_on_a_node_plans_a_drain_and_the_confirmation_lists_the_plan() {
             "cordon it, then evict 2 pods",
             "shop/a",
             "shop/b",
+            "removes 1 finished pod",
             "skips 3 DaemonSet pods, 1 static pod and 1 terminating pod",
             "1 pod uses emptyDir: its data is lost",
             "2 pods have no controller: they won't come back",
@@ -2084,6 +2086,26 @@ fn a_drain_dialog_lists_the_first_five_pods_and_counts_the_rest() {
     assert_eq!(&c.lines[2..7], ["shop/p0", "shop/p1", "shop/p2", "shop/p3", "shop/p4"]);
     assert_eq!(c.lines[7], "…and 3 more");
     assert_eq!(c.lines.len(), 8);
+}
+
+#[test]
+fn a_drain_dialog_counts_finished_pods_after_the_evict_list() {
+    let mut app = nodes_app("Ready");
+    let finished = (0..3).map(|i| ("shop".to_owned(), format!("job-{i}"), format!("u{i}"))).collect();
+    let evict = vec![("shop".to_owned(), "web".to_owned(), "u-w".to_owned())];
+    let plan = DrainPlan { evict, finished, daemonset: 1, ..DrainPlan::default() };
+    app.update(AppEvent::DrainPlanned { context: "kind-dev".into(), node: "n1".into(), plan: Ok(plan) });
+    let Some(Overlay::Confirm(c)) = &app.overlay else { panic!() };
+    assert_eq!(
+        c.lines,
+        [
+            "Drain node n1?",
+            "cordon it, then evict 1 pod",
+            "shop/web",
+            "removes 3 finished pods",
+            "skips 1 DaemonSet pod"
+        ]
+    );
 }
 
 #[test]

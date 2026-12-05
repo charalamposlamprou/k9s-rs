@@ -571,6 +571,8 @@ snapshots and a kind run pasted into its PR.
 
 ### M14: Polish
 - **Drain removes finished pods** (Succeeded/Failed) as kubectl does; the dialog counts them.
+  *(done early, #21: deleted, not evicted, and waited for like the rest; DaemonSet and static
+  pods stay skipped even when finished; the summary says `(<m> finished removed)`.)*
 - **Trigger names keep their suffix**: the CronJob part is cut so `-manual-<unix seconds>`
   always fits in 63 characters.
 - **Port-forward half-close**: when a client stops sending, keep reading the pod's reply

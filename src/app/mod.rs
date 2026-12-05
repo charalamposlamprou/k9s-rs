@@ -1553,6 +1553,9 @@ impl App {
         if plan.evict.len() > MAX_LISTED {
             lines.push(format!("…and {} more", plan.evict.len() - MAX_LISTED));
         }
+        if !plan.finished.is_empty() {
+            lines.push(format!("removes {}", count(plan.finished.len(), "finished pod")));
+        }
         if let Some(skipped) = plan.skipped() {
             lines.push(format!("skips {skipped}"));
         }

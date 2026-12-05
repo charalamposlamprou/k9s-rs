@@ -1117,8 +1117,18 @@ async fn pod_gone(cluster: &dyn Cluster, pods_kind: &ResourceKind, ns: &str, nam
     }
 }
 
+/// Whether `e` says the object wasn't there (HTTP 404).
+fn is_not_found(e: &ClusterError) -> bool {
+    match e {
+        ClusterError::NotFound(_) => true,
+        ClusterError::Kube(::kube::Error::Api(status)) => status.code == 404,
+        _ => false,
+    }
+}
+
 /// Cordons `node`, then lists its pods again (some may have arrived since
-/// the plan) and evicts them all at once. An eviction a disruption budget
+/// the plan) and evicts them all at once; finished pods are deleted
+/// instead (a 404 counts as removed). An eviction a disruption budget
 /// refuses is retried every `retry` until `give_up` after the start. Each
 /// evicted pod is then polled every `retry` until it is gone, up to
 /// [`TERMINATE_WAIT`] after the start; pods still there then make it an
@@ -1146,7 +1156,7 @@ async fn drain_node(
     // (evicted, refused for now and retrying, evicted and waiting to go),
     // for the progress line.
     let counts = Mutex::new((0usize, 0usize, 0usize));
-    let total = plan.evict.len();
+    let total = plan.evict.len() + plan.finished.len();
     let tell = |change: &dyn Fn(&mut (usize, usize, usize))| {
         let mut c = counts.lock().expect("not poisoned");
         change(&mut c);
@@ -1162,46 +1172,64 @@ async fn drain_node(
     tell(&|_| {});
     // All at once: every pod retries until the shared deadline, so pods a
     // budget holds back can't starve the ones queued behind them.
-    let calls = plan.evict.iter().map(|(ns, name, uid)| {
+    // Finished pods are deleted instead (nothing evicts what isn't
+    // running), then waited for like the rest.
+    let evictions = plan.evict.iter().map(|p| (p, false));
+    let deletions = plan.finished.iter().map(|p| (p, true));
+    let calls = evictions.chain(deletions).map(|((ns, name, uid), finished)| {
         let (cluster, tell) = (cluster.clone(), &tell);
         async move {
-            let mut refused = false;
-            // Out of the retrying count, however this pod's eviction ends.
-            let settle = |refused: bool, evicted: bool| {
+            if finished {
+                match tokio::time::timeout(REQUEST_TIMEOUT, cluster.delete(pods_kind, Some(ns), name, false)).await {
+                    // Already gone is as good.
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) if is_not_found(&e) => {}
+                    Ok(Err(e)) => return Err(format!("{ns}/{name}: {e}")),
+                    Err(_) => return Err(format!("{ns}/{name}: timed out")),
+                }
                 tell(&|c| {
-                    c.1 -= usize::from(refused);
-                    c.0 += usize::from(evicted);
-                    c.2 += usize::from(evicted);
-                })
-            };
-            loop {
-                match tokio::time::timeout(REQUEST_TIMEOUT, cluster.evict(ns, name)).await {
-                    Ok(Ok(())) => {
-                        settle(refused, true);
-                        break;
-                    }
-                    Ok(Err(ClusterError::Blocked(_))) if tokio::time::Instant::now() + retry <= deadline => {
-                        if !refused {
-                            refused = true;
-                            tell(&|c| c.1 += 1);
+                    c.0 += 1;
+                    c.2 += 1;
+                });
+            } else {
+                let mut refused = false;
+                // Out of the retrying count, however this pod's eviction ends.
+                let settle = |refused: bool, evicted: bool| {
+                    tell(&|c| {
+                        c.1 -= usize::from(refused);
+                        c.0 += usize::from(evicted);
+                        c.2 += usize::from(evicted);
+                    })
+                };
+                loop {
+                    match tokio::time::timeout(REQUEST_TIMEOUT, cluster.evict(ns, name)).await {
+                        Ok(Ok(())) => {
+                            settle(refused, true);
+                            break;
                         }
-                        tokio::time::sleep(retry).await;
-                    }
-                    Ok(Err(ClusterError::Blocked(why))) => {
-                        settle(refused, false);
-                        return Ok(Eviction::Refused { budget: why.contains("disruption budget") });
-                    }
-                    Ok(Err(e)) => {
-                        settle(refused, false);
-                        return Err(format!("{ns}/{name}: {e}"));
-                    }
-                    Err(_) => {
-                        settle(refused, false);
-                        return Err(format!("{ns}/{name}: timed out"));
+                        Ok(Err(ClusterError::Blocked(_))) if tokio::time::Instant::now() + retry <= deadline => {
+                            if !refused {
+                                refused = true;
+                                tell(&|c| c.1 += 1);
+                            }
+                            tokio::time::sleep(retry).await;
+                        }
+                        Ok(Err(ClusterError::Blocked(why))) => {
+                            settle(refused, false);
+                            return Ok(Eviction::Refused { budget: why.contains("disruption budget") });
+                        }
+                        Ok(Err(e)) => {
+                            settle(refused, false);
+                            return Err(format!("{ns}/{name}: {e}"));
+                        }
+                        Err(_) => {
+                            settle(refused, false);
+                            return Err(format!("{ns}/{name}: timed out"));
+                        }
                     }
                 }
             }
-            // Evicted: wait for the pod to go.
+            // Evicted (or deleted): wait for the pod to go.
             let ended = loop {
                 if pod_gone(&*cluster, pods_kind, ns, name, uid).await {
                     break Eviction::Gone;
@@ -1222,11 +1250,15 @@ async fn drain_node(
     let refused = results.iter().filter(|r| matches!(r, Ok(Eviction::Refused { .. }))).count();
     let budget = results.iter().any(|r| matches!(r, Ok(Eviction::Refused { budget: true })));
     let failed = results.iter().filter(|r| r.is_err()).count();
-    let mut msg = if plan.evict.is_empty() {
+    let removed = results[plan.evict.len()..].iter().filter(|r| matches!(r, Ok(Eviction::Gone))).count();
+    let mut msg = if total == 0 {
         format!("drained {node}: nothing to evict")
     } else {
         format!("drained {node}: {} gone", count(gone, "pod"))
     };
+    if removed > 0 {
+        msg.push_str(&format!(" ({removed} finished removed)"));
+    }
     if terminating > 0 {
         msg.push_str(&format!(", {terminating} still terminating"));
     }
@@ -1428,6 +1460,66 @@ mod tests {
         assert_eq!(res, Ok("drained n1: 2 pods gone".into()));
         let changes = cluster.changes.lock().unwrap().clone();
         assert!(changes.contains(&"evict pods shop/late".to_owned()), "{changes:?}");
+    }
+
+    /// A finished pod on n1.
+    fn put_finished(cluster: &FakeCluster, name: &str, phase: &str) {
+        cluster.insert(
+            "pods",
+            serde_json::from_value(serde_json::json!({
+                "apiVersion": "v1", "kind": "Pod",
+                "metadata": {"name": name, "namespace": "shop", "uid": format!("uid-{name}")},
+                "spec": {"nodeName": "n1", "containers": []},
+                "status": {"phase": phase}
+            }))
+            .unwrap(),
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn drain_deletes_finished_pods_and_counts_them_gone() {
+        let cluster = cluster_with(&["a"]);
+        put_finished(&cluster, "job-1", "Succeeded");
+        put_finished(&cluster, "crashed", "Failed");
+        put_pod(&cluster, "ds", "n1", Some("DaemonSet"));
+        let cluster = Arc::new(cluster);
+        let res = drain(cluster.clone()).await;
+        assert_eq!(res, Ok("drained n1: 3 pods gone (2 finished removed); skipped 1 DaemonSet pod".into()));
+        let changes = cluster.changes.lock().unwrap().clone();
+        for want in ["evict pods shop/a", "delete pods shop/job-1", "delete pods shop/crashed"] {
+            assert!(changes.contains(&want.to_owned()), "{want}: {changes:?}");
+        }
+        assert!(!changes.iter().any(|c| c.contains("kill")), "a normal delete: {changes:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_finished_pod_already_deleted_counts_as_removed() {
+        let mut cluster = cluster_with(&[]);
+        put_finished(&cluster, "job-1", "Succeeded");
+        cluster.delete_not_found = vec!["job-1".into()];
+        let res = drain(Arc::new(cluster)).await;
+        assert_eq!(res, Ok("drained n1: 1 pod gone (1 finished removed)".into()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_finished_pod_that_fails_to_delete_fails_the_drain() {
+        let mut cluster = cluster_with(&["a"]);
+        put_finished(&cluster, "job-1", "Succeeded");
+        cluster.failing_deletes = vec!["job-1".into()];
+        let res = drain(Arc::new(cluster)).await;
+        assert_eq!(res, Err("drained n1: 1 pod gone; 1 failed: shop/job-1: job-1 is protected".into()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn drain_progress_counts_finished_pods_in_the_total() {
+        let cluster = cluster_with(&["slow"]);
+        cluster.evict_blocked.lock().unwrap().insert("shop/slow".into(), 3);
+        put_finished(&cluster, "job-1", "Succeeded");
+        let (mut exec, mut rx) = executor(Arc::new(cluster));
+        exec.run(Effect::Drain { node: "n1".into(), pods_kind: Box::new(pods_kind()) });
+        let (_, texts, result) = progress_until_finished(&mut rx).await;
+        assert_eq!(result, Ok("drained n1: 2 pods gone (1 finished removed)".into()));
+        assert!(texts.contains(&"draining n1 · evicted 1/2 · 1 refused (429), retrying".to_owned()), "{texts:?}");
     }
 
     #[tokio::test(start_paused = true)]

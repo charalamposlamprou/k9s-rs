@@ -59,6 +59,8 @@ pub struct FakeCluster {
     pub failing_deletes: Vec<String>,
     /// Names whose deletion never answers.
     pub delete_hanging: Vec<String>,
+    /// Names whose deletion finds nothing (404), as if already gone.
+    pub delete_not_found: Vec<String>,
     /// `port_forward` calls refused before they succeed; `usize::MAX` is
     /// forever.
     pub port_forward_failures: Mutex<usize>,
@@ -105,6 +107,7 @@ impl FakeCluster {
             evict_throttled: Vec::new(),
             failing_deletes: Vec::new(),
             delete_hanging: Vec::new(),
+            delete_not_found: Vec::new(),
             patches: Mutex::default(),
             created: Mutex::default(),
             objects: Mutex::default(),
@@ -288,8 +291,15 @@ impl Cluster for FakeCluster {
         if self.failing_deletes.iter().any(|n| n == name) {
             return Err(ClusterError::Other(format!("{name} is protected")));
         }
+        if self.delete_not_found.iter().any(|n| n == name) {
+            self.remove_pod(&format!("{}/{name}", namespace.unwrap_or("")));
+            return Err(ClusterError::NotFound(format!("{} {name:?} not found", kind.plural)));
+        }
         let verb = if force { "kill" } else { "delete" };
         self.change(format!("{verb} {} {}/{name}", kind.plural, namespace.unwrap_or("")));
+        if kind.plural == "pods" {
+            self.remove_pod(&format!("{}/{name}", namespace.unwrap_or("")));
+        }
         Ok(())
     }
 
