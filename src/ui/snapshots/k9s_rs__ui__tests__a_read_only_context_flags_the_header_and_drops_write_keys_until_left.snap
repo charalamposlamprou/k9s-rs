@@ -2,7 +2,7 @@
 source: src/ui/tests.rs
 expression: screen
 ---
-" k9s-rs  READONLY  ctx prod │ cluster kind-dev │ user kind-dev │ k8s v1.35.0 │ ns default                                                                vX.Y.Z "
+" PROD prod   default                                                                                                        ● live  READONLY  user dev  k8s 1.35"
 "╭ pods(default)[…] ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮"
 "│NAME↑   READY    STATUS      RESTARTS  IP    NODE    AGE                                                                                                      │"
 "╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯"

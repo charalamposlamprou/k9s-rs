@@ -2,7 +2,7 @@
 source: src/ui/tests.rs
 expression: render(&mut app)
 ---
-" k9s-rs  READONLY  ctx kind-dev │ cluster kind-dev │ k8s unreachable │ ns default            vX.Y.Z "
+" dev   default                                                               ✗ unreachable  READONLY"
 "╭ pods(default)[…] ────────────────────────────────────────────────────────────────────────────────╮"
 "│NAME↑   READY    STATUS      RESTARTS  IP    NODE    AGE                                          │"
 "│                                                                                                  │"

@@ -1,5 +1,0 @@
----
-source: src/ui/tests.rs
-expression: first
----
-" k9s-rs  [PRODUCTION-E] READONLY  ctx …6789012:cluster/prod-eu │ ns shop vX.Y.Z "

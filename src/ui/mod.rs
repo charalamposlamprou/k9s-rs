@@ -10,7 +10,7 @@ pub mod text;
 pub mod theme;
 
 use ratatui::Frame;
-use ratatui::layout::{Alignment, Constraint, Layout, Position, Rect};
+use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::text::{Line, Span};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
@@ -81,117 +81,302 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
 }
 
 fn draw_header(frame: &mut Frame, area: Rect, app: &App) {
-    const OWN: &str = concat!("v", env!("CARGO_PKG_VERSION"), " ");
-    let width = area.width as usize;
-    // At least one space between the fields and the version.
-    let (line, own) = header_line(app, width.saturating_sub(OWN.len() + 1), width);
-    frame.render_widget(line, area);
-    if own {
-        let w = (OWN.len() as u16).min(area.width);
-        let right = Rect { x: area.right() - w, width: w, ..area };
-        frame.render_widget(Line::styled(OWN, theme::label()).alignment(Alignment::Right), right);
-    }
+    frame.render_widget(header_line(app, area.width as usize), area);
 }
 
-/// The header's fields, dropping the least important ones (user, then
-/// cluster, then the server version) until the rest fit in `room`, the
-/// width left beside k9s-rs's own version. Still too wide, the context is
-/// cut from the start (down to [`CTX_MIN`] cells), then the own version
-/// (`false`) and the brand give way, then the context is cut further and
-/// at last dropped: the namespace always shows.
-fn header_line(app: &App, room: usize, width: usize) -> (Line<'static>, bool) {
-    let info = &app.info;
-    // Every watch retrying means the cluster is gone, even if the version
-    // answered once.
+/// How the cluster answers, for the header's right zone.
+enum Connection {
+    Live,
+    /// The top view's watch, since when (Unix seconds).
+    Reconnecting(i64),
+    Unreachable,
+    /// Nothing has answered yet.
+    Connecting,
+    /// The `:ctx` picker, before any context.
+    NoContext,
+}
+
+/// The connection as the watches see it. The server version only speaks
+/// while no table has rows yet: a version call that failed before the
+/// watches connected says nothing about them now.
+fn connection(app: &App) -> Connection {
     // Only transport failures count (a 403 means it answered), and the
     // contexts and port-forwards tables are never watched.
-    let mut tables = app
-        .views
-        .iter()
-        .filter_map(|v| match v {
+    let watched = || {
+        app.views.iter().filter_map(|v| match v {
             View::Table(t) if !matches!(t.mode, TableMode::Contexts | TableMode::Forwards) => Some(t),
             _ => None,
         })
-        .peekable();
-    let all_reconnecting = tables.peek().is_some()
-        && tables.all(|t| matches!(t.health, WatchHealth::Reconnecting { unreachable: true, .. }));
-    let version = match &app.server_version {
-        _ if all_reconnecting => Span::styled("unreachable", theme::error()),
-        ServerVersion::Loading => Span::styled("…", theme::label()),
-        ServerVersion::Known(v) => Span::styled(v.clone(), theme::value()),
-        ServerVersion::Failed(_) => Span::styled("unreachable", theme::error()),
-        ServerVersion::NoContext => Span::styled("—", theme::label()),
     };
-    let ns = app.namespace.clone().unwrap_or_else(|| "all".into());
-    // (label, value, priority: lower is dropped first)
-    let fields = [
-        ("ctx", Span::styled(info.context.clone(), theme::value()), 3),
-        ("cluster", Span::styled(info.cluster.clone(), theme::value()), 1),
-        ("user", Span::styled(info.user.clone(), theme::value()), 0),
-        ("k8s", version, 2),
-        ("ns", Span::styled(ns, theme::value()), 3),
-    ];
-    // `ctx`: the context's value, `None` to drop it.
-    let build = |min_priority: u8, ctx: Option<&str>, brand: bool| {
-        let mut spans = Vec::new();
-        if brand {
-            spans.extend([Span::styled(" k9s-rs ", theme::brand()), Span::raw(" ")]);
-        }
-        // Up front, so even a very narrow terminal shows them.
-        if let Some((text, color)) = &app.settings.badge {
-            spans.push(Span::styled(format!("[{text}]"), theme::badge(*color)));
-            spans.push(Span::raw(" "));
-        }
-        if app.readonly {
-            spans.push(Span::styled("READONLY", theme::warn()));
-            spans.push(Span::raw("  "));
-        }
-        if !app.forwards.is_empty() {
-            spans.push(Span::styled("pf ", theme::label()));
-            spans.push(Span::styled(app.forwards.len().to_string(), theme::value()));
-            spans.push(Span::raw("  "));
-        }
-        for (label, value, _) in fields.iter().filter(|f| f.2 >= min_priority && f.1.width() > 0) {
-            let value = match (*label, ctx) {
-                ("ctx", None) => continue,
-                ("ctx", Some(c)) => Span::styled(c.to_owned(), value.style),
-                _ => value.clone(),
-            };
-            spans.push(Span::styled(*label, theme::label()));
-            spans.push(Span::raw(" "));
-            spans.push(value);
-            spans.push(Span::styled(" │ ", theme::border()));
-        }
-        spans.pop();
-        Line::from(spans)
-    };
-    let ctx = info.context.as_str();
-    if let Some(line) = (0..=3).map(|p| build(p, Some(ctx), true)).find(|l| l.width() <= room) {
-        return (line, true);
+    // Every watch retrying means the cluster is gone, even if the version
+    // answered once.
+    let all_reconnecting = watched().next().is_some()
+        && watched().all(|t| matches!(t.health, WatchHealth::Reconnecting { unreachable: true, .. }));
+    let any_rows = watched().any(|t| t.model.loaded());
+    if all_reconnecting {
+        return Connection::Unreachable;
     }
-    // The context, cut from the start to fit `target`, if that leaves at
-    // least `min` cells of it: its end tells clusters apart.
-    let ctx_w = ctx.width();
-    let fit = |brand: bool, target: usize, min: usize| {
-        let over = build(3, Some(ctx), brand).width().saturating_sub(target);
-        let cells = ctx_w.checked_sub(over)?;
-        (over == 0 || cells >= min.min(ctx_w)).then(|| build(3, Some(&cut_start(ctx, cells)), brand))
-    };
-    let line = fit(true, room, CTX_MIN)
-        .or_else(|| fit(true, width, CTX_MIN))
-        .or_else(|| fit(false, width, CTX_MIN))
-        .or_else(|| fit(false, width, CTX_LAST))
-        .unwrap_or_else(|| build(3, None, false));
-    // The version too, whenever it still fits.
-    let own = line.width() <= room;
-    (line, own)
+    if app.server_version == ServerVersion::NoContext {
+        return Connection::NoContext;
+    }
+    // The nearest watched table speaks for the cluster: the top view's
+    // own, or for a view with no watch (`:ctx`, `:pf`, YAML, describe,
+    // logs, explain) the one below it. With none, the version decides.
+    if let Some(t) = watched().next_back() {
+        match t.health {
+            WatchHealth::Reconnecting { since, .. } => return Connection::Reconnecting(since),
+            WatchHealth::Live if t.model.loaded() => return Connection::Live,
+            _ => {}
+        }
+    }
+    match &app.server_version {
+        ServerVersion::Failed(_) if !any_rows => Connection::Unreachable,
+        ServerVersion::Loading if !any_rows => Connection::Connecting,
+        _ => Connection::Live,
+    }
 }
 
-/// How far the header cuts the context before the version and the brand
-/// give way…
-const CTX_MIN: usize = 16;
-/// …and how far after, before the context is dropped.
-const CTX_LAST: usize = 4;
+/// "1.31" from "v1.31.4-eks-1234"; anything else unchanged.
+fn major_minor(version: &str) -> String {
+    let v = version.trim_start_matches('v');
+    let mut parts = v.splitn(3, '.');
+    match (parts.next(), parts.next()) {
+        (Some(major), Some(minor)) if !major.is_empty() => {
+            let minor: String = minor.chars().take_while(char::is_ascii_digit).collect();
+            if minor.is_empty() { v.to_owned() } else { format!("{major}.{minor}") }
+        }
+        _ => v.to_owned(),
+    }
+}
+
+/// What the header shows at a given width; each give-way step turns one
+/// thing off or shorter.
+#[derive(Clone, Copy)]
+struct Shape {
+    k8s: bool,
+    cluster: bool,
+    user: bool,
+    pf_count: bool,
+    pf: bool,
+    words: bool,
+    /// The reconnect age beside `⟳`.
+    age: bool,
+    short_tag: bool,
+    /// How far the alias and the namespace may be cut, see [`share`].
+    cut: u8,
+}
+
+/// How far the alias is cut before the TAG shortens…
+const ALIAS_MIN: usize = 12;
+/// …the namespace, once `pf` and the reconnect age are gone…
+const NS_MIN: usize = 8;
+/// …the alias after it…
+const ALIAS_FLOOR: usize = 6;
+/// …and both, in turn, at last: `…x`.
+const CUT_LAST: usize = 2;
+
+/// The cells the alias and the namespace get within `budget`, cutting
+/// only as far as `cut` allows, in order: 1, the alias to [`ALIAS_MIN`]
+/// (a shorter alias by up to two cells); 2, the namespace to [`NS_MIN`];
+/// 3, the alias to [`ALIAS_FLOOR`]; 4, the longer of the two, a cell at a
+/// time, to [`CUT_LAST`]. `None`: they don't fit.
+fn share(budget: usize, alias_w: usize, ns_w: usize, cut: u8) -> Option<(usize, usize)> {
+    let (mut a, mut n) = (alias_w, ns_w);
+    let mut over = (a + n).saturating_sub(budget);
+    let take = |v: &mut usize, floor: usize, over: &mut usize| {
+        let d = v.saturating_sub(floor).min(*over);
+        *v -= d;
+        *over -= d;
+    };
+    let early = if alias_w > ALIAS_MIN { ALIAS_MIN } else { alias_w.saturating_sub(2).max(ALIAS_FLOOR) };
+    if cut >= 1 {
+        take(&mut a, early, &mut over);
+    }
+    if cut >= 2 {
+        take(&mut n, NS_MIN, &mut over);
+    }
+    if cut >= 3 {
+        take(&mut a, ALIAS_FLOOR, &mut over);
+    }
+    while cut >= 4 && over > 0 && (a > CUT_LAST || n > CUT_LAST) {
+        if (a >= n && a > CUT_LAST) || n <= CUT_LAST {
+            a -= 1;
+        } else {
+            n -= 1;
+        }
+        over -= 1;
+    }
+    (over == 0).then_some((a, n))
+}
+
+/// The first `cells` screen cells of `spans`.
+fn clip(spans: Vec<Span<'static>>, mut cells: usize) -> Vec<Span<'static>> {
+    let mut out = Vec::new();
+    for span in spans {
+        let w = span.width();
+        if w <= cells {
+            cells -= w;
+            out.push(span);
+            continue;
+        }
+        let mut text = String::new();
+        for c in span.content.chars() {
+            let cw = c.width().unwrap_or(0);
+            if cw > cells {
+                break;
+            }
+            cells -= cw;
+            text.push(c);
+        }
+        out.push(Span::styled(text, span.style));
+        break;
+    }
+    out
+}
+
+/// The header: where you are on the left (the context pill, the namespace
+/// pill), the state on the right. As the width shrinks, the k8s version,
+/// the cluster and the user give way, `pf <n>` becomes `pf`, the
+/// connection drops to its symbol, the alias is cut from the left,
+/// `STAGING` becomes `STG`; then `pf` goes, the reconnect age goes, and
+/// the namespace and the alias are cut further (see [`share`]). The
+/// connection symbol and `READONLY` are never cut: whatever is still too
+/// wide comes off the left zone's end. Measured in cells.
+fn header_line(app: &App, width: usize) -> Line<'static> {
+    use crate::model::identity::{self, short_name};
+    let pill = identity::pill(&app.info.context, &app.settings);
+    let ns = app.namespace.as_deref().unwrap_or("all");
+    let conn = connection(app);
+    let k8s = match &app.server_version {
+        ServerVersion::Known(v) => Some(major_minor(v)),
+        _ => None,
+    };
+    // The user and the cluster, only where they say something new.
+    let ctx_short = short_name(&app.info.context);
+    let user_short = short_name(&app.info.user);
+    let cluster_short = short_name(&app.info.cluster);
+    let new = |name: &str| {
+        !name.is_empty() && !name.eq_ignore_ascii_case(&pill.alias) && !name.eq_ignore_ascii_case(&ctx_short)
+    };
+    let user = new(&user_short).then_some(user_short.as_str());
+    let cluster =
+        (new(&cluster_short) && !cluster_short.eq_ignore_ascii_case(&user_short)).then_some(cluster_short.as_str());
+    let forwards = app.forwards.len();
+
+    let right = |s: &Shape| {
+        let mut items: Vec<Vec<Span<'static>>> = Vec::new();
+        let mut age_buf = crate::model::age::AgeBuf::default();
+        items.push(vec![match (&conn, s.words) {
+            (Connection::Live, true) => Span::styled("● live", theme::live()),
+            (Connection::Live, false) => Span::styled("●", theme::live()),
+            (Connection::Reconnecting(since), words) => {
+                let word = if words { " reconnecting" } else { "" };
+                let age = if s.age { crate::model::age::format(*since, app.now, &mut age_buf) } else { "" };
+                let sep = if age.is_empty() { "" } else { " " };
+                Span::styled(format!("⟳{word}{sep}{age}"), theme::warn())
+            }
+            (Connection::Unreachable, true) => Span::styled("✗ unreachable", theme::error()),
+            (Connection::Unreachable, false) => Span::styled("✗", theme::error()),
+            (Connection::Connecting, true) => Span::styled("○ connecting", theme::label()),
+            (Connection::NoContext, true) => Span::styled("○ no context", theme::label()),
+            (Connection::Connecting | Connection::NoContext, false) => Span::styled("○", theme::label()),
+        }]);
+        if app.readonly {
+            items.push(vec![Span::styled("READONLY", theme::warn())]);
+        }
+        if forwards > 0 && s.pf {
+            let mut pf = vec![Span::styled("pf", theme::label())];
+            if s.pf_count {
+                pf.extend([Span::raw(" "), Span::styled(forwards.to_string(), theme::value())]);
+            }
+            items.push(pf);
+        }
+        for (shown, label, value) in [(s.user, "user", user), (s.cluster, "cluster", cluster)] {
+            if let (true, Some(v)) = (shown, value) {
+                items.push(vec![
+                    Span::styled(format!("{label} "), theme::label()),
+                    Span::styled(v.to_owned(), theme::value()),
+                ]);
+            }
+        }
+        if let (true, Some(v)) = (s.k8s, &k8s) {
+            items.push(vec![Span::styled(format!("k8s {v}"), theme::label())]);
+        }
+        let mut spans = Vec::new();
+        for (i, item) in items.into_iter().enumerate() {
+            if i > 0 {
+                spans.push(Span::raw("  "));
+            }
+            spans.extend(item);
+        }
+        spans
+    };
+    let tag = |s: &Shape| match pill.tag.as_deref() {
+        Some("STAGING") if s.short_tag => Some("STG"),
+        t => t,
+    };
+    // The left zone's cells besides the alias and the namespace: the
+    // pills' padding, the TAG and the cell between them.
+    let left_rest = |s: &Shape| 2 + tag(s).map_or(0, |t| t.width() + 1) + 1 + 2;
+    let (alias_w, ns_w) = (pill.alias.width(), ns.width());
+
+    let steps: [fn(&mut Shape); 13] = [
+        |_| {},
+        |s| s.k8s = false,
+        |s| s.cluster = false,
+        |s| s.user = false,
+        |s| s.pf_count = false,
+        |s| s.words = false,
+        |s| s.cut = 1,
+        |s| s.short_tag = true,
+        |s| s.pf = false,
+        |s| s.age = false,
+        |s| s.cut = 2,
+        |s| s.cut = 3,
+        |s| s.cut = 4,
+    ];
+    let mut shape = Shape {
+        k8s: true,
+        cluster: true,
+        user: true,
+        pf_count: true,
+        pf: true,
+        words: true,
+        age: true,
+        short_tag: false,
+        cut: 0,
+    };
+    let mut fit = None;
+    for step in steps {
+        step(&mut shape);
+        let right_w: usize = right(&shape).iter().map(Span::width).sum();
+        // At least one cell between the zones.
+        let budget = width.saturating_sub(left_rest(&shape) + 1 + right_w);
+        if let Some(cells) = share(budget, alias_w, ns_w, shape.cut) {
+            fit = Some(cells);
+            break;
+        }
+    }
+    // Still too wide: everything at its last cut, and the left zone's
+    // end clipped so the right zone stays whole.
+    let (alias_cells, ns_cells) = fit.unwrap_or((alias_w.min(CUT_LAST), ns_w.min(CUT_LAST)));
+    let text = match tag(&shape) {
+        Some(t) => format!(" {t} {} ", cut_start(&pill.alias, alias_cells)),
+        None => format!(" {} ", cut_start(&pill.alias, alias_cells)),
+    };
+    let left = vec![
+        Span::styled(text, theme::env_pill(pill.env)),
+        Span::raw(" "),
+        Span::styled(format!(" {} ", cut_start(ns, ns_cells)), theme::ns_pill()),
+    ];
+    let right = right(&shape);
+    let right_w: usize = right.iter().map(Span::width).sum();
+    let mut spans = clip(left, width.saturating_sub(right_w + 1));
+    let left_w: usize = spans.iter().map(Span::width).sum();
+    spans.push(Span::raw(" ".repeat(width.saturating_sub(left_w + right_w).max(1))));
+    spans.extend(right);
+    Line::from(spans)
+}
 
 /// "…cluster/prod-eu": `s` cut from the start to at most `cells` screen
 /// cells, keeping its end.

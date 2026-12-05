@@ -26,13 +26,14 @@ clean-room rewrite: no k9s code, config formats or visuals are copied.
 | 11 | Port-forwards: `shift-f`, background forwards, `:pf` | done | #14 |
 | 12 | Config and safety: config file, aliases, per-context read-only, guardrails, skins | done | #15 |
 | 13 | UI/UX pass: learn from k9s and sofka, then make it better | done | #19 |
-| 14 | Polish: the five known gaps, benchmarks | not started | |
-| 15 | Pod tools: attach, wide columns, PVC browser | not started | |
-| 16 | Xray: a workload's object tree | not started | |
-| 17 | Pulses: a cluster summary dashboard | not started | |
-| 18 | Helm inspector | not started | |
-| 19 | Flux and Argo CD actions | not started | |
-| 20 | Plugins, hotkeys, session timeline | not started | |
+| 14 | Header redesign: two zones, environment pill | done | #23 |
+| 15 | Polish: the five known gaps, benchmarks | not started | |
+| 16 | Pod tools: attach, wide columns, PVC browser | not started | |
+| 17 | Xray: a workload's object tree | not started | |
+| 18 | Pulses: a cluster summary dashboard | not started | |
+| 19 | Helm inspector | not started | |
+| 20 | Flux and Argo CD actions | not started | |
+| 21 | Plugins, hotkeys, session timeline | not started | |
 
 ---
 
@@ -534,7 +535,7 @@ streams don't come back, and a kubeconfig without a usable context is a hard err
   context still deletes; a per-context read-only follows `:ctx`; aliases work; the light skin
   renders.
 
-## Next: M13–M20 (requested 2026-12-05; M15–M20 scopes are proposals until approved)
+## Next: M13–M21 (requested 2026-12-05; M16–M21 scopes are proposals until approved)
 
 Same rules as M7–M12: one PR per milestone, each merged PR is a release; `App::update` stays
 pure, the `Cluster` trait is the only door to Kubernetes, every change to the cluster asks
@@ -569,7 +570,15 @@ snapshots and a kind run pasted into its PR.
   the cluster end and `ns` stay visible. Deferred: flash expiry still reads the clock in the
   executor-free path; `shift-→` then `←` before a redraw; wide-character cuts in a few places.
 
-### M14: Polish
+### M14: Header redesign
+- The header becomes two zones: where you are (a coloured context pill with a TAG and a short
+  alias, and the namespace) on the left, the state (connection, `READONLY`, `pf`, k8s version)
+  on the right. Production is unmistakable by colour and by the word `PROD`; the `:ctx`
+  picker shows each context's pill before its full name. Spec:
+  [docs/superpowers/specs/2026-12-05-header-design.md](superpowers/specs/2026-12-05-header-design.md);
+  plan: [docs/superpowers/plans/2026-12-05-header.md](superpowers/plans/2026-12-05-header.md).
+
+### M15: Polish
 - **Drain removes finished pods** (Succeeded/Failed) as kubectl does; the dialog counts them.
   *(done early, #21: deleted, not evicted, and waited for like the rest; DaemonSet and static
   pods stay skipped even when finished; the summary says `(<m> finished removed)`.)*
@@ -584,7 +593,7 @@ snapshots and a kind run pasted into its PR.
 - **Benchmarks**: `cargo bench` for row projection, sorting and filtering at 5k and 50k pods,
   with the numbers recorded in PLAN §4.
 
-### M15: Pod tools
+### M16: Pod tools
 - **Attach** (`a`) to a running container's main process (stdin/tty when the container has
   them), detach with a key that is never sent to the container; a guarded action like shell.
 - **Wide columns** (`ctrl-w`): the extra columns `kubectl get -o wide` shows (node, IPs,
@@ -594,20 +603,20 @@ snapshots and a kind run pasted into its PR.
   a pod, so it confirms, is refused in read-only and goes through guardrails (new action
   `browse`). Refuses a ReadWriteOnce claim already mounted on another node, with the reason.
 
-### M16: Xray
+### M17: Xray
 - `:xray <kind> [ns]` (and `x` on a workload row): a tree of what an object owns and uses:
   Deployment → ReplicaSets → Pods → containers, plus the Services that select it and the
   ConfigMaps, Secrets (names only, never values), PVCs and ServiceAccounts its pods use.
 - Each node shows health with the table colours; `enter` opens the object, `X` explains it,
   the usual keys act on it. Collapse/expand, faults-only.
 
-### M17: Pulses
+### M18: Pulses
 - `:pulses`: one screen for the current context: per kind counts with ready/failing, node
   readiness, pods by phase, restarts in the last hour, recent Warning events, and CPU/memory
   from metrics-server when it is installed (says so when it isn't). Updates live from the
   existing watches; `enter` on a tile opens that view filtered to the faults.
 
-### M18: Helm inspector
+### M19: Helm inspector
 - `:helm [ns]` lists releases (read from Helm's release Secrets, decoded locally; never shows
   other Secret data): name, chart, version, app version, status, revision, updated.
 - `enter` shows the history; `v` values (user-supplied, `a` for all), `m` the manifest,
@@ -615,14 +624,14 @@ snapshots and a kind run pasted into its PR.
   refused, guardrails (actions `rollback`, `delete`). They shell out to `helm` if present;
   without it they say so and the inspector stays read-only.
 
-### M19: Flux and Argo CD
+### M20: Flux and Argo CD
 - Recognised when their CRDs are served. Flux: Kustomizations, HelmReleases, sources;
   Argo CD: Applications. Columns for ready/synced/health and the last message.
 - Actions: reconcile now (Flux annotation; Argo refresh), suspend/resume (Flux) and sync
   (Argo, by patching the operation). All confirmed, read-only refused, guardrails (new
   actions `reconcile`, `suspend`, `sync`).
 
-### M20: Plugins, hotkeys, session timeline
+### M21: Plugins, hotkeys, session timeline
 - **Plugins** in our own config schema (`[[plugin]]`: key, scopes (kinds), command, args with
   placeholders for name, namespace, context, kind; `background` or take over the terminal;
   `confirm`; `readonly_ok`). Not k9s's plugin format. A plugin that may change things is

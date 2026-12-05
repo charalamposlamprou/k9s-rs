@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 
 const TOP_KEYS: &[&str] = &["default_namespace", "default_view", "readonly", "skin", "aliases", "context", "guardrail"];
-const CONTEXT_KEYS: &[&str] = &["match", "readonly", "skin", "default_namespace", "badge", "badge_color"];
+const CONTEXT_KEYS: &[&str] = &["match", "readonly", "skin", "default_namespace", "badge", "badge_color", "alias"];
 /// The longest badge shown; longer text is cut.
 const BADGE_MAX: usize = 12;
 const GUARDRAIL_KEYS: &[&str] = &["contexts", "namespaces", "resources", "actions", "deny", "confirm", "reason"];
@@ -129,6 +129,8 @@ pub struct ContextSection {
     /// Shown in the header, uppercased and cut to 12 characters.
     pub badge: Option<String>,
     pub badge_color: Option<BadgeColor>,
+    /// A short name for the context, shown instead of its full name.
+    pub alias: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -152,7 +154,9 @@ pub struct Settings {
     pub aliases: Vec<(String, String)>,
     pub guardrails: Vec<Guardrail>,
     /// The context's badge, as shown, and its colour.
+    /// An empty text means `badge = ""`: no badge, and no environment guess.
     pub badge: Option<(String, BadgeColor)>,
+    pub alias: Option<String>,
 }
 
 /// The top level; the `[[context]]` and `[[guardrail]]` sections are
@@ -176,6 +180,7 @@ struct RawContext {
     default_namespace: Option<String>,
     badge: Option<String>,
     badge_color: Option<String>,
+    alias: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -204,10 +209,16 @@ fn parse_badge_color(name: &str, place: &str) -> Result<BadgeColor, String> {
 }
 
 /// The badge as the header shows it: trimmed, uppercased, at most
-/// [`BADGE_MAX`] characters; `None` if that leaves nothing.
-fn badge_text(raw: &str) -> Option<String> {
-    let text: String = raw.trim().to_uppercase().chars().take(BADGE_MAX).collect();
-    (!text.is_empty()).then_some(text)
+/// [`BADGE_MAX`] characters. Empty if that leaves nothing, which turns
+/// the badge (and the environment guess) off.
+fn badge_text(raw: &str) -> String {
+    raw.trim().to_uppercase().chars().take(BADGE_MAX).collect()
+}
+
+/// An alias, trimmed; `None` if that leaves nothing.
+fn alias_text(raw: &str) -> Option<String> {
+    let text = raw.trim();
+    (!text.is_empty()).then(|| text.to_string())
 }
 
 fn unknown_keys(table: &toml::Table, known: &[&str], place: &str, warnings: &mut Vec<String>) {
@@ -285,8 +296,9 @@ pub fn parse(text: &str) -> Result<(Config, Vec<String>), String> {
             readonly: c.readonly,
             skin: c.skin.as_deref().map(|s| parse_skin(s, &place)).transpose()?,
             default_namespace: c.default_namespace,
-            badge: c.badge.as_deref().and_then(badge_text),
+            badge: c.badge.as_deref().map(badge_text),
             badge_color: c.badge_color.as_deref().map(|s| parse_badge_color(s, &place)).transpose()?,
+            alias: c.alias.as_deref().and_then(alias_text),
         });
     }
     for (i, (place, t)) in guardrails.into_iter().enumerate() {
@@ -353,7 +365,7 @@ impl Config {
     /// and guardrails are global. The badge and its colour are only set
     /// per context, each by the first matching section that sets it (so
     /// the colour may come from another section than the badge); with no
-    /// colour set anywhere, the badge is red.
+    /// colour set anywhere, a staging badge is amber and any other red.
     pub fn settings_for(&self, context: &str, cli_readonly: bool) -> Settings {
         let matching = || self.contexts.iter().filter(|c| glob(&c.pattern, context));
         Settings {
@@ -365,10 +377,21 @@ impl Config {
             skin: matching().find_map(|c| c.skin).or(self.skin).unwrap_or_default(),
             aliases: self.aliases.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
             guardrails: self.guardrails.clone(),
-            badge: matching()
-                .find_map(|c| c.badge.clone())
-                .map(|b| (b, matching().find_map(|c| c.badge_color).unwrap_or_default())),
+            badge: matching().find_map(|c| c.badge.clone()).map(|b| {
+                let color = matching().find_map(|c| c.badge_color).unwrap_or_else(|| default_badge_color(&b));
+                (b, color)
+            }),
+            alias: matching().find_map(|c| c.alias.clone()),
         }
+    }
+}
+
+/// A badge's colour when none is set: amber for a staging badge, as a
+/// guessed STAGING gets, and red for anything else.
+fn default_badge_color(badge: &str) -> BadgeColor {
+    match badge.to_lowercase().as_str() {
+        "stag" | "stage" | "staging" | "stg" => BadgeColor::Amber,
+        _ => BadgeColor::Red,
     }
 }
 
@@ -634,7 +657,24 @@ badge_color = "blue"
         assert_eq!(c.settings_for("other", false).badge, None, "a colour alone is no badge");
         let red = ok("[[context]]\nmatch = \"x\"\nbadge = \"dev\"\n");
         assert_eq!(red.settings_for("x", false).badge, Some(("DEV".into(), BadgeColor::Red)));
-        assert_eq!(ok("[[context]]\nmatch = \"x\"\nbadge = \"  \"\n").settings_for("x", false).badge, None);
+        assert_eq!(
+            ok("[[context]]\nmatch = \"x\"\nbadge = \"  \"\n").settings_for("x", false).badge,
+            Some((String::new(), BadgeColor::Red)),
+            "a blank badge is kept, to turn the guess off"
+        );
+    }
+
+    #[test]
+    fn alias_is_first_match_wins_per_key() {
+        let c = ok(
+            "[[context]]\nmatch = \"eu-*\"\nalias = \"europe\"\n[[context]]\nmatch = \"eu-prod\"\nalias = \"nope\"\nbadge = \"x\"\n",
+        );
+        let s = c.settings_for("eu-prod", false);
+        assert_eq!(s.alias.as_deref(), Some("europe"));
+        assert_eq!(s.badge.map(|b| b.0).as_deref(), Some("X"), "other keys still fall through");
+        assert_eq!(c.settings_for("us", false).alias, None);
+        assert_eq!(ok("[[context]]\nmatch = \"x\"\nalias = \"  \"\n").settings_for("x", false).alias, None);
+        assert!(err("[[context]]\nmatch = \"a\"\nalias = 3\n").starts_with("context 1: "));
     }
 
     #[test]

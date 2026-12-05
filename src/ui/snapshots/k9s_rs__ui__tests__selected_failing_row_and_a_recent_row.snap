@@ -2,7 +2,7 @@
 source: src/ui/tests.rs
 expression: render(&mut app)
 ---
-" k9s-rs  ctx kind-dev │ cluster kind-dev │ user kind-dev │ k8s … │ ns shop                   vX.Y.Z "
+" dev   shop                                                                                   ● live"
 "╭ pods(shop)[3] ───────────────────────────────────────────────────────────────────────────────────╮"
 "│NAME↑        READY    STATUS                RESTARTS  IP          NODE      AGE                   │"
 "│api-7f9c     1/1      Running                      1  10.0.0.1    node-a    3d                    │"

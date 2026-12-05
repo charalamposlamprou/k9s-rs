@@ -1,3 +1,6 @@
+> Note: milestones from M14 on were renumbered on 2026-12-05 (a header redesign became M14), so
+> the numbers below are one lower than today's: wide columns M16, Xray M17, Pulses M18, Polish M15.
+
 # M13: UI/UX research and gap table
 
 Sources:

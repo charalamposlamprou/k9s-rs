@@ -1,0 +1,5 @@
+---
+source: src/ui/tests.rs
+expression: "header_at(&mut gke_staging(), 40)"
+---
+" STG …ng-europe-west   shop  ●  READONLY"

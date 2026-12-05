@@ -2,7 +2,7 @@
 source: src/ui/tests.rs
 expression: out
 ---
-" k9s-rs  ctx kind-dev │ ns shop  vX.Y.Z "
+" dev   shop                       ● live"
 "╭ pods(shop)[3] ‹ ─────────────────────╮"
 "│NAME↑       NODE      AGE             │"
 "▌api-7f9c    node-a    3d              │"

@@ -2,7 +2,7 @@
 source: src/ui/tests.rs
 expression: screen
 ---
-" k9s-rs  pf 1  ctx kind-dev │ cluster kind-dev │ user kind-dev │ k8s v1.35.0 │ ns shop       vX.Y.Z "
+" dev   shop                                                                   ● live  pf 1  k8s 1.35"
 "╭ pods(shop)[…] ───────────────────────────────────────────────────────────────────────────────────╮"
 "│NAME↑   READY    STATUS      RESTARTS  IP    NODE    AGE                                          │"
 "│                                                                                                  │"

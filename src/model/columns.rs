@@ -291,7 +291,19 @@ impl ColumnSet {
             kind: o.kind.clone(),
             name: o.name.clone(),
         });
-        Row { key, namespace, name, cells: cells.into(), created, health, labels, selector, containers, owner }
+        Row {
+            key,
+            namespace,
+            name,
+            cells: cells.into(),
+            created,
+            health,
+            labels,
+            selector,
+            containers,
+            owner,
+            pill: None,
+        }
     }
 }
 

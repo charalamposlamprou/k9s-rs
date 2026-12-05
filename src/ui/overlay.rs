@@ -131,14 +131,20 @@ fn help_box(frame: &mut Frame, sections: &[Section], help: &HelpState, scroll: &
         lines.push(Line::styled(" no key matches", theme::label()));
     }
 
-    let block = boxed(
-        if total + 2 > area.height as usize {
-            "keys (/ search, ] [ sections, j k scroll, esc to close)"
-        } else {
-            "keys (/ search, ] [ sections, esc to close)"
-        },
-        false,
-    );
+    let keys = if total + 2 > area.height as usize {
+        "(/ search, ] [ sections, j k scroll, esc to close)"
+    } else {
+        "(/ search, ] [ sections, esc to close)"
+    };
+    let full = concat!("keys · k9s-rs ", env!("CARGO_PKG_VERSION"));
+    // The version goes first when the title doesn't fit: never the way out.
+    // Two cells of padding and two of border around it.
+    let title = if full.chars().count() + 1 + keys.chars().count() + 4 <= area.width as usize {
+        format!("{full} {keys}")
+    } else {
+        format!("keys {keys}")
+    };
+    let block = boxed(&title, false);
     let inner = block.inner(area);
     frame.render_widget(block, area);
     let body_h = inner.height.saturating_sub(u16::from(searching));

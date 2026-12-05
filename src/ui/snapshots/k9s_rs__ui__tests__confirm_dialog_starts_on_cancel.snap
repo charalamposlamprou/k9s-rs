@@ -2,7 +2,7 @@
 source: src/ui/tests.rs
 expression: "render_at(&mut app, 100, 14)"
 ---
-" k9s-rs  ctx kind-dev │ cluster kind-dev │ user kind-dev │ k8s … │ ns shop                   vX.Y.Z "
+" dev   shop                                                                                   ● live"
 "╭ yaml shop/db ────────────────────────────────────────────────────────────────────────────────────╮"
 "│loading…                                                                                          │"
 "│                                                                                                  │"

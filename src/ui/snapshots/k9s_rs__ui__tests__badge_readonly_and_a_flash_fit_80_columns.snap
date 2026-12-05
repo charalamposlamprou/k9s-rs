@@ -2,7 +2,7 @@
 source: src/ui/tests.rs
 expression: screen
 ---
-" k9s-rs  [PRODUCTION-E] READONLY  ctx kind-dev │ k8s v1.35.0 │ ns shop   vX.Y.Z "
+" PRODUCTION-E dev   shop                              ● live  READONLY  k8s 1.35"
 "╭ pods(shop)[3] ───────────────────────────────────────────────────────────────╮"
 "│NAME↑       READY    STATUS       RESTARTS  IP          NODE      AGE         │"
 "▌api-7f9c    1/1      Running             1  10.0.0.1    node-a    3d          │"

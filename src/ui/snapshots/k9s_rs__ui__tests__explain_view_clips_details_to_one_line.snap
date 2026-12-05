@@ -2,7 +2,7 @@
 source: src/ui/tests.rs
 expression: "render_at(&mut app, 70, 12)"
 ---
-" k9s-rs  ctx kind-dev │ cluster kind-dev │ k8s … │ ns shop     vX.Y.Z "
+" dev   shop                                                     ● live"
 "╭ explain pod/web-crash ─────────────────────────────────────────────╮"
 "│✗ app: CrashLoopBackOff                                             │"
 "│  back-off 5m0s restarting failed container=app pod=web-crash_shop; │"

@@ -2,7 +2,7 @@
 source: src/ui/tests.rs
 expression: screen
 ---
-" k9s-rs  ctx k╭ keys (/ search, ] [ sections, j k scroll, esc to close) ──────────────────────────────────╮      vX.Y.Z "
+" dev   shop   ╭ keys · k9s-rs X.Y.Z (/ search, ] [ sections, j k scroll, esc to close) ───────────────────╮       ● live"
 "╭ logs shop/we│ Logs                                                                                      │────────────╮"
 "│waiting for l│               /  filter the lines                                                         │            │"
 "│             │               !  only warnings and errors (with / too)                                    │            │"

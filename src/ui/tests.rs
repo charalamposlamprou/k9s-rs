@@ -17,7 +17,7 @@ fn render_at(app: &mut App, width: u16, height: u16) -> String {
     let mut term = Terminal::new(TestBackend::new(width, height)).unwrap();
     term.draw(|f| draw(f, app)).unwrap();
     // Strip the version, so a release bump doesn't break snapshots.
-    term.backend().to_string().replace(concat!("v", env!("CARGO_PKG_VERSION")), "vX.Y.Z")
+    term.backend().to_string().replace(env!("CARGO_PKG_VERSION"), "X.Y.Z")
 }
 
 fn render(app: &mut App) -> String {
@@ -87,21 +87,25 @@ fn header_flags_readonly_and_unreachable() {
 
 #[test]
 fn picker_shows_contexts_without_claiming_unreachable() {
-    let mut app = App::picker(FakeCluster::new().contexts_list(), false, Some("no context named \"x\"".into()));
+    let mut app = App::picker(
+        FakeCluster::new().contexts_list(),
+        false,
+        Some("no context named \"x\"".into()),
+        Default::default(),
+    );
     app.start();
     insta::assert_snapshot!(render(&mut app));
 }
 
 #[test]
-fn narrow_header_drops_user_then_cluster() {
-    let mut app = app("shop", false);
-    app.server_version = ServerVersion::Known("v1.35.0".into());
-    let mut first_line = |w| render_at(&mut app, w, 6).lines().next().unwrap().to_owned();
-    assert!(first_line(100).contains("user kind-dev"));
-    let mid = first_line(80);
-    assert!(!mid.contains("user") && mid.contains("cluster") && mid.contains("ns shop"), "{mid}");
-    let narrow = first_line(60);
-    assert!(!narrow.contains("cluster") && narrow.contains("ns shop"), "{narrow}");
+fn narrow_header_drops_the_version_then_cluster_then_user() {
+    let mut app = eks_prod();
+    let full = header_at(&mut app, 120);
+    assert!(full.contains("user ops-readonly  cluster payments-main  k8s 1.31\""), "{full}");
+    let mid = header_at(&mut app, 100);
+    assert!(!mid.contains("k8s") && mid.contains("cluster payments-main"), "{mid}");
+    let narrow = header_at(&mut app, 80);
+    assert!(!narrow.contains("cluster") && narrow.contains("user ops-readonly"), "{narrow}");
 }
 
 #[test]
@@ -172,7 +176,7 @@ fn reconnecting_badge() {
 fn header_unreachable_when_all_views_reconnecting() {
     let mut app = app("shop", false);
     app.server_version = ServerVersion::Known("v1.35.0".into());
-    assert!(render(&mut app).contains("v1.35.0"));
+    assert!(render(&mut app).contains("k8s 1.35"));
     let id = match app.top() {
         Some(View::Table(t)) => t.id,
         _ => panic!(),
@@ -180,7 +184,7 @@ fn header_unreachable_when_all_views_reconnecting() {
     let health = WatchHealth::Reconnecting { since: app.now - 3, error: "refused".into(), unreachable: true };
     app.update(AppEvent::WatchHealth { view: id, health });
     let out = render(&mut app);
-    assert!(out.lines().next().unwrap().contains("k8s unreachable"), "{out}");
+    assert!(out.lines().next().unwrap().contains("✗ unreachable"), "{out}");
 }
 
 fn table_id(app: &App, mode_is_contexts: bool) -> crate::app::ViewId {
@@ -203,7 +207,7 @@ fn header_is_not_unreachable_when_the_server_answered_no() {
     app.update(AppEvent::WatchHealth { view: id, health });
     let out = render(&mut app);
     let header = out.lines().next().unwrap();
-    assert!(header.contains("v1.35.0") && !header.contains("unreachable"), "{out}");
+    assert!(header.contains("k8s 1.35") && !header.contains("unreachable"), "{out}");
 }
 
 #[test]
@@ -216,7 +220,7 @@ fn a_contexts_table_on_the_stack_does_not_hide_unreachable() {
     let health = WatchHealth::Reconnecting { since: app.now - 3, error: "refused".into(), unreachable: true };
     app.update(AppEvent::WatchHealth { view: id, health });
     assert!(app.views.iter().any(|v| matches!(v, View::Table(t) if t.mode == TableMode::Contexts)));
-    assert!(render(&mut app).lines().next().unwrap().contains("k8s unreachable"));
+    assert!(render(&mut app).lines().next().unwrap().contains("✗ unreachable"));
 }
 
 #[test]
@@ -534,7 +538,7 @@ fn help_lists_the_views_keys() {
     keys(&mut app, "?");
     let screen = render_at(&mut app, 120, 70);
     assert!(
-        screen.contains("keys (/ search, ] [ sections, esc to close)")
+        screen.contains("keys · k9s-rs X.Y.Z (/ search, ] [ sections, esc to close)")
             && screen.contains("describe")
             && screen.contains("sort by name"),
         "{screen}"
@@ -689,7 +693,8 @@ fn a_forbidden_list_says_no_access_without_reconnecting_or_unreachable() {
     assert!(out.contains("no access: list pods in shop"), "{out}");
     assert!(out.contains(message), "the server's reason: {out}");
     assert!(!out.contains("reconnecting") && !out.contains("loading"), "{out}");
-    assert!(out.lines().next().unwrap().contains("v1.35.0"), "a refusal isn't unreachable: {out}");
+    let header = out.lines().next().unwrap();
+    assert!(header.contains("● live") && !header.contains("unreachable"), "a refusal isn't unreachable: {out}");
     insta::assert_snapshot!(out);
     keys(&mut app, ":po all\n");
     app.update(AppEvent::WatchHealth { view: top_id(&app), health: WatchHealth::Forbidden { message: "no".into() } });
@@ -732,7 +737,7 @@ fn a_long_refusal_wraps_dim_and_the_title_says_no_access_at_80_columns() {
     let buf = term.backend().buffer();
     let y = (0..24).find(|&y| buf[(1, y)].symbol() == "p" && buf[(2, y)].symbol() == "o" && y > 3).expect(&screen);
     assert!(buf[(1, y)].modifier.contains(Modifier::DIM), "{screen}");
-    insta::assert_snapshot!(screen.replace(concat!("v", env!("CARGO_PKG_VERSION")), "vX.Y.Z"));
+    insta::assert_snapshot!(screen);
 }
 
 #[test]
@@ -1242,7 +1247,7 @@ fn badge_readonly_and_a_flash_fit_80_columns() {
     app.flash_warn("blocked by guardrail: never delete in prod, use the change process instead");
     let screen = render_at(&mut app, 80, 24);
     let lines: Vec<&str> = screen.lines().collect();
-    assert!(lines[0].contains("[PRODUCTION-E] READONLY") && lines[0].contains("ns shop"), "{}", lines[0]);
+    assert!(lines[0].starts_with("\" PRODUCTION-E dev   shop ") && lines[0].contains("READONLY"), "{}", lines[0]);
     // The breadcrumb keeps its line; the namespace keys give way if need be.
     assert!(lines[21].contains("pods(shop)"), "{}", lines[21]);
     assert!(lines[22].contains("! blocked by guardrail"), "{}", lines[22]);
@@ -1250,24 +1255,9 @@ fn badge_readonly_and_a_flash_fit_80_columns() {
     for (w, h) in [(120, 36), (200, 50)] {
         let screen = render_at(&mut app, w, h);
         let lines: Vec<&str> = screen.lines().collect();
-        assert!(lines[0].contains("[PRODUCTION-E] READONLY"), "{w}: {}", lines[0]);
+        assert!(lines[0].contains(" PRODUCTION-E dev ") && lines[0].contains("READONLY"), "{w}: {}", lines[0]);
         assert!(lines[h as usize - 3].contains("pods(shop)"), "{w}");
     }
-}
-
-#[test]
-fn the_badge_comes_before_readonly_on_a_narrow_header() {
-    let mut app = badged(true);
-    let first = render_at(&mut app, 56, 6).lines().next().unwrap().to_owned();
-    assert!(first.starts_with("\" k9s-rs  [PRODUCTION-E] READONLY  ctx kind-dev"), "{first}");
-    assert!(!first.contains("vX.Y.Z"), "the version goes first: {first}");
-    // Then the brand, before the context is cut further.
-    let first = render_at(&mut app, 46, 6).lines().next().unwrap().to_owned();
-    assert!(first.starts_with("\"[PRODUCTION-E] READONLY  ctx …nd-dev │ ns shop"), "{first}");
-    // Then the context; the version comes back once there is room for it.
-    let first = render_at(&mut app, 40, 6).lines().next().unwrap().to_owned();
-    assert!(first.starts_with("\"[PRODUCTION-E] READONLY  ns shop"), "{first}");
-    assert!(first.contains(" vX.Y.Z"), "{first}");
 }
 
 /// The header line at `w` columns.
@@ -1276,41 +1266,26 @@ fn header_at(app: &mut App, w: u16) -> String {
 }
 
 #[test]
-fn a_50_column_header_keeps_a_gap_before_the_version() {
-    let mut plain = app("shop", false);
-    let first = header_at(&mut plain, 50);
-    assert!(first.contains("ns shop vX.Y.Z") || first.contains("ns shop  "), "{first}");
-    assert!(first.contains(" vX.Y.Z"), "a space before the version: {first}");
-    // With a badge and READONLY the version gives way, never run into.
-    let mut badged_app = badged(true);
-    let first = header_at(&mut badged_app, 50);
-    assert!(first.contains("ns shop") && !first.contains("shopv"), "{first}");
-    // Nothing fits flush against it, whatever the width.
-    for w in 30..=100 {
-        let first = header_at(&mut plain, w);
-        if let Some(at) = first.find("vX.Y.Z") {
-            assert_eq!(&first[at - 1..at], " ", "{w}: {first}");
-        }
-    }
+fn a_configured_badge_is_the_pill_tag_on_its_colour() {
+    let mut app = badged(true);
+    let first = header_at(&mut app, 40);
+    assert!(first.starts_with("\" PRODUCTION-E dev   shop ") && first.contains("READONLY"), "{first}");
+    let buf = buffer_with(theme::Palette::dark(), &mut app);
+    let (x, y) = find(&buf, "PRODUCTION-E");
+    let red = theme::Palette::dark().badges[crate::config::BadgeColor::Red as usize].0;
+    assert_eq!(buf[(x, y)].bg, red);
 }
 
 #[test]
-fn a_long_context_is_cut_so_the_namespace_still_shows_at_80_columns() {
-    let mut app = badged(true);
-    app.info.context = "arn:aws:eks:eu-west-1:123456789012:cluster/prod-eu".into();
-    assert_eq!(app.info.context.chars().count(), 50);
+fn a_long_eks_context_shows_its_alias_and_never_the_arn() {
+    let mut app = eks_prod();
+    app.settings.alias = None;
     for w in [80, 120] {
         let first = header_at(&mut app, w);
-        assert!(first.contains("[PRODUCTION-E] READONLY"), "{w}: {first}");
-        assert!(first.contains("ns shop"), "{w}: {first}");
-        // The end tells clusters apart: the start is cut.
-        assert!(first.contains("cluster/prod-eu"), "{w}: {first}");
-        // The namespace isn't run into: it ends before a gap and the version.
-        assert!(first.contains("ns shop ") && first.contains(" vX.Y.Z"), "{w}: {first}");
+        assert!(first.starts_with("\" PROD prod-payments-eu   payments "), "{w}: {first}");
+        assert!(first.contains("READONLY") && !first.contains("arn:aws"), "{w}: {first}");
     }
-    let first = header_at(&mut app, 80);
-    assert!(first.contains("ctx …") && !first.contains("arn:aws"), "the context is cut from the left: {first}");
-    insta::assert_snapshot!(first);
+    insta::assert_snapshot!(header_at(&mut app, 80));
 }
 
 #[test]
@@ -1320,7 +1295,7 @@ fn compact_mode_hides_the_header_and_hints() {
     app.update(AppEvent::Input(Event::Key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::CONTROL))));
     app.flash_info("copied web-1");
     let screen = render(&mut app);
-    assert!(!screen.contains("k9s-rs") && !screen.contains("<q> quit"), "{screen}");
+    assert!(!screen.contains(" dev ") && !screen.contains("<q> quit"), "{screen}");
     assert!(screen.contains("pods(shop)") && screen.contains("✓ copied web-1"), "{screen}");
     insta::assert_snapshot!(screen);
 }
@@ -1337,7 +1312,7 @@ fn fullscreen_yaml_is_the_document_alone() {
     assert!(normal.contains("<F> fullscreen"), "{normal}");
     keys(&mut app, "F");
     let screen = render(&mut app);
-    assert!(!screen.contains("k9s-rs") && !screen.contains("<esc>") && !screen.contains(" › "), "{screen}");
+    assert!(!screen.contains(" dev ") && !screen.contains("<esc>") && !screen.contains(" › "), "{screen}");
     insta::assert_snapshot!(screen);
     press(&mut app, KeyCode::Esc);
     assert_eq!(render(&mut app), normal);
@@ -1365,10 +1340,7 @@ fn pod_with_uid(app: &mut App) {
 }
 
 fn help_screen(app: &mut App) -> String {
-    // The overlay hides the start of the version; strip what peeks out.
-    let v = env!("CARGO_PKG_VERSION");
-    let tail = &v[v.find('.').unwrap_or(0)..];
-    render_at(app, 120, 40).replace(&format!("╮{tail} "), "╮.Y.Z ")
+    render_at(app, 120, 40)
 }
 
 #[test]
@@ -1377,7 +1349,7 @@ fn help_from_a_pod_table_opens_on_the_pods_section() {
     pods(&mut app, &[("shop", "web-1", 45)]);
     keys(&mut app, "?");
     let screen = help_screen(&mut app);
-    let first = screen.lines().find(|l| l.contains("keys (")).map(|_| ()).and(screen.lines().nth(1));
+    let first = screen.lines().find(|l| l.contains("keys · k9s-rs")).map(|_| ()).and(screen.lines().nth(1));
     assert!(first.is_some_and(|l| l.contains("Pods")), "{screen}");
     assert!(!screen.contains("drain") && !screen.contains("trigger"), "only this view's keys: {screen}");
     insta::assert_snapshot!(screen);
@@ -1515,8 +1487,12 @@ fn two_bracket_presses_between_draws_move_two_sections() {
 // ---- M13: health under the cursor, recent changes -------------------------
 
 fn buffer_with(palette: theme::Palette, app: &mut App) -> ratatui::buffer::Buffer {
+    buffer_at(app, palette, 100, 10)
+}
+
+fn buffer_at(app: &mut App, palette: theme::Palette, width: u16, height: u16) -> ratatui::buffer::Buffer {
     theme::with(palette, || {
-        let mut term = Terminal::new(TestBackend::new(100, 10)).unwrap();
+        let mut term = Terminal::new(TestBackend::new(width, height)).unwrap();
         term.draw(|f| draw(f, app)).unwrap();
         term.backend().buffer().clone()
     })
@@ -1526,8 +1502,16 @@ fn buffer_with(palette: theme::Palette, app: &mut App) -> ratatui::buffer::Buffe
 fn find(buf: &ratatui::buffer::Buffer, text: &str) -> (u16, u16) {
     (0..buf.area.height)
         .flat_map(|y| (0..buf.area.width).map(move |x| (x, y)))
-        .find(|&(x, y)| (0..text.len() as u16).all(|i| buf[(x + i, y)].symbol() == &text[i as usize..=i as usize]))
+        .find(|&(x, y)| {
+            x as usize + text.len() <= buf.area.width as usize
+                && (0..text.len() as u16).all(|i| buf[(x + i, y)].symbol() == &text[i as usize..=i as usize])
+        })
         .expect(text)
+}
+
+/// The red badge, (background, text), which a guessed prod also uses.
+fn red(p: &theme::Palette) -> (Color, Color) {
+    p.badges[crate::config::BadgeColor::Red as usize]
 }
 
 /// `pods`, then a live update in which `name` restarted, as of `at`.
@@ -2103,4 +2087,500 @@ fn help_on_nodes_says_enter_opens_its_pods() {
     keys(&mut app, "?");
     let out = render_at(&mut app, 120, 40);
     assert!(out.contains("pods on the node"), "{out}");
+}
+
+// ---- the two-zone header ------------------------------------------------
+
+/// An EKS production context with an alias, read-only, with a user and a
+/// cluster of its own and two port-forwards.
+fn eks_prod() -> App {
+    let mut app = app("payments", true);
+    app.info.context = "arn:aws:eks:eu-west-1:123456789012:cluster/prod-payments-eu".into();
+    app.info.cluster = "arn:aws:eks:eu-west-1:123456789012:cluster/payments-main".into();
+    app.info.user = "ops-readonly".into();
+    app.settings.alias = Some("payments-eu".into());
+    app.server_version = ServerVersion::Known("v1.31.4-eks-1234".into());
+    app.update(AppEvent::Forwards(vec![
+        forward(1, "pod payments/api-1", 8080, 80, 0),
+        forward(2, "pod payments/db-0", 5432, 5432, 0),
+    ]));
+    app
+}
+
+/// A long staging name on GKE, read-only, with a port-forward.
+fn gke_staging() -> App {
+    let mut app = app("shop", true);
+    app.info.context = "gke_acme_europe-west1_checkout-staging-europe-west".into();
+    app.info.cluster = app.info.context.clone();
+    app.info.user = app.info.context.clone();
+    app.server_version = ServerVersion::Known("v1.33.2-gke.100".into());
+    app.update(AppEvent::Forwards(vec![forward(1, "pod shop/web-1", 8080, 80, 0)]));
+    app
+}
+
+/// Width in cells of a header line as `render_at` quotes it.
+fn cells(line: &str) -> usize {
+    use unicode_width::UnicodeWidthStr;
+    line.trim_matches('"').width()
+}
+
+#[test]
+fn header_for_kind_at_120_columns() {
+    let mut app = app("shop", false);
+    app.server_version = ServerVersion::Known("v1.35.0".into());
+    let first = header_at(&mut app, 120);
+    // The context pill, one cell, the namespace pill; the state on the right.
+    assert!(first.starts_with("\" dev   shop "), "{first}");
+    assert!(first.ends_with(" ● live  k8s 1.35\""), "{first}");
+    // kind-dev's user and cluster are the context: nothing repeats.
+    assert!(!first.contains("user") && !first.contains("cluster") && !first.contains("k9s-rs"), "{first}");
+    insta::assert_snapshot!(first);
+}
+
+#[test]
+fn header_for_an_eks_prod_context_at_120_and_80_columns() {
+    let mut app = eks_prod();
+    let wide = header_at(&mut app, 120);
+    assert!(wide.starts_with("\" PROD payments-eu   payments "), "{wide}");
+    assert!(wide.ends_with(" ● live  READONLY  pf 2  user ops-readonly  cluster payments-main  k8s 1.31\""), "{wide}");
+    insta::assert_snapshot!("eks_prod_120", wide);
+    let narrow = header_at(&mut app, 80);
+    assert!(narrow.starts_with("\" PROD payments-eu   payments "), "{narrow}");
+    assert!(narrow.ends_with(" ● live  READONLY  pf 2  user ops-readonly\""), "{narrow}");
+    insta::assert_snapshot!("eks_prod_80", narrow);
+}
+
+#[test]
+fn header_shows_the_top_views_reconnect_with_the_titles_age_and_its_recovery() {
+    let mut app = app("shop", false);
+    app.server_version = ServerVersion::Known("v1.35.0".into());
+    three_pods(&mut app);
+    let id = top_id(&app);
+    let health =
+        WatchHealth::Reconnecting { since: app.now - 12, error: "connection refused".into(), unreachable: false };
+    app.update(AppEvent::WatchHealth { view: id, health });
+    let screen = render_at(&mut app, 80, 10);
+    let first = screen.lines().next().unwrap();
+    assert!(first.ends_with(" ⟳ reconnecting 12s  k8s 1.35\""), "{first}");
+    // The same age as the table's title, from the same clock.
+    assert!(screen.lines().nth(1).unwrap().contains("⟳ reconnecting 12s"), "{screen}");
+    insta::assert_snapshot!(first);
+    // Back to live on the next frame, with no word left over.
+    app.update(AppEvent::WatchHealth { view: id, health: WatchHealth::Live });
+    let first = header_at(&mut app, 80);
+    assert!(first.ends_with(" ● live  k8s 1.35\"") && !first.contains("reconnecting"), "{first}");
+}
+
+#[test]
+fn header_says_unreachable_in_the_error_colour() {
+    let mut app = app("shop", false);
+    app.server_version = ServerVersion::Known("v1.35.0".into());
+    let health = WatchHealth::Reconnecting { since: app.now - 3, error: "refused".into(), unreachable: true };
+    app.update(AppEvent::WatchHealth { view: top_id(&app), health });
+    let first = header_at(&mut app, 80);
+    assert!(first.contains(" ✗ unreachable") && !first.contains("live"), "{first}");
+    let buf = buffer_with(theme::Palette::dark(), &mut app);
+    let (x, y) = find(&buf, "unreachable");
+    assert_eq!(buf[(x, y)].fg, theme::Palette::dark().error);
+}
+
+#[test]
+fn at_40_columns_the_pills_readonly_and_the_connection_symbol_stay() {
+    for (name, mut app, tag, ns) in [
+        ("kind", badged(true), "PRODUCTION-E", " shop "),
+        ("eks", eks_prod(), "PROD", " payments "),
+        ("gke", gke_staging(), "STG", " shop "),
+    ] {
+        let first = header_at(&mut app, 40);
+        assert!(cells(&first) <= 40, "{name}: {first}");
+        assert!(first.starts_with(&format!("\" {tag} ")), "{name}: {first}");
+        assert!(first.contains(ns) && first.contains("READONLY") && first.contains('●'), "{name}: {first}");
+    }
+    insta::assert_snapshot!(header_at(&mut gke_staging(), 40));
+}
+
+#[test]
+fn the_header_gives_way_in_order_and_never_overlaps() {
+    // The widest width at which each item is still whole.
+    let last_whole = |app: &mut App, shown: &dyn Fn(&str) -> bool| {
+        (40..=160u16).rev().take_while(|w| shown(&header_at(app, *w))).last().unwrap_or(161)
+    };
+    let mut app = eks_prod();
+    let k8s = last_whole(&mut app, &|l| l.contains("k8s 1.31"));
+    let cluster = last_whole(&mut app, &|l| l.contains("cluster payments-main"));
+    let user = last_whole(&mut app, &|l| l.contains("user ops-readonly"));
+    let pf = last_whole(&mut app, &|l| l.contains("pf 2"));
+    let live = last_whole(&mut app, &|l| l.contains("● live"));
+    assert!(k8s > cluster && cluster > user && user > pf && pf > live, "{k8s} {cluster} {user} {pf} {live}");
+    let mut app = gke_staging();
+    let pf = last_whole(&mut app, &|l| l.contains("pf 1"));
+    let alias = last_whole(&mut app, &|l| l.contains("checkout-staging-europe-west"));
+    let tag = last_whole(&mut app, &|l| l.contains("STAGING"));
+    assert!(pf > alias && alias > tag, "{pf} {alias} {tag}");
+    // The alias is cut from the left, down to 12 cells, before STAGING shortens.
+    let at_tag = header_at(&mut app, tag);
+    assert!(at_tag.contains(" STAGING …europe-west   shop "), "{at_tag}");
+}
+
+/// `eks_prod` in a 30-character namespace, its watch reconnecting for 3m20s.
+fn long_ns_reconnecting() -> App {
+    let mut app = eks_prod();
+    app.namespace = Some("payments-processing-eu-west-01".into());
+    three_pods(&mut app);
+    let health = WatchHealth::Reconnecting { since: app.now - 200, error: "refused".into(), unreachable: false };
+    app.update(AppEvent::WatchHealth { view: top_id(&app), health });
+    app
+}
+
+/// `eks_prod` with a 42-character alias.
+fn long_alias() -> App {
+    let mut app = eks_prod();
+    app.settings.alias = Some("payments-eu-west-1-primary-cluster-blue-01".into());
+    app
+}
+
+#[test]
+fn readonly_and_the_connection_symbol_are_never_cut() {
+    // (name, app, connection symbol, the TAG: wide, narrow)
+    type Case = (&'static str, fn() -> App, char, &'static str, &'static str);
+    let cases: [Case; 5] = [
+        ("eks", eks_prod, '●', "PROD", "PROD"),
+        ("gke", gke_staging, '●', "STAGING", "STG"),
+        ("badge", || badged(true), '●', "PRODUCTION-E", "PRODUCTION-E"),
+        ("long ns", long_ns_reconnecting, '⟳', "PROD", "PROD"),
+        ("long alias", long_alias, '●', "PROD", "PROD"),
+    ];
+    for (name, make, symbol, wide, narrow) in cases {
+        let mut app = make();
+        for w in 40..=160u16 {
+            let first = header_at(&mut app, w);
+            assert!(cells(&first) <= w as usize, "{name} {w}: {first}");
+            // The right zone is whole: the connection, then READONLY.
+            let right = first.rfind(symbol).map(|at| &first[at..]).unwrap_or_else(|| panic!("{name} {w}: {first}"));
+            assert!(right.contains("  READONLY"), "{name} {w}: {first}");
+            // The TAG is whole at every width: never cut, only shortened
+            // from STAGING to STG.
+            let tag_shown = [wide, narrow].iter().any(|t| first.starts_with(&format!("\" {t} ")));
+            assert!(tag_shown, "{name} {w}: {first}");
+        }
+    }
+}
+
+#[test]
+fn at_40_columns_pf_then_the_age_go_before_the_namespace_then_the_alias_is_cut() {
+    let mut app = long_ns_reconnecting();
+    let last_whole = |app: &mut App, shown: &dyn Fn(&str) -> bool| {
+        (40..=160u16).rev().take_while(|w| shown(&header_at(app, *w))).last().unwrap_or(161)
+    };
+    let pf = last_whole(&mut app, &|l| l.contains("pf"));
+    let age = last_whole(&mut app, &|l| l.contains("3m20s"));
+    let ns = last_whole(&mut app, &|l| l.contains(" payments-processing-eu-west-01 "));
+    // A short alias gives up a cell or two early, before `pf` goes…
+    let alias = last_whole(&mut app, &|l| l.contains("payments-eu"));
+    // …but is only cut below that once the namespace is down to 8 cells.
+    let alias_9 = last_whole(&mut app, &|l| l.contains("ments-eu"));
+    assert!(alias > pf && pf > age && age > ns && ns > alias_9, "{alias} {pf} {age} {ns} {alias_9}");
+    // At 40: the alias has given up its early cells, then the namespace is
+    // cut (to no less than 8 cells) before the alias is cut any further.
+    let narrow = header_at(&mut app, 40);
+    assert!(narrow.starts_with("\" PROD "), "{narrow}");
+    assert!(narrow.ends_with("  ⟳  READONLY\""), "{narrow}");
+    insta::assert_snapshot!(narrow);
+}
+
+#[test]
+fn a_failed_version_call_is_not_unreachable_once_the_watch_has_rows() {
+    let mut app = app("shop", false);
+    app.update(AppEvent::ServerVersion(Err("connection refused".into())));
+    assert!(header_at(&mut app, 100).contains("✗ unreachable"), "nothing has answered yet");
+    three_pods(&mut app);
+    let first = header_at(&mut app, 100);
+    assert!(first.ends_with(" ● live\"") && !first.contains("k8s"), "{first}");
+    // The retry answers later: the version shows.
+    app.update(AppEvent::ServerVersion(Ok("v1.35.0".into())));
+    assert!(header_at(&mut app, 100).ends_with(" ● live  k8s 1.35\""));
+}
+
+#[test]
+fn the_ctx_picker_after_a_failed_version_says_unreachable_not_live() {
+    let mut picker = app("shop", false);
+    picker.contexts = FakeCluster::new().contexts_list();
+    picker.update(AppEvent::ServerVersion(Err("connection refused".into())));
+    keys(&mut picker, ":ctx\n");
+    assert!(matches!(picker.top(), Some(View::Table(t)) if t.mode == TableMode::Contexts));
+    let first = header_at(&mut picker, 100);
+    assert!(first.ends_with(" ✗ unreachable\"") && !first.contains("live"), "{first}");
+    // Over a watched table with rows, the picker shows that table's state.
+    let mut over_rows = app("shop", false);
+    over_rows.contexts = FakeCluster::new().contexts_list();
+    over_rows.update(AppEvent::ServerVersion(Err("connection refused".into())));
+    three_pods(&mut over_rows);
+    keys(&mut over_rows, ":ctx\n");
+    assert!(header_at(&mut over_rows, 100).ends_with(" ● live\""));
+}
+
+#[test]
+fn connecting_turns_live_once_the_top_table_has_rows() {
+    let mut app = app("shop", false);
+    assert!(header_at(&mut app, 100).ends_with(" ○ connecting\""));
+    three_pods(&mut app);
+    assert!(header_at(&mut app, 100).ends_with(" ● live\""));
+}
+
+#[test]
+fn a_neutral_context_pill_reads_apart_from_the_namespace_pill() {
+    use theme::Palette;
+    for palette in [Palette::dark(), Palette::light(), Palette::high_contrast()] {
+        let mut app = app("shop", false);
+        app.info.context = "team-a".into();
+        let buf = buffer_with(palette, &mut app);
+        let ((cx, cy), (nx, ny)) = (find(&buf, "team-a"), find(&buf, "shop "));
+        let (ctx, ns) = (&buf[(cx, cy)], &buf[(nx, ny)]);
+        assert_eq!(ctx.bg, palette.env_neutral);
+        assert_ne!((ctx.bg, ctx.fg), (ns.bg, ns.fg), "{palette:?}");
+        // The cell between them is bare.
+        assert_eq!(buf[(nx - 2, ny)].bg, Color::Reset);
+    }
+}
+
+#[test]
+fn product_catalog_dev_is_green_and_not_prod() {
+    let mut app = app("shop", false);
+    app.info.context = "product-catalog-dev".into();
+    let dark = theme::Palette::dark();
+    let buf = buffer_with(dark, &mut app);
+    let (x, y) = find(&buf, "product-catalog-dev");
+    assert_eq!((buf[(x, y)].bg, buf[(x, y)].fg), (dark.env_dev, dark.on_env));
+    assert_ne!(buf[(x, y)].bg, red(&dark).0);
+    assert!(!header_at(&mut app, 120).contains("PROD"));
+}
+
+#[test]
+fn every_palette_draws_the_prod_pill_with_its_tag() {
+    use theme::Palette;
+    for palette in [Palette::dark(), Palette::light(), Palette::high_contrast()] {
+        let mut app = eks_prod();
+        let buf = buffer_with(palette, &mut app);
+        let (x, y) = find(&buf, "PROD payments-eu");
+        assert_eq!((x, y), (1, 0), "{palette:?}");
+        for cx in 0..=x + 16 {
+            let c = &buf[(cx, y)];
+            assert_eq!((c.bg, c.fg), red(&palette), "{palette:?} at {cx}");
+            assert!(c.modifier.contains(Modifier::BOLD));
+        }
+        // The namespace pill is drawn apart from it.
+        let (nx, _) = find(&buf, "payments ");
+        assert_ne!(buf[(nx, y)].bg, red(&palette).0);
+    }
+}
+
+#[test]
+fn the_help_title_carries_the_version() {
+    let mut app = app("shop", false);
+    keys(&mut app, "?");
+    assert!(render_at(&mut app, 120, 40).contains("keys · k9s-rs X.Y.Z ("));
+}
+
+#[test]
+fn a_user_or_cluster_differing_by_case_or_a_kind_prefix_is_not_repeated() {
+    let mut app = app("shop", false);
+    app.info.user = "KIND-dev".into();
+    app.info.cluster = "Dev".into();
+    let first = header_at(&mut app, 160);
+    assert!(!first.contains("user") && !first.contains("cluster"), "{first}");
+}
+
+/// Started on the picker with a config, then switched to `kind-dev`, then
+/// back on `:ctx`: the config reaches the pills the way it does at runtime.
+fn picker_app() -> App {
+    let config = crate::config::parse("[[context]]\nmatch = \"sandbox\"\nalias = \"play\"\n").unwrap().0;
+    let contexts = vec![
+        ctx_info("arn:aws:eks:eu-west-1:123456789012:cluster/prod-payments"),
+        ctx_info("kind-dev"),
+        ctx_info("sandbox"),
+    ];
+    let settings = Box::new(config.settings_for("kind-dev", false));
+    let mut app = App::picker(contexts.clone(), false, None, config);
+    app.start();
+    let remembered = crate::state::Remembered { namespace: Some("shop".into()), ..Default::default() };
+    app.update(AppEvent::ContextSwitched { info: FakeCluster::info(), contexts, settings, remembered });
+    app.now = T0 + 25 * 3600;
+    app.flash = None;
+    app.server_version = ServerVersion::Known("v1.35.0".into());
+    keys(&mut app, ":ctx\n");
+    app
+}
+
+#[test]
+fn the_ctx_picker_shows_each_contexts_pill_before_its_full_name() {
+    let mut app = picker_app();
+    let screen = render_at(&mut app, 170, 10);
+    let line =
+        |needle: &str| screen.lines().find(|l| l.contains(needle)).unwrap_or_else(|| panic!("{needle}\n{screen}"));
+    let prod = line("arn:aws:eks");
+    assert!(prod.contains(" PROD prod-payments  arn:aws:eks:eu-west-1:123456789012:cluster/prod-payments"), "{screen}");
+    let kind = line("kind-dev");
+    assert!(kind.contains(" dev ") && !kind.contains("PROD") && kind.contains('*'), "{screen}");
+    // An alias from the config, no TAG.
+    assert!(line("sandbox").contains(" play "), "{screen}");
+    insta::assert_snapshot!(screen);
+}
+
+#[test]
+fn the_ctx_picker_colours_a_prod_pill_red_in_dark() {
+    let mut app = picker_app();
+    let dark = theme::Palette::dark();
+    let buf = theme::with(dark, || {
+        let mut term = Terminal::new(TestBackend::new(170, 10)).unwrap();
+        term.draw(|f| draw(f, &mut app)).unwrap();
+        term.backend().buffer().clone()
+    });
+    let find = |name: &str| {
+        (0..buf.area.height)
+            .flat_map(|y| (0..buf.area.width).map(move |x| (x, y)))
+            .find(|&(x, y)| (0..name.len() as u16).all(|i| buf[(x + i, y)].symbol() == &name[i as usize..=i as usize]))
+            .expect(name)
+    };
+    let (x, y) = find("PROD");
+    assert_eq!((buf[(x, y)].bg, buf[(x, y)].fg), red(&dark));
+    assert!(buf[(x, y)].modifier.contains(Modifier::BOLD));
+    // The full name next to it is plain row text, not on the pill's colour.
+    let (x, y) = find("arn:aws:eks");
+    assert_ne!(buf[(x, y)].bg, red(&dark).0);
+    // The neutral pill: the first cell of the `sandbox` row, by position.
+    let (_, y) = find("sandbox");
+    assert_eq!(buf[(2, y)].bg, dark.env_neutral);
+    assert_eq!(buf[(2, y)].symbol(), "p");
+}
+
+#[test]
+fn the_ctx_picker_at_80_columns_keeps_the_marker_and_the_end_of_the_name() {
+    let mut app = picker_app();
+    let arn = "arn:aws:eks:eu-central-1:123456789012:cluster/prod-payments-eu-central-1";
+    app.contexts[0].context = arn.into();
+    app.contexts[0].cluster = arn.into();
+    app.info.context = arn.into();
+    app.views.truncate(1);
+    keys(&mut app, ":ctx\n");
+    let screen = render_at(&mut app, 80, 10);
+    let current = screen.lines().find(|l| l.contains("PROD") && l.contains('▌')).unwrap();
+    assert!(current.contains('*') && current.contains('…') && current.contains("eu-central-1"), "{screen}");
+    assert!(screen.contains("CLUSTER"), "{screen}");
+    insta::assert_snapshot!(screen);
+}
+
+#[test]
+fn the_ctx_filter_matches_an_alias_and_a_tag() {
+    let mut app = picker_app();
+    keys(&mut app, "/play\n");
+    let screen = render_at(&mut app, 170, 10);
+    assert!(screen.contains("sandbox") && !screen.contains("kind-dev  "), "{screen}");
+    let mut app = picker_app();
+    keys(&mut app, "/PROD\n");
+    let screen = render_at(&mut app, 170, 10);
+    assert!(screen.contains("arn:aws:eks") && !screen.contains("sandbox"), "{screen}");
+}
+
+// ---- the config on every path, live state on every view ------------------
+
+fn ctx_info(name: &str) -> crate::cluster::ClusterInfo {
+    crate::cluster::ClusterInfo { context: name.into(), cluster: name.into(), user: "u".into(), ..FakeCluster::info() }
+}
+
+#[test]
+fn a_picker_start_shows_the_configured_badge_and_alias() {
+    let config = crate::config::parse(
+        "[[context]]\nmatch = \"payments-eu\"\nbadge = \"prod\"\n[[context]]\nmatch = \"sandbox\"\nalias = \"play\"\n",
+    )
+    .unwrap()
+    .0;
+    let mut app = App::picker(vec![ctx_info("payments-eu"), ctx_info("sandbox")], false, None, config);
+    app.start();
+    let dark = theme::Palette::dark();
+    let buf = buffer_at(&mut app, dark, 120, 10);
+    let (x, y) = find(&buf, "PROD");
+    assert_eq!((buf[(x, y)].bg, buf[(x, y)].fg), red(&dark), "PROD on the prod red");
+    let (_, y) = find(&buf, "sandbox");
+    let row: String = (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect();
+    assert!(row.contains(" play "), "{row}");
+}
+
+#[test]
+fn a_ctx_switch_keeps_the_config_for_the_next_picker() {
+    let config = crate::config::parse(
+        "[[context]]\nmatch = \"payments-eu\"\nbadge = \"prod\"\n[[context]]\nmatch = \"sandbox\"\nalias = \"play\"\n",
+    )
+    .unwrap()
+    .0;
+    let contexts = vec![ctx_info("payments-eu"), ctx_info("sandbox")];
+    let settings = Box::new(config.settings_for("sandbox", false));
+    let mut app = App::picker(contexts.clone(), false, None, config);
+    app.start();
+    app.update(AppEvent::ContextSwitched {
+        info: ctx_info("sandbox"),
+        contexts,
+        settings,
+        remembered: Default::default(),
+    });
+    keys(&mut app, ":ctx\n");
+    let screen = render_at(&mut app, 120, 10);
+    let line =
+        |needle: &str| screen.lines().find(|l| l.contains(needle)).unwrap_or_else(|| panic!("{needle}\n{screen}"));
+    assert!(line("payments-eu").contains("PROD"), "{screen}");
+    assert!(line("sandbox").contains(" play "), "{screen}");
+    keys(&mut app, "/play\n");
+    let screen = render_at(&mut app, 120, 10);
+    assert!(screen.contains("sandbox") && !screen.contains("payments-eu"), "{screen}");
+}
+
+#[test]
+fn document_views_speak_for_the_watched_table_below() {
+    for key in ["y", "d", "l"] {
+        let mut app = app("shop", false);
+        app.server_version = ServerVersion::Known("v1.35.0".into());
+        three_pods(&mut app);
+        let id = top_id(&app);
+        let health =
+            WatchHealth::Reconnecting { since: app.now - 12, error: "Unauthorized".into(), unreachable: false };
+        app.update(AppEvent::WatchHealth { view: id, health });
+        keys(&mut app, key);
+        assert!(!matches!(app.top(), Some(View::Table(_))), "{key} opens a document view");
+        let first = header_at(&mut app, 80);
+        assert!(first.contains("⟳ reconnecting 12s") && !first.contains("live"), "{key}: {first}");
+        // Back to live, with no word left over.
+        app.update(AppEvent::WatchHealth { view: id, health: WatchHealth::Live });
+        let first = header_at(&mut app, 80);
+        assert!(first.contains("● live") && !first.contains("reconnecting"), "{key}: {first}");
+    }
+}
+
+#[test]
+fn a_guessed_and_a_configured_env_share_one_colour() {
+    use crate::model::identity::{Env, pill};
+    let settings = |toml: &str| crate::config::parse(toml).unwrap().0.settings_for("x", false);
+    let prod = pill("x", &settings("[[context]]\nmatch = \"x\"\nbadge = \"prod\"\n"));
+    let staging = pill("x", &settings("[[context]]\nmatch = \"x\"\nbadge = \"staging\"\n"));
+    let blue = pill("x", &settings("[[context]]\nmatch = \"x\"\nbadge = \"prod\"\nbadge_color = \"blue\"\n"));
+    for palette in [theme::Palette::dark(), theme::Palette::light(), theme::Palette::high_contrast()] {
+        theme::with(palette, || {
+            assert_eq!(theme::env_pill(prod.env), theme::env_pill(Env::Prod), "{palette:?}");
+            assert_eq!(theme::env_pill(staging.env), theme::env_pill(Env::Staging), "{palette:?}");
+            assert_ne!(theme::env_pill(Env::Prod), theme::env_pill(Env::Staging), "{palette:?}");
+            assert_eq!(theme::env_pill(blue.env), theme::badge(crate::config::BadgeColor::Blue), "{palette:?}");
+            assert_ne!(theme::env_pill(blue.env), theme::env_pill(Env::Prod), "{palette:?}");
+        });
+    }
+}
+
+#[test]
+fn a_narrow_help_title_drops_the_version_before_esc_to_close() {
+    for w in [60, 64, 70, 75] {
+        let mut app = app("shop", false);
+        keys(&mut app, "?");
+        let screen = render_at(&mut app, w, 24);
+        assert!(screen.contains("esc to close"), "{w}: {screen}");
+    }
+    let mut app = app("shop", false);
+    keys(&mut app, "?");
+    assert!(render_at(&mut app, 120, 24).contains("k9s-rs X.Y.Z"));
 }

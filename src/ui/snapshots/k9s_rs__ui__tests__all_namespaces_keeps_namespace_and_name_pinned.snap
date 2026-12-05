@@ -2,7 +2,7 @@
 source: src/ui/tests.rs
 expression: out
 ---
-" k9s-rs  ctx kind-dev │ k8s … │ ns all           vX.Y.Z "
+" dev   all                                        ● live"
 "╭ pods(all)[2] ‹ ──────────────────────────────────────╮"
 "│NAMESPACE      NAME↑          NODE      AGE           │"
 "▌kube-system    coredns-abc    node-a    24h           │"

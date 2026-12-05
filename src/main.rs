@@ -82,10 +82,11 @@ fn main() -> Result<()> {
             let remembered = state.contexts.get(&cluster.info().context).cloned().unwrap_or_default();
             let mut app = App::connected(cluster.info().clone(), settings, remembered, start_view);
             app.contexts = cluster.contexts();
+            app.config = (*config).clone();
             (Arc::new(cluster), app)
         }
         Startup::Pick { reason } => {
-            let mut app = App::picker(contexts.all.clone(), args.readonly, reason);
+            let mut app = App::picker(contexts.all.clone(), args.readonly, reason, (*config).clone());
             app.start_view = start_view;
             (Arc::new(Disconnected::new(contexts.all)), app)
         }

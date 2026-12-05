@@ -11,6 +11,7 @@ use std::sync::RwLock;
 use ratatui::style::{Color, Modifier, Style};
 
 use crate::config::{BadgeColor, Skin};
+use crate::model::identity::Env;
 use crate::model::row::Health;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,6 +42,16 @@ pub struct Palette {
     /// Context badges, (background, text), by [`BadgeColor`]: red, amber,
     /// green, blue.
     pub badges: [(Color, Color); 4],
+    /// The context pill's background, by guessed environment. A guessed
+    /// prod or staging uses the red or amber badge, so it matches a
+    /// configured `badge = "prod"` or `"staging"`.
+    pub env_dev: Color,
+    /// Subtle: a context that says nothing about its environment.
+    pub env_neutral: Color,
+    /// Text on the dev pill.
+    pub on_env: Color,
+    /// Text on the neutral pill.
+    pub on_env_neutral: Color,
 }
 
 impl Palette {
@@ -65,6 +76,10 @@ impl Palette {
                 (Color::Indexed(28), Color::Indexed(231)),
                 (Color::Indexed(25), Color::Indexed(231)),
             ],
+            env_dev: Color::Indexed(114),     // green
+            env_neutral: Color::Indexed(240), // grey
+            on_env: Color::Black,
+            on_env_neutral: Color::Indexed(255),
         }
     }
 
@@ -89,6 +104,10 @@ impl Palette {
                 (Color::Indexed(28), Color::Indexed(231)),
                 (Color::Indexed(25), Color::Indexed(231)),
             ],
+            env_dev: Color::Indexed(114),
+            env_neutral: Color::Indexed(250), // light grey
+            on_env: Color::Black,
+            on_env_neutral: Color::Indexed(235),
         }
     }
 
@@ -117,6 +136,11 @@ impl Palette {
                 (Color::Green, Color::Black),
                 (Color::Blue, Color::White),
             ],
+            // Black reads on green; the TAG says the rest.
+            env_dev: Color::LightGreen,
+            env_neutral: Color::DarkGray,
+            on_env: Color::Black,
+            on_env_neutral: Color::White,
         }
     }
 
@@ -159,11 +183,6 @@ pub fn with<R>(palette: Palette, f: impl FnOnce() -> R) -> R {
     f()
 }
 
-pub fn brand() -> Style {
-    let p = current();
-    Style::new().fg(p.on_accent).bg(p.accent).add_modifier(Modifier::BOLD)
-}
-
 pub fn label() -> Style {
     Style::new().fg(current().dim)
 }
@@ -197,6 +216,30 @@ pub fn info() -> Style {
 pub fn badge(color: BadgeColor) -> Style {
     let (bg, fg) = current().badges[color as usize];
     Style::new().fg(fg).bg(bg).add_modifier(Modifier::BOLD)
+}
+
+/// The header's context pill: bold, on its environment's colour.
+pub fn env_pill(env: Env) -> Style {
+    let p = current();
+    let (bg, fg) = match env {
+        Env::Prod => return badge(BadgeColor::Red),
+        Env::Staging => return badge(BadgeColor::Amber),
+        Env::Dev => (p.env_dev, p.on_env),
+        Env::Neutral => (p.env_neutral, p.on_env_neutral),
+        Env::Custom(color) => return badge(color),
+    };
+    Style::new().fg(fg).bg(bg).add_modifier(Modifier::BOLD)
+}
+
+/// The header's namespace pill: bold in the accent, on no background, so
+/// it never runs into a context pill, a neutral one included.
+pub fn ns_pill() -> Style {
+    Style::new().fg(current().accent).add_modifier(Modifier::BOLD)
+}
+
+/// `● live` in the header.
+pub fn live() -> Style {
+    Style::new().fg(current().accent)
 }
 
 pub fn error() -> Style {
