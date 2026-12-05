@@ -25,7 +25,7 @@ clean-room rewrite: no k9s code, config formats or visuals are copied.
 | 10 | Bulk and node operations: marks, bulk delete, kill, cordon/drain, trigger, rollback | done | #13 |
 | 11 | Port-forwards: `shift-f`, background forwards, `:pf` | done | #14 |
 | 12 | Config and safety: config file, aliases, per-context read-only, guardrails, skins | done | #15 |
-| 13 | UI/UX pass: learn from k9s and sofka, then make it better | in progress | |
+| 13 | UI/UX pass: learn from k9s and sofka, then make it better | done | #19 |
 | 14 | Polish: the five known gaps, benchmarks | not started | |
 | 15 | Pod tools: attach, wide columns, PVC browser | not started | |
 | 16 | Xray: a workload's object tree | not started | |
@@ -550,6 +550,20 @@ snapshots and a kind run pasted into its PR.
   of improvements approved before building, each with before/after screens.
 - **Exit:** the approved improvements are built, every changed screen has a snapshot, and
   the PR shows before/after captures from kind.
+- **Notes (done, #19):** all ten approved items. The frame has a breadcrumb line that is never
+  hidden and a flash line (✓ ! ✗) only while a flash shows; a per-context `badge`; the terminal
+  title follows `k9s-rs: ctx/ns` and is restored on exit and around shell/edit; `ctrl-e` compact,
+  `F` fullscreen in documents. `?` opens at the current view's keys, `/` searches, `]`/`[` jump.
+  `<^z> faults` is always on the hint bar. The cursor keeps health colours (a tint; high-contrast
+  uses bold + underline); rows that appear or change STATUS/READY/RESTARTS are highlighted 3 s,
+  never on a relist. Drain and bulk actions show a live spinner line; results from a context you
+  left are prefixed `[ctx]`. Tables say `loading …`, `no pods in shop` / `no pods for
+  deployment/web`, or `no access: …` with the server's reason (no reconnecting badge). Wide
+  tables scroll with `←`/`→` (NAME pinned, `‹ ›` in the title; optional columns hidden to fit
+  count as hidden). Logs: scrolling up pauses with `paused · G to follow +N new`, `0`–`5` pick a
+  time window, `!` keeps warnings and errors. The header cuts a long context from the left so
+  the cluster end and `ns` stay visible. Deferred: flash expiry still reads the clock in the
+  executor-free path; `shift-→` then `←` before a redraw; wide-character cuts in a few places.
 
 ### M14: Polish
 - **Drain removes finished pods** (Succeeded/Failed) as kubectl does; the dialog counts them.
