@@ -5,8 +5,9 @@ use k8s_openapi::api::core::v1::Pod;
 /// What draining a node does.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DrainPlan {
-    /// (namespace, name) of every pod to evict.
-    pub evict: Vec<(String, String)>,
+    /// (namespace, name, uid) of every pod to evict; the uid tells the pod
+    /// apart from a new one that takes its name (a StatefulSet's).
+    pub evict: Vec<(String, String, String)>,
     /// Skipped: managed by a DaemonSet, which would put them right back.
     pub daemonset: usize,
     /// Skipped: static (mirror) pods, which the kubelet owns.
@@ -70,8 +71,12 @@ pub fn drain_plan(pods: &[Pod]) -> DrainPlan {
         let emptydir = pod.spec.as_ref().is_some_and(|s| s.volumes.iter().flatten().any(|v| v.empty_dir.is_some()));
         plan.emptydir += usize::from(emptydir);
         plan.unmanaged += usize::from(!owners.iter().any(|o| o.controller == Some(true)));
-        plan.evict
-            .push((pod.metadata.namespace.clone().unwrap_or_default(), pod.metadata.name.clone().unwrap_or_default()));
+        let meta = &pod.metadata;
+        plan.evict.push((
+            meta.namespace.clone().unwrap_or_default(),
+            meta.name.clone().unwrap_or_default(),
+            meta.uid.clone().unwrap_or_default(),
+        ));
     }
     plan
 }
@@ -101,8 +106,10 @@ mod tests {
 
     #[test]
     fn evicts_ordinary_pods() {
-        let plan = drain_plan(&[pod(owned("ReplicaSet", true))]);
-        assert_eq!(plan, DrainPlan { evict: vec![("shop".into(), "p".into())], ..DrainPlan::default() });
+        let mut p = pod(owned("ReplicaSet", true));
+        p.metadata.uid = Some("u-1".into());
+        let plan = drain_plan(&[p]);
+        assert_eq!(plan, DrainPlan { evict: vec![("shop".into(), "p".into(), "u-1".into())], ..DrainPlan::default() });
     }
 
     #[test]
