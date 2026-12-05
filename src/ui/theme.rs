@@ -27,6 +27,11 @@ pub struct Palette {
     pub emphasis: Modifier,
     /// A success flash.
     pub ok: Color,
+    /// The cursor row's background: a subtle tint that every health colour
+    /// (and the default text) stays readable on.
+    pub cursor_bg: Color,
+    /// The name of a row that just changed.
+    pub changed: Color,
     /// Context badges, (background, text), by [`BadgeColor`]: red, amber,
     /// green, blue.
     pub badges: [(Color, Color); 4],
@@ -43,7 +48,9 @@ impl Palette {
             on_accent: Color::Black,
             on_warn: Color::Black,
             emphasis: Modifier::empty(),
-            ok: Color::Indexed(71), // green
+            ok: Color::Indexed(71),         // green
+            cursor_bg: Color::Indexed(236), // near-black grey
+            changed: Color::Indexed(177),   // violet
             badges: [
                 (Color::Indexed(160), Color::Indexed(231)),
                 (Color::Indexed(214), Color::Black),
@@ -63,7 +70,9 @@ impl Palette {
             on_accent: Color::Indexed(231),
             on_warn: Color::Indexed(231),
             emphasis: Modifier::empty(),
-            ok: Color::Indexed(28), // dark green
+            ok: Color::Indexed(28),         // dark green
+            cursor_bg: Color::Indexed(254), // pale grey
+            changed: Color::Indexed(90),    // dark magenta
             badges: [
                 (Color::Indexed(160), Color::Indexed(231)),
                 (Color::Indexed(172), Color::Black),
@@ -85,6 +94,8 @@ impl Palette {
             on_warn: Color::Black,
             emphasis: Modifier::BOLD,
             ok: Color::LightGreen,
+            cursor_bg: Color::DarkGray,
+            changed: Color::LightMagenta,
             badges: [
                 (Color::Red, Color::White),
                 (Color::Yellow, Color::Black),
@@ -195,9 +206,25 @@ pub fn sort_arrow() -> Style {
     Style::new().fg(current().accent)
 }
 
+/// A selected button or list entry (dialogs, explain), on the accent.
 pub fn selected() -> Style {
     let p = current();
     Style::new().fg(p.on_accent).bg(p.accent).add_modifier(p.emphasis)
+}
+
+/// The cursor row in a table: its health colour, bold, on the cursor tint.
+pub fn cursor(h: Health) -> Style {
+    health(h).bg(current().cursor_bg).add_modifier(Modifier::BOLD)
+}
+
+/// The bar that marks the cursor row, at the table's left edge.
+pub fn cursor_bar() -> Style {
+    Style::new().fg(current().accent)
+}
+
+/// Patched onto the NAME cell of a row that just changed.
+pub fn changed() -> Style {
+    Style::new().fg(current().changed).add_modifier(Modifier::BOLD)
 }
 
 pub fn health(h: Health) -> Style {

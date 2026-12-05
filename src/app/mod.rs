@@ -72,8 +72,9 @@ impl std::fmt::Debug for Connected {
 #[derive(Debug)]
 pub enum AppEvent {
     Input(Event),
-    /// Once a second: ages and clocks move on.
-    Tick,
+    /// Once a second: ages and clocks move on, and change highlights
+    /// expire, as of this instant.
+    Tick(Instant),
     ServerVersion(Result<String, String>),
     /// Discovery results: `fresh` is false for the on-disk cache.
     Discovered {
@@ -85,9 +86,13 @@ pub enum AppEvent {
         error: String,
         quiet: bool,
     },
+    /// A table's rows. `relist`: a full (re)list, which marks nothing as
+    /// changed; otherwise live changes, which highlight as of `at`.
     Rows {
         view: ViewId,
         rows: Vec<RowRef>,
+        relist: bool,
+        at: Instant,
     },
     /// A CRD's printer columns, found before its watch started.
     Columns {
@@ -382,6 +387,9 @@ pub struct App {
     pub history_prev: Option<usize>,
     /// Unix seconds, refreshed every tick; ages are drawn against it.
     pub now: i64,
+    /// The instant of the last tick or row update; change highlights are
+    /// drawn against it.
+    pub clock: Instant,
     /// Rows the table showed in the last frame, for page up/down.
     pub page: usize,
     /// Namespaces for 1-9, in the order they were first used.
@@ -431,6 +439,7 @@ impl App {
             history_pos: 0,
             history_prev: None,
             now: age::now(),
+            clock: Instant::now(),
             page: 20,
             favorites: Vec::new(),
             start_view: StartView::default(),
@@ -681,8 +690,14 @@ impl App {
             }
             AppEvent::Input(Event::Resize(..)) => self.dirty = true,
             AppEvent::Input(_) => {}
-            AppEvent::Tick => {
+            AppEvent::Tick(at) => {
                 self.now = age::now();
+                self.clock = self.clock.max(at);
+                for v in &mut self.views {
+                    if let View::Table(t) = v {
+                        t.model.prune(self.clock);
+                    }
+                }
                 if self.flash.as_ref().is_some_and(|f| f.until <= Instant::now()) {
                     self.flash = None;
                 }
@@ -730,9 +745,14 @@ impl App {
                 self.dirty = true;
                 return effects;
             }
-            AppEvent::Rows { view, rows } => {
+            AppEvent::Rows { view, rows, relist, at } => {
                 if let Some(t) = self.table_by_id(view) {
-                    t.model.set_rows(rows);
+                    if relist {
+                        t.model.set_rows(rows);
+                    } else {
+                        t.model.apply_rows(rows, at);
+                    }
+                    self.clock = self.clock.max(at);
                     self.dirty = true;
                 }
             }

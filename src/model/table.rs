@@ -3,8 +3,9 @@
 //! or sorting change, never per frame. The selection follows the row's key,
 //! so live updates don't move the cursor to another object.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use super::columns::{ColKind, ColumnSet};
 use super::filter::Filter;
@@ -24,6 +25,12 @@ pub struct Sort {
     pub desc: bool,
 }
 
+/// How long a changed row stays highlighted.
+pub const HIGHLIGHT_FOR: Duration = Duration::from_secs(3);
+
+/// The cells whose change counts as a row changing (when the kind has them).
+const WATCHED: [&str; 3] = ["STATUS", "READY", "RESTARTS"];
+
 /// Widest a column grows before its cells are cut.
 const MAX_WIDTH: usize = 60;
 
@@ -42,17 +49,21 @@ pub struct TableModel {
     /// NAMESPACE, NAME, then one per column.
     widths: Vec<usize>,
     loaded: bool,
-    /// Keys of the marked rows. A key outlives sorting, filtering and new
-    /// snapshots; one whose row is gone is simply not counted.
-    marks: Box<Marks>,
+    /// Marks and change times, by row key.
+    by_key: Box<ByKey>,
 }
 
 /// Boxed, so a table model (and with it a `View`) stays small.
 #[derive(Default)]
-struct Marks {
-    keys: HashSet<String>,
+struct ByKey {
+    /// Keys of the marked rows. A key outlives sorting, filtering and new
+    /// snapshots; one whose row is gone is simply not counted.
+    marked: HashSet<String>,
     /// The row last marked, where a range starts.
     anchor: Option<String>,
+    /// When each recently changed row changed. Entries expire after
+    /// [`HIGHLIGHT_FOR`] and are dropped by [`TableModel::prune`].
+    changed_at: HashMap<String, Instant>,
 }
 
 impl TableModel {
@@ -69,17 +80,51 @@ impl TableModel {
             offset: 0,
             widths: Vec::new(),
             loaded: false,
-            marks: Box::default(),
+            by_key: Box::default(),
         };
         m.measure();
         m
     }
 
+    /// A full snapshot (a list or relist): replaces the rows and marks
+    /// nothing as changed.
     pub fn set_rows(&mut self, rows: Vec<RowRef>) {
         self.rows = rows;
         self.loaded = true;
         self.measure();
         self.reorder();
+    }
+
+    /// Rows after live changes: like [`Self::set_rows`], and a row that is
+    /// new, or whose STATUS, READY or RESTARTS changed, is recent as of
+    /// `now`. Before the first snapshot nothing counts as new.
+    pub fn apply_rows(&mut self, rows: Vec<RowRef>, now: Instant) {
+        if self.loaded {
+            let watched: Vec<usize> = WATCHED.iter().filter_map(|n| self.column(n)).collect();
+            let old: HashMap<&str, &RowRef> = self.rows.iter().map(|r| (r.key.as_str(), r)).collect();
+            for r in &rows {
+                let changed = match old.get(r.key.as_str()) {
+                    None => true,
+                    Some(o) => watched.iter().any(|&i| o.cells.get(i) != r.cells.get(i)),
+                };
+                if changed {
+                    self.by_key.changed_at.insert(r.key.clone(), now);
+                }
+            }
+        }
+        self.set_rows(rows);
+    }
+
+    /// Whether the row with `key` changed less than [`HIGHLIGHT_FOR`] before `now`.
+    pub fn recent(&self, key: &str, now: Instant) -> bool {
+        self.by_key.changed_at.get(key).is_some_and(|&at| now.saturating_duration_since(at) < HIGHLIGHT_FOR)
+    }
+
+    /// Forgets changes that are no longer recent.
+    pub fn prune(&mut self, now: Instant) {
+        if !self.by_key.changed_at.is_empty() {
+            self.by_key.changed_at.retain(|_, &mut at| now.saturating_duration_since(at) < HIGHLIGHT_FOR);
+        }
     }
 
     pub fn loaded(&self) -> bool {
@@ -161,11 +206,11 @@ impl TableModel {
     /// holding the key walks down a list.
     pub fn toggle_mark(&mut self) {
         let Some(key) = self.selected().map(|r| r.key.clone()) else { return };
-        if self.marks.keys.remove(&key) {
-            self.marks.anchor = None;
+        if self.by_key.marked.remove(&key) {
+            self.by_key.anchor = None;
         } else {
-            self.marks.keys.insert(key.clone());
-            self.marks.anchor = Some(key);
+            self.by_key.marked.insert(key.clone());
+            self.by_key.anchor = Some(key);
         }
         self.move_by(1);
     }
@@ -176,52 +221,53 @@ impl TableModel {
     pub fn mark_range(&mut self) {
         let Some(key) = self.selected().map(|r| r.key.clone()) else { return };
         let from = self
-            .marks
+            .by_key
             .anchor
             .as_ref()
             .and_then(|a| self.order.iter().position(|&i| &self.rows[i as usize].key == a))
             .unwrap_or(self.cursor);
         let (lo, hi) = (from.min(self.cursor), from.max(self.cursor));
         for &i in &self.order[lo..=hi] {
-            self.marks.keys.insert(self.rows[i as usize].key.clone());
+            self.by_key.marked.insert(self.rows[i as usize].key.clone());
         }
-        self.marks.anchor = Some(key);
+        self.by_key.anchor = Some(key);
     }
 
     pub fn clear_marks(&mut self) {
-        self.marks.keys.clear();
-        self.marks.anchor = None;
+        self.by_key.marked.clear();
+        self.by_key.anchor = None;
     }
 
     pub fn is_marked(&self, row: &RowRef) -> bool {
-        self.marks.keys.contains(&row.key)
+        self.by_key.marked.contains(&row.key)
     }
 
     /// The marked rows that are shown, in display order. Marked rows that
     /// are filtered out or gone are left out, so what a bulk action touches
     /// is what the table shows.
     pub fn marked_rows(&self) -> Vec<RowRef> {
-        if self.marks.keys.is_empty() {
+        if self.by_key.marked.is_empty() {
             return Vec::new();
         }
         self.order
             .iter()
             .map(|&i| &self.rows[i as usize])
-            .filter(|r| self.marks.keys.contains(&r.key))
+            .filter(|r| self.by_key.marked.contains(&r.key))
             .cloned()
             .collect()
     }
 
     pub fn marked_count(&self) -> usize {
-        if self.marks.keys.is_empty() {
+        if self.by_key.marked.is_empty() {
             return 0;
         }
-        self.order.iter().filter(|&&i| self.marks.keys.contains(&self.rows[i as usize].key)).count()
+        self.order.iter().filter(|&&i| self.by_key.marked.contains(&self.rows[i as usize].key)).count()
     }
 
-    /// Keeps the marks of a model this one replaces (new columns, same rows).
+    /// Keeps the marks and change highlights of a model this one replaces
+    /// (new columns, same rows).
     pub fn inherit_marks(&mut self, from: &mut TableModel) {
-        std::mem::swap(&mut self.marks, &mut from.marks);
+        std::mem::swap(&mut self.by_key, &mut from.by_key);
     }
 
     pub fn row(&self, pos: usize) -> Option<&RowRef> {
@@ -328,6 +374,7 @@ mod tests {
     use super::*;
     use crate::model::columns::ColumnSet;
     use crate::model::row::Row;
+    use std::time::Duration;
 
     pub fn row(ns: &str, name: &str, created: i64) -> RowRef {
         Arc::new(Row {
@@ -518,6 +565,85 @@ mod tests {
     fn widths_fit_content() {
         let m = model(vec![row("kube-system", "coredns-abc", 1)]);
         assert_eq!(&m.widths()[..2], &["kube-system".len() + 2, "coredns-abc".len() + 2]);
+    }
+
+    fn pod(name: &str, status: &str, ready: &str, restarts: &str) -> RowRef {
+        Arc::new(Row {
+            key: format!("shop/{name}"),
+            namespace: "shop".into(),
+            name: name.into(),
+            cells: vec![ready.into(), status.into(), restarts.into(), String::new(), String::new(), String::new()]
+                .into(),
+            ..Row::default()
+        })
+    }
+
+    fn pods_model() -> TableModel {
+        let kind = crate::model::registry::Registry::builtin().lookup("po").unwrap().clone();
+        TableModel::new(Arc::new(ColumnSet::for_kind(&kind)))
+    }
+
+    #[test]
+    fn a_status_change_is_recent_until_it_expires() {
+        let t0 = Instant::now();
+        let mut m = pods_model();
+        m.set_rows(vec![pod("web", "Running", "1/1", "0"), pod("db", "Running", "1/1", "0")]);
+        assert!(!m.recent("shop/web", t0), "the first load marks nothing");
+        m.apply_rows(vec![pod("web", "Error", "1/1", "0"), pod("db", "Running", "1/1", "0")], t0);
+        assert!(m.recent("shop/web", t0));
+        assert!(!m.recent("shop/db", t0), "an unchanged row is not recent");
+        assert!(m.recent("shop/web", t0 + HIGHLIGHT_FOR - Duration::from_millis(1)));
+        assert!(!m.recent("shop/web", t0 + HIGHLIGHT_FOR), "expired");
+        m.prune(t0 + HIGHLIGHT_FOR);
+        assert!(m.by_key.changed_at.is_empty(), "pruned");
+    }
+
+    #[test]
+    fn ready_and_restarts_count_other_cells_do_not() {
+        let t0 = Instant::now();
+        let mut m = pods_model();
+        m.set_rows(vec![
+            pod("a", "Running", "1/1", "0"),
+            pod("b", "Running", "1/1", "0"),
+            pod("c", "Running", "1/1", "0"),
+        ]);
+        let mut c = (*pod("c", "Running", "1/1", "0")).clone();
+        c.cells =
+            vec!["1/1".into(), "Running".into(), "0".into(), "10.0.0.9".into(), String::new(), String::new()].into();
+        m.apply_rows(vec![pod("a", "Running", "0/1", "0"), pod("b", "Running", "1/1", "1"), Arc::new(c)], t0);
+        assert!(m.recent("shop/a", t0), "READY");
+        assert!(m.recent("shop/b", t0), "RESTARTS");
+        assert!(!m.recent("shop/c", t0), "IP is not watched");
+    }
+
+    #[test]
+    fn a_row_added_after_the_first_load_is_recent() {
+        let t0 = Instant::now();
+        let mut m = pods_model();
+        m.apply_rows(vec![pod("web", "Running", "1/1", "0")], t0);
+        assert!(!m.recent("shop/web", t0), "nothing is new before the first load");
+        m.apply_rows(vec![pod("web", "Running", "1/1", "0"), pod("new", "Pending", "0/1", "0")], t0);
+        assert!(m.recent("shop/new", t0));
+        assert!(!m.recent("shop/web", t0));
+    }
+
+    #[test]
+    fn a_relist_marks_nothing() {
+        let t0 = Instant::now();
+        let mut m = pods_model();
+        m.set_rows(vec![pod("web", "Running", "1/1", "0")]);
+        m.set_rows(vec![pod("web", "Error", "0/1", "4"), pod("new", "Pending", "0/1", "0")]);
+        assert!(!m.recent("shop/web", t0));
+        assert!(!m.recent("shop/new", t0));
+    }
+
+    #[test]
+    fn a_kind_without_status_columns_marks_only_new_rows() {
+        let t0 = Instant::now();
+        let mut m = model(vec![row("a", "x", 1)]);
+        m.apply_rows(vec![row("a", "x", 2), row("a", "y", 1)], t0);
+        assert!(!m.recent("a/x", t0));
+        assert!(m.recent("a/y", t0));
     }
 
     #[test]

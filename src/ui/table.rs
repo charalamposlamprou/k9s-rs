@@ -2,6 +2,8 @@
 //! that fit, from cells formatted when the watch delivered them: a frame
 //! costs the same with 50 rows or 5,000, and allocates nothing per row.
 
+use std::time::Instant;
+
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::Modifier;
@@ -26,7 +28,9 @@ const MIN_NAME: u16 = 20;
 type Col<'a> = (&'a str, u16, ColKind, SortKey, Option<usize>, bool);
 
 /// Draws `view` and returns how many rows fit, for paging.
-pub fn draw(buf: &mut Buffer, area: Rect, view: &mut TableView, now: i64) -> usize {
+///
+/// `now` is for ages; `clock` for which rows changed recently.
+pub fn draw(buf: &mut Buffer, area: Rect, view: &mut TableView, now: i64, clock: Instant) -> usize {
     // Rows below the border and the header line.
     let height = area.height.saturating_sub(3) as usize;
     let offset = view.model.scroll(height);
@@ -163,7 +167,8 @@ pub fn draw(buf: &mut Buffer, area: Rect, view: &mut TableView, now: i64) -> usi
         let Some(row) = model.row(pos) else { break };
         let y = body.y + 1 + line as u16;
         let selected = pos == cursor;
-        let mut style = if selected { theme::selected() } else { theme::health(row.health) };
+        // The cursor row keeps its health colour, on a tint.
+        let mut style = if selected { theme::cursor(row.health) } else { theme::health(row.health) };
         if reconnecting {
             // Dimmed, but a selection keeps its colors.
             style =
@@ -171,10 +176,19 @@ pub fn draw(buf: &mut Buffer, area: Rect, view: &mut TableView, now: i64) -> usi
         }
         if selected {
             buf.set_style(Rect::new(inner.x, y, inner.width, 1), style);
+            // The bar takes the left border's place on the cursor row, so
+            // it costs no column; a mark keeps its own gutter next to it.
+            buf.set_string(area.x, y, "▌", theme::cursor_bar());
         }
         if model.is_marked(row) {
-            buf.set_string(inner.x, y, "●", if selected { style } else { theme::marker() });
+            buf.set_string(
+                inner.x,
+                y,
+                "●",
+                if selected { theme::marker().bg(theme::current().cursor_bg) } else { theme::marker() },
+            );
         }
+        let name_style = if model.recent(&row.key, clock) { style.patch(theme::changed()) } else { style };
         let mut x = body.x;
         for (i, (_, w, kind, _, cell, _)) in layout.iter().enumerate() {
             if *w == 0 {
@@ -191,6 +205,7 @@ pub fn draw(buf: &mut Buffer, area: Rect, view: &mut TableView, now: i64) -> usi
                 Some(c) => row.cells.get(*c).map_or("", String::as_str),
             };
             let start = if *kind == ColKind::Number { x + w.saturating_sub(text.chars().count() as u16) } else { x };
+            let style = if cell.is_none() && i == name_col { name_style } else { style };
             buf.set_stringn(start, y, text, (x + w - start) as usize, style);
             x += w + GAP;
         }

@@ -67,7 +67,11 @@ fn five_thousand_pods() {
         _ => unreachable!(),
     };
     time("apply a 5k-row snapshot (UI thread)", Duration::from_millis(30), || {
-        app.update(AppEvent::Rows { view: id, rows: rows.clone() })
+        app.update(AppEvent::Rows { view: id, rows: rows.clone(), relist: true, at: Instant::now() })
+    });
+    // Live changes are diffed against the rows shown, for highlights.
+    time("apply 5k rows of live changes (UI thread)", Duration::from_millis(30), || {
+        app.update(AppEvent::Rows { view: id, rows: rows.clone(), relist: false, at: Instant::now() })
     });
 
     let mut term = Terminal::new(TestBackend::new(200, 60)).unwrap();

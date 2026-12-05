@@ -86,9 +86,10 @@ pub async fn run(
     let mut reconnecting = false;
 
     let project = |obj: &DynamicObject| columns.rows(obj).into_iter().map(Arc::new).collect::<Vec<RowRef>>();
-    let send = |rows: &HashMap<String, Vec<RowRef>>| {
+    // `relist`: a whole (re)list, as opposed to live changes since the last send.
+    let send = |rows: &HashMap<String, Vec<RowRef>>, relist: bool| {
         let snapshot: Vec<RowRef> = rows.values().flatten().cloned().collect();
-        tx.send(AppEvent::Rows { view, rows: snapshot }).is_ok()
+        tx.send(AppEvent::Rows { view, rows: snapshot, relist, at: std::time::Instant::now() }).is_ok()
     };
 
     let health = |health: WatchHealth| tx.send(AppEvent::WatchHealth { view, health }).is_ok();
@@ -116,7 +117,7 @@ pub async fn run(
                         ready = true;
                         deadline = None;
                         // The first screenful shouldn't wait for the debounce.
-                        if !send(&rows) {
+                        if !send(&rows, true) {
                             break;
                         }
                     }
@@ -143,7 +144,7 @@ pub async fn run(
             }
             _ = tokio::time::sleep_until(flush_at), if deadline.is_some() => {
                 deadline = None;
-                if !send(&rows) {
+                if !send(&rows, false) {
                     break;
                 }
             }
@@ -178,6 +179,13 @@ mod tests {
         n
     }
 
+    /// The names in a snapshot, and whether it was a (re)list.
+    fn listed(ev: AppEvent) -> (Vec<String>, bool) {
+        let AppEvent::Rows { relist, .. } = &ev else { panic!("expected rows, got {ev:?}") };
+        let relist = *relist;
+        (names(ev), relist)
+    }
+
     #[tokio::test(start_paused = true)]
     async fn initial_list_is_sent_at_once_then_bursts_are_batched() {
         let (tx, mut rx) = mpsc::unbounded_channel();
@@ -190,14 +198,15 @@ mod tests {
         {
             etx.send(e).unwrap();
         }
-        assert_eq!(names(rx.recv().await.unwrap()), vec!["a", "b"]);
+        assert_eq!(listed(rx.recv().await.unwrap()), (vec!["a".into(), "b".into()], true), "the list is a relist");
 
         // 50 changes in a burst arrive as one snapshot.
         for i in 0..50 {
             etx.send(WatchEvent::Apply(cm(&format!("n{i:02}")))).unwrap();
         }
         etx.send(WatchEvent::Delete(cm("a"))).unwrap();
-        let snap = names(rx.recv().await.unwrap());
+        let (snap, relist) = listed(rx.recv().await.unwrap());
+        assert!(!relist, "live changes are not a relist, so they highlight");
         assert_eq!(snap.len(), 51);
         assert!(!snap.contains(&"a".to_string()));
         tokio::time::sleep(DEBOUNCE * 3).await;
@@ -207,7 +216,7 @@ mod tests {
         for e in [WatchEvent::Init, WatchEvent::InitApply(cm("z")), WatchEvent::InitDone] {
             etx.send(e).unwrap();
         }
-        assert_eq!(names(rx.recv().await.unwrap()), vec!["z"]);
+        assert_eq!(listed(rx.recv().await.unwrap()), (vec!["z".into()], true), "a relist never highlights");
 
         drop(etx);
         task.await.unwrap();

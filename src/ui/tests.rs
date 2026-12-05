@@ -60,7 +60,7 @@ fn pods(app: &mut App, pods: &[(&str, &str, i64)]) {
         Some(View::Table(t)) => t.id,
         _ => panic!(),
     };
-    app.update(AppEvent::Rows { view: id, rows });
+    app.update(AppEvent::Rows { view: id, rows, relist: true, at: std::time::Instant::now() });
 }
 
 fn keys(app: &mut App, s: &str) {
@@ -643,7 +643,7 @@ fn containers_table_hints_offer_events() {
         containers: vec!["app".into()].into(),
         ..Row::default()
     };
-    app.update(AppEvent::Rows { view: id, rows: vec![Arc::new(row)] });
+    app.update(AppEvent::Rows { view: id, rows: vec![Arc::new(row)], relist: true, at: std::time::Instant::now() });
     press(&mut app, KeyCode::Enter);
     let hints = hints_for(&app);
     assert!(hints.iter().any(|h| h.key == "E" && h.what == "events"), "{hints:?}");
@@ -837,9 +837,9 @@ fn the_light_palette_colors_the_screen() {
             .find(|&(x, y)| (0..name.len() as u16).all(|i| buf[(x + i, y)].symbol() == &name[i as usize..=i as usize]))
             .expect(name)
     };
-    // The selected row is on the accent; a failing one is in the error color.
+    // The selected row is on the cursor tint; a failing one is in the error color.
     let (x, y) = find("api-1");
-    assert_eq!((buf[(x, y)].fg, buf[(x, y)].bg), (light.on_accent, light.accent));
+    assert_eq!((buf[(x, y)].fg, buf[(x, y)].bg), (ratatui::style::Color::Reset, light.cursor_bg));
     let (x, y) = find("web-crash");
     assert_eq!(buf[(x, y)].fg, light.error);
     assert_ne!(light.accent, theme::Palette::dark().accent);
@@ -851,11 +851,10 @@ fn the_light_palette_colors_the_screen() {
 fn high_contrast_is_bold_where_it_matters() {
     let hc = theme::Palette::high_contrast();
     theme::with(hc, || {
-        assert!(theme::selected().add_modifier.contains(ratatui::style::Modifier::BOLD));
         assert!(theme::error().add_modifier.contains(ratatui::style::Modifier::BOLD));
         assert_eq!(theme::error().fg, Some(hc.error));
     });
-    assert!(!theme::selected().add_modifier.contains(ratatui::style::Modifier::BOLD));
+    assert!(!theme::error().add_modifier.contains(ratatui::style::Modifier::BOLD));
 }
 
 // ---- M13: the frame -----------------------------------------------------
@@ -980,7 +979,7 @@ fn pod_with_uid(app: &mut App) {
         _ => panic!(),
     };
     let row = Row { key: "uid-1".into(), namespace: "shop".into(), name: "web-1".into(), ..Row::default() };
-    app.update(AppEvent::Rows { view: id, rows: vec![Arc::new(row)] });
+    app.update(AppEvent::Rows { view: id, rows: vec![Arc::new(row)], relist: true, at: std::time::Instant::now() });
 }
 
 fn help_screen(app: &mut App) -> String {
@@ -1126,4 +1125,121 @@ fn two_bracket_presses_between_draws_move_two_sections() {
     pods(&mut app, &[("shop", "web-1", 45)]);
     keys(&mut app, "?]]");
     assert!(render_at(&mut app, 120, 14).lines().nth(1).unwrap().contains("Tables"));
+}
+
+// ---- M13: health under the cursor, recent changes -------------------------
+
+fn buffer_with(palette: theme::Palette, app: &mut App) -> ratatui::buffer::Buffer {
+    theme::with(palette, || {
+        let mut term = Terminal::new(TestBackend::new(100, 10)).unwrap();
+        term.draw(|f| draw(f, app)).unwrap();
+        term.backend().buffer().clone()
+    })
+}
+
+/// Where `text` starts on the screen.
+fn find(buf: &ratatui::buffer::Buffer, text: &str) -> (u16, u16) {
+    (0..buf.area.height)
+        .flat_map(|y| (0..buf.area.width).map(move |x| (x, y)))
+        .find(|&(x, y)| (0..text.len() as u16).all(|i| buf[(x + i, y)].symbol() == &text[i as usize..=i as usize]))
+        .expect(text)
+}
+
+/// `pods`, then a live update in which `name` restarted, as of `at`.
+fn restarted(app: &mut App, name: &str, at: std::time::Instant) {
+    let Some(View::Table(t)) = app.top() else { panic!() };
+    let id = t.id;
+    let restarts = t.model.column("RESTARTS").unwrap();
+    let rows: Vec<_> = (0..t.model.total())
+        .filter_map(|i| t.model.row(i).cloned())
+        .map(|r| {
+            if r.name != name {
+                return r;
+            }
+            let mut r = (*r).clone();
+            let mut cells = r.cells.to_vec();
+            cells[restarts] = "7".into();
+            r.cells = cells.into();
+            Arc::new(r)
+        })
+        .collect();
+    app.update(AppEvent::Rows { view: id, rows, relist: false, at });
+}
+
+#[test]
+fn the_cursor_keeps_a_failing_rows_colour_in_every_palette() {
+    for palette in [theme::Palette::dark(), theme::Palette::light(), theme::Palette::high_contrast()] {
+        let mut app = app("shop", false);
+        pods(&mut app, &[("shop", "api-1", 45), ("shop", "web-crash", 60)]);
+        keys(&mut app, "j");
+        let buf = buffer_with(palette, &mut app);
+        let (x, y) = find(&buf, "web-crash");
+        let cell = &buf[(x, y)];
+        assert_eq!((cell.fg, cell.bg), (palette.error, palette.cursor_bg), "{palette:?}");
+        assert!(cell.modifier.contains(ratatui::style::Modifier::BOLD));
+        // The status cell too, not just the name.
+        let (sx, sy) = find(&buf, "CrashLoopBackOff");
+        assert_eq!((buf[(sx, sy)].fg, buf[(sx, sy)].bg), (palette.error, palette.cursor_bg));
+        // The bar in the gutter, in the accent.
+        assert_eq!(buf[(0, y)].symbol(), "▌");
+        assert_eq!(buf[(0, y)].fg, palette.accent);
+        // Readable: the tint is neither the error colour nor the accent.
+        assert_ne!(palette.cursor_bg, palette.error);
+        assert_ne!(palette.cursor_bg, palette.accent);
+    }
+}
+
+#[test]
+fn a_recent_rows_name_is_in_the_changed_colour_until_it_expires() {
+    let mut app = app("shop", false);
+    three_pods(&mut app);
+    let t0 = std::time::Instant::now();
+    restarted(&mut app, "db-0", t0);
+    let dark = theme::Palette::dark();
+    let buf = buffer_with(dark, &mut app);
+    let (x, y) = find(&buf, "db-0");
+    assert_eq!(buf[(x, y)].fg, dark.changed);
+    assert!(buf[(x, y)].modifier.contains(ratatui::style::Modifier::BOLD));
+    // The rest of the row keeps its health colour (plain, for a running pod).
+    let (rx, _) = find(&buf, "RESTARTS");
+    assert_eq!(buf[(rx + 7, y)].symbol(), "7");
+    assert_eq!(buf[(rx + 7, y)].fg, ratatui::style::Color::Reset);
+    // A name that didn't change is plain.
+    let (x, y) = find(&buf, "web-1");
+    assert_eq!(buf[(x, y)].fg, ratatui::style::Color::Reset);
+    // Three seconds on, the highlight is gone.
+    app.update(AppEvent::Tick(t0 + crate::model::table::HIGHLIGHT_FOR));
+    let buf = buffer_with(dark, &mut app);
+    let (x, y) = find(&buf, "db-0");
+    assert_eq!(buf[(x, y)].fg, ratatui::style::Color::Reset);
+}
+
+#[test]
+fn a_relist_highlights_nothing() {
+    let mut app = app("shop", false);
+    three_pods(&mut app);
+    // As after a reconnect: a whole new list, with a restart in it.
+    pods(&mut app, &[("shop", "web-1", 45), ("shop", "api-7f9c", 3 * 86400), ("shop", "db-0", 5 * 3600 + 120)]);
+    let Some(View::Table(t)) = app.top() else { panic!() };
+    assert!((0..t.model.total()).all(|i| !t.model.recent(&t.model.row(i).unwrap().key, app.clock)));
+}
+
+#[test]
+fn a_marked_row_under_the_cursor_shows_both_marks() {
+    let mut app = app("shop", false);
+    three_pods(&mut app);
+    keys(&mut app, " k");
+    let buf = buffer_with(theme::Palette::dark(), &mut app);
+    let (x, y) = find(&buf, "api-7f9c");
+    assert_eq!(buf[(0, y)].symbol(), "▌", "the bar on the cursor row");
+    assert_eq!(buf[(x - 1, y)].symbol(), "●", "the mark in its gutter");
+}
+
+#[test]
+fn selected_failing_row_and_a_recent_row() {
+    let mut app = app("shop", false);
+    pods(&mut app, &[("shop", "web-crash", 180), ("shop", "api-7f9c", 3 * 86400), ("shop", "db-0", 5 * 3600 + 120)]);
+    keys(&mut app, "jj");
+    restarted(&mut app, "db-0", std::time::Instant::now());
+    insta::assert_snapshot!(render(&mut app));
 }

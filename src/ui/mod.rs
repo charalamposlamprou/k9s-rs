@@ -42,10 +42,10 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     if prompt_h > 0 {
         draw_prompt(frame, prompt, app);
     }
-    let now = app.now;
+    let (now, clock) = (app.now, app.clock);
     match app.top_mut() {
         Some(View::Table(t)) => {
-            let page = table::draw(frame.buffer_mut(), body, t, now);
+            let page = table::draw(frame.buffer_mut(), body, t, now, clock);
             app.page = page;
         }
         Some(View::Text(t)) => text::draw(frame.buffer_mut(), body, t),

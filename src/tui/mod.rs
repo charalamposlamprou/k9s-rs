@@ -313,7 +313,7 @@ fn spawn_ticker(tx: UnboundedSender<AppEvent>) -> JoinHandle<()> {
         interval.tick().await;
         loop {
             interval.tick().await;
-            if tx.send(AppEvent::Tick).is_err() {
+            if tx.send(AppEvent::Tick(std::time::Instant::now())).is_err() {
                 break;
             }
         }

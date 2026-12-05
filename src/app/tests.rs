@@ -198,8 +198,8 @@ fn discovered_crds_become_commands() {
 fn rows_go_to_their_view_and_keys_move_the_cursor() {
     let mut app = app();
     let id = top_table(&app).id;
-    app.update(AppEvent::Rows { view: id, rows: rows(&["a", "b", "c"]) });
-    app.update(AppEvent::Rows { view: id + 100, rows: rows(&["x"]) });
+    app.update(AppEvent::Rows { view: id, rows: rows(&["a", "b", "c"]), relist: true, at: Instant::now() });
+    app.update(AppEvent::Rows { view: id + 100, rows: rows(&["x"]), relist: true, at: Instant::now() });
     assert_eq!(top_table(&app).model.len(), 3);
     type_str(&mut app, "jj");
     assert_eq!(top_table(&app).model.selected().unwrap().name, "c");
@@ -212,10 +212,39 @@ fn rows_go_to_their_view_and_keys_move_the_cursor() {
 }
 
 #[test]
+fn live_changes_highlight_until_a_tick_expires_them_relists_never_do() {
+    let mut app = app();
+    let id = top_table(&app).id;
+    let status = top_table(&app).model.column("STATUS").expect("pods have STATUS");
+    let pod = |name: &str, s: &str| {
+        row_with(name, "default", |r| {
+            let mut cells = vec![String::new(); status + 1];
+            cells[status] = s.into();
+            r.cells = cells.into();
+        })
+    };
+    let t0 = Instant::now();
+    let rows = |app: &mut App, rows: Vec<RowRef>, relist: bool, at: Instant| {
+        app.update(AppEvent::Rows { view: id, rows, relist, at })
+    };
+    rows(&mut app, vec![pod("web", "Running"), pod("db", "Running")], true, t0);
+    rows(&mut app, vec![pod("web", "Error"), pod("db", "Running")], true, t0);
+    assert!(!top_table(&app).model.recent("default/web", t0), "a relist marks nothing");
+    rows(&mut app, vec![pod("web", "Running"), pod("db", "Running")], false, t0);
+    assert!(top_table(&app).model.recent("default/web", t0));
+    assert!(!top_table(&app).model.recent("default/db", t0));
+    assert!(app.clock >= t0, "the clock follows the events");
+    app.update(AppEvent::Tick(t0 + Duration::from_secs(2)));
+    assert!(top_table(&app).model.recent("default/web", app.clock));
+    app.update(AppEvent::Tick(t0 + crate::model::table::HIGHLIGHT_FOR));
+    assert!(!top_table(&app).model.recent("default/web", app.clock), "expired after 3 s");
+}
+
+#[test]
 fn reconnecting_keeps_rows_and_sets_health() {
     let mut app = app();
     let id = top_table(&app).id;
-    app.update(AppEvent::Rows { view: id, rows: rows(&["a"]) });
+    app.update(AppEvent::Rows { view: id, rows: rows(&["a"]), relist: true, at: Instant::now() });
     let health = WatchHealth::Reconnecting { since: 100, error: "forbidden".into(), unreachable: false };
     app.update(AppEvent::WatchHealth { view: id, health: health.clone() });
     assert_eq!(top_table(&app).health, health);
@@ -232,7 +261,7 @@ fn row_with(name: &str, ns: &str, f: impl FnOnce(&mut Row)) -> RowRef {
 
 fn set_rows(app: &mut App, rows: Vec<RowRef>) {
     let id = top_table(app).id;
-    app.update(AppEvent::Rows { view: id, rows });
+    app.update(AppEvent::Rows { view: id, rows, relist: true, at: Instant::now() });
 }
 
 fn top(app: &App) -> &View {
@@ -927,7 +956,7 @@ fn view_ids_stay_unique_across_a_context_switch() {
     assert!(new > old, "{new} vs {old}");
     // A stale event for the old view reaches nothing.
     let stale = vec![std::sync::Arc::new(crate::model::row::Row { name: "ghost".into(), ..Default::default() })];
-    app.update(AppEvent::Rows { view: old, rows: stale });
+    app.update(AppEvent::Rows { view: old, rows: stale, relist: true, at: Instant::now() });
     assert_eq!(top_table(&app).model.len(), 0);
 }
 
@@ -935,7 +964,7 @@ fn view_ids_stay_unique_across_a_context_switch() {
 fn the_picker_refuses_resource_commands_but_not_ctx_or_quit() {
     let mut app = App::picker(FakeCluster::new().contexts_list(), false, None);
     app.start();
-    assert!(app.update(AppEvent::Tick).is_empty());
+    assert!(app.update(AppEvent::Tick(Instant::now())).is_empty());
     type_str(&mut app, ":pods\n");
     assert_eq!(app.views.len(), 1);
     let flash = app.flash.as_ref().unwrap();
@@ -1514,7 +1543,7 @@ fn history_toggle_does_nothing_without_a_previous_view() {
     let mut a = three_commands();
     a.history_prev = None;
     // `run` bypasses `update`: let the namespace save it owes go out first.
-    a.update(AppEvent::Tick);
+    a.update(AppEvent::Tick(Instant::now()));
     assert!(a.update(key(KeyCode::Char('-'))).is_empty());
     assert_eq!(top_table(&a).title(), "configmaps(shop)");
 }
@@ -1633,7 +1662,7 @@ fn owned_pod(owner: Option<(&str, &str, &str)>) -> RowRef {
 fn app_with_row(row: RowRef) -> App {
     let mut app = app();
     let id = top_table(&app).id;
-    app.update(AppEvent::Rows { view: id, rows: vec![row] });
+    app.update(AppEvent::Rows { view: id, rows: vec![row], relist: true, at: Instant::now() });
     app
 }
 
@@ -1675,7 +1704,7 @@ fn j_on_a_container_row_asks_for_the_pod() {
     let effects = type_str(&mut app, "\n");
     assert!(matches!(effects[0], Effect::Watch { .. }));
     let id = top_table(&app).id;
-    app.update(AppEvent::Rows { view: id, rows: rows(&["app"]) });
+    app.update(AppEvent::Rows { view: id, rows: rows(&["app"]), relist: true, at: Instant::now() });
     let effects = type_str(&mut app, "J");
     assert!(effects.is_empty());
     assert_eq!(app.flash.as_ref().unwrap().text, "select the pod to jump to its owner");
@@ -2591,7 +2620,7 @@ fn a_namespace_change_is_saved() {
         App::connected(FakeCluster::info(), Settings::default(), remembered(&["shop"], None), StartView::default());
     app.start();
     // Nothing changed yet.
-    assert!(saves(&app.update(AppEvent::Tick)).is_empty());
+    assert!(saves(&app.update(AppEvent::Tick(Instant::now()))).is_empty());
     let effects = type_str(&mut app, ":pods infra\n");
     assert_eq!(
         saves(&effects),

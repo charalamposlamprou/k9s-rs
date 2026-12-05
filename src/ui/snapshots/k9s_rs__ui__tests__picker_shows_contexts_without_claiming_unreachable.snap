@@ -5,7 +5,7 @@ expression: render(&mut app)
 " k9s-rs  ctx — │ k8s — │ ns default                                                          vX.Y.Z "
 "╭ contexts[2] ─────────────────────────────────────────────────────────────────────────────────────╮"
 "│NAME↑         CURRENT    CLUSTER       USER        NAMESPACE    SERVER                            │"
-"│kind-dev                 kind-dev      kind-dev    default      https://127.0.0.1:6443/           │"
+"▌kind-dev                 kind-dev      kind-dev    default      https://127.0.0.1:6443/           │"
 "│kind-other               kind-other    kind-dev    default      https://127.0.0.1:6443/           │"
 "│                                                                                                  │"
 "╰──────────────────────────────────────────────────────────────────────────────────────────────────╯"
