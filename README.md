@@ -137,11 +137,11 @@ terminal, optional columns (IP, NODE…) give way first, then the rest scroll
 sideways; either way the title shows `›` and `→` reaches them. A column cut
 to the space left ends in `…`.
 
-`:nodes` adds a PODS column: how many pods that haven't finished (neither
-Succeeded nor Failed) each node runs, counted from a pod watch that runs only
-while the nodes table is open (or a view opened from it). It shows `…` until the
-pods are listed, and `?` if you may not list pods (the nodes still show).
-`enter` on a node lists every pod on it, finished ones too, across namespaces.
+`:nodes` adds a PODS column: how many pods are scheduled on each node,
+finished ones included, counted from a pod watch that runs only while the nodes
+table is open (or a view opened from it). It shows `…` until the pods are
+listed, and `?` if you may not list pods (the nodes still show). `enter` on a
+node lists those same pods, across namespaces, so its count matches PODS.
 
 When the API server stops answering, the table keeps its last rows, dimmed,
 and the title shows `⟳ reconnecting <age>`; the header says `unreachable` once

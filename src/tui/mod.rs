@@ -1615,7 +1615,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_nodes_watch_counts_the_running_pods_on_each_node() {
+    async fn a_nodes_watch_counts_every_pod_on_each_node() {
         let cluster = FakeCluster::new();
         for (name, node, phase) in
             [("a", "n1", "Running"), ("b", "n1", "Pending"), ("done", "n1", "Succeeded"), ("c", "n2", "Running")]
@@ -1627,15 +1627,15 @@ mod tests {
         exec.run(watch_nodes());
         let counted =
             |pairs: &[(&str, usize)]| PodCounts::Counted(pairs.iter().map(|(n, c)| (n.to_string(), *c)).collect());
-        assert_eq!(next_counts(&mut rx).await, counted(&[("n1", 2), ("n2", 1)]));
+        // Finished pods count too, as on `enter`.
+        assert_eq!(next_counts(&mut rx).await, counted(&[("n1", 3), ("n2", 1)]));
 
-        // A pod added, one finishing, one deleted.
+        // A pod added, one finishing (still on its node), one deleted.
         cluster.push("pods", WatchEvent::Apply(pod_on("d", "n2", "Running")));
-        assert_eq!(next_counts(&mut rx).await, counted(&[("n1", 2), ("n2", 2)]));
+        assert_eq!(next_counts(&mut rx).await, counted(&[("n1", 3), ("n2", 2)]));
         cluster.push("pods", WatchEvent::Apply(pod_on("b", "n1", "Failed")));
-        assert_eq!(next_counts(&mut rx).await, counted(&[("n1", 1), ("n2", 2)]));
         cluster.push("pods", WatchEvent::Delete(pod_on("c", "n2", "Running")));
-        assert_eq!(next_counts(&mut rx).await, counted(&[("n1", 1), ("n2", 1)]));
+        assert_eq!(next_counts(&mut rx).await, counted(&[("n1", 3), ("n2", 1)]));
 
         // Refused: the counts say so.
         cluster.push("pods", WatchEvent::Forbidden("pods is forbidden".into()));

@@ -173,7 +173,7 @@ pub async fn run(
     }
 }
 
-/// How many pods that haven't finished each node runs, for `:nodes`' PODS.
+/// How many pods are scheduled on each node, for `:nodes`' PODS.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PodCounts {
     /// Until the pod list is in.
@@ -184,13 +184,9 @@ pub enum PodCounts {
     Forbidden,
 }
 
-/// Where a pod counts: its node, unless it isn't scheduled or has finished
-/// (Succeeded or Failed).
+/// Where a pod counts: the node it is scheduled on, finished or not, as
+/// `enter` on the node lists it.
 fn counted_on(obj: &DynamicObject) -> Option<String> {
-    let phase = obj.data.pointer("/status/phase").and_then(|p| p.as_str());
-    if matches!(phase, Some("Succeeded" | "Failed")) {
-        return None;
-    }
     obj.data.pointer("/spec/nodeName").and_then(|n| n.as_str()).filter(|n| !n.is_empty()).map(str::to_owned)
 }
 
