@@ -3442,3 +3442,37 @@ fn bang_shows_warnings_and_errors_and_combines_with_the_filter() {
     let l = top_logs(&app);
     assert_eq!(l.lines.iter().filter(|x| l.visible(x)).count(), 3, "off again: db lines");
 }
+
+#[test]
+fn bang_while_paused_keeps_the_first_line_shown() {
+    let mut app = app();
+    let view = open_test_logs(&mut app, false);
+    let lines = (0..100).map(|i| if i % 3 == 0 { format!("error {i}") } else { format!("info {i}") }).collect();
+    app.update(AppEvent::LogLines { view, lines });
+    type_str(&mut app, "g");
+    for _ in 0..31 {
+        type_str(&mut app, "j");
+    }
+    let first = |app: &App| {
+        let l = top_logs(app);
+        l.lines.iter().filter(|x| l.visible(x)).nth(l.top).cloned().unwrap()
+    };
+    assert_eq!(first(&app), "info 31");
+    type_str(&mut app, "!");
+    assert!(!top_logs(&app).follow);
+    assert_eq!(first(&app), "error 33", "the next line that still shows");
+    type_str(&mut app, "kk");
+    assert_eq!(first(&app), "error 27");
+    type_str(&mut app, "!");
+    assert_eq!(first(&app), "error 27", "the same line, unfiltered");
+}
+
+#[test]
+fn zero_on_the_tail_does_nothing() {
+    let mut app = app();
+    let view = open_test_logs(&mut app, false);
+    app.update(AppEvent::LogLines { view, lines: vec!["kept".into()] });
+    assert!(type_str(&mut app, "0").is_empty());
+    assert_eq!(top_logs(&app).lines.len(), 1);
+    assert_eq!(top_logs(&app).id, view);
+}

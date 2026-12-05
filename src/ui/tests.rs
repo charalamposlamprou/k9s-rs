@@ -437,6 +437,52 @@ fn logs_with_the_warn_filter() {
 }
 
 #[test]
+fn a_narrow_log_title_keeps_pause_window_and_warn() {
+    let mut app = app("shop", false);
+    open_logs_with(&mut app, 0);
+    let effects = press(&mut app, KeyCode::Char('2'));
+    let Some(crate::app::Effect::Logs { view, .. }) =
+        effects.iter().find(|e| matches!(e, crate::app::Effect::Logs { .. })).cloned()
+    else {
+        panic!("{effects:?}")
+    };
+    if let Some(crate::app::View::Logs(l)) = app.views.last_mut() {
+        l.target.pod = "my-deploy-5d8f7c9b6-abcde".into();
+        l.target.container = Some("application".into());
+    }
+    let lines = (0..30).map(|i| format!("2026-01-01T00:01:{i:02}.000000000Z ERROR {i}")).collect();
+    app.update(AppEvent::LogLines { view, lines });
+    keys(&mut app, "!");
+    render_at(&mut app, 80, 24);
+    keys(&mut app, "k");
+    let lines = (30..42).map(|i| format!("2026-01-01T00:01:{i:02}.000000000Z ERROR {i}")).collect();
+    app.update(AppEvent::LogLines { view, lines });
+    let screen = render_at(&mut app, 80, 24);
+    let title = screen.lines().find(|l| l.contains("logs shop/")).unwrap();
+    for part in ["paused · G to follow", "+12 new", "last 5m", "warn+"] {
+        assert!(title.contains(part), "{part} in {title}");
+    }
+}
+
+#[test]
+fn a_paused_wrapped_log_does_not_move() {
+    let mut app = app("shop", false);
+    let view = open_logs_with(&mut app, 0);
+    let long = |i: usize| format!("2026-01-01T00:00:{:02}.000000000Z line {i} {}", i % 60, "x".repeat(150));
+    app.update(AppEvent::LogLines { view, lines: (0..20).map(long).collect() });
+    keys(&mut app, "w");
+    let following = render_at(&mut app, 100, 14);
+    keys(&mut app, "k");
+    let paused = render_at(&mut app, 100, 14);
+    app.update(AppEvent::LogLines { view, lines: (20..25).map(long).collect() });
+    let later = render_at(&mut app, 100, 14);
+    let body = |s: &str| s.lines().filter(|l| l.contains('x')).map(str::to_owned).collect::<Vec<_>>();
+    assert_eq!(body(&following), body(&paused), "pausing doesn't move a wrapped view");
+    assert_eq!(body(&paused), body(&later), "new lines don't move it either");
+    assert!(later.contains("+5 new"), "{later}");
+}
+
+#[test]
 fn confirm_dialog_starts_on_cancel() {
     let mut app = app("shop", false);
     keys(&mut app, ":secret\n");

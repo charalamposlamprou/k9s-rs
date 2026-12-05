@@ -1654,13 +1654,17 @@ impl App {
             Action::Timestamps => l.timestamps = !l.timestamps,
             Action::Wrap => l.wrap = !l.wrap,
             // A paused view stays paused: `+N new` recounts with it.
-            Action::Severity => l.severe = !l.severe,
+            Action::Severity => l.toggle_severe(),
             Action::Since(n) => {
                 if l.previous {
                     self.flash_warn("time windows don't apply to previous logs".to_owned());
                     return Vec::new();
                 }
                 let window = n.checked_sub(1).and_then(|i| LOG_WINDOWS.get(i as usize)).copied();
+                // Already on the tail: keep the scrollback.
+                if window.is_none() && l.window.is_none() {
+                    return Vec::new();
+                }
                 let old = l.id;
                 let target = l.target.clone();
                 let id = self.next_id();

@@ -257,8 +257,25 @@ impl LogView {
         self.lines.extend(lines);
         let excess = self.lines.len().saturating_sub(LOG_LINES);
         if excess > 0 {
+            // `top` counts shown lines, so only the shown ones moving out
+            // move it.
+            let shown = self.lines.iter().take(excess).filter(|l| self.visible(l)).count();
             self.lines.drain(..excess);
-            self.top = self.top.saturating_sub(excess);
+            self.top = self.top.saturating_sub(shown);
+        }
+    }
+
+    /// Turns `!` on or off. A paused view keeps the line at its top (or,
+    /// if that one is now hidden, the next one shown).
+    pub fn toggle_severe(&mut self) {
+        let anchor = if self.follow {
+            None
+        } else {
+            self.lines.iter().enumerate().filter(|(_, l)| self.visible(l)).nth(self.top).map(|(i, _)| i)
+        };
+        self.severe = !self.severe;
+        if let Some(raw) = anchor {
+            self.top = self.lines.iter().take(raw).filter(|l| self.visible(l)).count();
         }
     }
 
@@ -589,5 +606,31 @@ mod tests {
         assert!(LogView::is_mark(&LogView::window_mark(300)));
         assert_eq!(LogView::mark_text(&LogView::window_mark(300)), Some("last 5m"));
         assert_eq!(LogView::mark_text(LogView::MARK), Some("reconnected"));
+    }
+
+    #[test]
+    fn new_lines_survive_the_cap() {
+        let mut l = LogView::new(1, LogTarget { namespace: "shop".into(), pod: "p".into(), container: None }, false);
+        l.push((0..LOG_LINES).map(|i| format!("l{i}")).collect());
+        l.top = 500;
+        l.pause();
+        l.push((0..7).map(|i| format!("new{i}")).collect());
+        assert_eq!(l.lines.len(), LOG_LINES);
+        assert_eq!(l.new_lines(), 7);
+        assert_eq!(l.top, 493, "the same line stays first");
+    }
+
+    #[test]
+    fn the_cap_moves_top_by_the_lines_the_filter_showed() {
+        let mut l = LogView::new(1, LogTarget { namespace: "shop".into(), pod: "p".into(), container: None }, false);
+        l.filter = Filter::new("keep");
+        l.push((0..LOG_LINES).map(|i| if i % 2 == 0 { format!("keep {i}") } else { format!("drop {i}") }).collect());
+        l.top = 100;
+        l.pause();
+        let first = |l: &LogView| l.lines.iter().filter(|x| l.visible(x)).nth(l.top).cloned();
+        assert_eq!(first(&l).as_deref(), Some("keep 200"));
+        l.push((0..10).map(|i| format!("drop new {i}")).collect());
+        assert_eq!(first(&l).as_deref(), Some("keep 200"), "top {}", l.top);
+        assert_eq!(l.new_lines(), 0);
     }
 }

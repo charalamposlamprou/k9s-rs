@@ -3,7 +3,7 @@ source: src/ui/tests.rs
 expression: screen
 ---
 " k9s-rs  ctx kind-dev │ cluster kind-dev │ user kind-dev │ k8s … │ ns shop                   vX.Y.Z "
-"╭ logs shop/web-1 follow timestamps wrap last 5m ──────────────────────────────────────────────────╮"
+"╭ logs shop/web-1 last 5m follow timestamps wrap ──────────────────────────────────────────────────╮"
 "│— last 5m —                                                                                       │"
 "│recent 0                                                                                          │"
 "│recent 1                                                                                          │"
