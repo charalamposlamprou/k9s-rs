@@ -964,12 +964,20 @@ fn progress_shows_until_its_action_finishes_even_on_error() {
     app.update(AppEvent::Progress { id: 7, text: "deleting 3/5 pods".into() });
     app.update(AppEvent::Tick(t0 + Duration::from_secs(3)));
     assert_eq!(app.progress_line().as_deref(), Some("⠸ deleting 3/5 pods · 3s"));
-    app.update(AppEvent::Finished { id: 7, result: Err("deleted 4 of 5 pods: p3: timed out".into()) });
+    app.update(AppEvent::Finished {
+        context: "kind-dev".into(),
+        id: 7,
+        result: Err("deleted 4 of 5 pods: p3: timed out".into()),
+    });
     assert_eq!(app.progress_line(), None);
     assert!(app.flash.as_ref().is_some_and(|f| f.is_error() && f.text.starts_with("deleted 4 of 5")));
     app.update(AppEvent::Progress { id: 8, text: "restarting deployment default/web…".into() });
     app.take_dirty();
-    app.update(AppEvent::Finished { id: 8, result: Ok("restarting deployment default/web".into()) });
+    app.update(AppEvent::Finished {
+        context: "kind-dev".into(),
+        id: 8,
+        result: Ok("restarting deployment default/web".into()),
+    });
     assert!(app.take_dirty());
     assert!(app.in_flight.is_empty());
     assert_eq!(
@@ -1000,7 +1008,7 @@ fn several_actions_show_the_newest_and_how_many_more() {
     // An update to the older one doesn't make it the newest.
     app.update(AppEvent::Progress { id: 1, text: "draining n1 · evicted 1/4".into() });
     assert_eq!(app.progress_line().as_deref(), Some("⠋ deleting 0/2 pods · 0s · +1 more"));
-    app.update(AppEvent::Finished { id: 2, result: Ok("deleted 2 pods".into()) });
+    app.update(AppEvent::Finished { context: "kind-dev".into(), id: 2, result: Ok("deleted 2 pods".into()) });
     assert_eq!(app.progress_line().as_deref(), Some("⠴ draining n1 · evicted 1/4 · 5s"));
 }
 
@@ -1026,6 +1034,36 @@ fn the_spinner_turns_with_the_actions_own_age_not_the_ticks() {
     app.update(AppEvent::Tick(t0));
     app.update(AppEvent::Tick(t0 + Duration::from_secs(2)));
     assert_eq!(app.progress_line().as_deref(), Some("⠹ x · 2s"));
+}
+
+#[test]
+fn a_result_from_another_context_is_flashed_with_its_name() {
+    let mut app = app();
+    app.update(AppEvent::Finished {
+        id: 3,
+        context: "staging".into(),
+        result: Ok("restarting deployment shop/web".into()),
+    });
+    let f = app.flash.as_ref().unwrap();
+    assert_eq!(
+        (f.level, f.origin.as_deref(), f.text.as_str()),
+        (FlashLevel::Info, Some("staging"), "restarting deployment shop/web")
+    );
+    app.update(AppEvent::Finished { id: 4, context: "staging".into(), result: Err("p3: timed out".into()) });
+    let f = app.flash.as_ref().unwrap();
+    assert_eq!((f.level, f.origin.as_deref()), (FlashLevel::Error, Some("staging")));
+    // This context's own results carry no name.
+    app.update(AppEvent::Finished { id: 5, context: "kind-dev".into(), result: Ok("scaled".into()) });
+    assert_eq!(app.flash.as_ref().unwrap().origin, None);
+}
+
+#[test]
+fn progress_parts_keep_the_time_and_count_apart_from_the_text() {
+    let mut app = app();
+    app.update(AppEvent::Progress { id: 1, text: "a".into() });
+    app.update(AppEvent::Progress { id: 2, text: "draining n1".into() });
+    let p = app.progress().unwrap();
+    assert_eq!((p.frame, p.text, p.tail.as_str()), ('⠋', "draining n1", " · 0s · +1 more"));
 }
 
 #[test]

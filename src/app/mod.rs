@@ -163,8 +163,11 @@ pub enum AppEvent {
         text: String,
     },
     /// A long action ended: as [`AppEvent::Done`], and its progress goes.
+    /// `context` is where it ran: a result from a context since left is
+    /// flashed with that context's name, so it isn't taken for this one's.
     Finished {
         id: u64,
+        context: String,
         result: Result<String, String>,
     },
     /// Back from a shell or the editor.
@@ -349,6 +352,8 @@ impl FlashLevel {
 pub struct Flash {
     pub text: String,
     pub level: FlashLevel,
+    /// The context it came from, when that isn't the current one.
+    pub origin: Option<String>,
     until: Instant,
 }
 
@@ -367,6 +372,15 @@ pub struct InFlight {
     /// When it started, by the event clock; `None` if it started before
     /// the clock's first reading, which then stands in.
     pub started: Option<Instant>,
+}
+
+/// The progress line: spinner frame, the newest action's text, and
+/// " · 14s · +1 more".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProgressLine<'a> {
+    pub frame: char,
+    pub text: &'a str,
+    pub tail: String,
 }
 
 /// The id of the app's own wait for discovery; the runtime numbers its
@@ -937,12 +951,17 @@ impl App {
                 }
             }
             AppEvent::Progress { id, text } => self.start_action(id, text),
-            AppEvent::Finished { id, result } => {
+            AppEvent::Finished { id, context, result } => {
                 self.finish_action(id);
                 match result {
                     Ok(msg) if !msg.is_empty() => self.flash_info(msg),
                     Ok(_) => {}
                     Err(e) => self.flash_error(e),
+                }
+                if context != self.info.context
+                    && let Some(f) = &mut self.flash
+                {
+                    f.origin = Some(context);
                 }
             }
             AppEvent::Done(res) | AppEvent::Resumed(res) => match res {
@@ -964,7 +983,7 @@ impl App {
     }
 
     fn flash_at(&mut self, level: FlashLevel, text: impl Into<String>) {
-        self.flash = Some(Flash { text: text.into(), level, until: Instant::now() + FLASH_FOR });
+        self.flash = Some(Flash { text: text.into(), level, origin: None, until: Instant::now() + FLASH_FOR });
         self.dirty = true;
     }
 
@@ -1022,17 +1041,24 @@ impl App {
     /// how many more run; `None` while nothing does. The spinner turns
     /// with the action's own age, so only the clock moves it.
     pub fn progress_line(&self) -> Option<String> {
+        let p = self.progress()?;
+        Some(format!("{} {}{}", p.frame, p.text, p.tail))
+    }
+
+    /// The progress line in parts, so a narrow screen can cut the text
+    /// and keep the time and count.
+    pub fn progress(&self) -> Option<ProgressLine<'_>> {
         let newest = self.in_flight.last()?;
         let elapsed = match (self.clock, newest.started) {
             (Some(now), Some(started)) => now.saturating_duration_since(started),
             _ => Duration::ZERO,
         };
         let frame = SPINNER[(elapsed.as_secs() % SPINNER.len() as u64) as usize];
-        let mut line = format!("{frame} {} · {}", newest.text, elapsed_text(elapsed));
+        let mut tail = format!(" · {}", elapsed_text(elapsed));
         if self.in_flight.len() > 1 {
-            line.push_str(&format!(" · +{} more", self.in_flight.len() - 1));
+            tail.push_str(&format!(" · +{} more", self.in_flight.len() - 1));
         }
-        Some(line)
+        Some(ProgressLine { frame, text: &newest.text, tail })
     }
 
     fn table_by_id(&mut self, id: ViewId) -> Option<&mut TableView> {

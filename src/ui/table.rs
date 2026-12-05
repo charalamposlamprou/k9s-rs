@@ -158,7 +158,7 @@ pub fn draw(buf: &mut Buffer, area: Rect, view: &mut TableView, now: i64, clock:
             let refused = format!("no access: list {}", where_(view, "all namespaces"));
             buf.set_stringn(body.x, body.y + 1, refused, body.width as usize, theme::error());
         }
-        if body.height > 2 {
+        if body.height > 2 && !message.trim().is_empty() {
             let dim = theme::label().add_modifier(Modifier::DIM);
             buf.set_stringn(body.x, body.y + 2, message, body.width as usize, dim);
         }
@@ -183,7 +183,11 @@ pub fn draw(buf: &mut Buffer, area: Rect, view: &mut TableView, now: i64, clock:
         let what = match (model.filter().is_some() || view.label_filter.is_some(), model.faults_only()) {
             (true, _) => "nothing matches the filter".to_owned(),
             (false, true) => "no faults".to_owned(),
-            (false, false) => format!("no {}", where_(view, "any namespace")),
+            // A drill-down lists what belongs to its parent, not the namespace.
+            (false, false) => match &view.parent {
+                Some(p) => format!("no {} for {p}", plural(view)),
+                None => format!("no {}", where_(view, "any namespace")),
+            },
         };
         buf.set_stringn(body.x, body.y + 1, what, body.width as usize, theme::label());
     }

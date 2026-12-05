@@ -841,7 +841,8 @@ impl Executor {
         F: std::future::Future<Output = Result<String, String>> + Send + 'static,
     {
         let id = self.action_id();
-        tokio::spawn(report(id, self.tx.clone(), status, work));
+        let context = self.cluster.info().context.clone();
+        tokio::spawn(report(id, context, self.tx.clone(), status, work));
     }
 
     fn track(&mut self, view: ViewId, handle: JoinHandle<()>) {
@@ -883,12 +884,40 @@ impl Status {
     }
 }
 
+/// Says an action stopped if it ends without saying how (a panic, an
+/// abort), so its progress line can't spin forever.
+struct Unfinished {
+    id: u64,
+    context: String,
+    tx: UnboundedSender<AppEvent>,
+    armed: bool,
+}
+
+impl Unfinished {
+    fn finish(mut self, result: Result<String, String>) {
+        self.armed = false;
+        let context = std::mem::take(&mut self.context);
+        let _ = self.tx.send(AppEvent::Finished { id: self.id, context, result });
+    }
+}
+
+impl Drop for Unfinished {
+    fn drop(&mut self) {
+        if self.armed {
+            let (id, context) = (self.id, std::mem::take(&mut self.context));
+            let _ = self.tx.send(AppEvent::Finished { id, context, result: Err("action stopped".into()) });
+        }
+    }
+}
+
 /// Runs `work`, telling the app what `status` says when it starts and
-/// whenever it changes (throttled), then how it ended, all under `id`.
-async fn report<F>(id: u64, tx: UnboundedSender<AppEvent>, status: Status, work: F)
+/// whenever it changes (throttled), then how it ended, all under `id`;
+/// `context` is where it runs.
+async fn report<F>(id: u64, context: String, tx: UnboundedSender<AppEvent>, status: Status, work: F)
 where
     F: std::future::Future<Output = Result<String, String>>,
 {
+    let guard = Unfinished { id, context, tx: tx.clone(), armed: true };
     let mut last = status.get();
     let _ = tx.send(AppEvent::Progress { id, text: last.clone() });
     let mut every = tokio::time::interval(PROGRESS_EVERY);
@@ -911,7 +940,7 @@ where
         Ok(s) => tracing::info!("{s}"),
         Err(e) => tracing::warn!("{e}"),
     }
-    let _ = tx.send(AppEvent::Finished { id, result });
+    guard.finish(result);
 }
 
 /// Creates a Job from the cronjob, as a manual run.
@@ -1500,7 +1529,7 @@ mod tests {
                     assert_eq!(*seen.get_or_insert(id), id, "one id per action");
                     texts.push(text);
                 }
-                Some(AppEvent::Finished { id, result }) => {
+                Some(AppEvent::Finished { id, result, .. }) => {
                     assert_eq!(*seen.get_or_insert(id), id, "finished under the progress id");
                     return (id, texts, result);
                 }
@@ -1587,11 +1616,68 @@ mod tests {
         exec.handle(&mut app, AppEvent::Progress { id: old, text: "draining n1 · evicted 1/2".into() });
         assert!(app.in_flight.is_empty());
         // Its end is still told.
-        exec.handle(&mut app, AppEvent::Finished { id: old, result: Ok("drained n1: evicted 2".into()) });
+        let context = "kind-dev".to_owned();
+        exec.handle(&mut app, AppEvent::Finished { id: old, context, result: Ok("drained n1: evicted 2".into()) });
         assert_eq!(app.flash.as_ref().map(|f| f.text.as_str()), Some("drained n1: evicted 2"));
         let new = exec.action_id();
         exec.handle(&mut app, AppEvent::Progress { id: new, text: "restarting deployment shop/web…".into() });
         assert_eq!(app.in_flight.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_restart_that_ends_after_a_switch_is_flashed_with_its_context() {
+        let mut staging = FakeCluster::new();
+        staging.info.context = "staging".into();
+        let (mut exec, mut rx) = executor(Arc::new(staging));
+        exec.connector = Arc::new(|context| {
+            Box::pin(async move {
+                let mut cluster = FakeCluster::new();
+                cluster.info.context = context;
+                Ok((Arc::new(cluster) as Arc<dyn Cluster>, Settings::default()))
+            })
+        });
+        let mut info = FakeCluster::info();
+        info.context = "staging".into();
+        let start = crate::app::StartView::default();
+        let mut app = App::connected(info, Settings::default(), Remembered::default(), start);
+        exec.run(Effect::Restart(Box::new(object("deploy", "web"))));
+        exec.run(Effect::SwitchContext("prod".into()));
+        // Hold the restart's result back until prod is adopted.
+        let mut held = Vec::new();
+        while app.info.context != "prod" {
+            match rx.recv().await.unwrap() {
+                e @ AppEvent::Connected(_) => exec.handle(&mut app, e),
+                e => held.push(e),
+            }
+        }
+        for e in held {
+            exec.handle(&mut app, e);
+        }
+        while app.flash.as_ref().is_none_or(|f| f.origin.is_none()) {
+            let e = rx.recv().await.unwrap();
+            exec.handle(&mut app, e);
+        }
+        let f = app.flash.as_ref().unwrap();
+        assert_eq!(
+            (f.level, f.origin.as_deref(), f.text.as_str()),
+            (crate::app::FlashLevel::Info, Some("staging"), "restarting deployment shop/web")
+        );
+        assert!(app.in_flight.is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_action_that_panics_still_finishes() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let work = async { panic!("boom") };
+        let handle = tokio::spawn(report(9, "staging".into(), tx, Status::new("restarting x…".into()), work));
+        assert!(handle.await.is_err());
+        assert!(matches!(rx.recv().await, Some(AppEvent::Progress { id: 9, .. })));
+        match rx.recv().await {
+            Some(AppEvent::Finished { id: 9, context, result: Err(e) }) => {
+                assert_eq!((context.as_str(), e.as_str()), ("staging", "action stopped"));
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]

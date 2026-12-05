@@ -509,8 +509,12 @@ fn progress_line_sits_above_the_flash_and_counts_the_rest() {
     assert!(lines[n - 2].contains("✓ copied web-1"), "{out}");
     insta::assert_snapshot!(out);
     // Done: the line goes, and the table gets its row back.
-    app.update(AppEvent::Finished { id: 1, result: Ok("deleted 5 pods".into()) });
-    app.update(AppEvent::Finished { id: 2, result: Err("drained node-a: evicted 9; 2 failed".into()) });
+    app.update(AppEvent::Finished { context: "kind-dev".into(), id: 1, result: Ok("deleted 5 pods".into()) });
+    app.update(AppEvent::Finished {
+        context: "kind-dev".into(),
+        id: 2,
+        result: Err("drained node-a: evicted 9; 2 failed".into()),
+    });
     let out = render(&mut app);
     assert!(!out.contains('⠼') && !out.contains("draining node-a ·"), "{out}");
 }
@@ -574,6 +578,68 @@ fn a_forbidden_list_says_no_access_without_reconnecting_or_unreachable() {
     app.update(AppEvent::WatchHealth { view: top_id(&app), health: WatchHealth::Forbidden { message: "no".into() } });
     let out = render(&mut app);
     assert!(out.contains("no access: list nodes") && !out.contains("nodes in"), "{out}");
+}
+
+#[test]
+fn a_long_progress_line_keeps_its_time_and_count_at_80_columns() {
+    let mut app = app("shop", false);
+    let node = "ip-10-0-123-45.eu-west-1.compute.internal"; // 40+ characters
+    assert!(node.len() >= 40);
+    app.update(AppEvent::Progress { id: 1, text: "deleting 0/5 pods".into() });
+    app.update(AppEvent::Progress {
+        id: 2,
+        text: format!("draining {node} · evicted 7/11 · 2 refused (429), retrying"),
+    });
+    let out = render_at(&mut app, 80, 12);
+    let line = out.lines().rev().nth(1).unwrap();
+    assert!(line.contains(&format!("draining {node}")), "{out}");
+    assert!(line.contains("… · 0s · +1 more"), "{out}");
+    insta::assert_snapshot!(out);
+    // A short one isn't cut.
+    let mut app = app_with_progress("restarting deployment shop/web…");
+    let out = render_at(&mut app, 80, 12);
+    assert!(out.contains(" ⠋ restarting deployment shop/web… · 0s "), "{out}");
+}
+
+fn app_with_progress(text: &str) -> App {
+    let mut app = app("shop", false);
+    app.update(AppEvent::Progress { id: 1, text: text.into() });
+    app
+}
+
+#[test]
+fn a_result_from_another_context_names_it_before_the_marker() {
+    let mut app = app("shop", false);
+    app.update(AppEvent::Finished {
+        id: 1,
+        context: "staging".into(),
+        result: Ok("restarting deployment shop/web".into()),
+    });
+    let out = render(&mut app);
+    assert!(out.contains(" [staging] ✓ restarting deployment shop/web"), "{out}");
+}
+
+#[test]
+fn an_empty_drilled_view_names_what_it_was_opened_from() {
+    let mut app = app("shop", false);
+    let id = top_id(&app);
+    if let Some(View::Table(t)) = app.top_mut() {
+        t.parent = Some("deployment/web".into());
+    }
+    app.update(AppEvent::Rows { view: id, rows: Vec::new(), relist: true, at: std::time::Instant::now() });
+    let out = render(&mut app);
+    assert!(out.contains("no pods for deployment/web") && !out.contains("no pods in"), "{out}");
+}
+
+#[test]
+fn a_403_without_a_message_has_no_blank_reason_line() {
+    let mut app = app("shop", false);
+    app.update(AppEvent::WatchHealth { view: top_id(&app), health: WatchHealth::Forbidden { message: " ".into() } });
+    let out = render(&mut app);
+    let lines: Vec<&str> = out.lines().collect();
+    let at = lines.iter().position(|l| l.contains("no access: list pods in shop")).expect(&out);
+    assert!(lines[at + 1].trim_matches(|c| c == '"' || c == '│' || c == ' ').is_empty(), "{out}");
+    assert!(!out.contains("loading"), "{out}");
 }
 
 fn explain_app(findings: Vec<crate::model::explain::Finding>) -> App {

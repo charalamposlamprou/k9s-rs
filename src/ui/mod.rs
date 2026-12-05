@@ -15,7 +15,7 @@ use ratatui::text::{Line, Span};
 
 use crate::app::overlay::Overlay;
 use crate::app::prompt::PromptKind;
-use crate::app::{App, Flash, FlashLevel, ServerVersion, TableMode, TextKind, View};
+use crate::app::{App, Flash, FlashLevel, ProgressLine, ServerVersion, TableMode, TextKind, View};
 use crate::feed::WatchHealth;
 
 /// Top to bottom: header, prompt, the view, the breadcrumb, progress
@@ -27,8 +27,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     let chrome = u16::from(!app.compact && !fullscreen);
     let prompt_h = u16::from(app.prompt.is_some());
     let crumbs_h = u16::from(!fullscreen);
-    let progress = app.progress_line();
-    let progress_h = u16::from(progress.is_some());
+    let progress_h = u16::from(!app.in_flight.is_empty());
     let flash_h = u16::from(app.flash.is_some());
     let [header, prompt, body, crumbs, progress_area, flash, hints] = Layout::vertical([
         Constraint::Length(chrome),
@@ -65,8 +64,8 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     if crumbs_h > 0 {
         draw_crumbs(frame, crumbs, app);
     }
-    if let Some(line) = progress {
-        draw_progress(frame, progress_area, &line);
+    if let Some(p) = app.progress() {
+        draw_progress(frame, progress_area, &p);
     }
     if let Some(f) = &app.flash {
         draw_flash(frame, flash, f);
@@ -223,17 +222,29 @@ fn draw_flash(frame: &mut Frame, area: Rect, f: &Flash) {
         FlashLevel::Warn => theme::warn(),
         FlashLevel::Error => theme::error(),
     };
-    frame.render_widget(Line::styled(format!(" {} {}", f.level.marker(), f.text), style), area);
+    // A result from a context since left says where it happened.
+    let origin = f.origin.as_ref().map(|c| format!(" [{c}]")).unwrap_or_default();
+    frame.render_widget(Line::styled(format!("{origin} {} {}", f.level.marker(), f.text), style), area);
 }
 
 /// "⠹ draining node-a · evicted 7/11 · 14s": the spinner stands out, the
-/// rest reads like a flash that hasn't landed yet.
-fn draw_progress(frame: &mut Frame, area: Rect, line: &str) {
-    let (spinner, rest) = line.split_at(line.chars().next().map_or(0, char::len_utf8));
+/// rest reads like a flash that hasn't landed yet. Too long, the text is
+/// cut (with "…") so the time and the count still show.
+fn draw_progress(frame: &mut Frame, area: Rect, p: &ProgressLine) {
+    // " ⠹ " before the text.
+    let room = (area.width as usize).saturating_sub(3 + p.tail.chars().count());
+    let text = if p.text.chars().count() > room {
+        let mut cut: String = p.text.chars().take(room.saturating_sub(1)).collect();
+        cut.push('…');
+        cut
+    } else {
+        p.text.to_owned()
+    };
     let line = Line::from(vec![
         Span::raw(" "),
-        Span::styled(spinner.to_owned(), theme::key()),
-        Span::styled(rest.to_owned(), theme::value()),
+        Span::styled(p.frame.to_string(), theme::key()),
+        Span::styled(format!(" {text}"), theme::value()),
+        Span::styled(p.tail.clone(), theme::value()),
     ]);
     frame.render_widget(line, area);
 }
