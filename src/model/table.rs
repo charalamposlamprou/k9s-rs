@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use super::columns::{ColKind, ColumnSet};
 use super::filter::Filter;
-use super::row::{Health, RowRef};
+use super::row::{Health, Row, RowRef};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SortKey {
@@ -348,7 +348,8 @@ impl TableModel {
             let (a, b) = (&rows[a as usize], &rows[b as usize]);
             let primary = match sort.key {
                 SortKey::Namespace => a.namespace.cmp(&b.namespace),
-                SortKey::Name => a.name.cmp(&b.name),
+                // A context sorts by its alias, the name the picker shows.
+                SortKey::Name => sort_name(a).cmp(sort_name(b)),
                 SortKey::Column(i) => match cols.get(i).map(|c| c.kind) {
                     // Ascending age: youngest, i.e. most recently created, first.
                     Some(ColKind::Age) => b.time(i).cmp(&a.time(i)),
@@ -366,6 +367,11 @@ impl TableModel {
         self.cursor = self.cursor.min(self.order.len().saturating_sub(1));
         self.remember();
     }
+}
+
+/// What a row sorts by on NAME: a context's alias, else its name.
+fn sort_name(row: &Row) -> &str {
+    row.pill.as_ref().map_or(&row.name, |p| &p.alias)
 }
 
 /// The leading number of a cell ("12", "3 (5m ago)"); non-numbers sort first.

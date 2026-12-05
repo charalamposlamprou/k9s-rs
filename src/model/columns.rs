@@ -303,6 +303,7 @@ impl ColumnSet {
             containers,
             owner,
             pill: None,
+            current: false,
         }
     }
 }

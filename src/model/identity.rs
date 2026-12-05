@@ -21,6 +21,17 @@ pub struct Pill {
     pub env: Env,
 }
 
+impl Pill {
+    /// The TAG as the `:ctx` picker's chip shows it: short, so a guessed
+    /// `STAGING` is `STG`. A configured badge says what it was set to.
+    pub fn chip(&self) -> Option<&str> {
+        match self.tag.as_deref() {
+            Some("STAGING") if self.env == Env::Staging => Some("STG"),
+            tag => tag,
+        }
+    }
+}
+
 /// A readable name for a long context name: the cluster name of an EKS
 /// ARN or a GKE context, or a kind context without its prefix. Any other
 /// name is returned unchanged.
@@ -134,6 +145,16 @@ mod tests {
         assert_eq!(guess_env("prod-dev-mix"), prod);
         assert_eq!(guess_env("a-staging-dev"), (Some("STAGING"), Env::Staging));
         assert_eq!(guess_env("arn:aws:eks:eu-west-1:1:cluster/PROD_x"), prod);
+    }
+
+    #[test]
+    fn chips_are_short() {
+        let chip = |ctx: &str, toml: &str| pill(ctx, &settings(toml, ctx)).chip().map(str::to_owned);
+        assert_eq!(chip("staging-eu", ""), Some("STG".into()));
+        assert_eq!(chip("prod-eu", ""), Some("PROD".into()));
+        assert_eq!(chip("kind-dev", ""), None);
+        assert_eq!(chip("x", "[[context]]\nmatch = \"x\"\nbadge = \"staging\"\n"), Some("STAGING".into()));
+        assert_eq!(chip("x", "[[context]]\nmatch = \"x\"\nbadge = \"qa\"\n"), Some("QA".into()));
     }
 
     #[test]
