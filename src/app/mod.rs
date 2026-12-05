@@ -1151,6 +1151,18 @@ impl App {
             Action::PageDown => model.into_iter().for_each(|m| m.move_by(page)),
             Action::Top => model.into_iter().for_each(|m| m.move_to(0)),
             Action::Bottom => model.into_iter().for_each(TableModel::move_to_end),
+            // The table clamps the offset as it draws.
+            Action::ColumnsRight | Action::ColumnsLeft | Action::ColumnsEnd | Action::ColumnsStart => {
+                if let Some(t) = self.top_table() {
+                    t.col_offset = match action {
+                        Action::ColumnsRight if t.hidden_cols.1 => t.col_offset + 1,
+                        Action::ColumnsLeft => t.col_offset.saturating_sub(1),
+                        Action::ColumnsEnd => usize::MAX,
+                        Action::ColumnsStart => 0,
+                        _ => t.col_offset,
+                    };
+                }
+            }
             Action::Filter => {
                 let current = model.and_then(|m| m.filter()).map(|f| f.raw.clone()).unwrap_or_default();
                 self.prompt = Some(Prompt::filter(&current));
@@ -1934,6 +1946,8 @@ impl App {
             model,
             health: WatchHealth::Live,
             opened: self.clock,
+            col_offset: 0,
+            hidden_cols: (false, false),
         }));
         Vec::new()
     }
@@ -2277,6 +2291,8 @@ impl App {
             model: TableModel::new(columns),
             health: WatchHealth::Live,
             opened: self.clock,
+            col_offset: 0,
+            hidden_cols: (false, false),
         }));
         effect
     }
@@ -2545,6 +2561,8 @@ impl App {
             model,
             health: WatchHealth::Live,
             opened: self.clock,
+            col_offset: 0,
+            hidden_cols: (false, false),
         }));
         Vec::new()
     }

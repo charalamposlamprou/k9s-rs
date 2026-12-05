@@ -194,6 +194,7 @@ pub fn sections(app: &App) -> Vec<Section> {
                 ("j k ↑ ↓", "move"),
                 ("pgup pgdn ^b ^f", "page"),
                 ("g G", "top, bottom"),
+                ("← →", "scroll wide tables by a column, NAME stays; shift-← shift-→: first, last"),
                 ("[ ]", "back, forward through the commands you typed"),
                 ("-", "the view you were on before"),
                 ("^z", "show only rows that need attention"),

@@ -53,6 +53,11 @@ pub struct TableView {
     /// When it was opened, by the event clock (`None` before its first
     /// reading), for how long it has been loading.
     pub opened: Option<std::time::Instant>,
+    /// Index of the first scrollable column shown; NAME (and NAMESPACE)
+    /// stay pinned. The table clamps it as it draws.
+    pub col_offset: usize,
+    /// Columns scrolled out of sight on the (left, right), as last drawn.
+    pub hidden_cols: (bool, bool),
 }
 
 impl TableView {

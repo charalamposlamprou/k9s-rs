@@ -21,6 +21,11 @@ pub enum Action {
     Bottom,
     Filter,
     // Tables
+    /// Scroll the columns by one, or to the end / the start.
+    ColumnsRight,
+    ColumnsLeft,
+    ColumnsEnd,
+    ColumnsStart,
     SortName,
     SortAge,
     SortStatus,
@@ -144,6 +149,13 @@ pub fn table(key: KeyEvent) -> Option<Action> {
     }
     if key.modifiers == KeyModifiers::CONTROL && key.code == KeyCode::Char('z') {
         return Some(Action::Faults);
+    }
+    match (key.code, key.modifiers) {
+        (KeyCode::Right, KeyModifiers::NONE) => return Some(Action::ColumnsRight),
+        (KeyCode::Left, KeyModifiers::NONE) => return Some(Action::ColumnsLeft),
+        (KeyCode::Right, KeyModifiers::SHIFT) => return Some(Action::ColumnsEnd),
+        (KeyCode::Left, KeyModifiers::SHIFT) => return Some(Action::ColumnsStart),
+        _ => {}
     }
     if !plain(&key) {
         return None;
@@ -273,6 +285,19 @@ mod tests {
         assert_eq!(table(c('c')), Some(Action::Copy));
         assert_eq!(table(ctrl('c')), Some(Action::Quit));
         assert_eq!(table(ctrl('1')), None);
+    }
+
+    #[test]
+    fn arrows_scroll_table_columns_and_shift_jumps() {
+        let shifted = |code| KeyEvent::new(code, KeyModifiers::SHIFT);
+        assert_eq!(table(k(KeyCode::Right)), Some(Action::ColumnsRight));
+        assert_eq!(table(k(KeyCode::Left)), Some(Action::ColumnsLeft));
+        assert_eq!(table(shifted(KeyCode::Right)), Some(Action::ColumnsEnd));
+        assert_eq!(table(shifted(KeyCode::Left)), Some(Action::ColumnsStart));
+        // H and L are not column keys, and l is still logs.
+        assert_eq!(table(shift('L')), None);
+        assert_eq!(table(c('l')), Some(Action::Logs));
+        assert_eq!(text(k(KeyCode::Right)), None);
     }
 
     #[test]

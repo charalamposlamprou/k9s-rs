@@ -43,11 +43,107 @@ pub fn draw(buf: &mut Buffer, area: Rect, view: &mut TableView, now: i64, clock:
         (true, false) => model.len().to_string(),
     };
     let marked = model.marked_count();
+    let inner = Block::bordered().inner(area);
+    // One column for the mark, only while something is marked.
+    let gutter = u16::from(marked > 0);
+    let body = Rect { x: inner.x + gutter, width: inner.width.saturating_sub(gutter), ..inner };
+
+    let show_ns = view.shows_namespace();
+    let cols = &model.columns.columns;
+    let widths = model.widths();
+    let sort = model.sort();
+    let mut layout: Vec<Col> = Vec::with_capacity(cols.len() + 2);
+    if show_ns {
+        layout.push(("NAMESPACE", widths[0] as u16, ColKind::Text, SortKey::Namespace, None, false));
+    }
+    // A port-forward's name is what it reaches.
+    let name = if view.mode == TableMode::Forwards { "TARGET" } else { "NAME" };
+    // +2: room for the sort arrow; an empty table measures no wider than NAME.
+    layout.push((name, widths[1].max(name.len() + 2) as u16, ColKind::Text, SortKey::Name, None, false));
+    for (i, c) in cols.iter().enumerate() {
+        layout.push((c.name.as_str(), widths[i + 2] as u16, c.kind, SortKey::Column(i), Some(i), c.optional));
+    }
+    // Too wide? Shrink the widest of NAME (not below NAME_FLOOR) and the
+    // text columns (not below their header). If that is not enough, hide
+    // optional columns from the right first; if even that is not enough,
+    // `fit` fails, and NAME (and NAMESPACE) stay while every other column,
+    // at its full width, scrolls sideways from `col_offset`.
+    let name_col = usize::from(show_ns);
+    let squeeze = |layout: &mut Vec<Col>, fit: bool| -> u16 {
+        let mut overflow = layout.iter().map(|c| c.1 + GAP).sum::<u16>().saturating_sub(body.width + GAP);
+        if fit {
+            for i in (name_col + 1..layout.len()).rev() {
+                if overflow == 0 {
+                    break;
+                }
+                if layout[i].1 > 0 && layout[i].5 {
+                    overflow = overflow.saturating_sub(layout[i].1 + GAP);
+                    layout[i].1 = 0;
+                }
+            }
+        }
+        let name_floor = layout[name_col].1.min(NAME_FLOOR);
+        while overflow > 0 {
+            let widest = layout
+                .iter()
+                .enumerate()
+                .filter(|(i, c)| match *i {
+                    i if i == name_col => c.1 > name_floor,
+                    _ => fit && c.1 > 0 && c.2 == ColKind::Text && c.1 > c.0.len() as u16 + 1,
+                })
+                .max_by_key(|(_, c)| c.1)
+                .map(|(i, _)| i);
+            let Some(i) = widest else { break };
+            layout[i].1 -= 1;
+            overflow -= 1;
+        }
+        overflow
+    };
+    let mut fitted = layout.clone();
+    let mut overflow = squeeze(&mut fitted, true);
+    if overflow == 0 {
+        layout = fitted;
+    } else {
+        overflow = squeeze(&mut layout, false);
+    }
+    // (hidden on the left, hidden on the right)
+    let mut hidden = (false, false);
+    let mut col_offset = 0;
+    if overflow > 0 {
+        let pinned = |l: &[Col]| l[..=name_col].iter().map(|c| c.1 + GAP).sum::<u16>();
+        let excess = pinned(&layout).saturating_sub(body.width);
+        if excess > 0 {
+            layout[name_col].1 = layout[name_col].1.saturating_sub(excess).max(MIN_NAME);
+        }
+        let avail = body.width.saturating_sub(pinned(&layout));
+        let tail: Vec<usize> = (name_col + 1..layout.len()).filter(|&i| layout[i].1 > 0).collect();
+        let span =
+            |from: usize, to: usize| tail[from..to].iter().map(|&i| layout[i].1 + GAP).sum::<u16>().saturating_sub(GAP);
+        // The furthest the view can scroll: the last column fills the edge.
+        let max = (0..tail.len()).find(|&k| span(k, tail.len()) <= avail).unwrap_or(tail.len().saturating_sub(1));
+        col_offset = view.col_offset.min(max);
+        let mut end = col_offset;
+        while end < tail.len() && span(col_offset, end + 1) <= avail {
+            end += 1;
+        }
+        for (n, &i) in tail.iter().enumerate() {
+            if n < col_offset || n >= end {
+                layout[i].1 = 0;
+            }
+        }
+        hidden = (col_offset > 0, end < tail.len());
+    }
+    view.col_offset = col_offset;
+    view.hidden_cols = hidden;
+
     let mut age_buf = AgeBuf::default();
     let mut title = vec![
         Span::styled(format!(" {}", view.base_title()), theme::title()),
-        Span::styled(format!("[{count}] "), theme::count()),
+        Span::styled(format!("[{count}]"), theme::count()),
     ];
+    // Columns scrolled out of sight: ‹ on the left, › on the right.
+    let arrows = format!("{}{}", if hidden.0 { "‹" } else { "" }, if hidden.1 { "›" } else { "" });
+    title.push(Span::styled(format!("{}{arrows} ", if arrows.is_empty() { "" } else { " " }), theme::count()));
     if let Some(p) = &view.parent {
         title.push(Span::styled(format!("{p} "), theme::label()));
     }
@@ -70,68 +166,14 @@ pub fn draw(buf: &mut Buffer, area: Rect, view: &mut TableView, now: i64, clock:
     }
     let title = Line::from(title);
     let block = Block::bordered().border_type(BorderType::Rounded).border_style(theme::border()).title(title);
-    let inner = block.inner(area);
     block.render(area, buf);
     if inner.height == 0 || inner.width == 0 {
         return 0;
     }
-    // One column for the mark, only while something is marked.
-    let gutter = u16::from(marked > 0);
-    let body = Rect { x: inner.x + gutter, width: inner.width.saturating_sub(gutter), ..inner };
 
-    let show_ns = view.shows_namespace();
-    let cols = &model.columns.columns;
-    let widths = model.widths();
-    let sort = model.sort();
-    let mut layout: Vec<Col> = Vec::with_capacity(cols.len() + 2);
-    if show_ns {
-        layout.push(("NAMESPACE", widths[0] as u16, ColKind::Text, SortKey::Namespace, None, false));
+    if inner.height == 0 || inner.width == 0 {
+        return 0;
     }
-    // A port-forward's name is what it reaches.
-    let name = if view.mode == TableMode::Forwards { "TARGET" } else { "NAME" };
-    // +2: room for the sort arrow; an empty table measures no wider than NAME.
-    layout.push((name, widths[1].max(name.len() + 2) as u16, ColKind::Text, SortKey::Name, None, false));
-    for (i, c) in cols.iter().enumerate() {
-        layout.push((c.name.as_str(), widths[i + 2] as u16, c.kind, SortKey::Column(i), Some(i), c.optional));
-    }
-    // Too wide? In order: hide optional columns (from the right), shrink
-    // the widest of NAME (not below NAME_FLOOR) and the text columns (not
-    // below their header), hide other non-time columns from the right, and
-    // last, cut NAME down to MIN_NAME. Numbers and times are never cut.
-    let name_col = usize::from(show_ns);
-    let mut overflow = layout.iter().map(|c| c.1 + GAP).sum::<u16>().saturating_sub(body.width + GAP);
-    let hide = |layout: &mut Vec<Col>, overflow: &mut u16, pick: &dyn Fn(&Col) -> bool| {
-        for i in (name_col + 1..layout.len()).rev() {
-            if *overflow == 0 {
-                break;
-            }
-            if layout[i].1 > 0 && pick(&layout[i]) {
-                *overflow = overflow.saturating_sub(layout[i].1 + GAP);
-                layout[i].1 = 0;
-            }
-        }
-    };
-    hide(&mut layout, &mut overflow, &|c| c.5);
-    let name_floor = layout[name_col].1.min(NAME_FLOOR);
-    while overflow > 0 {
-        let widest = layout
-            .iter()
-            .enumerate()
-            .filter(|(i, c)| match *i {
-                i if i == name_col => c.1 > name_floor,
-                _ => c.1 > 0 && c.2 == ColKind::Text && c.1 > c.0.len() as u16 + 1,
-            })
-            .max_by_key(|(_, c)| c.1)
-            .map(|(i, _)| i);
-        let Some(i) = widest else { break };
-        layout[i].1 -= 1;
-        overflow -= 1;
-    }
-    hide(&mut layout, &mut overflow, &|c| c.2 != ColKind::Age);
-    if overflow > 0 {
-        layout[name_col].1 = layout[name_col].1.saturating_sub(overflow).max(MIN_NAME);
-    }
-
     // Header.
     let mut x = body.x;
     for (name, w, kind, key, _, _) in &layout {

@@ -401,7 +401,13 @@ fn hints_for(app: &App) -> Vec<Hint> {
         ]),
         None => {}
     }
-    if matches!(app.top(), Some(View::Table(_))) {
+    if let Some(View::Table(t)) = app.top() {
+        match t.hidden_cols {
+            (true, true) => hints.push(hp("←→", "columns", LOW)),
+            (false, true) => hints.push(hp("→", "more columns", LOW)),
+            (true, false) => hints.push(hp("←", "more columns", LOW)),
+            (false, false) => {}
+        }
         hints.push(hp("^z", "faults", ALWAYS));
     }
     if matches!(app.top(), Some(View::Text(_) | View::Logs(_) | View::Explain(_))) {

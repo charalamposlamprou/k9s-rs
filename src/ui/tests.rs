@@ -1476,3 +1476,119 @@ fn selected_failing_row_and_a_recent_row() {
     restarted(&mut app, "db-0", std::time::Instant::now());
     insta::assert_snapshot!(render(&mut app));
 }
+
+fn press_mod(app: &mut App, code: KeyCode, mods: KeyModifiers) {
+    app.update(AppEvent::Input(Event::Key(KeyEvent::new(code, mods))));
+}
+
+fn wide_pods() -> App {
+    let mut app = app("shop", false);
+    pods(&mut app, &[("shop", "web-1", 45), ("shop", "api-7f9c", 3 * 86400), ("shop", "db-0", 5 * 3600 + 120)]);
+    app
+}
+
+fn hint_text(app: &App) -> String {
+    hints_for(app).iter().map(|h| format!("<{}> {}", h.key, h.what)).collect::<Vec<_>>().join("  ")
+}
+
+fn title_line(screen: &str) -> &str {
+    screen.lines().nth(1).unwrap()
+}
+
+#[test]
+fn a_wide_table_starts_at_name_and_marks_the_hidden_columns() {
+    let mut app = wide_pods();
+    let out = render_at(&mut app, 40, 10);
+    assert!(title_line(&out).contains("[3] ›"), "{out}");
+    assert!(!title_line(&out).contains('‹'), "{out}");
+    assert!(out.contains("NAME") && !out.contains("AGE"), "{out}");
+    assert!(hint_text(&app).contains("<→> more columns"), "{out}");
+    insta::assert_snapshot!(out);
+}
+
+#[test]
+fn arrow_right_scrolls_to_age_with_name_pinned() {
+    let mut app = wide_pods();
+    render_at(&mut app, 40, 10);
+    for _ in 0..20 {
+        press_mod(&mut app, KeyCode::Right, KeyModifiers::NONE);
+        render_at(&mut app, 40, 10);
+    }
+    let out = render_at(&mut app, 40, 10);
+    assert!(out.contains("AGE") && out.contains("NAME"), "{out}");
+    assert!(title_line(&out).contains("‹") && !title_line(&out).contains('›'), "{out}");
+    assert!(out.contains("web-1") && !out.contains("READY"), "{out}");
+    assert!(hint_text(&app).contains("<←> more columns"), "{out}");
+    insta::assert_snapshot!(out);
+    // And back.
+    press_mod(&mut app, KeyCode::Left, KeyModifiers::NONE);
+    let out = render_at(&mut app, 40, 10);
+    assert!(title_line(&out).contains("‹›"), "{out}");
+    assert!(hint_text(&app).contains("<←→> columns"), "{out}");
+}
+
+#[test]
+fn shift_arrows_jump_to_the_end_and_the_start() {
+    let mut app = wide_pods();
+    render_at(&mut app, 40, 10);
+    press_mod(&mut app, KeyCode::Right, KeyModifiers::SHIFT);
+    let out = render_at(&mut app, 40, 10);
+    assert!(out.contains("AGE") && title_line(&out).contains('‹'), "{out}");
+    press_mod(&mut app, KeyCode::Left, KeyModifiers::SHIFT);
+    let out = render_at(&mut app, 40, 10);
+    assert!(!out.contains("AGE") && !title_line(&out).contains('‹'), "{out}");
+}
+
+#[test]
+fn the_offset_is_ignored_and_clamped_when_the_terminal_grows() {
+    let mut app = wide_pods();
+    render_at(&mut app, 40, 10);
+    press_mod(&mut app, KeyCode::Right, KeyModifiers::SHIFT);
+    render_at(&mut app, 40, 10);
+    let out = render_at(&mut app, 120, 10);
+    assert!(out.contains("READY") && out.contains("AGE"), "{out}");
+    assert!(!title_line(&out).contains('‹') && !title_line(&out).contains('›'), "{out}");
+    assert!(!hint_text(&app).contains("columns"), "{out}");
+    let Some(View::Table(t)) = app.top() else { panic!() };
+    assert_eq!(t.col_offset, 0);
+}
+
+#[test]
+fn a_view_change_starts_at_the_first_column() {
+    let mut app = wide_pods();
+    render_at(&mut app, 40, 10);
+    press_mod(&mut app, KeyCode::Right, KeyModifiers::SHIFT);
+    render_at(&mut app, 40, 10);
+    keys(&mut app, ":po all\n");
+    let out = render_at(&mut app, 40, 10);
+    let Some(View::Table(t)) = app.top() else { panic!() };
+    assert_eq!(t.col_offset, 0);
+    assert!(!title_line(&out).contains('‹'), "{out}");
+}
+
+#[test]
+fn all_namespaces_keeps_namespace_and_name_pinned() {
+    let mut app = app("shop", false);
+    keys(&mut app, ":po all\n");
+    pods(&mut app, &[("shop", "web-1", 45), ("kube-system", "coredns-abc", 86400)]);
+    render_at(&mut app, 56, 10);
+    press_mod(&mut app, KeyCode::Right, KeyModifiers::SHIFT);
+    let out = render_at(&mut app, 56, 10);
+    assert!(out.contains("NAMESPACE") && out.contains("NAME") && out.contains("kube-system"), "{out}");
+    assert!(out.contains("AGE") && title_line(&out).contains('‹'), "{out}");
+    insta::assert_snapshot!(out);
+}
+
+#[test]
+fn hidden_columns_still_filter_and_sort() {
+    let mut app = wide_pods();
+    render_at(&mut app, 40, 10);
+    // NODE is off-screen at 60 columns; the filter still matches it.
+    keys(&mut app, "/node-a\n");
+    let out = render_at(&mut app, 40, 10);
+    assert!(title_line(&out).contains("[3/3]"), "{out}");
+    keys(&mut app, "A");
+    let out = render_at(&mut app, 40, 10);
+    let rows: Vec<&str> = out.lines().skip(3).take(3).collect();
+    assert!(rows[0].contains("api-7f9c") || rows[2].contains("api-7f9c"), "{out}");
+}
