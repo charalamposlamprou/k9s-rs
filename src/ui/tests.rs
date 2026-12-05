@@ -477,6 +477,105 @@ fn no_view_yet_draws_the_frame_without_a_body() {
     insta::assert_snapshot!(out);
 }
 
+fn top_id(app: &App) -> crate::app::ViewId {
+    match app.top() {
+        Some(View::Table(t)) => t.id,
+        _ => panic!("no table on top"),
+    }
+}
+
+#[test]
+fn progress_line_sits_above_the_flash_and_counts_the_rest() {
+    let mut app = app("shop", false);
+    pods(&mut app, &[("shop", "web-1", 45)]);
+    let t0 = std::time::Instant::now();
+    app.update(AppEvent::Tick(t0));
+    app.update(AppEvent::Progress { id: 1, text: "deleting 0/5 pods".into() });
+    app.update(AppEvent::Progress { id: 2, text: "draining node-a".into() });
+    app.update(AppEvent::Progress {
+        id: 2, text: "draining node-a · evicted 7/11 · 2 refused (429), retrying".into()
+    });
+    app.update(AppEvent::Tick(t0 + std::time::Duration::from_secs(14)));
+    // A tick reads the wall clock for ages: back to the fixed one.
+    app.now = T0 + 25 * 3600;
+    app.flash_info("copied web-1");
+    let out = render(&mut app);
+    let lines: Vec<&str> = out.lines().collect();
+    let n = lines.len();
+    assert!(
+        lines[n - 3].contains("⠼ draining node-a · evicted 7/11 · 2 refused (429), retrying · 14s · +1 more"),
+        "{out}"
+    );
+    assert!(lines[n - 2].contains("✓ copied web-1"), "{out}");
+    insta::assert_snapshot!(out);
+    // Done: the line goes, and the table gets its row back.
+    app.update(AppEvent::Finished { id: 1, result: Ok("deleted 5 pods".into()) });
+    app.update(AppEvent::Finished { id: 2, result: Err("drained node-a: evicted 9; 2 failed".into()) });
+    let out = render(&mut app);
+    assert!(!out.contains('⠼') && !out.contains("draining node-a ·"), "{out}");
+}
+
+#[test]
+fn a_loading_table_says_so_and_for_how_long() {
+    let mut app = app("shop", false);
+    let t0 = std::time::Instant::now();
+    app.update(AppEvent::Tick(t0));
+    app.update(AppEvent::Tick(t0 + std::time::Duration::from_secs(3)));
+    let out = render(&mut app);
+    assert!(out.contains("loading pods… 3s"), "{out}");
+    insta::assert_snapshot!(out);
+}
+
+#[test]
+fn an_empty_table_says_what_is_empty_and_where() {
+    let mut app = app("shop", false);
+    pods(&mut app, &[]);
+    let out = render(&mut app);
+    assert!(out.contains("no pods in shop"), "{out}");
+    insta::assert_snapshot!(out);
+    keys(&mut app, ":po all\n");
+    pods(&mut app, &[]);
+    assert!(render(&mut app).contains("no pods in any namespace"));
+    // Narrowed: the filter says why.
+    keys(&mut app, "/web\n");
+    assert!(render(&mut app).contains("nothing matches the filter"));
+}
+
+#[test]
+fn an_empty_cluster_scoped_table_has_no_namespace_to_name() {
+    let mut app = app("shop", false);
+    keys(&mut app, ":nodes\n");
+    app.update(AppEvent::Rows { view: top_id(&app), rows: Vec::new(), relist: true, at: std::time::Instant::now() });
+    let out = render(&mut app);
+    assert!(out.contains("no nodes") && !out.contains("no nodes in"), "{out}");
+    insta::assert_snapshot!(out);
+}
+
+#[test]
+fn a_forbidden_list_says_no_access_without_reconnecting_or_unreachable() {
+    let mut app = app("shop", false);
+    app.server_version = ServerVersion::Known("v1.35.0".into());
+    let message =
+        "pods is forbidden: User \"dev\" cannot list resource \"pods\" in API group \"\" in the namespace \"shop\"";
+    app.update(AppEvent::WatchHealth {
+        view: top_id(&app),
+        health: WatchHealth::Forbidden { message: message.into() },
+    });
+    let out = render_at(&mut app, 140, 10);
+    assert!(out.contains("no access: list pods in shop"), "{out}");
+    assert!(out.contains(message), "the server's reason: {out}");
+    assert!(!out.contains("reconnecting") && !out.contains("loading"), "{out}");
+    assert!(out.lines().next().unwrap().contains("v1.35.0"), "a refusal isn't unreachable: {out}");
+    insta::assert_snapshot!(out);
+    keys(&mut app, ":po all\n");
+    app.update(AppEvent::WatchHealth { view: top_id(&app), health: WatchHealth::Forbidden { message: "no".into() } });
+    assert!(render(&mut app).contains("no access: list pods in all namespaces"));
+    keys(&mut app, ":nodes\n");
+    app.update(AppEvent::WatchHealth { view: top_id(&app), health: WatchHealth::Forbidden { message: "no".into() } });
+    let out = render(&mut app);
+    assert!(out.contains("no access: list nodes") && !out.contains("nodes in"), "{out}");
+}
+
 fn explain_app(findings: Vec<crate::model::explain::Finding>) -> App {
     use crate::app::Effect;
     let mut app = app("shop", false);

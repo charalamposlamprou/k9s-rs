@@ -461,9 +461,25 @@ impl Cluster for KubeCluster {
                 Ok(watcher::Event::InitDone) => WatchEvent::InitDone,
                 Ok(watcher::Event::Apply(o)) => WatchEvent::Apply(o),
                 Ok(watcher::Event::Delete(o)) => WatchEvent::Delete(o),
-                Err(e) => WatchEvent::Error(error_chain(&e)),
+                Err(e) => watch_error(&e),
             })
             .boxed()
+    }
+}
+
+/// A watch failure: the server's refusal (403) apart from everything else.
+fn watch_error(e: &watcher::Error) -> WatchEvent {
+    let status = match e {
+        watcher::Error::InitialListFailed(kube::Error::Api(s))
+        | watcher::Error::WatchStartFailed(kube::Error::Api(s))
+        | watcher::Error::WatchFailed(kube::Error::Api(s))
+        | watcher::Error::WatchError(s) => Some(s),
+        _ => None,
+    };
+    match status {
+        // kube's `is_forbidden` looks only at the reason; a bare 403 counts too.
+        Some(s) if s.code == 403 || s.is_forbidden() => WatchEvent::Forbidden(s.message.clone()),
+        _ => WatchEvent::Error(error_chain(e)),
     }
 }
 
@@ -629,6 +645,24 @@ fn from_aggregated<'a>(groups: impl Iterator<Item = &'a APIGroupDiscovery>) -> V
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_403_is_forbidden_with_the_servers_message_and_anything_else_an_error() {
+        let status = |code: u16, message: &str| {
+            Box::new(kube::core::Status { code, message: message.into(), ..Default::default() })
+        };
+        let refused = "pods is forbidden: User \"dev\" cannot list resource \"pods\" in the namespace \"kube-system\"";
+        for e in [
+            watcher::Error::InitialListFailed(kube::Error::Api(status(403, refused))),
+            watcher::Error::WatchStartFailed(kube::Error::Api(status(403, refused))),
+            watcher::Error::WatchError(status(403, refused)),
+        ] {
+            assert!(matches!(watch_error(&e), WatchEvent::Forbidden(m) if m == refused), "{e}");
+        }
+        let e = watcher::Error::InitialListFailed(kube::Error::Api(status(500, "etcd timeout")));
+        assert!(matches!(watch_error(&e), WatchEvent::Error(m) if m.contains("etcd timeout")));
+        assert!(matches!(watch_error(&watcher::Error::NoResourceVersion), WatchEvent::Error(_)));
+    }
 
     const KUBECONFIG: &str = r#"
 apiVersion: v1

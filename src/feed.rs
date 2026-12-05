@@ -33,6 +33,11 @@ pub enum WatchHealth {
         error: String,
         unreachable: bool,
     },
+    /// The server refused the list (HTTP 403): there's nothing to show,
+    /// and nothing is wrong with the connection. `message` is the server's.
+    Forbidden {
+        message: String,
+    },
 }
 
 /// Whether a watch error means nothing answered, rather than the server
@@ -50,6 +55,13 @@ fn is_transport_failure(error: &str) -> bool {
         })
     });
     !status && !ANSWERS.iter().any(|a| lower.contains(a))
+}
+
+/// Why a watch isn't delivering, as last sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Down {
+    Failing,
+    Forbidden,
 }
 
 pub const DEBOUNCE: Duration = Duration::from_millis(100);
@@ -82,8 +94,9 @@ pub async fn run(
     // Set by the first change after a snapshot; everything that arrives
     // until then goes out together.
     let mut deadline: Option<Instant> = None;
-    // Starts live: nothing is sent until the first error.
-    let mut reconnecting = false;
+    // Starts live: nothing is sent until the first error. Health is sent
+    // once per change of state, so a retrying watch isn't resent each time.
+    let mut down: Option<Down> = None;
 
     let project = |obj: &DynamicObject| columns.rows(obj).into_iter().map(Arc::new).collect::<Vec<RowRef>>();
     // `relist`: a whole (re)list, as opposed to live changes since the last send.
@@ -101,8 +114,8 @@ pub async fn run(
             event = events.next() => {
                 let Some(event) = event else { break };
                 // Anything but an error means the watch is delivering again.
-                if reconnecting && !matches!(event, WatchEvent::Error(_) | WatchEvent::Init) {
-                    reconnecting = false;
+                if down.is_some() && !matches!(event, WatchEvent::Error(_) | WatchEvent::Forbidden(_) | WatchEvent::Init) {
+                    down = None;
                     if !health(WatchHealth::Live) {
                         break;
                     }
@@ -132,10 +145,18 @@ pub async fn run(
                     }
                     WatchEvent::Error(error) => {
                         // Once per outage; the first error is the telling one.
-                        if !reconnecting {
-                            reconnecting = true;
+                        if down != Some(Down::Failing) {
+                            down = Some(Down::Failing);
                             let unreachable = is_transport_failure(&error);
                             if !health(WatchHealth::Reconnecting { since: age::now(), error, unreachable }) {
+                                break;
+                            }
+                        }
+                    }
+                    WatchEvent::Forbidden(message) => {
+                        if down != Some(Down::Forbidden) {
+                            down = Some(Down::Forbidden);
+                            if !health(WatchHealth::Forbidden { message }) {
                                 break;
                             }
                         }
@@ -248,6 +269,34 @@ mod tests {
         }
         assert!(!is_transport_failure("HTTP status 403"));
         assert!(!is_transport_failure("ApiError: 404, reason"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_forbidden_watch_says_no_access_and_recovers() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (etx, erx) = mpsc::unbounded_channel();
+        let events = stream::unfold(erx, |mut rx| async move { rx.recv().await.map(|e| (e, rx)) }).boxed();
+        let task = tokio::spawn(run(1, events, columns(), tx));
+
+        etx.send(WatchEvent::Forbidden("pods is forbidden: User \"x\" cannot list".into())).unwrap();
+        etx.send(WatchEvent::Forbidden("pods is forbidden: again".into())).unwrap();
+        assert_eq!(
+            health_of(rx.recv().await.unwrap()),
+            WatchHealth::Forbidden { message: "pods is forbidden: User \"x\" cannot list".into() }
+        );
+        // Then the network goes too: that's a different state.
+        etx.send(WatchEvent::Error("connection refused".into())).unwrap();
+        assert!(matches!(health_of(rx.recv().await.unwrap()), WatchHealth::Reconnecting { unreachable: true, .. }));
+        // Access granted: the list comes through and the table is live.
+        for e in [WatchEvent::Init, WatchEvent::InitApply(cm("a")), WatchEvent::InitDone] {
+            etx.send(e).unwrap();
+        }
+        assert_eq!(health_of(rx.recv().await.unwrap()), WatchHealth::Live);
+        assert_eq!(names(rx.recv().await.unwrap()), vec!["a"]);
+
+        drop(etx);
+        task.await.unwrap();
+        assert!(rx.try_recv().is_err(), "the second refusal was not resent");
     }
 
     #[tokio::test(start_paused = true)]

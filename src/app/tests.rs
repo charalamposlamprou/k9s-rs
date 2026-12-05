@@ -815,11 +815,11 @@ fn unknown_start_resource_waits_for_discovery() {
     let (mut app, effects) = started(Some("ct"), true);
     assert_eq!(effects.len(), 3, "only version + discovery + title: {effects:?}");
     assert!(app.views.is_empty());
-    let flash = app.flash.as_ref().unwrap();
-    assert!(!flash.is_error() && flash.text.contains("\"ct\""), "{flash:?}");
+    assert!(app.progress_line().is_some_and(|l| l.contains("\"ct\"")), "{:?}", app.in_flight);
     // The disk cache doesn't know it: keep waiting.
     let effects = app.update(AppEvent::Discovered { kinds: Registry::builtin().kinds().to_vec(), fresh: false });
     assert!(effects.is_empty() && app.views.is_empty());
+    assert_eq!(app.in_flight.len(), 1, "still waiting");
     // Fresh discovery does.
     let effects = app.update(AppEvent::Discovered { kinds: with_crontab(), fresh: true });
     assert!(
@@ -934,13 +934,113 @@ fn quiet_discovery_failure_still_resolves_the_start_without_flashing() {
 }
 
 #[test]
-fn the_waiting_flash_goes_when_the_start_view_opens() {
+fn waiting_for_discovery_is_in_flight_until_the_start_view_opens() {
     let (mut app, _) = started(Some("ct"), false);
-    assert!(app.flash.as_ref().unwrap().text.contains("waiting for discovery"));
+    // Pending, not done: a spinner, not a ✓.
+    assert!(app.flash.is_none(), "{:?}", app.flash);
+    assert_eq!(app.progress_line().as_deref(), Some("⠋ waiting for discovery to find \"ct\"… · 0s"));
     assert_eq!(app.waiting_for(), Some("ct"));
     app.update(AppEvent::Discovered { kinds: with_crontab(), fresh: true });
     assert!(app.flash.is_none(), "{:?}", app.flash);
+    assert_eq!(app.progress_line(), None);
     assert_eq!(app.waiting_for(), None);
+}
+
+#[test]
+fn waiting_for_discovery_that_fails_ends_in_the_error_flash() {
+    let (mut app, _) = started(Some("ct"), false);
+    app.update(AppEvent::DiscoveryFailed { error: "boom".into(), quiet: false });
+    assert!(app.in_flight.is_empty());
+    assert!(app.flash.as_ref().is_some_and(|f| f.is_error() && f.text.contains("boom")), "{:?}", app.flash);
+}
+
+#[test]
+fn progress_shows_until_its_action_finishes_even_on_error() {
+    let mut app = app();
+    let t0 = Instant::now();
+    app.update(AppEvent::Tick(t0));
+    app.update(AppEvent::Progress { id: 7, text: "deleting 0/5 pods".into() });
+    assert_eq!(app.progress_line().as_deref(), Some("⠋ deleting 0/5 pods · 0s"));
+    app.update(AppEvent::Progress { id: 7, text: "deleting 3/5 pods".into() });
+    app.update(AppEvent::Tick(t0 + Duration::from_secs(3)));
+    assert_eq!(app.progress_line().as_deref(), Some("⠸ deleting 3/5 pods · 3s"));
+    app.update(AppEvent::Finished { id: 7, result: Err("deleted 4 of 5 pods: p3: timed out".into()) });
+    assert_eq!(app.progress_line(), None);
+    assert!(app.flash.as_ref().is_some_and(|f| f.is_error() && f.text.starts_with("deleted 4 of 5")));
+    app.update(AppEvent::Progress { id: 8, text: "restarting deployment default/web…".into() });
+    app.take_dirty();
+    app.update(AppEvent::Finished { id: 8, result: Ok("restarting deployment default/web".into()) });
+    assert!(app.take_dirty());
+    assert!(app.in_flight.is_empty());
+    assert_eq!(
+        app.flash.as_ref().map(|f| (f.level, f.text.as_str())),
+        Some((FlashLevel::Info, "restarting deployment default/web"))
+    );
+}
+
+#[test]
+fn a_long_minute_reads_as_minutes() {
+    let mut app = app();
+    let t0 = Instant::now();
+    app.update(AppEvent::Tick(t0));
+    app.update(AppEvent::Progress { id: 1, text: "draining n1".into() });
+    app.update(AppEvent::Tick(t0 + Duration::from_secs(65)));
+    assert_eq!(app.progress_line().as_deref(), Some("⠴ draining n1 · 1m05s"));
+}
+
+#[test]
+fn several_actions_show_the_newest_and_how_many_more() {
+    let mut app = app();
+    let t0 = Instant::now();
+    app.update(AppEvent::Tick(t0));
+    app.update(AppEvent::Progress { id: 1, text: "draining n1".into() });
+    app.update(AppEvent::Tick(t0 + Duration::from_secs(5)));
+    app.update(AppEvent::Progress { id: 2, text: "deleting 0/2 pods".into() });
+    assert_eq!(app.progress_line().as_deref(), Some("⠋ deleting 0/2 pods · 0s · +1 more"));
+    // An update to the older one doesn't make it the newest.
+    app.update(AppEvent::Progress { id: 1, text: "draining n1 · evicted 1/4".into() });
+    assert_eq!(app.progress_line().as_deref(), Some("⠋ deleting 0/2 pods · 0s · +1 more"));
+    app.update(AppEvent::Finished { id: 2, result: Ok("deleted 2 pods".into()) });
+    assert_eq!(app.progress_line().as_deref(), Some("⠴ draining n1 · evicted 1/4 · 5s"));
+}
+
+#[test]
+fn the_spinner_turns_with_the_actions_own_age_not_the_ticks() {
+    let mut app = app();
+    let t0 = Instant::now();
+    app.update(AppEvent::Tick(t0));
+    app.update(AppEvent::Progress { id: 1, text: "x".into() });
+    let frame = |app: &App| app.progress_line().unwrap().chars().next().unwrap();
+    // Ticks without time passing don't turn it.
+    app.update(AppEvent::Tick(t0));
+    app.update(AppEvent::Tick(t0));
+    assert_eq!(frame(&app), '⠋');
+    for (secs, want) in [(1, '⠙'), (2, '⠹'), (9, '⠏'), (10, '⠋'), (12, '⠹')] {
+        app.update(AppEvent::Tick(t0 + Duration::from_secs(secs)));
+        assert_eq!(frame(&app), want, "after {secs}s");
+    }
+    // Started before any clock: counted from the first one.
+    let mut app = App::new(FakeCluster::info(), "default".into(), false);
+    app.update(AppEvent::Progress { id: 1, text: "x".into() });
+    assert_eq!(app.progress_line().as_deref(), Some("⠋ x · 0s"));
+    app.update(AppEvent::Tick(t0));
+    app.update(AppEvent::Tick(t0 + Duration::from_secs(2)));
+    assert_eq!(app.progress_line().as_deref(), Some("⠹ x · 2s"));
+}
+
+#[test]
+fn progress_is_cleared_by_a_context_switch() {
+    let mut app = app();
+    app.update(AppEvent::Progress { id: 1, text: "draining n1".into() });
+    app.update(AppEvent::Progress { id: 2, text: "deleting 0/2 pods".into() });
+    app.update(AppEvent::ContextSwitched {
+        info: FakeCluster::info(),
+        contexts: Vec::new(),
+        settings: Box::default(),
+        remembered: Remembered::default(),
+    });
+    assert!(app.in_flight.is_empty());
+    assert_eq!(app.progress_line(), None);
 }
 
 #[test]

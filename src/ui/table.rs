@@ -152,15 +152,38 @@ pub fn draw(buf: &mut Buffer, area: Rect, view: &mut TableView, now: i64, clock:
     }
 
     let cursor = model.cursor();
+    if let WatchHealth::Forbidden { message } = &view.health {
+        // Nothing to show, and nothing to retry about: say what was refused.
+        if body.height > 1 {
+            let refused = format!("no access: list {}", where_(view, "all namespaces"));
+            buf.set_stringn(body.x, body.y + 1, refused, body.width as usize, theme::error());
+        }
+        if body.height > 2 {
+            let dim = theme::label().add_modifier(Modifier::DIM);
+            buf.set_stringn(body.x, body.y + 2, message, body.width as usize, dim);
+        }
+        return height;
+    }
     if let (WatchHealth::Reconnecting { error, .. }, true) = (&view.health, model.is_empty()) {
         if body.height > 1 {
             buf.set_stringn(body.x, body.y + 1, error, body.width as usize, theme::error());
         }
+    } else if !model.loaded() && body.height > 1 {
+        let secs = match (clock, view.opened) {
+            (Some(now), Some(opened)) => now.saturating_duration_since(opened).as_secs(),
+            _ => 0,
+        };
+        let text = format!("loading {}… {secs}s", plural(view));
+        let rows = body.height - 1;
+        let w = (text.chars().count() as u16).min(body.width);
+        let x = body.x + (body.width - w) / 2;
+        let y = body.y + 1 + (rows - 1) / 2;
+        buf.set_stringn(x, y, text, w as usize, theme::label().add_modifier(Modifier::DIM));
     } else if model.loaded() && model.is_empty() && body.height > 1 {
-        let what = match (model.filter().is_some(), model.faults_only()) {
-            (true, _) => "nothing matches the filter",
-            (false, true) => "no faults",
-            (false, false) => "no resources",
+        let what = match (model.filter().is_some() || view.label_filter.is_some(), model.faults_only()) {
+            (true, _) => "nothing matches the filter".to_owned(),
+            (false, true) => "no faults".to_owned(),
+            (false, false) => format!("no {}", where_(view, "any namespace")),
         };
         buf.set_stringn(body.x, body.y + 1, what, body.width as usize, theme::label());
     }
@@ -211,4 +234,26 @@ pub fn draw(buf: &mut Buffer, area: Rect, view: &mut TableView, now: i64, clock:
         }
     }
     height
+}
+
+/// What a table lists, in the plural: "pods", "nodes", "containers".
+fn plural(view: &TableView) -> &str {
+    match view.mode {
+        TableMode::Containers { .. } => "containers",
+        TableMode::Contexts => "contexts",
+        TableMode::Forwards | TableMode::Resource => &view.kind.plural,
+    }
+}
+
+/// "pods in shop", "pods in <all>" (all namespaces), "nodes": what a
+/// table lists, and where, for a namespaced list.
+fn where_(view: &TableView, all: &str) -> String {
+    let what = plural(view);
+    if view.mode != TableMode::Resource || !view.kind.namespaced {
+        return what.to_owned();
+    }
+    match &view.namespace {
+        Some(ns) => format!("{what} in {ns}"),
+        None => format!("{what} in {all}"),
+    }
 }

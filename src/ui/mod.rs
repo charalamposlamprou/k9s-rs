@@ -18,20 +18,24 @@ use crate::app::prompt::PromptKind;
 use crate::app::{App, Flash, FlashLevel, ServerVersion, TableMode, TextKind, View};
 use crate::feed::WatchHealth;
 
-/// Top to bottom: header, prompt, the view, the breadcrumb, a flash (only
-/// while one shows), the hint bar. Compact mode drops the header and the
-/// hints; fullscreen drops the breadcrumb too.
+/// Top to bottom: header, prompt, the view, the breadcrumb, progress
+/// (only while an action runs), a flash (only while one shows), the hint
+/// bar. Compact mode drops the header and the hints; fullscreen drops the
+/// breadcrumb too.
 pub fn draw(frame: &mut Frame, app: &mut App) {
     let fullscreen = app.fullscreen_now();
     let chrome = u16::from(!app.compact && !fullscreen);
     let prompt_h = u16::from(app.prompt.is_some());
     let crumbs_h = u16::from(!fullscreen);
+    let progress = app.progress_line();
+    let progress_h = u16::from(progress.is_some());
     let flash_h = u16::from(app.flash.is_some());
-    let [header, prompt, body, crumbs, flash, hints] = Layout::vertical([
+    let [header, prompt, body, crumbs, progress_area, flash, hints] = Layout::vertical([
         Constraint::Length(chrome),
         Constraint::Length(prompt_h),
         Constraint::Min(0),
         Constraint::Length(crumbs_h),
+        Constraint::Length(progress_h),
         Constraint::Length(flash_h),
         Constraint::Length(chrome),
     ])
@@ -60,6 +64,9 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     }
     if crumbs_h > 0 {
         draw_crumbs(frame, crumbs, app);
+    }
+    if let Some(line) = progress {
+        draw_progress(frame, progress_area, &line);
     }
     if let Some(f) = &app.flash {
         draw_flash(frame, flash, f);
@@ -217,6 +224,18 @@ fn draw_flash(frame: &mut Frame, area: Rect, f: &Flash) {
         FlashLevel::Error => theme::error(),
     };
     frame.render_widget(Line::styled(format!(" {} {}", f.level.marker(), f.text), style), area);
+}
+
+/// "⠹ draining node-a · evicted 7/11 · 14s": the spinner stands out, the
+/// rest reads like a flash that hasn't landed yet.
+fn draw_progress(frame: &mut Frame, area: Rect, line: &str) {
+    let (spinner, rest) = line.split_at(line.chars().next().map_or(0, char::len_utf8));
+    let line = Line::from(vec![
+        Span::raw(" "),
+        Span::styled(spinner.to_owned(), theme::key()),
+        Span::styled(rest.to_owned(), theme::value()),
+    ]);
+    frame.render_widget(line, area);
 }
 
 /// A hint-bar entry; `priority` 0 is never dropped, higher drops first.

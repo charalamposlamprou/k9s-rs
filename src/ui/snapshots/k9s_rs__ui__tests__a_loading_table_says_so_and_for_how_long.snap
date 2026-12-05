@@ -1,0 +1,14 @@
+---
+source: src/ui/tests.rs
+expression: out
+---
+" k9s-rs  ctx kind-dev │ cluster kind-dev │ user kind-dev │ k8s … │ ns shop                   vX.Y.Z "
+"╭ pods(shop)[…] ───────────────────────────────────────────────────────────────────────────────────╮"
+"│NAME↑   READY    STATUS      RESTARTS  IP    NODE    AGE                                          │"
+"│                                                                                                  │"
+"│                                         loading pods… 3s                                         │"
+"│                                                                                                  │"
+"│                                                                                                  │"
+"╰──────────────────────────────────────────────────────────────────────────────────────────────────╯"
+" pods(shop)                                         <0> all  <1> shop  <2> default  <3> kube-system "
+" <:> command  <?> help  </> filter  <enter> open  <l> logs  <e> edit  <^z> faults  <q> quit         "

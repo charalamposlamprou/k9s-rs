@@ -200,6 +200,8 @@ async fn event_loop(
         saver: Saver::new(memory),
         dark_background,
         titles: TITLE_SAVED.load(Ordering::SeqCst),
+        last_action: 0,
+        first_live_action: 1,
     };
     // Test hook for the terminal-restore check in scripts/: panic once the
     // first frame is on screen.
@@ -389,6 +391,11 @@ struct Executor {
     /// Whether to set the terminal's title: only on a terminal, whose
     /// title was saved at start.
     titles: bool,
+    /// The id of the newest long action; they count up from 1.
+    last_action: u64,
+    /// The first action of the current cluster: progress from older ones
+    /// (still running on the cluster left behind) is dropped.
+    first_live_action: u64,
 }
 
 /// Saves the remembered namespaces off the loop, newest last.
@@ -540,6 +547,11 @@ impl Executor {
             },
             event => event,
         };
+        if let AppEvent::Progress { id, .. } = &event
+            && *id < self.first_live_action
+        {
+            return;
+        }
         if let AppEvent::CopyFallback(text) = &event {
             // On the loop thread, between frames.
             let _ = self.tx.send(AppEvent::Done(match clipboard::write_osc52(text) {
@@ -569,6 +581,9 @@ impl Executor {
         Some(match result {
             Ok((cluster, settings)) => {
                 self.stop_all();
+                // Actions on the old cluster run on, but out of sight; their
+                // results still flash.
+                self.first_live_action = self.last_action + 1;
                 if !self.takeovers.is_empty() {
                     let dropped = std::mem::take(&mut self.takeovers);
                     tracing::warn!(?dropped, "dropping an edit or shell asked for on the previous context");
@@ -696,33 +711,28 @@ impl Executor {
                 self.track(view, handle);
             }
             Effect::DeleteMany { targets, force } => {
-                let tx = tx.clone();
-                tokio::spawn(async move {
-                    // Each call has its own timeout, so the summary still counts.
-                    let res = delete_many(cluster, targets, force).await;
-                    match &res {
-                        Ok(s) => tracing::info!("{s}"),
-                        Err(e) => tracing::warn!("{e}"),
-                    }
-                    let _ = tx.send(AppEvent::Done(res));
-                });
+                let status = Status::new(delete_status(&targets, force));
+                // Each call has its own timeout, so the summary still counts.
+                self.action(status.clone(), async move { delete_many(cluster, targets, force, &status).await });
             }
-            Effect::Scale(target, n) => self.change(format!("scaled {} to {n}", target.label()), async move {
-                cluster.scale(&target.kind, target.namespace.as_deref().unwrap_or_default(), &target.name, n).await
-            }),
-            Effect::Restart(target) => self.change(format!("restarting {}", target.label()), async move {
-                cluster.restart(&target.kind, target.namespace.as_deref().unwrap_or_default(), &target.name).await
-            }),
+            Effect::Scale(target, n) => {
+                let (label, ns) = (target.label(), target.namespace.clone().unwrap_or_default());
+                self.change(format!("scaling {label} to {n}…"), format!("scaled {label} to {n}"), async move {
+                    cluster.scale(&target.kind, &ns, &target.name, n).await
+                })
+            }
+            Effect::Restart(target) => {
+                let (label, ns) = (target.label(), target.namespace.clone().unwrap_or_default());
+                self.change(format!("restarting {label}…"), format!("restarting {label}"), async move {
+                    cluster.restart(&target.kind, &ns, &target.name).await
+                })
+            }
             Effect::Trigger { target, jobs_kind } => {
-                tokio::spawn(async move {
-                    let res = tokio::time::timeout(REQUEST_TIMEOUT, trigger_cronjob(&*cluster, &target, &jobs_kind))
+                let status = Status::new(format!("triggering {}…", target.label()));
+                self.action(status, async move {
+                    tokio::time::timeout(REQUEST_TIMEOUT, trigger_cronjob(&*cluster, &target, &jobs_kind))
                         .await
-                        .unwrap_or_else(|_| Err("timed out".into()));
-                    match &res {
-                        Ok(s) => tracing::info!("{s}"),
-                        Err(e) => tracing::warn!("{e}"),
-                    }
-                    let _ = tx.send(AppEvent::Done(res));
+                        .unwrap_or_else(|_| Err("timed out".into()))
                 });
             }
             Effect::PlanRollback { target, replicasets_kind } => {
@@ -736,17 +746,19 @@ impl Executor {
                 });
             }
             Effect::Rollback { target, current, revision, template } => {
+                let doing = format!("rolling {} back to revision {revision}…", target.label());
                 let done = format!("rolled {} back to revision {revision}", target.label());
                 let patch = rollback_patch(current, template);
-                self.change(done, async move {
+                self.change(doing, done, async move {
                     cluster
                         .patch_json(&target.kind, target.namespace.as_deref().unwrap_or_default(), &target.name, patch)
                         .await
                 });
             }
             Effect::Cordon { node, on } => {
+                let doing = format!("{} {node}…", if on { "cordoning" } else { "uncordoning" });
                 let done = format!("{} {node}", if on { "cordoned" } else { "uncordoned" });
-                self.change(done, async move { cluster.cordon(&node, on).await })
+                self.change(doing, done, async move { cluster.cordon(&node, on).await })
             }
             Effect::PlanDrain { node, pods_kind } => {
                 let context = cluster.info().context.clone();
@@ -758,13 +770,9 @@ impl Executor {
                 });
             }
             Effect::Drain { node, pods_kind } => {
-                tokio::spawn(async move {
-                    let res = drain_node(cluster, &node, &pods_kind, DRAIN_GIVE_UP, DRAIN_RETRY).await;
-                    match &res {
-                        Ok(s) => tracing::info!("{s}"),
-                        Err(e) => tracing::warn!("{e}"),
-                    }
-                    let _ = tx.send(AppEvent::Done(res));
+                let status = Status::new(format!("draining {node}"));
+                self.action(status.clone(), async move {
+                    drain_node(cluster, &node, &pods_kind, DRAIN_GIVE_UP, DRAIN_RETRY, &status).await
                 });
             }
             Effect::Copy(text) => match clipboard::installed_tool() {
@@ -805,25 +813,35 @@ impl Executor {
         }
     }
 
-    /// Runs a change to the cluster and reports how it went.
-    fn change<F>(&self, done: String, fut: F)
+    /// Runs a single change to the cluster: `doing` while it runs, then
+    /// `done` or why not.
+    fn change<F>(&mut self, doing: String, done: String, fut: F)
     where
         F: std::future::Future<Output = Result<(), crate::cluster::ClusterError>> + Send + 'static,
     {
-        let tx = self.tx.clone();
-        tokio::spawn(async move {
-            let res = match tokio::time::timeout(REQUEST_TIMEOUT, fut).await {
+        self.action(Status::new(doing), async move {
+            match tokio::time::timeout(REQUEST_TIMEOUT, fut).await {
                 Ok(Ok(())) => Ok(done),
                 Ok(Err(e)) => Err(e.to_string()),
                 Err(_) => Err("timed out".into()),
-            };
-            if let Err(e) = &res {
-                tracing::warn!("{e}");
-            } else {
-                tracing::info!("{}", res.as_ref().unwrap());
             }
-            let _ = tx.send(AppEvent::Done(res));
         });
+    }
+
+    /// The next action's id.
+    fn action_id(&mut self) -> u64 {
+        self.last_action += 1;
+        self.last_action
+    }
+
+    /// Runs a long action under a new id: what `status` says, as it
+    /// changes, then how it ended.
+    fn action<F>(&mut self, status: Status, work: F)
+    where
+        F: std::future::Future<Output = Result<String, String>> + Send + 'static,
+    {
+        let id = self.action_id();
+        tokio::spawn(report(id, self.tx.clone(), status, work));
     }
 
     fn track(&mut self, view: ViewId, handle: JoinHandle<()>) {
@@ -841,6 +859,59 @@ impl Executor {
         }
         self.forwards.stop_all(&self.tx);
     }
+}
+
+/// Progress is sent at most this often (4 a second): counts that change
+/// faster are coalesced.
+const PROGRESS_EVERY: Duration = Duration::from_millis(250);
+
+/// What a running action says it is doing, shared with its reporter.
+#[derive(Clone, Default)]
+struct Status(Arc<Mutex<String>>);
+
+impl Status {
+    fn new(text: String) -> Self {
+        Self(Arc::new(Mutex::new(text)))
+    }
+
+    fn set(&self, text: String) {
+        *self.0.lock().expect("not poisoned") = text;
+    }
+
+    fn get(&self) -> String {
+        self.0.lock().expect("not poisoned").clone()
+    }
+}
+
+/// Runs `work`, telling the app what `status` says when it starts and
+/// whenever it changes (throttled), then how it ended, all under `id`.
+async fn report<F>(id: u64, tx: UnboundedSender<AppEvent>, status: Status, work: F)
+where
+    F: std::future::Future<Output = Result<String, String>>,
+{
+    let mut last = status.get();
+    let _ = tx.send(AppEvent::Progress { id, text: last.clone() });
+    let mut every = tokio::time::interval(PROGRESS_EVERY);
+    every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    every.tick().await;
+    tokio::pin!(work);
+    let result = loop {
+        tokio::select! {
+            result = &mut work => break result,
+            _ = every.tick() => {
+                let now = status.get();
+                if now != last {
+                    let _ = tx.send(AppEvent::Progress { id, text: now.clone() });
+                    last = now;
+                }
+            }
+        }
+    };
+    match &result {
+        Ok(s) => tracing::info!("{s}"),
+        Err(e) => tracing::warn!("{e}"),
+    }
+    let _ = tx.send(AppEvent::Finished { id, result });
 }
 
 /// Creates a Job from the cronjob, as a manual run.
@@ -970,6 +1041,7 @@ async fn drain_node(
     pods_kind: &ResourceKind,
     give_up: Duration,
     retry: Duration,
+    status: &Status,
 ) -> Result<String, String> {
     match tokio::time::timeout(REQUEST_TIMEOUT, cluster.cordon(node, true)).await {
         Ok(Ok(())) => {}
@@ -981,22 +1053,57 @@ async fn drain_node(
         .await
         .unwrap_or_else(|_| Err("timed out".into()))
         .map_err(|e| format!("cordoned {node}, but listing its pods: {e}"))?;
+    // (evicted, refused for now and retrying), for the progress line.
+    let counts = Mutex::new((0usize, 0usize));
+    let total = plan.evict.len();
+    let tell = |change: &dyn Fn(&mut (usize, usize))| {
+        let mut c = counts.lock().expect("not poisoned");
+        change(&mut c);
+        let mut text = format!("draining {node} · evicted {}/{total}", c.0);
+        if c.1 > 0 {
+            text.push_str(&format!(" · {} refused (429), retrying", c.1));
+        }
+        status.set(text);
+    };
+    tell(&|_| {});
     // All at once: every pod retries until the shared deadline, so pods a
     // budget holds back can't starve the ones queued behind them.
     let calls = plan.evict.iter().map(|(ns, name)| {
-        let (cluster, ns, name) = (cluster.clone(), ns.clone(), name.clone());
+        let (cluster, ns, name, tell) = (cluster.clone(), ns.clone(), name.clone(), &tell);
         async move {
+            let mut refused = false;
+            // Out of the retrying count, however this pod ends.
+            let settle = |refused: bool, evicted: bool| {
+                tell(&|c| {
+                    c.1 -= usize::from(refused);
+                    c.0 += usize::from(evicted);
+                })
+            };
             loop {
                 match tokio::time::timeout(REQUEST_TIMEOUT, cluster.evict(&ns, &name)).await {
-                    Ok(Ok(())) => return Ok(Eviction::Done),
+                    Ok(Ok(())) => {
+                        settle(refused, true);
+                        return Ok(Eviction::Done);
+                    }
                     Ok(Err(ClusterError::Blocked(_))) if tokio::time::Instant::now() + retry <= deadline => {
+                        if !refused {
+                            refused = true;
+                            tell(&|c| c.1 += 1);
+                        }
                         tokio::time::sleep(retry).await;
                     }
                     Ok(Err(ClusterError::Blocked(why))) => {
+                        settle(refused, false);
                         return Ok(Eviction::Refused { budget: why.contains("disruption budget") });
                     }
-                    Ok(Err(e)) => return Err(format!("{ns}/{name}: {e}")),
-                    Err(_) => return Err(format!("{ns}/{name}: timed out")),
+                    Ok(Err(e)) => {
+                        settle(refused, false);
+                        return Err(format!("{ns}/{name}: {e}"));
+                    }
+                    Err(_) => {
+                        settle(refused, false);
+                        return Err(format!("{ns}/{name}: timed out"));
+                    }
                 }
             }
         }
@@ -1027,16 +1134,23 @@ async fn drain_node(
 /// Deletes (or kills) every target, up to 8 at a time, and summarizes:
 /// "deleted 3 pods", or "deleted 4 of 5 pods: <first error>" when some failed
 /// (an error, so it is flashed red).
-async fn delete_many(cluster: Arc<dyn Cluster>, targets: Vec<ObjectRef>, force: bool) -> Result<String, String> {
+async fn delete_many(
+    cluster: Arc<dyn Cluster>,
+    targets: Vec<ObjectRef>,
+    force: bool,
+    status: &Status,
+) -> Result<String, String> {
     let total = targets.len();
     let what = targets.first().map_or("objects", |t| t.kind.plural.as_str()).to_owned();
     let single = (total == 1).then(|| targets[0].label());
+    let finished = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let calls: Vec<BoxFuture<'static, Result<(), String>>> = targets
         .into_iter()
         .map(|t| {
-            let cluster = cluster.clone();
+            let (cluster, finished, status) = (cluster.clone(), finished.clone(), status.clone());
+            let what = what.clone();
             let call = async move {
-                match tokio::time::timeout(
+                let res = match tokio::time::timeout(
                     REQUEST_TIMEOUT,
                     cluster.delete(&t.kind, t.namespace.as_deref(), &t.name, force),
                 )
@@ -1044,7 +1158,14 @@ async fn delete_many(cluster: Arc<dyn Cluster>, targets: Vec<ObjectRef>, force: 
                 {
                     Ok(done) => done.map_err(|e| format!("{}: {e}", t.name)),
                     Err(_) => Err(format!("{}: timed out", t.name)),
+                };
+                // Counted as each ends: `buffered` hands results back in
+                // order, so one slow call would hold the count back.
+                let n = finished.fetch_add(1, Ordering::SeqCst) + 1;
+                if total > 1 {
+                    status.set(delete_count(force, n, total, &what));
                 }
+                res
             };
             FutureExt::boxed(call)
         })
@@ -1061,6 +1182,20 @@ async fn delete_many(cluster: Arc<dyn Cluster>, targets: Vec<ObjectRef>, force: 
     }
 }
 
+/// What a bulk delete says as it starts: "deleting 0/5 pods", or
+/// "killing pod shop/web-1…" for one.
+fn delete_status(targets: &[ObjectRef], force: bool) -> String {
+    match targets {
+        [one] => format!("{} {}…", if force { "killing" } else { "deleting" }, one.label()),
+        _ => delete_count(force, 0, targets.len(), targets.first().map_or("objects", |t| t.kind.plural.as_str())),
+    }
+}
+
+/// "deleting 3/5 pods", "killing 1/2 pods".
+fn delete_count(force: bool, finished: usize, total: usize, what: &str) -> String {
+    format!("{} {finished}/{total} {what}", if force { "killing" } else { "deleting" })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1075,9 +1210,18 @@ mod tests {
     async fn bulk_delete_summarizes() {
         let cluster = Arc::new(FakeCluster::new());
         let targets: Vec<_> = ["a", "b", "c"].map(target).into();
-        assert_eq!(delete_many(cluster.clone(), targets.clone(), false).await, Ok("deleted 3 pods".into()));
-        assert_eq!(delete_many(cluster.clone(), targets.clone(), true).await, Ok("killed 3 pods".into()));
-        assert_eq!(delete_many(cluster.clone(), targets[..1].to_vec(), true).await, Ok("killed pod shop/a".into()));
+        assert_eq!(
+            delete_many(cluster.clone(), targets.clone(), false, &Status::default()).await,
+            Ok("deleted 3 pods".into())
+        );
+        assert_eq!(
+            delete_many(cluster.clone(), targets.clone(), true, &Status::default()).await,
+            Ok("killed 3 pods".into())
+        );
+        assert_eq!(
+            delete_many(cluster.clone(), targets[..1].to_vec(), true, &Status::default()).await,
+            Ok("killed pod shop/a".into())
+        );
         let changes = cluster.changes.lock().unwrap().clone();
         assert_eq!(changes.len(), 7);
         assert_eq!(changes[0], "delete pods shop/a");
@@ -1091,12 +1235,12 @@ mod tests {
         let cluster = Arc::new(cluster);
         let targets: Vec<_> = ["p1", "p2", "p3", "p4", "p5"].map(target).into();
         assert_eq!(
-            delete_many(cluster.clone(), targets.clone(), false).await,
+            delete_many(cluster.clone(), targets.clone(), false, &Status::default()).await,
             Err("deleted 4 of 5 pods: p3: p3 is protected".into())
         );
         assert_eq!(cluster.changes.lock().unwrap().len(), 4);
         assert_eq!(
-            delete_many(cluster.clone(), targets[2..3].to_vec(), false).await,
+            delete_many(cluster.clone(), targets[2..3].to_vec(), false, &Status::default()).await,
             Err("p3: p3 is protected".into())
         );
     }
@@ -1130,7 +1274,7 @@ mod tests {
     }
 
     async fn drain(cluster: Arc<FakeCluster>) -> Result<String, String> {
-        drain_node(cluster, "n1", &pods_kind(), DRAIN_GIVE_UP, DRAIN_RETRY).await
+        drain_node(cluster, "n1", &pods_kind(), DRAIN_GIVE_UP, DRAIN_RETRY, &Status::default()).await
     }
 
     #[tokio::test(start_paused = true)]
@@ -1301,7 +1445,7 @@ mod tests {
     #[tokio::test]
     async fn drain_reports_a_failed_cordon() {
         let cluster = Arc::new(crate::cluster::disconnected::Disconnected::new(Vec::new()));
-        let res = drain_node(cluster, "n1", &pods_kind(), DRAIN_GIVE_UP, DRAIN_RETRY).await;
+        let res = drain_node(cluster, "n1", &pods_kind(), DRAIN_GIVE_UP, DRAIN_RETRY, &Status::default()).await;
         assert_eq!(res, Err("cordoning n1: no context selected".into()));
     }
 
@@ -1313,7 +1457,7 @@ mod tests {
         let targets: Vec<_> = ["p1", "p2", "p3", "p4", "p5"].map(target).into();
         let start = tokio::time::Instant::now();
         assert_eq!(
-            delete_many(cluster.clone(), targets, false).await,
+            delete_many(cluster.clone(), targets, false, &Status::default()).await,
             Err("deleted 4 of 5 pods: p3: timed out".into())
         );
         assert_eq!(start.elapsed(), REQUEST_TIMEOUT);
@@ -1338,8 +1482,116 @@ mod tests {
             saver: Saver::new(memory),
             dark_background: true,
             titles: false,
+            last_action: 0,
+            first_live_action: 1,
         };
         (exec, rx)
+    }
+
+    /// Every Progress of one action, then how it finished; all under one id.
+    async fn progress_until_finished(
+        rx: &mut mpsc::UnboundedReceiver<AppEvent>,
+    ) -> (u64, Vec<String>, Result<String, String>) {
+        let mut texts = Vec::new();
+        let mut seen = None;
+        loop {
+            match rx.recv().await {
+                Some(AppEvent::Progress { id, text }) => {
+                    assert_eq!(*seen.get_or_insert(id), id, "one id per action");
+                    texts.push(text);
+                }
+                Some(AppEvent::Finished { id, result }) => {
+                    assert_eq!(*seen.get_or_insert(id), id, "finished under the progress id");
+                    return (id, texts, result);
+                }
+                other => panic!("expected progress, got {other:?}"),
+            }
+        }
+    }
+
+    /// The 2 in "…evicted 2/3…" or "deleting 2/5 pods".
+    fn done_count(text: &str) -> usize {
+        let fraction = text.split(' ').find(|w| w.contains('/')).expect(text);
+        fraction.split('/').next().unwrap().parse().unwrap()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_drain_reports_its_counts_as_it_goes_then_finishes_under_the_same_id() {
+        let cluster = cluster_with(&["a", "b", "slow"]);
+        cluster.evict_blocked.lock().unwrap().insert("shop/slow".into(), 3);
+        let (mut exec, mut rx) = executor(Arc::new(cluster));
+        exec.run(Effect::Drain { node: "n1".into(), pods_kind: Box::new(pods_kind()) });
+        let (_, texts, result) = progress_until_finished(&mut rx).await;
+        assert_eq!(result, Ok("drained n1: evicted 3".into()));
+        assert_eq!(texts[0], "draining n1", "{texts:?}");
+        assert!(texts.contains(&"draining n1 · evicted 2/3 · 1 refused (429), retrying".to_owned()), "{texts:?}");
+        let counts: Vec<usize> = texts[1..].iter().map(|t| done_count(t)).collect();
+        assert!(counts.windows(2).all(|w| w[0] <= w[1]), "{texts:?}");
+        // Throttled: a 6 s drain doesn't send a Progress per poll.
+        assert!(texts.len() <= 6 * 4 + 2, "{}", texts.len());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_bulk_delete_counts_up_and_each_action_gets_its_own_id() {
+        let mut cluster = FakeCluster::new();
+        cluster.delete_hanging = vec!["p3".into()];
+        let (mut exec, mut rx) = executor(Arc::new(cluster));
+        let targets: Vec<_> = ["p1", "p2", "p3", "p4", "p5"].map(target).into();
+        exec.run(Effect::DeleteMany { targets: targets.clone(), force: false });
+        let (first, texts, result) = progress_until_finished(&mut rx).await;
+        assert_eq!(texts.first().map(String::as_str), Some("deleting 0/5 pods"), "{texts:?}");
+        assert_eq!(texts.last().map(String::as_str), Some("deleting 4/5 pods"), "{texts:?}");
+        assert_eq!(result, Err("deleted 4 of 5 pods: p3: timed out".into()));
+        exec.run(Effect::DeleteMany { targets: targets[..2].to_vec(), force: true });
+        let (second, texts, _) = progress_until_finished(&mut rx).await;
+        assert_ne!(first, second);
+        assert_eq!(texts[0], "killing 0/2 pods");
+    }
+
+    #[tokio::test]
+    async fn a_single_call_action_says_what_it_is_doing_until_it_is_done() {
+        let (mut exec, mut rx) = executor(Arc::new(FakeCluster::new()));
+        exec.run(Effect::Restart(Box::new(object("deploy", "web"))));
+        let (_, texts, result) = progress_until_finished(&mut rx).await;
+        assert_eq!(texts, ["restarting deployment shop/web…"]);
+        assert_eq!(result, Ok("restarting deployment shop/web".into()));
+        exec.run(Effect::Scale(Box::new(object("deploy", "web")), 3));
+        let (_, texts, _) = progress_until_finished(&mut rx).await;
+        assert_eq!(texts, ["scaling deployment shop/web to 3…"]);
+    }
+
+    #[tokio::test]
+    async fn progress_from_before_a_context_switch_is_dropped() {
+        let (mut exec, _rx) = executor(Arc::new(FakeCluster::new()));
+        exec.connector = Arc::new(|context| {
+            Box::pin(async move {
+                let mut cluster = FakeCluster::new();
+                cluster.info.context = context;
+                Ok((Arc::new(cluster) as Arc<dyn Cluster>, Settings::default()))
+            })
+        });
+        let start = crate::app::StartView::default();
+        let mut app = App::connected(FakeCluster::info(), Settings::default(), Remembered::default(), start);
+        let old = exec.action_id();
+        exec.handle(&mut app, AppEvent::Progress { id: old, text: "draining n1".into() });
+        assert_eq!(app.in_flight.len(), 1);
+        exec.switch_gen = 1;
+        let connected = crate::app::Connected {
+            generation: 1,
+            result: Ok((Arc::new(FakeCluster::new()) as Arc<dyn Cluster>, Settings::default())),
+            remembered: Remembered::default(),
+        };
+        exec.handle(&mut app, AppEvent::Connected(Box::new(connected)));
+        assert!(app.in_flight.is_empty());
+        // The old drain is still running: its next count must not come back.
+        exec.handle(&mut app, AppEvent::Progress { id: old, text: "draining n1 · evicted 1/2".into() });
+        assert!(app.in_flight.is_empty());
+        // Its end is still told.
+        exec.handle(&mut app, AppEvent::Finished { id: old, result: Ok("drained n1: evicted 2".into()) });
+        assert_eq!(app.flash.as_ref().map(|f| f.text.as_str()), Some("drained n1: evicted 2"));
+        let new = exec.action_id();
+        exec.handle(&mut app, AppEvent::Progress { id: new, text: "restarting deployment shop/web…".into() });
+        assert_eq!(app.in_flight.len(), 1);
     }
 
     #[test]
@@ -1525,9 +1777,9 @@ mod tests {
         };
         let template = serde_json::json!({"metadata": {"labels": {"app": "web"}}, "spec": {"containers": []}});
         exec.run(Effect::Rollback { target: Box::new(target), current: 3, revision: 2, template: template.clone() });
-        assert!(
-            matches!(rx.recv().await, Some(AppEvent::Done(Ok(m))) if m == "rolled deployment shop/web back to revision 2")
-        );
+        let (_, texts, result) = progress_until_finished(&mut rx).await;
+        assert_eq!(texts, ["rolling deployment shop/web back to revision 2…"]);
+        assert_eq!(result, Ok("rolled deployment shop/web back to revision 2".into()));
         let patches = cluster.patches.lock().unwrap().clone();
         assert_eq!(
             patches,
@@ -1560,7 +1812,9 @@ mod tests {
             name: "nightly".into(),
         };
         exec.run(Effect::Trigger { target: Box::new(target), jobs_kind: Box::new(reg.lookup("job").unwrap().clone()) });
-        assert!(matches!(rx.recv().await, Some(AppEvent::Done(Ok(m))) if m.starts_with("created job nightly-manual-")));
+        let (_, texts, result) = progress_until_finished(&mut rx).await;
+        assert_eq!(texts, ["triggering cronjob shop/nightly…"]);
+        assert!(result.as_ref().is_ok_and(|m| m.starts_with("created job nightly-manual-")), "{result:?}");
         let created = cluster.created.lock().unwrap().clone();
         let [job] = &created[..] else { panic!("{created:?}") };
         let annotations = job.metadata.annotations.as_ref().unwrap();

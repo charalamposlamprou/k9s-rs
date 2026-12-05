@@ -155,6 +155,18 @@ pub enum AppEvent {
     /// A change to the cluster went through (a message for the user) or
     /// didn't.
     Done(Result<String, String>),
+    /// A long action (a drain, a bulk delete, a restart…) is running:
+    /// what it is doing now. The runtime numbers its actions; the first
+    /// `Progress` of an id starts it, and its `Finished` ends it.
+    Progress {
+        id: u64,
+        text: String,
+    },
+    /// A long action ended: as [`AppEvent::Done`], and its progress goes.
+    Finished {
+        id: u64,
+        result: Result<String, String>,
+    },
     /// Back from a shell or the editor.
     Resumed(Result<String, String>),
     /// The clipboard command failed or stalled: the runtime tries OSC 52.
@@ -221,8 +233,9 @@ pub enum Effect {
         /// The last namespace used; all namespaces is never saved.
         namespace: String,
     },
-    /// Deletes (or, with `force`, kills) every target; one summary comes
-    /// back as [`AppEvent::Done`].
+    /// Deletes (or, with `force`, kills) every target, reporting
+    /// [`AppEvent::Progress`] as it goes; one summary comes back as
+    /// [`AppEvent::Finished`].
     DeleteMany {
         targets: Vec<ObjectRef>,
         force: bool,
@@ -260,8 +273,9 @@ pub enum Effect {
         pods_kind: Box<ResourceKind>,
     },
     /// Cordons the node, then lists its pods again and evicts them,
-    /// retrying the ones a disruption budget refuses; one summary comes
-    /// back as [`AppEvent::Done`].
+    /// retrying the ones a disruption budget refuses, reporting
+    /// [`AppEvent::Progress`]; one summary comes back as
+    /// [`AppEvent::Finished`].
     Drain {
         node: String,
         pods_kind: Box<ResourceKind>,
@@ -344,6 +358,34 @@ impl Flash {
     }
 }
 
+/// A long action that hasn't finished: a drain, a bulk delete, a restart,
+/// or the app itself waiting for discovery.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InFlight {
+    pub id: u64,
+    pub text: String,
+    /// When it started, by the event clock; `None` if it started before
+    /// the clock's first reading, which then stands in.
+    pub started: Option<Instant>,
+}
+
+/// The id of the app's own wait for discovery; the runtime numbers its
+/// actions from 1.
+pub const DISCOVERY_WAIT: u64 = 0;
+
+/// A braille spinner, one frame per second of an action's age.
+const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+
+/// "14s", "1m05s", "1h02m".
+fn elapsed_text(d: Duration) -> String {
+    let s = d.as_secs();
+    match s {
+        0..60 => format!("{s}s"),
+        60..3600 => format!("{}m{:02}s", s / 60, s % 60),
+        _ => format!("{}h{:02}m", s / 3600, s / 60 % 60),
+    }
+}
+
 /// What the command line asked to open first.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StartView {
@@ -376,6 +418,9 @@ pub struct App {
     pub help: HelpState,
     /// The running port-forwards, as the runtime last reported them.
     pub forwards: Vec<ForwardInfo>,
+    /// Long actions still running, oldest first; the progress line shows
+    /// the newest.
+    pub in_flight: Vec<InFlight>,
     /// The local-port input of the forward just asked for, and the port
     /// typed: reopened, with the error, if the bind fails.
     pending_forward: Option<(Input, u16)>,
@@ -435,6 +480,7 @@ impl App {
             help_scroll: Cell::new(0),
             help: HelpState::default(),
             forwards: Vec::new(),
+            in_flight: Vec::new(),
             pending_forward: None,
             history: Vec::new(),
             history_pos: 0,
@@ -567,8 +613,8 @@ impl App {
         } else if self.registry.lookup(&name).is_some() {
             effects.extend(self.open_start(&name));
         } else {
-            // A CRD's name: discovery may know it.
-            self.flash_info(waiting_text(&name));
+            // A CRD's name: discovery may know it. Pending, so a spinner.
+            self.start_action(DISCOVERY_WAIT, waiting_text(&name));
             self.pending_start = Some(name);
         }
         // Last, with the namespace the start view settled on.
@@ -639,9 +685,7 @@ impl App {
     /// Opens a start view discovery was holding back, unless the user has
     /// already opened something meanwhile.
     fn open_pending_start(&mut self, name: &str) -> Vec<Effect> {
-        if self.flash.as_ref().is_some_and(|f| f.text.starts_with(WAITING)) {
-            self.flash = None;
-        }
+        self.finish_action(DISCOVERY_WAIT);
         if self.views.is_empty() { self.open_start(name) } else { Vec::new() }
     }
 
@@ -892,6 +936,15 @@ impl App {
                     Err(e) => self.flash_error(e),
                 }
             }
+            AppEvent::Progress { id, text } => self.start_action(id, text),
+            AppEvent::Finished { id, result } => {
+                self.finish_action(id);
+                match result {
+                    Ok(msg) if !msg.is_empty() => self.flash_info(msg),
+                    Ok(_) => {}
+                    Err(e) => self.flash_error(e),
+                }
+            }
             AppEvent::Done(res) | AppEvent::Resumed(res) => match res {
                 Ok(msg) if !msg.is_empty() => self.flash_info(msg),
                 Ok(_) => self.dirty = true,
@@ -938,7 +991,48 @@ impl App {
     fn advance_clock(&mut self, at: Instant) -> Instant {
         let clock = self.clock.map_or(at, |c| c.max(at));
         self.clock = Some(clock);
+        // What started before the first reading starts now.
+        for a in &mut self.in_flight {
+            a.started.get_or_insert(clock);
+        }
+        for v in &mut self.views {
+            if let View::Table(t) = v {
+                t.opened.get_or_insert(clock);
+            }
+        }
         clock
+    }
+
+    /// A long action started, or says what it's doing now.
+    fn start_action(&mut self, id: u64, text: String) {
+        match self.in_flight.iter_mut().find(|a| a.id == id) {
+            Some(a) => a.text = text,
+            None => self.in_flight.push(InFlight { id, text, started: self.clock }),
+        }
+        self.dirty = true;
+    }
+
+    fn finish_action(&mut self, id: u64) {
+        let before = self.in_flight.len();
+        self.in_flight.retain(|a| a.id != id);
+        self.dirty |= self.in_flight.len() != before;
+    }
+
+    /// "⠹ draining node-a · evicted 7/11 · 14s", the newest action with
+    /// how many more run; `None` while nothing does. The spinner turns
+    /// with the action's own age, so only the clock moves it.
+    pub fn progress_line(&self) -> Option<String> {
+        let newest = self.in_flight.last()?;
+        let elapsed = match (self.clock, newest.started) {
+            (Some(now), Some(started)) => now.saturating_duration_since(started),
+            _ => Duration::ZERO,
+        };
+        let frame = SPINNER[(elapsed.as_secs() % SPINNER.len() as u64) as usize];
+        let mut line = format!("{frame} {} · {}", newest.text, elapsed_text(elapsed));
+        if self.in_flight.len() > 1 {
+            line.push_str(&format!(" · +{} more", self.in_flight.len() - 1));
+        }
+        Some(line)
     }
 
     fn table_by_id(&mut self, id: ViewId) -> Option<&mut TableView> {
@@ -1813,6 +1907,7 @@ impl App {
             parent: None,
             model,
             health: WatchHealth::Live,
+            opened: self.clock,
         }));
         Vec::new()
     }
@@ -2155,6 +2250,7 @@ impl App {
             parent,
             model: TableModel::new(columns),
             health: WatchHealth::Live,
+            opened: self.clock,
         }));
         effect
     }
@@ -2422,6 +2518,7 @@ impl App {
             parent: None,
             model,
             health: WatchHealth::Live,
+            opened: self.clock,
         }));
         Vec::new()
     }

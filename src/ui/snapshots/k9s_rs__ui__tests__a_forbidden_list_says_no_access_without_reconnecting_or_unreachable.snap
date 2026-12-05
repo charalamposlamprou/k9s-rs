@@ -1,0 +1,14 @@
+---
+source: src/ui/tests.rs
+expression: out
+---
+" k9s-rs  ctx kind-dev │ cluster kind-dev │ user kind-dev │ k8s v1.35.0 │ ns shop                                                     vX.Y.Z "
+"╭ pods(shop)[…] ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮"
+"│NAME↑   READY    STATUS      RESTARTS  IP    NODE    AGE                                                                                  │"
+"│no access: list pods in shop                                                                                                              │"
+"│pods is forbidden: User "dev" cannot list resource "pods" in API group "" in the namespace "shop"                                         │"
+"│                                                                                                                                          │"
+"│                                                                                                                                          │"
+"╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯"
+" pods(shop)                                                                                 <0> all  <1> shop  <2> default  <3> kube-system "
+" <:> command  <?> help  </> filter  <enter> open  <y> yaml  <l> logs  <e> edit  <^d> delete  <^k> kill  <s> shell  <^z> faults  <q> quit    "

@@ -50,6 +50,9 @@ pub struct TableView {
     pub parent: Option<String>,
     pub model: TableModel,
     pub health: WatchHealth,
+    /// When it was opened, by the event clock (`None` before its first
+    /// reading), for how long it has been loading.
+    pub opened: Option<std::time::Instant>,
 }
 
 impl TableView {
@@ -305,6 +308,9 @@ impl ExplainView {
     }
 }
 
+// A stack of a few views: boxing tables would cost more indirection than
+// the size difference costs memory.
+#[allow(clippy::large_enum_variant)]
 pub enum View {
     Table(TableView),
     Text(TextView),

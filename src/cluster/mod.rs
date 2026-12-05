@@ -96,6 +96,9 @@ pub enum WatchEvent {
     Apply(DynamicObject),
     Delete(DynamicObject),
     Error(String),
+    /// The server refused to list (HTTP 403), with its message. Retried
+    /// like any error, in case access is granted.
+    Forbidden(String),
 }
 
 /// A byte stream to a port on a pod.
