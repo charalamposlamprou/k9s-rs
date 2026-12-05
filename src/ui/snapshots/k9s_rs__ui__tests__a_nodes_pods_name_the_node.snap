@@ -1,0 +1,14 @@
+---
+source: src/ui/tests.rs
+expression: out
+---
+" k9s-rs  ctx kind-dev │ cluster kind-dev │ user kind-dev │ k8s … │ ns shop                   vX.Y.Z "
+"╭ pods(all)[2] node/w1 ────────────────────────────────────────────────────────────────────────────╮"
+"│NAMESPACE      NAME↑       READY    STATUS       RESTARTS  IP          NODE      AGE              │"
+"▌kube-system    proxy-w1    1/1      Running             1  10.0.0.1    node-a    60m              │"
+"│shop           web-1       1/1      Running             0  10.0.0.0    node-a    60s              │"
+"│                                                                                                  │"
+"│                                                                                                  │"
+"╰──────────────────────────────────────────────────────────────────────────────────────────────────╯"
+" nodes › pods(all) node/w1                                                                          "
+" <:> command  <?> help  </> filter  <esc> back  <enter> open  <l> logs  <^z> faults  <q> quit       "

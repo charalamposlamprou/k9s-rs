@@ -99,7 +99,7 @@ fn node() {
                        "addresses": [{"type": "InternalIP", "address": "172.18.0.2"}]}
         }),
     );
-    assert_eq!(cells(&r), vec!["Ready,SchedulingDisabled", "control-plane", "v1.33.1", "172.18.0.2", ""]);
+    assert_eq!(cells(&r), vec!["Ready,SchedulingDisabled", "control-plane", "…", "v1.33.1", "172.18.0.2", ""]);
     assert_eq!(r.health, Health::Warn);
 }
 

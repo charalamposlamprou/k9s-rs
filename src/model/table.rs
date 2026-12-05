@@ -143,6 +143,11 @@ impl TableModel {
         self.rows.len()
     }
 
+    /// Every row, filtered out or not, in no particular order.
+    pub fn rows(&self) -> &[RowRef] {
+        &self.rows
+    }
+
     pub fn sort(&self) -> Sort {
         self.sort
     }

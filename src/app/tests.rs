@@ -1,5 +1,6 @@
 use super::*;
 use crate::cluster::fake::FakeCluster;
+use crate::feed::PodCounts;
 use crate::model::ports::PortChoice;
 use crate::model::row::Row;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -2025,6 +2026,7 @@ fn r_on_a_node_plans_a_drain_and_the_confirmation_lists_the_plan() {
     assert_eq!((node.as_str(), pods_kind.plural.as_str()), ("n1", "pods"));
     let plan = DrainPlan {
         evict: vec![("shop".into(), "a".into(), "u-a".into()), ("shop".into(), "b".into(), "u-b".into())],
+        finished: vec![("shop".into(), "job-1".into(), "u-j".into())],
         daemonset: 3,
         mirror: 1,
         terminating: 1,
@@ -2041,6 +2043,7 @@ fn r_on_a_node_plans_a_drain_and_the_confirmation_lists_the_plan() {
             "cordon it, then evict 2 pods",
             "shop/a",
             "shop/b",
+            "removes 1 finished pod",
             "skips 3 DaemonSet pods, 1 static pod and 1 terminating pod",
             "1 pod uses emptyDir: its data is lost",
             "2 pods have no controller: they won't come back",
@@ -2083,6 +2086,26 @@ fn a_drain_dialog_lists_the_first_five_pods_and_counts_the_rest() {
     assert_eq!(&c.lines[2..7], ["shop/p0", "shop/p1", "shop/p2", "shop/p3", "shop/p4"]);
     assert_eq!(c.lines[7], "…and 3 more");
     assert_eq!(c.lines.len(), 8);
+}
+
+#[test]
+fn a_drain_dialog_counts_finished_pods_after_the_evict_list() {
+    let mut app = nodes_app("Ready");
+    let finished = (0..3).map(|i| ("shop".to_owned(), format!("job-{i}"), format!("u{i}"))).collect();
+    let evict = vec![("shop".to_owned(), "web".to_owned(), "u-w".to_owned())];
+    let plan = DrainPlan { evict, finished, daemonset: 1, ..DrainPlan::default() };
+    app.update(AppEvent::DrainPlanned { context: "kind-dev".into(), node: "n1".into(), plan: Ok(plan) });
+    let Some(Overlay::Confirm(c)) = &app.overlay else { panic!() };
+    assert_eq!(
+        c.lines,
+        [
+            "Drain node n1?",
+            "cordon it, then evict 1 pod",
+            "shop/web",
+            "removes 3 finished pods",
+            "skips 1 DaemonSet pod"
+        ]
+    );
 }
 
 #[test]
@@ -3547,4 +3570,139 @@ fn esc_clearing_the_filter_while_paused_keeps_the_first_line_shown() {
     let l = top_logs(&app);
     assert!(l.filter.is_none() && !l.follow, "cleared, still paused");
     assert_eq!(first(&app), "error 30", "the same line, unfiltered");
+}
+
+/// Node rows as the feed projects them: STATUS, ROLES, PODS (not yet
+/// counted), VERSION, INTERNAL-IP, AGE.
+fn node_rows(names: &[&str]) -> Vec<RowRef> {
+    names
+        .iter()
+        .map(|n| {
+            row_with(n, "", |r| {
+                r.key = format!("uid-{n}");
+                r.cells = ["Ready", "<none>", "…", "v1.35.0", "10.0.0.1", ""].map(String::from).into();
+            })
+        })
+        .collect()
+}
+
+fn pods_cells(app: &App) -> Vec<(String, String)> {
+    let t = top_table(app);
+    let i = t.model.column("PODS").expect("a PODS column");
+    let mut cells: Vec<_> = (0..t.model.len())
+        .map(|n| {
+            let r = t.model.row(n).expect("a row");
+            (r.name.clone(), r.cells[i].clone())
+        })
+        .collect();
+    cells.sort();
+    cells
+}
+
+#[test]
+fn enter_on_a_node_opens_its_pods_in_all_namespaces() {
+    let mut app = app();
+    type_str(&mut app, ":nodes\n");
+    set_rows(&mut app, node_rows(&["n1", "n2"]));
+    let effects = app.update(key(KeyCode::Enter));
+    let Effect::Watch { kind, params, count_pods, .. } = &effects[0] else { panic!("{effects:?}") };
+    assert_eq!(kind.plural, "pods");
+    assert_eq!(
+        params,
+        &WatchParams { namespace: None, label_selector: None, field_selector: Some("spec.nodeName=n1".into()) }
+    );
+    assert!(count_pods.is_none(), "a pods table counts nothing");
+    let t = top_table(&app);
+    assert_eq!(t.parent.as_deref(), Some("node/n1"));
+    assert_eq!(t.title(), "pods(all) node/n1");
+    assert!(t.shows_namespace());
+    assert_eq!(app.views.len(), 2);
+    // Namespace keys don't apply to a drilled-down list.
+    assert!(type_str(&mut app, "0").is_empty());
+    // esc goes back to the nodes, stopping the pods' watch.
+    let child = top_table(&app).id;
+    let effects = app.update(key(KeyCode::Esc));
+    assert!(matches!(effects[..], [Effect::Unwatch(id)] if id == child), "{effects:?}");
+    assert_eq!(top_table(&app).kind.plural, "nodes");
+}
+
+#[test]
+fn label_filter_on_a_nodes_pods_keeps_the_field_selector() {
+    let mut app = app();
+    type_str(&mut app, ":nodes\n");
+    set_rows(&mut app, node_rows(&["n1"]));
+    app.update(key(KeyCode::Enter));
+    let effects = type_str(&mut app, "/-l app=web\n");
+    let params = watch_params(&effects);
+    assert_eq!(params.field_selector.as_deref(), Some("spec.nodeName=n1"));
+    assert_eq!(params.label_selector.as_deref(), Some("app=web"));
+    assert_eq!(params.namespace, None);
+    assert_eq!(top_table(&app).title(), "pods(all) node/n1");
+    // Clearing it keeps the field selector too.
+    let effects = app.update(key(KeyCode::Esc));
+    let params = watch_params(&effects);
+    assert_eq!(params.field_selector.as_deref(), Some("spec.nodeName=n1"));
+    assert_eq!(params.label_selector, None);
+}
+
+#[test]
+fn a_nodes_table_counts_pods_while_it_is_open() {
+    let mut app = app();
+    let effects = type_str(&mut app, ":nodes\n");
+    let Some(Effect::Watch { count_pods, .. }) = effects.iter().find(|e| matches!(e, Effect::Watch { .. })) else {
+        panic!("{effects:?}")
+    };
+    assert_eq!(count_pods.as_ref().map(|k| k.plural.as_str()), Some("pods"));
+    // Other tables don't.
+    let effects = type_str(&mut app, ":deploy\n");
+    assert!(effects.iter().any(|e| matches!(e, Effect::Watch { count_pods: None, .. })), "{effects:?}");
+}
+
+#[test]
+fn the_pods_column_shows_counts_once_they_come() {
+    let mut app = app();
+    type_str(&mut app, ":nodes\n");
+    let id = top_table(&app).id;
+    set_rows(&mut app, node_rows(&["n1", "n2", "n3"]));
+    assert_eq!(pods_cells(&app), [("n1".into(), "…".into()), ("n2".into(), "…".into()), ("n3".into(), "…".into())]);
+    let counts = PodCounts::Counted([("n1".to_owned(), 2), ("n2".to_owned(), 1)].into());
+    app.take_dirty();
+    app.update(AppEvent::PodCounts { view: id, counts });
+    assert!(app.take_dirty());
+    let want: Vec<(String, String)> =
+        [("n1", "2"), ("n2", "1"), ("n3", "0")].map(|(a, b)| (a.to_owned(), b.to_owned())).into();
+    assert_eq!(pods_cells(&app), want);
+    // New node rows keep the counts.
+    set_rows(&mut app, node_rows(&["n1", "n2", "n3"]));
+    assert_eq!(pods_cells(&app), want);
+    // It sorts numerically.
+    let col = top_table(&app).model.column("PODS").unwrap();
+    if let Some(View::Table(t)) = app.top_mut() {
+        t.model.sort_by(crate::model::table::SortKey::Column(col));
+    }
+    let order: Vec<_> = (0..3).map(|n| top_table(&app).model.row(n).unwrap().name.clone()).collect();
+    assert_eq!(order, ["n3", "n2", "n1"]);
+}
+
+#[test]
+fn the_pods_column_says_question_mark_when_pods_are_forbidden() {
+    let mut app = app();
+    type_str(&mut app, ":nodes\n");
+    let id = top_table(&app).id;
+    set_rows(&mut app, node_rows(&["n1"]));
+    app.update(AppEvent::PodCounts { view: id, counts: PodCounts::Forbidden });
+    assert_eq!(pods_cells(&app), [("n1".to_owned(), "?".to_owned())]);
+    // The nodes table itself still works.
+    assert!(top_table(&app).health == crate::feed::WatchHealth::Live);
+    assert!(!app.update(key(KeyCode::Enter)).is_empty());
+}
+
+#[test]
+fn counts_for_a_view_gone_are_dropped() {
+    let mut app = app();
+    type_str(&mut app, ":nodes\n");
+    let id = top_table(&app).id;
+    type_str(&mut app, ":po\n");
+    app.update(AppEvent::PodCounts { view: id, counts: PodCounts::Counted([("n1".to_owned(), 1)].into()) });
+    assert_eq!(top_table(&app).kind.plural, "pods");
 }

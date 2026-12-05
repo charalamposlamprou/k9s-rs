@@ -144,9 +144,14 @@ impl ColumnSet {
             Builtin::Service => {
                 &[("TYPE", Text), ("CLUSTER-IP", Text), ("EXTERNAL-IP", Text), ("PORT(S)", Text), ("AGE", Age)]
             }
-            Builtin::Node => {
-                &[("STATUS", Text), ("ROLES", Text), ("VERSION", Text), ("INTERNAL-IP", Text), ("AGE", Age)]
-            }
+            Builtin::Node => &[
+                ("STATUS", Text),
+                ("ROLES", Text),
+                ("PODS", Number),
+                ("VERSION", Text),
+                ("INTERNAL-IP", Text),
+                ("AGE", Age),
+            ],
             Builtin::Namespace => &[("STATUS", Text), ("AGE", Age)],
             Builtin::ConfigMap => &[("DATA", Number), ("AGE", Age)],
             Builtin::Secret => &[("TYPE", Text), ("DATA", Number), ("AGE", Age)],
@@ -554,7 +559,8 @@ fn builtin_cells(b: Builtin, obj: &DynamicObject) -> (Vec<String>, Health) {
                 .find(|a| a.type_ == "InternalIP")
                 .map(|a| a.address.clone())
                 .unwrap_or_default();
-            (vec![text, or_none(roles.join(",")), version, or_none(ip), String::new()], health)
+            // PODS is the app's to fill, from its own pod watch.
+            (vec![text, or_none(roles.join(",")), "…".to_owned(), version, or_none(ip), String::new()], health)
         }
         Builtin::Namespace => {
             let phase = typed::<Namespace>(obj).and_then(|n| n.status).and_then(|s| s.phase).unwrap_or_default();

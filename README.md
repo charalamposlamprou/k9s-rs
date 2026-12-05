@@ -94,7 +94,7 @@ Logs never go to the terminal.
 | Key | |
 |---|---|
 | `:` | command: a resource (`:po`, `:deploy kube-system`, `:svc all`, any CRD by name or short name; add a `/filter` and/or a label selector in any order: `:po shop /web app=web,tier!=db`, `:po -A env in (a,b)`), `:ctx [name]`, `:pf`, `:skin [name]`, or `:q`. `tab` completes |
-| `enter` | open: a workload's or service's pods, a namespace's pods, a pod's containers, a container's logs, a CRD's objects, a context |
+| `enter` | open: a workload's or service's pods, a namespace's pods, a node's pods (in every namespace), a pod's containers, a container's logs, a CRD's objects, a context |
 | `y` / `d` | YAML / describe (with events). `/` searches, `n`/`N` jump between matches, `w` wraps |
 | `x` | in a Secret's YAML: reveal the decoded values (asks first); again to mask |
 | `l` / `p` | logs / previous logs of a pod (asks which container) or container. In logs: `f` follow (scrolling up pauses, the title counts the new lines; `G` or `f` follows again), `t` timestamps, `w` wrap, `/` filter, `!` only warnings and errors (with `/` too), `1`-`5` the last 1m, 5m, 15m, 1h, 6h, `0` the tail again |
@@ -111,7 +111,7 @@ Logs never go to the terminal.
 | `ctrl-k` | kill: delete with a grace period of 0 (same confirmation) |
 | `e` | edit in `$KUBE_EDITOR` / `$EDITOR` / `vi`; a rejected change reopens the editor with the error, as `kubectl edit` does |
 | `s` | shell into a pod (asks which container) or container; or scale a deployment, statefulset, replicaset (asks for the count, then confirms) |
-| `r` | restart a deployment, statefulset, daemonset (asks first); on a node, drain it: cordon, then evict every pod except DaemonSet and static pods. The dialog lists the first five pods to evict, what is skipped, and which pods lose emptyDir data or have no controller. Evictions a disruption budget refuses are retried for 60 s; the message says how many are still blocked. After its eviction is accepted, the drain waits for each pod to terminate (or be replaced under the same name by a new pod), up to 5 minutes from the start; it then says how many pods are gone, and how many are still terminating, which counts as a failure. Pods that arrive after the dialog opened are evicted too |
+| `r` | restart a deployment, statefulset, daemonset (asks first); on a node, drain it: cordon, then evict every pod except DaemonSet and static pods, and delete finished (Succeeded or Failed) pods as `kubectl drain` does. The dialog lists the first five pods to evict, how many finished pods it removes, what is skipped, and which pods lose emptyDir data or have no controller. Evictions a disruption budget refuses are retried for 60 s; the message says how many are still blocked. After its eviction is accepted, the drain waits for each pod to terminate (or be replaced under the same name by a new pod), up to 5 minutes from the start; it then says how many pods are gone (and how many of those were finished), and how many are still terminating, which counts as a failure. Pods that arrive after the dialog opened are evicted too |
 | `t` | on a cronjob: run it now, as a Job named `<cronjob>-manual-<time>` with the cronjob's template and owner (asks first) |
 | `ctrl-l` | on a deployment: roll back to the ReplicaSet with the highest earlier revision, replacing the pod template; the dialog names the revision and its images (asks first); a paused deployment is refused, and so is a rollback if another rollout lands while the dialog is open |
 | `u` | on a node: cordon it (mark it unschedulable), or uncordon it if it is cordoned (asks first) |
@@ -136,6 +136,12 @@ health: amber for progressing, red for failing, grey for finished. On a narrow
 terminal, optional columns (IP, NODE…) give way first, then the rest scroll
 sideways; either way the title shows `›` and `→` reaches them. A column cut
 to the space left ends in `…`.
+
+`:nodes` adds a PODS column: how many pods are scheduled on each node,
+finished ones included, counted from a pod watch that runs only while the nodes
+table is open (or a view opened from it). It shows `…` until the pods are
+listed, and `?` if you may not list pods (the nodes still show). `enter` on a
+node lists those same pods, across namespaces, so its count matches PODS.
 
 When the API server stops answering, the table keeps its last rows, dimmed,
 and the title shows `⟳ reconnecting <age>`; the header says `unreachable` once

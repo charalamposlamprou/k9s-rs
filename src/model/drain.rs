@@ -8,6 +8,9 @@ pub struct DrainPlan {
     /// (namespace, name, uid) of every pod to evict; the uid tells the pod
     /// apart from a new one that takes its name (a StatefulSet's).
     pub evict: Vec<(String, String, String)>,
+    /// (namespace, name, uid) of every finished pod (Succeeded, Failed) to
+    /// delete, as `kubectl drain` does; nothing evicts what isn't running.
+    pub finished: Vec<(String, String, String)>,
     /// Skipped: managed by a DaemonSet, which would put them right back.
     pub daemonset: usize,
     /// Skipped: static (mirror) pods, which the kubelet owns.
@@ -46,15 +49,12 @@ impl DrainPlan {
 
 const MIRROR: &str = "kubernetes.io/config.mirror";
 
-/// Plans the drain of a node from the pods running on it. Finished pods
-/// (Succeeded, Failed) are neither evicted nor counted.
+/// Plans the drain of a node from the pods on it. Finished pods
+/// (Succeeded, Failed) are deleted rather than evicted, unless a DaemonSet
+/// or the kubelet owns them.
 pub fn drain_plan(pods: &[Pod]) -> DrainPlan {
     let mut plan = DrainPlan::default();
     for pod in pods {
-        let phase = pod.status.as_ref().and_then(|s| s.phase.as_deref());
-        if matches!(phase, Some("Succeeded" | "Failed")) {
-            continue;
-        }
         if pod.metadata.deletion_timestamp.is_some() {
             plan.terminating += 1;
             continue;
@@ -68,15 +68,23 @@ pub fn drain_plan(pods: &[Pod]) -> DrainPlan {
             plan.mirror += 1;
             continue;
         }
+        let meta = &pod.metadata;
+        let id = || {
+            (
+                meta.namespace.clone().unwrap_or_default(),
+                meta.name.clone().unwrap_or_default(),
+                meta.uid.clone().unwrap_or_default(),
+            )
+        };
+        let phase = pod.status.as_ref().and_then(|s| s.phase.as_deref());
+        if matches!(phase, Some("Succeeded" | "Failed")) {
+            plan.finished.push(id());
+            continue;
+        }
         let emptydir = pod.spec.as_ref().is_some_and(|s| s.volumes.iter().flatten().any(|v| v.empty_dir.is_some()));
         plan.emptydir += usize::from(emptydir);
         plan.unmanaged += usize::from(!owners.iter().any(|o| o.controller == Some(true)));
-        let meta = &pod.metadata;
-        plan.evict.push((
-            meta.namespace.clone().unwrap_or_default(),
-            meta.name.clone().unwrap_or_default(),
-            meta.uid.clone().unwrap_or_default(),
-        ));
+        plan.evict.push(id());
     }
     plan
 }
@@ -113,13 +121,35 @@ mod tests {
     }
 
     #[test]
-    fn skips_daemonset_mirror_and_finished_pods() {
+    fn skips_daemonset_and_mirror_pods() {
         let ds = pod(owned("DaemonSet", true));
         let mirror = pod(json!({"metadata": {"annotations": {"kubernetes.io/config.mirror": "abc"}}}));
-        let done = pod(json!({"status": {"phase": "Succeeded"}}));
-        let failed = pod(json!({"status": {"phase": "Failed"}}));
-        let plan = drain_plan(&[ds.clone(), ds, mirror, done, failed]);
+        let plan = drain_plan(&[ds.clone(), ds, mirror]);
         assert_eq!(plan, DrainPlan { daemonset: 2, mirror: 1, ..DrainPlan::default() });
+    }
+
+    #[test]
+    fn finished_pods_are_removed_unless_a_daemonset_or_the_kubelet_owns_them() {
+        let done = pod(json!({"metadata": {"name": "done", "uid": "u-d"}, "status": {"phase": "Succeeded"}}));
+        let failed = pod(json!({"metadata": {"name": "failed", "uid": "u-f"}, "status": {"phase": "Failed"}}));
+        let mut ds_done = pod(owned("DaemonSet", true));
+        ds_done.status = Some(serde_json::from_value(json!({"phase": "Succeeded"})).unwrap());
+        let mirror_failed = pod(json!({
+            "metadata": {"annotations": {"kubernetes.io/config.mirror": "abc"}}, "status": {"phase": "Failed"}
+        }));
+        let plan = drain_plan(&[done, failed, ds_done, mirror_failed]);
+        assert_eq!(
+            plan,
+            DrainPlan {
+                finished: vec![
+                    ("shop".into(), "done".into(), "u-d".into()),
+                    ("shop".into(), "failed".into(), "u-f".into())
+                ],
+                daemonset: 1,
+                mirror: 1,
+                ..DrainPlan::default()
+            }
+        );
     }
 
     #[test]

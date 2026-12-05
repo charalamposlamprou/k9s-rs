@@ -434,7 +434,7 @@ fn hints_for(app: &App) -> Vec<Hint> {
                 }
                 TableMode::Resource => {
                     hints.extend([
-                        h("enter", "open"),
+                        h("enter", if t.kind.is("", "nodes") { "pods" } else { "open" }),
                         hp("y", "yaml", MEDIUM),
                         hp("d", "describe", MEDIUM),
                         hp("X", "explain", MEDIUM),

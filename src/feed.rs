@@ -173,6 +173,104 @@ pub async fn run(
     }
 }
 
+/// How many pods are scheduled on each node, for `:nodes`' PODS.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PodCounts {
+    /// Until the pod list is in.
+    Loading,
+    /// By node name; a node with none isn't there.
+    Counted(HashMap<String, usize>),
+    /// The pod watch is refused: there's no knowing.
+    Forbidden,
+}
+
+/// Where a pod counts: the node it is scheduled on, finished or not, as
+/// `enter` on the node lists it.
+fn counted_on(obj: &DynamicObject) -> Option<String> {
+    obj.data.pointer("/spec/nodeName").and_then(|n| n.as_str()).filter(|n| !n.is_empty()).map(str::to_owned)
+}
+
+/// Records where `obj` counts; whether that changed anything.
+fn place(on: &mut HashMap<String, String>, obj: &DynamicObject) -> bool {
+    let k = key(obj);
+    match counted_on(obj) {
+        Some(node) => on.insert(k, node.clone()).as_ref() != Some(&node),
+        None => on.remove(&k).is_some(),
+    }
+}
+
+/// Counts the pods of a watch by node, sending [`AppEvent::PodCounts`] for
+/// `view`: at once after a (re)list, then at most once per [`DEBOUNCE`].
+/// Only a pod's key and node are kept, never the pod. Runs until the
+/// stream ends or the UI goes away.
+pub async fn count_pods(view: ViewId, mut events: BoxStream<'static, WatchEvent>, tx: UnboundedSender<AppEvent>) {
+    // The node each counted pod is on, by key.
+    let mut on: HashMap<String, String> = HashMap::new();
+    let mut relist: Option<HashMap<String, String>> = None;
+    let mut ready = false;
+    let mut deadline: Option<Instant> = None;
+    let mut forbidden = false;
+
+    let send = |on: &HashMap<String, String>| {
+        let mut counts: HashMap<String, usize> = HashMap::new();
+        for node in on.values() {
+            *counts.entry(node.clone()).or_default() += 1;
+        }
+        tx.send(AppEvent::PodCounts { view, counts: PodCounts::Counted(counts) }).is_ok()
+    };
+
+    loop {
+        let flush_at = deadline.unwrap_or_else(Instant::now);
+        tokio::select! {
+            biased;
+            event = events.next() => {
+                let Some(event) = event else { break };
+                match event {
+                    WatchEvent::Init => relist = Some(HashMap::new()),
+                    WatchEvent::InitApply(obj) => {
+                        place(relist.get_or_insert_with(HashMap::new), &obj);
+                    }
+                    WatchEvent::InitDone => {
+                        on = relist.take().unwrap_or_default();
+                        (ready, forbidden, deadline) = (true, false, None);
+                        if !send(&on) {
+                            break;
+                        }
+                    }
+                    WatchEvent::Apply(obj) => {
+                        // Delivering again after a refusal: the counts go out.
+                        if place(&mut on, &obj) || std::mem::take(&mut forbidden) {
+                            changed(&mut deadline, ready);
+                        }
+                    }
+                    WatchEvent::Delete(obj) => {
+                        if on.remove(&key(&obj)).is_some() || std::mem::take(&mut forbidden) {
+                            changed(&mut deadline, ready);
+                        }
+                    }
+                    // The watcher retries; the last counts stand meanwhile.
+                    WatchEvent::Error(_) => {}
+                    WatchEvent::Forbidden(_) => {
+                        if !forbidden {
+                            forbidden = true;
+                            deadline = None;
+                            if tx.send(AppEvent::PodCounts { view, counts: PodCounts::Forbidden }).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            _ = tokio::time::sleep_until(flush_at), if deadline.is_some() => {
+                deadline = None;
+                if !send(&on) {
+                    break;
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
