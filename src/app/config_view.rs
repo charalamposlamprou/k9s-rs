@@ -1,7 +1,7 @@
 //! `:config`: the settings in effect for the current context, and where
 //! each one comes from, as a document view (search, wrap, fullscreen).
 
-use super::{App, Effect, ObjectRef, ServerVersion, TextKind, TextView, View, alias_warnings};
+use super::{App, Effect, ObjectRef, ServerVersion, TableMode, TextKind, TextView, View, alias_warnings};
 use crate::config::{Config, GuardRule, Guardrail, Settings};
 use crate::model::registry::ResourceKind;
 
@@ -38,9 +38,8 @@ impl App {
 
     /// The config file was edited and saved: its settings for this context
     /// apply at once (aliases, guardrails, the pill, the skin, read-only),
-    /// as on a `:ctx` switch but without one. When read-only changes, the
-    /// same context is switched to, so the cluster client is rebuilt with
-    /// it; the app already refuses or allows changes meanwhile.
+    /// in place. A read-only change is set on the same cluster client, so
+    /// the views, the namespace, port-forwards and running actions stay.
     pub fn reload_config(&mut self, config: Config, mut warnings: Vec<String>) -> Vec<Effect> {
         let aliases: Vec<_> = config.aliases.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
         warnings.extend(alias_warnings(&aliases));
@@ -61,9 +60,21 @@ impl App {
         self.config = config;
         self.config_exists = true;
         self.apply_settings(settings);
+        if self.switch_pending {
+            self.reloaded_mid_switch = true;
+        }
         let mut effects = vec![Effect::SetSkin(self.settings.skin)];
         if connected && self.readonly != was_readonly {
-            effects.push(Effect::SwitchContext(self.info.context.clone()));
+            // `settings_for` already keeps `--readonly` on; and so does the cluster.
+            effects.push(Effect::SetClusterReadonly(self.readonly || self.cli_readonly));
+        }
+        let rows = self.context_rows();
+        for view in &mut self.views {
+            if let View::Table(t) = view
+                && t.mode == TableMode::Contexts
+            {
+                t.model.set_rows(rows.clone());
+            }
         }
         let lines = self.config_lines();
         for view in &mut self.views {
@@ -91,13 +102,15 @@ impl App {
             (Some(p), false) => format!("{} (not created yet)", p.display()),
             (None, _) => "(none: neither HOME nor XDG_CONFIG_HOME is set)".into(),
         };
-        let context = if self.server_version == ServerVersion::NoContext {
-            "(none picked yet)".to_string()
+        // Before a context is picked only the top level applies, as in the
+        // app: no section is matched against a name that isn't one.
+        let (context, explained) = if self.server_version == ServerVersion::NoContext {
+            let top = Config { contexts: Vec::new(), ..self.config.clone() };
+            ("(none picked yet)".to_string(), top.explain("", self.cli_readonly))
         } else {
-            self.info.context.clone()
+            (self.info.context.clone(), self.config.explain(&self.info.context, self.cli_readonly))
         };
         let mut lines = vec![format!("file     {file}"), format!("context  {context}"), String::new()];
-        let explained = self.config.explain(&context, self.cli_readonly);
         let width = explained.iter().map(|e| e.key.len()).max().unwrap_or(0);
         let value = explained.iter().map(|e| e.value.chars().count()).max().unwrap_or(0);
         for e in &explained {

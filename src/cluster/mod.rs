@@ -116,6 +116,11 @@ impl<T: AsyncRead + AsyncWrite + Send + Unpin> AsyncReadWrite for T {}
 pub trait Cluster: Send + Sync + 'static {
     fn info(&self) -> &ClusterInfo;
 
+    /// Refuse every change (`on`) or allow them again, in place: a config
+    /// reload changes it without a new client. `--readonly` is a floor that
+    /// this can't lower.
+    fn set_readonly(&self, on: bool);
+
     /// The API server's version, e.g. "v1.35.0".
     async fn server_version(&self) -> Result<String, ClusterError>;
 

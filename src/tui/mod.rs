@@ -876,7 +876,9 @@ impl Executor {
             Effect::SaveNamespaces { context, favorites, namespace } => {
                 self.saver.save(context, Remembered { favorites, namespace: Some(namespace) });
             }
-            Effect::SetSkin(skin) => ui::theme::set(ui::theme::Palette::for_skin(skin, self.dark_background)),
+            Effect::SetSkin(skin) => ui::theme::set(self.palette(skin)),
+            // The same client, between frames: nothing is reconnected.
+            Effect::SetClusterReadonly(on) => self.cluster.set_readonly(on),
             Effect::SetTitle(title) => {
                 if let Err(e) = write_title(&mut io::stdout(), self.titles, &title) {
                     tracing::warn!("setting the terminal title: {e}");
@@ -932,6 +934,13 @@ impl Executor {
         if let Some(old) = self.tasks.insert(view, handle) {
             old.abort();
         }
+    }
+
+    /// `auto` follows the background found at startup (dark if it wasn't
+    /// asked): the terminal is never asked mid-session, where its reply
+    /// would reach the key reader.
+    fn palette(&self, skin: crate::config::Skin) -> ui::theme::Palette {
+        ui::theme::Palette::for_skin(skin, self.dark_background)
     }
 
     fn stop_all(&mut self) {
@@ -2438,6 +2447,31 @@ mod tests {
         exec.handle(&mut app, connected);
         assert_eq!(exec.cluster.info().context, "prod");
         assert!(exec.takeovers.is_empty(), "{:?}", exec.takeovers);
+    }
+
+    #[tokio::test]
+    async fn a_readonly_change_is_set_on_the_current_cluster_in_place() {
+        let fake = Arc::new(FakeCluster::new());
+        let (mut exec, _rx) = executor(fake.clone());
+        let cm = crate::model::registry::Registry::builtin().lookup("cm").unwrap().clone();
+        exec.run(Effect::SetClusterReadonly(true));
+        assert!(matches!(exec.cluster.delete(&cm, Some("shop"), "x", false).await, Err(ClusterError::ReadOnly)));
+        exec.run(Effect::SetClusterReadonly(false));
+        exec.cluster.delete(&cm, Some("shop"), "x", false).await.unwrap();
+        assert_eq!(*fake.readonly_set.lock().unwrap(), [true, false]);
+        // The same cluster: nothing was switched.
+        assert_eq!(exec.switch_gen, 0);
+    }
+
+    #[tokio::test]
+    async fn a_reloaded_auto_skin_uses_the_background_found_at_startup() {
+        use crate::ui::theme::Palette;
+        let (mut exec, _rx) = executor(Arc::new(FakeCluster::new()));
+        // What startup found (or dark, if it didn't ask): never asked again.
+        exec.dark_background = false;
+        assert_eq!(exec.palette(crate::config::Skin::Auto), Palette::light());
+        exec.dark_background = true;
+        assert_eq!(exec.palette(crate::config::Skin::Auto), Palette::dark());
     }
 
     #[tokio::test]

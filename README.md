@@ -188,9 +188,16 @@ the error at the top (`# error: …`, naming the line); fix it, or save it
 again unchanged to give up, which leaves the file as it was and flashes
 `config edit discarded: <error>`. A saved file applies at once, without a
 restart: aliases, guardrails, the context's badge and alias, the skin and
-`readonly` (a change to `readonly` reconnects to the same context, so the
-cluster client follows it). `--readonly` still wins. `e` works in read-only
-mode too: it changes the file, not the cluster.
+`readonly`. A change to `readonly` applies in place, with no reconnect: the
+cluster client refuses (or allows) changes from then on, and your views,
+namespace, port-forwards and running actions stay as they were.
+`--readonly` still wins. `e` works in read-only mode too: it changes the
+file, not the cluster. A symlinked config is written through to the file it
+points at, which is created if it doesn't exist yet. If a valid edit can't
+be saved (say the file is read-only), the config is left as it was and your
+edit is kept in `config.toml.k9srs-failed` beside it; the error names the
+file. Before a context is picked, `:config` shows only the top-level
+settings.
 
 ```toml
 default_namespace = "shop"     # where to start (-n / -A still win)
@@ -302,7 +309,8 @@ answer (tmux, some terminals). The query ends with a request every terminal
 answers, so the wait stops at that answer, after at most 1 s; a slow reply
 (over SSH) is still used, and never left on screen. When every
 configured skin is set explicitly the terminal isn't asked, and a later
-`:skin auto` means `dark`. `high-contrast` sticks to the 16 basic colors, with
+`:skin auto`, or a config reload that brings in `auto`, means `dark`; the
+terminal is never asked mid-session. `high-contrast` sticks to the 16 basic colors, with
 bold on the selection and errors; it is meant for dark backgrounds, and on a
 light one its grey and light hues depend on your terminal's theme.
 

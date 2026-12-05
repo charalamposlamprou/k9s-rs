@@ -73,6 +73,10 @@ pub struct FakeCluster {
     pub patches: Mutex<Vec<serde_json::Value>>,
     /// Every object created, in order.
     pub created: Mutex<Vec<DynamicObject>>,
+    /// Every `set_readonly` call, in order.
+    pub readonly_set: Mutex<Vec<bool>>,
+    /// While set, every change is refused with `ReadOnly`.
+    readonly: Mutex<bool>,
     /// Evicted pods `get` still finds, with how many more times, by
     /// "namespace/pod".
     terminating: Mutex<HashMap<String, usize>>,
@@ -110,6 +114,8 @@ impl FakeCluster {
             delete_not_found: Vec::new(),
             patches: Mutex::default(),
             created: Mutex::default(),
+            readonly_set: Mutex::default(),
+            readonly: Mutex::default(),
             objects: Mutex::default(),
             live: broadcast::channel(1024).0,
         }
@@ -130,6 +136,10 @@ impl FakeCluster {
         if let Some(pods) = self.objects.lock().unwrap().get_mut("pods") {
             pods.retain(|o| pod_key(o) != key);
         }
+    }
+
+    fn writable(&self) -> Result<(), ClusterError> {
+        if *self.readonly.lock().unwrap() { Err(ClusterError::ReadOnly) } else { Ok(()) }
     }
 
     fn change(&self, what: String) {
@@ -190,6 +200,11 @@ fn fields_match(obj: &DynamicObject, selector: &str) -> bool {
 impl Cluster for FakeCluster {
     fn info(&self) -> &ClusterInfo {
         &self.info
+    }
+
+    fn set_readonly(&self, on: bool) {
+        self.readonly_set.lock().unwrap().push(on);
+        *self.readonly.lock().unwrap() = on;
     }
 
     async fn server_version(&self) -> Result<String, ClusterError> {
@@ -285,6 +300,7 @@ impl Cluster for FakeCluster {
         name: &str,
         force: bool,
     ) -> Result<(), ClusterError> {
+        self.writable()?;
         if self.delete_hanging.iter().any(|n| n == name) {
             std::future::pending::<()>().await;
         }
@@ -304,21 +320,25 @@ impl Cluster for FakeCluster {
     }
 
     async fn replace(&self, kind: &ResourceKind, obj: DynamicObject) -> Result<(), ClusterError> {
+        self.writable()?;
         self.change(format!("replace {} {}", kind.plural, obj.metadata.name.unwrap_or_default()));
         Ok(())
     }
 
     async fn scale(&self, kind: &ResourceKind, namespace: &str, name: &str, replicas: i32) -> Result<(), ClusterError> {
+        self.writable()?;
         self.change(format!("scale {} {namespace}/{name} {replicas}", kind.plural));
         Ok(())
     }
 
     async fn restart(&self, kind: &ResourceKind, namespace: &str, name: &str) -> Result<(), ClusterError> {
+        self.writable()?;
         self.change(format!("restart {} {namespace}/{name}", kind.plural));
         Ok(())
     }
 
     async fn create(&self, kind: &ResourceKind, obj: DynamicObject) -> Result<(), ClusterError> {
+        self.writable()?;
         let ns = obj.metadata.namespace.as_deref().unwrap_or("");
         self.change(format!("create {} {ns}/{}", kind.plural, obj.metadata.name.as_deref().unwrap_or("")));
         self.created.lock().unwrap().push(obj);
@@ -332,12 +352,14 @@ impl Cluster for FakeCluster {
         name: &str,
         patch: serde_json::Value,
     ) -> Result<(), ClusterError> {
+        self.writable()?;
         self.patches.lock().unwrap().push(patch);
         self.change(format!("patch {} {namespace}/{name}", kind.plural));
         Ok(())
     }
 
     async fn cordon(&self, node: &str, on: bool) -> Result<(), ClusterError> {
+        self.writable()?;
         if self.cordon_hanging {
             std::future::pending::<()>().await;
         }
@@ -346,6 +368,7 @@ impl Cluster for FakeCluster {
     }
 
     async fn evict(&self, namespace: &str, pod: &str) -> Result<(), ClusterError> {
+        self.writable()?;
         let key = format!("{namespace}/{pod}");
         if self.evict_hanging.contains(&key) {
             std::future::pending::<()>().await;
@@ -476,5 +499,25 @@ impl tokio::io::AsyncWrite for BrokenStream {
         _: &mut std::task::Context<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
         std::task::Poll::Ready(Ok(()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn read_only_refuses_writes_until_turned_off() {
+        let fake = FakeCluster::new();
+        let cm = Registry::builtin().lookup("cm").unwrap().clone();
+        fake.set_readonly(true);
+        assert!(matches!(fake.delete(&cm, Some("shop"), "x", false).await, Err(ClusterError::ReadOnly)));
+        assert!(matches!(fake.scale(&cm, "shop", "x", 1).await, Err(ClusterError::ReadOnly)));
+        assert!(matches!(fake.cordon("n1", true).await, Err(ClusterError::ReadOnly)));
+        assert!(fake.changes.lock().unwrap().is_empty());
+        fake.set_readonly(false);
+        fake.delete(&cm, Some("shop"), "x", false).await.unwrap();
+        assert_eq!(*fake.changes.lock().unwrap(), ["delete configmaps shop/x"]);
+        assert_eq!(*fake.readonly_set.lock().unwrap(), [true, false]);
     }
 }

@@ -257,6 +257,10 @@ pub enum Effect {
         kinds: Box<ExplainKinds>,
     },
     SwitchContext(String),
+    /// Makes the current cluster refuse every change (or allow them again)
+    /// in place, after a config reload: no reconnect, so the views,
+    /// port-forwards and running actions stay. `--readonly` can't be lowered.
+    SetClusterReadonly(bool),
     /// Switches the palette; the runtime resolves `auto`.
     SetSkin(Skin),
     /// Sets the terminal's title (the runtime saved the old one at start,
@@ -465,6 +469,12 @@ pub struct App {
     pub config_path: Option<std::path::PathBuf>,
     /// Whether that file exists.
     pub config_exists: bool,
+    /// A `:ctx` switch is on its way: its connector read the config when it
+    /// started.
+    switch_pending: bool,
+    /// The config was reloaded while a switch was on its way, so the
+    /// settings it brings may be the old file's.
+    reloaded_mid_switch: bool,
     /// The config as it applies to this context.
     pub settings: Settings,
     pub server_version: ServerVersion,
@@ -535,6 +545,8 @@ impl App {
             cli_readonly: false,
             config_path: None,
             config_exists: false,
+            switch_pending: false,
+            reloaded_mid_switch: false,
             settings: Settings { readonly, ..Settings::default() },
             server_version: ServerVersion::Loading,
             registry: Registry::builtin(),
@@ -943,7 +955,10 @@ impl App {
             AppEvent::ContextSwitched { info, contexts, settings, remembered } => {
                 return self.context_switched(info, contexts, *settings, remembered);
             }
-            AppEvent::ContextFailed(e) => self.flash_error(format!("switching context: {e}")),
+            AppEvent::ContextFailed(e) => {
+                (self.switch_pending, self.reloaded_mid_switch) = (false, false);
+                self.flash_error(format!("switching context: {e}"));
+            }
             AppEvent::ConfigReloaded { config, warnings } => return self.reload_config(config, warnings),
             AppEvent::ConfigDiscarded(e) => self.flash_warn(format!("config edit discarded: {e}")),
             AppEvent::CopyFallback(_) | AppEvent::Connected(_) => {}
@@ -2656,22 +2671,10 @@ impl App {
         vec![Effect::Logs { view: id, target, opts: log_opts(previous, None) }]
     }
 
-    fn open_contexts(&mut self) -> Vec<Effect> {
-        let kind = ResourceKind {
-            group: String::new(),
-            version: String::new(),
-            kind: "Context".into(),
-            plural: "contexts".into(),
-            singular: "context".into(),
-            short_names: Vec::new(),
-            namespaced: false,
-            verbs: Vec::new(),
-        };
-        // The user and server stay out: the header and the details say who
-        // and where, and the picker is for telling contexts apart.
-        let columns = Arc::new(ColumnSet::fixed(&["NAMESPACE", "CLUSTER", "FULL NAME"]));
-        let rows = self
-            .contexts
+    /// The `:ctx` rows: each context with its own pill, from its own
+    /// config sections.
+    pub(super) fn context_rows(&self) -> Vec<RowRef> {
+        self.contexts
             .iter()
             .map(|c| {
                 let pill = identity::pill(&c.context, &self.config.settings_for(&c.context, false));
@@ -2691,7 +2694,24 @@ impl App {
                     ..Row::default()
                 })
             })
-            .collect();
+            .collect()
+    }
+
+    fn open_contexts(&mut self) -> Vec<Effect> {
+        let kind = ResourceKind {
+            group: String::new(),
+            version: String::new(),
+            kind: "Context".into(),
+            plural: "contexts".into(),
+            singular: "context".into(),
+            short_names: Vec::new(),
+            namespaced: false,
+            verbs: Vec::new(),
+        };
+        // The user and server stay out: the header and the details say who
+        // and where, and the picker is for telling contexts apart.
+        let columns = Arc::new(ColumnSet::fixed(&["NAMESPACE", "CLUSTER", "FULL NAME"]));
+        let rows = self.context_rows();
         let mut model = TableModel::new(columns);
         model.set_rows(rows);
         // The cursor starts on the context in use.
@@ -2724,6 +2744,7 @@ impl App {
             return Vec::new();
         }
         self.flash_info(format!("switching to {name}…"));
+        self.switch_pending = true;
         vec![Effect::SwitchContext(name.to_owned())]
     }
 
@@ -2763,6 +2784,17 @@ impl App {
         let config = std::mem::take(&mut self.config);
         let (cli_readonly, config_path, config_exists) =
             (self.cli_readonly, self.config_path.take(), self.config_exists);
+        // A reload while the switch was on its way: the connector may have
+        // read the old file, so the new context gets the new file's
+        // settings, and its cluster the new file's read-only.
+        let mut settings = settings;
+        if self.reloaded_mid_switch {
+            let fresh = config.settings_for(&info.context, cli_readonly);
+            if fresh.readonly != settings.readonly {
+                effects.push(Effect::SetClusterReadonly(fresh.readonly));
+            }
+            settings = fresh;
+        }
         *self = App::connected(info, settings, remembered, start_view);
         self.next_view = next_view;
         self.compact = compact;

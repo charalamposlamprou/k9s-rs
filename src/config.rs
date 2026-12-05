@@ -406,10 +406,11 @@ pub const TEMPLATE: &str = r##"# k9s-rs config. Every setting below is commented
 /// Writes the config file atomically: a temp file in the same directory,
 /// then a rename, so the file is either the old text or the new. Creates
 /// the directory if needed. A symlink is written through (the file it
-/// points at is replaced, the link stays), and the old file's mode is kept.
+/// points at is replaced, the link stays), even one whose file doesn't
+/// exist yet, and the old file's mode is kept.
 pub fn save(path: &Path, text: &str) -> std::io::Result<()> {
     use std::io::Write;
-    let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let target = save_target(path)?;
     let name = target.file_name().ok_or_else(|| std::io::Error::other("no file name"))?.to_string_lossy().into_owned();
     let dir = target.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
     std::fs::create_dir_all(dir)?;
@@ -428,6 +429,30 @@ pub fn save(path: &Path, text: &str) -> std::io::Result<()> {
         let _ = std::fs::remove_file(&tmp);
     }
     res
+}
+
+/// The file a save replaces: `path`, or the file its symlinks lead to.
+/// A dangling link is followed by hand (`canonicalize` needs the file to
+/// exist), so its file is created rather than the link replaced.
+fn save_target(path: &Path) -> std::io::Result<PathBuf> {
+    if let Ok(real) = std::fs::canonicalize(path) {
+        return Ok(real);
+    }
+    let mut target = path.to_path_buf();
+    // As the kernel does, give up on a loop.
+    for _ in 0..40 {
+        match std::fs::symlink_metadata(&target) {
+            Ok(m) if m.file_type().is_symlink() => {
+                let to = std::fs::read_link(&target)?;
+                target = match target.parent() {
+                    Some(dir) if to.is_relative() => dir.join(to),
+                    _ => to,
+                };
+            }
+            _ => return Ok(target),
+        }
+    }
+    Err(std::io::Error::other(format!("{}: too many levels of symbolic links", path.display())))
 }
 
 impl Config {
@@ -500,48 +525,56 @@ pub struct Explained {
 
 impl Config {
     /// The settings [`Config::settings_for`] gives for `context`, each with
-    /// where it comes from. Aliases and guardrails are counted.
+    /// where it comes from. Every value is taken from those settings (so
+    /// `:config` can't disagree with the app); only the source is looked up
+    /// here. Aliases and guardrails are counted.
     pub fn explain(&self, context: &str, cli_readonly: bool) -> Vec<Explained> {
-        let first = |get: &dyn Fn(&ContextSection) -> Option<String>| {
+        let settings = self.settings_for(context, cli_readonly);
+        // The first matching section that sets a key, else the top level if
+        // it does, else the default.
+        let source = |in_section: &dyn Fn(&ContextSection) -> bool, at_top: bool| {
             self.contexts
                 .iter()
                 .enumerate()
-                .filter(|(_, c)| glob(&c.pattern, context))
-                .find_map(|(i, c)| get(c).map(|v| (v, Source::Context(i + 1, c.pattern.clone()))))
+                .find(|(_, c)| glob(&c.pattern, context) && in_section(c))
+                .map(|(i, c)| Source::Context(i + 1, c.pattern.clone()))
+                .unwrap_or(if at_top { Source::TopLevel } else { Source::Default })
         };
-        let none = || ("(none)".to_string(), Source::Default);
-        let top = |v: Option<String>| v.map(|v| (v, Source::TopLevel));
-        let settings = self.settings_for(context, cli_readonly);
-        let readonly = if cli_readonly {
-            ("true".to_string(), Source::Flag)
-        } else {
-            first(&|c| c.readonly.map(|b| b.to_string()))
-                .or_else(|| top(self.readonly.map(|b| b.to_string())))
-                .unwrap_or(("false".into(), Source::Default))
+        let none = || "(none)".to_string();
+        let readonly =
+            if cli_readonly { Source::Flag } else { source(&|c| c.readonly.is_some(), self.readonly.is_some()) };
+        let pill = crate::model::identity::pill(context, &settings);
+        let badge = match &settings.badge {
+            Some((b, _)) if b.is_empty() => "(off)".to_string(),
+            _ => pill.tag.unwrap_or_else(none),
         };
-        let skin = first(&|c| c.skin.map(|s| s.name().to_string()))
-            .or_else(|| top(self.skin.map(|s| s.name().to_string())))
-            .unwrap_or(("auto".into(), Source::Default));
-        let namespace = first(&|c| c.default_namespace.clone()).or_else(|| top(self.default_namespace.clone()));
-        let badge = match first(&|c| c.badge.clone()) {
-            Some((b, src)) if b.is_empty() => ("(off)".to_string(), src),
-            Some(found) => found,
-            None => match crate::model::identity::guess_env(context).0 {
-                Some(tag) => (tag.to_string(), Source::Guess),
-                None => none(),
-            },
+        let badge_source = match source(&|c| c.badge.is_some(), false) {
+            Source::Default if badge != none() => Source::Guess,
+            found => found,
         };
         let count = |n: usize| (n.to_string(), if n > 0 { Source::TopLevel } else { Source::Default });
         let row = |key, (value, source)| Explained { key, value, source };
         vec![
-            row("readonly", readonly),
-            row("skin", skin),
-            row("default_namespace", namespace.unwrap_or_else(none)),
-            row("default_view", top(settings.default_view).unwrap_or_else(none)),
-            row("alias", first(&|c| c.alias.clone()).unwrap_or_else(none)),
-            row("badge", badge),
-            row("aliases", count(self.aliases.len())),
-            row("guardrails", count(self.guardrails.len())),
+            row("readonly", (settings.readonly.to_string(), readonly)),
+            row("skin", (settings.skin.name().to_string(), source(&|c| c.skin.is_some(), self.skin.is_some()))),
+            row(
+                "default_namespace",
+                (
+                    settings.default_namespace.clone().unwrap_or_else(none),
+                    source(&|c| c.default_namespace.is_some(), self.default_namespace.is_some()),
+                ),
+            ),
+            row(
+                "default_view",
+                (
+                    settings.default_view.clone().unwrap_or_else(none),
+                    if settings.default_view.is_some() { Source::TopLevel } else { Source::Default },
+                ),
+            ),
+            row("alias", (settings.alias.clone().unwrap_or_else(none), source(&|c| c.alias.is_some(), false))),
+            row("badge", (badge, badge_source)),
+            row("aliases", count(settings.aliases.len())),
+            row("guardrails", count(settings.guardrails.len())),
         ]
     }
 }
@@ -618,6 +651,96 @@ mod tests {
         assert_eq!(of(&e, "default_namespace").source, Source::Context(2, "x*".into()));
         assert_eq!(of(&e, "alias").value, "xx");
         assert_eq!(of(&explained(toml, "y", false), "skin").source, Source::TopLevel);
+    }
+
+    /// What `:config` must show for each key, from the settings the app
+    /// actually uses.
+    fn from_settings(s: &Settings, context: &str) -> Vec<(&'static str, String)> {
+        let none = || "(none)".to_string();
+        let badge = match &s.badge {
+            Some((b, _)) if b.is_empty() => "(off)".to_string(),
+            _ => crate::model::identity::pill(context, s).tag.unwrap_or_else(none),
+        };
+        vec![
+            ("readonly", s.readonly.to_string()),
+            ("skin", s.skin.name().to_string()),
+            ("default_namespace", s.default_namespace.clone().unwrap_or_else(none)),
+            ("default_view", s.default_view.clone().unwrap_or_else(none)),
+            ("alias", s.alias.clone().unwrap_or_else(none)),
+            ("badge", badge),
+            ("aliases", s.aliases.len().to_string()),
+            ("guardrails", s.guardrails.len().to_string()),
+        ]
+    }
+
+    #[test]
+    fn explain_matches_settings_for_across_configs_contexts_and_the_flag() {
+        let configs = [
+            "",
+            "readonly = true\nskin = \"light\"\ndefault_namespace = \"top\"\ndefault_view = \"deploy\"\n",
+            "readonly = false\n[aliases]\ndp = \"deployments\"\n[[context]]\nmatch = \"*prod*\"\nreadonly = true\nbadge = \"live\"\n\
+             [[context]]\nmatch = \"*\"\nskin = \"dark\"\nalias = \"any\"\n",
+            // The first match sets other keys only: the rest fall through.
+            "readonly = true\nskin = \"light\"\n[[context]]\nmatch = \"*prod*\"\nalias = \"p\"\n\
+             [[context]]\nmatch = \"eu-*\"\nreadonly = false\nbadge = \"\"\nbadge_color = \"blue\"\n\
+             [[guardrail]]\ndeny = true\n",
+            "[[context]]\nmatch = \"*staging*\"\nbadge = \"stg\"\ndefault_namespace = \"web\"\n\
+             [[context]]\nmatch = \"*\"\nbadge = \"other\"\nskin = \"high-contrast\"\n",
+        ];
+        let contexts = ["eu-prod-1", "payments-staging", "sandbox", "dev", "arn:aws:eks:eu-west-1:1:cluster/prod-eu"];
+        for toml in configs {
+            let config = parse(toml).unwrap().0;
+            for context in contexts {
+                for cli in [false, true] {
+                    let explained = config.explain(context, cli);
+                    let want = from_settings(&config.settings_for(context, cli), context);
+                    let got: Vec<_> = explained.iter().map(|e| (e.key, e.value.clone())).collect();
+                    assert_eq!(got, want, "{toml:?} {context} --readonly={cli}");
+                    // And a section named as the source matches and sets it.
+                    for e in &explained {
+                        if let Source::Context(n, pattern) = &e.source {
+                            let c = &config.contexts[n - 1];
+                            assert!(glob(pattern, context) && c.pattern == *pattern, "{e:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_matching_section_without_readonly_or_badge_falls_through() {
+        let toml = "readonly = true\n[[context]]\nmatch = \"*prod*\"\nalias = \"p\"\n\
+                    [[context]]\nmatch = \"eu-*\"\nbadge = \"ops\"\nreadonly = false\n";
+        let config = parse(toml).unwrap().0;
+        // eu-prod: #1 matches but sets neither; #2 supplies both.
+        let e = config.explain("eu-prod", false);
+        assert_eq!(
+            (of(&e, "readonly").value.as_str(), &of(&e, "readonly").source),
+            ("false", &Source::Context(2, "eu-*".into()))
+        );
+        assert_eq!(
+            (of(&e, "badge").value.as_str(), &of(&e, "badge").source),
+            ("OPS", &Source::Context(2, "eu-*".into()))
+        );
+        assert_eq!(of(&e, "alias").source, Source::Context(1, "*prod*".into()));
+        let s = config.settings_for("eu-prod", false);
+        assert!(!s.readonly);
+        assert_eq!(s.badge, Some(("OPS".into(), BadgeColor::Red)));
+        // us-prod: only #1 matches: readonly from the top level, the badge guessed.
+        let e = config.explain("us-prod", false);
+        assert_eq!((of(&e, "readonly").value.as_str(), &of(&e, "readonly").source), ("true", &Source::TopLevel));
+        assert_eq!((of(&e, "badge").value.as_str(), &of(&e, "badge").source), ("PROD", &Source::Guess));
+        let s = config.settings_for("us-prod", false);
+        assert!(s.readonly);
+        assert_eq!(s.badge, None);
+        // With no top level either: the default.
+        let config = parse("[[context]]\nmatch = \"*\"\nalias = \"a\"\n").unwrap().0;
+        let e = config.explain("team-a", false);
+        assert_eq!((of(&e, "readonly").value.as_str(), &of(&e, "readonly").source), ("false", &Source::Default));
+        assert_eq!((of(&e, "badge").value.as_str(), &of(&e, "badge").source), ("(none)", &Source::Default));
+        let s = config.settings_for("team-a", false);
+        assert!(!s.readonly && s.badge.is_none());
     }
 
     #[test]
@@ -973,6 +1096,21 @@ badge_color = "blue"
         let names: Vec<_> =
             std::fs::read_dir(path.parent().unwrap()).unwrap().map(|e| e.unwrap().file_name()).collect();
         assert_eq!(names, ["config.toml"]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn save_writes_through_a_dangling_symlink() {
+        let dir = scratch("save-dangling");
+        std::fs::create_dir_all(dir.join("cfg")).unwrap();
+        // Relative, as dotfile managers often make them; the target's
+        // directory doesn't exist yet either.
+        let link = dir.join("cfg").join("config.toml");
+        std::os::unix::fs::symlink("../dotfiles/k9s.toml", &link).unwrap();
+        save(&link, "skin = \"light\"\n").unwrap();
+        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink(), "the link stays");
+        assert_eq!(std::fs::read_to_string(dir.join("dotfiles").join("k9s.toml")).unwrap(), "skin = \"light\"\n");
+        assert_eq!(std::fs::read_to_string(&link).unwrap(), "skin = \"light\"\n");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

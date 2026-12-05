@@ -2,6 +2,7 @@
 
 use std::io;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, anyhow, bail};
@@ -32,6 +33,8 @@ pub struct ConnectOpts {
     pub context: Option<String>,
     /// Refuse every change, whatever the UI asks for.
     pub readonly: bool,
+    /// `--readonly`: read-only for good, whatever the config says later.
+    pub cli_readonly: bool,
 }
 
 /// How to connect to `context`, and the config's settings for it. One place
@@ -44,14 +47,18 @@ pub fn connect_opts(
     cli_readonly: bool,
 ) -> (ConnectOpts, crate::config::Settings) {
     let settings = config.settings_for(context, cli_readonly);
-    (ConnectOpts { kubeconfig, context: Some(context.to_owned()), readonly: settings.readonly }, settings)
+    let opts = ConnectOpts { kubeconfig, context: Some(context.to_owned()), readonly: settings.readonly, cli_readonly };
+    (opts, settings)
 }
 
 pub struct KubeCluster {
     info: ClusterInfo,
     contexts: Vec<ClusterInfo>,
     client: Client,
-    readonly: bool,
+    /// Live: a config reload sets it in place ([`Cluster::set_readonly`]).
+    readonly: AtomicBool,
+    /// `--readonly`: `readonly` can't be turned off.
+    cli_readonly: bool,
 }
 
 /// What `kubectl rollout restart` sets on a pod template.
@@ -70,7 +77,8 @@ impl KubeCluster {
         let config = Config::from_custom_kubeconfig(kubeconfig, &options).await?;
         let info = ClusterInfo { server: config.cluster_url.to_string(), ..info };
         let client = Client::try_from(config)?;
-        Ok(Self { info, contexts, client, readonly: opts.readonly })
+        let readonly = AtomicBool::new(opts.readonly || opts.cli_readonly);
+        Ok(Self { info, contexts, client, readonly, cli_readonly: opts.cli_readonly })
     }
 
     pub fn client(&self) -> &Client {
@@ -225,6 +233,12 @@ fn resolve_info(kubeconfig: &Kubeconfig, wanted: Option<&str>) -> Result<Cluster
 impl Cluster for KubeCluster {
     fn info(&self) -> &ClusterInfo {
         &self.info
+    }
+
+    fn set_readonly(&self, on: bool) {
+        let on = on || self.cli_readonly;
+        tracing::info!(context = %self.info.context, readonly = on, "cluster read-only set");
+        self.readonly.store(on, Ordering::SeqCst);
     }
 
     async fn server_version(&self) -> Result<String, ClusterError> {
@@ -571,7 +585,7 @@ impl tokio::io::AsyncWrite for ForwardedStream {
 
 impl KubeCluster {
     fn writable(&self) -> Result<(), ClusterError> {
-        if self.readonly { Err(ClusterError::ReadOnly) } else { Ok(()) }
+        if self.readonly.load(Ordering::SeqCst) { Err(ClusterError::ReadOnly) } else { Ok(()) }
     }
 
     fn dynamic_api(&self, kind: &ResourceKind, namespace: Option<&str>) -> Api<DynamicObject> {
@@ -833,7 +847,8 @@ users:
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("kubeconfig");
         std::fs::write(&path, KUBECONFIG).unwrap();
-        let opts = ConnectOpts { kubeconfig: Some(path), context: Some("b".into()), readonly: true };
+        let opts =
+            ConnectOpts { kubeconfig: Some(path), context: Some("b".into()), readonly: true, ..Default::default() };
         let c = KubeCluster::connect(opts).await.unwrap();
         assert_eq!(c.info().server, "https://b.example:6443/");
         assert_eq!(c.contexts().len(), 2);
@@ -850,6 +865,51 @@ users:
         assert!(matches!(c.patch_json(&cm, "shop", "x", serde_json::json!([])).await, Err(ClusterError::ReadOnly)));
         assert!(matches!(c.cordon("n1", true).await, Err(ClusterError::ReadOnly)));
         assert!(matches!(c.evict("shop", "x").await, Err(ClusterError::ReadOnly)));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A kubeconfig whose server isn't there: a write that isn't refused
+    /// fails fast (nothing listens on port 1).
+    fn unreachable_kubeconfig(name: &str) -> (PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("k9srs-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("kubeconfig");
+        std::fs::write(
+            &path,
+            "apiVersion: v1\nkind: Config\ncurrent-context: dev\ncontexts:\n  - name: dev\n    context: { cluster: c, user: u }\n\
+             clusters:\n  - name: c\n    cluster: { server: \"https://127.0.0.1:1\" }\nusers:\n  - name: u\n    user: { token: x }\n",
+        )
+        .unwrap();
+        (dir, path)
+    }
+
+    #[tokio::test]
+    async fn read_only_is_set_in_place_on_the_same_cluster() {
+        let (dir, path) = unreachable_kubeconfig("set-ro");
+        let opts = ConnectOpts { kubeconfig: Some(path), context: Some("dev".into()), ..Default::default() };
+        let c = KubeCluster::connect(opts).await.unwrap();
+        let cm = crate::model::registry::Registry::builtin().lookup("cm").unwrap().clone();
+        let res = c.delete(&cm, Some("shop"), "x", false).await;
+        assert!(!matches!(res, Err(ClusterError::ReadOnly)), "{res:?}");
+        c.set_readonly(true);
+        assert!(matches!(c.delete(&cm, Some("shop"), "x", false).await, Err(ClusterError::ReadOnly)));
+        assert!(matches!(c.scale(&cm, "shop", "x", 1).await, Err(ClusterError::ReadOnly)));
+        c.set_readonly(false);
+        let res = c.delete(&cm, Some("shop"), "x", false).await;
+        assert!(!matches!(res, Err(ClusterError::ReadOnly)), "{res:?}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn with_the_flag_read_only_cannot_be_turned_off() {
+        let (dir, path) = unreachable_kubeconfig("set-ro-flag");
+        let (config, _) = crate::config::parse("readonly = false\n").unwrap();
+        let (opts, settings) = connect_opts(&config, Some(path), "dev", true);
+        assert!(opts.cli_readonly && settings.readonly);
+        let c = KubeCluster::connect(opts).await.unwrap();
+        c.set_readonly(false);
+        let cm = crate::model::registry::Registry::builtin().lookup("cm").unwrap().clone();
+        assert!(matches!(c.delete(&cm, Some("shop"), "x", false).await, Err(ClusterError::ReadOnly)));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

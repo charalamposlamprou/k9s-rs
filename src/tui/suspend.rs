@@ -160,15 +160,45 @@ fn edit_config_with(editor: &[String], path: &Path) -> Result<ConfigEdit, String
             (dir.join(&name), Some(dir))
         }
     };
-    let res = config_loop(editor, path, &copy, &original);
-    let _ = fs::remove_file(&copy);
-    if let Some(dir) = temp_dir {
-        let _ = fs::remove_dir_all(dir);
+    // Set when a failed save left the edit in the copy: it stays.
+    let mut keep_copy = false;
+    let res = config_loop(editor, path, &copy, &original, &mut keep_copy);
+    if !keep_copy {
+        let _ = fs::remove_file(&copy);
+        if let Some(dir) = temp_dir {
+            let _ = fs::remove_dir_all(dir);
+        }
     }
     res
 }
 
-fn config_loop(editor: &[String], path: &Path, copy: &Path, original: &str) -> Result<ConfigEdit, String> {
+/// A save that failed after the text parsed: the edit is kept for the
+/// user, as `<file>.k9srs-failed` beside the config, else in the editor's
+/// copy (`keep_copy`). The error names where it is.
+fn keep_failed_edit(path: &Path, copy: &Path, body: &str, err: io::Error, keep_copy: &mut bool) -> String {
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "config.toml".into());
+    let beside = path.with_file_name(format!("{name}.k9srs-failed"));
+    let kept = match write_private(&beside, body) {
+        Ok(()) => Some(beside),
+        Err(_) => {
+            *keep_copy = true;
+            write_private(copy, body).ok().map(|()| copy.to_path_buf())
+        }
+    };
+    let saving = format!("saving {}: {err}", path.display());
+    match kept {
+        Some(at) => format!("{saving}; the config was not changed; your edit is in {}", at.display()),
+        None => format!("{saving}; the config was not changed, and the edit couldn't be kept"),
+    }
+}
+
+fn config_loop(
+    editor: &[String],
+    path: &Path,
+    copy: &Path,
+    original: &str,
+    keep_copy: &mut bool,
+) -> Result<ConfigEdit, String> {
     let (program, args) = editor.split_first().ok_or("no editor set")?;
     let mut content = original.to_owned();
     // What the user last tried, and why it failed.
@@ -192,7 +222,9 @@ fn config_loop(editor: &[String], path: &Path, copy: &Path, original: &str) -> R
         }
         match config::parse(&body) {
             Ok((config, warnings)) => {
-                config::save(path, &body).map_err(|e| format!("saving {}: {e}", path.display()))?;
+                if let Err(e) = config::save(path, &body) {
+                    return Err(keep_failed_edit(path, copy, &body, e, keep_copy));
+                }
                 return Ok(ConfigEdit::Saved(config, warnings));
             }
             Err(err) => {
@@ -570,5 +602,49 @@ mod tests {
         let missing = edit_config_with(&["/nonexistent/editor".into()], &path).unwrap_err();
         assert!(missing.starts_with("starting /nonexistent/editor"), "{missing}");
         assert_eq!(fake.left_in(&fake.dir), ["config.toml"]);
+    }
+
+    #[test]
+    fn a_failed_save_keeps_the_edit_beside_the_config() {
+        use std::os::unix::fs::PermissionsExt;
+        let fake = Fake::new("save-fails");
+        // A link into a directory that can't be written (a read-only
+        // store): the edit parses, the save can't land.
+        let store = fake.dir.join("store");
+        fs::create_dir_all(&store).unwrap();
+        fs::write(store.join("k9s.toml"), "skin = \"dark\"\n").unwrap();
+        fs::set_permissions(&store, fs::Permissions::from_mode(0o555)).unwrap();
+        let path = fake.dir.join("config.toml");
+        std::os::unix::fs::symlink(store.join("k9s.toml"), &path).unwrap();
+        fake.round(1, "skin = \"light\"\n");
+        let err = fake.edit(&path).unwrap_err();
+        fs::set_permissions(&store, fs::Permissions::from_mode(0o755)).unwrap();
+        let kept = fake.dir.join("config.toml.k9srs-failed");
+        assert!(err.contains(&format!("saving {}", path.display())), "{err}");
+        assert!(err.contains(&format!("your edit is in {}", kept.display())), "{err}");
+        assert_eq!(fs::read_to_string(&kept).unwrap(), "skin = \"light\"\n");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "skin = \"dark\"\n", "the real file is untouched");
+        assert_eq!(fake.left_in(&fake.dir), ["config.toml", "config.toml.k9srs-failed", "store"]);
+    }
+
+    #[test]
+    fn a_failed_save_with_nowhere_beside_it_keeps_the_editor_copy() {
+        use std::os::unix::fs::PermissionsExt;
+        let fake = Fake::new("save-fails-copy");
+        let store = fake.dir.join("store");
+        fs::create_dir_all(&store).unwrap();
+        fs::write(store.join("k9s.toml"), "skin = \"dark\"\n").unwrap();
+        fs::set_permissions(&store, fs::Permissions::from_mode(0o555)).unwrap();
+        let path = fake.dir.join("config.toml");
+        std::os::unix::fs::symlink(store.join("k9s.toml"), &path).unwrap();
+        // The usual place is taken by a directory.
+        fs::create_dir_all(fake.dir.join("config.toml.k9srs-failed")).unwrap();
+        fake.round(1, "skin = \"light\"\n");
+        let err = fake.edit(&path).unwrap_err();
+        fs::set_permissions(&store, fs::Permissions::from_mode(0o755)).unwrap();
+        let copy = fake.dir.join(format!(".config.toml.k9s-rs-edit-{}.toml", std::process::id()));
+        assert!(err.contains(&format!("your edit is in {}", copy.display())), "{err}");
+        assert_eq!(fs::read_to_string(&copy).unwrap(), "skin = \"light\"\n");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "skin = \"dark\"\n");
     }
 }

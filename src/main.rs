@@ -52,8 +52,12 @@ fn main() -> Result<()> {
     };
 
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
-    let opts =
-        ConnectOpts { kubeconfig: args.kubeconfig.clone(), context: args.context.clone(), readonly: args.readonly };
+    let opts = ConnectOpts {
+        kubeconfig: args.kubeconfig.clone(),
+        context: args.context.clone(),
+        readonly: args.readonly,
+        cli_readonly: args.readonly,
+    };
     let contexts = load_contexts(&opts).context("loading kubeconfig")?;
     let force_picker = args.command == Some(Sub::Ctx);
     let start = startup(&contexts, args.context.as_deref(), force_picker)?;
