@@ -136,7 +136,7 @@ fn help_box(frame: &mut Frame, sections: &[Section], help: &HelpState, scroll: &
     } else {
         "(/ search, ] [ sections, esc to close)"
     };
-    let full = concat!("keys · k9s-rs ", env!("CARGO_PKG_VERSION"));
+    let full = format!("keys · k9s-rs {}", version());
     // The version goes first when the title doesn't fit: never the way out.
     // Two cells of padding and two of border around it.
     let title = if full.chars().count() + 1 + keys.chars().count() + 4 <= area.width as usize {
@@ -196,4 +196,16 @@ fn input(frame: &mut Frame, i: &Input) {
     frame.render_widget(Paragraph::new(lines).block(block), area);
     let x = inner.x + i.label.chars().count() as u16 + 2 + i.input.chars().count() as u16;
     frame.set_cursor_position((x.min(inner.right().saturating_sub(1)), inner.y));
+}
+
+/// The version the help title shows. Pinned in tests, so a release whose
+/// version has another length doesn't move the help box.
+#[cfg(not(test))]
+fn version() -> &'static str {
+    env!("CARGO_PKG_VERSION")
+}
+
+#[cfg(test)]
+fn version() -> &'static str {
+    "X.Y.Z"
 }

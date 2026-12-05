@@ -16,8 +16,7 @@ const T0: i64 = 1_767_225_600;
 fn render_at(app: &mut App, width: u16, height: u16) -> String {
     let mut term = Terminal::new(TestBackend::new(width, height)).unwrap();
     term.draw(|f| draw(f, app)).unwrap();
-    // Strip the version, so a release bump doesn't break snapshots.
-    term.backend().to_string().replace(env!("CARGO_PKG_VERSION"), "X.Y.Z")
+    term.backend().to_string()
 }
 
 fn render(app: &mut App) -> String {
