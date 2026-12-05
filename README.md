@@ -91,6 +91,17 @@ k9s-rs completion fish > ~/.config/fish/completions/k9s-rs.fish
 
 Logs never go to the terminal.
 
+The two rows at the bottom are the key grid: the keys valid in the view on
+top, grouped as move/find │ look │ change │ help, with the k9s-rs version at
+the bottom right. Keys that change the cluster are in red, in their own group;
+in read-only mode it reads `read-only` instead. The first key of *look* and
+of *change* follows the selected row (`X explain` and `p prev logs` on a
+failing pod; `r drain` on a node, `t trigger` on a cronjob, `^l rollback` on
+a deployment); nothing else moves. The grid fills the width: columns give way
+from the right of each group, the least used first, and the version before
+`/`, `esc` and `^z`. Under 60 columns, or when even each group's first column
+doesn't fit, it is a single line. `?` lists every key.
+
 | Key | |
 |---|---|
 | `:` | command: a resource (`:po`, `:deploy kube-system`, `:svc all`, any CRD by name or short name; add a `/filter` and/or a label selector in any order: `:po shop /web app=web,tier!=db`, `:po -A env in (a,b)`), `:ctx [name]`, `:pf`, `:skin [name]`, `:config`, or `:q`. `tab` completes |
@@ -103,7 +114,7 @@ Logs never go to the terminal.
 | `E` | events of the selected object (a container row: of its pod), newest first |
 | `J` | jump to the controller that owns the selected object (pod to replicaset, replicaset to deployment), filtered to it; `esc` comes back |
 | `c` | copy the selected name to the clipboard (`pbcopy`, `wl-copy`, `xclip` or `xsel`; else the terminal's OSC 52, and the name is in the message either way) |
-| `F` (shift) | in YAML, describe, logs, explain and events: fullscreen, the view alone with no header, breadcrumb or hint bar; `esc` or `F` again restores it. In other tables: port-forward the selected pod or service: pick one of its TCP ports (skipped when there is one; a pod declaring none asks for the port), then the local port (pre-filled with the same number, or the number + 8000 below 1024). A service forwards to a ready pod behind it |
+| `F` (shift) | in YAML, describe, logs, explain and events: fullscreen, the view alone with no header, breadcrumb or key grid; `esc` or `F` again restores it. In other tables: port-forward the selected pod or service: pick one of its TCP ports (skipped when there is one; a pod declaring none asks for the port), then the local port (pre-filled with the same number, or the number + 8000 below 1024). A service forwards to a ready pod behind it |
 | `:config` | the settings in effect for the current context and where each comes from (`--readonly`, a `[[context]]` section by number and match, the top level of the file, a guess from the context name, or the default), the config file's path (or `not created yet`), and the aliases and guardrails. A document view: `/` searches, `w` wraps, `F` is fullscreen; `e` edits the file (see [Config file](#config-file)) |
 | `:pf` | the port-forwards: target, local address, remote port, open connections, state (`listening` or `error: …`). Outside it, the header counts them (`⇄ 2`) and pod and service rows with one are marked ` ⇄` (` ⇄!` when it fails). `ctrl-d` stops the selected one (no confirmation: nothing in the cluster changes); `esc` goes back |
 | `ctrl-z` | faults only: hide rows that are not warning or failing; again to show all. Combines with `/` |
@@ -116,10 +127,10 @@ Logs never go to the terminal.
 | `t` | on a cronjob: run it now, as a Job named `<cronjob>-manual-<time>` with the cronjob's template and owner (asks first) |
 | `ctrl-l` | on a deployment: roll back to the ReplicaSet with the highest earlier revision, replacing the pod template; the dialog names the revision and its images (asks first); a paused deployment is refused, and so is a rollback if another rollout lands while the dialog is open |
 | `u` | on a node: cordon it (mark it unschedulable), or uncordon it if it is cordoned (asks first) |
-| `ctrl-e` | compact: hide the header and the hint bar in every view (the breadcrumb and messages stay); again to show them |
+| `ctrl-e` | compact: hide the header and the key grid in every view (the breadcrumb and messages stay); again to show them |
 | `?` | help, opened on the current view's keys (titled by what you are looking at: Pods, Nodes, YAML, Logs…), then Global, Tables, Documents, Logs and `:` commands. `/` searches the keys and descriptions (`enter` keeps the search, `esc` clears it, then closes); `]` / `[` jump to the next / previous section |
 | `/` | filter rows as you type: a case-insensitive regex over name, namespace and columns; `/!x` inverts. `/-f text` matches names fuzzily (letters in order); `/-l app=web` filters by label selector on the server (on enter; `esc` clears it) |
-| `0`…`9` | namespace: `0` all, `1`–`9` the ones shown in the hint bar |
+| `0`…`9` | namespace: `0` all, `1`–`9` the ones shown beside the breadcrumb |
 | `N` `A` `S` `P` (shift) | sort by name, age, status, namespace; again to reverse |
 | `j`/`k`, `↑`/`↓`, `pgup`/`pgdn`, `g`/`G` | move |
 | `←` / `→`, `shift-←` / `shift-→` | in a table with columns out of sight (the title shows `‹` / `›`): scroll the columns sideways, NAME (and NAMESPACE) pinned / jump to either end |
@@ -148,7 +159,7 @@ When the API server stops answering, the table keeps its last rows, dimmed,
 and the title shows `⟳ reconnecting <age>`, as does the header; the header says
 `✗ unreachable` once every watch has failed to reach the server. A refusal (a forbidden namespace)
 isn't called unreachable: the title says `[no access]`, the server's reason
-shows in full, wrapped, and the row keys do nothing there (the hint bar
+shows in full, wrapped, and the row keys do nothing there (the key grid
 drops them). Watches retry with a growing
 delay of up to about 10 seconds and the rows go live again as soon as the server is back.
 
@@ -268,7 +279,7 @@ An alias can't replace a built-in name: that alias is ignored, with a warning
 at startup. One hidden by a custom resource found later is ignored too, but
 silently.
 
-The namespaces in the hint bar, and the one you were last in, are remembered
+The namespaces beside the breadcrumb, and the one you were last in, are remembered
 per context in `$XDG_STATE_HOME/k9s-rs/state.toml` (`~/.local/state/…`). The
 remembered namespace is used when neither `-n` nor the config names one. With
 neither `HOME` nor `XDG_STATE_HOME` set, nothing is remembered.

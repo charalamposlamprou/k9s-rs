@@ -18,10 +18,11 @@ use crate::app::overlay::Overlay;
 use crate::app::prompt::PromptKind;
 use crate::app::{App, Flash, FlashLevel, ProgressLine, ServerVersion, TableMode, TextKind, View};
 use crate::feed::WatchHealth;
+use crate::model::row::Health;
 
 /// Top to bottom: header, prompt, the view, the breadcrumb, progress
-/// (only while an action runs), a flash (only while one shows), the hint
-/// bar. Compact mode drops the header and the hints; fullscreen drops the
+/// (only while an action runs), a flash (only while one shows), the key
+/// grid. Compact mode drops the header and the grid; fullscreen drops the
 /// breadcrumb too.
 pub fn draw(frame: &mut Frame, app: &mut App) {
     let fullscreen = app.fullscreen_now();
@@ -30,14 +31,16 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     let crumbs_h = u16::from(!fullscreen);
     let progress_h = u16::from(!app.in_flight.is_empty());
     let flash_h = u16::from(app.flash.is_some());
-    let [header, prompt, body, crumbs, progress_area, flash, hints] = Layout::vertical([
+    // The key grid: two rows, one on a narrow terminal.
+    let keys_h = if chrome > 0 { grid_rows(app, frame.area().width) } else { 0 };
+    let [header, prompt, body, crumbs, progress_area, flash, keys] = Layout::vertical([
         Constraint::Length(chrome),
         Constraint::Length(prompt_h),
         Constraint::Min(0),
         Constraint::Length(crumbs_h),
         Constraint::Length(progress_h),
         Constraint::Length(flash_h),
-        Constraint::Length(chrome),
+        Constraint::Length(keys_h),
     ])
     .areas(frame.area());
     if chrome > 0 {
@@ -72,7 +75,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         draw_flash(frame, flash, f);
     }
     if chrome > 0 {
-        draw_hints(frame, hints, fit_hints(hints_for(app), hints.width as usize));
+        draw_keys(frame, keys, app);
     }
     if let Some(o) = &app.overlay {
         let sections = if matches!(o, Overlay::Help) { help::sections(app) } else { Vec::new() };
@@ -537,14 +540,21 @@ fn draw_progress(frame: &mut Frame, area: Rect, p: &ProgressLine) {
     frame.render_widget(line, area);
 }
 
-/// A hint-bar entry; `priority` 0 is never dropped, higher drops first.
+/// A key in the grid (or the one-line bar). On the one-line bar
+/// `priority` 0 is never dropped and higher drops first; in the grid it
+/// ranks the key's column (see [`place`]).
 #[derive(Debug, Clone, PartialEq)]
 struct Hint {
     key: String,
     what: String,
     priority: u8,
+    /// Changes the cluster: drawn in the error colour, gone in read-only
+    /// mode.
+    write: bool,
 }
 
+/// On the one-line bar: never dropped. In the grid: a column that
+/// outranks the version.
 const ALWAYS: u8 = 0;
 const HIGH: u8 = 1;
 const MEDIUM: u8 = 2;
@@ -552,10 +562,24 @@ const LOW: u8 = 3;
 /// Dropped before everything else; `?` lists these keys too.
 const LOWEST: u8 = 4;
 
+fn hint(key: &str, what: &str, priority: u8) -> Hint {
+    Hint { key: key.to_owned(), what: what.to_owned(), priority, write: false }
+}
+
+/// A key that changes the cluster.
+fn write(key: &str, what: &str, priority: u8) -> Hint {
+    Hint { write: true, ..hint(key, what, priority) }
+}
+
 impl Hint {
+    /// On the one-line bar: " <key> what ".
     fn width(&self) -> usize {
-        // " <key> what "
-        self.key.chars().count() + self.what.chars().count() + 5
+        self.key.width() + self.what.width() + 5
+    }
+
+    /// In the grid: "<key> what".
+    fn cell_width(&self) -> usize {
+        self.key.width() + self.what.width() + 3
     }
 }
 
@@ -571,151 +595,286 @@ fn fit_hints(mut hints: Vec<Hint>, width: usize) -> Vec<Hint> {
     hints
 }
 
-fn hints_for(app: &App) -> Vec<Hint> {
-    let hp = |k: &str, w: &str, priority: u8| Hint { key: k.to_owned(), what: w.to_owned(), priority };
-    let h = |k: &str, w: &str| hp(k, w, HIGH);
+/// The grid's groups, left to right: move/find (0), look, change, help.
+const LOOK: usize = 1;
+const CHANGE: usize = 2;
+const HELP: usize = 3;
+
+/// Under this width the grid is always the single line.
+const GRID_MIN_WIDTH: u16 = 60;
+
+/// What stands in for the change group in read-only mode.
+const READ_ONLY: &str = "read-only";
+
+/// A column of the grid: one key over another (or over nothing), with
+/// the rank it gives way by.
+#[derive(Debug, Clone)]
+struct Col {
+    cells: Vec<Hint>,
+    priority: u8,
+}
+
+/// A column of `cells`, ranked as given.
+fn col(priority: u8, cells: impl IntoIterator<Item = Hint>) -> Col {
+    Col { cells: cells.into_iter().collect(), priority }
+}
+
+/// `hints` two to a column, in order, each ranked by its best key.
+fn pairs(hints: Vec<Hint>) -> Vec<Col> {
+    hints.chunks(2).map(|c| col(c.iter().map(|h| h.priority).min().unwrap_or(ALWAYS), c.iter().cloned())).collect()
+}
+
+/// The keys valid in the view on top, grouped: move/find, look, change,
+/// help. The first column of each group always shows; the look group's
+/// follows the row under the cursor, the change group's leads with the
+/// kind's own keys.
+#[derive(Debug, Default)]
+struct KeyGrid {
+    /// Row one's keys while a prompt or an overlay has them (an overlay:
+    /// none); row two then shows only the version.
+    row_one: Option<Vec<Hint>>,
+    groups: [Vec<Col>; 4],
+    /// The cells the look group's first column takes whatever the row
+    /// under the cursor puts there, so nothing else moves.
+    slot: usize,
+    /// Read-only, and every change key writes: `read-only` stands in the
+    /// change group's place (its keys still set the width it takes).
+    readonly: bool,
+}
+
+impl KeyGrid {
+    /// Every key offered, in group order.
+    fn hints(&self) -> impl Iterator<Item = &Hint> {
+        let groups = self.row_one.is_none().then_some(&self.groups);
+        self.row_one.iter().flatten().chain(
+            groups
+                .into_iter()
+                .flat_map(|g| g.iter().enumerate())
+                .filter(|(i, _)| !(self.readonly && *i == CHANGE))
+                .flat_map(|(_, g)| g)
+                .flat_map(|c| &c.cells),
+        )
+    }
+
+    /// The one-line bar: `:` and `?` first, so a cut-short bar still points
+    /// to help, and `q` last.
+    fn line(&self) -> Vec<Hint> {
+        if let Some(p) = &self.row_one {
+            return p.clone();
+        }
+        let all: Vec<&Hint> = self.hints().collect();
+        let pick = |keys: &[&str]| -> Vec<Hint> {
+            all.iter().filter(|h| keys.contains(&h.key.as_str())).map(|h| (*h).clone()).collect()
+        };
+        let mut line = pick(&[":"]);
+        // Short, as the line has always said it.
+        line.extend(pick(&["?"]).into_iter().map(|h| Hint { what: "help".to_owned(), ..h }));
+        line.extend(all.iter().filter(|h| ![":", "?", "q"].contains(&h.key.as_str())).map(|h| (*h).clone()));
+        line.extend(pick(&["q"]));
+        line
+    }
+}
+
+/// The look group's first column, which follows the row under the cursor:
+/// on a failing pod (or container) `X explain` over `p prev logs`, else
+/// `E events` over `X explain`. Also the cells it takes either way.
+fn look_slot(pods: bool, failing: bool) -> (Col, usize) {
+    let ok = [hint("E", "events", LOW), hint("X", "explain", MEDIUM)];
+    let bad = [hint("X", "explain", MEDIUM), hint("p", "prev logs", MEDIUM)];
+    let variants = if pods { &[&ok, &bad][..] } else { &[&ok][..] };
+    let width = variants.iter().flat_map(|v| v.iter()).map(Hint::cell_width).max().unwrap_or(0);
+    (col(ALWAYS, if pods && failing { bad } else { ok }), width)
+}
+
+/// A resource table's change group: the kind's first keys (the column
+/// that follows the row), then `e edit` over `^d delete`, which outrank
+/// the kind's other keys, then `^k kill`, the rarest.
+fn change_cols(kk: help::KindKeys) -> Vec<Col> {
+    let mut extras: Vec<Vec<Hint>> = Vec::new();
+    if kk.drain {
+        extras.push(vec![write("r", "drain", MEDIUM), write("u", "cordon", MEDIUM)]);
+    }
+    if kk.trigger {
+        extras.push(vec![write("t", "trigger", MEDIUM)]);
+    }
+    let mut workload = Vec::new();
+    if kk.rollback {
+        workload.push(write("^l", "rollback", MEDIUM));
+    }
+    if kk.scale {
+        workload.push(write("s", "scale", MEDIUM));
+    }
+    if kk.restart {
+        workload.push(write("r", "restart", MEDIUM));
+    }
+    extras.extend(workload.chunks(2).map(<[Hint]>::to_vec));
+    let edit = col(HIGH, [write("e", "edit", HIGH), write("^d", "delete", HIGH)]);
+    let mut cols = Vec::new();
+    let mut extras = extras.into_iter();
+    if let Some(first) = extras.next() {
+        cols.push(col(ALWAYS, first));
+    }
+    cols.push(edit);
+    cols.extend(extras.map(|e| col(MEDIUM, e)));
+    cols.push(col(LOW, [write("^k", "kill", LOW)]));
+    cols
+}
+
+fn key_grid(app: &App) -> KeyGrid {
+    let h = |k: &str, w: &str| hint(k, w, HIGH);
+    let mut g = KeyGrid::default();
     match app.prompt.as_ref().map(|p| p.kind) {
         Some(PromptKind::Command) => {
-            return vec![h("enter", "run"), h("tab", "complete"), h("↑↓", "suggestions"), hp("esc", "cancel", ALWAYS)];
+            g.row_one = Some(vec![
+                h("enter", "run"),
+                h("tab", "complete"),
+                h("↑↓", "suggestions"),
+                hint("esc", "cancel", ALWAYS),
+            ]);
         }
-        Some(PromptKind::Filter) => return vec![h("enter", "keep"), hp("esc", "clear", ALWAYS), h("!x", "invert")],
+        Some(PromptKind::Filter) => {
+            g.row_one = Some(vec![h("enter", "keep"), hint("esc", "clear", ALWAYS), h("!x", "invert")]);
+        }
+        // An overlay shows its own keys: none of the view's under it.
+        None if app.overlay.is_some() => g.row_one = Some(Vec::new()),
         None => {}
     }
-    // `?` early: when the bar is cut short, help still shows the rest.
-    let search = if matches!(app.top(), Some(View::Text(_))) { "search" } else { "filter" };
-    let mut hints = vec![hp(":", "command", ALWAYS), hp("?", "help", ALWAYS)];
-    if !matches!(app.top(), Some(View::Explain(_))) {
-        hints.push(h("/", search));
-    }
+    let [mv, look, change, help] = &mut g.groups;
+    help.push(col(ALWAYS, [hint("?", "all keys", ALWAYS), hint("q", "quit", ALWAYS)]));
+    let command = hint(":", "command", ALWAYS);
     match app.top() {
         Some(View::Table(t)) => {
             let (filtered, faults) = (t.model.filter().is_some(), t.model.faults_only());
             let labelled = t.label_filter.is_some();
-            if filtered || labelled || faults || app.views.len() > 1 {
-                hints.push(hp(
-                    "esc",
-                    if filtered {
-                        "clear filter"
-                    } else if labelled {
-                        "clear labels"
-                    } else if faults {
-                        "clear faults"
-                    } else {
-                        "back"
-                    },
-                    ALWAYS,
-                ));
-            }
+            let esc = (filtered || labelled || faults || app.views.len() > 1).then_some(if filtered {
+                "clear filter"
+            } else if labelled {
+                "clear labels"
+            } else if faults {
+                "clear faults"
+            } else {
+                "back"
+            });
             // Refused, its rows are out of sight: no row keys.
             let refused = matches!(t.health, WatchHealth::Forbidden { .. });
+            let enter = match &t.mode {
+                _ if refused => None,
+                TableMode::Contexts => Some("switch"),
+                TableMode::Forwards => None,
+                TableMode::Containers { .. } => Some("logs"),
+                TableMode::Resource => Some(if t.kind.is("", "nodes") { "pods" } else { "open" }),
+            };
+            // `esc` beside `/`: with `^z`, they outrank the version.
+            let mut rest = vec![h("/", "filter")];
+            if let Some(e) = esc {
+                rest.push(hint("esc", e, ALWAYS));
+            }
+            rest.push(hint("^z", "faults", ALWAYS));
+            match t.hidden_cols {
+                (true, true) => rest.push(h("←→", "columns")),
+                (false, true) => rest.push(h("→", "more columns")),
+                (true, false) => rest.push(h("←", "more columns")),
+                (false, false) => {}
+            }
+            if t.mode == TableMode::Resource && !refused {
+                rest.extend([hint("J", "owner", LOW), hint("space", "mark", LOWEST)]);
+            }
+            match enter {
+                Some(e) => mv.push(col(ALWAYS, [h("enter", e), command])),
+                None => rest.insert(0, command),
+            }
+            mv.extend(pairs(rest));
+            let failing = t.model.selected().is_some_and(|r| matches!(r.health, Health::Warn | Health::Error));
             match &t.mode {
                 _ if refused => {}
-                TableMode::Contexts => hints.push(h("enter", "switch")),
-                TableMode::Forwards => hints.push(h("^d", "stop")),
+                TableMode::Contexts => {}
+                // Nothing in the cluster changes: read-only keeps it.
+                TableMode::Forwards => change.push(col(ALWAYS, [h("^d", "stop")])),
                 TableMode::Containers { .. } => {
-                    hints.extend([
-                        h("enter", "logs"),
-                        hp("y", "yaml", MEDIUM),
-                        hp("X", "explain", MEDIUM),
-                        hp("E", "events", LOW),
-                        hp("c", "copy", LOW),
-                    ]);
+                    let (slot, width) = look_slot(true, failing);
+                    g.slot = width;
+                    look.extend([slot, col(HIGH, [hint("y", "yaml", HIGH), hint("c", "copy", LOW)])]);
                     if !app.readonly {
-                        hints.push(h("s", "shell"));
+                        look.push(col(MEDIUM, [hint("s", "shell", MEDIUM)]));
                     }
                 }
                 TableMode::Resource => {
-                    hints.extend([
-                        h("enter", if t.kind.is("", "nodes") { "pods" } else { "open" }),
-                        hp("y", "yaml", MEDIUM),
-                        hp("d", "describe", MEDIUM),
-                        hp("X", "explain", MEDIUM),
-                        hp("E", "events", LOW),
-                        hp("c", "copy", LOW),
-                        hp("J", "owner", LOW),
-                    ]);
-                    // Lowest, so it goes before `^z` on a narrow bar; `?` lists it.
                     let kk = help::KindKeys::of(&t.kind);
+                    let (slot, width) = look_slot(kk.pods, failing);
+                    g.slot = width;
+                    look.push(slot);
+                    look.push(col(HIGH, [hint("y", "yaml", HIGH), hint("d", "desc", HIGH)]));
+                    if kk.pods {
+                        let mut logs = vec![hint("l", "logs", MEDIUM)];
+                        if !app.readonly {
+                            logs.push(hint("s", "shell", MEDIUM));
+                        }
+                        look.push(col(MEDIUM, logs));
+                    }
+                    let mut more = Vec::new();
                     if kk.forward {
-                        hints.push(hp("F", "port-forward", LOWEST));
+                        more.push(hint("F", "forward", LOWEST));
                     }
                     if kk.events {
-                        hints.push(hp("F", "fullscreen", LOWEST));
+                        more.push(hint("F", "fullscreen", LOWEST));
                     }
-                    hints.push(hp("space", "mark", LOWEST));
-                    if kk.pods {
-                        hints.push(h("l", "logs"));
-                    }
-                    if !app.readonly {
-                        hints.extend([h("e", "edit"), h("^d", "delete"), h("^k", "kill")]);
-                        if kk.pods {
-                            hints.push(h("s", "shell"));
-                        } else if kk.scale {
-                            hints.push(hp("s", "scale", LOW));
-                        }
-                        if kk.drain {
-                            hints.extend([hp("u", "cordon", MEDIUM), hp("r", "drain", MEDIUM)]);
-                        }
-                        if kk.trigger {
-                            hints.push(hp("t", "trigger", LOW));
-                        }
-                        if kk.rollback {
-                            hints.push(hp("^l", "rollback", MEDIUM));
-                        }
-                        if kk.restart {
-                            hints.push(hp("r", "restart", LOW));
-                        }
-                    }
+                    more.push(hint("c", "copy", LOW));
+                    look.push(col(LOW, more));
+                    change.extend(change_cols(kk));
                 }
             }
         }
         Some(View::Text(t)) => {
+            let esc = if t.search.is_some() { "clear search" } else { "back" };
+            mv.push(col(ALWAYS, [command, hint("esc", esc, ALWAYS)]));
+            let mut find = vec![h("/", "search")];
             if t.search.is_some() {
-                hints.push(h("n/N", "next/prev"));
+                find.push(h("n/N", "next/prev"));
             }
-            hints.extend([h("w", "wrap"), hp("esc", if t.search.is_some() { "clear search" } else { "back" }, ALWAYS)]);
-            if t.what == TextKind::Config {
-                hints.push(h("e", "edit"));
-            }
+            mv.push(col(HIGH, find));
+            look.push(col(ALWAYS, [h("w", "wrap"), hint("F", "fullscreen", LOWEST)]));
+            // The config file, not the cluster: read-only keeps it.
+            let mut keys = vec![if t.what == TextKind::Config { h("e", "edit") } else { write("e", "edit", HIGH) }];
             if t.target.kind.is("", "secrets") && matches!(t.what, TextKind::Yaml { .. }) {
-                hints.push(h("x", if matches!(t.what, TextKind::Yaml { reveal: true }) { "mask" } else { "reveal" }));
+                keys.push(h("x", if matches!(t.what, TextKind::Yaml { reveal: true }) { "mask" } else { "reveal" }));
             }
+            change.push(col(ALWAYS, keys));
         }
         Some(View::Logs(l)) => {
-            hints.extend([h("f", "follow"), h("t", "timestamps"), h("w", "wrap")]);
-            hints.push(hp("esc", if l.filter.is_some() { "clear filter" } else { "back" }, ALWAYS));
+            let esc = if l.filter.is_some() { "clear filter" } else { "back" };
+            mv.extend([
+                col(ALWAYS, [command, hint("esc", esc, ALWAYS)]),
+                col(HIGH, [h("/", "filter"), hint("!", "warn+", MEDIUM)]),
+                col(LOW, [hint("0–5", "window", LOW), hint("G", "newest", LOW)]),
+            ]);
+            look.extend([
+                col(ALWAYS, [h("f", "follow"), h("t", "timestamps")]),
+                col(HIGH, [h("w", "wrap"), hint("F", "fullscreen", LOWEST)]),
+            ]);
         }
-        Some(View::Explain(e)) => hints.extend([
-            h("enter", "describe"),
-            h("l", "logs"),
-            hp("E", "events", LOW),
-            hp("r", "refresh", LOW),
-            h("w", if e.wrap { "clip" } else { "wrap" }),
-            hp("esc", "back", ALWAYS),
-        ]),
-        None => {}
-    }
-    if let Some(View::Table(t)) = app.top() {
-        let columns = match t.hidden_cols {
-            (true, true) => Some(h("←→", "columns")),
-            (false, true) => Some(h("→", "more columns")),
-            (true, false) => Some(h("←", "more columns")),
-            (false, false) => None,
-        };
-        // Right after `enter` (or `/`): the latest of a priority goes
-        // first, so it outlasts the write keys but not `/` or `enter`. On a
-        // narrow bar it gives way; the title's › still says so.
-        if let Some(c) = columns {
-            let at = hints.iter().position(|x| x.key == "enter").or_else(|| hints.iter().position(|x| x.key == "/"));
-            hints.insert(at.map_or(hints.len(), |i| i + 1), c);
+        Some(View::Explain(e)) => {
+            mv.extend([col(ALWAYS, [h("enter", "describe"), command]), col(ALWAYS, [hint("esc", "back", ALWAYS)])]);
+            look.extend([
+                col(ALWAYS, [h("l", "logs"), hint("E", "events", LOW)]),
+                col(HIGH, [h("w", if e.wrap { "clip" } else { "wrap" }), hint("r", "refresh", LOW)]),
+                col(LOWEST, [hint("F", "fullscreen", LOWEST)]),
+            ]);
         }
-        hints.push(hp("^z", "faults", ALWAYS));
+        None => mv.push(col(ALWAYS, [command])),
     }
-    if matches!(app.top(), Some(View::Text(_) | View::Logs(_) | View::Explain(_))) {
-        hints.push(hp("F", "fullscreen", LOWEST));
+    let writes = |c: &Vec<Col>| c.iter().flat_map(|c| &c.cells).filter(|h| h.write).count();
+    let all = change.iter().map(|c| c.cells.len()).sum::<usize>();
+    if app.readonly && writes(change) > 0 {
+        if writes(change) == all {
+            g.readonly = true;
+        } else {
+            for c in change.iter_mut() {
+                c.cells.retain(|h| !h.write);
+            }
+            change.retain(|c| !c.cells.is_empty());
+        }
     }
-    hints.push(hp("q", "quit", ALWAYS));
-    hints
+    g
 }
 
 /// Every key `?` lists for the view on top, flat.
@@ -723,13 +882,179 @@ pub fn help_for(app: &App) -> Vec<(&'static str, &'static str)> {
     help::flat(app)
 }
 
-fn draw_hints(frame: &mut Frame, area: Rect, hints: Vec<Hint>) {
+/// The grid laid out for a width: how many columns of each group show,
+/// and whether the version does.
+struct Placed {
+    shown: [usize; 4],
+    version: bool,
+    /// The cells (with their gap) each column or version that didn't fit
+    /// would have needed.
+    refused: Vec<usize>,
+}
+
+impl KeyGrid {
+    fn col_width(&self, group: usize, at: usize) -> usize {
+        let w = self.groups[group][at].cells.iter().map(Hint::cell_width).max().unwrap_or(0);
+        if group == LOOK && at == 0 { w.max(self.slot) } else { w }
+    }
+
+    fn group_width(&self, group: usize, shown: usize) -> usize {
+        let w = (0..shown).map(|c| self.col_width(group, c)).sum::<usize>() + 2 * shown.saturating_sub(1);
+        if self.readonly && group == CHANGE { w.max(READ_ONLY.width()) } else { w }
+    }
+
+    /// The cells the grid takes: a leading space, the shown groups, ` │ `
+    /// between them.
+    fn width(&self, shown: &[usize; 4]) -> usize {
+        let groups: Vec<usize> = (0..4).filter(|&g| shown[g] > 0).collect();
+        1 + groups.iter().map(|&g| self.group_width(g, shown[g])).sum::<usize>() + 3 * groups.len().saturating_sub(1)
+    }
+
+    /// Every group's first column and help: what the grid can't do without.
+    fn base(&self) -> [usize; 4] {
+        std::array::from_fn(|g| usize::from(!self.groups[g].is_empty()))
+    }
+}
+
+/// Two cells, then the version flush right.
+fn version_room(version: &str) -> usize {
+    version.width() + 2
+}
+
+/// Each group's first column and help always show. Then columns are added
+/// while they fit, the best ranked first (a tie: the leftmost group), each
+/// group's from the left, so they give way from the right; the version
+/// ranks after the `ALWAYS` columns. A column that doesn't fit closes its
+/// group, and the next best is tried: what's left over is narrower than
+/// anything refused, and sits before the version.
+fn place(g: &KeyGrid, width: usize, version: &str) -> Placed {
+    let mut p = Placed { shown: g.base(), version: false, refused: Vec::new() };
+    let mut closed = [false; 4];
+    let mut version_tried = false;
+    loop {
+        // (priority, after the ALWAYS columns, group); `None`: the version.
+        let next = (0..4)
+            .filter(|&i| i != HELP && !closed[i] && p.shown[i] > 0 && p.shown[i] < g.groups[i].len())
+            .map(|i| ((g.groups[i][p.shown[i]].priority, 0, i), Some(i)))
+            .chain((!version_tried).then_some(((ALWAYS, 1, 0), None)))
+            .min_by_key(|(rank, _)| *rank);
+        let Some((_, pick)) = next else { break };
+        let used = g.width(&p.shown) + if p.version { version_room(version) } else { 0 };
+        match pick {
+            Some(i) => {
+                let need = g.col_width(i, p.shown[i]) + 2;
+                if used + need <= width {
+                    p.shown[i] += 1;
+                } else {
+                    closed[i] = true;
+                    p.refused.push(need);
+                }
+            }
+            None => {
+                version_tried = true;
+                if used + version_room(version) <= width {
+                    p.version = true;
+                } else {
+                    p.refused.push(version_room(version));
+                }
+            }
+        }
+    }
+    p
+}
+
+/// The grid's two rows; the version at the bottom right.
+fn grid_lines(g: &KeyGrid, width: usize, version: &str) -> [Line<'static>; 2] {
+    let placed = place(g, width, version);
+    let shown: Vec<usize> = (0..4).filter(|&i| placed.shown[i] > 0).collect();
+    let rows = [0, 1].map(|row| {
+        let mut spans = vec![Span::raw(" ")];
+        for (at, &group) in shown.iter().enumerate() {
+            if at > 0 {
+                spans.push(Span::styled(" │ ", theme::border()));
+            }
+            let n = placed.shown[group];
+            if g.readonly && group == CHANGE {
+                let text = if row == 0 { READ_ONLY } else { "" };
+                spans.push(Span::styled(text, theme::label()));
+                spans.push(Span::raw(" ".repeat(g.group_width(group, n) - text.width())));
+                continue;
+            }
+            for c in 0..n {
+                if c > 0 {
+                    spans.push(Span::raw("  "));
+                }
+                let used = match g.groups[group][c].cells.get(row) {
+                    Some(h) => {
+                        // Red says it changes the cluster, nothing else.
+                        let (key, what) =
+                            if h.write { (theme::error(), theme::error()) } else { (theme::key(), theme::label()) };
+                        spans.push(Span::styled(format!("<{}>", h.key), key));
+                        spans.push(Span::styled(format!(" {}", h.what), what));
+                        h.cell_width()
+                    }
+                    None => 0,
+                };
+                spans.push(Span::raw(" ".repeat(g.col_width(group, c) - used)));
+            }
+        }
+        Line::from(spans)
+    });
+    let [top, mut bottom] = rows;
+    if placed.version {
+        let pad = width.saturating_sub(g.width(&placed.shown) + version.width());
+        bottom.spans.extend([Span::raw(" ".repeat(pad)), Span::styled(version.to_owned(), theme::label())]);
+    }
+    [top, bottom]
+}
+
+/// " <key> what " after another, as the one-line bar draws them.
+fn hint_line(hints: Vec<Hint>) -> Line<'static> {
     let mut spans = Vec::with_capacity(hints.len() * 2);
     for Hint { key, what, .. } in hints {
         spans.push(Span::styled(format!(" <{key}>"), theme::key()));
         spans.push(Span::styled(format!(" {what} "), theme::label()));
     }
-    frame.render_widget(Line::from(spans), area);
+    Line::from(spans)
+}
+
+/// `line` with the version at its right end, when there's room.
+fn with_version(mut line: Line<'static>, width: usize, version: &str) -> Line<'static> {
+    let used = line.width();
+    if used + version.width() < width {
+        let pad = width - used - version.width();
+        line.spans.extend([Span::raw(" ".repeat(pad)), Span::styled(version.to_owned(), theme::label())]);
+    }
+    line
+}
+
+/// The grid's rows at `width`: two, or one (the single line) when even
+/// each group's first column and help don't fit.
+fn grid_rows(app: &App, width: u16) -> u16 {
+    let g = key_grid(app);
+    if width < GRID_MIN_WIDTH || g.width(&g.base()) > width as usize { 1 } else { 2 }
+}
+
+/// The key grid: two rows, or one line on a narrow terminal (one row
+/// high). With a prompt or an overlay open, row one has its keys and row
+/// two only the version.
+fn draw_keys(frame: &mut Frame, area: Rect, app: &App) {
+    let g = key_grid(app);
+    let width = area.width as usize;
+    let version = format!("v{}", overlay::version());
+    let row = |y: u16| Rect { y: area.y + y, height: 1, ..area };
+    if area.height < 2 {
+        frame.render_widget(with_version(hint_line(fit_hints(g.line(), width)), width, &version), area);
+        return;
+    }
+    if let Some(p) = &g.row_one {
+        frame.render_widget(hint_line(fit_hints(p.clone(), width)), row(0));
+        frame.render_widget(with_version(Line::default(), width, &version), row(1));
+        return;
+    }
+    let [top, bottom] = grid_lines(&g, width, &version);
+    frame.render_widget(top, row(0));
+    frame.render_widget(bottom, row(1));
 }
 
 #[cfg(test)]

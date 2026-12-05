@@ -1,6 +1,7 @@
 //! The sections of `?`: the keys of the view on top first, then the
-//! general ones. The kind-specific predicates are shared with the hint bar
-//! (see [`KindKeys`]), so the two can't drift apart.
+//! general ones. The kind-specific predicates are shared with the key grid
+//! (see [`KindKeys`]), so the two can't drift apart; a test checks that
+//! every key the grid offers is listed here.
 
 use crate::app::{App, TableMode, TextKind, View};
 use crate::model::registry::ResourceKind;
@@ -156,8 +157,9 @@ fn view_section(app: &App) -> Section {
                 ("/", "filter the lines"),
                 ("!", "only warnings and errors (with / too)"),
                 ("f", "follow (G too); scrolling up pauses"),
-                ("0", "the tail (the default)"),
-                ("1-5", "the last 1m, 5m, 15m, 1h, 6h"),
+                ("G", "jump to the newest line and follow"),
+                ("0", "window: the tail (the default)"),
+                ("1-5", "window: the last 1m, 5m, 15m, 1h, 6h"),
                 ("t", "timestamps"),
                 ("w", "wrap lines"),
                 ("F", "fullscreen: the view alone (esc or F again restores)"),
@@ -190,7 +192,7 @@ pub fn sections(app: &App) -> Vec<Section> {
             vec![
                 (":", "command prompt (the forms are under Commands)"),
                 ("?", "this help"),
-                ("^e", "compact: hide the header and the hint bar (again: show them)"),
+                ("^e", "compact: hide the header and the key grid (again: show them)"),
                 ("q ^c", "quit"),
             ],
         ),
@@ -208,7 +210,7 @@ pub fn sections(app: &App) -> Vec<Section> {
                 ("[ ]", "back, forward through the commands you typed"),
                 ("-", "the view you were on before"),
                 ("^z", "show only rows that need attention"),
-                ("0 1-9", "all namespaces, a namespace from the hint bar"),
+                ("0 1-9", "all namespaces, a namespace shown beside the breadcrumb"),
                 ("N A S P", "sort by name, age, status, namespace (again: reverse)"),
             ],
         ),

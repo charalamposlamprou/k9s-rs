@@ -4,7 +4,7 @@ expression: screen
 ---
 " PROD prod   default                                                                                                        ● live  READONLY  user dev  k8s 1.35"
 "╭ pods(default)[…] ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮"
-"│NAME↑   READY    STATUS      RESTARTS  IP    NODE    AGE                                                                                                      │"
 "╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯"
 " pods(default)                                                                                                            <0> all  <1> default  <2> kube-system "
-" <:> command  <?> help  </> filter  <enter> open  <y> yaml  <d> describe  <X> explain  <E> events  <c> copy  <J> owner  <l> logs  <^z> faults  <q> quit         "
+" <enter> open  </> filter   <J> owner    │ <E> events     <y> yaml  <l> logs  <F> forward │ read-only              │ <?> all keys                               "
+" <:> command   <^z> faults  <space> mark │ <X> explain    <d> desc            <c> copy    │                        │ <q> quit                          v10.10.10"

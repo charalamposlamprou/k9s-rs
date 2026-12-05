@@ -1,0 +1,6 @@
+---
+source: src/ui/tests.rs
+expression: g
+---
+ <enter> switch  </> filter  <^z> faults │ <?> all keys                                                                 
+ <:> command     <esc> back              │ <q> quit                                                            v10.10.10

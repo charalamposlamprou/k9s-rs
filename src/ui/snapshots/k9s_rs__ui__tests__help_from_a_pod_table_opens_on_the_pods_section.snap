@@ -2,7 +2,7 @@
 source: src/ui/tests.rs
 expression: screen
 ---
-" dev ╭ keys · k9s-rs X.Y.Z (/ search, ] [ sections, j k scroll, esc to close) ────────────────────────────────────╮ live"
+" dev ╭ keys · k9s-rs 10.10.10 (/ search, ] [ sections, j k scroll, esc to close) ─────────────────────────────────╮ live"
 "╭ pod│ Pods                                                                                                       │────╮"
 "│NAME│           enter  open: pods of a workload, namespace or node, containers of a pod, logs of a container     │    │"
 "▌web-│               y  YAML                                                                                      │    │"
@@ -21,7 +21,7 @@ expression: screen
 "│    │ Global                                                                                                     │    │"
 "│    │               :  command prompt (the forms are under Commands)                                             │    │"
 "│    │               ?  this help                                                                                 │    │"
-"│    │              ^e  compact: hide the header and the hint bar (again: show them)                              │    │"
+"│    │              ^e  compact: hide the header and the key grid (again: show them)                              │    │"
 "│    │            q ^c  quit                                                                                      │    │"
 "│    │ Tables                                                                                                     │    │"
 "│    │               /  filter; !x inverts                                                                        │    │"
@@ -35,10 +35,10 @@ expression: screen
 "│    │             [ ]  back, forward through the commands you typed                                              │    │"
 "│    │               -  the view you were on before                                                               │    │"
 "│    │              ^z  show only rows that need attention                                                        │    │"
-"│    │           0 1-9  all namespaces, a namespace from the hint bar                                             │    │"
+"│    │           0 1-9  all namespaces, a namespace shown beside the breadcrumb                                   │    │"
 "│    │         N A S P  sort by name, age, status, namespace (again: reverse)                                     │    │"
 "│    │ Documents                                                                                                  │    │"
-"│    │               /  search (a regex); n N jump between matches                                                │    │"
-"╰────│         j k ↑ ↓  scroll                                                                                    │────╯"
-" pods│   pgup pgdn g G  page, top, bottom                                                                         │stem "
-" <:> ╰────────────────────────────────────────────────────────────────────────────────────────────────────────────╯     "
+"╰────│               /  search (a regex); n N jump between matches                                                │────╯"
+" pods│         j k ↑ ↓  scroll                                                                                    │stem "
+"     │   pgup pgdn g G  page, top, bottom                                                                         │     "
+"     ╰────────────────────────────────────────────────────────────────────────────────────────────────────────────╯10.10"

@@ -8,7 +8,7 @@ pub enum Action {
     Quit,
     Command,
     Help,
-    /// `ctrl-e`: hide the header and the hint bar.
+    /// `ctrl-e`: hide the header and the key grid.
     Compact,
     /// `F` in a document view: the view alone.
     Fullscreen,

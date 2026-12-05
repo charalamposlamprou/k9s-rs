@@ -523,7 +523,7 @@ pub struct App {
     last_namespace: String,
     /// What was last saved (or loaded) of the favorites and last namespace.
     saved: (Vec<String>, String),
-    /// `ctrl-e`: no header and no hint bar, in every view.
+    /// `ctrl-e`: no header and no key grid, in every view.
     pub compact: bool,
     /// `F` in a document view: the view alone (see [`App::fullscreen_now`]).
     pub fullscreen: bool,

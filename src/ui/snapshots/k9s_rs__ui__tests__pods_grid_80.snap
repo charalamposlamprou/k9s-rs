@@ -1,0 +1,6 @@
+---
+source: src/ui/tests.rs
+expression: g
+---
+ <enter> open  </> filter  │ <E> events    │ <e> edit    │ <?> all keys         
+ <:> command   <^z> faults │ <X> explain   │ <^d> delete │ <q> quit
