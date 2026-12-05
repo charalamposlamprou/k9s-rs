@@ -81,14 +81,23 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
 
 fn draw_header(frame: &mut Frame, area: Rect, app: &App) {
     const OWN: &str = concat!("v", env!("CARGO_PKG_VERSION"), " ");
-    let [left, right] = Layout::horizontal([Constraint::Min(0), Constraint::Length(OWN.len() as u16)]).areas(area);
-    frame.render_widget(header_line(app, left.width as usize), left);
-    frame.render_widget(Line::styled(OWN, theme::label()).alignment(Alignment::Right), right);
+    let width = area.width as usize;
+    // At least one space between the fields and the version.
+    let (line, own) = header_line(app, width.saturating_sub(OWN.len() + 1), width);
+    frame.render_widget(line, area);
+    if own {
+        let w = (OWN.len() as u16).min(area.width);
+        let right = Rect { x: area.right() - w, width: w, ..area };
+        frame.render_widget(Line::styled(OWN, theme::label()).alignment(Alignment::Right), right);
+    }
 }
 
 /// The header's fields, dropping the least important ones (user, then
-/// cluster) until the rest fit in `width`.
-fn header_line(app: &App, width: usize) -> Line<'static> {
+/// cluster, then the server version) until the rest fit in `room`, the
+/// width left beside k9s-rs's own version. Still too wide, the context is
+/// cut with "…", then dropped, then the own version (`false`) and the
+/// brand give way: the namespace always shows.
+fn header_line(app: &App, room: usize, width: usize) -> (Line<'static>, bool) {
     let info = &app.info;
     // Every watch retrying means the cluster is gone, even if the version
     // answered once.
@@ -120,8 +129,12 @@ fn header_line(app: &App, width: usize) -> Line<'static> {
         ("k8s", version, 2),
         ("ns", Span::styled(ns, theme::value()), 3),
     ];
-    let build = |min_priority: u8| {
-        let mut spans = vec![Span::styled(" k9s-rs ", theme::brand()), Span::raw(" ")];
+    // `ctx`: the context's value, `None` to drop it.
+    let build = |min_priority: u8, ctx: Option<&str>, brand: bool| {
+        let mut spans = Vec::new();
+        if brand {
+            spans.extend([Span::styled(" k9s-rs ", theme::brand()), Span::raw(" ")]);
+        }
         // Up front, so even a very narrow terminal shows them.
         if let Some((text, color)) = &app.settings.badge {
             spans.push(Span::styled(format!("[{text}]"), theme::badge(*color)));
@@ -137,15 +150,38 @@ fn header_line(app: &App, width: usize) -> Line<'static> {
             spans.push(Span::raw("  "));
         }
         for (label, value, _) in fields.iter().filter(|f| f.2 >= min_priority && f.1.width() > 0) {
+            let value = match (*label, ctx) {
+                ("ctx", None) => continue,
+                ("ctx", Some(c)) => Span::styled(c.to_owned(), value.style),
+                _ => value.clone(),
+            };
             spans.push(Span::styled(*label, theme::label()));
             spans.push(Span::raw(" "));
-            spans.push(value.clone());
+            spans.push(value);
             spans.push(Span::styled(" │ ", theme::border()));
         }
         spans.pop();
         Line::from(spans)
     };
-    (0..3).map(build).find(|line| line.width() <= width).unwrap_or_else(|| build(3))
+    let ctx = info.context.as_str();
+    if let Some(line) = (0..=3).map(|p| build(p, Some(ctx), true)).find(|l| l.width() <= room) {
+        return (line, true);
+    }
+    // Cut the context, keeping a few characters of it.
+    let over = build(3, Some(ctx), true).width() - room;
+    let keep = ctx.chars().count().saturating_sub(over + 1);
+    if keep >= 4 {
+        let cut: String = ctx.chars().take(keep).chain(['…']).collect();
+        return (build(3, Some(&cut), true), true);
+    }
+    let line = build(3, None, true);
+    if line.width() <= room {
+        return (line, true);
+    }
+    if line.width() <= width {
+        return (line, false);
+    }
+    (build(3, None, false), false)
 }
 
 fn draw_prompt(frame: &mut Frame, area: Rect, app: &App) {
@@ -211,7 +247,31 @@ fn draw_crumbs(frame: &mut Frame, area: Rect, app: &App) {
         }
         None => area,
     };
-    frame.render_widget(crumbs, area);
+    frame.render_widget(cut_left(crumbs, area.width as usize), area);
+}
+
+/// " …ml shop/web-1": a line too wide for `width` loses its start, after
+/// the leading space, so its end (the current view) still shows.
+fn cut_left(line: Line<'static>, width: usize) -> Line<'static> {
+    let total = line.width();
+    if total <= width || width < 3 {
+        return line;
+    }
+    // Drop `over` characters after the leading space, and one more for "…".
+    let mut over = total - width + 1;
+    let mut spans = line.spans.into_iter();
+    let mut out = vec![spans.next().unwrap_or_default(), Span::styled("…", theme::border())];
+    for span in spans {
+        let n = span.content.chars().count();
+        if over >= n {
+            over -= n;
+            continue;
+        }
+        let rest: String = span.content.chars().skip(over).collect();
+        over = 0;
+        out.push(Span::styled(rest, span.style));
+    }
+    Line::from(out)
 }
 
 /// "✓ deleted 5 pods", "! read-only mode…", "✗ forbidden": the marker says

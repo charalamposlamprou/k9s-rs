@@ -1,0 +1,5 @@
+---
+source: src/ui/tests.rs
+expression: first
+---
+" k9s-rs  [PRODUCTION-E] READONLY  ctx arn:aws:eks:eu-west-1:1… │ ns shop vX.Y.Z "

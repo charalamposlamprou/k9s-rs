@@ -700,6 +700,51 @@ fn a_forbidden_list_says_no_access_without_reconnecting_or_unreachable() {
     assert!(out.contains("no access: list nodes") && !out.contains("nodes in"), "{out}");
 }
 
+/// The table body's text, each line stripped of its borders and joined
+/// with spaces.
+fn body_text(screen: &str) -> String {
+    screen
+        .lines()
+        .map(|l| l.strip_prefix('"').and_then(|l| l.strip_suffix('"')).unwrap_or(l))
+        .map(|l| l.trim_matches(|c| c == '│' || c == ' '))
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[test]
+fn a_long_refusal_wraps_dim_and_the_title_says_no_access_at_80_columns() {
+    let mut app = app("kube-system", false);
+    let message = "pods is forbidden: User \"system:serviceaccount:dev:viewer\" cannot list resource \"pods\" \
+                   in API group \"\" in the namespace \"kube-system\"";
+    assert!(message.len() > 120);
+    app.update(AppEvent::WatchHealth {
+        view: top_id(&app),
+        health: WatchHealth::Forbidden { message: message.into() },
+    });
+    let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    term.draw(|f| draw(f, &mut app)).unwrap();
+    let screen = term.backend().to_string();
+    assert!(body_text(&screen).contains(message), "the whole reason: {screen}");
+    let title = screen.lines().nth(1).unwrap();
+    assert!(title.contains("pods(kube-system)[no access]") && !title.contains('…'), "{title}");
+    // Dim, under the error line.
+    let buf = term.backend().buffer();
+    let y = (0..24).find(|&y| buf[(1, y)].symbol() == "p" && buf[(2, y)].symbol() == "o" && y > 3).expect(&screen);
+    assert!(buf[(1, y)].modifier.contains(Modifier::DIM), "{screen}");
+    insta::assert_snapshot!(screen.replace(concat!("v", env!("CARGO_PKG_VERSION")), "vX.Y.Z"));
+}
+
+#[test]
+fn a_table_refused_after_loading_counts_no_rows_and_draws_none() {
+    let mut app = app("shop", false);
+    three_pods(&mut app);
+    app.update(AppEvent::WatchHealth { view: top_id(&app), health: WatchHealth::Forbidden { message: "no".into() } });
+    let out = render(&mut app);
+    assert!(title_line(&out).contains("pods(shop)[no access]"), "{out}");
+    assert!(!out.contains("web-1") && !out.contains("[3]"), "{out}");
+}
+
 #[test]
 fn a_long_progress_line_keeps_its_time_and_count_at_80_columns() {
     let mut app = app("shop", false);
@@ -1213,8 +1258,50 @@ fn badge_readonly_and_a_flash_fit_80_columns() {
 #[test]
 fn the_badge_comes_before_readonly_on_a_narrow_header() {
     let mut app = badged(true);
-    let first = render_at(&mut app, 40, 6).lines().next().unwrap().to_owned();
+    let first = render_at(&mut app, 46, 6).lines().next().unwrap().to_owned();
     assert!(first.starts_with("\" k9s-rs  [PRODUCTION-E] READONLY"), "{first}");
+    // Narrower still, the brand and the version give way to the namespace.
+    let first = render_at(&mut app, 40, 6).lines().next().unwrap().to_owned();
+    assert!(first.starts_with("\"[PRODUCTION-E] READONLY  ns shop"), "{first}");
+}
+
+/// The header line at `w` columns.
+fn header_at(app: &mut App, w: u16) -> String {
+    render_at(app, w, 24).lines().next().unwrap().to_owned()
+}
+
+#[test]
+fn a_50_column_header_keeps_a_gap_before_the_version() {
+    let mut badged_app = badged(true);
+    let first = header_at(&mut badged_app, 50);
+    assert!(first.contains("ns shop"), "{first}");
+    assert!(first.contains(" vX.Y.Z"), "a space before the version: {first}");
+    // Nothing fits flush against it, whatever the width.
+    let mut plain = app("shop", false);
+    for w in 30..=100 {
+        let first = header_at(&mut plain, w);
+        if let Some(at) = first.find("vX.Y.Z") {
+            assert_eq!(&first[at - 1..at], " ", "{w}: {first}");
+        }
+    }
+}
+
+#[test]
+fn a_long_context_is_cut_so_the_namespace_still_shows_at_80_columns() {
+    let mut app = badged(true);
+    app.info.context = "arn:aws:eks:eu-west-1:123456789012:cluster/prod-eu".into();
+    assert_eq!(app.info.context.chars().count(), 50);
+    for w in [80, 120] {
+        let first = header_at(&mut app, w);
+        assert!(first.contains("[PRODUCTION-E] READONLY"), "{w}: {first}");
+        assert!(first.contains("ns shop"), "{w}: {first}");
+        assert!(first.contains("ctx arn:aws:eks"), "{w}: {first}");
+        // The namespace isn't run into: it ends before a gap and the version.
+        assert!(first.contains("ns shop ") && first.contains(" vX.Y.Z"), "{w}: {first}");
+    }
+    let first = header_at(&mut app, 80);
+    assert!(first.contains("…"), "the context is cut: {first}");
+    insta::assert_snapshot!(first);
 }
 
 #[test]
@@ -1780,4 +1867,116 @@ fn a_column_wider_than_the_space_left_is_cut_and_reachable() {
         seen |= out.contains("STATUS") && out.contains("ssss…");
     }
     assert!(seen, "STATUS never showed, cut with …");
+}
+
+/// Pods as an EKS cluster names them, on its long node names.
+fn eks_pods() -> App {
+    eks_pods_with("Running")
+}
+
+/// The same, the first pod in `status`.
+fn eks_pods_with(status: &str) -> App {
+    let mut app = app("shop", false);
+    let id = top_id(&app);
+    let rows = ["web-7f9c8d6b5-x2k4q", "api-5d8f7b9c4-p8m2n", "worker-6c9d8f7b5-k3j7h"]
+        .iter()
+        .enumerate()
+        .map(|(i, name)| {
+            let cells: Vec<String> = vec![
+                "1/1".into(),
+                if i == 0 { status.into() } else { "Running".into() },
+                "0".into(),
+                format!("10.0.1.{}", 20 + i),
+                format!("ip-10-0-1-{}.eu-west-1.compute.internal", 20 + i),
+                String::new(),
+            ];
+            Arc::new(Row {
+                key: format!("shop/{name}"),
+                namespace: "shop".into(),
+                name: (*name).into(),
+                cells: cells.into(),
+                created: Some(T0 + 25 * 3600 - 3600),
+                ..Row::default()
+            })
+        })
+        .collect();
+    app.update(AppEvent::Rows { view: id, rows, relist: true, at: std::time::Instant::now() });
+    app
+}
+
+#[test]
+fn optional_columns_hidden_to_fit_count_as_hidden_and_arrow_right_reaches_node() {
+    let mut app = eks_pods();
+    let out = render_at(&mut app, 80, 24);
+    assert!(!out.contains("NODE"), "NODE gives way at 80 columns: {out}");
+    assert!(title_line(&out).contains(" ›") && !title_line(&out).contains('‹'), "{out}");
+    assert!(hint_text(&app).contains("<→> more columns"), "{out}");
+    insta::assert_snapshot!(out);
+    let mut seen = false;
+    for _ in 0..6 {
+        press_mod(&mut app, KeyCode::Right, KeyModifiers::NONE);
+        let out = render_at(&mut app, 80, 24);
+        assert!(out.contains("NAME") && out.contains("web-7f9c8d6b5-x2k4q"), "NAME stays pinned: {out}");
+        if out.contains("NODE") && out.contains("ip-10-0-1-20.eu-west-1") {
+            assert!(title_line(&out).contains('‹'), "{out}");
+            seen = true;
+            break;
+        }
+    }
+    assert!(seen, "→ never reached NODE");
+    // ← all the way back is where it started.
+    press_mod(&mut app, KeyCode::Left, KeyModifiers::SHIFT);
+    assert_eq!(render_at(&mut app, 80, 24), out);
+}
+
+#[test]
+fn a_table_that_fits_has_no_arrows_and_arrow_right_does_nothing() {
+    let mut app = eks_pods();
+    let out = render_at(&mut app, 200, 24);
+    assert!(out.contains("NODE") && !title_line(&out).contains('›'), "{out}");
+    press_mod(&mut app, KeyCode::Right, KeyModifiers::NONE);
+    assert_eq!(render_at(&mut app, 200, 24), out);
+    let Some(View::Table(t)) = app.top() else { panic!() };
+    assert_eq!((t.col_offset, t.hidden_cols), (0, (false, false)));
+}
+
+#[test]
+fn scrolling_cuts_the_next_column_into_the_space_left_at_50_columns() {
+    let mut app = eks_pods_with("CreateContainerConfigError");
+    let out = render_at(&mut app, 50, 10);
+    let header = out.lines().nth(2).unwrap();
+    let (ready, status) = (header.find("READY").expect(&out), header.find("STAT").expect(&out));
+    assert!(ready < status, "{out}");
+    assert!(out.contains("CreateContai…"), "STATUS cut with …: {out}");
+    assert!(!out.contains("CreateContainerConfigError"), "{out}");
+    assert!(title_line(&out).contains('›'), "{out}");
+    insta::assert_snapshot!(out);
+}
+
+#[test]
+fn pinned_columns_filling_the_width_still_show_the_right_arrow() {
+    let mut app = app("shop", false);
+    keys(&mut app, ":po all\n");
+    pods(&mut app, &[("kube-system-with-a-long-namespace", "coredns-7db6d8ff4d-abcde", 86400)]);
+    let out = render_at(&mut app, 40, 10);
+    assert!(out.contains("NAMESPACE") && !out.contains("READY"), "{out}");
+    assert!(title_line(&out).contains('›'), "every data column is out of sight: {out}");
+}
+
+#[test]
+fn a_long_breadcrumb_is_cut_from_the_left_so_the_current_view_shows() {
+    let mut deep = app("shop", false);
+    let name = format!("web-{}-x2k4q", "7f9c8d6b5".repeat(7));
+    pods(&mut deep, &[("shop", &name, 45)]);
+    keys(&mut deep, "y");
+    let out = render_at(&mut deep, 80, 24);
+    let crumbs = out.lines().nth(22).unwrap();
+    assert!(crumbs.starts_with("\" …"), "{crumbs}");
+    assert!(crumbs.contains(&format!("{}-x2k4q", "7f9c8d6b5")), "the current view's end: {crumbs}");
+    // Short enough, it starts at the first view.
+    let mut app = app("shop", false);
+    three_pods(&mut app);
+    keys(&mut app, "y");
+    let out = render_at(&mut app, 80, 24);
+    assert!(out.lines().nth(22).unwrap().starts_with("\" pods(shop) › "), "{out}");
 }

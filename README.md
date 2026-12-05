@@ -121,21 +121,27 @@ Logs never go to the terminal.
 | `0`…`9` | namespace: `0` all, `1`–`9` the ones shown in the hint bar |
 | `N` `A` `S` `P` (shift) | sort by name, age, status, namespace; again to reverse |
 | `j`/`k`, `↑`/`↓`, `pgup`/`pgdn`, `g`/`G` | move |
+| `←` / `→`, `shift-←` / `shift-→` | in a table with columns out of sight (the title shows `‹` / `›`): scroll the columns sideways, NAME (and NAMESPACE) pinned / jump to either end |
 | `esc` | clear the filter (then faults), then back |
 | `q`, `ctrl-c` | quit |
 
-Below the view, the breadcrumb says where you are; a message shows on its
+Below the view, the breadcrumb says where you are (too long, it loses its
+start, so the current view stays); a message shows on its
 own line under it for a few seconds, marked `✓` (done), `!` (refused: read-only
 mode, a guardrail) or `✗` (failed).
 
 Tables update live (Kubernetes watches, no polling) and show the columns
 `kubectl get` does; CRDs show their printer columns. Rows are colored by
-health: amber for progressing, red for failing, grey for finished.
+health: amber for progressing, red for failing, grey for finished. On a narrow
+terminal, optional columns (IP, NODE…) give way first, then the rest scroll
+sideways; either way the title shows `›` and `→` reaches them. A column cut
+to the space left ends in `…`.
 
 When the API server stops answering, the table keeps its last rows, dimmed,
 and the title shows `⟳ reconnecting <age>`; the header says `unreachable` once
 every watch has failed to reach the server. A refusal (a forbidden namespace)
-shows the error but isn't called unreachable. Watches retry with a growing
+isn't called unreachable: the title says `[no access]`, the server's reason
+shows in full, wrapped, and the row keys do nothing there. Watches retry with a growing
 delay of up to about 10 seconds and the rows go live again as soon as the server is back.
 
 Logs follow through the same trouble: if the stream drops, it reopens where it
@@ -184,9 +190,11 @@ badge_color = "red"            # red (the default) | amber | green | blue
 ```
 
 A context's badge is uppercased and cut to 12 characters, so you can tell
-at a glance which cluster you are in. The terminal's title says the same:
+at a glance which cluster you are in. On a narrow header the user, cluster
+and server version give way first, then a long context name is cut with `…`;
+the namespace always shows. The terminal's title says the same:
 `k9s-rs: <context>/<namespace>` (`all` for all namespaces); the old title is
-restored on exit.
+restored on exit, and while a shell or an editor has the terminal.
 
 A context's `readonly`, `skin`, `default_namespace` and badge are applied again on
 every `:ctx` switch, so moving from a read-only context to a writable one

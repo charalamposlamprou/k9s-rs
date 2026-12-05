@@ -268,12 +268,23 @@ impl LogView {
     /// Turns `!` on or off. A paused view keeps the line at its top (or,
     /// if that one is now hidden, the next one shown).
     pub fn toggle_severe(&mut self) {
+        self.refilter(|l| l.severe = !l.severe);
+    }
+
+    /// `esc`: drops the `/` filter, keeping the line on top.
+    pub fn clear_filter(&mut self) {
+        self.refilter(|l| l.filter = None);
+    }
+
+    /// Changes what shows; paused, the first line shown stays on top (or
+    /// the next one that still shows).
+    fn refilter(&mut self, change: impl FnOnce(&mut Self)) {
         let anchor = if self.follow {
             None
         } else {
             self.lines.iter().enumerate().filter(|(_, l)| self.visible(l)).nth(self.top).map(|(i, _)| i)
         };
-        self.severe = !self.severe;
+        change(self);
         if let Some(raw) = anchor {
             self.top = self.lines.iter().take(raw).filter(|l| self.visible(l)).count();
         }

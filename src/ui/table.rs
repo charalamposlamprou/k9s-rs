@@ -8,7 +8,7 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::Modifier;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Widget};
+use ratatui::widgets::{Block, BorderType, Paragraph, Widget, Wrap};
 
 use super::theme;
 use crate::app::{TableMode, TableView};
@@ -37,7 +37,10 @@ pub fn draw(buf: &mut Buffer, area: Rect, view: &mut TableView, now: i64, clock:
     let offset = view.model.scroll(height);
     let model = &view.model;
     let narrowed = model.filter().is_some() || model.faults_only();
+    let refused = matches!(view.health, WatchHealth::Forbidden { .. });
     let count = match (model.loaded(), narrowed) {
+        // Final, not loading: and rows from before are out of sight.
+        _ if refused => "no access".to_owned(),
         (false, _) => "…".to_owned(),
         (true, true) => format!("{}/{}", model.len(), model.total()),
         (true, false) => model.len().to_string(),
@@ -65,9 +68,10 @@ pub fn draw(buf: &mut Buffer, area: Rect, view: &mut TableView, now: i64, clock:
     }
     // Too wide? Shrink the widest of NAME (not below NAME_FLOOR) and the
     // text columns (not below their header). If that is not enough, hide
-    // optional columns from the right first; if even that is not enough,
-    // `fit` fails, and NAME (and NAMESPACE) stay while every other column,
-    // at its full width, scrolls sideways from `col_offset`.
+    // optional columns from the right first: they count as hidden on the
+    // right, and `→` (an offset past 0) reaches them by scrolling. If even
+    // that is not enough, NAME (and NAMESPACE) stay while every other
+    // column, at its full width, scrolls sideways from `col_offset`.
     let name_col = usize::from(show_ns);
     let squeeze = |layout: &mut Vec<Col>, fit: bool| -> u16 {
         let mut overflow = layout.iter().map(|c| c.1 + GAP).sum::<u16>().saturating_sub(body.width + GAP);
@@ -83,7 +87,9 @@ pub fn draw(buf: &mut Buffer, area: Rect, view: &mut TableView, now: i64, clock:
             }
         }
         let name_floor = layout[name_col].1.min(NAME_FLOOR);
-        while overflow > 0 {
+        // Scrolling, NAME never shrinks so far that every column fits: the
+        // optional columns stay out of sight on the right, to scroll to.
+        while overflow > u16::from(!fit) {
             let widest = layout
                 .iter()
                 .enumerate()
@@ -99,15 +105,18 @@ pub fn draw(buf: &mut Buffer, area: Rect, view: &mut TableView, now: i64, clock:
         }
         overflow
     };
+    // (hidden on the left, hidden on the right)
+    let mut hidden = (false, false);
     let mut fitted = layout.clone();
     let mut overflow = squeeze(&mut fitted, true);
-    if overflow == 0 {
+    // Optional columns hidden to fit: hidden on the right.
+    let dropped = fitted.iter().zip(&layout).any(|(f, l)| f.1 == 0 && l.1 > 0);
+    if overflow == 0 && !(dropped && view.col_offset > 0) {
         layout = fitted;
+        hidden.1 = dropped;
     } else {
         overflow = squeeze(&mut layout, false);
     }
-    // (hidden on the left, hidden on the right)
-    let mut hidden = (false, false);
     let mut col_offset = 0;
     // Headers of the columns cut to the space left: their cells end in `…`.
     let mut cut: Vec<&str> = Vec::new();
@@ -135,12 +144,23 @@ pub fn draw(buf: &mut Buffer, area: Rect, view: &mut TableView, now: i64, clock:
         while end < tail.len() && span(col_offset, end + 1) <= avail {
             end += 1;
         }
+        // Pinned columns that fill the width hide every other column.
+        hidden = (col_offset > 0, end < tail.len() || (avail == 0 && layout.len() > name_col + 1));
+        // The next column, cut into the space left (with "…"), rather than
+        // a blank edge.
+        let used = if end > col_offset { span(col_offset, end) + GAP } else { 0 };
+        let left = avail.saturating_sub(used);
+        if end < tail.len() && left >= 2 {
+            let i = tail[end];
+            layout[i].1 = left;
+            cut.push(layout[i].0);
+            end += 1;
+        }
         for (n, &i) in tail.iter().enumerate() {
             if n < col_offset || n >= end {
                 layout[i].1 = 0;
             }
         }
-        hidden = (col_offset > 0, end < tail.len());
     }
     view.col_offset = col_offset;
     view.hidden_cols = hidden;
@@ -198,7 +218,13 @@ pub fn draw(buf: &mut Buffer, area: Rect, view: &mut TableView, now: i64, clock:
         let (style, arrow_style) = (theme::header(), theme::sort_arrow());
         let label_w = name.len() as u16 + arrow.chars().count() as u16;
         let start = if *kind == ColKind::Number { x + w.saturating_sub(label_w) } else { x };
-        let (end, _) = buf.set_stringn(start, body.y, name, w as usize, style);
+        // A cut column's header is cut the same way.
+        let label: std::borrow::Cow<str> = if cut.contains(name) && name.chars().count() > w as usize && w > 1 {
+            format!("{}…", name.chars().take(w as usize - 1).collect::<String>()).into()
+        } else {
+            (*name).into()
+        };
+        let (end, _) = buf.set_stringn(start, body.y, label, w as usize, style);
         buf.set_stringn(end, body.y, arrow, (x + w).saturating_sub(end) as usize, arrow_style);
         x += w + GAP;
     }
@@ -210,9 +236,12 @@ pub fn draw(buf: &mut Buffer, area: Rect, view: &mut TableView, now: i64, clock:
             let refused = format!("no access: list {}", where_(view, "all namespaces"));
             buf.set_stringn(body.x, body.y + 1, refused, body.width as usize, theme::error());
         }
+        // The server's reason, wrapped over the rows left: its end (the
+        // namespace, the API group) is what says what to ask for.
         if body.height > 2 && !message.trim().is_empty() {
             let dim = theme::label().add_modifier(Modifier::DIM);
-            buf.set_stringn(body.x, body.y + 2, message, body.width as usize, dim);
+            let rest = Rect { y: body.y + 2, height: body.height - 2, ..body };
+            Paragraph::new(message.trim()).style(dim).wrap(Wrap { trim: true }).render(rest, buf);
         }
         return height;
     }

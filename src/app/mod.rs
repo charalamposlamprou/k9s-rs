@@ -966,12 +966,20 @@ impl App {
             AppEvent::Progress { id, text } => self.start_action(id, text),
             AppEvent::Finished { id, context, result } => {
                 self.finish_action(id);
-                match result {
-                    Ok(msg) if !msg.is_empty() => self.flash_info(msg),
-                    Ok(_) => {}
-                    Err(e) => self.flash_error(e),
-                }
-                if context != self.info.context
+                let flashed = match result {
+                    Ok(msg) if !msg.is_empty() => {
+                        self.flash_info(msg);
+                        true
+                    }
+                    Ok(_) => false,
+                    Err(e) => {
+                        self.flash_error(e);
+                        true
+                    }
+                };
+                // Only on its own flash, never on one already showing.
+                if flashed
+                    && context != self.info.context
                     && let Some(f) = &mut self.flash
                 {
                     f.origin = Some(context);
@@ -1145,6 +1153,7 @@ impl App {
         }
         let page = self.page.max(1) as isize;
         let resource_table = self.top_table().is_none_or(|t| t.mode == TableMode::Resource);
+        let refused = self.top_table().is_some_and(|t| matches!(t.health, WatchHealth::Forbidden { .. }));
         let model = self.top_table().map(|t| &mut t.model);
         match action {
             Action::Back => {
@@ -1222,6 +1231,8 @@ impl App {
             Action::PortForward => return self.plan_forward(),
             // Marks are for resource lists, not contexts or containers.
             Action::Mark | Action::MarkRange | Action::ClearMarks if !resource_table => {}
+            // A refused table's rows are out of sight.
+            Action::Mark | Action::MarkRange if refused => {}
             Action::Mark => model.into_iter().for_each(TableModel::toggle_mark),
             Action::MarkRange => model.into_iter().for_each(TableModel::mark_range),
             Action::ClearMarks => model.into_iter().for_each(TableModel::clear_marks),
@@ -1630,7 +1641,7 @@ impl App {
         match action {
             Action::Back => {
                 if l.filter.is_some() {
-                    l.filter = None;
+                    l.clear_filter();
                 } else {
                     return self.back();
                 }
@@ -2378,8 +2389,12 @@ impl App {
         self.rewatch_top(ns, label)
     }
 
+    /// The row under the cursor. None on a table the server refused: its
+    /// rows (from before the refusal) are out of sight, so nothing acts on
+    /// them.
     fn selected(&self) -> Option<(&TableView, RowRef)> {
         match self.views.last() {
+            Some(View::Table(t)) if matches!(t.health, WatchHealth::Forbidden { .. }) => None,
             Some(View::Table(t)) => t.model.selected().map(|r| (t, r.clone())),
             _ => None,
         }

@@ -351,7 +351,9 @@ impl Config {
     /// Precedence per key: `--readonly`, the first matching `[[context]]`
     /// that sets it, the top level, the default. Aliases, the default view
     /// and guardrails are global. The badge and its colour are only set
-    /// per context; a badge without a colour is red.
+    /// per context, each by the first matching section that sets it (so
+    /// the colour may come from another section than the badge); with no
+    /// colour set anywhere, the badge is red.
     pub fn settings_for(&self, context: &str, cli_readonly: bool) -> Settings {
         let matching = || self.contexts.iter().filter(|c| glob(&c.pattern, context));
         Settings {

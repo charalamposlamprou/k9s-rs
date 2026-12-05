@@ -108,12 +108,31 @@ fn write_title_op(out: &mut impl Write, tty: bool, seq: &str) -> io::Result<()> 
     out.flush()
 }
 
-/// Sets the title, unless the output isn't a terminal.
+/// Sets the title, unless the output isn't a terminal. Control characters
+/// are dropped: a context named with a BEL or an escape in it would end
+/// the sequence early, or start another.
 fn write_title(out: &mut impl Write, tty: bool, title: &str) -> io::Result<()> {
     if !tty {
         return Ok(());
     }
+    let title: String = title.chars().filter(|c| !c.is_control()).collect();
     execute!(out, terminal::SetTitle(title))
+}
+
+/// A shell or editor is about to take the terminal: it gets the title the
+/// terminal had before k9s-rs (`saved`: that one was saved).
+fn title_to_takeover(out: &mut impl Write, saved: bool) -> io::Result<()> {
+    write_title_op(out, saved, POP_TITLE)
+}
+
+/// Back from a shell or editor: save the terminal's title again, and put
+/// ours (the last one set) back.
+fn title_from_takeover(out: &mut impl Write, saved: bool, title: Option<&str>) -> io::Result<()> {
+    write_title_op(out, saved, PUSH_TITLE)?;
+    match title {
+        Some(t) => write_title(out, saved, t),
+        None => Ok(()),
+    }
 }
 
 /// Saves the terminal's title, once, if stdout is a terminal.
@@ -200,6 +219,7 @@ async fn event_loop(
         saver: Saver::new(memory),
         dark_background,
         titles: TITLE_SAVED.load(Ordering::SeqCst),
+        title: None,
         last_action: 0,
         first_live_action: 1,
     };
@@ -233,6 +253,9 @@ async fn event_loop(
                 i.stop();
             }
             let _ = leave_tui();
+            // Unsaved while away: a panic meanwhile mustn't pop it twice.
+            let saved = TITLE_SAVED.swap(false, Ordering::SeqCst);
+            let _ = title_to_takeover(&mut io::stdout(), saved);
             let cluster = exec.cluster.clone();
             let res = match effect {
                 Effect::Edit(target) => suspend::edit(&*cluster, &target).await,
@@ -245,6 +268,9 @@ async fn event_loop(
             if let Err(e) = resume(term) {
                 tracing::error!("restoring the TUI: {e}");
                 return Err(e.into());
+            }
+            if title_from_takeover(&mut io::stdout(), saved, exec.title.as_deref()).is_ok() && saved {
+                TITLE_SAVED.store(true, Ordering::SeqCst);
             }
             input = Some(InputThread::start(tx.clone()));
             exec.handle(&mut app, AppEvent::Resumed(res));
@@ -391,6 +417,8 @@ struct Executor {
     /// Whether to set the terminal's title: only on a terminal, whose
     /// title was saved at start.
     titles: bool,
+    /// The last title set, to put back after a shell or editor.
+    title: Option<String>,
     /// The id of the newest long action; they count up from 1.
     last_action: u64,
     /// The first action of the current cluster: progress from older ones
@@ -799,6 +827,7 @@ impl Executor {
                 if let Err(e) = write_title(&mut io::stdout(), self.titles, &title) {
                     tracing::warn!("setting the terminal title: {e}");
                 }
+                self.title = Some(title);
             }
             Effect::SwitchContext(name) => {
                 self.switch_gen += 1;
@@ -1511,6 +1540,7 @@ mod tests {
             saver: Saver::new(memory),
             dark_background: true,
             titles: false,
+            title: None,
             last_action: 0,
             first_live_action: 1,
         };
@@ -1693,6 +1723,40 @@ mod tests {
         let out = String::from_utf8(out).unwrap();
         assert!(out.starts_with("\x1b[22;0t") && out.ends_with("\x1b[23;0t"), "{out:?}");
         assert!(out.contains("k9s-rs: kind/shop"), "{out:?}");
+    }
+
+    #[test]
+    fn a_title_never_carries_control_characters() {
+        let mut out = Vec::new();
+        write_title(&mut out, true, "k9s-rs: evil\x07\x1b]0;pwned\x1b\\/shop\n").unwrap();
+        let out = String::from_utf8(out).unwrap();
+        // One escape to start the sequence, one BEL to end it: none from the name.
+        assert_eq!(out.matches('\x1b').count(), 1, "{out:?}");
+        assert_eq!(out.matches('\x07').count(), 1, "{out:?}");
+        assert!(out.contains("k9s-rs: evil]0;pwned\\/shop"), "{out:?}");
+    }
+
+    #[test]
+    fn a_takeover_gets_the_terminals_title_back_and_ours_returns_after() {
+        let mut out = Vec::new();
+        title_to_takeover(&mut out, true).unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), POP_TITLE, "popped before the shell or editor");
+        let mut out = Vec::new();
+        title_from_takeover(&mut out, true, Some("k9s-rs: kind/shop")).unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.starts_with(PUSH_TITLE) && out.contains("k9s-rs: kind/shop"), "{out:?}");
+        // Off a terminal, or with no title saved: nothing.
+        let mut out = Vec::new();
+        title_to_takeover(&mut out, false).unwrap();
+        title_from_takeover(&mut out, false, Some("k9s-rs: kind/shop")).unwrap();
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn the_last_title_is_remembered_for_after_a_takeover() {
+        let (mut exec, _rx) = executor(Arc::new(FakeCluster::new()));
+        exec.run(Effect::SetTitle("k9s-rs: x/y".into()));
+        assert_eq!(exec.title.as_deref(), Some("k9s-rs: x/y"));
     }
 
     #[test]

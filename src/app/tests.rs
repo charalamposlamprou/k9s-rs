@@ -3476,3 +3476,75 @@ fn zero_on_the_tail_does_nothing() {
     assert_eq!(top_logs(&app).lines.len(), 1);
     assert_eq!(top_logs(&app).id, view);
 }
+
+#[test]
+fn a_table_refused_after_loading_acts_on_none_of_its_stale_rows() {
+    let mut app = app();
+    set_rows(&mut app, pod_rows(3));
+    space(&mut app);
+    assert_eq!(top_table(&app).model.marked_count(), 1);
+    let id = top_table(&app).id;
+    app.update(AppEvent::WatchHealth {
+        view: id,
+        health: crate::feed::WatchHealth::Forbidden { message: "pods is forbidden".into() },
+    });
+    for ev in [
+        ctrl('d'),
+        ctrl('k'),
+        key(KeyCode::Char('y')),
+        key(KeyCode::Char('d')),
+        key(KeyCode::Char('e')),
+        key(KeyCode::Char('l')),
+        key(KeyCode::Char('s')),
+        key(KeyCode::Char('c')),
+        key(KeyCode::Char('J')),
+        key(KeyCode::Char('E')),
+        key(KeyCode::Char('X')),
+        key(KeyCode::Char('F')),
+        key(KeyCode::Enter),
+        key(KeyCode::Char(' ')),
+    ] {
+        let what = format!("{ev:?}");
+        let effects = app.update(ev);
+        assert!(effects.is_empty(), "{what}: {effects:?}");
+        assert!(app.overlay.is_none(), "{what}: {:?}", app.overlay);
+        assert!(matches!(app.top(), Some(View::Table(t)) if t.id == id), "{what} opened a view");
+    }
+    assert_eq!(top_table(&app).model.marked_count(), 1, "marks don't change on rows out of sight");
+    // Allowed again, the rows act as before.
+    app.update(AppEvent::WatchHealth { view: id, health: crate::feed::WatchHealth::Live });
+    assert!(!app.update(key(KeyCode::Char('y'))).is_empty());
+}
+
+#[test]
+fn a_silent_result_from_another_context_labels_no_other_flash() {
+    let mut app = app();
+    app.flash_info("switched to prod");
+    app.update(AppEvent::Finished { id: 1, context: "staging".into(), result: Ok(String::new()) });
+    let f = app.flash.as_ref().expect("the flash stays");
+    assert_eq!((f.text.as_str(), f.origin.as_deref()), ("switched to prod", None));
+    app.update(AppEvent::Finished { id: 2, context: "staging".into(), result: Ok("restarted web".into()) });
+    assert_eq!(app.flash.as_ref().unwrap().origin.as_deref(), Some("staging"));
+}
+
+#[test]
+fn esc_clearing_the_filter_while_paused_keeps_the_first_line_shown() {
+    let mut app = app();
+    let view = open_test_logs(&mut app, false);
+    let lines = (0..100).map(|i| if i % 3 == 0 { format!("error {i}") } else { format!("info {i}") }).collect();
+    app.update(AppEvent::LogLines { view, lines });
+    type_str(&mut app, "/error\n");
+    type_str(&mut app, "g");
+    for _ in 0..10 {
+        type_str(&mut app, "j");
+    }
+    let first = |app: &App| {
+        let l = top_logs(app);
+        l.lines.iter().filter(|x| l.visible(x)).nth(l.top).cloned().unwrap()
+    };
+    assert_eq!(first(&app), "error 30");
+    app.update(key(KeyCode::Esc));
+    let l = top_logs(&app);
+    assert!(l.filter.is_none() && !l.follow, "cleared, still paused");
+    assert_eq!(first(&app), "error 30", "the same line, unfiltered");
+}
