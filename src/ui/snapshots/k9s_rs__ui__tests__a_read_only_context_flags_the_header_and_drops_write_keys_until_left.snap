@@ -6,5 +6,5 @@ expression: screen
 "╭ pods(default)[…] ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮"
 "╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯"
 " pods(default)                                                                                                            <0> all  <1> default  <2> kube-system "
-" <enter> open  </> filter   <J> owner    │ <E> events     <l> logs  <d> desc     <c> copy │ read-only              │ <?> all keys                               "
-" <:> command   <^z> faults  <space> mark │ <X> explain    <y> yaml  <F> forward           │                        │ <q> quit                            vX.Y.Z "
+" <enter> open  </> filter   <J> owner    │ <E> events     <y> yaml  <l> logs  <F> forward │ read-only              │ <?> all keys                               "
+" <:> command   <^z> faults  <space> mark │ <X> explain    <d> desc            <c> copy    │                        │ <q> quit                          v10.10.10"

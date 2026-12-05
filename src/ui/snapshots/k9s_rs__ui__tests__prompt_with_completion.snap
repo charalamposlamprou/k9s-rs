@@ -11,4 +11,4 @@ expression: render(&mut app)
 "╰──────────────────────────────────────────────────────────────────────────────────────────────────╯"
 " pods(shop)                                                                                         "
 " <enter> run  <tab> complete  <↑↓> suggestions  <esc> cancel                                        "
-"                                                                                             vX.Y.Z "
+"                                                                                           v10.10.10"

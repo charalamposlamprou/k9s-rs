@@ -93,13 +93,14 @@ Logs never go to the terminal.
 
 The two rows at the bottom are the key grid: the keys valid in the view on
 top, grouped as move/find │ look │ change │ help, with the k9s-rs version at
-the bottom right. Keys that change the cluster are in their own group, in red;
+the bottom right. Keys that change the cluster are in red, in their own group;
 in read-only mode it reads `read-only` instead. The first key of *look* and
 of *change* follows the selected row (`X explain` and `p prev logs` on a
 failing pod; `r drain` on a node, `t trigger` on a cronjob, `^l rollback` on
-a deployment); nothing else moves. On a narrow terminal columns give way from
-the right of each group; under 60 columns the grid is a single line. `?`
-lists every key.
+a deployment); nothing else moves. The grid fills the width: columns give way
+from the right of each group, the least used first, and the version before
+`/`, `esc` and `^z`. Under 60 columns, or when even each group's first column
+doesn't fit, it is a single line. `?` lists every key.
 
 | Key | |
 |---|---|

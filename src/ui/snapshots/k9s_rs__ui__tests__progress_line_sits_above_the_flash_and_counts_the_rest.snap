@@ -10,5 +10,5 @@ expression: out
 " pods(shop)                                         <0> all  <1> shop  <2> default  <3> kube-system "
 " ⠼ draining node-a · evicted 7/11 · 2 refused (429), retrying · 14s · +1 more                       "
 " ✓ copied web-1                                                                                     "
-" <enter> open  </> filter  │ <E> events     <l> logs  │ <e> edit    │ <?> all keys                  "
-" <:> command   <^z> faults │ <X> explain    <s> shell │ <^d> delete │ <q> quit               vX.Y.Z "
+" <enter> open  </> filter  │ <E> events     <y> yaml │ <e> edit    │ <?> all keys                   "
+" <:> command   <^z> faults │ <X> explain    <d> desc │ <^d> delete │ <q> quit              v10.10.10"

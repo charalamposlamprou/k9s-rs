@@ -537,7 +537,7 @@ fn help_lists_the_views_keys() {
     keys(&mut app, "?");
     let screen = render_at(&mut app, 120, 70);
     assert!(
-        screen.contains("keys · k9s-rs X.Y.Z (/ search, ] [ sections, esc to close)")
+        screen.contains("keys · k9s-rs 10.10.10 (/ search, ] [ sections, esc to close)")
             && screen.contains("describe")
             && screen.contains("sort by name"),
         "{screen}"
@@ -2501,7 +2501,7 @@ fn every_palette_draws_the_prod_pill_with_its_tag() {
 fn the_help_title_carries_the_version() {
     let mut app = app("shop", false);
     keys(&mut app, "?");
-    assert!(render_at(&mut app, 120, 40).contains("keys · k9s-rs X.Y.Z ("));
+    assert!(render_at(&mut app, 120, 40).contains("keys · k9s-rs 10.10.10 ("));
 }
 
 #[test]
@@ -2801,7 +2801,7 @@ fn a_narrow_help_title_drops_the_version_before_esc_to_close() {
     }
     let mut app = app("shop", false);
     keys(&mut app, "?");
-    assert!(render_at(&mut app, 120, 24).contains("k9s-rs X.Y.Z"));
+    assert!(render_at(&mut app, 120, 24).contains("k9s-rs 10.10.10"));
 }
 
 #[test]
@@ -2882,7 +2882,9 @@ fn the_grid_for_a_pods_table_at_120_and_80_columns() {
         assert!(top.contains("<enter> open") && bottom.contains("<:> command"), "move keeps its first column: {g}");
         assert!(top.contains("<e> edit") && bottom.contains("<^d> delete"), "change keeps its first column: {g}");
         assert_eq!(top.matches('│').count(), 3, "four groups: {g}");
-        assert!(bottom.trim_end().ends_with("vX.Y.Z"), "{w}: {g}");
+        assert!(top.contains("</> filter") && bottom.contains("<^z> faults"), "they outrank the version: {g}");
+        // At 80 the version gives way to them.
+        assert_eq!(bottom.trim_end().ends_with("v10.10.10"), w > 80, "{w}: {g}");
         assert!(top.width() <= w as usize && bottom.width() <= w as usize);
         insta::assert_snapshot!(format!("pods_grid_{w}"), g);
     }
@@ -2944,11 +2946,11 @@ fn nodes_lead_the_change_group_with_drain_and_cronjobs_with_trigger() {
 
 #[test]
 fn read_only_shows_a_dim_read_only_and_no_red_keys() {
-    let mut app = app("shop", true);
-    pods(&mut app, &[("shop", "web-1", 45), ("shop", "db-crash", 600)]);
+    let mut ro = app("shop", true);
+    pods(&mut ro, &[("shop", "web-1", 45), ("shop", "db-crash", 600)]);
     let dark = theme::Palette::dark();
     for w in [120u16, 80] {
-        let buf = buffer_at(&mut app, dark, w, 24);
+        let buf = buffer_at(&mut ro, dark, w, 24);
         let top = buf_line(&buf, 22);
         assert!(top.split('│').nth(2).expect("the change group's place").trim() == "read-only", "{top}");
         let (x, y) = find(&buf, "read-only");
@@ -2960,14 +2962,47 @@ fn read_only_shows_a_dim_read_only_and_no_red_keys() {
             }
         }
     }
-    // Read-write, the change group is in the error colour.
+    // Keys that change nothing in the cluster are never red, read-only or
+    // not: stopping a port-forward, a Secret's reveal, the config file.
+    let no_red = |app: &mut App, what: &str| {
+        for w in [120u16, 80] {
+            let buf = buffer_at(app, dark, w, 24);
+            for y in [22, 23] {
+                for x in 0..w {
+                    assert_ne!(buf[(x, y)].fg, dark.error, "{what} at {w}: ({x}, {y}): {}", buf_line(&buf, y));
+                }
+            }
+        }
+    };
+    for readonly in [true, false] {
+        let mut pf = app("shop", readonly);
+        keys(&mut pf, ":pf\n");
+        assert!(grid(&render_at(&mut pf, 120, 24)).contains("<^d> stop"));
+        no_red(&mut pf, ":pf");
+        let mut config = app("shop", readonly);
+        config.config_path = Some("/x/config.toml".into());
+        keys(&mut config, ":config\n");
+        assert!(grid(&render_at(&mut config, 120, 24)).contains("<e> edit"));
+        no_red(&mut config, ":config");
+    }
+    let mut secret = secret_yaml(true);
+    let g = grid(&render_at(&mut secret, 120, 24));
+    assert!(g.contains("<x> reveal") && !g.contains("<e> edit") && !g.contains("read-only"), "{g}");
+    no_red(&mut secret, "a Secret's YAML");
+    // Read-write, the keys that write are in the error colour, `x` isn't.
+    let mut secret = secret_yaml(false);
+    let buf = buffer_at(&mut secret, dark, 120, 24);
+    let (x, y) = find(&buf, "<e> edit");
+    assert_eq!(buf[(x, y)].fg, dark.error);
+    let (x, y) = find(&buf, "<x> reveal");
+    assert_ne!(buf[(x, y)].fg, dark.error);
     let mut app = running_and_crashing();
     let buf = buffer_at(&mut app, dark, 120, 24);
     let (x, y) = find(&buf, "<^d> delete");
     assert_eq!((buf[(x, y)].fg, buf[(x + 6, y)].fg), (dark.error, dark.error));
     let bar = buf_line(&buf, 22).chars().position(|c| c == '│').expect("a separator") as u16;
     assert_eq!(buf[(bar, 22)].fg, dark.dim, "the separators are dim");
-    let (x, y) = find(&buf, "vX.Y.Z");
+    let (x, y) = find(&buf, "v10.10.10");
     assert_eq!(buf[(x, y)].fg, dark.dim, "the version is dim");
 }
 
@@ -3012,13 +3047,13 @@ fn an_open_prompt_shows_its_hints_on_row_one_and_the_version_on_row_two() {
     let g = grid(&render_at(&mut app, 100, 12));
     let (top, bottom) = g.split_once('\n').unwrap();
     assert!(top.contains("<enter> run") && top.contains("<esc> cancel"), "{g}");
-    assert_eq!(bottom.trim(), "vX.Y.Z", "{g}");
+    assert_eq!(bottom.trim(), "v10.10.10", "{g}");
     press(&mut app, KeyCode::Esc);
     keys(&mut app, "/we");
     let g = grid(&render_at(&mut app, 100, 12));
     let (top, bottom) = g.split_once('\n').unwrap();
     assert!(top.contains("<enter> keep") && top.contains("<esc> clear"), "{g}");
-    assert_eq!(bottom.trim(), "vX.Y.Z", "{g}");
+    assert_eq!(bottom.trim(), "v10.10.10", "{g}");
 }
 
 #[test]
@@ -3038,15 +3073,15 @@ fn under_60_columns_the_grid_is_one_line() {
 #[test]
 fn the_version_sits_at_the_bottom_right() {
     let mut pods = running_and_crashing();
-    for w in [200u16, 120, 100, 80] {
+    for w in [200u16, 120, 100, 90] {
         let screen = render_at(&mut pods, w, 12);
         let last = &bottom(&screen, 1);
-        assert!(last.trim_end().ends_with("vX.Y.Z"), "{w}: {last}");
+        assert!(last.trim_end().ends_with("v10.10.10"), "{w}: {last}");
         assert!(last.width() - last.trim_end().width() <= 1, "flush right: {last:?}");
     }
     // One line: at its right end when there's room.
     let last = bottom(&render_at(&mut pods, 59, 12), 1);
-    assert!(last.trim_end().ends_with("vX.Y.Z") && last.contains("<q> quit"), "{last}");
+    assert!(last.trim_end().ends_with("v10.10.10") && last.contains("<q> quit"), "{last}");
 }
 
 #[test]
@@ -3055,7 +3090,7 @@ fn compact_mode_hides_both_rows_of_the_grid() {
     let before = render_at(&mut app, 120, 12);
     press_mod(&mut app, KeyCode::Char('e'), KeyModifiers::CONTROL);
     let screen = render_at(&mut app, 120, 12);
-    assert!(!screen.contains("<?>") && !screen.contains("vX.Y.Z") && !screen.contains("<enter> open"), "{screen}");
+    assert!(!screen.contains("<?>") && !screen.contains("v10.10.10") && !screen.contains("<enter> open"), "{screen}");
     assert!(screen.lines().last().unwrap().contains("pods(shop)"), "the breadcrumb is the last line: {screen}");
     press_mod(&mut app, KeyCode::Char('e'), KeyModifiers::CONTROL);
     assert_eq!(render_at(&mut app, 120, 12), before);
@@ -3083,28 +3118,193 @@ fn the_table_body_loses_a_row_to_the_grid_and_pages_by_it() {
 }
 
 #[test]
-fn every_key_in_the_grid_is_in_help() {
-    let help_tokens = |app: &App| -> Vec<String> {
-        help::flat(app).iter().flat_map(|(k, _)| k.split_whitespace().map(str::to_owned)).collect()
+fn every_key_in_the_grid_is_in_help_with_its_meaning() {
+    // The word of the grid's label that `?` must use for the same key.
+    let meaning = |what: &str| -> String {
+        let word = what.split([' ', '/']).next().unwrap().trim_end_matches('+').to_lowercase();
+        match word.as_str() {
+            "all" => "help",
+            "owner" => "owns",
+            "faults" => "attention",
+            "more" | "columns" => "column",
+            "rollback" => "roll",
+            w => return w.to_owned(),
+        }
+        .to_owned()
     };
-    let check = |app: &App| {
-        let tokens = help_tokens(app);
-        for h in key_grid(app).hints() {
-            if h.key == "0–5" || h.key.starts_with('←') || h.key.starts_with('→') {
-                continue;
-            }
-            for k in h.key.split('/').filter(|k| !k.is_empty()) {
-                assert!(tokens.iter().any(|t| t == k), "{k} ({}) not in help: {tokens:?}", h.what);
+    let check = |app: &App, view: &str| {
+        let help = help::flat(app);
+        let grid = key_grid(app);
+        assert!(grid.hints().count() > 3, "{view}");
+        for h in grid.hints() {
+            let keys: Vec<String> = match h.key.as_str() {
+                "0–5" => vec!["0".into()],
+                k if k.starts_with(['←', '→']) => k.chars().map(String::from).collect(),
+                k if k.len() > 1 => k.split('/').map(str::to_owned).collect(),
+                k => vec![k.to_owned()],
+            };
+            let word = meaning(&h.what);
+            for k in keys {
+                assert!(
+                    help.iter()
+                        .any(|(hk, d)| hk.split_whitespace().any(|t| t == k) && d.to_lowercase().contains(&word)),
+                    "{view}: <{k}> {} (\"{word}\") is not in help: {help:?}",
+                    h.what
+                );
             }
         }
     };
-    let mut app = running_and_crashing();
-    check(&app);
-    select_health(&mut app, true);
-    check(&app);
-    for cmd in [":no\n", ":cj\n", ":deploy\n", ":sts\n", ":ds\n", ":rs\n", ":svc\n", ":pf\n", ":ctx\n"] {
-        keys(&mut app, cmd);
-        check(&app);
+    let mut pods_app = running_and_crashing();
+    check(&pods_app, "pods");
+    select_health(&mut pods_app, true);
+    check(&pods_app, "a failing pod");
+    for cmd in [":no\n", ":cj\n", ":deploy\n", ":sts\n", ":ds\n", ":rs\n", ":svc\n", ":ev\n", ":pf\n", ":ctx\n"] {
+        keys(&mut pods_app, cmd);
+        check(&pods_app, cmd);
     }
-    check(&app_with_yaml_search());
+    let mut ro = app("shop", true);
+    pods(&mut ro, &[("shop", "web-1", 45)]);
+    check(&ro, "read-only pods");
+    check(&app_with_yaml_search(), "yaml");
+    check(&secret_yaml(false), "a Secret");
+    let mut config = app("shop", true);
+    config.config_path = Some("/x/config.toml".into());
+    keys(&mut config, ":config\n");
+    check(&config, ":config");
+    check(&explain_app(findings()), "explain");
+    // Logs.
+    let mut logs = app_rw();
+    pods(&mut logs, &[("shop", "web-1", 45)]);
+    let effects = press(&mut logs, KeyCode::Char('l'));
+    let crate::app::Effect::Logs { view, .. } = effects[0] else { panic!("{effects:?}") };
+    logs.update(AppEvent::LogLines { view, lines: vec!["a line".into()] });
+    check(&logs, "logs");
+    // Containers.
+    let mut ct = app_rw();
+    let row = Row {
+        key: "shop/web-1".into(),
+        namespace: "shop".into(),
+        name: "web-1".into(),
+        containers: vec!["app".into()].into(),
+        ..Row::default()
+    };
+    ct.update(AppEvent::Rows {
+        view: top_id(&ct),
+        rows: vec![Arc::new(row)],
+        relist: true,
+        at: std::time::Instant::now(),
+    });
+    press(&mut ct, KeyCode::Enter);
+    assert!(matches!(ct.top(), Some(View::Table(t)) if matches!(t.mode, TableMode::Containers { .. })));
+    check(&ct, "containers");
+}
+
+/// A Secret's YAML on top.
+fn secret_yaml(readonly: bool) -> App {
+    let mut app = app("shop", readonly);
+    keys(&mut app, ":secrets\n");
+    let rows = vec![Arc::new(Row {
+        key: "shop/token".into(),
+        namespace: "shop".into(),
+        name: "token".into(),
+        ..Row::default()
+    })];
+    app.update(AppEvent::Rows { view: top_id(&app), rows, relist: true, at: std::time::Instant::now() });
+    let effects = press(&mut app, KeyCode::Char('y'));
+    let crate::app::Effect::Fetch { view, .. } = effects[0] else { panic!("{effects:?}") };
+    app.update(AppEvent::Text { view, text: Ok("kind: Secret\ndata:\n  a: Yg==\n".into()) });
+    app
+}
+
+#[test]
+fn the_grid_fills_the_width_before_the_version() {
+    let mut app = running_and_crashing();
+    let version = format!("v{}", overlay::version());
+    for w in [80usize, 100, 120] {
+        render_at(&mut app, w as u16, 24);
+        let g = key_grid(&app);
+        let placed = place(&g, w, &version);
+        let used = g.width(&placed.shown) + if placed.version { version.width() + 2 } else { 0 };
+        let left = w - used;
+        let narrowest = placed.refused.iter().min().copied().unwrap_or(usize::MAX);
+        assert!(left < narrowest, "{w}: {left} cells left, but {narrowest} would fit: {:?}", placed.refused);
+    }
+}
+
+#[test]
+fn the_version_never_pushes_out_filter_esc_or_faults() {
+    let mut app = running_and_crashing();
+    let g = grid(&render_at(&mut app, 80, 24));
+    assert!(g.contains("</> filter") && g.contains("<^z> faults") && !g.contains("v10"), "{g}");
+    keys(&mut app, "/web\n");
+    for w in [80u16, 90, 100] {
+        let g = grid(&render_at(&mut app, w, 24));
+        assert!(g.contains("</> filter") && g.contains("<esc> clear filter"), "{w}: {g}");
+        // `^z` beside them takes 13 cells more: from 91 columns, version or not.
+        assert_eq!(g.contains("<^z> faults"), w >= 91, "{w}: {g}");
+    }
+}
+
+#[test]
+fn columns_give_way_by_their_rank_across_groups() {
+    let mut app = running_and_crashing();
+    for w in 60..=160u16 {
+        let g = grid(&render_at(&mut app, w, 24));
+        if g.contains("<^k> kill") {
+            assert!(g.contains("<y> yaml") && g.contains("<d> desc"), "{w}: yaml before kill\n{g}");
+        }
+        if g.contains("<l> logs") {
+            assert!(g.contains("<y> yaml"), "{w}: yaml before logs\n{g}");
+        }
+    }
+    for cmd in [":cj\n", ":deploy\n", ":no\n", ":ds\n", ":rs\n", ":sts\n"] {
+        keys(&mut app, cmd);
+        assert!(grid(&render_at(&mut app, 200, 24)).contains("<^k> kill"), "{cmd}");
+        for w in 60..=160u16 {
+            let g = grid(&render_at(&mut app, w, 24));
+            // A deployment's extras beyond its first column.
+            let extras = cmd == ":deploy\n" && g.contains("<r> restart");
+            if g.contains("<^k> kill") || extras {
+                assert!(g.contains("<^d> delete"), "{cmd} {w}: delete outlasts kill and the extras\n{g}");
+            }
+            if g.contains("<^d> delete") {
+                let (top, bottom) = g.split_once('\n').unwrap();
+                let at = |line: &str, s: &str| line.find(s).map(|i| line[..i].chars().count());
+                assert_eq!(at(top, "<e> edit"), at(bottom, "<^d> delete"), "{cmd} {w}: edit over delete\n{g}");
+            }
+        }
+    }
+}
+
+#[test]
+fn the_single_line_takes_over_whenever_the_grid_does_not_fit() {
+    // A search makes `esc clear search` wide: the grid needs 62 cells.
+    let mut app = app_with_yaml_search();
+    for w in [60u16, 61] {
+        let screen = render_at(&mut app, w, 12);
+        let last = bottom(&screen, 1);
+        assert!(last.contains("<?> help") && last.contains("<esc> clear search"), "{w}: {screen}");
+        assert!(bottom(&screen, 2).lines().next().unwrap().contains("pods(shop)"), "{w}: one line\n{screen}");
+    }
+    let g = grid(&render_at(&mut app, 62, 12));
+    assert!(g.contains("<?> all keys") && g.contains("<q> quit"), "{g}");
+}
+
+#[test]
+fn an_overlay_hides_the_grid_but_the_version() {
+    let mut app = running_and_crashing();
+    app.update(AppEvent::Input(Event::Key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL))));
+    assert!(app.overlay.is_some());
+    let dark = theme::Palette::dark();
+    let buf = buffer_at(&mut app, dark, 120, 24);
+    let bottom_row = buf_line(&buf, 23);
+    assert_eq!(bottom_row.trim(), "v10.10.10", "{bottom_row}");
+    for y in [22, 23] {
+        let line = buf_line(&buf, y);
+        assert!(!line.contains("<e> edit") && !line.contains("<^d>"), "{line}");
+    }
+    press(&mut app, KeyCode::Esc);
+    assert!(app.overlay.is_none());
+    keys(&mut app, "?");
+    assert_eq!(key_grid(&app).row_one, Some(Vec::new()), "help: no keys of the view under it");
 }

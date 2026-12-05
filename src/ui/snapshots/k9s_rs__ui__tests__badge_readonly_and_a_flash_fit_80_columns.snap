@@ -25,4 +25,4 @@ expression: screen
 " pods(shop)                     <0> all  <1> shop  <2> default  <3> kube-system "
 " ! blocked by guardrail: never delete in prod, use the change process instead   "
 " <enter> open  </> filter  │ <E> events    │ read-only   │ <?> all keys         "
-" <:> command   <^z> faults │ <X> explain   │             │ <q> quit      vX.Y.Z "
+" <:> command   <^z> faults │ <X> explain   │             │ <q> quit             "

@@ -3,4 +3,4 @@ source: src/ui/tests.rs
 expression: g
 ---
  <:> command         </> search      │ <w> wrap       │ <e> edit │ <?> all keys                                         
- <esc> clear search  <n/N> next/prev │ <F> fullscreen │          │ <q> quit                                      vX.Y.Z
+ <esc> clear search  <n/N> next/prev │ <F> fullscreen │          │ <q> quit                                    v10.10.10

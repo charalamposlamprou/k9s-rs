@@ -10,5 +10,5 @@ expression: screen
 "╰──────────────────────────────────────────────────────────────────────────────────────────────────╯"
 " pods(shop)                                         <0> all  <1> shop  <2> default  <3> kube-system "
 " ! read-only mode: changes are disabled                                                             "
-" <enter> open  </> filter  │ <E> events     <l> logs │ read-only   │ <?> all keys                   "
-" <:> command   <^z> faults │ <X> explain    <y> yaml │             │ <q> quit                vX.Y.Z "
+" <enter> open  </> filter  │ <E> events     <y> yaml │ read-only   │ <?> all keys                   "
+" <:> command   <^z> faults │ <X> explain    <d> desc │             │ <q> quit              v10.10.10"

@@ -2,5 +2,5 @@
 source: src/ui/tests.rs
 expression: g
 ---
- <enter> open  </> filter  │ <E> events     <l> logs   <y> yaml │ <e> edit     <^k> kill │ <?> all keys                 
- <:> command   <^z> faults │ <X> explain    <s> shell  <d> desc │ <^d> delete            │ <q> quit              vX.Y.Z
+ <enter> open  </> filter   <J> owner    │ <E> events     <y> yaml  <l> logs  │ <e> edit    │ <?> all keys              
+ <:> command   <^z> faults  <space> mark │ <X> explain    <d> desc  <s> shell │ <^d> delete │ <q> quit         v10.10.10

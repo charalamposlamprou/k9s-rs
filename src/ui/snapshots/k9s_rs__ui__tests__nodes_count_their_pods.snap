@@ -10,5 +10,5 @@ expression: out
 "│w2      Ready     <none>                0  v1.35.0    172.18.0.4     25h                          │"
 "╰──────────────────────────────────────────────────────────────────────────────────────────────────╯"
 " nodes                                                                                              "
-" <enter> pods  </> filter  │ <E> events   <y> yaml │ <r> drain   <e> edit    │ <?> all keys         "
-" <:> command   <^z> faults │ <X> explain  <d> desc │ <u> cordon  <^d> delete │ <q> quit      vX.Y.Z "
+" <enter> pods  </> filter  │ <E> events   <y> yaml  <c> copy │ <r> drain  │ <?> all keys            "
+" <:> command   <^z> faults │ <X> explain  <d> desc           │ <u> cordon │ <q> quit       v10.10.10"

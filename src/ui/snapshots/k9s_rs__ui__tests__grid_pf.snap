@@ -2,5 +2,5 @@
 source: src/ui/tests.rs
 expression: g
 ---
- <:> command  </> filter  │ <^d> stop │ <?> all keys                                                                    
- <esc> back   <^z> faults │           │ <q> quit                                                                 vX.Y.Z
+ <:> command  <esc> back  │ <^d> stop │ <?> all keys                                                                    
+ </> filter   <^z> faults │           │ <q> quit                                                               v10.10.10

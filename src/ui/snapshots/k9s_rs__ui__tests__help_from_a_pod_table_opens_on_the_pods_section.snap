@@ -2,7 +2,7 @@
 source: src/ui/tests.rs
 expression: screen
 ---
-" dev ╭ keys · k9s-rs X.Y.Z (/ search, ] [ sections, j k scroll, esc to close) ────────────────────────────────────╮ live"
+" dev ╭ keys · k9s-rs 10.10.10 (/ search, ] [ sections, j k scroll, esc to close) ─────────────────────────────────╮ live"
 "╭ pod│ Pods                                                                                                       │────╮"
 "│NAME│           enter  open: pods of a workload, namespace or node, containers of a pod, logs of a container     │    │"
 "▌web-│               y  YAML                                                                                      │    │"
@@ -40,5 +40,5 @@ expression: screen
 "│    │ Documents                                                                                                  │    │"
 "╰────│               /  search (a regex); n N jump between matches                                                │────╯"
 " pods│         j k ↑ ↓  scroll                                                                                    │stem "
-" <ent│   pgup pgdn g G  page, top, bottom                                                                         │     "
-" <:> ╰────────────────────────────────────────────────────────────────────────────────────────────────────────────╯.Y.Z "
+"     │   pgup pgdn g G  page, top, bottom                                                                         │     "
+"     ╰────────────────────────────────────────────────────────────────────────────────────────────────────────────╯10.10"

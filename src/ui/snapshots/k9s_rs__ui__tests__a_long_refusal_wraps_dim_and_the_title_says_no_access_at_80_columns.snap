@@ -25,4 +25,4 @@ expression: screen
 "╰──────────────────────────────────────────────────────────────────────────────╯"
 " pods(kube-system)                        <0> all  <1> kube-system  <2> default "
 " <:> command  <^z> faults │ <?> all keys                                        "
-" </> filter               │ <q> quit                                     vX.Y.Z "
+" </> filter               │ <q> quit                                   v10.10.10"

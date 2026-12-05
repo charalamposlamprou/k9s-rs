@@ -198,8 +198,9 @@ fn input(frame: &mut Frame, i: &Input) {
     frame.set_cursor_position((x.min(inner.right().saturating_sub(1)), inner.y));
 }
 
-/// The version the help title and the key grid show. Pinned in tests, so
-/// a release whose version has another length doesn't move anything.
+/// The version the help title and the key grid show. Pinned in tests to a
+/// realistic (if long) one, so widths are honest and a release doesn't
+/// move anything.
 #[cfg(not(test))]
 pub(crate) fn version() -> &'static str {
     env!("CARGO_PKG_VERSION")
@@ -207,5 +208,5 @@ pub(crate) fn version() -> &'static str {
 
 #[cfg(test)]
 pub(crate) fn version() -> &'static str {
-    "X.Y.Z"
+    "10.10.10"
 }
