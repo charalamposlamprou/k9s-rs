@@ -27,7 +27,7 @@ clean-room rewrite: no k9s code, config formats or visuals are copied.
 | 12 | Config and safety: config file, aliases, per-context read-only, guardrails, skins | done | #15 |
 | 13 | UI/UX pass: learn from k9s and sofka, then make it better | done | #19 |
 | 14 | Header redesign: two zones, environment pill | done | #23 |
-| 15 | Polish: the five known gaps, benchmarks | not started | |
+| 15 | Polish: the remaining gaps, leftovers, benchmarks | in progress | |
 | 16 | Pod tools: attach, wide columns, PVC browser | not started | |
 | 17 | Xray: a workload's object tree | not started | |
 | 18 | Pulses: a cluster summary dashboard | not started | |
@@ -260,6 +260,20 @@ with the current view's keys.
   script creates 5k pods that stay Pending: a `nodeSelector` no node matches. etcd holds
   them, but kind doesn't run them. Then the pty driver measures the time to the first
   table and the latency of `/` filtering.
+- Model benchmarks: `cargo bench --bench table` (criterion, no cluster). Medians from one
+  local run on an Apple M4, 24 GB (macOS, release profile):
+
+  | Benchmark | 5k pods | 50k pods |
+  |---|---|---|
+  | project pods into rows | 20.0 ms | 212.5 ms |
+  | sort by name (a re-sort) | 0.94 ms | 15.1 ms |
+  | sort by age (a re-sort) | 0.83 ms | 15.4 ms |
+  | filter, regex | 0.97 ms | 10.3 ms |
+  | filter, fuzzy | 0.72 ms | 9.5 ms |
+  | apply 1k updates to a 5k-row table | 0.79 ms | n/a |
+
+  Each sort and filter iteration is two re-orders (the change, then back), so one re-order is
+  about half the figure. Projection includes building the `Row`s from `DynamicObject`s.
 
 ## 5. Engineering
 
