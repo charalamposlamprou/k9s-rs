@@ -16,3 +16,4 @@ pub mod render;
 pub mod state;
 pub mod tui;
 pub mod ui;
+pub mod update;

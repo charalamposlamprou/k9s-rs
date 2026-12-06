@@ -143,6 +143,8 @@ pub enum AppEvent {
         view: ViewId,
         info: LastTermination,
     },
+    /// A release newer than this one is out, such as `v0.14.0`.
+    NewerRelease(String),
     /// What gathering and judging an object came to.
     Explained {
         view: ViewId,
@@ -482,6 +484,9 @@ pub struct App {
     /// A failed config save's kept edit (`<file>.k9srs-failed`), if one is
     /// on disk; `:config` says where.
     pub kept_edit: Option<std::path::PathBuf>,
+    /// A newer release than this one, such as `v0.14.0`: the key grid's
+    /// version and `:config` say so.
+    pub newer_release: Option<String>,
     /// A `:ctx` switch is on its way: its connector read the config when it
     /// started.
     switch_pending: bool,
@@ -559,6 +564,7 @@ impl App {
             config_path: None,
             config_exists: false,
             kept_edit: None,
+            newer_release: None,
             switch_pending: false,
             reloaded_mid_switch: false,
             settings: Settings { readonly, ..Settings::default() },
@@ -978,6 +984,11 @@ impl App {
                     l.push(vec![LogView::MARK.to_owned()]);
                     self.dirty = true;
                 }
+            }
+            AppEvent::NewerRelease(v) => {
+                self.newer_release = Some(v);
+                self.refresh_config_view();
+                self.dirty = true;
             }
             AppEvent::LastTermination { view, info } => {
                 if let Some(View::Logs(l)) = self.views.iter_mut().find(|v| v.id() == view) {

@@ -120,6 +120,9 @@ impl App {
             lines.push(format!("kept edit: {}", kept.display()));
         }
         lines.push(format!("context  {context}"));
+        if let Some(v) = &self.newer_release {
+            lines.push(format!("newer release: {v} — brew upgrade k9s-rs"));
+        }
         lines.push(String::new());
         let width = explained.iter().map(|e| e.key.len()).max().unwrap_or(0);
         let value = explained.iter().map(|e| e.value.chars().count()).max().unwrap_or(0);

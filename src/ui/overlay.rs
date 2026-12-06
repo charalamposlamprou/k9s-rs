@@ -11,12 +11,20 @@ use super::help::Section;
 use super::theme;
 use crate::app::overlay::{Confirm, HelpState, Input, Overlay, Picker};
 
-pub fn draw(frame: &mut Frame, overlay: &Overlay, sections: &[Section], help: &HelpState, scroll: &Cell<u16>) {
+/// `newer`: a newer release than this one, which the help title names.
+pub fn draw(
+    frame: &mut Frame,
+    overlay: &Overlay,
+    sections: &[Section],
+    help: &HelpState,
+    scroll: &Cell<u16>,
+    newer: Option<&str>,
+) {
     match overlay {
         Overlay::Confirm(c) => confirm(frame, c),
         Overlay::Pick(p) => picker(frame, p),
         Overlay::Input(i) => input(frame, i),
-        Overlay::Help => help_box(frame, sections, help, scroll),
+        Overlay::Help => help_box(frame, sections, help, scroll, newer),
     }
 }
 
@@ -98,7 +106,7 @@ fn picker(frame: &mut Frame, p: &Picker) {
     frame.render_widget(Paragraph::new(lines).block(boxed(&p.title, false)), area);
 }
 
-fn help_box(frame: &mut Frame, sections: &[Section], help: &HelpState, scroll: &Cell<u16>) {
+fn help_box(frame: &mut Frame, sections: &[Section], help: &HelpState, scroll: &Cell<u16>, newer: Option<&str>) {
     let all = || sections.iter().flat_map(|s| s.keys.iter());
     let key_w = all().map(|(k, _)| k.chars().count()).max().unwrap_or(4);
     let width = all().map(|(_, d)| d.chars().count()).max().unwrap_or(20) + key_w + 6;
@@ -136,7 +144,10 @@ fn help_box(frame: &mut Frame, sections: &[Section], help: &HelpState, scroll: &
     } else {
         "(/ search, ] [ sections, esc to close)"
     };
-    let full = format!("keys · k9s-rs {}", version());
+    let full = match newer {
+        Some(v) => format!("keys · k9s-rs {} → {v}", version()),
+        None => format!("keys · k9s-rs {}", version()),
+    };
     // The version goes first when the title doesn't fit: never the way out.
     // Two cells of padding and two of border around it.
     let title = if full.chars().count() + 1 + keys.chars().count() + 4 <= area.width as usize {

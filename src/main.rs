@@ -12,7 +12,7 @@ use k9s_rs::cluster::disconnected::Disconnected;
 use k9s_rs::cluster::kube::{ConnectOpts, KubeCluster, Startup, connect_opts, load_contexts, startup};
 use k9s_rs::config::SharedConfig;
 use k9s_rs::ui::theme::{self, Palette};
-use k9s_rs::{config, logging, state, tui};
+use k9s_rs::{config, logging, state, tui, update};
 
 fn main() -> Result<()> {
     let args = Args::parse();
@@ -110,7 +110,12 @@ fn main() -> Result<()> {
     app.config_exists = app.config_path.as_ref().is_some_and(|p| p.exists());
     app.kept_edit = app.config_path.as_deref().map(config::failed_edit_path).filter(|p| p.exists());
     app.flash_config_warnings(&warnings);
-    let memory = tui::Memory { path: state_path, state };
+    // A newer release already known shows at once; a check, if due, runs
+    // in the background once the TUI is up.
+    let now = k9s_rs::model::age::now();
+    let update = update::Plan::at_startup(state_path.as_deref(), config.update_check, env!("CARGO_PKG_VERSION"), now);
+    app.newer_release = update.cached.clone();
+    let memory = tui::Memory { path: state_path, state, update: update.due(now) };
     let res = tui::run(&rt, cluster, connector, app, memory, dark_background, shared);
     // Don't wait on a hung API request on the way out.
     rt.shutdown_timeout(Duration::from_millis(200));

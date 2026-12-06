@@ -81,6 +81,8 @@ pub struct Memory {
     /// `None`: remembered for this run only.
     pub path: Option<PathBuf>,
     pub state: State,
+    /// The release check to make in the background, if one is due.
+    pub update: Option<crate::update::Due>,
 }
 /// Don't hold a CRD's table back for long waiting on its columns.
 const CRD_TIMEOUT: Duration = Duration::from_secs(3);
@@ -218,11 +220,16 @@ async fn event_loop(
     cluster: Arc<dyn Cluster>,
     connector: Connector,
     mut app: App,
-    memory: Memory,
+    mut memory: Memory,
     dark_background: bool,
     config: SharedConfig,
 ) -> Result<()> {
     let (tx, mut rx) = mpsc::unbounded_channel();
+    // Never waited on: it ends by itself within seconds, and says nothing
+    // if it fails.
+    if let Some(due) = memory.update.take() {
+        tokio::spawn(crate::update::check(due, env!("CARGO_PKG_VERSION"), tx.clone()));
+    }
     let mut input = Some(InputThread::start(tx.clone()));
     let ticker = spawn_ticker(tx.clone());
     let mut exec = Executor {
@@ -1844,8 +1851,11 @@ mod tests {
     fn executor(cluster: Arc<FakeCluster>) -> (Executor, mpsc::UnboundedReceiver<AppEvent>) {
         let (tx, rx) = mpsc::unbounded_channel();
         let connector: Connector = Arc::new(|_| Box::pin(async { Err(anyhow::anyhow!("no")) }));
-        let memory =
-            Memory { path: Some(std::env::temp_dir().join("k9s-rs-unused-state.toml")), state: State::default() };
+        let memory = Memory {
+            path: Some(std::env::temp_dir().join("k9s-rs-unused-state.toml")),
+            state: State::default(),
+            update: None,
+        };
         let exec = Executor {
             cluster,
             connector,
@@ -2374,7 +2384,7 @@ mod tests {
 
     /// A saver for `path` that gives up on a held lock quickly.
     fn test_saver(path: Option<PathBuf>, state: State) -> Saver {
-        let mut saver = Saver::new(Memory { path, state });
+        let mut saver = Saver::new(Memory { path, state, update: None });
         saver.lock = LockTimes { wait: Duration::from_millis(50), ..LockTimes::default() };
         saver
     }
@@ -2493,7 +2503,7 @@ mod tests {
         });
         let mut state = State::default();
         state.contexts.insert("prod".into(), Remembered { favorites: vec!["payments".into()], namespace: None });
-        exec.saver = Saver::new(Memory { path: Some(temp_state("switch")), state });
+        exec.saver = Saver::new(Memory { path: Some(temp_state("switch")), state, update: None });
         exec.run(Effect::SwitchContext("prod".into()));
         match rx.recv().await {
             Some(AppEvent::Connected(c)) => {

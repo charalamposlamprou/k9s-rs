@@ -2523,6 +2523,66 @@ fn every_palette_draws_the_prod_pill_with_its_tag() {
 }
 
 #[test]
+fn a_newer_release_shows_beside_the_version() {
+    let mut app = running_and_crashing();
+    app.newer_release = Some("v10.11.0".into());
+    let dark = theme::Palette::dark();
+    let buf = buffer_at(&mut app, dark, 120, 24);
+    let bottom_row = buf_line(&buf, 23);
+    assert!(bottom_row.ends_with("v10.10.10 → v10.11.0"), "{bottom_row}");
+    let (x, y) = find(&buf, "v10.11.0");
+    assert_eq!(buf[(x, y)].fg, dark.accent, "the new version in the accent");
+    let (x, y) = find(&buf, "v10.10.10 ");
+    assert_eq!(buf[(x, y)].fg, dark.dim, "the rest dim");
+    insta::assert_snapshot!(render_at(&mut app, 120, 24));
+}
+
+#[test]
+fn a_newer_release_gives_way_like_the_version() {
+    let mut app = running_and_crashing();
+    let plain: Vec<(u16, bool)> =
+        (60..=160u16).map(|w| (w, grid(&render_at(&mut app, w, 24)).contains("v10.10.10"))).collect();
+    app.newer_release = Some("v10.11.0".into());
+    for w in 60..=160u16 {
+        let g = grid(&render_at(&mut app, w, 24));
+        // It shows whole or not at all, and only where the version alone would.
+        assert_eq!(g.contains("v10.10.10"), g.contains("v10.10.10 → v10.11.0"), "{w}: {g}");
+        if g.contains("v10.10.10") {
+            assert!(plain.iter().any(|&(pw, shown)| pw == w && shown), "{w}: {g}");
+        }
+    }
+    assert!(grid(&render_at(&mut app, 160, 24)).contains("v10.10.10 → v10.11.0"));
+    keys(&mut app, "/web\n");
+    for w in [80u16, 90, 100] {
+        let g = grid(&render_at(&mut app, w, 24));
+        assert!(g.contains("</> filter") && g.contains("<esc> clear filter"), "{w}: {g}");
+        assert_eq!(g.contains("<^z> faults"), w >= 91, "{w}: as with the version alone\n{g}");
+    }
+    let version = version_line(&app);
+    for w in [80usize, 100, 120] {
+        render_at(&mut app, w as u16, 24);
+        let g = key_grid(&app);
+        let placed = place(&g, w, &version);
+        let used = g.width(&placed.shown) + if placed.version { version.width() + 2 } else { 0 };
+        let narrowest = placed.refused.iter().min().copied().unwrap_or(usize::MAX);
+        assert!(w - used < narrowest, "{w}: the grid fills the width first");
+    }
+}
+
+#[test]
+fn an_overlay_keeps_the_newer_release() {
+    let mut app = running_and_crashing();
+    app.newer_release = Some("v10.11.0".into());
+    app.update(AppEvent::Input(Event::Key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL))));
+    let screen = render_at(&mut app, 120, 24);
+    assert_eq!(bottom(&screen, 1).trim(), "v10.10.10 → v10.11.0", "{screen}");
+    press(&mut app, KeyCode::Esc);
+    keys(&mut app, "?");
+    let screen = render_at(&mut app, 120, 40);
+    assert!(screen.contains("keys · k9s-rs 10.10.10 → v10.11.0 ("), "{screen}");
+}
+
+#[test]
 fn the_help_title_carries_the_version() {
     let mut app = app("shop", false);
     keys(&mut app, "?");
@@ -3339,7 +3399,7 @@ fn secret_yaml(readonly: bool) -> App {
 #[test]
 fn the_grid_fills_the_width_before_the_version() {
     let mut app = running_and_crashing();
-    let version = format!("v{}", overlay::version());
+    let version = version_line(&app);
     for w in [80usize, 100, 120] {
         render_at(&mut app, w as u16, 24);
         let g = key_grid(&app);

@@ -3888,6 +3888,20 @@ fn config_says_when_the_file_is_not_created_yet_and_the_flag_wins() {
 }
 
 #[test]
+fn config_names_a_newer_release_and_the_update_check() {
+    let mut app = configured("update_check = false\n");
+    type_str(&mut app, ":config\n");
+    let lines = config_lines(&app);
+    assert!(!lines.iter().any(|l| l.starts_with("newer release")), "{lines:?}");
+    let check = lines.iter().find(|l| l.starts_with("update_check")).unwrap();
+    assert!(check.contains("false") && check.contains("(from the top level of the file)"), "{check}");
+    app.update(AppEvent::NewerRelease("v0.14.0".into()));
+    let lines = config_lines(&app);
+    assert_eq!(lines[2], "newer release: v0.14.0 — brew upgrade k9s-rs", "{lines:?}");
+    assert_eq!(app.newer_release.as_deref(), Some("v0.14.0"));
+}
+
+#[test]
 fn config_is_a_document_view_that_goes_back() {
     let mut app = configured("");
     type_str(&mut app, ":config\n");
