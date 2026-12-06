@@ -18,9 +18,12 @@ pub fn job_from_cronjob(cronjob: &DynamicObject, now: i64) -> Result<DynamicObje
         template.pointer("/metadata/annotations").and_then(Value::as_object).cloned().unwrap_or_default();
     annotations.insert("cronjob.kubernetes.io/instantiate".into(), json!("manual"));
 
-    let full = format!("{name}-manual-{now}");
-    // A label may not end in a dash; cutting the name can leave one.
-    let job_name = full.chars().take(MAX_NAME).collect::<String>().trim_end_matches('-').to_owned();
+    // Cut the CronJob's part, never the suffix: the suffix is what makes the
+    // name unique. A label may not end in a dash, nor may the cut leave `--`.
+    let suffix = format!("-manual-{now}");
+    let keep = MAX_NAME.saturating_sub(suffix.len());
+    let cut: String = name.chars().take(keep).collect();
+    let job_name = format!("{}{suffix}", cut.trim_end_matches('-'));
 
     let mut metadata = json!({
         "name": job_name,
@@ -130,17 +133,34 @@ mod tests {
         assert_eq!(job.data["spec"]["backoffLimit"], 2);
     }
 
+    fn job_name(cronjob_name: &str, now: i64) -> String {
+        job_from_cronjob(&cronjob(cronjob_name), now).unwrap().metadata.name.unwrap()
+    }
+
     #[test]
-    fn job_name_is_cut_to_a_valid_label() {
-        let long = "a".repeat(60);
-        let name = job_from_cronjob(&cronjob(&long), 1).unwrap().metadata.name.unwrap();
-        assert_eq!(name.len(), 63);
-        // Cut right after a dash: the dash goes too.
-        let name = job_from_cronjob(&cronjob(&"a".repeat(51)), 1700000000).unwrap().metadata.name.unwrap();
-        assert!(name.len() <= 63 && !name.ends_with('-'), "{name}");
-        let dashed = format!("{}-", "a".repeat(62));
-        let name = job_from_cronjob(&cronjob(&dashed), 1).unwrap().metadata.name.unwrap();
-        assert_eq!(name, "a".repeat(62));
+    fn long_names_are_cut_before_the_suffix() {
+        for len in [52, 63] {
+            let name = job_name(&"a".repeat(len), 1700000000);
+            assert!(name.len() <= 63, "{name}");
+            assert!(name.ends_with("-manual-1700000000"), "{name}");
+            assert!(!name.contains("--"), "{name}");
+        }
+        assert_eq!(job_name(&"a".repeat(63), 1700000000), format!("{}-manual-1700000000", "a".repeat(45)));
+        assert_eq!(job_name(&"a".repeat(60), 1).len(), 63);
+    }
+
+    #[test]
+    fn the_cut_never_leaves_a_dash_before_the_suffix() {
+        // 45 characters are kept for this suffix; the 45th is a dash.
+        let name = job_name(&format!("{}-{}", "a".repeat(44), "b".repeat(20)), 1700000000);
+        assert_eq!(name, format!("{}-manual-1700000000", "a".repeat(44)));
+        let name = job_name(&format!("{}--tail", "a".repeat(43)), 1700000000);
+        assert_eq!(name, format!("{}-manual-1700000000", "a".repeat(43)));
+    }
+
+    #[test]
+    fn a_short_name_is_unchanged() {
+        assert_eq!(job_name("nightly", 1700000000), "nightly-manual-1700000000");
     }
 
     #[test]
