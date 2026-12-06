@@ -60,6 +60,10 @@ pub fn short_name(name: &str) -> String {
     }
 }
 
+/// Words that make a context STAGING, in the guess and in the default colour
+/// of a badge that sets none.
+pub const STAGING_WORDS: &[&str] = &["stag", "stage", "staging", "stg", "preprod", "uat", "qa"];
+
 /// A guess at the environment from the whole words of a context name
 /// (split on `-`, `_`, `.`, `/`, `:` and `@`, ignoring case, and ignoring
 /// digits at the end of a word, so `prod01` counts as `prod`). Prod beats
@@ -71,7 +75,7 @@ pub fn guess_env(name: &str) -> (Option<&'static str>, Env) {
     let has = |set: &[&str]| words.iter().any(|w| set.contains(w));
     if has(&["prod", "prd", "production"]) {
         (Some("PROD"), Env::Prod)
-    } else if has(&["stag", "stage", "staging", "stg"]) {
+    } else if has(STAGING_WORDS) {
         (Some("STAGING"), Env::Staging)
     } else if has(&["dev", "local", "minikube"])
         || ["kind-", "k3d-", "docker-desktop"].iter().any(|p| lower.starts_with(p))
@@ -103,6 +107,26 @@ mod tests {
 
     fn settings(toml: &str, ctx: &str) -> Settings {
         crate::config::parse(toml).unwrap().0.settings_for(ctx, false)
+    }
+
+    #[test]
+    fn preprod_uat_and_qa_are_staging() {
+        for name in ["preprod", "eu-preprod01", "uat", "payments_uat2", "qa", "qa-eu", "team.qa3"] {
+            assert_eq!(guess_env(name), (Some("STAGING"), Env::Staging), "{name}");
+        }
+        // Whole words only; prod still wins.
+        assert_eq!(guess_env("aqua"), (None, Env::Neutral));
+        assert_eq!(guess_env("uat-prod"), (Some("PROD"), Env::Prod));
+    }
+
+    #[test]
+    fn a_badge_of_a_staging_word_defaults_to_amber() {
+        for word in ["preprod", "UAT", "qa2", "stg"] {
+            let s = settings(&format!("[[context]]\nmatch = \"*\"\nbadge = \"{word}\"\n"), "x");
+            assert_eq!(pill("x", &s).env, Env::Custom(BadgeColor::Amber), "{word}");
+        }
+        let s = settings("[[context]]\nmatch = \"*\"\nbadge = \"live\"\n", "x");
+        assert_eq!(pill("x", &s).env, Env::Custom(BadgeColor::Red));
     }
 
     #[test]

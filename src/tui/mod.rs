@@ -276,6 +276,10 @@ async fn event_loop(
             let saved = TITLE_SAVED.load(Ordering::SeqCst);
             let _ = title_to_takeover(&mut io::stdout(), saved);
             let cluster = exec.cluster.clone();
+            let edited_config = match &effect {
+                Effect::EditConfig { path } => Some(path.clone()),
+                _ => None,
+            };
             let event = match effect {
                 Effect::Edit(target) => AppEvent::Resumed(suspend::edit(&*cluster, &target).await),
                 Effect::Shell(target) => AppEvent::Resumed(suspend::shell(&*cluster, &target).await),
@@ -294,6 +298,10 @@ async fn event_loop(
             }
             input = Some(InputThread::start(tx.clone()));
             exec.handle(&mut app, event);
+            if let Some(path) = edited_config {
+                let kept = crate::config::failed_edit_path(&path);
+                exec.handle(&mut app, AppEvent::KeptEdit(kept.exists().then_some(kept)));
+            }
             for effect in std::mem::take(&mut exec.takeovers) {
                 tracing::warn!("ignoring {effect:?} on resume");
             }

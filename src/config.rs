@@ -409,6 +409,19 @@ pub const TEMPLATE: &str = r##"# k9s-rs config. Every setting below is commented
 /// points at is replaced, the link stays), even one whose file doesn't
 /// exist yet, and the old file's mode is kept.
 pub fn save(path: &Path, text: &str) -> std::io::Result<()> {
+    save_file(path, text)?;
+    // A later save makes an earlier failed edit's kept copy stale.
+    let _ = std::fs::remove_file(failed_edit_path(path));
+    Ok(())
+}
+
+/// Where a failed save leaves the user's edit: `<file>.k9srs-failed`.
+pub fn failed_edit_path(path: &Path) -> PathBuf {
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "config.toml".into());
+    path.with_file_name(format!("{name}.k9srs-failed"))
+}
+
+fn save_file(path: &Path, text: &str) -> std::io::Result<()> {
     use std::io::Write;
     let target = save_target(path)?;
     let name = target.file_name().ok_or_else(|| std::io::Error::other("no file name"))?.to_string_lossy().into_owned();
@@ -582,9 +595,11 @@ impl Config {
 /// A badge's colour when none is set: amber for a staging badge, as a
 /// guessed STAGING gets, and red for anything else.
 fn default_badge_color(badge: &str) -> BadgeColor {
-    match badge.to_lowercase().as_str() {
-        "stag" | "stage" | "staging" | "stg" => BadgeColor::Amber,
-        _ => BadgeColor::Red,
+    let lower = badge.to_lowercase();
+    if crate::model::identity::STAGING_WORDS.contains(&lower.trim_end_matches(|c: char| c.is_ascii_digit())) {
+        BadgeColor::Amber
+    } else {
+        BadgeColor::Red
     }
 }
 
@@ -1083,6 +1098,20 @@ badge_color = "blue"
         let g = &c.guardrails[0];
         assert!(!g.contexts.is_empty() && !g.namespaces.is_empty() && !g.resources.is_empty());
         assert!(!g.actions.is_empty() && g.reason.is_some());
+    }
+
+    #[test]
+    fn a_successful_save_removes_a_failed_edit_kept_earlier() {
+        let dir = std::env::temp_dir().join(format!("k9s-rs-failed-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        let kept = failed_edit_path(&path);
+        assert_eq!(kept, dir.join("config.toml.k9srs-failed"));
+        std::fs::write(&kept, "old edit").unwrap();
+        save(&path, "skin = \"dark\"\n").unwrap();
+        assert!(!kept.exists());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "skin = \"dark\"\n");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

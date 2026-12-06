@@ -201,6 +201,8 @@ pub enum AppEvent {
     /// A config edit that didn't parse was given up; the file is as it
     /// was. The error.
     ConfigDiscarded(String),
+    /// After a config edit: the failed save's kept copy, if one is on disk.
+    KeptEdit(Option<std::path::PathBuf>),
     /// The clipboard command failed or stalled: the runtime tries OSC 52.
     CopyFallback(String),
     /// The running port-forwards, by id, whenever one is added, stopped or
@@ -470,6 +472,9 @@ pub struct App {
     pub config_path: Option<std::path::PathBuf>,
     /// Whether that file exists.
     pub config_exists: bool,
+    /// A failed config save's kept edit (`<file>.k9srs-failed`), if one is
+    /// on disk; `:config` says where.
+    pub kept_edit: Option<std::path::PathBuf>,
     /// A `:ctx` switch is on its way: its connector read the config when it
     /// started.
     switch_pending: bool,
@@ -546,6 +551,7 @@ impl App {
             cli_readonly: false,
             config_path: None,
             config_exists: false,
+            kept_edit: None,
             switch_pending: false,
             reloaded_mid_switch: false,
             settings: Settings { readonly, ..Settings::default() },
@@ -648,6 +654,19 @@ impl App {
     /// Launches without a cluster, on the contexts table; picking one
     /// connects ([`Effect::SwitchContext`]). `reason` says why we're asking.
     /// The config comes first: the pills are built from it.
+    /// Puts the cursor of the contexts table on `name`, when it is listed.
+    /// Nothing is marked as connected.
+    pub fn select_context(&mut self, name: &str) {
+        for view in &mut self.views {
+            if let View::Table(t) = view
+                && t.mode == TableMode::Contexts
+                && let Some(pos) = (0..t.model.len()).find(|&i| t.model.row(i).is_some_and(|r| r.key == name))
+            {
+                t.model.move_to(pos);
+            }
+        }
+    }
+
     pub fn picker(contexts: Vec<ClusterInfo>, readonly: bool, reason: Option<String>, config: Config) -> Self {
         let mut app = Self::new(crate::cluster::disconnected::placeholder_info(), "default".into(), readonly);
         app.config = config;
@@ -961,6 +980,10 @@ impl App {
                 self.flash_error(format!("switching context: {e}"));
             }
             AppEvent::ConfigReloaded { config, warnings } => return self.reload_config(config, warnings),
+            AppEvent::KeptEdit(kept) => {
+                self.kept_edit = kept;
+                self.refresh_config_view();
+            }
             AppEvent::ConfigDiscarded(e) => self.flash_warn(format!("config edit discarded: {e}")),
             AppEvent::CopyFallback(_) | AppEvent::Connected(_) => {}
             AppEvent::RollbackPlanned { context, target, plan } => {
@@ -2801,6 +2824,7 @@ impl App {
         let config = std::mem::take(&mut self.config);
         let (cli_readonly, config_path, config_exists) =
             (self.cli_readonly, self.config_path.take(), self.config_exists);
+        let kept_edit = self.kept_edit.take();
         // A reload while the switch was on its way: the connector may have
         // read the old file, so the new context gets the new file's
         // settings, and its cluster the new file's read-only.
@@ -2819,6 +2843,7 @@ impl App {
         self.cli_readonly = cli_readonly;
         self.config_path = config_path;
         self.config_exists = config_exists;
+        self.kept_edit = kept_edit;
         self.contexts = contexts;
         self.flash_info(format!("switched to {}", self.info.context));
         effects.extend(self.start());

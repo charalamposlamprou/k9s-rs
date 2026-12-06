@@ -4167,3 +4167,30 @@ fn at_a_picker_start_config_shows_the_top_level_only() {
     assert!(line("skin").contains("light") && line("skin").contains("top level"), "{lines:?}");
     assert!(!lines.iter().any(|l| l.contains("[[context]]")), "{lines:?}");
 }
+
+#[test]
+fn the_startup_picker_starts_on_the_kubeconfig_current_context_without_a_mark() {
+    let mut app = App::picker(FakeCluster::new().contexts_list(), false, None, Default::default());
+    assert_eq!(top_table(&app).model.cursor(), 0);
+    app.select_context("kind-other");
+    let t = top_table(&app);
+    assert_eq!(t.model.selected().map(|r| r.key.as_str()), Some("kind-other"));
+    // Nothing is connected yet.
+    assert!((0..t.model.len()).all(|i| !t.model.row(i).unwrap().current));
+    // A name that isn't listed leaves the cursor.
+    app.select_context("nope");
+    assert_eq!(top_table(&app).model.selected().map(|r| r.key.as_str()), Some("kind-other"));
+}
+
+#[test]
+fn config_view_says_where_a_failed_save_kept_the_edit() {
+    let mut app = configured("");
+    type_str(&mut app, ":config\n");
+    assert!(!config_lines(&app).iter().any(|l| l.starts_with("kept edit:")));
+    app.update(AppEvent::KeptEdit(Some("/home/me/.config/k9s-rs/config.toml.k9srs-failed".into())));
+    let lines = config_lines(&app);
+    assert!(lines.contains(&"kept edit: /home/me/.config/k9s-rs/config.toml.k9srs-failed".to_string()), "{lines:?}");
+    // A later good save removes the file; the line goes.
+    reloaded(&mut app, "skin = \"light\"\n", &[]);
+    assert!(!config_lines(&app).iter().any(|l| l.starts_with("kept edit:")));
+}
