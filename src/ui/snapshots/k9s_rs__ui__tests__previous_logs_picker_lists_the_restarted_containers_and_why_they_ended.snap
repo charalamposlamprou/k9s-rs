@@ -1,0 +1,16 @@
+---
+source: src/ui/tests.rs
+expression: screen
+---
+" dev   shop                                                                                   ● live"
+"╭ pods(shop)[1] ───────────────────────────────────────────────────────────────────────────────────╮"
+"│NAME↑                READY    STATUS      RESTARTS  IP    NODE    AGE                             │"
+"▌argocd-dex-server                                                                                 │"
+"│               ╭ Previous logs of argocd-dex-server: which restarted container? ──╮               │"
+"│               │ sidecar    5 restarts · exited 1 Error                           │               │"
+"│               │ copyutil   1 restart · killed by signal 9                        │               │"
+"│               ╰──────────────────────────────────────────────────────────────────╯               │"
+"╰──────────────────────────────────────────────────────────────────────────────────────────────────╯"
+" pods(shop)                                         <0> all  <1> shop  <2> default  <3> kube-system "
+"                                                                                                    "
+"                                                                                           v10.10.10"

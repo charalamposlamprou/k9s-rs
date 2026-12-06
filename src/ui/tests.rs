@@ -3491,3 +3491,50 @@ fn an_overlay_hides_the_grid_but_the_version() {
     keys(&mut app, "?");
     assert_eq!(key_grid(&app).row_one, Some(Vec::new()), "help: no keys of the view under it");
 }
+
+#[test]
+fn previous_logs_picker_lists_the_restarted_containers_and_why_they_ended() {
+    use crate::model::container_choice::{ContainerInfo, ContainerKind};
+    use crate::model::pod_status::LastTermination;
+    let mut app = app("shop", false);
+    let id = match app.top() {
+        Some(View::Table(t)) => t.id,
+        _ => panic!(),
+    };
+    let ended = |code: i32, signal: Option<i32>, reason: Option<&str>, at: &str| LastTermination {
+        exit_code: code,
+        signal,
+        reason: reason.map(str::to_owned),
+        finished_at: Some(at.parse().unwrap()),
+    };
+    let infos = vec![
+        ContainerInfo {
+            name: "copyutil".into(),
+            kind: ContainerKind::Init,
+            restarts: 1,
+            last: Some(ended(137, Some(9), None, "2026-01-02T00:10:00Z")),
+        },
+        ContainerInfo { name: "dex".into(), kind: ContainerKind::Regular, restarts: 0, last: None },
+        ContainerInfo {
+            name: "sidecar".into(),
+            kind: ContainerKind::Regular,
+            restarts: 5,
+            last: Some(ended(1, None, Some("Error"), "2026-01-02T00:50:00Z")),
+        },
+    ];
+    let row = Row {
+        key: "shop/argocd-dex-server".into(),
+        namespace: "shop".into(),
+        name: "argocd-dex-server".into(),
+        containers: infos.iter().map(|c| c.name.clone()).collect(),
+        container_info: infos.into(),
+        ..Row::default()
+    };
+    app.update(AppEvent::Rows { view: id, rows: vec![Arc::new(row)], relist: true, at: std::time::Instant::now() });
+    keys(&mut app, "p");
+    let screen = render_at(&mut app, 100, 12);
+    assert!(screen.contains("sidecar    5 restarts · exited 1 Error"), "{screen}");
+    assert!(screen.contains("copyutil   1 restart · killed by signal 9"), "{screen}");
+    assert!(!screen.contains(" dex "), "{screen}");
+    insta::assert_snapshot!(screen);
+}

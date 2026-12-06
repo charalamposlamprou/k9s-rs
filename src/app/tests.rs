@@ -4344,3 +4344,174 @@ fn current_logs_never_jump() {
     assert!(l.follow && l.highlight.is_none());
     assert!(app.flash.is_none());
 }
+
+use crate::model::container_choice::{ContainerInfo, ContainerKind};
+
+/// A container that restarted `restarts` times, its last run ending with
+/// exit 1 Error at `ended`, if given.
+fn container(name: &str, kind: ContainerKind, restarts: i32, ended: Option<&str>) -> ContainerInfo {
+    ContainerInfo {
+        name: name.into(),
+        kind,
+        restarts,
+        last: ended.map(|at| LastTermination {
+            exit_code: 1,
+            signal: None,
+            reason: Some("Error".into()),
+            finished_at: Some(at.parse().unwrap()),
+        }),
+    }
+}
+
+fn pod_with(name: &str, infos: Vec<ContainerInfo>, default: Option<&str>) -> RowRef {
+    row_with(name, "shop", |r| {
+        r.containers = infos.iter().map(|c| c.name.clone()).collect();
+        r.container_info = infos.into();
+        r.default_container = default.map(str::to_owned);
+    })
+}
+
+fn logs_target(effects: &[Effect]) -> (String, Option<String>, bool) {
+    let Effect::Logs { target, opts, .. } = &effects[0] else { panic!("{effects:?}") };
+    (target.pod.clone(), target.container.clone(), opts.previous)
+}
+
+#[test]
+fn previous_logs_open_the_one_container_that_restarted() {
+    let mut app = app();
+    let infos = vec![
+        container("dex", ContainerKind::Regular, 3, Some("2026-12-06T07:00:00Z")),
+        container("sidecar", ContainerKind::Regular, 0, None),
+    ];
+    set_rows(&mut app, vec![pod_with("argocd-dex-server", infos, None)]);
+    let effects = type_str(&mut app, "p");
+    assert!(app.overlay.is_none());
+    assert_eq!(logs_target(&effects), ("argocd-dex-server".into(), Some("dex".into()), true));
+}
+
+#[test]
+fn previous_logs_count_an_init_container_that_restarted() {
+    let mut app = app();
+    let infos = vec![
+        container("migrate", ContainerKind::Init, 2, Some("2026-12-06T07:00:00Z")),
+        container("app", ContainerKind::Regular, 0, None),
+    ];
+    set_rows(&mut app, vec![pod_with("web-1", infos, None)]);
+    let effects = type_str(&mut app, "p");
+    assert_eq!(logs_target(&effects), ("web-1".into(), Some("migrate".into()), true));
+}
+
+#[test]
+fn previous_logs_pick_among_the_restarted_latest_ended_first() {
+    let mut app = app();
+    let infos = vec![
+        container("old", ContainerKind::Regular, 1, Some("2026-12-06T07:00:00Z")),
+        container("fine", ContainerKind::Regular, 0, None),
+        container("new", ContainerKind::Regular, 4, Some("2026-12-06T09:00:00Z")),
+        container("unknown", ContainerKind::Regular, 2, None),
+    ];
+    set_rows(&mut app, vec![pod_with("web-1", infos, None)]);
+    assert!(type_str(&mut app, "p").is_empty());
+    let Some(Overlay::Pick(p)) = &app.overlay else { panic!("a picker") };
+    assert_eq!(
+        p.items,
+        ["new       4 restarts · exited 1 Error", "old       1 restart · exited 1 Error", "unknown   2 restarts",]
+    );
+    assert_eq!(p.selected, 0);
+    type_str(&mut app, "j");
+    let effects = app.update(key(KeyCode::Enter));
+    assert_eq!(logs_target(&effects), ("web-1".into(), Some("old".into()), true));
+}
+
+#[test]
+fn previous_logs_with_no_restarts_warn_and_open_nothing() {
+    let mut app = app();
+    let infos = vec![container("a", ContainerKind::Regular, 0, None), container("b", ContainerKind::Regular, 0, None)];
+    set_rows(&mut app, vec![pod_with("calm", infos, None)]);
+    assert!(type_str(&mut app, "p").is_empty());
+    assert!(app.overlay.is_none());
+    let flash = app.flash.as_ref().unwrap();
+    assert_eq!(
+        (flash.text.as_str(), flash.level),
+        ("no container in calm has restarted — nothing to show", FlashLevel::Warn)
+    );
+}
+
+#[test]
+fn previous_logs_of_a_container_row_that_never_restarted_warn() {
+    let mut app = app();
+    let infos = vec![container("a", ContainerKind::Regular, 0, None), container("b", ContainerKind::Regular, 1, None)];
+    set_rows(&mut app, vec![pod_with("duo", infos.clone(), None)]);
+    app.update(key(KeyCode::Enter));
+    let rows =
+        infos.into_iter().map(|c| row_with(&c.name.clone(), "shop", |r| r.container_info = vec![c].into())).collect();
+    set_rows(&mut app, rows);
+    assert!(type_str(&mut app, "p").is_empty());
+    let flash = app.flash.as_ref().unwrap();
+    assert_eq!(
+        (flash.text.as_str(), flash.level),
+        ("container a in duo has not restarted — nothing to show", FlashLevel::Warn)
+    );
+    type_str(&mut app, "j");
+    let effects = type_str(&mut app, "p");
+    assert_eq!(logs_target(&effects), ("duo".into(), Some("b".into()), true));
+}
+
+#[test]
+fn logs_honour_the_default_container_unless_it_is_missing() {
+    let mut app = app();
+    let infos =
+        || vec![container("web", ContainerKind::Regular, 0, None), container("api", ContainerKind::Regular, 0, None)];
+    set_rows(&mut app, vec![pod_with("web-1", infos(), Some("api"))]);
+    let effects = type_str(&mut app, "l");
+    assert_eq!(logs_target(&effects), ("web-1".into(), Some("api".into()), false));
+
+    let mut app = super::tests::app();
+    set_rows(&mut app, vec![pod_with("web-1", infos(), Some("gone"))]);
+    assert!(type_str(&mut app, "l").is_empty());
+    let Some(Overlay::Pick(p)) = &app.overlay else { panic!("a picker") };
+    assert_eq!(p.items, ["web", "api"]);
+}
+
+#[test]
+fn logs_open_a_single_regular_container_past_its_init_containers() {
+    let mut app = app();
+    let infos =
+        vec![container("setup", ContainerKind::Init, 0, None), container("app", ContainerKind::Regular, 0, None)];
+    set_rows(&mut app, vec![pod_with("web-1", infos, None)]);
+    let effects = type_str(&mut app, "l");
+    assert_eq!(logs_target(&effects), ("web-1".into(), Some("app".into()), false));
+}
+
+#[test]
+fn logs_picker_lists_regular_then_sidecars_then_init_containers() {
+    let mut app = app();
+    let infos = vec![
+        container("setup", ContainerKind::Init, 0, None),
+        container("proxy", ContainerKind::Sidecar, 0, None),
+        container("web", ContainerKind::Regular, 0, None),
+        container("worker", ContainerKind::Regular, 0, None),
+    ];
+    set_rows(&mut app, vec![pod_with("web-1", infos, None)]);
+    assert!(type_str(&mut app, "l").is_empty());
+    let Some(Overlay::Pick(p)) = &app.overlay else { panic!("a picker") };
+    assert_eq!(p.items, ["web", "worker", "proxy", "setup"]);
+    assert_eq!(p.selected, 0);
+    type_str(&mut app, "jj");
+    let effects = app.update(key(KeyCode::Enter));
+    assert_eq!(logs_target(&effects), ("web-1".into(), Some("proxy".into()), false));
+}
+
+#[test]
+fn previous_logs_open_a_native_sidecar_that_restarted() {
+    let mut app = app();
+    let infos = vec![
+        container("setup", ContainerKind::Init, 0, None),
+        container("istio-proxy", ContainerKind::Sidecar, 2, Some("2026-12-06T07:00:00Z")),
+        container("app", ContainerKind::Regular, 0, None),
+    ];
+    set_rows(&mut app, vec![pod_with("web-1", infos, None)]);
+    let effects = type_str(&mut app, "p");
+    assert!(app.overlay.is_none());
+    assert_eq!(logs_target(&effects), ("web-1".into(), Some("istio-proxy".into()), true));
+}

@@ -26,15 +26,20 @@ fn terminated_reason(t: &ContainerStateTerminated) -> String {
 /// A container's status in a pod (as JSON), by name; `None` names the only
 /// container there is. Init containers count too.
 pub fn container_status<'a>(pod: &'a serde_json::Value, container: Option<&str>) -> Option<&'a serde_json::Value> {
-    let statuses = ["/status/containerStatuses", "/status/initContainerStatuses"]
-        .into_iter()
-        .filter_map(|p| pod.pointer(p)?.as_array())
-        .flatten()
-        .collect::<Vec<_>>();
+    let statuses = || {
+        ["/status/containerStatuses", "/status/initContainerStatuses"]
+            .into_iter()
+            .filter_map(|p| pod.pointer(p)?.as_array())
+            .flatten()
+    };
     match container {
-        Some(name) => statuses.into_iter().find(|s| s.get("name").and_then(|n| n.as_str()) == Some(name)),
+        Some(name) => statuses().find(|s| s.get("name").and_then(|n| n.as_str()) == Some(name)),
         // A single-container pod: the only status there is.
-        None => (statuses.len() == 1).then(|| statuses[0]),
+        None => {
+            let mut all = statuses();
+            let first = all.next()?;
+            all.next().is_none().then_some(first)
+        }
     }
 }
 
@@ -52,7 +57,12 @@ pub struct LastTermination {
 impl LastTermination {
     /// The container's last termination, from a pod as JSON.
     pub fn from_pod(pod: &serde_json::Value, container: Option<&str>) -> Option<Self> {
-        let t = container_status(pod, container)?.pointer("/lastState/terminated")?;
+        Self::from_status(container_status(pod, container)?)
+    }
+
+    /// From one entry of a pod's `containerStatuses`.
+    pub fn from_status(status: &serde_json::Value) -> Option<Self> {
+        let t = status.pointer("/lastState/terminated")?;
         let t: ContainerStateTerminated = serde_json::from_value(t.clone()).ok()?;
         Some(Self {
             exit_code: t.exit_code,

@@ -23,6 +23,7 @@ use crate::explain_gather::ExplainKinds;
 use crate::feed::{PodCounts, WatchHealth};
 use crate::model::age;
 use crate::model::columns::{ColKind, ColumnSet};
+use crate::model::container_choice::{self, ContainerKind};
 use crate::model::drain::{DrainPlan, count};
 use crate::model::explain::Finding;
 use crate::model::filter::Filter;
@@ -1992,9 +1993,12 @@ impl App {
 
     fn picked(&mut self, action: PickFor, index: usize, item: String) -> Vec<Effect> {
         match action {
-            PickFor::Logs { namespace, pod, previous } => {
-                self.open_logs(LogTarget { namespace, pod, container: Some(item) }, previous)
-            }
+            // The item may be a label ("dex   3 restarts · …"): only the
+            // name behind it is a container.
+            PickFor::Logs { namespace, pod, previous, containers } => match containers.into_iter().nth(index) {
+                Some(container) => self.open_logs(LogTarget { namespace, pod, container: Some(container) }, previous),
+                None => Vec::new(),
+            },
             PickFor::Shell { namespace, pod } => {
                 vec![Effect::Shell(LogTarget { namespace, pod, container: Some(item) })]
             }
@@ -2711,34 +2715,104 @@ impl App {
     fn logs_for_selection(&mut self, previous: bool) -> Vec<Effect> {
         let Some((t, row)) = self.selected() else { return Vec::new() };
         match t.mode.clone() {
-            TableMode::Containers { pod } => self.open_logs(
-                LogTarget { namespace: row.namespace.clone(), pod, container: Some(row.name.clone()) },
-                previous,
-            ),
-            TableMode::Resource if t.kind.is("", "pods") => match row.containers.len() {
-                0 | 1 => self.open_logs(
-                    LogTarget {
-                        namespace: row.namespace.clone(),
-                        pod: row.name.clone(),
-                        container: row.containers.first().cloned(),
-                    },
-                    previous,
-                ),
-                _ => {
-                    self.overlay = Some(Overlay::Pick(Picker {
-                        title: format!("Logs of {}: which container?", row.name),
-                        items: row.containers.to_vec(),
-                        selected: 0,
-                        action: PickFor::Logs { namespace: row.namespace.clone(), pod: row.name.clone(), previous },
-                    }));
-                    Vec::new()
+            TableMode::Containers { pod } => {
+                if previous && row.container_info.first().is_some_and(|c| c.restarts == 0) {
+                    self.flash_warn(format!("container {} in {pod} has not restarted — nothing to show", row.name));
+                    return Vec::new();
                 }
-            },
+                self.open_logs(
+                    LogTarget { namespace: row.namespace.clone(), pod, container: Some(row.name.clone()) },
+                    previous,
+                )
+            }
+            TableMode::Resource if t.kind.is("", "pods") => {
+                let row = Row::clone(&row);
+                if row.container_info.is_empty() {
+                    // Nothing known of the containers but their names.
+                    return self.pick_container(&row, row.containers.to_vec(), row.containers.to_vec(), previous);
+                }
+                if previous { self.previous_logs_of_pod(&row) } else { self.logs_of_pod(&row) }
+            }
             _ => {
                 self.flash_info("logs are for pods and containers");
                 Vec::new()
             }
         }
+    }
+
+    /// `l` on a pod: its default container, its one regular container, or
+    /// a pick (default, regular, sidecars, init).
+    fn logs_of_pod(&mut self, row: &Row) -> Vec<Effect> {
+        let infos = &row.container_info;
+        let default = row.default_container.as_deref().filter(|d| infos.iter().any(|c| c.name == *d));
+        let regular: Vec<_> = infos.iter().filter(|c| c.kind == ContainerKind::Regular).collect();
+        let direct = match (default, regular.as_slice()) {
+            (Some(d), _) => Some(d.to_owned()),
+            (None, [only]) => Some(only.name.clone()),
+            _ => None,
+        };
+        if let Some(container) = direct {
+            let target =
+                LogTarget { namespace: row.namespace.clone(), pod: row.name.clone(), container: Some(container) };
+            return self.open_logs(target, false);
+        }
+        let names: Vec<String> = container_choice::logs_order(infos, default).iter().map(|c| c.name.clone()).collect();
+        self.pick_container(row, names.clone(), names, false)
+    }
+
+    /// `p` on a pod: the container that restarted, or a pick of those that
+    /// did, the latest to end first.
+    fn previous_logs_of_pod(&mut self, row: &Row) -> Vec<Effect> {
+        let restarted = container_choice::restarted(&row.container_info);
+        match restarted.as_slice() {
+            [] => {
+                self.flash_warn(format!("no container in {} has restarted — nothing to show", row.name));
+                Vec::new()
+            }
+            [only] => {
+                let target = LogTarget {
+                    namespace: row.namespace.clone(),
+                    pod: row.name.clone(),
+                    container: Some(only.name.clone()),
+                };
+                self.open_logs(target, true)
+            }
+            many => {
+                let width = many.iter().map(|c| c.name.chars().count()).max().unwrap_or(0);
+                let items = many
+                    .iter()
+                    .map(|c| format!("{:<width$}   {}", c.name, container_choice::restart_label(c)))
+                    .collect();
+                let names = many.iter().map(|c| c.name.clone()).collect();
+                self.pick_container(row, items, names, true)
+            }
+        }
+    }
+
+    /// Opens the one container's logs, or asks which (`items` describe
+    /// `names`).
+    fn pick_container(&mut self, row: &Row, items: Vec<String>, names: Vec<String>, previous: bool) -> Vec<Effect> {
+        if names.len() <= 1 {
+            let target = LogTarget {
+                namespace: row.namespace.clone(),
+                pod: row.name.clone(),
+                container: names.into_iter().next(),
+            };
+            return self.open_logs(target, previous);
+        }
+        let ask = if previous { "which restarted container?" } else { "which container?" };
+        self.overlay = Some(Overlay::Pick(Picker {
+            title: format!("{} of {}: {ask}", if previous { "Previous logs" } else { "Logs" }, row.name),
+            items,
+            selected: 0,
+            action: PickFor::Logs {
+                namespace: row.namespace.clone(),
+                pod: row.name.clone(),
+                previous,
+                containers: names,
+            },
+        }));
+        Vec::new()
     }
 
     fn open_logs(&mut self, target: LogTarget, previous: bool) -> Vec<Effect> {

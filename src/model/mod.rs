@@ -2,6 +2,7 @@
 
 pub mod age;
 pub mod columns;
+pub mod container_choice;
 pub mod drain;
 pub mod explain;
 pub mod filter;
