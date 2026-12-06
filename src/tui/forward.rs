@@ -149,21 +149,43 @@ async fn connection(
 
 /// Copies both ways. The client's EOF ends only the client-to-pod copy, and
 /// does not shut the pod stream down (that closes it whole, and the reply
-/// with it); the pod's answer then has `HALF_CLOSE_TIMEOUT` to end. When the
-/// pod side ends, the client's write side is shut down so it sees EOF.
+/// with it). From then on `HALF_CLOSE_TIMEOUT` is an idle timeout: every
+/// chunk from the pod restarts it, so a reply that keeps coming is never cut.
+/// When the pod side ends (or goes idle), the client's write side is shut
+/// down so it sees EOF.
 async fn relay(socket: &mut TcpStream, stream: Box<dyn crate::cluster::AsyncReadWrite>) -> std::io::Result<()> {
+    use tokio::io::AsyncReadExt;
     let (mut from_client, mut to_client) = socket.split();
     let (mut from_pod, mut to_pod) = tokio::io::split(stream);
+    let (client_eof, mut client_eof_seen) = tokio::sync::watch::channel(false);
     let down = async {
-        copy(&mut from_pod, &mut to_client).await?;
+        let mut buf = vec![0u8; 8192];
+        loop {
+            let read = if *client_eof_seen.borrow() {
+                match tokio::time::timeout(HALF_CLOSE_TIMEOUT, from_pod.read(&mut buf)).await {
+                    Ok(r) => r?,
+                    Err(_) => break,
+                }
+            } else {
+                tokio::select! {
+                    r = from_pod.read(&mut buf) => r?,
+                    _ = client_eof_seen.changed() => continue,
+                }
+            };
+            if read == 0 {
+                break;
+            }
+            to_client.write_all(&buf[..read]).await?;
+        }
         // The client may already be gone; that is not an error to report.
         let _ = to_client.shutdown().await;
         Ok(())
     };
     let up = async {
         copy(&mut from_client, &mut to_pod).await?;
-        tokio::time::sleep(HALF_CLOSE_TIMEOUT).await;
-        Ok(())
+        let _ = client_eof.send(true);
+        // The pod side decides when the connection ends.
+        std::future::pending::<std::io::Result<()>>().await
     };
     tokio::select! {
         r = down => r,
@@ -326,6 +348,8 @@ pub mod tests {
         let c = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
         until(&reports, |i| i.connections == 1).await;
         drop(c);
+        // Let the connection task see the EOF and arm its timeout first.
+        tokio::time::sleep(Duration::from_millis(10)).await;
         tokio::time::sleep(HALF_CLOSE_TIMEOUT + Duration::from_secs(1)).await;
         until(&reports, |i| i.connections == 0).await;
         let last = reports.lock().unwrap().last().cloned().unwrap();
@@ -370,5 +394,30 @@ pub mod tests {
         until(&reports, |i| i.connections == 0).await;
         // The forward keeps listening.
         assert!(TcpStream::connect(("127.0.0.1", port)).await.is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_reply_that_keeps_coming_is_not_cut_after_the_client_half_closes() {
+        let listener = bind_now(0).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (pod, mut pod_end) = tokio::io::duplex(64);
+        let relayed = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            relay(&mut socket, Box::new(pod)).await
+        });
+        let mut c = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        c.write_all(b"GET").await.unwrap();
+        c.shutdown().await.unwrap();
+        let mut sent = Vec::new();
+        for i in 0..5u8 {
+            tokio::time::sleep(Duration::from_secs(20)).await; // 100 s in all
+            pod_end.write_all(&[i; 4]).await.unwrap();
+            sent.extend_from_slice(&[i; 4]);
+        }
+        drop(pod_end);
+        let mut got = Vec::new();
+        c.read_to_end(&mut got).await.unwrap();
+        assert_eq!(got, sent);
+        relayed.await.unwrap().unwrap();
     }
 }

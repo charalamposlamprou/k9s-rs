@@ -97,7 +97,7 @@ top, grouped as move/find │ look │ change │ help, with the k9s-rs version 
 the bottom right. Keys that change the cluster are in red, in their own group;
 in read-only mode it reads `read-only` instead. The first key of *look* and
 of *change* follows the selected row (`X explain` and `p prev logs` on a
-failing pod; `r drain` on a node, `t trigger` on a cronjob, `^l rollback` on
+pod or container that has restarted, `X explain` also on any failing pod; `r drain` on a node, `t trigger` on a cronjob, `^l rollback` on
 a deployment); nothing else moves. The grid fills the width: columns give way
 from the right of each group, the least used first, and the version before
 `/`, `esc` and `^z`. Under 60 columns, or when even each group's first column
@@ -181,7 +181,11 @@ with a forward has ` ⇄` after its name. If the local port is taken, the input
 stays open with the error and nothing is added. A connection that can't reach
 the pod flashes a warning once, turns the row's mark into ` ⇄!` and the header
 into `⇄ <n> · 1 error` (in the warn colour), and shows `error: …` in `:pf`; the
-forward keeps listening and the next connection retries. Forwarding changes nothing in the cluster, so it works in read-only
+forward keeps listening and the next connection retries. A client that sends
+a request and half-closes still gets the whole reply: after its EOF, the
+connection ends when the pod closes or has sent nothing for 30 s. A client that
+closes completely is counted in `:pf` for up to 30 s, because the pod isn't
+told it left. Forwarding changes nothing in the cluster, so it works in read-only
 mode too.
 
 ### Config file
@@ -211,8 +215,9 @@ file, not the cluster. A symlinked config is written through to the file it
 points at, which is created if it doesn't exist yet. If a valid edit can't
 be saved (say the file is read-only), the config is left as it was and your
 edit is kept in `config.toml.k9srs-failed` beside it; the error names the
-file, and `:config` shows `kept edit: <path>` while it exists. A later
-successful save removes it. Before a context is picked, `:config` shows only the top-level
+file, and `:config` shows `kept edit: <path>` for as long as it exists. A later
+successful save does not remove it (the editor opens the config, not the kept
+copy): delete it yourself when you're done with it. Before a context is picked, `:config` shows only the top-level
 settings.
 
 ```toml
@@ -284,7 +289,11 @@ silently.
 The namespaces beside the breadcrumb, and the one you were last in, are remembered
 per context in `$XDG_STATE_HOME/k9s-rs/state.toml` (`~/.local/state/…`). The
 remembered namespace is used when neither `-n` nor the config names one. With
-neither `HOME` nor `XDG_STATE_HOME` set, nothing is remembered.
+neither `HOME` nor `XDG_STATE_HOME` set, nothing is remembered. Two copies of
+k9s-rs share the file: each save changes only its context's entry, under
+`state.toml.lock` (a lock older than a few seconds, or dated in the future, is
+taken over); a save that finds it held is skipped, with a log line. A file that
+can't be parsed is kept as `state.toml.bak` before it's replaced.
 
 ### Guardrails
 

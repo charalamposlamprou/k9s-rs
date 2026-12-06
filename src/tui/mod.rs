@@ -315,6 +315,10 @@ async fn event_loop(
     }
     ticker.abort();
     exec.stop_all();
+    // Give the terminal back first: the flush can wait on another copy's
+    // lock, and the screen shouldn't look frozen meanwhile.
+    let _ = leave_tui();
+    restore_title();
     // The last namespace change should make it to disk.
     exec.saver.flush().await;
     res

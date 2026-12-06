@@ -173,7 +173,13 @@ impl Lock {
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
                 Err(e) => return Err(format!("locking {}: {e}", path.display())),
             }
-            let age = std::fs::metadata(path).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
+            // A modification time in the future (a clock that stepped back, a
+            // file server running ahead) is as stale as an old one, once it is
+            // further ahead than `stale`.
+            let age = std::fs::metadata(path).and_then(|m| m.modified()).ok().map(|t| match t.elapsed() {
+                Ok(a) => a,
+                Err(e) => e.duration(),
+            });
             if age.is_some_and(|a| a > stale) {
                 tracing::warn!(path = %path.display(), "taking over a stale state lock");
                 // Another copy may have taken it over first: then it's
@@ -298,6 +304,22 @@ mod tests {
         save_state(&path, "kind-dev", &entry).unwrap();
         assert_eq!(load_state(&path).contexts["kind-dev"], entry);
         assert!(!lock.exists(), "our lock is removed");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn a_lock_dated_in_the_future_is_stale_too() {
+        let d = dir("future-lock");
+        std::fs::create_dir_all(&d).unwrap();
+        let path = d.join("state.toml");
+        let lock = lock_path(&path);
+        let f = std::fs::File::create(&lock).unwrap();
+        f.set_modified(std::time::SystemTime::now() + Duration::from_secs(3600)).unwrap();
+        drop(f);
+        let entry = Remembered { favorites: vec!["shop".into()], namespace: None };
+        let times = LockTimes { wait: Duration::from_millis(100), ..LockTimes::default() };
+        save_state_with(&path, "kind-dev", &entry, times).unwrap();
+        assert_eq!(load_state(&path).contexts["kind-dev"], entry);
         let _ = std::fs::remove_dir_all(d);
     }
 

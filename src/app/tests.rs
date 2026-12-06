@@ -4190,7 +4190,10 @@ fn config_view_says_where_a_failed_save_kept_the_edit() {
     app.update(AppEvent::KeptEdit(Some("/home/me/.config/k9s-rs/config.toml.k9srs-failed".into())));
     let lines = config_lines(&app);
     assert!(lines.contains(&"kept edit: /home/me/.config/k9s-rs/config.toml.k9srs-failed".to_string()), "{lines:?}");
-    // A later good save removes the file; the line goes.
+    // A later good save leaves the file, so the line stays; only the file
+    // being gone (the KeptEdit event with None) clears it.
     reloaded(&mut app, "skin = \"light\"\n", &[]);
+    assert!(config_lines(&app).iter().any(|l| l.starts_with("kept edit:")));
+    app.update(AppEvent::KeptEdit(None));
     assert!(!config_lines(&app).iter().any(|l| l.starts_with("kept edit:")));
 }

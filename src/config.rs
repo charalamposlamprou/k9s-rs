@@ -407,12 +407,11 @@ pub const TEMPLATE: &str = r##"# k9s-rs config. Every setting below is commented
 /// then a rename, so the file is either the old text or the new. Creates
 /// the directory if needed. A symlink is written through (the file it
 /// points at is replaced, the link stays), even one whose file doesn't
-/// exist yet, and the old file's mode is kept.
+/// exist yet, and the old file's mode is kept. A kept failed edit
+/// ([`failed_edit_path`]) is never removed here: the editor doesn't open it,
+/// so only the user knows whether it's still wanted.
 pub fn save(path: &Path, text: &str) -> std::io::Result<()> {
-    save_file(path, text)?;
-    // A later save makes an earlier failed edit's kept copy stale.
-    let _ = std::fs::remove_file(failed_edit_path(path));
-    Ok(())
+    save_file(path, text)
 }
 
 /// Where a failed save leaves the user's edit: `<file>.k9srs-failed`.
@@ -1101,7 +1100,7 @@ badge_color = "blue"
     }
 
     #[test]
-    fn a_successful_save_removes_a_failed_edit_kept_earlier() {
+    fn a_successful_save_leaves_a_failed_edit_kept_earlier() {
         let dir = std::env::temp_dir().join(format!("k9s-rs-failed-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("config.toml");
@@ -1109,7 +1108,7 @@ badge_color = "blue"
         assert_eq!(kept, dir.join("config.toml.k9srs-failed"));
         std::fs::write(&kept, "old edit").unwrap();
         save(&path, "skin = \"dark\"\n").unwrap();
-        assert!(!kept.exists());
+        assert_eq!(std::fs::read_to_string(&kept).unwrap(), "old edit");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "skin = \"dark\"\n");
         let _ = std::fs::remove_dir_all(&dir);
     }

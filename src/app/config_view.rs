@@ -76,8 +76,6 @@ impl App {
                 t.model.set_rows(rows.clone());
             }
         }
-        // The save that got us here removed any kept copy of an older failure.
-        self.kept_edit = None;
         self.refresh_config_view();
         match warnings.split_first() {
             None => self.flash_info("config reloaded"),
