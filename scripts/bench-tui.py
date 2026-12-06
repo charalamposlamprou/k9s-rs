@@ -543,7 +543,7 @@ def main():
 
     cfgs = {t: {"argv": TOOLS[t]["argv"](bins[t], a.context)} for t in tools}
     print(f"pods={pods} threshold={a.threshold} statefulsets={sts_total} sts_min={a.sts_min} "
-          f"sts_need_name={a.sts_need_name} filter_target={filter_source}", file=sys.stderr)
+          f"sts_need_name={a.sts_need_name} filter_target={a.filter_target} ({filter_source})", file=sys.stderr)
 
     if a.check:
         for t in tools:
@@ -594,6 +594,7 @@ def main():
         "threshold_rule": "explicit --threshold" if explicit_threshold else "95% of kubectl get pods -A",
         "statefulsets_in_cluster": sts_total,
         "open_statefulsets_condition": {"min_count": a.sts_min, "bench_sts_visible": a.sts_need_name},
+        "filter_target": a.filter_target,
         "filter_target_source": filter_source,
         "ready_condition": "title pod total >= threshold and >= 20 rows with Running|Pending|Succeeded|Completed",
         "poll_interval_s": POLL,
