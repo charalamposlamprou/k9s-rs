@@ -69,6 +69,12 @@ pub struct FakeCluster {
     pub port_forward_stream_error: Mutex<Option<String>>,
     /// `port_forward` never answers.
     pub port_forward_hanging: bool,
+    /// The stream answers `pong` this long after the first bytes arrive,
+    /// unless the client's write side closes first (as a real stream does
+    /// when it is shut down).
+    pub port_forward_reply_after: Option<std::time::Duration>,
+    /// The stream reads and never answers.
+    pub port_forward_silent: bool,
     /// Every JSON Patch sent, in order.
     pub patches: Mutex<Vec<serde_json::Value>>,
     /// Every object created, in order.
@@ -101,6 +107,8 @@ impl FakeCluster {
             port_forward_failures: Mutex::default(),
             port_forward_stream_error: Mutex::default(),
             port_forward_hanging: false,
+            port_forward_reply_after: None,
+            port_forward_silent: false,
             evict_blocked: Mutex::default(),
             evict_hanging: Vec::new(),
             evict_lingering: Mutex::default(),
@@ -426,9 +434,37 @@ impl Cluster for FakeCluster {
             }
         }
         let (ours, mut theirs) = tokio::io::duplex(64 * 1024);
+        let (reply_after, silent) = (self.port_forward_reply_after, self.port_forward_silent);
         tokio::spawn(async move {
-            let (mut r, mut w) = tokio::io::split(&mut theirs);
-            let _ = tokio::io::copy(&mut r, &mut w).await;
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut buf = [0u8; 1024];
+            if silent {
+                // Until the client's side closes.
+                while theirs.read(&mut buf).await.is_ok_and(|n| n > 0) {}
+            } else if let Some(delay) = reply_after {
+                if theirs.read(&mut buf).await.is_ok_and(|n| n > 0) {
+                    let wait = tokio::time::sleep(delay);
+                    tokio::pin!(wait);
+                    loop {
+                        tokio::select! {
+                            () = &mut wait => {
+                                let _ = theirs.write_all(b"pong").await;
+                                let _ = theirs.shutdown().await;
+                                break;
+                            }
+                            n = theirs.read(&mut buf) => {
+                                // Closed before the answer: the stream is gone.
+                                if n.map_or(true, |n| n == 0) {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                let (mut r, mut w) = tokio::io::split(&mut theirs);
+                let _ = tokio::io::copy(&mut r, &mut w).await;
+            }
         });
         Ok(Box::new(ours))
     }

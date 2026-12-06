@@ -10,5 +10,5 @@ expression: render(&mut app)
 "│web-1       1/1      Running             0  10.0.0.0    node-a    45s                             │"
 "╰──────────────────────────────────────────────────────────────────────────────────────────────────╯"
 " pods(shop)                                         <0> all  <1> shop  <2> default  <3> kube-system "
-" <enter> open  </> filter  │ <E> events     <y> yaml │ <e> edit    │ <?> all keys                   "
-" <:> command   <^z> faults │ <X> explain    <d> desc │ <^d> delete │ <q> quit              v10.10.10"
+" <enter> open  </> filter  │ <X> explain    <y> yaml │ <e> edit    │ <?> all keys                   "
+" <:> command   <^z> faults │ <p> prev logs  <d> desc │ <^d> delete │ <q> quit              v10.10.10"

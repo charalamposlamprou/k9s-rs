@@ -91,6 +91,11 @@ fn main() -> Result<()> {
         Startup::Pick { reason } => {
             let mut app = App::picker(contexts.all.clone(), args.readonly, reason, config.clone());
             app.start_view = start_view;
+            // Nothing is connected, so no `●`; the cursor starts on the
+            // kubeconfig's current context.
+            if let Some(current) = &contexts.current {
+                app.select_context(current);
+            }
             (Arc::new(Disconnected::new(contexts.all)), app)
         }
     };
@@ -103,6 +108,7 @@ fn main() -> Result<()> {
     theme::set(Palette::for_skin(skin, dark_background));
     app.config_path = config::config_path(args.config.as_deref());
     app.config_exists = app.config_path.as_ref().is_some_and(|p| p.exists());
+    app.kept_edit = app.config_path.as_deref().map(config::failed_edit_path).filter(|p| p.exists());
     app.flash_config_warnings(&warnings);
     let memory = tui::Memory { path: state_path, state };
     let res = tui::run(&rt, cluster, connector, app, memory, dark_background, shared);

@@ -104,9 +104,10 @@ impl Palette {
                 (Color::Indexed(28), Color::Indexed(231)),
                 (Color::Indexed(25), Color::Indexed(231)),
             ],
-            env_dev: Color::Indexed(114),
-            env_neutral: Color::Indexed(250), // light grey
-            on_env: Color::Black,
+            // Saturated enough to stand out on white, with white text.
+            env_dev: Color::Indexed(28),
+            env_neutral: Color::Indexed(247), // mid grey
+            on_env: Color::Indexed(231),
             on_env_neutral: Color::Indexed(235),
         }
     }
@@ -329,4 +330,65 @@ pub fn match_other() -> Style {
 pub fn match_current() -> Style {
     let p = current();
     Style::new().fg(p.on_accent).bg(p.accent).add_modifier(Modifier::BOLD)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The RGB of an xterm-256 colour.
+    fn rgb(c: Color) -> (u8, u8, u8) {
+        let i = match c {
+            Color::Indexed(i) => i,
+            Color::Black => return (0, 0, 0),
+            _ => panic!("{c:?} isn't an indexed colour"),
+        };
+        match i {
+            16..=231 => {
+                let level = |n: u8| if n == 0 { 0 } else { 55 + 40 * n };
+                let n = i - 16;
+                (level(n / 36), level(n / 6 % 6), level(n % 6))
+            }
+            232..=255 => {
+                let v = 8 + 10 * (i - 232);
+                (v, v, v)
+            }
+            _ => panic!("{i} is a theme-dependent colour"),
+        }
+    }
+
+    /// WCAG relative luminance.
+    fn luminance(c: Color) -> f64 {
+        let (r, g, b) = rgb(c);
+        let lin = |v: u8| {
+            let v = f64::from(v) / 255.0;
+            if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+        };
+        0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b)
+    }
+
+    fn contrast(a: Color, b: Color) -> f64 {
+        let (x, y) = (luminance(a), luminance(b));
+        (x.max(y) + 0.05) / (x.min(y) + 0.05)
+    }
+
+    #[test]
+    fn light_pills_read_on_their_colour_and_on_white() {
+        let p = Palette::light();
+        let white = Color::Indexed(231);
+        let pills = [
+            ("prod", p.badges[BadgeColor::Red as usize]),
+            ("staging", p.badges[BadgeColor::Amber as usize]),
+            ("green", p.badges[BadgeColor::Green as usize]),
+            ("blue", p.badges[BadgeColor::Blue as usize]),
+            ("dev", (p.env_dev, p.on_env)),
+            ("neutral", (p.env_neutral, p.on_env_neutral)),
+        ];
+        for (name, (bg, fg)) in pills {
+            assert!(contrast(bg, fg) >= 4.5, "{name}: text {:.2}:1", contrast(bg, fg));
+            assert!(contrast(bg, white) >= 2.0, "{name}: pill against white {:.2}:1", contrast(bg, white));
+        }
+        // Light no longer reuses dark's pale green.
+        assert_ne!(p.env_dev, Palette::dark().env_dev);
+    }
 }

@@ -10,5 +10,5 @@ expression: out
 "│                                                                                                  │"
 "╰──────────────────────────────────────────────────────────────────────────────────────────────────╯"
 " nodes › pods(all) node/w1                                                                          "
-" <enter> open  </> filter  <^z> faults │ <E> events    │ <e> edit    │ <?> all keys                 "
-" <:> command   <esc> back  <J> owner   │ <X> explain   │ <^d> delete │ <q> quit            v10.10.10"
+" <enter> open  </> filter  <^z> faults │ <X> explain   │ <e> edit    │ <?> all keys                 "
+" <:> command   <esc> back  <J> owner   │ <p> prev logs │ <^d> delete │ <q> quit            v10.10.10"

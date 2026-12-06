@@ -4,7 +4,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use tokio::io::copy_bidirectional;
+use tokio::io::{AsyncWriteExt, copy};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinSet;
 
@@ -20,6 +20,10 @@ pub fn bind_now(local: u16) -> Result<TcpListener, String> {
     listener.set_nonblocking(true).map_err(fail)?;
     TcpListener::from_std(listener).map_err(fail)
 }
+
+/// How long the pod may keep answering after the client has closed its
+/// write side (a client that sends a request and half-closes, then reads).
+const HALF_CLOSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// What the connections of one forward share.
 struct Shared {
@@ -117,7 +121,7 @@ async fn connection(
     errored: impl FnOnce(String),
 ) -> std::io::Result<()> {
     let opening = tokio::time::timeout(super::REQUEST_TIMEOUT, cluster.port_forward(namespace, pod, remote));
-    let mut stream = match opening.await {
+    let stream = match opening.await {
         Ok(Ok(stream)) => {
             opened(Ok(()));
             stream
@@ -132,7 +136,7 @@ async fn connection(
             return Ok(());
         }
     };
-    let copied = copy_bidirectional(&mut socket, &mut stream).await.map(|_| ());
+    let copied = relay(&mut socket, stream).await;
     // An error the pod reported (the stream's, kind `Other`) is shown; a
     // client that went away (reset, broken pipe) is not the forward's.
     if let Err(e) = &copied
@@ -141,6 +145,52 @@ async fn connection(
         errored(e.to_string());
     }
     copied
+}
+
+/// Copies both ways. The client's EOF ends only the client-to-pod copy, and
+/// does not shut the pod stream down (that closes it whole, and the reply
+/// with it). From then on `HALF_CLOSE_TIMEOUT` is an idle timeout: every
+/// chunk from the pod restarts it, so a reply that keeps coming is never cut.
+/// When the pod side ends (or goes idle), the client's write side is shut
+/// down so it sees EOF.
+async fn relay(socket: &mut TcpStream, stream: Box<dyn crate::cluster::AsyncReadWrite>) -> std::io::Result<()> {
+    use tokio::io::AsyncReadExt;
+    let (mut from_client, mut to_client) = socket.split();
+    let (mut from_pod, mut to_pod) = tokio::io::split(stream);
+    let (client_eof, mut client_eof_seen) = tokio::sync::watch::channel(false);
+    let down = async {
+        let mut buf = vec![0u8; 8192];
+        loop {
+            let read = if *client_eof_seen.borrow() {
+                match tokio::time::timeout(HALF_CLOSE_TIMEOUT, from_pod.read(&mut buf)).await {
+                    Ok(r) => r?,
+                    Err(_) => break,
+                }
+            } else {
+                tokio::select! {
+                    r = from_pod.read(&mut buf) => r?,
+                    _ = client_eof_seen.changed() => continue,
+                }
+            };
+            if read == 0 {
+                break;
+            }
+            to_client.write_all(&buf[..read]).await?;
+        }
+        // The client may already be gone; that is not an error to report.
+        let _ = to_client.shutdown().await;
+        Ok(())
+    };
+    let up = async {
+        copy(&mut from_client, &mut to_pod).await?;
+        let _ = client_eof.send(true);
+        // The pod side decides when the connection ends.
+        std::future::pending::<std::io::Result<()>>().await
+    };
+    tokio::select! {
+        r = down => r,
+        r = up => r,
+    }
 }
 
 #[cfg(test)]
@@ -290,14 +340,84 @@ pub mod tests {
         assert!(err.contains(&format!("127.0.0.1:{port}")), "{err}");
     }
 
-    #[tokio::test]
+    // A client that closes without a word counts as half-closed until the
+    // timeout, so time is paused.
+    #[tokio::test(start_paused = true)]
     async fn counts_open_connections() {
         let (port, reports, _h) = start(Arc::new(FakeCluster::new())).await;
         let c = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
         until(&reports, |i| i.connections == 1).await;
         drop(c);
+        // Let the connection task see the EOF and arm its timeout first.
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        tokio::time::sleep(HALF_CLOSE_TIMEOUT + Duration::from_secs(1)).await;
         until(&reports, |i| i.connections == 0).await;
         let last = reports.lock().unwrap().last().cloned().unwrap();
         assert_eq!((last.id, last.local, last.remote), (7, port, 80));
+    }
+
+    async fn half_close(port: u16) -> Vec<u8> {
+        let mut c = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        c.write_all(b"ping").await.unwrap();
+        c.shutdown().await.unwrap();
+        let mut reply = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), c.read_to_end(&mut reply)).await.unwrap().unwrap();
+        reply
+    }
+
+    #[tokio::test]
+    async fn a_client_that_half_closes_still_gets_the_reply() {
+        let mut cluster = FakeCluster::new();
+        cluster.port_forward_reply_after = Some(Duration::from_millis(50));
+        let (port, reports, _h) = start(Arc::new(cluster)).await;
+        assert_eq!(half_close(port).await, b"pong");
+        until(&reports, |i| i.connections == 0).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_pod_that_never_answers_ends_the_connection_after_the_timeout() {
+        let mut cluster = FakeCluster::new();
+        cluster.port_forward_silent = true;
+        let (port, reports, _h) = start(Arc::new(cluster)).await;
+        let mut c = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        c.write_all(b"ping").await.unwrap();
+        c.shutdown().await.unwrap();
+        until(&reports, |i| i.connections == 1).await;
+        // Let the connection task arm its timeout before time moves on, or
+        // the "still open" check below could pass without meaning anything.
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        tokio::time::sleep(HALF_CLOSE_TIMEOUT - Duration::from_secs(1)).await;
+        assert_eq!(reports.lock().unwrap().last().unwrap().connections, 1, "still open before the timeout");
+        let mut rest = Vec::new();
+        c.read_to_end(&mut rest).await.unwrap();
+        assert!(rest.is_empty());
+        until(&reports, |i| i.connections == 0).await;
+        // The forward keeps listening.
+        assert!(TcpStream::connect(("127.0.0.1", port)).await.is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_reply_that_keeps_coming_is_not_cut_after_the_client_half_closes() {
+        let listener = bind_now(0).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (pod, mut pod_end) = tokio::io::duplex(64);
+        let relayed = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            relay(&mut socket, Box::new(pod)).await
+        });
+        let mut c = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        c.write_all(b"GET").await.unwrap();
+        c.shutdown().await.unwrap();
+        let mut sent = Vec::new();
+        for i in 0..5u8 {
+            tokio::time::sleep(Duration::from_secs(20)).await; // 100 s in all
+            pod_end.write_all(&[i; 4]).await.unwrap();
+            sent.extend_from_slice(&[i; 4]);
+        }
+        drop(pod_end);
+        let mut got = Vec::new();
+        c.read_to_end(&mut got).await.unwrap();
+        assert_eq!(got, sent);
+        relayed.await.unwrap().unwrap();
     }
 }

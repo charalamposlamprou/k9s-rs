@@ -27,7 +27,7 @@ clean-room rewrite: no k9s code, config formats or visuals are copied.
 | 12 | Config and safety: config file, aliases, per-context read-only, guardrails, skins | done | #15 |
 | 13 | UI/UX pass: learn from k9s and sofka, then make it better | done | #19 |
 | 14 | Header redesign: two zones, environment pill | done | #23 |
-| 15 | Polish: the five known gaps, benchmarks | not started | |
+| 15 | Polish: the remaining gaps, leftovers, benchmarks | done | #28 |
 | 16 | Pod tools: attach, wide columns, PVC browser | not started | |
 | 17 | Xray: a workload's object tree | not started | |
 | 18 | Pulses: a cluster summary dashboard | not started | |
@@ -260,6 +260,20 @@ with the current view's keys.
   script creates 5k pods that stay Pending: a `nodeSelector` no node matches. etcd holds
   them, but kind doesn't run them. Then the pty driver measures the time to the first
   table and the latency of `/` filtering.
+- Model benchmarks: `cargo bench --bench table` (criterion, no cluster). Medians from one
+  local run on an Apple M4, 24 GB (macOS, release profile):
+
+  | Benchmark | 5k pods | 50k pods |
+  |---|---|---|
+  | project pods into rows | 20.0 ms | 212.5 ms |
+  | sort by name, then back (two re-orders) | 0.94 ms | 15.1 ms |
+  | sort by age, then back (two re-orders) | 0.83 ms | 15.4 ms |
+  | filter, regex | 0.97 ms | 10.3 ms |
+  | filter, fuzzy | 0.72 ms | 9.5 ms |
+  | apply 1k updates to a 5k-row table | 0.79 ms | n/a |
+
+  Each sort and filter iteration is two re-orders (the change, then back), so one re-order is
+  about half the figure. Projection includes building the `Row`s from `DynamicObject`s.
 
 ## 5. Engineering
 
@@ -592,11 +606,22 @@ snapshots and a kind run pasted into its PR.
 - **Port-forward half-close**: when a client stops sending, keep reading the pod's reply
   until the pod closes (or a timeout) instead of closing the whole stream.
 - **Skin detection on silent terminals**: stop waiting soon when nothing at all comes back,
-  without letting a slow reply leak into the keys.
+  without letting a slow reply leak into the keys. *(dropped, for safety: a shorter wait lets
+  a slow SSH reply leak into the keys. The 1 s cap stays; set `skin` explicitly to skip
+  detection.)*
 - **Two instances**: saving remembered namespaces re-reads the state file and changes only
   this context's entry, under a lock file, so two copies don't overwrite each other.
 - **Benchmarks**: `cargo bench` for row projection, sorting and filtering at 5k and 50k pods,
   with the numbers recorded in PLAN §4.
+- Notes from M15: the half-close timeout is an idle timeout (every pod chunk restarts the 30 s,
+  so a long reply is never cut; a client that closes fully shows in `:pf` for up to 30 s).
+  The state file is merged per context under `state.toml.lock` (stale after 5 s, also when
+  dated in the future), an unparsable file goes to `state.toml.bak`, and quitting restores the
+  terminal before the bounded (2 s) save flush. A failed config edit is kept until the user
+  deletes it (`:config` shows `kept edit:`); no successful save removes it. The key grid shows
+  `X explain` / `p prev logs` on a restarted pod or container. Light-skin pills are checked
+  for contrast. Job names keep the `-manual-<seconds>` suffix. Silent-terminal fast start
+  dropped (see above).
 
 ### M16: Pod tools
 - **Attach** (`a`) to a running container's main process (stdin/tty when the container has

@@ -64,8 +64,9 @@ k9s-rs completion zsh > ~/.zfunc/_k9s-rs
 (it waits for discovery to find those).
 
 With no usable current context (none set, or it isn't in the kubeconfig), or
-with `k9s-rs ctx`, k9s-rs starts on the contexts table and says why; `enter`
-connects. `ctx --context NAME` says so when `NAME` doesn't exist, and a
+with `k9s-rs ctx`, k9s-rs starts on the contexts table (the cursor on the
+kubeconfig's current context, with no `●`, as nothing is connected) and says
+why; `enter` connects. `ctx --context NAME` says so when `NAME` doesn't exist, and a
 context that can't be used (an empty entry, say) is reported with its error.
 If connecting to one fails, the picker stays up so you can try another. Until
 one is picked, resource commands are refused.
@@ -96,7 +97,7 @@ top, grouped as move/find │ look │ change │ help, with the k9s-rs version 
 the bottom right. Keys that change the cluster are in red, in their own group;
 in read-only mode it reads `read-only` instead. The first key of *look* and
 of *change* follows the selected row (`X explain` and `p prev logs` on a
-failing pod; `r drain` on a node, `t trigger` on a cronjob, `^l rollback` on
+pod or container that has restarted (`E events` and `X explain` otherwise); `r drain` on a node, `t trigger` on a cronjob, `^l rollback` on
 a deployment); nothing else moves. The grid fills the width: columns give way
 from the right of each group, the least used first, and the version before
 `/`, `esc` and `^z`. Under 60 columns, or when even each group's first column
@@ -180,7 +181,11 @@ with a forward has ` ⇄` after its name. If the local port is taken, the input
 stays open with the error and nothing is added. A connection that can't reach
 the pod flashes a warning once, turns the row's mark into ` ⇄!` and the header
 into `⇄ <n> · 1 error` (in the warn colour), and shows `error: …` in `:pf`; the
-forward keeps listening and the next connection retries. Forwarding changes nothing in the cluster, so it works in read-only
+forward keeps listening and the next connection retries. A client that sends
+a request and half-closes still gets the whole reply: after its EOF, the
+connection ends when the pod closes or has sent nothing for 30 s. A client that
+closes completely is counted in `:pf` for up to 30 s, because the pod isn't
+told it left. Forwarding changes nothing in the cluster, so it works in read-only
 mode too.
 
 ### Config file
@@ -210,7 +215,9 @@ file, not the cluster. A symlinked config is written through to the file it
 points at, which is created if it doesn't exist yet. If a valid edit can't
 be saved (say the file is read-only), the config is left as it was and your
 edit is kept in `config.toml.k9srs-failed` beside it; the error names the
-file. Before a context is picked, `:config` shows only the top-level
+file, and `:config` shows `kept edit: <path>` for as long as it exists. A later
+successful save does not remove it (the editor opens the config, not the kept
+copy): delete it yourself when you're done with it. Before a context is picked, `:config` shows only the top-level
 settings.
 
 ```toml
@@ -237,8 +244,8 @@ A context's `alias` is the short name shown for it; without one, an EKS ARN,
 a GKE name or a `kind-` context is shortened to its cluster name. `badge = ""`
 turns the badge off, and with it the guess of the environment (`PROD` and
 `STAGING` from whole words in the name, such as `prod`, `production`, `prd`,
-`stg` or `staging`, with or without trailing digits like `prod01`). An empty
-`badge` also stops a later matching section from setting one. The pill's
+`stg`, `staging`, `preprod`, `uat` or `qa`, with or without trailing digits
+like `prod01`). An empty `badge` also stops a later matching section from setting one. The pill's
 colour is the environment's: prod red, staging amber, dev green (`dev`, `local`
 or `minikube` in the name, or a `kind-`, `k3d-` or `docker-desktop` context,
 with no TAG), anything else neutral grey. A guessed `PROD` and a configured
@@ -282,7 +289,11 @@ silently.
 The namespaces beside the breadcrumb, and the one you were last in, are remembered
 per context in `$XDG_STATE_HOME/k9s-rs/state.toml` (`~/.local/state/…`). The
 remembered namespace is used when neither `-n` nor the config names one. With
-neither `HOME` nor `XDG_STATE_HOME` set, nothing is remembered.
+neither `HOME` nor `XDG_STATE_HOME` set, nothing is remembered. Two copies of
+k9s-rs share the file: each save changes only its context's entry, under
+`state.toml.lock` (a lock older than a few seconds, or dated in the future, is
+taken over); a save that finds it held is skipped, with a log line. A file that
+can't be parsed is kept as `state.toml.bak` before it's replaced.
 
 ### Guardrails
 
@@ -324,7 +335,11 @@ answers, so the wait stops at that answer, after at most 1 s; a slow reply
 (over SSH) is still used, and never left on screen. When every
 configured skin is set explicitly the terminal isn't asked, and a later
 `:skin auto`, or a config reload that brings in `auto`, means `dark`; the
-terminal is never asked mid-session. `high-contrast` sticks to the 16 basic colors, with
+terminal is never asked mid-session. So on a terminal that doesn't answer
+(the start then waits the full second), set a top-level `skin` other than
+`auto`, with no `[[context]]` setting `skin = "auto"`, to skip the detection
+entirely (a `skin` in every `[[context]]` isn't enough: the top level still
+defaults to `auto`). `high-contrast` sticks to the 16 basic colors, with
 bold on the selection and errors; it is meant for dark backgrounds, and on a
 light one its grey and light hues depend on your terminal's theme.
 

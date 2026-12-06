@@ -2891,7 +2891,7 @@ fn the_grid_for_a_pods_table_at_120_and_80_columns() {
 }
 
 #[test]
-fn a_failing_pod_puts_explain_in_the_look_slot_and_nothing_else_moves() {
+fn a_restarted_pod_puts_explain_and_prev_logs_in_the_look_slot_and_nothing_else_moves() {
     let mut app = running_and_crashing();
     for w in [120u16, 100, 80] {
         select_health(&mut app, false);
@@ -2921,6 +2921,101 @@ fn a_failing_pod_puts_explain_in_the_look_slot_and_nothing_else_moves() {
                 );
             }
         }
+    }
+}
+
+/// A one-pod table with the given STATUS, health and RESTARTS.
+fn one_pod(status: &str, health: Health, restarts: u32) -> App {
+    let mut app = app_rw();
+    let cells: Vec<String> =
+        vec!["1/1".into(), status.into(), restarts.to_string(), "10.0.0.1".into(), "node-a".into(), String::new()];
+    let row = Row {
+        key: "shop/web-1".into(),
+        namespace: "shop".into(),
+        name: "web-1".into(),
+        cells: cells.into(),
+        created: Some(T0 + 25 * 3600 - 45),
+        health,
+        ..Row::default()
+    };
+    let id = top_id(&app);
+    app.update(AppEvent::Rows { view: id, rows: vec![Arc::new(row)], relist: true, at: std::time::Instant::now() });
+    app
+}
+
+/// The two grid lines, with the look slot's text on each.
+fn slot_lines(app: &mut App) -> (String, String) {
+    let screen = render_at(app, 120, 24);
+    let g = grid(&screen);
+    let (top, bottom) = g.split_once('\n').unwrap();
+    (top.to_owned(), bottom.to_owned())
+}
+
+#[test]
+fn prev_logs_shows_for_a_pod_with_restarts_even_when_running() {
+    let mut app = one_pod("Running", Health::Ok, 3);
+    let (top, bottom) = slot_lines(&mut app);
+    assert!(top.contains("<X> explain") && bottom.contains("<p> prev logs"), "{top}\n{bottom}");
+    assert!(!top.contains("<E> events"), "{top}");
+}
+
+#[test]
+fn prev_logs_is_absent_for_a_pod_without_restarts() {
+    let mut app = one_pod("Running", Health::Ok, 0);
+    let (top, bottom) = slot_lines(&mut app);
+    assert!(
+        !bottom.contains("prev logs") && top.contains("<E> events") && bottom.contains("<X> explain"),
+        "{top}\n{bottom}"
+    );
+    // Failing, but never restarted: explain stays, there is nothing previous.
+    let mut app = one_pod("ImagePullBackOff", Health::Error, 0);
+    let (top, bottom) = slot_lines(&mut app);
+    assert!(!format!("{top}{bottom}").contains("prev logs"), "{top}\n{bottom}");
+    assert!(format!("{top}{bottom}").contains("<X> explain"), "{top}\n{bottom}");
+}
+
+#[test]
+fn a_crash_looping_pod_shows_explain_and_prev_logs() {
+    let mut app = one_pod("CrashLoopBackOff", Health::Error, 7);
+    let (top, bottom) = slot_lines(&mut app);
+    assert!(top.contains("<X> explain") && bottom.contains("<p> prev logs"), "{top}\n{bottom}");
+}
+
+#[test]
+fn the_containers_view_follows_the_containers_own_restarts() {
+    let mut app = app_rw();
+    let pod = Row {
+        key: "shop/web-1".into(),
+        namespace: "shop".into(),
+        name: "web-1".into(),
+        containers: vec!["app".into()].into(),
+        ..Row::default()
+    };
+    let id = top_id(&app);
+    app.update(AppEvent::Rows { view: id, rows: vec![Arc::new(pod)], relist: true, at: std::time::Instant::now() });
+    press(&mut app, KeyCode::Enter);
+    let container = |restarts: &str| {
+        let cells: Vec<String> =
+            vec!["main".into(), "img".into(), "true".into(), "Running".into(), restarts.into(), String::new()];
+        Arc::new(Row {
+            key: "shop/web-1/app".into(),
+            namespace: "shop".into(),
+            name: "app".into(),
+            cells: cells.into(),
+            health: Health::Ok,
+            ..Row::default()
+        })
+    };
+    for (restarts, prev) in [("0", false), ("2", true)] {
+        let id = top_id(&app);
+        app.update(AppEvent::Rows {
+            view: id,
+            rows: vec![container(restarts)],
+            relist: true,
+            at: std::time::Instant::now(),
+        });
+        let (top, bottom) = slot_lines(&mut app);
+        assert_eq!(bottom.contains("<p> prev logs"), prev, "{restarts}: {top}\n{bottom}");
     }
 }
 

@@ -176,8 +176,7 @@ fn edit_config_with(editor: &[String], path: &Path) -> Result<ConfigEdit, String
 /// user, as `<file>.k9srs-failed` beside the config, else in the editor's
 /// copy (`keep_copy`). The error names where it is.
 fn keep_failed_edit(path: &Path, copy: &Path, body: &str, err: io::Error, keep_copy: &mut bool) -> String {
-    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "config.toml".into());
-    let beside = path.with_file_name(format!("{name}.k9srs-failed"));
+    let beside = config::failed_edit_path(path);
     let kept = match write_private(&beside, body) {
         Ok(()) => Some(beside),
         Err(_) => {

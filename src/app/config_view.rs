@@ -76,6 +76,17 @@ impl App {
                 t.model.set_rows(rows.clone());
             }
         }
+        self.refresh_config_view();
+        match warnings.split_first() {
+            None => self.flash_info("config reloaded"),
+            Some((first, [])) => self.flash_warn(first.clone()),
+            Some((first, rest)) => self.flash_warn(format!("{first} (+{} more)", rest.len())),
+        }
+        effects
+    }
+
+    /// Rebuilds an open `:config` view in place.
+    pub(super) fn refresh_config_view(&mut self) {
         let lines = self.config_lines();
         for view in &mut self.views {
             if let View::Text(t) = view
@@ -88,12 +99,6 @@ impl App {
                 t.scroll(0);
             }
         }
-        match warnings.split_first() {
-            None => self.flash_info("config reloaded"),
-            Some((first, [])) => self.flash_warn(first.clone()),
-            Some((first, rest)) => self.flash_warn(format!("{first} (+{} more)", rest.len())),
-        }
-        effects
     }
 
     fn config_lines(&self) -> Vec<String> {
@@ -110,7 +115,12 @@ impl App {
         } else {
             (self.info.context.clone(), self.config.explain(&self.info.context, self.cli_readonly))
         };
-        let mut lines = vec![format!("file     {file}"), format!("context  {context}"), String::new()];
+        let mut lines = vec![format!("file     {file}")];
+        if let Some(kept) = &self.kept_edit {
+            lines.push(format!("kept edit: {}", kept.display()));
+        }
+        lines.push(format!("context  {context}"));
+        lines.push(String::new());
         let width = explained.iter().map(|e| e.key.len()).max().unwrap_or(0);
         let value = explained.iter().map(|e| e.value.chars().count()).max().unwrap_or(0);
         for e in &explained {
