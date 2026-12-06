@@ -8,7 +8,7 @@ The method follows the one sofka published in docs/benchmark-k9s.md
 
 Terminal and environment
     Every launch gets its own pty, 180 columns x 50 rows, TERM=xterm-256color,
-    and a scrubbed environment: only PATH, HOME, KUBECONFIG and TERM survive;
+    and a scrubbed environment: only PATH, HOME, KUBECONFIG, TERM and the locale (LANG, LC_ALL, LC_CTYPE) survive;
     every K9S_*, SOFKA_* and K9SRS_* variable is dropped; K9SRS_NO_UPDATE_CHECK=1
     is set; XDG_CONFIG_HOME, XDG_DATA_HOME, XDG_STATE_HOME and XDG_CACHE_HOME
     point at fresh, empty temp dirs, deleted after the launch.
@@ -95,7 +95,7 @@ STATUS_RE = re.compile(r"\b(Running|Pending|Succeeded|Completed)\b")
 NUM = r"(\d[\d,]*)"
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
-KEEP_ENV = ("PATH", "HOME", "KUBECONFIG", "TERM")
+KEEP_ENV = ("PATH", "HOME", "KUBECONFIG", "TERM", "LANG", "LC_ALL", "LC_CTYPE")
 DROP_PREFIXES = ("K9S_", "SOFKA_", "K9SRS_")
 ENV_RULES = {
     "keep": list(KEEP_ENV),
