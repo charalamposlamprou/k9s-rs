@@ -470,10 +470,10 @@ struct Executor {
 /// Saves the remembered namespaces off the loop, newest last.
 struct Saver {
     memory: Memory,
-    /// Bumped per save; the number of the newest state on disk is shared
-    /// with the writers, so a slow older write can't land over it.
+    /// Bumped per save; the number of each context's newest entry on disk
+    /// is shared with the writers, so a slow older write can't land over it.
     seq: u64,
-    written: Arc<Mutex<u64>>,
+    written: Arc<Mutex<HashMap<String, u64>>>,
     last: Option<JoinHandle<()>>,
 }
 
@@ -486,23 +486,23 @@ impl Saver {
         self.memory.state.contexts.get(context).cloned().unwrap_or_default()
     }
 
-    /// Records the context's namespaces and writes the state. A failure is
-    /// only logged: the app works without it.
+    /// Records the context's namespaces and writes its entry into the state
+    /// file, keeping other contexts' (another k9s-rs may share the file).
+    /// A failure is only logged: the app works without it.
     fn save(&mut self, context: String, remembered: Remembered) {
-        self.memory.state.contexts.insert(context, remembered);
+        self.memory.state.contexts.insert(context.clone(), remembered.clone());
         self.seq += 1;
         let (seq, written) = (self.seq, self.written.clone());
         let Some(path) = self.memory.path.clone() else { return };
-        let state = self.memory.state.clone();
         self.last = Some(tokio::task::spawn_blocking(move || {
             let mut newest = written.lock().expect("not poisoned");
-            if *newest > seq {
+            if newest.get(&context).is_some_and(|&n| n > seq) {
                 return;
             }
-            if let Err(e) = save_state(&path, &state) {
+            if let Err(e) = save_state(&path, &context, &remembered) {
                 tracing::warn!("saving namespaces: {e}");
             }
-            *newest = seq;
+            newest.insert(context, seq);
         }));
     }
 
@@ -2353,6 +2353,22 @@ mod tests {
             Remembered { favorites: vec!["shop".into(), "infra".into()], namespace: Some("infra".into()) }
         );
         assert_eq!(exec.saver.remembered("prod").namespace.as_deref(), Some("payments"));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn another_copys_context_survives_our_save() {
+        let path = temp_state("shared");
+        // We loaded an empty file; another k9s-rs then saved its context.
+        let (mut exec, _rx) = executor(Arc::new(FakeCluster::new()));
+        exec.saver = Saver::new(Memory { path: Some(path.clone()), state: State::default() });
+        let theirs = Remembered { favorites: vec!["payments".into()], namespace: Some("payments".into()) };
+        save_state(&path, "prod", &theirs).unwrap();
+        exec.run(save("kind-dev", &["shop"], "shop"));
+        exec.saver.flush().await;
+        let state = crate::state::load_state(&path);
+        assert_eq!(state.contexts["prod"], theirs);
+        assert_eq!(state.contexts["kind-dev"].namespace.as_deref(), Some("shop"));
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 

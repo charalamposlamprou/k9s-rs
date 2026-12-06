@@ -10,14 +10,19 @@ use crossterm::terminal;
 /// so its reply means no OSC 11 answer is coming and we needn't wait.
 const QUERY: &[u8] = b"\x1b]11;?\x07\x1b[c";
 
-/// The longest we wait for the DA1 reply: only a terminal that answers
-/// nothing at all waits this long.
+/// The longest we wait for the DA1 reply, once the terminal has started
+/// answering.
 const CAP: Duration = Duration::from_secs(1);
+
+/// How long a terminal that sends nothing at all is given: then we stop,
+/// so a silent one doesn't hold the start for [`CAP`].
+const SILENT: Duration = Duration::from_millis(250);
 
 /// Whether the terminal's background is dark; `None` when it can't be asked
 /// or doesn't answer OSC 11 before its DA1 reply. The replies are read up
-/// to the DA1 one (at most [`CAP`]) in raw mode, so a slow one (over SSH)
-/// is still used, and neither echoed nor left for the key reader.
+/// to the DA1 one in raw mode, so they're neither echoed nor left for the
+/// key reader: up to [`CAP`] once anything has arrived, so a slow reply
+/// (over SSH) is still used, but only [`SILENT`] if nothing has.
 pub fn detect() -> Option<bool> {
     // The Linux console doesn't parse OSC and may print part of the query.
     if std::env::var("TERM").is_ok_and(|t| t == "dumb" || t == "linux") {
@@ -47,7 +52,7 @@ fn ask() -> Option<bool> {
     let mut reply = Reply::default();
     // Keys typed meanwhile are read and dropped with the replies: they
     // can't be told apart, and startup is short.
-    while let Some(chunk) = read_some(start + CAP) {
+    while let Some(chunk) = read_some(start + reply.deadline()) {
         if reply.feed(&chunk) {
             break;
         }
@@ -77,6 +82,12 @@ struct Reply {
 }
 
 impl Reply {
+    /// How long after the query to stop waiting: [`SILENT`] while nothing
+    /// has arrived, then [`CAP`].
+    fn deadline(&self) -> Duration {
+        if self.buf.is_empty() { SILENT } else { CAP }
+    }
+
     /// Adds a chunk; true once the DA1 reply is in, when reading stops.
     fn feed(&mut self, chunk: &[u8]) -> bool {
         self.buf.extend_from_slice(chunk);
@@ -247,6 +258,56 @@ mod tests {
     #[test]
     fn no_da1_keeps_waiting() {
         assert_eq!(feed(&[b"\x1b]11;rgb:0/0/0\x07", b"j"]), (Some(true), false, 2));
+    }
+
+    /// Replays replies arriving at the given times since the query: what
+    /// was decided, and when reading stopped. Same rule as [`ask`]: wait
+    /// until [`Reply::deadline`], and stop at once on DA1.
+    fn replay(events: &[(u64, &[u8])]) -> (Option<bool>, Duration) {
+        let mut reply = Reply::default();
+        for &(ms, chunk) in events {
+            let at = Duration::from_millis(ms);
+            if at > reply.deadline() {
+                break;
+            }
+            if reply.feed(chunk) {
+                return (reply.dark, at);
+            }
+        }
+        (reply.dark, reply.deadline())
+    }
+
+    #[test]
+    fn a_silent_terminal_stops_early_as_dark() {
+        let (dark, stopped) = replay(&[]);
+        assert_eq!(stopped, SILENT);
+        assert_eq!(stopped, Duration::from_millis(250));
+        // No answer: the caller's default, dark.
+        assert_eq!(dark, None);
+        assert!(dark.unwrap_or(true));
+        // Something that arrives after giving up is not waited for.
+        assert_eq!(replay(&[(400, b"\x1b]11;rgb:ffff/ffff/ffff\x07")]), (None, SILENT));
+    }
+
+    #[test]
+    fn a_first_byte_in_time_waits_for_da1() {
+        // A key, or the start of a reply, at 200 ms: keep reading up to the
+        // cap rather than stopping at 250 ms.
+        assert_eq!(replay(&[(200, b"\x1b")]), (None, CAP));
+        let (dark, stopped) = replay(&[(200, b"\x1b]11;rgb:0/0/"), (700, b"0\x07"), (900, b"\x1b[?62;22c")]);
+        assert_eq!((dark, stopped), (Some(true), Duration::from_millis(900)));
+    }
+
+    #[test]
+    fn an_osc11_reply_at_300ms_is_used() {
+        // Slow (over SSH), but the terminal has started answering before
+        // SILENT: the OSC 11 reply completes at 300 ms, then DA1.
+        let events: &[(u64, &[u8])] = &[(240, b"\x1b]11;"), (300, b"rgb:ffff/ffff/ffff\x07"), (320, b"\x1b[?62;22c")];
+        assert_eq!(replay(events), (Some(false), Duration::from_millis(320)));
+        // The rule's limit: a terminal whose very first byte comes after
+        // SILENT can't be told from a silent one.
+        let late: &[(u64, &[u8])] = &[(300, b"\x1b]11;rgb:ffff/ffff/ffff\x07\x1b[?62;22c")];
+        assert_eq!(replay(late), (None, SILENT));
     }
 
     #[test]

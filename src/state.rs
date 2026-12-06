@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -54,13 +55,43 @@ pub fn load_state(path: &Path) -> State {
     })
 }
 
-/// Writes `state` to `path` atomically: a temp file in the same directory,
-/// then a rename, so a crash never leaves half a file.
-pub fn save_state(path: &Path, state: &State) -> Result<(), String> {
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    let text = toml::to_string(state).map_err(|e| e.to_string())?;
+/// A lock this old was left by a copy that crashed: it's taken over.
+const STALE_LOCK: Duration = Duration::from_secs(5);
+
+/// How long a save waits for another copy's (fresh) lock before skipping.
+const LOCK_WAIT: Duration = Duration::from_secs(1);
+
+/// `<path>.lock`: held by the copy of k9s-rs that is saving.
+fn lock_path(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".lock");
+    PathBuf::from(name)
+}
+
+/// Sets `context`'s entry in the state file at `path`, keeping the others:
+/// another k9s-rs may have saved its own context since we loaded. Under a
+/// lock file, re-reads the file, replaces that one entry, and writes it
+/// atomically (a temp file in the same directory, then a rename), so a
+/// crash never leaves half a file. Blocks for up to about a second if
+/// another copy is saving, so it's run off the UI thread; if that copy
+/// still holds the lock, this save is skipped with an error (the next
+/// change saves again).
+pub fn save_state(path: &Path, context: &str, entry: &Remembered) -> Result<(), String> {
+    save_locked(path, context, entry, STALE_LOCK, LOCK_WAIT)
+}
+
+fn save_locked(path: &Path, context: &str, entry: &Remembered, stale: Duration, wait: Duration) -> Result<(), String> {
     let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
     std::fs::create_dir_all(dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
+    let _lock = Lock::take(&lock_path(path), stale, wait)?;
+    let mut state = load_state(path);
+    state.contexts.insert(context.to_owned(), entry.clone());
+    write_atomic(path, dir, &state)
+}
+
+fn write_atomic(path: &Path, dir: &Path, state: &State) -> Result<(), String> {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let text = toml::to_string(state).map_err(|e| e.to_string())?;
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "state.toml".into());
     let tmp = dir.join(format!(".{name}.{}.{}.tmp", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
     let write = || -> std::io::Result<()> {
@@ -73,6 +104,42 @@ pub fn save_state(path: &Path, state: &State) -> Result<(), String> {
         let _ = std::fs::remove_file(&tmp);
         format!("writing {}: {e}", path.display())
     })
+}
+
+/// The lock file, ours while this lives; removed on drop.
+struct Lock(PathBuf);
+
+impl Lock {
+    /// Creates `path` exclusively. One older than `stale` is removed and
+    /// retried; a fresh one is waited on for up to `wait`.
+    fn take(path: &Path, stale: Duration, wait: Duration) -> Result<Lock, String> {
+        let start = Instant::now();
+        loop {
+            match std::fs::OpenOptions::new().write(true).create_new(true).open(path) {
+                Ok(_) => return Ok(Lock(path.to_owned())),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(format!("locking {}: {e}", path.display())),
+            }
+            let age = std::fs::metadata(path).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
+            if age.is_some_and(|a| a > stale) {
+                tracing::warn!(path = %path.display(), "taking over a stale state lock");
+                // Another copy may have taken it over first: then it's
+                // gone, or fresh, and the next round sees which.
+                let _ = std::fs::remove_file(path);
+                continue;
+            }
+            if start.elapsed() >= wait {
+                return Err(format!("{} is locked by another k9s-rs; not saved this time", path.display()));
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
 }
 
 #[cfg(test)]
@@ -95,16 +162,24 @@ mod tests {
         s
     }
 
+    fn save_all(path: &Path, state: &State) {
+        for (context, entry) in &state.contexts {
+            save_state(path, context, entry).unwrap();
+        }
+    }
+
     #[test]
     fn save_then_load_round_trips() {
         let d = dir("roundtrip");
         let path = d.join("nested").join("state.toml");
-        save_state(&path, &sample()).unwrap();
+        save_all(&path, &sample());
         assert_eq!(load_state(&path), sample());
-        // Saving again replaces it, and leaves no temp file behind.
+        // Saving again replaces that context's entry, and leaves no temp or
+        // lock file behind.
         let mut s = sample();
-        s.contexts.remove("prod");
-        save_state(&path, &s).unwrap();
+        let prod = Remembered { favorites: vec!["ledger".into()], namespace: Some("ledger".into()) };
+        s.contexts.insert("prod".into(), prod.clone());
+        save_state(&path, "prod", &prod).unwrap();
         assert_eq!(load_state(&path), s);
         let left: Vec<_> = std::fs::read_dir(path.parent().unwrap()).unwrap().map(|e| e.unwrap().file_name()).collect();
         assert_eq!(left, vec![std::ffi::OsString::from("state.toml")]);
@@ -131,8 +206,61 @@ mod tests {
         // A file where the directory should be.
         let blocker = d.join("file");
         std::fs::write(&blocker, "").unwrap();
-        let err = save_state(&blocker.join("state.toml"), &sample()).unwrap_err();
+        let err = save_state(&blocker.join("state.toml"), "prod", &Remembered::default()).unwrap_err();
         assert!(err.contains("file"), "{err}");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn two_copies_saving_different_contexts_keep_both() {
+        let d = dir("two-copies");
+        let path = d.join("state.toml");
+        // Both copies load the same (empty) file, then each saves its own
+        // context: the second save doesn't drop the first one's entry.
+        let (mut one, mut two) = (load_state(&path), load_state(&path));
+        let dev = Remembered { favorites: vec!["shop".into()], namespace: Some("shop".into()) };
+        let prod = Remembered { favorites: vec!["payments".into()], namespace: None };
+        one.contexts.insert("kind-dev".into(), dev.clone());
+        two.contexts.insert("prod".into(), prod.clone());
+        save_state(&path, "kind-dev", &one.contexts["kind-dev"]).unwrap();
+        save_state(&path, "prod", &two.contexts["prod"]).unwrap();
+        let both = load_state(&path);
+        assert_eq!(both.contexts.len(), 2);
+        assert_eq!(both.contexts["kind-dev"], dev);
+        assert_eq!(both.contexts["prod"], prod);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn a_stale_lock_is_taken_over() {
+        let d = dir("stale-lock");
+        std::fs::create_dir_all(&d).unwrap();
+        let path = d.join("state.toml");
+        let lock = lock_path(&path);
+        // Left by a copy that crashed a minute ago.
+        let f = std::fs::File::create(&lock).unwrap();
+        f.set_modified(std::time::SystemTime::now() - Duration::from_secs(60)).unwrap();
+        drop(f);
+        let entry = Remembered { favorites: vec!["shop".into()], namespace: None };
+        save_state(&path, "kind-dev", &entry).unwrap();
+        assert_eq!(load_state(&path).contexts["kind-dev"], entry);
+        assert!(!lock.exists(), "our lock is removed");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn a_fresh_lock_skips_the_save() {
+        let d = dir("fresh-lock");
+        std::fs::create_dir_all(&d).unwrap();
+        let path = d.join("state.toml");
+        let lock = lock_path(&path);
+        // Another copy is saving right now.
+        std::fs::File::create(&lock).unwrap();
+        let entry = Remembered { favorites: vec!["shop".into()], namespace: None };
+        let err = save_locked(&path, "kind-dev", &entry, STALE_LOCK, Duration::from_millis(100)).unwrap_err();
+        assert!(err.contains("locked"), "{err}");
+        assert!(lock.exists(), "the other copy's lock is left alone");
+        assert!(!path.exists(), "nothing written");
         let _ = std::fs::remove_dir_all(d);
     }
 
