@@ -4501,3 +4501,17 @@ fn logs_picker_lists_regular_then_sidecars_then_init_containers() {
     let effects = app.update(key(KeyCode::Enter));
     assert_eq!(logs_target(&effects), ("web-1".into(), Some("proxy".into()), false));
 }
+
+#[test]
+fn previous_logs_open_a_native_sidecar_that_restarted() {
+    let mut app = app();
+    let infos = vec![
+        container("setup", ContainerKind::Init, 0, None),
+        container("istio-proxy", ContainerKind::Sidecar, 2, Some("2026-12-06T07:00:00Z")),
+        container("app", ContainerKind::Regular, 0, None),
+    ];
+    set_rows(&mut app, vec![pod_with("web-1", infos, None)]);
+    let effects = type_str(&mut app, "p");
+    assert!(app.overlay.is_none());
+    assert_eq!(logs_target(&effects), ("web-1".into(), Some("istio-proxy".into()), true));
+}

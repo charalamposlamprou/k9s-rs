@@ -1993,10 +1993,12 @@ impl App {
 
     fn picked(&mut self, action: PickFor, index: usize, item: String) -> Vec<Effect> {
         match action {
-            PickFor::Logs { namespace, pod, previous, containers } => {
-                let container = containers.into_iter().nth(index).unwrap_or(item);
-                self.open_logs(LogTarget { namespace, pod, container: Some(container) }, previous)
-            }
+            // The item may be a label ("dex   3 restarts · …"): only the
+            // name behind it is a container.
+            PickFor::Logs { namespace, pod, previous, containers } => match containers.into_iter().nth(index) {
+                Some(container) => self.open_logs(LogTarget { namespace, pod, container: Some(container) }, previous),
+                None => Vec::new(),
+            },
             PickFor::Shell { namespace, pod } => {
                 vec![Effect::Shell(LogTarget { namespace, pod, container: Some(item) })]
             }

@@ -3,7 +3,7 @@
 
 use kube::core::DynamicObject;
 
-use super::pod_status::{LastTermination, container_status};
+use super::pod_status::LastTermination;
 
 /// The annotation `kubectl logs` and `kubectl exec` default to.
 pub const DEFAULT_CONTAINER: &str = "kubectl.kubernetes.io/default-container";
@@ -27,22 +27,25 @@ pub struct ContainerInfo {
 }
 
 /// A pod's containers, init containers (and sidecars) first, as the spec
-/// lists them.
+/// lists them. Ephemeral (debug) containers are left out: `l` and `p` are
+/// for the pod's own containers. Runs on every pod watch event, so it
+/// borrows the JSON and allocates only the summaries.
 pub fn summaries(obj: &DynamicObject) -> Box<[ContainerInfo]> {
     let pod = &obj.data;
-    let list = |field: &str| pod["spec"][field].as_array().cloned().unwrap_or_default();
-    let init = list("initContainers").into_iter().map(|c| {
+    let list = |field: &str| pod["spec"][field].as_array().map(Vec::as_slice).unwrap_or_default();
+    let statuses = |field: &str| pod["status"][field].as_array().map(Vec::as_slice).unwrap_or_default();
+    let init = list("initContainers").iter().map(|c| {
         let kind = if c["restartPolicy"] == "Always" { ContainerKind::Sidecar } else { ContainerKind::Init };
-        (c, kind)
+        (c, kind, statuses("initContainerStatuses"))
     });
-    let main = list("containers").into_iter().map(|c| (c, ContainerKind::Regular));
+    let main = list("containers").iter().map(|c| (c, ContainerKind::Regular, statuses("containerStatuses")));
     init.chain(main)
-        .filter_map(|(c, kind)| {
-            let name = c["name"].as_str()?.to_owned();
-            let status = container_status(pod, Some(&name));
+        .filter_map(|(c, kind, statuses)| {
+            let name = c["name"].as_str()?;
+            let status = statuses.iter().find(|s| s["name"].as_str() == Some(name));
             let restarts = status.and_then(|s| s["restartCount"].as_i64()).unwrap_or(0) as i32;
-            let last = LastTermination::from_pod(pod, Some(&name));
-            Some(ContainerInfo { name, kind, restarts, last })
+            let last = status.and_then(LastTermination::from_status);
+            Some(ContainerInfo { name: name.to_owned(), kind, restarts, last })
         })
         .collect()
 }
