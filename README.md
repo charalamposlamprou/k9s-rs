@@ -97,7 +97,7 @@ top, grouped as move/find │ look │ change │ help, with the k9s-rs version 
 the bottom right. Keys that change the cluster are in red, in their own group;
 in read-only mode it reads `read-only` instead. The first key of *look* and
 of *change* follows the selected row (`X explain` and `p prev logs` on a
-pod or container that has restarted, `X explain` also on any failing pod; `r drain` on a node, `t trigger` on a cronjob, `^l rollback` on
+pod or container that has restarted (`E events` and `X explain` otherwise); `r drain` on a node, `t trigger` on a cronjob, `^l rollback` on
 a deployment); nothing else moves. The grid fills the width: columns give way
 from the right of each group, the least used first, and the version before
 `/`, `esc` and `^z`. Under 60 columns, or when even each group's first column

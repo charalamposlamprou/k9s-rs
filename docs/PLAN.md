@@ -27,7 +27,7 @@ clean-room rewrite: no k9s code, config formats or visuals are copied.
 | 12 | Config and safety: config file, aliases, per-context read-only, guardrails, skins | done | #15 |
 | 13 | UI/UX pass: learn from k9s and sofka, then make it better | done | #19 |
 | 14 | Header redesign: two zones, environment pill | done | #23 |
-| 15 | Polish: the remaining gaps, leftovers, benchmarks | in progress | |
+| 15 | Polish: the remaining gaps, leftovers, benchmarks | done | #28 |
 | 16 | Pod tools: attach, wide columns, PVC browser | not started | |
 | 17 | Xray: a workload's object tree | not started | |
 | 18 | Pulses: a cluster summary dashboard | not started | |
