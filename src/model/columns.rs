@@ -18,6 +18,7 @@ use k8s_openapi::jiff::Timestamp;
 use kube::core::DynamicObject;
 use serde::de::DeserializeOwned;
 
+use super::container_choice;
 use super::jsonpath::JsonPath;
 use super::pod_status;
 use super::registry::ResourceKind;
@@ -286,6 +287,12 @@ impl ColumnSet {
             Projector::Builtin(b) => (selector(*b, obj), container_names(*b, obj)),
             _ => (None, Box::default()),
         };
+        let (container_info, default_container) = match &self.projector {
+            Projector::Builtin(Builtin::Pod) => {
+                (container_choice::summaries(obj), container_choice::default_container(obj))
+            }
+            _ => (Box::default(), None),
+        };
         let owner = meta.owner_references.iter().flatten().find(|o| o.controller == Some(true)).map(|o| OwnerRef {
             api_version: o.api_version.clone(),
             kind: o.kind.clone(),
@@ -301,6 +308,8 @@ impl ColumnSet {
             labels,
             selector,
             containers,
+            container_info,
+            default_container,
             owner,
             pill: None,
             current: false,
@@ -359,6 +368,7 @@ fn container_names(b: Builtin, obj: &DynamicObject) -> Box<[String]> {
 
 fn container_rows(obj: &DynamicObject) -> Vec<Row> {
     let Some(pod) = typed::<Pod>(obj) else { return Vec::new() };
+    let infos = container_choice::summaries(obj);
     let uid = pod.metadata.uid.clone().unwrap_or_default();
     let ns = pod.metadata.namespace.clone().unwrap_or_default();
     let spec = pod.spec.unwrap_or_default();
@@ -407,6 +417,7 @@ fn container_rows(obj: &DynamicObject) -> Vec<Row> {
                 cells: cells.into(),
                 created: None,
                 health,
+                container_info: infos.iter().filter(|i| i.name == c.name).cloned().collect(),
                 ..Row::default()
             }
         })

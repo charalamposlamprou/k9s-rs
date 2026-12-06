@@ -70,10 +70,12 @@ pub struct Confirm {
 /// What a pick is for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PickFor {
+    /// `containers` are the names behind the items, which may say more.
     Logs {
         namespace: String,
         pod: String,
         previous: bool,
+        containers: Vec<String>,
     },
     Shell {
         namespace: String,

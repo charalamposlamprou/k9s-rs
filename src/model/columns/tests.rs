@@ -248,6 +248,10 @@ fn pods_list_their_containers_and_container_rows() {
     assert_eq!(view[1], ("main", vec!["main", "app:1", "true", "Running", "2", "1767225600"], Health::Ok));
     assert_eq!(view[2].2, Health::Error);
     assert_eq!(rows[1].key, "u/main");
+    let restarts: Vec<(&str, i32)> = r.container_info.iter().map(|c| (c.name.as_str(), c.restarts)).collect();
+    assert_eq!(restarts, [("setup", 0), ("main", 2), ("sidecar", 0)]);
+    assert_eq!(rows[1].container_info.len(), 1);
+    assert_eq!(rows[1].container_info[0].restarts, 2);
 }
 
 #[test]

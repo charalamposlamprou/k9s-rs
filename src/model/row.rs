@@ -32,6 +32,11 @@ pub struct Row {
     pub selector: Option<String>,
     /// For pods: the container names, init containers first.
     pub containers: Box<[String]>,
+    /// For pods: each container's kind, restarts and last end, in the
+    /// order of `containers`; for a container row, that container alone.
+    pub container_info: Box<[crate::model::container_choice::ContainerInfo]>,
+    /// For pods: the `kubectl.kubernetes.io/default-container` annotation.
+    pub default_container: Option<String>,
     /// The controller that owns the object, if any.
     pub owner: Option<OwnerRef>,
     /// For a context in the `:ctx` picker: its TAG, alias and colour.
