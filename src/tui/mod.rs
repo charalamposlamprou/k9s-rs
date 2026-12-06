@@ -475,6 +475,9 @@ struct Executor {
     first_live_action: u64,
 }
 
+/// The most quitting waits for the last saves in all.
+const FLUSH_BOUND: Duration = Duration::from_secs(2);
+
 /// Saves the remembered namespaces off the loop, newest last.
 struct Saver {
     memory: Memory,
@@ -484,14 +487,24 @@ struct Saver {
     written: Arc<Mutex<HashMap<String, u64>>>,
     /// The writes not yet awaited: each holds only its own context, so a
     /// flush waits for all of them, not just the newest.
-    pending: Vec<JoinHandle<()>>,
-    /// How long a write waits on another copy's lock file.
+    pending: Vec<(String, JoinHandle<()>)>,
+    /// How long a write waits on another copy's lock file, counted from
+    /// when it was queued (so queued writes share the wait, not stack it).
     lock: LockTimes,
+    /// The most a flush waits in all.
+    flush_bound: Duration,
 }
 
 impl Saver {
     fn new(memory: Memory) -> Self {
-        Self { memory, seq: 0, written: Arc::default(), pending: Vec::new(), lock: LockTimes::default() }
+        Self {
+            memory,
+            seq: 0,
+            written: Arc::default(),
+            pending: Vec::new(),
+            lock: LockTimes::default(),
+            flush_bound: FLUSH_BOUND,
+        }
     }
 
     fn remembered(&self, context: &str) -> Remembered {
@@ -507,23 +520,41 @@ impl Saver {
         let (seq, written) = (self.seq, self.written.clone());
         let Some(path) = self.memory.path.clone() else { return };
         let lock = self.lock;
-        self.pending.retain(|h| !h.is_finished());
-        self.pending.push(tokio::task::spawn_blocking(move || {
-            let mut newest = written.lock().expect("not poisoned");
-            if newest.get(&context).is_some_and(|&n| n > seq) {
-                return;
-            }
-            if let Err(e) = save_state_with(&path, &context, &remembered, lock) {
-                tracing::warn!("saving namespaces: {e}");
-            }
-            newest.insert(context, seq);
-        }));
+        let give_up = std::time::Instant::now() + lock.wait;
+        self.pending.retain(|(_, h)| !h.is_finished());
+        let name = context.clone();
+        self.pending.push((
+            name,
+            tokio::task::spawn_blocking(move || {
+                let mut newest = written.lock().expect("not poisoned");
+                // What is left of the wait, after any queueing on the mutex.
+                let lock = LockTimes { wait: give_up.saturating_duration_since(std::time::Instant::now()), ..lock };
+                if newest.get(&context).is_some_and(|&n| n > seq) {
+                    return;
+                }
+                if let Err(e) = save_state_with(&path, &context, &remembered, lock) {
+                    tracing::warn!("saving namespaces: {e}");
+                }
+                newest.insert(context, seq);
+            }),
+        ));
     }
 
-    /// Waits for every write.
+    /// Waits for every write, for at most the bound in all; the contexts
+    /// still unsaved then are logged.
     async fn flush(&mut self) {
-        for h in std::mem::take(&mut self.pending) {
-            let _ = h.await;
+        let mut pending = std::mem::take(&mut self.pending);
+        let all = async {
+            for (_, h) in pending.iter_mut() {
+                let _ = h.await;
+            }
+        };
+        if tokio::time::timeout(self.flush_bound, all).await.is_err() {
+            let mut unsaved: Vec<&str> =
+                pending.iter().filter(|(_, h)| !h.is_finished()).map(|(c, _)| c.as_str()).collect();
+            unsaved.sort_unstable();
+            unsaved.dedup();
+            tracing::warn!("quitting before saving the namespaces of: {}", unsaved.join(", "));
         }
     }
 }
@@ -2377,6 +2408,42 @@ mod tests {
             Remembered { favorites: vec!["shop".into(), "infra".into()], namespace: Some("infra".into()) }
         );
         assert_eq!(exec.saver.remembered("prod").namespace.as_deref(), Some("payments"));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn quitting_does_not_wait_out_a_held_lock_for_every_queued_save() {
+        let path = temp_state("held-lock");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        // Another copy is saving, and keeps at it.
+        std::fs::File::create(crate::state::lock_path(&path)).unwrap();
+        let (mut exec, _rx) = executor(Arc::new(FakeCluster::new()));
+        exec.saver = test_saver(Some(path.clone()), State::default());
+        exec.saver.lock = LockTimes { wait: Duration::from_millis(300), ..LockTimes::default() };
+        for n in 0..6 {
+            exec.run(save(&format!("ctx{n}"), &["shop"], "shop"));
+        }
+        let start = std::time::Instant::now();
+        exec.saver.flush().await;
+        // Six saves share one wait; stacked, they would take 1.8 s.
+        assert!(start.elapsed() < Duration::from_millis(1000), "{:?}", start.elapsed());
+        assert!(!path.exists());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn flush_gives_up_after_its_bound_and_names_what_is_unsaved() {
+        let path = temp_state("flush-bound");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::File::create(crate::state::lock_path(&path)).unwrap();
+        let (mut exec, _rx) = executor(Arc::new(FakeCluster::new()));
+        exec.saver = test_saver(Some(path.clone()), State::default());
+        exec.saver.lock = LockTimes { wait: Duration::from_millis(1500), ..LockTimes::default() };
+        exec.saver.flush_bound = Duration::from_millis(100);
+        exec.run(save("kind-dev", &["shop"], "shop"));
+        let start = std::time::Instant::now();
+        exec.saver.flush().await;
+        assert!(start.elapsed() < Duration::from_millis(1000), "{:?}", start.elapsed());
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 

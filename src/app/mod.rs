@@ -651,9 +651,6 @@ impl App {
         })
     }
 
-    /// Launches without a cluster, on the contexts table; picking one
-    /// connects ([`Effect::SwitchContext`]). `reason` says why we're asking.
-    /// The config comes first: the pills are built from it.
     /// Puts the cursor of the contexts table on `name`, when it is listed.
     /// Nothing is marked as connected.
     pub fn select_context(&mut self, name: &str) {
@@ -667,6 +664,9 @@ impl App {
         }
     }
 
+    /// Launches without a cluster, on the contexts table; picking one
+    /// connects ([`Effect::SwitchContext`]). `reason` says why we're asking.
+    /// The config comes first: the pills are built from it.
     pub fn picker(contexts: Vec<ClusterInfo>, readonly: bool, reason: Option<String>, config: Config) -> Self {
         let mut app = Self::new(crate::cluster::disconnected::placeholder_info(), "default".into(), readonly);
         app.config = config;

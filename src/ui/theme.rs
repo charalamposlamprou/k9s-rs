@@ -379,6 +379,8 @@ mod tests {
         let pills = [
             ("prod", p.badges[BadgeColor::Red as usize]),
             ("staging", p.badges[BadgeColor::Amber as usize]),
+            ("green", p.badges[BadgeColor::Green as usize]),
+            ("blue", p.badges[BadgeColor::Blue as usize]),
             ("dev", (p.env_dev, p.on_env)),
             ("neutral", (p.env_neutral, p.on_env_neutral)),
         ];

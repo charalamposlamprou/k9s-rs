@@ -64,8 +64,9 @@ k9s-rs completion zsh > ~/.zfunc/_k9s-rs
 (it waits for discovery to find those).
 
 With no usable current context (none set, or it isn't in the kubeconfig), or
-with `k9s-rs ctx`, k9s-rs starts on the contexts table (the cursor on the kubeconfig's current context, with no `●`, as nothing is connected) and says why; `enter`
-connects. `ctx --context NAME` says so when `NAME` doesn't exist, and a
+with `k9s-rs ctx`, k9s-rs starts on the contexts table (the cursor on the
+kubeconfig's current context, with no `●`, as nothing is connected) and says
+why; `enter` connects. `ctx --context NAME` says so when `NAME` doesn't exist, and a
 context that can't be used (an empty entry, say) is reported with its error.
 If connecting to one fails, the picker stays up so you can try another. Until
 one is picked, resource commands are refused.
@@ -210,8 +211,8 @@ file, not the cluster. A symlinked config is written through to the file it
 points at, which is created if it doesn't exist yet. If a valid edit can't
 be saved (say the file is read-only), the config is left as it was and your
 edit is kept in `config.toml.k9srs-failed` beside it; the error names the
-file, and `:config` shows `kept edit: <path>` while it exists. A later successful save
-removes it. Before a context is picked, `:config` shows only the top-level
+file, and `:config` shows `kept edit: <path>` while it exists. A later
+successful save removes it. Before a context is picked, `:config` shows only the top-level
 settings.
 
 ```toml
@@ -238,8 +239,8 @@ A context's `alias` is the short name shown for it; without one, an EKS ARN,
 a GKE name or a `kind-` context is shortened to its cluster name. `badge = ""`
 turns the badge off, and with it the guess of the environment (`PROD` and
 `STAGING` from whole words in the name, such as `prod`, `production`, `prd`,
-`stg`, `staging`, `preprod`, `uat` or `qa`, with or without trailing digits like `prod01`). An empty
-`badge` also stops a later matching section from setting one. The pill's
+`stg`, `staging`, `preprod`, `uat` or `qa`, with or without trailing digits
+like `prod01`). An empty `badge` also stops a later matching section from setting one. The pill's
 colour is the environment's: prod red, staging amber, dev green (`dev`, `local`
 or `minikube` in the name, or a `kind-`, `k3d-` or `docker-desktop` context,
 with no TAG), anything else neutral grey. A guessed `PROD` and a configured

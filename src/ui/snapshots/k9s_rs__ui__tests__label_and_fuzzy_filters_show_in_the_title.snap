@@ -10,5 +10,5 @@ expression: screen
 "│                                                                                                  │"
 "╰──────────────────────────────────────────────────────────────────────────────────────────────────╯"
 " pods(shop)                                         <0> all  <1> shop  <2> default  <3> kube-system "
-" <enter> open  </> filter          <^z> faults │ <E> events    │ <e> edit    │ <?> all keys         "
-" <:> command   <esc> clear filter  <J> owner   │ <X> explain   │ <^d> delete │ <q> quit             "
+" <enter> open  </> filter          <^z> faults │ <X> explain   │ <e> edit    │ <?> all keys         "
+" <:> command   <esc> clear filter  <J> owner   │ <p> prev logs │ <^d> delete │ <q> quit             "

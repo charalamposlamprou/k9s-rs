@@ -18,7 +18,6 @@ use crate::app::overlay::Overlay;
 use crate::app::prompt::PromptKind;
 use crate::app::{App, Flash, FlashLevel, ProgressLine, ServerVersion, TableMode, TextKind, View};
 use crate::feed::WatchHealth;
-use crate::model::row::Health;
 
 /// Top to bottom: header, prompt, the view, the breadcrumb, progress
 /// (only while an action runs), a flash (only while one shows), the key
@@ -676,14 +675,15 @@ impl KeyGrid {
 }
 
 /// The look group's first column, which follows the row under the cursor:
-/// on a failing pod (or container) `X explain` over `p prev logs`, else
-/// `E events` over `X explain`. Also the cells it takes either way.
-fn look_slot(pods: bool, failing: bool) -> (Col, usize) {
+/// on a pod (or container) that has restarted `X explain` over `p prev
+/// logs` (previous logs only exist after a restart), else `E events` over
+/// `X explain`. Also the cells it takes either way.
+fn look_slot(pods: bool, restarted: bool) -> (Col, usize) {
     let ok = [hint("E", "events", LOW), hint("X", "explain", MEDIUM)];
     let bad = [hint("X", "explain", MEDIUM), hint("p", "prev logs", MEDIUM)];
     let variants = if pods { &[&ok, &bad][..] } else { &[&ok][..] };
     let width = variants.iter().flat_map(|v| v.iter()).map(Hint::cell_width).max().unwrap_or(0);
-    (col(ALWAYS, if pods && failing { bad } else { ok }), width)
+    (col(ALWAYS, if pods && restarted { bad } else { ok }), width)
 }
 
 /// A resource table's change group: the kind's first keys (the column
@@ -784,14 +784,19 @@ fn key_grid(app: &App) -> KeyGrid {
                 None => rest.insert(0, command),
             }
             mv.extend(pairs(rest));
-            let failing = t.model.selected().is_some_and(|r| matches!(r.health, Health::Warn | Health::Error));
+            let restarted = t
+                .model
+                .column("RESTARTS")
+                .and_then(|c| t.model.selected()?.cells.get(c))
+                .and_then(|s| s.split_whitespace().next()?.parse::<u32>().ok())
+                .is_some_and(|n| n > 0);
             match &t.mode {
                 _ if refused => {}
                 TableMode::Contexts => {}
                 // Nothing in the cluster changes: read-only keeps it.
                 TableMode::Forwards => change.push(col(ALWAYS, [h("^d", "stop")])),
                 TableMode::Containers { .. } => {
-                    let (slot, width) = look_slot(true, failing);
+                    let (slot, width) = look_slot(true, restarted);
                     g.slot = width;
                     look.extend([slot, col(HIGH, [hint("y", "yaml", HIGH), hint("c", "copy", LOW)])]);
                     if !app.readonly {
@@ -800,7 +805,7 @@ fn key_grid(app: &App) -> KeyGrid {
                 }
                 TableMode::Resource => {
                     let kk = help::KindKeys::of(&t.kind);
-                    let (slot, width) = look_slot(kk.pods, failing);
+                    let (slot, width) = look_slot(kk.pods, restarted);
                     g.slot = width;
                     look.push(slot);
                     look.push(col(HIGH, [hint("y", "yaml", HIGH), hint("d", "desc", HIGH)]));

@@ -359,6 +359,9 @@ pub mod tests {
         c.write_all(b"ping").await.unwrap();
         c.shutdown().await.unwrap();
         until(&reports, |i| i.connections == 1).await;
+        // Let the connection task arm its timeout before time moves on, or
+        // the "still open" check below could pass without meaning anything.
+        tokio::time::sleep(Duration::from_millis(10)).await;
         tokio::time::sleep(HALF_CLOSE_TIMEOUT - Duration::from_secs(1)).await;
         assert_eq!(reports.lock().unwrap().last().unwrap().connections, 1, "still open before the timeout");
         let mut rest = Vec::new();

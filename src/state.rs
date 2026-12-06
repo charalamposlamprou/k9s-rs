@@ -78,7 +78,7 @@ fn with_suffix(path: &Path, ext: &str) -> PathBuf {
 }
 
 /// `<path>.lock`: held by the copy of k9s-rs that is saving.
-fn lock_path(path: &Path) -> PathBuf {
+pub(crate) fn lock_path(path: &Path) -> PathBuf {
     with_suffix(path, ".lock")
 }
 
@@ -95,8 +95,8 @@ fn backup_path(path: &Path) -> PathBuf {
 /// another copy is saving, so it's run off the UI thread; if that copy
 /// still holds the lock, this save is skipped with an error (the next
 /// change saves again). A file that doesn't parse is copied to
-/// `<path>.bak` before it's replaced; one that can't be read is left alone
-/// (an error).
+/// `<path>.bak` before it's replaced (a backup that fails is only logged);
+/// one that can't be read at all is left alone (an error).
 pub fn save_state(path: &Path, context: &str, entry: &Remembered) -> Result<(), String> {
     save_state_with(path, context, entry, LockTimes::default())
 }
@@ -111,20 +111,32 @@ pub fn save_state_with(path: &Path, context: &str, entry: &Remembered, lock: Loc
     write_atomic(path, dir, &state)
 }
 
-/// The state on disk, to merge into. A broken file is backed up first.
+/// The state on disk, to merge into. A file that isn't UTF-8 or doesn't
+/// parse is copied to `<path>.bak` and replaced; a backup that can't be
+/// written is only logged, so it never blocks saving.
 fn current(path: &Path) -> Result<State, String> {
-    let text = match std::fs::read_to_string(path) {
-        Ok(t) => t,
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(State::default()),
         Err(e) => return Err(format!("reading {}: {e}", path.display())),
     };
-    match toml::from_str(&text) {
+    let parsed = String::from_utf8(bytes)
+        .map_err(|e| e.to_string())
+        .and_then(|text| toml::from_str::<State>(&text).map_err(|e| e.to_string()));
+    match parsed {
         Ok(state) => Ok(state),
-        Err(e) => {
+        Err(why) => {
             let bak = backup_path(path);
-            std::fs::copy(path, &bak)
-                .map_err(|e| format!("backing up {} to {}: {e}", path.display(), bak.display()))?;
-            tracing::warn!(path = %path.display(), backup = %bak.display(), "replacing a broken state file: {e}");
+            match std::fs::copy(path, &bak) {
+                Ok(_) => {
+                    tracing::warn!(path = %path.display(), backup = %bak.display(), "replacing a broken state file: {why}")
+                }
+                Err(e) => tracing::warn!(
+                    path = %path.display(),
+                    "replacing a broken state file ({why}) without a backup: copying to {}: {e}",
+                    bak.display()
+                ),
+            }
             Ok(State::default())
         }
     }
@@ -317,6 +329,32 @@ mod tests {
         assert_eq!(load_state(&path).contexts["kind-dev"], entry);
         assert_eq!(std::fs::read_to_string(backup_path(&path)).unwrap(), "contexts = 3\n[[[");
         assert_eq!(backup_path(&path), d.join("state.toml.bak"));
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn a_file_that_is_not_utf8_is_backed_up_and_replaced() {
+        let d = dir("not-utf8");
+        std::fs::create_dir_all(&d).unwrap();
+        let path = d.join("state.toml");
+        std::fs::write(&path, [0xff, 0xfe, 0x00, 0x80]).unwrap();
+        let entry = Remembered { favorites: vec!["shop".into()], namespace: None };
+        save_state(&path, "kind-dev", &entry).unwrap();
+        assert_eq!(load_state(&path).contexts["kind-dev"], entry);
+        assert_eq!(std::fs::read(backup_path(&path)).unwrap(), [0xff, 0xfe, 0x00, 0x80]);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn a_backup_that_cannot_be_written_does_not_block_saving() {
+        let d = dir("bak-blocked");
+        std::fs::create_dir_all(backup_path(&d.join("state.toml"))).unwrap();
+        let path = d.join("state.toml");
+        std::fs::write(&path, "contexts = 3\n[[[").unwrap();
+        let entry = Remembered { favorites: vec!["shop".into()], namespace: None };
+        save_state(&path, "kind-dev", &entry).unwrap();
+        assert_eq!(load_state(&path).contexts["kind-dev"], entry);
+        assert!(backup_path(&path).is_dir());
         let _ = std::fs::remove_dir_all(d);
     }
 

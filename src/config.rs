@@ -1115,6 +1115,19 @@ badge_color = "blue"
     }
 
     #[test]
+    fn a_failed_save_leaves_the_kept_edit_in_place() {
+        let dir = scratch("failed-keeps");
+        // A directory where the file should be: the save fails.
+        let path = dir.join("config.toml");
+        std::fs::create_dir_all(path.join("inside")).unwrap();
+        let kept = failed_edit_path(&path);
+        std::fs::write(&kept, "my edit").unwrap();
+        assert!(save(&path, "skin = \"dark\"\n").is_err());
+        assert_eq!(std::fs::read_to_string(&kept).unwrap(), "my edit");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn save_creates_the_directory_and_leaves_no_temp_file() {
         let dir = scratch("save-new");
         let path = dir.join("k9s-rs").join("config.toml");
