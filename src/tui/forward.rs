@@ -348,10 +348,14 @@ pub mod tests {
         let c = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
         until(&reports, |i| i.connections == 1).await;
         drop(c);
-        // Let the connection task see the EOF and arm its timeout first.
-        tokio::time::sleep(Duration::from_millis(10)).await;
-        tokio::time::sleep(HALF_CLOSE_TIMEOUT + Duration::from_secs(1)).await;
-        until(&reports, |i| i.connections == 0).await;
+        // The EOF arrives on a real socket while time is paused, so the
+        // connection may arm its idle timeout at any virtual moment: step
+        // time forward until it closes, up to twice the timeout.
+        let deadline = tokio::time::Instant::now() + 2 * HALF_CLOSE_TIMEOUT;
+        while reports.lock().unwrap().last().is_none_or(|i| i.connections != 0) {
+            assert!(tokio::time::Instant::now() < deadline, "never closed: {:?}", reports.lock().unwrap());
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
         let last = reports.lock().unwrap().last().cloned().unwrap();
         assert_eq!((last.id, last.local, last.remote), (7, port, 80));
     }
