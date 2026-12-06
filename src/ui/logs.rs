@@ -16,7 +16,10 @@ pub fn draw(buf: &mut Buffer, area: Rect, view: &mut LogView) {
     // What changes the lines shown comes first, so a narrow title keeps
     // it; the plain switches go last, and the name gives way to the state.
     let mut title: Vec<Span> = Vec::new();
-    if !view.follow {
+    // An ended stream has nothing more to follow: neither paused nor
+    // following says anything then.
+    let ended = view.ended.is_some();
+    if !view.follow && !ended {
         title.push(Span::styled("paused · G to follow ", theme::warn()));
         let new = view.new_lines();
         if new > 0 {
@@ -36,7 +39,10 @@ pub fn draw(buf: &mut Buffer, area: Rect, view: &mut LogView) {
     // Inside the corners, with a space either side of the name.
     let room = (area.width as usize).saturating_sub(2 + state + 2).max(12);
     title.insert(0, Span::styled(format!(" {} ", fit(&view.title(), room)), theme::title()));
-    title.extend([flag(view.follow, "follow"), flag(view.timestamps, "timestamps"), flag(view.wrap, "wrap")]);
+    if !ended {
+        title.push(flag(view.follow, "follow"));
+    }
+    title.extend([flag(view.timestamps, "timestamps"), flag(view.wrap, "wrap")]);
     let block =
         Block::bordered().border_type(BorderType::Rounded).border_style(theme::border()).title(Line::from(title));
     let inner = block.inner(area);

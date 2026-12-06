@@ -34,7 +34,7 @@ backon = "1.7"
 # The once-a-day release check: the HTTP and TLS crates kube already
 # brings, with the same rustls (ring) and OS trust store, not reqwest.
 hyper = { version = "1", features = ["client", "http1"] }
-hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
+hyper-util = { version = "0.1", features = ["client-legacy", "client-proxy", "http1", "tokio"] }
 hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "ring", "tls12"] }
 http-body-util = "0.1"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }

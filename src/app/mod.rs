@@ -992,7 +992,7 @@ impl App {
             }
             AppEvent::LastTermination { view, info } => {
                 if let Some(View::Logs(l)) = self.views.iter_mut().find(|v| v.id() == view) {
-                    l.last_termination = Some(info);
+                    l.set_last_termination(info, self.now);
                     self.dirty = true;
                 }
             }
@@ -1001,8 +1001,10 @@ impl App {
                     let previous = l.previous && error.is_none();
                     l.ended = Some(error);
                     self.dirty = true;
-                    if previous && let Some(text) = l.jump_to_last_error() {
-                        self.flash_info(text);
+                    match if previous { l.jump_to_last_error() } else { None } {
+                        Some((text, true)) => self.flash_warn(text),
+                        Some((text, false)) => self.flash_info(text),
+                        None => {}
                     }
                 }
             }

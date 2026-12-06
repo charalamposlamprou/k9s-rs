@@ -4212,6 +4212,9 @@ fn config_view_says_where_a_failed_save_kept_the_edit() {
     assert!(!config_lines(&app).iter().any(|l| l.starts_with("kept edit:")));
 }
 
+/// 2026-12-06T12:00:00Z.
+const DEC_6: i64 = 1_796_558_400;
+
 fn dex_ended() -> LastTermination {
     LastTermination {
         exit_code: 20,
@@ -4233,6 +4236,7 @@ fn dex_lines() -> Vec<String> {
 #[test]
 fn previous_logs_title_says_how_the_container_ended() {
     let mut app = app();
+    app.now = DEC_6;
     let view = open_test_logs(&mut app, true);
     assert_eq!(top_logs(&app).title(), "logs default/web-1:app (previous)", "until the pod says");
     app.update(AppEvent::LastTermination { view, info: dex_ended() });
@@ -4242,6 +4246,7 @@ fn previous_logs_title_says_how_the_container_ended() {
 #[test]
 fn ended_previous_logs_jump_to_the_last_error_and_say_why() {
     let mut app = app();
+    app.now = DEC_6;
     let view = open_test_logs(&mut app, true);
     app.update(AppEvent::LogLines { view, lines: dex_lines() });
     app.update(AppEvent::LastTermination { view, info: dex_ended() });
@@ -4251,7 +4256,7 @@ fn ended_previous_logs_jump_to_the_last_error_and_say_why() {
     assert!(!l.follow);
     assert!(l.top <= 40 && 40 < l.top + l.height, "on screen: top {} height {}", l.top, l.height);
     let flash = app.flash.as_ref().unwrap();
-    assert_eq!(flash.level, FlashLevel::Info);
+    assert_eq!(flash.level, FlashLevel::Warn, "it failed");
     assert_eq!(flash.text, "ended: exited 20 Error · last error: level=fatal msg=\"server.secretkey is missing\"");
     type_str(&mut app, "j");
     assert_eq!(top_logs(&app).highlight, None, "the next key clears the highlight");
@@ -4260,6 +4265,7 @@ fn ended_previous_logs_jump_to_the_last_error_and_say_why() {
 #[test]
 fn the_last_error_is_trimmed_to_the_width() {
     let mut app = app();
+    app.now = DEC_6;
     let view = open_test_logs(&mut app, true);
     if let View::Logs(l) = app.views.last_mut().unwrap() {
         l.width = 60;
@@ -4273,8 +4279,37 @@ fn the_last_error_is_trimmed_to_the_width() {
 }
 
 #[test]
+fn a_clean_exit_is_only_info_and_another_day_shows_the_date() {
+    let mut app = app();
+    app.now = DEC_6 + 86_400;
+    let view = open_test_logs(&mut app, true);
+    app.update(AppEvent::LogLines { view, lines: dex_lines() });
+    let info = LastTermination { exit_code: 0, reason: Some("Completed".into()), ..dex_ended() };
+    app.update(AppEvent::LastTermination { view, info });
+    app.update(AppEvent::LogEnded { view, error: None });
+    assert_eq!(top_logs(&app).title(), "logs default/web-1:app (previous · exited 0 Completed 2026-12-06 07:18:23Z)");
+    let flash = app.flash.as_ref().unwrap();
+    assert_eq!(flash.level, FlashLevel::Info);
+    assert!(flash.text.starts_with("ended: exited 0 Completed · last error: "), "{}", flash.text);
+}
+
+#[test]
+fn a_signal_or_an_unknown_ending_warns() {
+    let mut app = app();
+    app.now = DEC_6;
+    let view = open_test_logs(&mut app, true);
+    app.update(AppEvent::LogLines { view, lines: vec!["level=info msg=bye".into()] });
+    let info = LastTermination { exit_code: 0, signal: Some(9), reason: None, ..dex_ended() };
+    app.update(AppEvent::LastTermination { view, info });
+    app.update(AppEvent::LogEnded { view, error: None });
+    let flash = app.flash.as_ref().unwrap();
+    assert_eq!((flash.text.as_str(), flash.level), ("ended: killed by signal 9", FlashLevel::Warn));
+}
+
+#[test]
 fn ended_previous_logs_without_an_error_stay_at_the_end() {
     let mut app = app();
+    app.now = DEC_6;
     let view = open_test_logs(&mut app, true);
     let lines = (0..60).map(|i| format!("level=info msg=step{i}")).collect();
     app.update(AppEvent::LogLines { view, lines });
@@ -4288,11 +4323,14 @@ fn ended_previous_logs_without_an_error_stay_at_the_end() {
 #[test]
 fn ended_previous_logs_with_an_unknown_ending_still_jump() {
     let mut app = app();
+    app.now = DEC_6;
     let view = open_test_logs(&mut app, true);
     app.update(AppEvent::LogLines { view, lines: dex_lines() });
     app.update(AppEvent::LogEnded { view, error: None });
     assert_eq!(top_logs(&app).highlight, Some(40));
-    assert_eq!(app.flash.as_ref().unwrap().text, "last error: level=fatal msg=\"server.secretkey is missing\"");
+    let flash = app.flash.as_ref().unwrap();
+    assert_eq!(flash.text, "last error: level=fatal msg=\"server.secretkey is missing\"");
+    assert_eq!(flash.level, FlashLevel::Warn, "not known to have ended well");
     assert_eq!(top_logs(&app).title(), "logs default/web-1:app (previous)");
 }
 

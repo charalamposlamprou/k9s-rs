@@ -244,7 +244,10 @@ alias = "payments-eu"          # a short name for a long context name
 
 Once a day at most, in the background, k9s-rs asks GitHub's API for the
 latest release (`api.github.com/repos/charalamposlamprou/k9s-rs/releases/latest`,
-with a 3 s timeout). When it is newer, the version at the bottom right reads
+with a 3 s timeout), through the proxy `HTTPS_PROXY` / `ALL_PROXY` name
+(`NO_PROXY` honoured) as the cluster connection does; with a proxy it can't
+tunnel through (not `http://`), it doesn't check rather than go around it.
+When it is newer, the version at the bottom right reads
 `v0.13.0 → v0.14.0`, the `?` help title names it, and `:config` says
 `newer release: v0.14.0 — brew upgrade k9s-rs`. The time of the last check
 and its answer are kept in `update.toml` beside `state.toml`, so the notice

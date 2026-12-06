@@ -231,8 +231,9 @@ pub struct LogView {
     /// lines since then are the new ones.
     pushed: u64,
     paused_at: Option<u64>,
-    /// How the container ended, for previous logs, when the pod says.
-    pub last_termination: Option<LastTermination>,
+    /// How the container ended, for previous logs, when the pod says;
+    /// and that as the title says it.
+    pub last_termination: Option<(LastTermination, String)>,
     /// A line (into `lines`) shown in the error colour: the last error,
     /// jumped to when previous logs end. Cleared by the next key.
     pub highlight: Option<usize>,
@@ -269,20 +270,29 @@ impl LogView {
         let container = t.container.as_deref().map(|c| format!(":{c}")).unwrap_or_default();
         let prev = match (&self.last_termination, self.previous) {
             (_, false) => String::new(),
-            (Some(t), true) => format!(" (previous · {})", t.summary()),
+            (Some((_, said)), true) => format!(" (previous · {said})"),
             (None, true) => " (previous)".to_owned(),
         };
         format!("logs {}/{}{container}{prev}", t.namespace, t.pod)
     }
 
+    /// How the container ended, as of `now` (Unix seconds: the date shows
+    /// unless that was today).
+    pub fn set_last_termination(&mut self, info: LastTermination, now: i64) {
+        let said = info.summary(now);
+        self.last_termination = Some((info, said));
+    }
+
     /// Once previous logs have all arrived: shows the last line at error
-    /// or worse, highlighted, and says how the container ended and why.
+    /// or worse, highlighted, and says how the container ended and why,
+    /// and whether that is a warning: anything but a known clean exit.
     /// With no such line the view stays at the end. `None` when there is
     /// nothing to say.
-    pub fn jump_to_last_error(&mut self) -> Option<String> {
+    pub fn jump_to_last_error(&mut self) -> Option<(String, bool)> {
         let found = self.lines.iter().enumerate().rev().find(|(_, l)| !Self::is_mark(l) && is_error(Self::message(l)));
         let mut said = Vec::new();
-        if let Some(t) = &self.last_termination {
+        let clean = self.last_termination.as_ref().is_some_and(|(t, _)| t.clean());
+        if let Some((t, _)) = &self.last_termination {
             said.push(format!("ended: {}", t.cause()));
         }
         if let Some((raw, line)) = found {
@@ -298,7 +308,7 @@ impl LogView {
                 self.highlight = Some(raw);
             }
         }
-        (!said.is_empty()).then(|| said.join(" · "))
+        (!said.is_empty()).then(|| (said.join(" · "), !clean))
     }
 
     pub fn push(&mut self, lines: Vec<String>) {

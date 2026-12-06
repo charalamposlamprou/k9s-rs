@@ -3,7 +3,7 @@ source: src/ui/tests.rs
 expression: screen
 ---
 " dev   shop                                                                                                       ● live"
-"╭ logs shop/web-1 (previous · exited 20 Error 07:18:23Z) paused · G to follow follow timestamps wrap ──────────────────╮"
+"╭ logs shop/web-1 (previous · exited 20 Error 07:18:23Z) timestamps wrap ──────────────────────────────────────────────╮"
 "│level=info msg=step16                                                                                                 │"
 "│level=info msg=step17                                                                                                 │"
 "│level=info msg=step18                                                                                                 │"
@@ -13,6 +13,6 @@ expression: screen
 "│level=info msg=step22                                                                                                 │"
 "╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯"
 " pods(shop) › logs shop/web-1 (previous · exited 20 Error 07:18:23Z)                                                    "
-" ✓ ended: exited 20 Error · last error: level=fatal msg="server.secretkey is missing"                                   "
+" ! ended: exited 20 Error · last error: level=fatal msg="server.secretkey is missing"                                   "
 " <:> command  </> filter  <0–5> window │ <f> follow      <w> wrap       │ <?> all keys                                  "
 " <esc> back   <!> warn+   <G> newest   │ <t> timestamps  <F> fullscreen │ <q> quit                             v10.10.10"

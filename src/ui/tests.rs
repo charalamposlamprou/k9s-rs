@@ -353,6 +353,7 @@ fn logs_follow_the_newest_lines() {
 #[test]
 fn previous_logs_say_how_the_container_ended_and_show_the_last_error() {
     let mut app = app("shop", false);
+    app.now = 1_796_558_400; // 2026-12-06T12:00:00Z
     pods(&mut app, &[("shop", "web-1", 45)]);
     let effects = press(&mut app, KeyCode::Char('p'));
     let crate::app::Effect::Logs { view, .. } = effects[0] else { panic!("{effects:?}") };
@@ -372,6 +373,8 @@ fn previous_logs_say_how_the_container_ended_and_show_the_last_error() {
     let screen = render_at(&mut app, 120, 14);
     assert!(screen.contains("(previous · exited 20 Error 07:18:23Z)"), "{screen}");
     assert!(screen.contains("server.secretkey is missing"), "{screen}");
+    let title = screen.lines().nth(1).unwrap();
+    assert!(!title.contains("paused") && !title.contains("follow"), "ended: nothing to follow\n{title}");
     insta::assert_snapshot!(screen);
 }
 

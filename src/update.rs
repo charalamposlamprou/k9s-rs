@@ -96,11 +96,14 @@ impl Allowed {
     /// From the config's `update_check` and this process's environment.
     pub fn from_env(update_check: Option<bool>) -> Self {
         use std::io::IsTerminal;
-        Self {
-            config: update_check.unwrap_or(true),
-            env_opt_out: std::env::var_os(OPT_OUT_ENV).is_some(),
-            tty: std::io::stdout().is_terminal(),
-        }
+        Self::new(update_check, std::env::var_os(OPT_OUT_ENV), std::io::stdout().is_terminal())
+    }
+
+    /// From the config's `update_check`, the value of
+    /// [`OPT_OUT_ENV`] (set at all, even empty, opts out), and whether
+    /// stdout is a terminal.
+    pub fn new(update_check: Option<bool>, opt_out: Option<std::ffi::OsString>, tty: bool) -> Self {
+        Self { config: update_check.unwrap_or(true), env_opt_out: opt_out.is_some(), tty }
     }
 
     pub fn any(self) -> bool {
@@ -216,14 +219,35 @@ pub async fn check(Due { path, now }: Due, current: &'static str, tx: UnboundedS
     }
 }
 
+/// How the request reaches GitHub, given the proxy settings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Route {
+    /// No proxy applies.
+    Direct,
+    /// Through an `http://` proxy, with CONNECT; and its basic auth, if any.
+    Tunnel { proxy: hyper::Uri, auth: Option<hyper::header::HeaderValue> },
+    /// A proxy we can't tunnel through (https://, socks…): no check, as
+    /// going around it is never an option.
+    Skip(String),
+}
+
+/// The route to `dst` under `proxies` (`HTTPS_PROXY`, `ALL_PROXY` and
+/// `NO_PROXY`, as kube reads them).
+pub fn route(proxies: &hyper_util::client::proxy::matcher::Matcher, dst: &hyper::Uri) -> Route {
+    let Some(p) = proxies.intercept(dst) else { return Route::Direct };
+    if p.uri().scheme_str() != Some("http") {
+        return Route::Skip(format!("a {} proxy", p.uri().scheme_str().unwrap_or("schemeless")));
+    }
+    Route::Tunnel { proxy: p.uri().clone(), auth: p.basic_auth().cloned() }
+}
+
 /// The latest release's tag, over HTTPS with rustls and the OS trust
-/// store, as kube's client does.
+/// store, as kube's client does; through the proxy the environment names,
+/// never around it.
 async fn fetch_latest(current: &str) -> Result<String, String> {
-    use http_body_util::{BodyExt, Empty, Limited};
-    use hyper::body::Bytes;
-    use hyper::header::{ACCEPT, USER_AGENT};
-    use hyper_util::client::legacy::Client;
-    use hyper_util::rt::TokioExecutor;
+    use hyper_util::client::legacy::connect::HttpConnector;
+    use hyper_util::client::legacy::connect::proxy::Tunnel;
+    use hyper_util::client::proxy::matcher::Matcher;
     use rustls_platform_verifier::BuilderVerifierExt;
 
     let tls = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
@@ -232,14 +256,40 @@ async fn fetch_latest(current: &str) -> Result<String, String> {
         .with_platform_verifier()
         .map_err(|e| e.to_string())?
         .with_no_client_auth();
-    let https = hyper_rustls::HttpsConnectorBuilder::new().with_tls_config(tls).https_only().enable_http1().build();
-    let client: Client<_, Empty<Bytes>> = Client::builder(TokioExecutor::new()).build(https);
-    let req = hyper::Request::get(LATEST_URL)
+    let https = hyper_rustls::HttpsConnectorBuilder::new().with_tls_config(tls).https_only().enable_http1();
+    let dst: hyper::Uri = LATEST_URL.parse().map_err(|e: hyper::http::uri::InvalidUri| e.to_string())?;
+    let body = match route(&Matcher::from_env(), &dst) {
+        Route::Direct => get(https.build(), dst, current).await?,
+        Route::Tunnel { proxy, auth } => {
+            let mut tunnel = Tunnel::new(proxy, HttpConnector::new());
+            if let Some(auth) = auth {
+                tunnel = tunnel.with_auth(auth);
+            }
+            get(https.wrap_connector(tunnel), dst, current).await?
+        }
+        Route::Skip(why) => return Err(format!("skipped: {why}")),
+    };
+    parse_release(&body).ok_or_else(|| "no release tag in the answer".into())
+}
+
+/// GETs `dst` through `connector`: the body of a 2xx answer, in time.
+async fn get<C>(connector: C, dst: hyper::Uri, current: &str) -> Result<hyper::body::Bytes, String>
+where
+    C: hyper_util::client::legacy::connect::Connect + Clone + Send + Sync + 'static,
+{
+    use http_body_util::{BodyExt, Empty, Limited};
+    use hyper::body::Bytes;
+    use hyper::header::{ACCEPT, USER_AGENT};
+    use hyper_util::client::legacy::Client;
+    use hyper_util::rt::TokioExecutor;
+
+    let client: Client<_, Empty<Bytes>> = Client::builder(TokioExecutor::new()).build(connector);
+    let req = hyper::Request::get(dst)
         .header(USER_AGENT, format!("k9s-rs/{current}"))
         .header(ACCEPT, "application/vnd.github+json")
         .body(Empty::new())
         .map_err(|e| e.to_string())?;
-    let body = tokio::time::timeout(TIMEOUT, async {
+    tokio::time::timeout(TIMEOUT, async {
         let res = client.request(req).await.map_err(|e| e.to_string())?;
         if !res.status().is_success() {
             return Err(format!("HTTP {}", res.status()));
@@ -248,8 +298,7 @@ async fn fetch_latest(current: &str) -> Result<String, String> {
         Ok(body.to_bytes())
     })
     .await
-    .map_err(|_| "timed out".to_string())??;
-    parse_release(&body).ok_or_else(|| "no release tag in the answer".into())
+    .map_err(|_| "timed out".to_string())?
 }
 
 #[cfg(test)]
@@ -332,14 +381,52 @@ mod tests {
 
     #[test]
     fn the_config_key_and_the_environment_decide() {
-        assert!(!Allowed::from_env(Some(false)).config);
-        assert!(Allowed::from_env(Some(true)).config && Allowed::from_env(None).config);
-        // SAFETY: no other test reads or writes this variable.
-        unsafe { std::env::set_var(OPT_OUT_ENV, "1") };
-        let set = Allowed::from_env(None).env_opt_out;
-        unsafe { std::env::remove_var(OPT_OUT_ENV) };
-        assert!(set);
-        assert!(!Allowed::from_env(None).env_opt_out);
+        assert!(!Allowed::new(Some(false), None, true).any());
+        assert!(Allowed::new(Some(true), None, true).any() && Allowed::new(None, None, true).any());
+        for set in ["1", "0", ""] {
+            let a = Allowed::new(None, Some(set.into()), true);
+            assert!(a.env_opt_out && !a.any(), "{set:?}");
+        }
+        assert!(!Allowed::new(None, None, false).any(), "not a terminal");
+    }
+
+    fn github() -> hyper::Uri {
+        LATEST_URL.parse().unwrap()
+    }
+
+    fn proxies(https: &str, no: &str) -> hyper_util::client::proxy::matcher::Matcher {
+        hyper_util::client::proxy::matcher::Matcher::builder().https(https).no(no).build()
+    }
+
+    #[test]
+    fn no_proxy_goes_direct() {
+        assert_eq!(route(&proxies("", ""), &github()), Route::Direct);
+        assert_eq!(route(&proxies("http://proxy:3128", "api.github.com"), &github()), Route::Direct);
+        assert_eq!(route(&proxies("http://proxy:3128", ".github.com"), &github()), Route::Direct);
+    }
+
+    #[test]
+    fn an_http_proxy_is_tunnelled_through_with_its_auth() {
+        let Route::Tunnel { proxy, auth } = route(&proxies("http://proxy:3128", "localhost"), &github()) else {
+            panic!("not tunnelled")
+        };
+        assert_eq!(proxy.authority().unwrap().as_str(), "proxy:3128");
+        assert_eq!(auth, None);
+        let Route::Tunnel { proxy, auth } = route(&proxies("http://me:secret@proxy:3128", ""), &github()) else {
+            panic!("not tunnelled")
+        };
+        assert!(!proxy.to_string().contains("secret"), "the credentials go in the header: {proxy}");
+        // base64("me:secret")
+        assert_eq!(auth.unwrap().to_str().unwrap(), "Basic bWU6c2VjcmV0");
+        let bare = route(&proxies("proxy:3128", ""), &github());
+        assert!(matches!(bare, Route::Tunnel { .. }), "a scheme-less proxy is http: {bare:?}");
+    }
+
+    #[test]
+    fn a_proxy_we_cannot_tunnel_through_skips_the_check() {
+        for p in ["socks5://proxy:1080", "socks5h://proxy:1080", "https://proxy:3128"] {
+            assert!(matches!(route(&proxies(p, ""), &github()), Route::Skip(_)), "{p}");
+        }
     }
 
     #[test]

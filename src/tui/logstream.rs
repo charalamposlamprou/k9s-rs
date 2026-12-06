@@ -17,6 +17,9 @@ const BACKOFF_START: Duration = Duration::from_secs(1);
 const BACKOFF_MAX: Duration = Duration::from_secs(10);
 /// A pod lookup that hangs mustn't stall the resume loop.
 const POD_STATE_TIMEOUT: Duration = Duration::from_secs(10);
+/// The end of previous logs waits on how the container ended, but not for
+/// long: it only adds to the title.
+const LAST_TERMINATION_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// The timestamp kubelet put in front of a line, if it did.
 pub fn line_timestamp(line: &str) -> Option<&str> {
@@ -64,7 +67,8 @@ async fn pod_state(cluster: &dyn Cluster, target: &LogTarget) -> PodState {
 /// How the container whose previous logs these are ended, if the pod says.
 async fn last_termination(cluster: &dyn Cluster, target: &LogTarget) -> Option<LastTermination> {
     let pods = Registry::builtin().lookup("pods").cloned().expect("builtin");
-    let got = tokio::time::timeout(POD_STATE_TIMEOUT, cluster.get(&pods, Some(&target.namespace), &target.pod)).await;
+    let got =
+        tokio::time::timeout(LAST_TERMINATION_TIMEOUT, cluster.get(&pods, Some(&target.namespace), &target.pod)).await;
     match got {
         Ok(Ok(pod)) => LastTermination::from_pod(&pod.data, target.container.as_deref()),
         Ok(Err(e)) => {
@@ -454,7 +458,7 @@ mod tests {
         while let Ok(e) = rx.try_recv() {
             got.push(match e {
                 AppEvent::LogLines { .. } => "lines".to_owned(),
-                AppEvent::LastTermination { info, .. } => info.summary(),
+                AppEvent::LastTermination { info, .. } => info.summary(1_796_558_400),
                 AppEvent::LogEnded { .. } => "ended".to_owned(),
                 e => format!("{e:?}"),
             });

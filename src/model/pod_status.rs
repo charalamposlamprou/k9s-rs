@@ -62,14 +62,22 @@ impl LastTermination {
         })
     }
 
-    /// "exited 20 Error 07:18:23Z", "killed by signal 9 07:18:23Z". The
-    /// time is UTC, as kubelet stamps the log lines.
-    pub fn summary(&self) -> String {
+    /// "exited 20 Error 07:18:23Z", "killed by signal 9 07:18:23Z"; with
+    /// the date, "exited 20 Error 2026-12-04 07:18:23Z", unless it was
+    /// today (UTC) as of `now`, Unix seconds. UTC, as kubelet stamps the
+    /// log lines.
+    pub fn summary(&self, now: i64) -> String {
         let mut s = self.cause();
         if let Some(at) = self.finished_at {
-            s.push_str(&at.strftime(" %H:%M:%SZ").to_string());
+            let today = at.as_second().div_euclid(86_400) == now.div_euclid(86_400);
+            s.push_str(&at.strftime(if today { " %H:%M:%SZ" } else { " %Y-%m-%d %H:%M:%SZ" }).to_string());
         }
         s
+    }
+
+    /// Ended well: exit 0, no signal.
+    pub fn clean(&self) -> bool {
+        self.exit_code == 0 && self.signal.is_none()
     }
 
     /// "exited 20 Error", "killed by signal 9": the summary without when.
@@ -183,6 +191,9 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// 2026-12-06T12:00:00Z.
+    const DEC_6: i64 = 1_796_558_400;
+
     fn terminated(name: &str, terminated: serde_json::Value) -> serde_json::Value {
         json!({"name": name, "ready": false, "restartCount": 1, "image": "x", "imageID": "",
                "lastState": {"terminated": terminated}})
@@ -195,10 +206,25 @@ mod tests {
             running("other", true, 0),
         ]}});
         let t = LastTermination::from_pod(&p, Some("dex")).unwrap();
-        assert_eq!(t.summary(), "exited 20 Error 07:18:23Z");
+        assert_eq!(t.summary(DEC_6), "exited 20 Error 07:18:23Z");
         assert_eq!(LastTermination::from_pod(&p, Some("other")), None, "never restarted");
         assert_eq!(LastTermination::from_pod(&p, Some("missing")), None);
         assert_eq!(LastTermination::from_pod(&p, None), None, "which container is ambiguous");
+    }
+
+    #[test]
+    fn last_termination_on_another_day_says_the_date() {
+        let p = json!({"status": {"containerStatuses": [
+            terminated("dex", json!({"exitCode": 20, "reason": "Error", "finishedAt": "2026-12-04T07:18:23Z"})),
+        ]}});
+        let t = LastTermination::from_pod(&p, None).unwrap();
+        assert_eq!(t.summary(DEC_6), "exited 20 Error 2026-12-04 07:18:23Z");
+        let just_before_midnight = DEC_6 - 12 * 3600 - 1;
+        let day_of = LastTermination { finished_at: Some("2026-12-05T23:59:59Z".parse().unwrap()), ..t.clone() };
+        assert_eq!(day_of.summary(just_before_midnight), "exited 20 Error 23:59:59Z");
+        assert_eq!(day_of.summary(just_before_midnight + 1), "exited 20 Error 2026-12-05 23:59:59Z");
+        assert!(!t.clean());
+        assert!(LastTermination { exit_code: 0, ..t }.clean());
     }
 
     #[test]
@@ -206,7 +232,7 @@ mod tests {
         let p = json!({"status": {"containerStatuses": [
             terminated("app", json!({"exitCode": 143, "signal": 15, "finishedAt": "2026-12-06T23:59:01Z"})),
         ]}});
-        assert_eq!(LastTermination::from_pod(&p, None).unwrap().summary(), "killed by signal 15 23:59:01Z");
+        assert_eq!(LastTermination::from_pod(&p, None).unwrap().summary(DEC_6), "killed by signal 15 23:59:01Z");
     }
 
     #[test]
@@ -214,7 +240,10 @@ mod tests {
         let p = json!({"status": {"containerStatuses": [
             terminated("app", json!({"exitCode": 137, "reason": "OOMKilled", "finishedAt": "2026-12-06T01:02:03Z"})),
         ]}});
-        assert_eq!(LastTermination::from_pod(&p, Some("app")).unwrap().summary(), "exited 137 OOMKilled 01:02:03Z");
+        assert_eq!(
+            LastTermination::from_pod(&p, Some("app")).unwrap().summary(DEC_6),
+            "exited 137 OOMKilled 01:02:03Z"
+        );
     }
 
     #[test]
@@ -223,7 +252,7 @@ mod tests {
             "containerStatuses": [running("app", false, 0)],
             "initContainerStatuses": [terminated("migrate", json!({"exitCode": 1, "reason": "Error"}))],
         }});
-        assert_eq!(LastTermination::from_pod(&p, Some("migrate")).unwrap().summary(), "exited 1 Error");
+        assert_eq!(LastTermination::from_pod(&p, Some("migrate")).unwrap().summary(DEC_6), "exited 1 Error");
     }
 
     fn pod(v: serde_json::Value) -> Pod {
