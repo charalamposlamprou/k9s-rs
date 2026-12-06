@@ -324,7 +324,9 @@ answers, so the wait stops at that answer, after at most 1 s; a slow reply
 (over SSH) is still used, and never left on screen. When every
 configured skin is set explicitly the terminal isn't asked, and a later
 `:skin auto`, or a config reload that brings in `auto`, means `dark`; the
-terminal is never asked mid-session. `high-contrast` sticks to the 16 basic colors, with
+terminal is never asked mid-session. So on a terminal that doesn't answer
+(the start then waits the full second), set `skin` explicitly to skip the
+detection entirely. `high-contrast` sticks to the 16 basic colors, with
 bold on the selection and errors; it is meant for dark backgrounds, and on a
 light one its grey and light hues depend on your terminal's theme.
 
