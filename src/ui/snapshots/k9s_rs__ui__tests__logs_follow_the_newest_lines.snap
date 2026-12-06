@@ -3,7 +3,7 @@ source: src/ui/tests.rs
 expression: render(&mut app)
 ---
 " dev   shop                                                                                   ● live"
-"╭ logs shop/web-1 follow timestamps wrap ──────────────────────────────────────────────────────────╮"
+"╭ logs shop/web-1 timestamps wrap ─────────────────────────────────────────────────────────────────╮"
 "│2026-01-01T00:00:47.000000000Z line 47                                                            │"
 "│2026-01-01T00:00:48.000000000Z line 48                                                            │"
 "│2026-01-01T00:00:49.000000000Z line 49                                                            │"

@@ -94,7 +94,8 @@ Logs never go to the terminal.
 
 The two rows at the bottom are the key grid: the keys valid in the view on
 top, grouped as move/find │ look │ change │ help, with the k9s-rs version at
-the bottom right. Keys that change the cluster are in red, in their own group;
+the bottom right (`v0.13.0 → v0.14.0` when a newer release is out; see
+[Config file](#config-file)). Keys that change the cluster are in red, in their own group;
 in read-only mode it reads `read-only` instead. The first key of *look* and
 of *change* follows the selected row (`X explain` and `p prev logs` on a
 pod or container that has restarted (`E events` and `X explain` otherwise); `r drain` on a node, `t trigger` on a cronjob, `^l rollback` on
@@ -225,6 +226,7 @@ default_namespace = "shop"     # where to start (-n / -A still win)
 default_view = "deployments"   # what to open (a positional RESOURCE still wins)
 readonly = false               # --readonly always wins
 skin = "auto"                  # auto | dark | light | high-contrast
+update_check = true            # look for a newer release once a day
 
 [aliases]                      # :web opens `pods shop app=web`; :web /x adds a filter
 dp = "deployments"
@@ -239,6 +241,20 @@ badge = "prod"                 # the TAG on the header's context pill: PROD
 badge_color = "red"            # red | amber | green | blue (default: amber for a staging badge, else red)
 alias = "payments-eu"          # a short name for a long context name
 ```
+
+Once a day at most, in the background, k9s-rs asks GitHub's API for the
+latest release (`api.github.com/repos/charalamposlamprou/k9s-rs/releases/latest`,
+with a 3 s timeout), through the proxy `HTTPS_PROXY` / `ALL_PROXY` name
+(`NO_PROXY` honoured) as the cluster connection does; with a proxy it can't
+tunnel through (not `http://`), it doesn't check rather than go around it.
+When it is newer, the version at the bottom right reads
+`v0.13.0 → v0.14.0`, the `?` help title names it, and `:config` says
+`newer release: v0.14.0 — brew upgrade k9s-rs`. The time of the last check
+and its answer are kept in `update.toml` beside `state.toml`, so the notice
+shows at once on later starts. Any failure (offline, rate-limited, an odd
+answer) is silent, and nothing waits for it. `update_check = false` turns it
+off, as does setting `K9SRS_NO_UPDATE_CHECK`; it is also skipped when stdout
+is not a terminal.
 
 A context's `alias` is the short name shown for it; without one, an EKS ARN,
 a GKE name or a `kind-` context is shortened to its cluster name. `badge = ""`

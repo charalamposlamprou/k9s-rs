@@ -78,7 +78,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     }
     if let Some(o) = &app.overlay {
         let sections = if matches!(o, Overlay::Help) { help::sections(app) } else { Vec::new() };
-        overlay::draw(frame, o, &sections, &app.help, &app.help_scroll);
+        overlay::draw(frame, o, &sections, &app.help, &app.help_scroll, app.newer_release.as_deref());
     }
 }
 
@@ -922,8 +922,21 @@ impl KeyGrid {
 }
 
 /// Two cells, then the version flush right.
-fn version_room(version: &str) -> usize {
+fn version_room(version: &Line) -> usize {
     version.width() + 2
+}
+
+/// The version at the bottom right: `v0.13.0`, or with a newer release out
+/// `v0.13.0 → v0.14.0`, dim but for the new one, in the accent.
+fn version_line(app: &App) -> Line<'static> {
+    let current = format!("v{}", overlay::version());
+    match &app.newer_release {
+        Some(newer) => Line::from(vec![
+            Span::styled(format!("{current} → "), theme::label()),
+            Span::styled(newer.clone(), theme::live()),
+        ]),
+        None => Line::from(Span::styled(current, theme::label())),
+    }
 }
 
 /// Each group's first column and help always show. Then columns are added
@@ -932,7 +945,7 @@ fn version_room(version: &str) -> usize {
 /// ranks after the `ALWAYS` columns. A column that doesn't fit closes its
 /// group, and the next best is tried: what's left over is narrower than
 /// anything refused, and sits before the version.
-fn place(g: &KeyGrid, width: usize, version: &str) -> Placed {
+fn place(g: &KeyGrid, width: usize, version: &Line) -> Placed {
     let mut p = Placed { shown: g.base(), version: false, refused: Vec::new() };
     let mut closed = [false; 4];
     let mut version_tried = false;
@@ -969,7 +982,7 @@ fn place(g: &KeyGrid, width: usize, version: &str) -> Placed {
 }
 
 /// The grid's two rows; the version at the bottom right.
-fn grid_lines(g: &KeyGrid, width: usize, version: &str) -> [Line<'static>; 2] {
+fn grid_lines(g: &KeyGrid, width: usize, version: &Line<'static>) -> [Line<'static>; 2] {
     let placed = place(g, width, version);
     let shown: Vec<usize> = (0..4).filter(|&i| placed.shown[i] > 0).collect();
     let rows = [0, 1].map(|row| {
@@ -1008,7 +1021,8 @@ fn grid_lines(g: &KeyGrid, width: usize, version: &str) -> [Line<'static>; 2] {
     let [top, mut bottom] = rows;
     if placed.version {
         let pad = width.saturating_sub(g.width(&placed.shown) + version.width());
-        bottom.spans.extend([Span::raw(" ".repeat(pad)), Span::styled(version.to_owned(), theme::label())]);
+        bottom.spans.push(Span::raw(" ".repeat(pad)));
+        bottom.spans.extend(version.spans.iter().cloned());
     }
     [top, bottom]
 }
@@ -1024,11 +1038,12 @@ fn hint_line(hints: Vec<Hint>) -> Line<'static> {
 }
 
 /// `line` with the version at its right end, when there's room.
-fn with_version(mut line: Line<'static>, width: usize, version: &str) -> Line<'static> {
+fn with_version(mut line: Line<'static>, width: usize, version: &Line<'static>) -> Line<'static> {
     let used = line.width();
     if used + version.width() < width {
         let pad = width - used - version.width();
-        line.spans.extend([Span::raw(" ".repeat(pad)), Span::styled(version.to_owned(), theme::label())]);
+        line.spans.push(Span::raw(" ".repeat(pad)));
+        line.spans.extend(version.spans.iter().cloned());
     }
     line
 }
@@ -1046,7 +1061,7 @@ fn grid_rows(app: &App, width: u16) -> u16 {
 fn draw_keys(frame: &mut Frame, area: Rect, app: &App) {
     let g = key_grid(app);
     let width = area.width as usize;
-    let version = format!("v{}", overlay::version());
+    let version = version_line(app);
     let row = |y: u16| Rect { y: area.y + y, height: 1, ..area };
     if area.height < 2 {
         frame.render_widget(with_version(hint_line(fit_hints(g.line(), width)), width, &version), area);

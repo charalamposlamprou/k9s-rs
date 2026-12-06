@@ -9,7 +9,8 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
-const TOP_KEYS: &[&str] = &["default_namespace", "default_view", "readonly", "skin", "aliases", "context", "guardrail"];
+const TOP_KEYS: &[&str] =
+    &["default_namespace", "default_view", "readonly", "skin", "update_check", "aliases", "context", "guardrail"];
 const CONTEXT_KEYS: &[&str] = &["match", "readonly", "skin", "default_namespace", "badge", "badge_color", "alias"];
 /// The longest badge shown; longer text is cut.
 const BADGE_MAX: usize = 12;
@@ -142,6 +143,8 @@ pub struct Config {
     pub aliases: BTreeMap<String, String>,
     pub contexts: Vec<ContextSection>,
     pub guardrails: Vec<Guardrail>,
+    /// Look for a newer release once a day; on unless `false`.
+    pub update_check: Option<bool>,
 }
 
 /// The config as last loaded or saved from `:config`, shared with the
@@ -171,6 +174,7 @@ struct RawConfig {
     default_view: Option<String>,
     readonly: Option<bool>,
     skin: Option<String>,
+    update_check: Option<bool>,
     #[serde(default)]
     aliases: BTreeMap<String, String>,
 }
@@ -291,6 +295,7 @@ pub fn parse(text: &str) -> Result<(Config, Vec<String>), String> {
         readonly: raw.readonly,
         skin: raw.skin.as_deref().map(|s| parse_skin(s, "skin")).transpose()?,
         aliases: raw.aliases,
+        update_check: raw.update_check,
         ..Config::default()
     };
     for (place, t) in contexts {
@@ -368,6 +373,10 @@ pub const TEMPLATE: &str = r##"# k9s-rs config. Every setting below is commented
 
 # Refuse every change to the cluster. --readonly always wins.
 # readonly = false
+
+# Look for a newer k9s-rs release once a day (GitHub's API, in the
+# background; K9SRS_NO_UPDATE_CHECK also turns it off).
+# update_check = true
 
 # Where to start (-n and -A still win), and what to open (a RESOURCE on the
 # command line still wins).
@@ -587,6 +596,13 @@ impl Config {
             row("badge", (badge, badge_source)),
             row("aliases", count(settings.aliases.len())),
             row("guardrails", count(settings.guardrails.len())),
+            row(
+                "update_check",
+                (
+                    self.update_check.unwrap_or(true).to_string(),
+                    if self.update_check.is_some() { Source::TopLevel } else { Source::Default },
+                ),
+            ),
         ]
     }
 }
@@ -708,7 +724,12 @@ mod tests {
                 for cli in [false, true] {
                     let explained = config.explain(context, cli);
                     let want = from_settings(&config.settings_for(context, cli), context);
-                    let got: Vec<_> = explained.iter().map(|e| (e.key, e.value.clone())).collect();
+                    // `update_check` is the top level's alone: no context's setting.
+                    let got: Vec<_> = explained
+                        .iter()
+                        .filter(|e| e.key != "update_check")
+                        .map(|e| (e.key, e.value.clone()))
+                        .collect();
                     assert_eq!(got, want, "{toml:?} {context} --readonly={cli}");
                     // And a section named as the source matches and sets it.
                     for e in &explained {
@@ -1087,7 +1108,7 @@ badge_color = "blue"
     fn the_template_shows_every_key() {
         let (c, warnings) = parse(&uncommented(TEMPLATE)).unwrap();
         assert!(warnings.is_empty(), "{warnings:?}");
-        assert!(c.skin.is_some() && c.readonly.is_some());
+        assert!(c.skin.is_some() && c.readonly.is_some() && c.update_check.is_some());
         assert!(c.default_namespace.is_some() && c.default_view.is_some());
         assert!(!c.aliases.is_empty());
         let ctx = &c.contexts[0];

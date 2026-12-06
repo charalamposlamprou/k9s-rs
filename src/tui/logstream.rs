@@ -9,6 +9,7 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use crate::app::{AppEvent, LogView, ViewId};
 use crate::cluster::{Cluster, LogOpts, LogTarget};
+use crate::model::pod_status::{LastTermination, container_status};
 use crate::model::registry::Registry;
 
 const LOG_BATCH: Duration = Duration::from_millis(50);
@@ -16,6 +17,9 @@ const BACKOFF_START: Duration = Duration::from_secs(1);
 const BACKOFF_MAX: Duration = Duration::from_secs(10);
 /// A pod lookup that hangs mustn't stall the resume loop.
 const POD_STATE_TIMEOUT: Duration = Duration::from_secs(10);
+/// The end of previous logs waits on how the container ended, but not for
+/// long: it only adds to the title.
+const LAST_TERMINATION_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// The timestamp kubelet put in front of a line, if it did.
 pub fn line_timestamp(line: &str) -> Option<&str> {
@@ -60,6 +64,21 @@ async fn pod_state(cluster: &dyn Cluster, target: &LogTarget) -> PodState {
     }
 }
 
+/// How the container whose previous logs these are ended, if the pod says.
+async fn last_termination(cluster: &dyn Cluster, target: &LogTarget) -> Option<LastTermination> {
+    let pods = Registry::builtin().lookup("pods").cloned().expect("builtin");
+    let got =
+        tokio::time::timeout(LAST_TERMINATION_TIMEOUT, cluster.get(&pods, Some(&target.namespace), &target.pod)).await;
+    match got {
+        Ok(Ok(pod)) => LastTermination::from_pod(&pod.data, target.container.as_deref()),
+        Ok(Err(e)) => {
+            tracing::debug!("last termination of {}: {e}", target.pod);
+            None
+        }
+        Err(_) => None,
+    }
+}
+
 /// A finished pod, or a finished container of a pod that won't restart it
 /// (a Job's container beside a sidecar that keeps the pod running).
 fn classify(pod: &serde_json::Value, container: Option<&str>) -> PodState {
@@ -69,16 +88,7 @@ fn classify(pod: &serde_json::Value, container: Option<&str>) -> PodState {
     if pod.pointer("/spec/restartPolicy").and_then(|p| p.as_str()).is_none_or(|p| p == "Always") {
         return PodState::Running;
     }
-    let statuses = ["/status/containerStatuses", "/status/initContainerStatuses"]
-        .into_iter()
-        .filter_map(|p| pod.pointer(p)?.as_array())
-        .flatten()
-        .collect::<Vec<_>>();
-    let status = match container {
-        Some(name) => statuses.into_iter().find(|s| s.get("name").and_then(|n| n.as_str()) == Some(name)),
-        // A single-container pod: the only status there is.
-        None => (statuses.len() == 1).then(|| statuses[0]),
-    };
+    let status = container_status(pod, container);
     if status.is_some_and(|s| s.pointer("/state/terminated").is_some()) {
         PodState::Finished
     } else {
@@ -165,6 +175,15 @@ pub async fn stream_logs(
             return;
         }
         if !resumable || error.as_deref().is_some_and(is_not_found) {
+            // Previous logs end with why that container ended, told before
+            // the end so the view can jump to the cause knowing it.
+            if opts.previous
+                && error.is_none()
+                && let Some(info) = last_termination(&*cluster, &target).await
+                && tx.send(AppEvent::LastTermination { view, info }).is_err()
+            {
+                return;
+            }
             let _ = tx.send(AppEvent::LogEnded { view, error });
             return;
         }
@@ -419,5 +438,40 @@ mod tests {
         handle.abort();
         // 1 s, then 2 s, then 4 s before the fourth attempt.
         assert_eq!(start.elapsed().as_secs(), 7);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn previous_logs_tell_how_the_container_ended_before_the_end() {
+        let c = scripted(vec![vec![Ok(L1.into())]]);
+        let mut pod: kube::api::DynamicObject = serde_json::from_value(pod_json(
+            "Always",
+            serde_json::json!([{"name": "app", "state": {"running": {}},
+                "lastState": {"terminated": {"exitCode": 20, "reason": "Error", "finishedAt": "2026-12-06T07:18:23Z"}}}]),
+        ))
+        .unwrap();
+        pod.metadata.name = Some("web".into());
+        pod.metadata.namespace = Some("shop".into());
+        c.insert("pods", pod);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        stream_logs(1, c, target(), LogOpts { previous: true, follow: false, ..follow() }, tx).await;
+        let mut got = Vec::new();
+        while let Ok(e) = rx.try_recv() {
+            got.push(match e {
+                AppEvent::LogLines { .. } => "lines".to_owned(),
+                AppEvent::LastTermination { info, .. } => info.summary(1_796_558_400),
+                AppEvent::LogEnded { .. } => "ended".to_owned(),
+                e => format!("{e:?}"),
+            });
+        }
+        assert_eq!(got, ["lines", "exited 20 Error 07:18:23Z", "ended"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn previous_logs_of_an_unknown_pod_just_end() {
+        let c = scripted(vec![vec![Ok(L1.into())]]);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        stream_logs(1, c, target(), LogOpts { previous: true, follow: false, ..follow() }, tx).await;
+        assert_eq!(collect(&mut rx, 2).await, ["one", "ENDED None"]);
+        assert!(rx.try_recv().is_err());
     }
 }

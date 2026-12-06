@@ -142,7 +142,7 @@ fn current(path: &Path) -> Result<State, String> {
     }
 }
 
-fn write_atomic(path: &Path, dir: &Path, state: &State) -> Result<(), String> {
+pub(crate) fn write_atomic<T: Serialize>(path: &Path, dir: &Path, state: &T) -> Result<(), String> {
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let text = toml::to_string(state).map_err(|e| e.to_string())?;
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "state.toml".into());

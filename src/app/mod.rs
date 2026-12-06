@@ -28,6 +28,7 @@ use crate::model::explain::Finding;
 use crate::model::filter::Filter;
 use crate::model::guardrail::{Verdict, evaluate};
 use crate::model::identity;
+use crate::model::pod_status::LastTermination;
 use crate::model::ports::{ForwardInfo, ForwardState, ForwardTarget, default_local};
 use crate::model::registry::{Registry, ResourceKind};
 use crate::model::rollout::RollbackTarget;
@@ -136,6 +137,14 @@ pub enum AppEvent {
         view: ViewId,
         error: Option<String>,
     },
+    /// How the container whose previous logs a view shows ended; comes
+    /// before that view's `LogEnded`.
+    LastTermination {
+        view: ViewId,
+        info: LastTermination,
+    },
+    /// A release newer than this one is out, such as `v0.14.0`.
+    NewerRelease(String),
     /// What gathering and judging an object came to.
     Explained {
         view: ViewId,
@@ -475,6 +484,9 @@ pub struct App {
     /// A failed config save's kept edit (`<file>.k9srs-failed`), if one is
     /// on disk; `:config` says where.
     pub kept_edit: Option<std::path::PathBuf>,
+    /// A newer release than this one, such as `v0.14.0`: the key grid's
+    /// version and `:config` say so.
+    pub newer_release: Option<String>,
     /// A `:ctx` switch is on its way: its connector read the config when it
     /// started.
     switch_pending: bool,
@@ -552,6 +564,7 @@ impl App {
             config_path: None,
             config_exists: false,
             kept_edit: None,
+            newer_release: None,
             switch_pending: false,
             reloaded_mid_switch: false,
             settings: Settings { readonly, ..Settings::default() },
@@ -822,6 +835,12 @@ impl App {
         match event {
             AppEvent::Input(Event::Key(key)) if key.kind != KeyEventKind::Release => {
                 self.dirty = true;
+                // A jump to the last error shows it until the next key.
+                for v in &mut self.views {
+                    if let View::Logs(l) = v {
+                        l.highlight = None;
+                    }
+                }
                 if keymap::global(key) == Some(Action::Quit) {
                     self.quit = true;
                     return Vec::new();
@@ -966,10 +985,27 @@ impl App {
                     self.dirty = true;
                 }
             }
+            AppEvent::NewerRelease(v) => {
+                self.newer_release = Some(v);
+                self.refresh_config_view();
+                self.dirty = true;
+            }
+            AppEvent::LastTermination { view, info } => {
+                if let Some(View::Logs(l)) = self.views.iter_mut().find(|v| v.id() == view) {
+                    l.set_last_termination(info, self.now);
+                    self.dirty = true;
+                }
+            }
             AppEvent::LogEnded { view, error } => {
                 if let Some(View::Logs(l)) = self.views.iter_mut().find(|v| v.id() == view) {
+                    let previous = l.previous && error.is_none();
                     l.ended = Some(error);
                     self.dirty = true;
+                    match if previous { l.jump_to_last_error() } else { None } {
+                        Some((text, true)) => self.flash_warn(text),
+                        Some((text, false)) => self.flash_info(text),
+                        None => {}
+                    }
                 }
             }
             AppEvent::ContextSwitched { info, contexts, settings, remembered } => {
