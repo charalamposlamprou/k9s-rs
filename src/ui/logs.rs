@@ -43,12 +43,14 @@ pub fn draw(buf: &mut Buffer, area: Rect, view: &mut LogView) {
     block.render(area, buf);
     let height = inner.height as usize;
     view.height = height;
+    view.width = inner.width as usize;
     if height == 0 {
         return;
     }
 
-    let visible: Vec<&str> = view.lines.iter().filter(|l| view.visible(l)).map(String::as_str).collect();
-    let end_note = view.ended.as_ref().map(|e| match e {
+    let visible: Vec<(usize, &str)> =
+        view.lines.iter().enumerate().filter(|(_, l)| view.visible(l)).map(|(i, l)| (i, l.as_str())).collect();
+    let mut end_note = view.ended.as_ref().map(|e| match e {
         Some(err) => (format!("— stream ended: {err} —"), theme::error()),
         None => ("— end of log —".to_owned(), theme::label()),
     });
@@ -59,9 +61,9 @@ pub fn draw(buf: &mut Buffer, area: Rect, view: &mut LogView) {
     let start = if view.follow {
         // From the bottom up, as many as fit.
         let (mut start, mut used) = (visible.len(), 0);
-        while start > 0 && used + rows(text(visible[start - 1], view.timestamps)) <= room {
+        while start > 0 && used + rows(text(visible[start - 1].1, view.timestamps)) <= room {
             start -= 1;
-            used += rows(text(visible[start], view.timestamps));
+            used += rows(text(visible[start].1, view.timestamps));
         }
         view.top = start;
         start
@@ -75,22 +77,31 @@ pub fn draw(buf: &mut Buffer, area: Rect, view: &mut LogView) {
         buf.set_stringn(inner.x, inner.y, what, inner.width as usize, theme::label());
         return;
     }
+    // Scrolled up from the end: the end note waits below the last line.
+    let room = if end_note.is_some() && !view.follow && start + room < visible.len() {
+        end_note = None;
+        height
+    } else {
+        room
+    };
     let mut lines: Vec<Line> = visible[start..]
         .iter()
         .take(room)
-        .map(|l| {
-            if let Some(mark) = LogView::mark_text(l) {
+        .map(|&(i, l)| {
+            let line = if let Some(mark) = LogView::mark_text(l) {
                 Line::styled(format!("— {mark} —"), theme::label())
             } else if view.timestamps {
                 match l.split_once(' ') {
                     Some((ts, rest)) if LogView::message(l) == rest => {
                         Line::from(vec![Span::styled(ts, theme::label()), Span::raw(" "), Span::raw(rest)])
                     }
-                    _ => Line::raw(*l),
+                    _ => Line::raw(l),
                 }
             } else {
                 Line::raw(LogView::message(l))
-            }
+            };
+            // The last error, jumped to: in the error colour until a key.
+            if view.highlight == Some(i) { line.style(theme::error()) } else { line }
         })
         .collect();
     if let Some((note, style)) = end_note {

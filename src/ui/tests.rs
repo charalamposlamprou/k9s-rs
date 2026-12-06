@@ -351,6 +351,31 @@ fn logs_follow_the_newest_lines() {
 }
 
 #[test]
+fn previous_logs_say_how_the_container_ended_and_show_the_last_error() {
+    let mut app = app("shop", false);
+    pods(&mut app, &[("shop", "web-1", 45)]);
+    let effects = press(&mut app, KeyCode::Char('p'));
+    let crate::app::Effect::Logs { view, .. } = effects[0] else { panic!("{effects:?}") };
+    let mut lines: Vec<String> =
+        (0..30).map(|i| format!("2026-12-06T07:18:{i:02}.000000000Z level=info msg=step{i}")).collect();
+    lines[20] = "2026-12-06T07:18:20.000000000Z level=fatal msg=\"server.secretkey is missing\"".into();
+    app.update(AppEvent::LogLines { view, lines });
+    let info = crate::model::pod_status::LastTermination {
+        exit_code: 20,
+        signal: None,
+        reason: Some("Error".into()),
+        finished_at: Some("2026-12-06T07:18:23Z".parse().unwrap()),
+    };
+    app.update(AppEvent::LastTermination { view, info });
+    render_at(&mut app, 120, 14);
+    app.update(AppEvent::LogEnded { view, error: None });
+    let screen = render_at(&mut app, 120, 14);
+    assert!(screen.contains("(previous · exited 20 Error 07:18:23Z)"), "{screen}");
+    assert!(screen.contains("server.secretkey is missing"), "{screen}");
+    insta::assert_snapshot!(screen);
+}
+
+#[test]
 fn logs_show_a_marker_where_the_stream_was_reopened() {
     let mut app = app("shop", false);
     pods(&mut app, &[("shop", "web-1", 45)]);

@@ -9,6 +9,7 @@ use crate::cluster::LogTarget;
 use crate::feed::{PodCounts, WatchHealth};
 use crate::model::explain::Finding;
 use crate::model::filter::Filter;
+use crate::model::pod_status::LastTermination;
 use crate::model::registry::ResourceKind;
 use crate::model::table::TableModel;
 
@@ -230,6 +231,13 @@ pub struct LogView {
     /// lines since then are the new ones.
     pushed: u64,
     paused_at: Option<u64>,
+    /// How the container ended, for previous logs, when the pod says.
+    pub last_termination: Option<LastTermination>,
+    /// A line (into `lines`) shown in the error colour: the last error,
+    /// jumped to when previous logs end. Cleared by the next key.
+    pub highlight: Option<usize>,
+    /// Columns the lines get, as last drawn; 0 before the first draw.
+    pub width: usize,
 }
 
 impl LogView {
@@ -250,14 +258,47 @@ impl LogView {
             ended: None,
             pushed: 0,
             paused_at: None,
+            last_termination: None,
+            highlight: None,
+            width: 0,
         }
     }
 
     pub fn title(&self) -> String {
         let t = &self.target;
         let container = t.container.as_deref().map(|c| format!(":{c}")).unwrap_or_default();
-        let prev = if self.previous { " (previous)" } else { "" };
+        let prev = match (&self.last_termination, self.previous) {
+            (_, false) => String::new(),
+            (Some(t), true) => format!(" (previous · {})", t.summary()),
+            (None, true) => " (previous)".to_owned(),
+        };
         format!("logs {}/{}{container}{prev}", t.namespace, t.pod)
+    }
+
+    /// Once previous logs have all arrived: shows the last line at error
+    /// or worse, highlighted, and says how the container ended and why.
+    /// With no such line the view stays at the end. `None` when there is
+    /// nothing to say.
+    pub fn jump_to_last_error(&mut self) -> Option<String> {
+        let found = self.lines.iter().enumerate().rev().find(|(_, l)| !Self::is_mark(l) && is_error(Self::message(l)));
+        let mut said = Vec::new();
+        if let Some(t) = &self.last_termination {
+            said.push(format!("ended: {}", t.cause()));
+        }
+        if let Some((raw, line)) = found {
+            let shown = self.lines.iter().take(raw).filter(|l| self.visible(l)).count();
+            let line = Self::message(line).trim();
+            let prefix = said.iter().map(|s| s.chars().count() + 3).sum::<usize>() + "last error: ".len();
+            let line = if self.width > prefix { fit(line, self.width - prefix) } else { line.to_owned() };
+            said.push(format!("last error: {line}"));
+            if self.visible(&self.lines[raw]) {
+                self.pause();
+                // Some of what led up to it above, what followed below.
+                self.top = shown.saturating_sub(self.height / 2);
+                self.highlight = Some(raw);
+            }
+        }
+        (!said.is_empty()).then(|| said.join(" · "))
     }
 
     pub fn push(&mut self, lines: Vec<String>) {
@@ -388,14 +429,33 @@ const MARK_PREFIX: char = '\u{1}';
 /// Words, and JSON level values, that make a line a warning or worse.
 const SEVERE: [&str; 9] = ["warn", "warning", "error", "err", "fatal", "panic", "exception", "critical", "crit"];
 
-fn severe_word(word: &str) -> bool {
-    SEVERE.iter().any(|w| w.eq_ignore_ascii_case(word))
+/// The words of [`SEVERE`] that are errors or worse, not warnings.
+const ERROR: [&str; 7] = ["error", "err", "fatal", "panic", "exception", "critical", "crit"];
+
+/// `s` in at most `room` characters, cut with "…".
+fn fit(s: &str, room: usize) -> String {
+    if s.chars().count() <= room {
+        return s.to_owned();
+    }
+    let mut cut: String = s.chars().take(room.saturating_sub(1)).collect();
+    cut.push('…');
+    cut
 }
 
 /// Whether a log message looks like a warning or an error: one of
 /// [`SEVERE`] as a whole word, in any case. A JSON object with a top-level
 /// `level`, `severity` or `lvl` string is judged by that alone.
 pub fn is_severe(message: &str) -> bool {
+    has_level(message, &SEVERE)
+}
+
+/// [`is_severe`], warnings left out: an error, fatal, panic…
+pub fn is_error(message: &str) -> bool {
+    has_level(message, &ERROR)
+}
+
+fn has_level(message: &str, words: &[&str]) -> bool {
+    let word = |w: &str| words.iter().any(|x| x.eq_ignore_ascii_case(w));
     if message.trim_start().starts_with('{') {
         #[derive(serde::Deserialize)]
         struct Levels<'a> {
@@ -409,10 +469,10 @@ pub fn is_severe(message: &str) -> bool {
         if let Ok(l) = serde_json::from_str::<Levels>(message.trim())
             && let Some(level) = l.level.or(l.severity).or(l.lvl)
         {
-            return severe_word(&level);
+            return word(&level);
         }
     }
-    message.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(severe_word)
+    message.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(word)
 }
 
 /// What is wrong with an object, worst first.
@@ -600,6 +660,16 @@ mod tests {
         assert!(is_severe(r#"{"msg":"an error, no level"}"#), "words, without a level");
         assert!(is_severe(r#"{"level":"error" truncated"#), "not JSON: words");
         assert!(!is_severe(r#"{"nested":{"level":"error"},"level":"info"}"#), "top-level only");
+    }
+
+    #[test]
+    fn errors_leave_warnings_out() {
+        for line in ["level=fatal msg=x", "ERROR boom", "panic: x", r#"{"level":"error"}"#, "crit: down"] {
+            assert!(is_error(line), "{line}");
+        }
+        for line in ["WARN slow", "level=warning", r#"{"level":"warn","msg":"error soon"}"#, "info"] {
+            assert!(!is_error(line), "{line}");
+        }
     }
 
     #[test]

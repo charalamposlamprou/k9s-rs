@@ -23,6 +23,69 @@ fn terminated_reason(t: &ContainerStateTerminated) -> String {
     }
 }
 
+/// A container's status in a pod (as JSON), by name; `None` names the only
+/// container there is. Init containers count too.
+pub fn container_status<'a>(pod: &'a serde_json::Value, container: Option<&str>) -> Option<&'a serde_json::Value> {
+    let statuses = ["/status/containerStatuses", "/status/initContainerStatuses"]
+        .into_iter()
+        .filter_map(|p| pod.pointer(p)?.as_array())
+        .flatten()
+        .collect::<Vec<_>>();
+    match container {
+        Some(name) => statuses.into_iter().find(|s| s.get("name").and_then(|n| n.as_str()) == Some(name)),
+        // A single-container pod: the only status there is.
+        None => (statuses.len() == 1).then(|| statuses[0]),
+    }
+}
+
+/// How a container's previous run ended: its `lastState.terminated`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LastTermination {
+    pub exit_code: i32,
+    /// Set when a signal ended it.
+    pub signal: Option<i32>,
+    pub reason: Option<String>,
+    /// When it ended, in UTC.
+    pub finished_at: Option<k8s_openapi::jiff::Timestamp>,
+}
+
+impl LastTermination {
+    /// The container's last termination, from a pod as JSON.
+    pub fn from_pod(pod: &serde_json::Value, container: Option<&str>) -> Option<Self> {
+        let t = container_status(pod, container)?.pointer("/lastState/terminated")?;
+        let t: ContainerStateTerminated = serde_json::from_value(t.clone()).ok()?;
+        Some(Self {
+            exit_code: t.exit_code,
+            signal: t.signal.filter(|s| *s != 0),
+            reason: t.reason.filter(|r| !r.is_empty()),
+            finished_at: t.finished_at.map(|f| f.0),
+        })
+    }
+
+    /// "exited 20 Error 07:18:23Z", "killed by signal 9 07:18:23Z". The
+    /// time is UTC, as kubelet stamps the log lines.
+    pub fn summary(&self) -> String {
+        let mut s = self.cause();
+        if let Some(at) = self.finished_at {
+            s.push_str(&at.strftime(" %H:%M:%SZ").to_string());
+        }
+        s
+    }
+
+    /// "exited 20 Error", "killed by signal 9": the summary without when.
+    pub fn cause(&self) -> String {
+        let mut s = match self.signal {
+            Some(sig) => format!("killed by signal {sig}"),
+            None => format!("exited {}", self.exit_code),
+        };
+        if let Some(r) = &self.reason {
+            s.push(' ');
+            s.push_str(r);
+        }
+        s
+    }
+}
+
 pub fn summarize(pod: &Pod) -> PodSummary {
     let spec = pod.spec.as_ref();
     let status = pod.status.as_ref();
@@ -119,6 +182,49 @@ pub fn summarize(pod: &Pod) -> PodSummary {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn terminated(name: &str, terminated: serde_json::Value) -> serde_json::Value {
+        json!({"name": name, "ready": false, "restartCount": 1, "image": "x", "imageID": "",
+               "lastState": {"terminated": terminated}})
+    }
+
+    #[test]
+    fn last_termination_says_exit_code_reason_and_time() {
+        let p = json!({"status": {"containerStatuses": [
+            terminated("dex", json!({"exitCode": 20, "reason": "Error", "finishedAt": "2026-12-06T07:18:23Z"})),
+            running("other", true, 0),
+        ]}});
+        let t = LastTermination::from_pod(&p, Some("dex")).unwrap();
+        assert_eq!(t.summary(), "exited 20 Error 07:18:23Z");
+        assert_eq!(LastTermination::from_pod(&p, Some("other")), None, "never restarted");
+        assert_eq!(LastTermination::from_pod(&p, Some("missing")), None);
+        assert_eq!(LastTermination::from_pod(&p, None), None, "which container is ambiguous");
+    }
+
+    #[test]
+    fn last_termination_by_a_signal() {
+        let p = json!({"status": {"containerStatuses": [
+            terminated("app", json!({"exitCode": 143, "signal": 15, "finishedAt": "2026-12-06T23:59:01Z"})),
+        ]}});
+        assert_eq!(LastTermination::from_pod(&p, None).unwrap().summary(), "killed by signal 15 23:59:01Z");
+    }
+
+    #[test]
+    fn last_termination_oom_killed() {
+        let p = json!({"status": {"containerStatuses": [
+            terminated("app", json!({"exitCode": 137, "reason": "OOMKilled", "finishedAt": "2026-12-06T01:02:03Z"})),
+        ]}});
+        assert_eq!(LastTermination::from_pod(&p, Some("app")).unwrap().summary(), "exited 137 OOMKilled 01:02:03Z");
+    }
+
+    #[test]
+    fn last_termination_of_an_init_container() {
+        let p = json!({"status": {
+            "containerStatuses": [running("app", false, 0)],
+            "initContainerStatuses": [terminated("migrate", json!({"exitCode": 1, "reason": "Error"}))],
+        }});
+        assert_eq!(LastTermination::from_pod(&p, Some("migrate")).unwrap().summary(), "exited 1 Error");
+    }
 
     fn pod(v: serde_json::Value) -> Pod {
         serde_json::from_value(v).unwrap()

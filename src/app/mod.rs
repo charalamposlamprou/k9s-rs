@@ -28,6 +28,7 @@ use crate::model::explain::Finding;
 use crate::model::filter::Filter;
 use crate::model::guardrail::{Verdict, evaluate};
 use crate::model::identity;
+use crate::model::pod_status::LastTermination;
 use crate::model::ports::{ForwardInfo, ForwardState, ForwardTarget, default_local};
 use crate::model::registry::{Registry, ResourceKind};
 use crate::model::rollout::RollbackTarget;
@@ -135,6 +136,12 @@ pub enum AppEvent {
     LogEnded {
         view: ViewId,
         error: Option<String>,
+    },
+    /// How the container whose previous logs a view shows ended; comes
+    /// before that view's `LogEnded`.
+    LastTermination {
+        view: ViewId,
+        info: LastTermination,
     },
     /// What gathering and judging an object came to.
     Explained {
@@ -822,6 +829,12 @@ impl App {
         match event {
             AppEvent::Input(Event::Key(key)) if key.kind != KeyEventKind::Release => {
                 self.dirty = true;
+                // A jump to the last error shows it until the next key.
+                for v in &mut self.views {
+                    if let View::Logs(l) = v {
+                        l.highlight = None;
+                    }
+                }
                 if keymap::global(key) == Some(Action::Quit) {
                     self.quit = true;
                     return Vec::new();
@@ -966,10 +979,20 @@ impl App {
                     self.dirty = true;
                 }
             }
+            AppEvent::LastTermination { view, info } => {
+                if let Some(View::Logs(l)) = self.views.iter_mut().find(|v| v.id() == view) {
+                    l.last_termination = Some(info);
+                    self.dirty = true;
+                }
+            }
             AppEvent::LogEnded { view, error } => {
                 if let Some(View::Logs(l)) = self.views.iter_mut().find(|v| v.id() == view) {
+                    let previous = l.previous && error.is_none();
                     l.ended = Some(error);
                     self.dirty = true;
+                    if previous && let Some(text) = l.jump_to_last_error() {
+                        self.flash_info(text);
+                    }
                 }
             }
             AppEvent::ContextSwitched { info, contexts, settings, remembered } => {
