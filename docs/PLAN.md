@@ -274,6 +274,17 @@ with the current view's keys.
 
   Each sort and filter iteration is two re-orders (the change, then back), so one re-order is
   about half the figure. Projection includes building the `Row`s from `DynamicObject`s.
+- Head-to-head against k9s and sofka on the same kind cluster (1529 pods, 10 trials, the method
+  from sofka's published benchmark): [docs/benchmarks/2026-12-06-k9s-rs-vs-k9s-vs-sofka.md](benchmarks/2026-12-06-k9s-rs-vs-k9s-vs-sofka.md).
+  Run it with `uv run --with pyte --with psutil scripts/bench-tui.py`.
+
+  | Median | k9s-rs | k9s | sofka |
+  |---|---:|---:|---:|
+  | startup to ready | 134 ms | 761 ms | 131 ms |
+  | RSS after ready | 45.9 MiB | 155.5 MiB | 63.9 MiB |
+  | idle CPU | 0.2% | 5.7% | 0.2% |
+  | filter apply / clear | 16 / 10 ms | 174 / 64 ms | 23 / 28 ms |
+  | open StatefulSets | 22 ms | 393 ms | 43 ms |
 
 ## 5. Engineering
 
