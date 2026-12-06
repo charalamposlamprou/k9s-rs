@@ -55,17 +55,36 @@ pub fn load_state(path: &Path) -> State {
     })
 }
 
-/// A lock this old was left by a copy that crashed: it's taken over.
-const STALE_LOCK: Duration = Duration::from_secs(5);
+/// How a save treats another copy's lock file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LockTimes {
+    /// A lock this old was left by a copy that crashed: it's taken over.
+    pub stale: Duration,
+    /// How long to wait for a fresh one before skipping the save.
+    pub wait: Duration,
+}
 
-/// How long a save waits for another copy's (fresh) lock before skipping.
-const LOCK_WAIT: Duration = Duration::from_secs(1);
+impl Default for LockTimes {
+    fn default() -> Self {
+        Self { stale: Duration::from_secs(5), wait: Duration::from_secs(1) }
+    }
+}
+
+/// `<path><ext>`, such as `state.toml.lock`.
+fn with_suffix(path: &Path, ext: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(ext);
+    PathBuf::from(name)
+}
 
 /// `<path>.lock`: held by the copy of k9s-rs that is saving.
 fn lock_path(path: &Path) -> PathBuf {
-    let mut name = path.as_os_str().to_owned();
-    name.push(".lock");
-    PathBuf::from(name)
+    with_suffix(path, ".lock")
+}
+
+/// `<path>.bak`: a broken state file, kept before it's replaced.
+fn backup_path(path: &Path) -> PathBuf {
+    with_suffix(path, ".bak")
 }
 
 /// Sets `context`'s entry in the state file at `path`, keeping the others:
@@ -75,18 +94,40 @@ fn lock_path(path: &Path) -> PathBuf {
 /// crash never leaves half a file. Blocks for up to about a second if
 /// another copy is saving, so it's run off the UI thread; if that copy
 /// still holds the lock, this save is skipped with an error (the next
-/// change saves again).
+/// change saves again). A file that doesn't parse is copied to
+/// `<path>.bak` before it's replaced; one that can't be read is left alone
+/// (an error).
 pub fn save_state(path: &Path, context: &str, entry: &Remembered) -> Result<(), String> {
-    save_locked(path, context, entry, STALE_LOCK, LOCK_WAIT)
+    save_state_with(path, context, entry, LockTimes::default())
 }
 
-fn save_locked(path: &Path, context: &str, entry: &Remembered, stale: Duration, wait: Duration) -> Result<(), String> {
+/// [`save_state`], with the lock's timings.
+pub fn save_state_with(path: &Path, context: &str, entry: &Remembered, lock: LockTimes) -> Result<(), String> {
     let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
     std::fs::create_dir_all(dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
-    let _lock = Lock::take(&lock_path(path), stale, wait)?;
-    let mut state = load_state(path);
+    let _lock = Lock::take(&lock_path(path), lock.stale, lock.wait)?;
+    let mut state = current(path)?;
     state.contexts.insert(context.to_owned(), entry.clone());
     write_atomic(path, dir, &state)
+}
+
+/// The state on disk, to merge into. A broken file is backed up first.
+fn current(path: &Path) -> Result<State, String> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(State::default()),
+        Err(e) => return Err(format!("reading {}: {e}", path.display())),
+    };
+    match toml::from_str(&text) {
+        Ok(state) => Ok(state),
+        Err(e) => {
+            let bak = backup_path(path);
+            std::fs::copy(path, &bak)
+                .map_err(|e| format!("backing up {} to {}: {e}", path.display(), bak.display()))?;
+            tracing::warn!(path = %path.display(), backup = %bak.display(), "replacing a broken state file: {e}");
+            Ok(State::default())
+        }
+    }
 }
 
 fn write_atomic(path: &Path, dir: &Path, state: &State) -> Result<(), String> {
@@ -257,10 +298,38 @@ mod tests {
         // Another copy is saving right now.
         std::fs::File::create(&lock).unwrap();
         let entry = Remembered { favorites: vec!["shop".into()], namespace: None };
-        let err = save_locked(&path, "kind-dev", &entry, STALE_LOCK, Duration::from_millis(100)).unwrap_err();
+        let times = LockTimes { wait: Duration::from_millis(100), ..LockTimes::default() };
+        let err = save_state_with(&path, "kind-dev", &entry, times).unwrap_err();
         assert!(err.contains("locked"), "{err}");
         assert!(lock.exists(), "the other copy's lock is left alone");
         assert!(!path.exists(), "nothing written");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn a_broken_file_is_backed_up_before_it_is_replaced() {
+        let d = dir("backup");
+        std::fs::create_dir_all(&d).unwrap();
+        let path = d.join("state.toml");
+        std::fs::write(&path, "contexts = 3\n[[[").unwrap();
+        let entry = Remembered { favorites: vec!["shop".into()], namespace: None };
+        save_state(&path, "kind-dev", &entry).unwrap();
+        assert_eq!(load_state(&path).contexts["kind-dev"], entry);
+        assert_eq!(std::fs::read_to_string(backup_path(&path)).unwrap(), "contexts = 3\n[[[");
+        assert_eq!(backup_path(&path), d.join("state.toml.bak"));
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn the_lock_is_removed_when_the_save_fails() {
+        let d = dir("failed-save");
+        // A directory where the file should be: neither read nor replaced.
+        let path = d.join("state.toml");
+        std::fs::create_dir_all(path.join("inside")).unwrap();
+        let err = save_state(&path, "kind-dev", &Remembered::default()).unwrap_err();
+        assert!(err.contains("state.toml"), "{err}");
+        assert!(!lock_path(&path).exists(), "lock left behind");
+        assert!(path.join("inside").is_dir(), "left alone");
         let _ = std::fs::remove_dir_all(d);
     }
 

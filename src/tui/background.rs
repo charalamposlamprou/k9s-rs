@@ -44,11 +44,17 @@ fn ask() -> Option<bool> {
     let mut out = io::stdout();
     out.write_all(QUERY).ok()?;
     out.flush().ok()?;
-    let start = Instant::now();
+    collect(Instant::now(), read_some)
+}
+
+/// Reads the replies to a query sent at `start`: `read` gets the deadline,
+/// [`CAP`] after `start`, and returns what came before it (`None` if
+/// nothing did). Stops at the DA1 reply.
+fn collect(start: Instant, mut read: impl FnMut(Instant) -> Option<Vec<u8>>) -> Option<bool> {
     let mut reply = Reply::default();
     // Keys typed meanwhile are read and dropped with the replies: they
     // can't be told apart, and startup is short.
-    while let Some(chunk) = read_some(start + CAP) {
+    while let Some(chunk) = read(start + CAP) {
         if reply.feed(&chunk) {
             break;
         }
@@ -250,46 +256,64 @@ mod tests {
         assert_eq!(feed(&[b"\x1b]11;rgb:0/0/0\x07", b"j"]), (Some(true), false, 2));
     }
 
-    /// Replays replies arriving at the given times since the query: what
-    /// was decided, and when reading stopped. Same rule as [`ask`]: wait up
-    /// to [`CAP`], and stop at once on DA1.
-    fn replay(events: &[(u64, &[u8])]) -> (Option<bool>, Duration) {
-        let mut reply = Reply::default();
-        for &(ms, chunk) in events {
-            let at = Duration::from_millis(ms);
-            if at > CAP {
-                break;
+    /// A terminal that sends `events`, each `(ms after the query, bytes)`:
+    /// what [`collect`] decided, the deadlines it read with (after the
+    /// `start` it was given), and the events it never read.
+    fn run(events: &[(u64, &[u8])]) -> (Option<bool>, Vec<Duration>, usize) {
+        let start = Instant::now();
+        let mut queue: std::collections::VecDeque<_> = events.iter().copied().collect();
+        let mut deadlines = Vec::new();
+        let dark = collect(start, |deadline| {
+            deadlines.push(deadline - start);
+            let &(ms, chunk) = queue.front()?;
+            // Honour the deadline, as `read_some` does.
+            if start + Duration::from_millis(ms) > deadline {
+                return None;
             }
-            if reply.feed(chunk) {
-                return (reply.dark, at);
-            }
-        }
-        (reply.dark, CAP)
+            queue.pop_front();
+            Some(chunk.to_vec())
+        });
+        (dark, deadlines, queue.len())
     }
 
     #[test]
-    fn a_silent_terminal_stops_at_the_cap_as_dark() {
-        let (dark, stopped) = replay(&[]);
-        assert_eq!(stopped, Duration::from_secs(1));
+    fn a_silent_terminal_waits_out_the_cap_as_dark() {
+        let (dark, deadlines, _) = run(&[]);
+        // One read, until start + CAP: 1 s, not less.
+        assert_eq!(deadlines, vec![CAP]);
+        assert_eq!(CAP, Duration::from_secs(1));
         // No answer: the caller's default, dark.
         assert_eq!(dark, None);
         assert!(dark.unwrap_or(true));
     }
 
     #[test]
-    fn a_first_byte_at_300ms_then_da1_is_used() {
-        // Over SSH: nothing at all for 300 ms, then the OSC 11 reply and DA1.
-        let events: &[(u64, &[u8])] = &[(300, b"\x1b]11;rgb:ffff/ffff/ffff\x07"), (320, b"\x1b[?62;22c")];
-        assert_eq!(replay(events), (Some(false), Duration::from_millis(320)));
-        // In one chunk, the same.
-        let one: &[(u64, &[u8])] = &[(300, b"\x1b]11;rgb:0/0/0\x07\x1b[?62;22c")];
-        assert_eq!(replay(one), (Some(true), Duration::from_millis(300)));
+    fn every_read_has_the_same_deadline_cap_after_the_query() {
+        let events: &[(u64, &[u8])] = &[(10, b"\x1b]11;"), (20, b"rgb:0/0/0\x07"), (30, b"\x1b[?62;22c")];
+        let (_, deadlines, _) = run(events);
+        assert_eq!(deadlines, vec![CAP; 3]);
     }
 
     #[test]
-    fn a_reply_without_da1_waits_out_the_cap() {
-        let (dark, stopped) = replay(&[(200, b"\x1b]11;rgb:0/0/"), (700, b"0\x07")]);
-        assert_eq!((dark, stopped), (Some(true), CAP));
+    fn a_first_byte_at_300ms_then_da1_is_used() {
+        // Over SSH: nothing at all for 300 ms, then the OSC 11 reply and DA1.
+        let events: &[(u64, &[u8])] = &[(300, b"\x1b]11;rgb:ffff/ffff/ffff\x07"), (320, b"\x1b[?62;22c")];
+        assert_eq!(run(events).0, Some(false));
+    }
+
+    #[test]
+    fn reading_stops_after_the_da1_chunk() {
+        let events: &[(u64, &[u8])] = &[(50, b"\x1b]11;rgb:0/0/0\x07"), (60, b"\x1b[?62;22c"), (70, b"j"), (80, b"k")];
+        let (dark, deadlines, unread) = run(events);
+        assert_eq!(dark, Some(true));
+        assert_eq!(deadlines.len(), 2, "no read after DA1");
+        assert_eq!(unread, 2);
+    }
+
+    #[test]
+    fn a_reply_after_the_cap_is_not_read() {
+        let (dark, deadlines, unread) = run(&[(1500, b"\x1b]11;rgb:0/0/0\x07\x1b[?62;22c")]);
+        assert_eq!((dark, deadlines.len(), unread), (None, 1, 1));
     }
 
     #[test]
