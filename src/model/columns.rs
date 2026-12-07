@@ -136,12 +136,15 @@ impl ColumnSet {
             Builtin::Pod => {
                 &[("READY", Text), ("STATUS", Text), ("RESTARTS", Number), ("IP", Text), ("NODE", Text), ("AGE", Age)]
             }
-            Builtin::Deployment => &[("READY", Text), ("UP-TO-DATE", Number), ("AVAILABLE", Number), ("AGE", Age)],
-            Builtin::StatefulSet => &[("READY", Text), ("AGE", Age)],
+            Builtin::Deployment => {
+                &[("READY", Text), ("STATUS", Text), ("UP-TO-DATE", Number), ("AVAILABLE", Number), ("AGE", Age)]
+            }
+            Builtin::StatefulSet => &[("READY", Text), ("STATUS", Text), ("AGE", Age)],
             Builtin::DaemonSet => &[
                 ("DESIRED", Number),
                 ("CURRENT", Number),
                 ("READY", Number),
+                ("STATUS", Text),
                 ("UP-TO-DATE", Number),
                 ("AVAILABLE", Number),
                 ("AGE", Age),
@@ -468,6 +471,38 @@ fn replicas_health(ready: i32, desired: i32) -> Health {
     if ready >= desired { Health::Ok } else { Health::Warn }
 }
 
+/// The STATUS cell and row health of a workload that rolls out replicas.
+fn rollout_status(desired: i32, ready: i32, updated: i32) -> (&'static str, Health) {
+    if desired == 0 {
+        ("Scaled to 0", Health::Done)
+    } else if updated < desired || ready < desired {
+        ("Progressing", Health::Warn)
+    } else {
+        ("Ready", Health::Ok)
+    }
+}
+
+/// A Deployment's STATUS. Scaled to 0 comes first so a stale failing condition on an idle deployment does not
+/// show; then Unavailable (what the workload is now) before Stalled (why a rollout stopped); then the rollout.
+fn deployment_status(d: &Deployment) -> (&'static str, Health) {
+    let desired = d.spec.as_ref().and_then(|s| s.replicas).unwrap_or(1);
+    let st = d.status.clone().unwrap_or_default();
+    if desired == 0 {
+        return ("Scaled to 0", Health::Done);
+    }
+    let conditions = st.conditions.as_deref().unwrap_or_default();
+    if conditions.iter().any(|c| c.type_ == "Available" && c.status == "False") {
+        return ("Unavailable", Health::Error);
+    }
+    let deadline = |c: &&k8s_openapi::api::apps::v1::DeploymentCondition| {
+        c.type_ == "Progressing" && c.reason.as_deref() == Some("ProgressDeadlineExceeded")
+    };
+    if conditions.iter().any(|c| deadline(&c)) {
+        return ("Stalled", Health::Error);
+    }
+    rollout_status(desired, st.ready_replicas.unwrap_or(0), st.updated_replicas.unwrap_or(0))
+}
+
 fn builtin_cells(b: Builtin, obj: &DynamicObject) -> (Vec<String>, Health) {
     let n = |i: Option<i32>| i.unwrap_or(0).to_string();
     match b {
@@ -482,31 +517,41 @@ fn builtin_cells(b: Builtin, obj: &DynamicObject) -> (Vec<String>, Health) {
         Builtin::Deployment => {
             let Some(d) = typed::<Deployment>(obj) else { return (Vec::new(), Health::Warn) };
             let desired = d.spec.as_ref().and_then(|s| s.replicas).unwrap_or(1);
+            let (status, health) = deployment_status(&d);
             let st = d.status.unwrap_or_default();
             let ready = st.ready_replicas.unwrap_or(0);
-            (
-                vec![format!("{ready}/{desired}"), n(st.updated_replicas), n(st.available_replicas), String::new()],
-                replicas_health(ready, desired),
-            )
+            let cells = vec![
+                format!("{ready}/{desired}"),
+                status.to_owned(),
+                n(st.updated_replicas),
+                n(st.available_replicas),
+                String::new(),
+            ];
+            (cells, health)
         }
         Builtin::StatefulSet => {
             let Some(s) = typed::<StatefulSet>(obj) else { return (Vec::new(), Health::Warn) };
             let desired = s.spec.as_ref().and_then(|s| s.replicas).unwrap_or(1);
-            let ready = s.status.and_then(|s| s.ready_replicas).unwrap_or(0);
-            (vec![format!("{ready}/{desired}"), String::new()], replicas_health(ready, desired))
+            let st = s.status.unwrap_or_default();
+            let ready = st.ready_replicas.unwrap_or(0);
+            let (status, health) = rollout_status(desired, ready, st.updated_replicas.unwrap_or(0));
+            (vec![format!("{ready}/{desired}"), status.to_owned(), String::new()], health)
         }
         Builtin::DaemonSet => {
             let Some(d) = typed::<DaemonSet>(obj) else { return (Vec::new(), Health::Warn) };
             let s = d.status.unwrap_or_default();
+            let (status, health) =
+                rollout_status(s.desired_number_scheduled, s.number_ready, s.updated_number_scheduled.unwrap_or(0));
             let cells = vec![
                 s.desired_number_scheduled.to_string(),
                 s.current_number_scheduled.to_string(),
                 s.number_ready.to_string(),
+                status.to_owned(),
                 n(s.updated_number_scheduled),
                 n(s.number_available),
                 String::new(),
             ];
-            (cells, replicas_health(s.number_ready, s.desired_number_scheduled))
+            (cells, health)
         }
         Builtin::ReplicaSet => {
             let Some(r) = typed::<ReplicaSet>(obj) else { return (Vec::new(), Health::Warn) };
