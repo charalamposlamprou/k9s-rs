@@ -190,6 +190,26 @@ impl Drop for TuiGuard {
     }
 }
 
+/// Runs `connect` on the runtime while `detect` asks the terminal here, and
+/// returns both once both are done: startup waits for the slower of the two,
+/// not for one after the other. `connect` must not write to the terminal,
+/// and its outcome (an error too) is only acted on once `detect` is done.
+pub fn connect_while_detecting<T: Send + 'static>(
+    rt: &Runtime,
+    connect: impl Future<Output = Result<T>> + Send + 'static,
+    detect: impl FnOnce() -> Option<bool>,
+) -> (Result<T>, Option<bool>) {
+    let connecting = rt.spawn(connect);
+    let dark = detect();
+    let connected = match rt.block_on(connecting) {
+        Ok(res) => res,
+        // As if it had run here: a panic stays a panic.
+        Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+        Err(e) => Err(e.into()),
+    };
+    (connected, dark)
+}
+
 /// `dark_background` is what [`background::detect`] found (dark if it
 /// found nothing), for the `auto` skin on every `:ctx`. `config` is the
 /// connector's: a config saved from `:config` is put there.
@@ -1500,6 +1520,66 @@ mod tests {
     fn target(name: &str) -> ObjectRef {
         let kind = crate::model::registry::Registry::builtin().lookup("po").unwrap().clone();
         ObjectRef { kind, namespace: Some("shop".into()), name: name.into() }
+    }
+
+    fn runtime() -> Runtime {
+        tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap()
+    }
+
+    const SLOW: Duration = Duration::from_millis(300);
+
+    #[test]
+    fn connect_runs_while_the_terminal_answers() {
+        let rt = runtime();
+        let started = std::time::Instant::now();
+        let connect = async {
+            tokio::time::sleep(SLOW).await;
+            Ok("cluster")
+        };
+        let detect = || {
+            std::thread::sleep(SLOW);
+            Some(false)
+        };
+        let (cluster, dark) = connect_while_detecting(&rt, connect, detect);
+        let took = started.elapsed();
+        assert_eq!((cluster.unwrap(), dark), ("cluster", Some(false)));
+        // The slower of the two, not both in turn.
+        assert!(took >= SLOW && took < SLOW * 3 / 2, "took {took:?}");
+    }
+
+    #[test]
+    fn a_failed_connect_waits_for_the_terminal_and_keeps_its_error() {
+        let rt = runtime();
+        let detected = Arc::new(AtomicBool::new(false));
+        let seen = detected.clone();
+        // Fails at once, while the terminal is still being asked.
+        let connect = async move {
+            let detecting = !seen.load(Ordering::SeqCst);
+            Err::<(), _>(anyhow::anyhow!("no route to host")).map_err(|e| e.context(detecting))
+        };
+        let detect = || {
+            std::thread::sleep(SLOW);
+            detected.store(true, Ordering::SeqCst);
+            None
+        };
+        let (cluster, dark) = connect_while_detecting(&rt, connect, detect);
+        // Detection finished before the error was handed back.
+        assert!(detected.load(Ordering::SeqCst));
+        assert_eq!(dark, None);
+        let err = cluster.unwrap_err();
+        assert_eq!(format!("{err:#}"), "true: no route to host");
+    }
+
+    #[test]
+    #[should_panic(expected = "connector bug")]
+    fn a_panicking_connect_still_panics() {
+        let rt = runtime();
+        let connect = async {
+            panic!("connector bug");
+            #[allow(unreachable_code)]
+            Ok(())
+        };
+        let _ = connect_while_detecting(&rt, connect, || None);
     }
 
     #[tokio::test]
