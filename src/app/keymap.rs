@@ -30,6 +30,8 @@ pub enum Action {
     SortAge,
     SortStatus,
     SortNamespace,
+    SortCpu,
+    SortMem,
     /// 0 is all namespaces, 1-9 the remembered ones.
     Namespace(u8),
     Enter,
@@ -190,6 +192,8 @@ pub fn table(key: KeyEvent) -> Option<Action> {
         KeyCode::Char('A') => Action::SortAge,
         KeyCode::Char('S') => Action::SortStatus,
         KeyCode::Char('P') => Action::SortNamespace,
+        KeyCode::Char('C') => Action::SortCpu,
+        KeyCode::Char('M') => Action::SortMem,
         KeyCode::Char(c @ '0'..='9') => Action::Namespace(c as u8 - b'0'),
         _ => return None,
     };
@@ -329,6 +333,11 @@ mod tests {
         assert_eq!(table(shift('A')), Some(Action::SortAge));
         assert_eq!(table(shift('S')), Some(Action::SortStatus));
         assert_eq!(table(shift('P')), Some(Action::SortNamespace));
+        assert_eq!(table(shift('C')), Some(Action::SortCpu));
+        assert_eq!(table(shift('M')), Some(Action::SortMem));
+        // A terminal without the keyboard protocol sends the capital alone.
+        assert_eq!(table(c('C')), Some(Action::SortCpu));
+        assert_eq!(table(c('M')), Some(Action::SortMem));
         assert_eq!(table(c('0')), Some(Action::Namespace(0)));
         assert_eq!(table(c('7')), Some(Action::Namespace(7)));
         assert_eq!(table(k(KeyCode::Enter)), Some(Action::Enter));

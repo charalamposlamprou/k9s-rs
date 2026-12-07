@@ -4207,3 +4207,85 @@ fn the_grid_offers_j_json_in_logs() {
     let g = grid(&render_at(&mut app, 120, 12));
     assert!(g.contains("<J> json"), "{g}");
 }
+
+fn set_usage(app: &mut App, usage: &[crate::cluster::Usage]) {
+    match app.views.last_mut() {
+        Some(View::Table(t)) => t.model.set_usage(Some(usage)),
+        _ => panic!("no table on top"),
+    }
+}
+
+fn use_of(ns: &str, name: &str, cpu_milli: u64, mem_bytes: u64) -> crate::cluster::Usage {
+    crate::cluster::Usage { namespace: ns.into(), name: name.into(), cpu_milli, mem_bytes }
+}
+
+#[test]
+fn pods_show_cpu_and_mem_between_node_and_age_and_dashes_before_the_first_sample() {
+    let mut app = app("shop", false);
+    pods(
+        &mut app,
+        &[("shop", "web-1", 3600), ("shop", "api-2", 7200), ("shop", "fresh-3", 60), ("shop", "big-4", 9000)],
+    );
+    let plain = render_at(&mut app, 120, 10);
+    assert!(!plain.contains("CPU") && !plain.contains("MEM"), "no metrics, no columns:\n{plain}");
+    set_usage(
+        &mut app,
+        &[
+            use_of("shop", "web-1", 250, 128 << 20),
+            use_of("shop", "api-2", 1250, 1536 << 20),
+            use_of("shop", "big-4", 12_000, 20 << 30),
+        ],
+    );
+    let screen = render_at(&mut app, 120, 12);
+    insta::assert_snapshot!(screen);
+}
+
+#[test]
+fn nodes_show_cpu_mem_and_their_shares() {
+    let mut app = app("shop", false);
+    keys(&mut app, ":no\n");
+    let node = |name: &str, alloc| {
+        Arc::new(Row {
+            key: name.into(),
+            name: name.into(),
+            cells: vec![
+                "Ready".into(),
+                "worker".into(),
+                "7".into(),
+                "v1.35.0".into(),
+                "172.18.0.2".into(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+            ]
+            .into(),
+            allocatable: alloc,
+            created: Some(T0),
+            ..Row::default()
+        })
+    };
+    let id = match app.top() {
+        Some(View::Table(t)) => t.id,
+        _ => panic!(),
+    };
+    app.update(AppEvent::Rows {
+        view: id,
+        rows: vec![node("kind-worker", Some((4000, 8 << 30))), node("kind-worker2", None)],
+        relist: true,
+        at: std::time::Instant::now(),
+    });
+    set_usage(&mut app, &[use_of("", "kind-worker", 1000, 3 << 30), use_of("", "kind-worker2", 500, 1 << 30)]);
+    insta::assert_snapshot!(render_at(&mut app, 120, 10));
+}
+
+#[test]
+fn on_a_narrow_terminal_ip_and_node_give_way_before_cpu_and_mem() {
+    let mut app = app("shop", false);
+    pods(&mut app, &[("shop", "web-1", 3600)]);
+    set_usage(&mut app, &[use_of("shop", "web-1", 250, 128 << 20)]);
+    let screen = render_at(&mut app, 80, 8);
+    assert!(screen.contains("CPU") && screen.contains("MEM") && screen.contains("250m"), "{screen}");
+    assert!(!screen.contains("NODE") && !screen.contains("10.0.0.0"), "optional columns go first:\n{screen}");
+}

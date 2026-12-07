@@ -135,10 +135,10 @@ pub fn headline(input: &ExplainInput) -> String {
     let kind = t.types.as_ref().map_or("", |t| t.kind.as_str());
     let name = t.metadata.name.as_deref().unwrap_or("?");
     let summary = match kind {
-        "Pod" => typed::<Pod>(t).map(|p| {
-            let s = pod_status::summarize(&p);
-            format!("{} ({} ready)", s.status, s.ready)
-        }),
+        "Pod" => {
+            let s = pod_status::summarize(t);
+            Some(format!("{} ({} ready)", s.status, s.ready))
+        }
         "Deployment" => typed::<Deployment>(t).map(|d| {
             let desired = d.spec.as_ref().and_then(|s| s.replicas).unwrap_or(1);
             let ready = d.status.as_ref().and_then(|s| s.ready_replicas).unwrap_or(0);

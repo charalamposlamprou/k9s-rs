@@ -45,8 +45,37 @@ fn pod() {
                 {"name": "a", "ready": true, "restartCount": 2, "image": "x", "imageID": "", "state": {"running": {}}}]}
         }),
     );
-    assert_eq!(cells(&r), vec!["1/1", "Running", "2", "10.0.0.7", "node-a", ""]);
+    assert_eq!(cells(&r), vec!["1/1", "Running", "2", "10.0.0.7", "node-a", "", "", ""]);
     assert_eq!(r.health, Health::Ok);
+}
+
+#[test]
+fn a_pod_without_an_ip_or_node_shows_none() {
+    for (spec, status) in [
+        (json!({"containers": [{"name": "a"}]}), json!({"phase": "Pending"})),
+        (json!({"nodeName": "", "containers": [{"name": "a"}]}), json!({"phase": "Pending", "podIP": null})),
+    ] {
+        let r = row(
+            "po",
+            json!({"apiVersion": "v1", "kind": "Pod", "metadata": {"name": "web-1"}, "spec": spec, "status": status}),
+        );
+        assert_eq!(&cells(&r)[3..5], ["<none>", "<none>"], "IP and NODE");
+    }
+}
+
+#[test]
+fn a_pod_that_is_not_a_valid_pod_still_gets_its_cells_best_effort() {
+    // Intentional: the untyped projection reads what it can, where the typed
+    // round trip used to give up with no cells and a warning.
+    let r = row(
+        "po",
+        json!({
+            "apiVersion": "v1", "kind": "Pod", "metadata": {"name": "odd"},
+            "spec": {"nodeName": "node-a", "containers": "nope"},
+            "status": {"phase": "Running", "podIP": 7}
+        }),
+    );
+    assert_eq!(&cells(&r)[3..5], ["<none>", "node-a"], "a non-string IP is none, the node is still read");
 }
 
 #[test]
@@ -96,10 +125,15 @@ fn node() {
                        "nodeInfo": {"kubeletVersion": "v1.33.1", "architecture": "", "bootID": "", "containerRuntimeVersion": "",
                                     "kernelVersion": "", "kubeProxyVersion": "", "machineID": "", "operatingSystem": "",
                                     "osImage": "", "systemUUID": ""},
-                       "addresses": [{"type": "InternalIP", "address": "172.18.0.2"}]}
+                       "addresses": [{"type": "InternalIP", "address": "172.18.0.2"}],
+                       "allocatable": {"cpu": "4", "memory": "8Gi"}}
         }),
     );
-    assert_eq!(cells(&r), vec!["Ready,SchedulingDisabled", "control-plane", "…", "v1.33.1", "172.18.0.2", ""]);
+    assert_eq!(
+        cells(&r),
+        vec!["Ready,SchedulingDisabled", "control-plane", "…", "v1.33.1", "172.18.0.2", "", "", "", "", ""]
+    );
+    assert_eq!(r.allocatable, Some((4000, 8 << 30)), "what %CPU and %MEM divide by");
     assert_eq!(r.health, Health::Warn);
 }
 

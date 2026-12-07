@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # A throwaway KinD cluster for trying k9s-rs against a real API server.
 #
-#   scripts/dev-cluster.sh up      create the cluster (idempotent)
+#   scripts/dev-cluster.sh up      create the cluster, with metrics-server (idempotent)
 #   scripts/dev-cluster.sh seed    create test workloads (idempotent)
 #   scripts/dev-cluster.sh load N  N Pending pods across 50 namespaces (load-00…)
 #   scripts/dev-cluster.sh unload  remove them
@@ -34,6 +34,26 @@ need() {
 
 exists() { kind get clusters 2>/dev/null | grep -qx "$NAME"; }
 
+# Pinned, so a fresh cluster always gets the same manifest.
+METRICS_SERVER_VERSION=v0.7.2
+
+# KinD's kubelets have self-signed certs, hence --kubelet-insecure-tls.
+metrics_server() {
+  local k=(kubectl --context "$CTX")
+  if ! "${k[@]}" -n kube-system get deployment metrics-server >/dev/null 2>&1; then
+    echo "dev-cluster: installing metrics-server ${METRICS_SERVER_VERSION}…"
+    "${k[@]}" apply -f "https://github.com/kubernetes-sigs/metrics-server/releases/download/$METRICS_SERVER_VERSION/components.yaml" >/dev/null
+  fi
+  # Patched whenever the flag is missing, not just on a fresh install: an
+  # earlier run that stopped after the apply must not leave it unpatched.
+  if ! "${k[@]}" -n kube-system get deployment metrics-server -o jsonpath='{.spec.template.spec.containers[0].args}' 2>/dev/null \
+    | grep -q -- '--kubelet-insecure-tls'; then
+    "${k[@]}" -n kube-system patch deployment metrics-server --type=json \
+      -p '[{"op":"add","path":"/spec/template/spec/containers/0/args/-","value":"--kubelet-insecure-tls"}]' >/dev/null
+  fi
+  "${k[@]}" -n kube-system wait --for=condition=Available deployment/metrics-server --timeout=180s >/dev/null
+}
+
 up() {
   need docker kind kubectl
   docker info >/dev/null 2>&1 || { echo "dev-cluster: Docker isn't running" >&2; exit 2; }
@@ -47,6 +67,8 @@ up() {
     kind create cluster --name "$NAME" --wait 180s >/dev/null
     touch "$MARK"
   fi
+  # Optional: `up` must work offline, where the manifest can't be fetched.
+  metrics_server || echo "dev-cluster: warning: metrics-server isn't available; CPU/MEM columns stay hidden" >&2
   kubectl --context "$CTX" version 2>/dev/null | sed -n 's/^Server Version: /dev-cluster: server /p'
 }
 

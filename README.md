@@ -21,7 +21,10 @@ Inspired by [k9s](https://github.com/derailed/k9s). This is an independent rewri
   trigger, Deployment rollback
 - Background port-forwards (`shift-f`, `:pf`)
 - A config file: defaults, aliases, per-context read-only, guardrails, skins
-- Snappy with thousands of pods
+- CPU and MEM columns for pods and nodes when metrics-server is installed
+- Snappy with thousands of pods: in a head-to-head with k9s and sofka it starts fastest,
+  uses the least memory and filters fastest, and ties sofka on idle CPU
+  ([benchmarks](docs/benchmarks/2026-12-07-k9s-rs-vs-k9s-vs-sofka.md))
 - Safe by default: every destructive action asks first, `--readonly` disables them all,
   and Secrets are never shown decoded unless you ask
 
@@ -135,7 +138,7 @@ doesn't fit, it is a single line. `?` lists every key.
 | `?` | help, opened on the current view's keys (titled by what you are looking at: Pods, Nodes, YAML, Logs…), then Global, Tables, Documents, Logs and `:` commands. `/` searches the keys and descriptions (`enter` keeps the search, `esc` clears it, then closes); `]` / `[` jump to the next / previous section |
 | `/` | filter rows as you type: a case-insensitive regex over name, namespace and columns; `/!x` inverts. `/-f text` matches names fuzzily (letters in order); `/-l app=web` filters by label selector on the server (on enter; `esc` clears it) |
 | `0`…`9` | namespace: `0` all, `1`–`9` the ones shown beside the breadcrumb |
-| `N` `A` `S` `P` (shift) | sort by name, age, status, namespace; again to reverse |
+| `N` `A` `S` `P` `C` `M` (shift) | sort by name, age, status, namespace, CPU, memory; again to reverse |
 | `j`/`k`, `↑`/`↓`, `pgup`/`pgdn`, `g`/`G` | move |
 | `←` / `→`, `shift-←` / `shift-→` | in a table with columns out of sight (the title shows `‹` / `›`): scroll the columns sideways, NAME (and NAMESPACE) pinned / jump to either end |
 | `esc` | clear the filter (then faults), then back |
@@ -197,6 +200,14 @@ connection ends when the pod closes or has sent nothing for 30 s. A client that
 closes completely is counted in `:pf` for up to 30 s, because the pod isn't
 told it left. Forwarding changes nothing in the cluster, so it works in read-only
 mode too.
+
+### Metrics
+
+When the cluster serves `metrics.k8s.io` (metrics-server), pods get CPU and MEM columns
+and nodes get CPU, MEM, %CPU and %MEM (of allocatable). They refresh every 15 s for the
+table on screen. `-` means no sample yet, for example a pod that just started. Without
+metrics the columns aren't shown at all, and a metrics-server installed later is picked up
+within a minute, with no restart. `C` and `M` (shift) sort by them.
 
 ### Config file
 
@@ -377,7 +388,8 @@ is on.
 cargo test
 cargo clippy --all-targets -- -D warnings
 
-# A throwaway KinD cluster with its own kubeconfig (~/.kube/config is untouched)
+# A throwaway KinD cluster with its own kubeconfig (~/.kube/config is untouched);
+# `up` also installs metrics-server v0.7.2
 scripts/dev-cluster.sh up && scripts/dev-cluster.sh seed
 cargo run -- --kubeconfig .dev/kubeconfig
 scripts/dev-cluster.sh down
@@ -387,7 +399,9 @@ uv run --with pyte scripts/tui_drive.py -s 'wait:k8s v1' -s screen -s 'keys:q' -
   -- target/debug/k9s-rs --kubeconfig .dev/kubeconfig
 ```
 
-The plan and milestone status are in [docs/PLAN.md](docs/PLAN.md).
+The plan and milestone status are in [docs/PLAN.md](docs/PLAN.md). The head-to-head
+benchmark against k9s and sofka is `scripts/bench-tui.py`; results are in
+[docs/benchmarks](docs/benchmarks).
 
 ## Releasing
 

@@ -229,7 +229,7 @@ pub fn sections(app: &App) -> Vec<Section> {
                 ("-", "the view you were on before"),
                 ("^z", "show only rows that need attention"),
                 ("0 1-9", "all namespaces, a namespace shown beside the breadcrumb"),
-                ("N A S P", "sort by name, age, status, namespace (again: reverse)"),
+                ("N A S P C M", "sort by name, age, status, namespace, cpu, memory (again: reverse)"),
             ],
         ),
         s(

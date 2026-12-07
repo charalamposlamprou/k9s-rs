@@ -86,6 +86,9 @@ pub struct Memory {
 }
 /// Don't hold a CRD's table back for long waiting on its columns.
 const CRD_TIMEOUT: Duration = Duration::from_secs(3);
+/// A usage poll that takes longer than this counts as failed: the columns
+/// hide until a poll answers.
+const USAGE_TIMEOUT: Duration = Duration::from_secs(5);
 
 type Term = Terminal<CrosstermBackend<io::Stdout>>;
 
@@ -187,6 +190,27 @@ impl Drop for TuiGuard {
     }
 }
 
+/// Runs `prepare` on the runtime while `detect` asks the terminal here, and
+/// returns both once both are done: startup waits for the slower of the two,
+/// not for one after the other. `prepare` must leave the terminal alone (no
+/// credential plugin: see [`KubeCluster::prepare`]), and its outcome, an
+/// error too, is only acted on once `detect` is done.
+pub fn prepare_while_detecting<T: Send + 'static>(
+    rt: &Runtime,
+    prepare: impl Future<Output = Result<T>> + Send + 'static,
+    detect: impl FnOnce() -> Option<bool>,
+) -> (Result<T>, Option<bool>) {
+    let preparing = rt.spawn(prepare);
+    let dark = detect();
+    let prepared = match rt.block_on(preparing) {
+        Ok(res) => res,
+        // As if it had run here: a panic stays a panic.
+        Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+        Err(e) => Err(e.into()),
+    };
+    (prepared, dark)
+}
+
 /// `dark_background` is what [`background::detect`] found (dark if it
 /// found nothing), for the `auto` skin on every `:ctx`. `config` is the
 /// connector's: a config saved from `:config` is put there.
@@ -239,6 +263,8 @@ async fn event_loop(
         takeovers: Vec::new(),
         tx: tx.clone(),
         tasks: HashMap::new(),
+        polls: HashMap::new(),
+        usage_logged: Arc::default(),
         version: None,
         forwards: Forwards::default(),
         saver: Saver::new(memory),
@@ -468,6 +494,10 @@ struct Executor {
     tx: UnboundedSender<AppEvent>,
     /// What runs for each view: a watch or a log stream.
     tasks: HashMap<ViewId, JoinHandle<()>>,
+    /// The usage poll in flight for each view.
+    polls: HashMap<ViewId, JoinHandle<()>>,
+    /// Whether this cluster's failed usage poll was logged: once per context.
+    usage_logged: Arc<AtomicBool>,
     /// The server version fetch of the current cluster.
     version: Option<JoinHandle<()>>,
     forwards: Forwards,
@@ -708,6 +738,8 @@ impl Executor {
         Some(match result {
             Ok((cluster, settings)) => {
                 self.stop_all();
+                // The new context's first failed poll is logged again.
+                self.usage_logged = Arc::default();
                 // Actions on the old cluster run on, but out of sight; their
                 // results still flash.
                 self.first_live_action = self.last_action + 1;
@@ -805,6 +837,39 @@ impl Executor {
             Effect::Unwatch(view) => {
                 if let Some(h) = self.tasks.remove(&view) {
                     h.abort();
+                }
+                if let Some(h) = self.polls.remove(&view) {
+                    h.abort();
+                }
+            }
+            Effect::PollUsage { view, kind, namespace, label_selector, generation } => {
+                let logged = self.usage_logged.clone();
+                let task = tokio::spawn(async move {
+                    // Any failure (not served, refused, slow) is the same to the
+                    // table: no columns. Said once per context, never flashed.
+                    let rows = match tokio::time::timeout(
+                        USAGE_TIMEOUT,
+                        cluster.usage(kind, namespace.as_deref(), label_selector.as_deref()),
+                    )
+                    .await
+                    {
+                        Ok(Ok(rows)) => Ok(rows),
+                        Ok(Err(e)) => Err(e.to_string()),
+                        Err(_) => Err("timed out".to_owned()),
+                    };
+                    match &rows {
+                        Err(e) if !logged.swap(true, Ordering::SeqCst) => {
+                            tracing::debug!("usage of {kind:?} unavailable on {}: {e}", cluster.info().context);
+                        }
+                        // Working again: the next failure is news.
+                        Ok(_) => logged.store(false, Ordering::SeqCst),
+                        Err(_) => {}
+                    }
+                    let _ = tx.send(AppEvent::Usage { view, generation, rows });
+                });
+                // One poll per view at a time.
+                if let Some(old) = self.polls.insert(view, task) {
+                    old.abort();
                 }
             }
             Effect::Fetch { view, target, what } => {
@@ -1006,7 +1071,7 @@ impl Executor {
     }
 
     fn stop_all(&mut self) {
-        for (_, h) in self.tasks.drain() {
+        for (_, h) in self.tasks.drain().chain(self.polls.drain()) {
             h.abort();
         }
         if let Some(h) = self.version.take() {
@@ -1465,6 +1530,66 @@ mod tests {
         ObjectRef { kind, namespace: Some("shop".into()), name: name.into() }
     }
 
+    fn runtime() -> Runtime {
+        tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap()
+    }
+
+    const SLOW: Duration = Duration::from_millis(300);
+
+    #[test]
+    fn the_kubeconfig_is_read_while_the_terminal_answers() {
+        let rt = runtime();
+        let prepared = Arc::new(AtomicBool::new(false));
+        let done = prepared.clone();
+        let prepare = async move {
+            tokio::time::sleep(SLOW / 3).await;
+            done.store(true, Ordering::SeqCst);
+            Ok("cluster")
+        };
+        let detect = || {
+            std::thread::sleep(SLOW);
+            // Ready before the terminal answered: the two overlapped.
+            prepared.load(Ordering::SeqCst)
+        };
+        let (cluster, overlapped) = prepare_while_detecting(&rt, prepare, || Some(detect()));
+        assert_eq!((cluster.unwrap(), overlapped), ("cluster", Some(true)));
+    }
+
+    #[test]
+    fn a_failed_connect_waits_for_the_terminal_and_keeps_its_error() {
+        let rt = runtime();
+        let detected = Arc::new(AtomicBool::new(false));
+        let seen = detected.clone();
+        // Fails at once, while the terminal is still being asked.
+        let connect = async move {
+            let detecting = !seen.load(Ordering::SeqCst);
+            Err::<(), _>(anyhow::anyhow!("no route to host")).map_err(|e| e.context(detecting))
+        };
+        let detect = || {
+            std::thread::sleep(SLOW);
+            detected.store(true, Ordering::SeqCst);
+            None
+        };
+        let (cluster, dark) = prepare_while_detecting(&rt, connect, detect);
+        // Detection finished before the error was handed back.
+        assert!(detected.load(Ordering::SeqCst));
+        assert_eq!(dark, None);
+        let err = cluster.unwrap_err();
+        assert_eq!(format!("{err:#}"), "true: no route to host");
+    }
+
+    #[test]
+    #[should_panic(expected = "connector bug")]
+    fn a_panicking_connect_still_panics() {
+        let rt = runtime();
+        let connect = async {
+            panic!("connector bug");
+            #[allow(unreachable_code)]
+            Ok(())
+        };
+        let _ = prepare_while_detecting(&rt, connect, || None);
+    }
+
     #[tokio::test]
     async fn bulk_delete_summarizes() {
         let cluster = Arc::new(FakeCluster::new());
@@ -1851,6 +1976,41 @@ mod tests {
         assert!(rx.try_recv().is_err(), "nothing counted after the view is gone");
     }
 
+    #[tokio::test]
+    async fn a_usage_poll_answers_with_the_usage_or_the_error_and_stops_with_its_view() {
+        use crate::cluster::{Usage, UsageKind};
+        let cluster = Arc::new(FakeCluster::new());
+        let (mut exec, mut rx) = executor(cluster.clone());
+        let poll = |generation| Effect::PollUsage {
+            view: 4,
+            kind: UsageKind::Pods,
+            namespace: Some("shop".into()),
+            label_selector: None,
+            generation,
+        };
+        // No metrics API: an error answer (the app hides the columns), no panic.
+        exec.run(poll(1));
+        match rx.recv().await {
+            Some(AppEvent::Usage { view: 4, generation: 1, rows: Err(_) }) => {}
+            other => panic!("{other:?}"),
+        }
+        assert!(exec.usage_logged.load(Ordering::SeqCst), "logged, once per context");
+        let usage = Usage { namespace: "shop".into(), name: "web-1".into(), cpu_milli: 5, mem_bytes: 7 };
+        *cluster.pod_usage.lock().unwrap() = Some(vec![usage.clone()]);
+        exec.run(poll(2));
+        match rx.recv().await {
+            Some(AppEvent::Usage { view: 4, generation: 2, rows: Ok(rows) }) => assert_eq!(rows, vec![usage]),
+            other => panic!("{other:?}"),
+        }
+        assert!(!exec.usage_logged.load(Ordering::SeqCst), "working again: the next failure is logged anew");
+        // Leaving the view (or switching context) stops a poll still running.
+        exec.run(poll(3));
+        exec.run(Effect::Unwatch(4));
+        assert!(exec.polls.is_empty());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(rx.try_recv().is_err(), "nothing arrives from a stopped poll");
+    }
+
     /// An executor on `cluster`, and the events its tasks send back.
     fn executor(cluster: Arc<FakeCluster>) -> (Executor, mpsc::UnboundedReceiver<AppEvent>) {
         let (tx, rx) = mpsc::unbounded_channel();
@@ -1867,6 +2027,8 @@ mod tests {
             takeovers: Vec::new(),
             tx,
             tasks: HashMap::new(),
+            polls: HashMap::new(),
+            usage_logged: Arc::default(),
             version: None,
             forwards: Forwards::default(),
             saver: Saver::new(memory),

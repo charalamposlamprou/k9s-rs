@@ -24,6 +24,10 @@ pub struct Row {
     /// One per column of the kind's column set. Age columns are left empty
     /// and drawn from `created`.
     pub cells: Box<[String]>,
+    /// For nodes: allocatable CPU (millicores) and memory (bytes), which
+    /// %CPU and %MEM divide the node's usage by. A field, not hidden cells,
+    /// so a filter never matches them.
+    pub allocatable: Option<(u64, u64)>,
     /// Creation time, Unix seconds.
     pub created: Option<i64>,
     pub health: Health,

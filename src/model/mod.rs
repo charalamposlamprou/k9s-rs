@@ -11,6 +11,7 @@ pub mod identity;
 pub mod jsonpath;
 pub mod pod_status;
 pub mod ports;
+pub mod quantity;
 pub mod registry;
 pub mod rollout;
 pub mod row;

@@ -10,9 +10,16 @@ use k9s_rs::cli::{Args, Sub};
 use k9s_rs::cluster::Cluster;
 use k9s_rs::cluster::disconnected::Disconnected;
 use k9s_rs::cluster::kube::{ConnectOpts, KubeCluster, Startup, connect_opts, load_contexts, startup};
-use k9s_rs::config::SharedConfig;
+use k9s_rs::config::{Settings, SharedConfig};
 use k9s_rs::ui::theme::{self, Palette};
 use k9s_rs::{config, logging, state, tui, update};
+
+/// Where startup stands once the terminal has answered.
+enum Begin {
+    Connected(Box<KubeCluster>, Settings),
+    /// The picker, with why, if it wasn't asked for.
+    Pick(Option<String>),
+}
 
 fn main() -> Result<()> {
     let args = Args::parse();
@@ -66,8 +73,21 @@ fn main() -> Result<()> {
         bail!("k9s-rs needs an interactive terminal");
     }
     // Before the TUI, so the reply never reaches the key reader; once, as
-    // the background doesn't change with the context.
-    let dark_background = if config.may_use_auto_skin() { tui::background::detect() } else { None }.unwrap_or(true);
+    // the background doesn't change with the context. The kubeconfig is
+    // read meanwhile; the credentials only after, as a plugin that asks
+    // for them (`exec`) gets the terminal, which must be back to normal.
+    let detect = || if config.may_use_auto_skin() { tui::background::detect() } else { None };
+    let (start, dark_background) = match start {
+        Startup::Connect(name) => {
+            let (opts, settings) = connect_opts(&config, args.kubeconfig.clone(), &name, args.readonly);
+            let (prepared, dark) = tui::prepare_while_detecting(&rt, KubeCluster::prepare(opts), detect);
+            let _runtime = rt.enter();
+            let cluster = prepared.and_then(|p| p.connect()).context("connecting")?;
+            (Begin::Connected(Box::new(cluster), settings), dark)
+        }
+        Startup::Pick { reason } => (Begin::Pick(reason), detect()),
+    };
+    let dark_background = dark_background.unwrap_or(true);
 
     // Each context gets its own settings; the cluster enforces the same
     // read-only mode the app shows.
@@ -78,17 +98,15 @@ fn main() -> Result<()> {
         all_namespaces: args.all_namespaces,
     };
     let (cluster, mut app): (Arc<dyn Cluster>, App) = match start {
-        Startup::Connect(name) => {
-            let (opts, settings) = connect_opts(&config, args.kubeconfig.clone(), &name, args.readonly);
-            let cluster = rt.block_on(KubeCluster::connect(opts)).context("connecting")?;
+        Begin::Connected(cluster, settings) => {
             let remembered = state.contexts.get(&cluster.info().context).cloned().unwrap_or_default();
             let mut app = App::connected(cluster.info().clone(), settings, remembered, start_view);
             app.contexts = cluster.contexts();
             app.config = config.clone();
             app.cli_readonly = args.readonly;
-            (Arc::new(cluster), app)
+            (Arc::new(*cluster), app)
         }
-        Startup::Pick { reason } => {
+        Begin::Pick(reason) => {
             let mut app = App::picker(contexts.all.clone(), args.readonly, reason, config.clone());
             app.start_view = start_view;
             // Nothing is connected, so no `●`; the cursor starts on the

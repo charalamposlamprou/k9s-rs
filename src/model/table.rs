@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use super::columns::{ColKind, ColumnSet};
 use super::filter::Filter;
 use super::row::{Health, Row, RowRef};
+use crate::cluster::Usage;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SortKey {
@@ -36,6 +37,14 @@ const MAX_WIDTH: usize = 60;
 /// What ` (` + an age such as `9m59s` + ` ago)` adds to a RESTARTS cell.
 pub const RESTART_AGE: usize = 14;
 
+/// Current CPU (millicores) and memory (bytes) use by namespace, then name
+/// (a node's namespace is empty): two levels, so a row is looked up by
+/// `&str`s without building a key.
+pub type UsageMap = HashMap<String, HashMap<String, (u64, u64)>>;
+
+/// Wide enough for `1023Mi`; the metric columns' width.
+const METRIC_WIDTH: usize = 6;
+
 pub struct TableModel {
     pub columns: Arc<ColumnSet>,
     rows: Vec<RowRef>,
@@ -51,6 +60,10 @@ pub struct TableModel {
     /// NAMESPACE, NAME, then one per column.
     widths: Vec<usize>,
     loaded: bool,
+    /// Usage from metrics.k8s.io; `None` while it isn't known or isn't
+    /// served, and then the metric columns have no width: they are not
+    /// drawn, not even as dashes.
+    usage: Option<Box<UsageMap>>,
     /// Marks and change times, by row key.
     by_key: Box<ByKey>,
 }
@@ -82,6 +95,7 @@ impl TableModel {
             offset: 0,
             widths: Vec::new(),
             loaded: false,
+            usage: None,
             by_key: Box::default(),
         };
         m.measure();
@@ -95,6 +109,74 @@ impl TableModel {
         self.loaded = true;
         self.measure();
         self.reorder();
+    }
+
+    /// Sets the usage of the rows (`None`: not known or not served, which
+    /// hides the metric columns). Rows without an entry show `-`.
+    pub fn set_usage(&mut self, usage: Option<&[Usage]>) {
+        let shown = self.usage.is_some();
+        self.usage = usage.map(|list| {
+            let mut map = UsageMap::new();
+            for u in list {
+                map.entry(u.namespace.clone()).or_default().insert(u.name.clone(), (u.cpu_milli, u.mem_bytes));
+            }
+            Box::new(map)
+        });
+        if shown != self.usage.is_some() {
+            self.measure();
+        }
+        if self.usage.is_none() && self.sorts_by_metric() {
+            // The sort key would be invisible: back to the default.
+            self.sort = Sort { key: SortKey::Name, desc: false };
+            self.reorder();
+        } else if self.sorts_by_metric() {
+            self.reorder();
+        }
+    }
+
+    /// Whether the rows are sorted by a metric column, whose order moves
+    /// with the usage.
+    fn sorts_by_metric(&self) -> bool {
+        match self.sort.key {
+            SortKey::Column(i) => self.columns.columns.get(i).is_some_and(|c| c.kind.is_metric()),
+            _ => false,
+        }
+    }
+
+    /// Takes the usage out, for a table that replaces this one (a namespace
+    /// switch keeps the columns in place until its first poll). This table
+    /// is about to be dropped, so it is not laid out again.
+    pub fn take_usage(&mut self) -> Option<Box<UsageMap>> {
+        self.usage.take()
+    }
+
+    /// The counterpart of [`Self::take_usage`].
+    pub fn restore_usage(&mut self, usage: Option<Box<UsageMap>>) {
+        self.usage = usage;
+        self.measure();
+        if self.sorts_by_metric() {
+            self.reorder();
+        }
+    }
+
+    /// Whether usage is known, so the metric columns are drawn.
+    pub fn has_usage(&self) -> bool {
+        self.usage.is_some()
+    }
+
+    /// What a metric column shows for `row`: millicores, bytes, or for the
+    /// percentage columns tenths of a percent. `None` without usage for the
+    /// row (or, for a percentage, without the node's allocatable).
+    pub fn metric(&self, row: &Row, kind: ColKind) -> Option<u64> {
+        let (cpu, mem) = *self.usage.as_ref()?.get(&row.namespace)?.get(&row.name)?;
+        let share = |used: u64, total: u64| (total > 0).then(|| (used as u128 * 1000 / total as u128) as u64);
+        match kind {
+            ColKind::Cpu => Some(cpu),
+            ColKind::Mem => Some(mem),
+            ColKind::CpuPct => share(cpu, row.allocatable?.0),
+            ColKind::MemPct => share(mem, row.allocatable?.1),
+            _ => None,
+        }
     }
 
     /// Rows after live changes: like [`Self::set_rows`], and a row that is
@@ -343,11 +425,26 @@ impl TableModel {
             }
         }
         // +2: room for the sort arrow next to the header.
-        self.widths = w.into_iter().map(|x| (x + 2).min(MAX_WIDTH)).collect();
+        let mut w: Vec<usize> = w.into_iter().map(|x| (x + 2).min(MAX_WIDTH)).collect();
+        for (i, c) in cols.iter().enumerate() {
+            if c.kind.is_metric() {
+                w[i + 2] = if self.usage.is_some() { c.name.len().max(METRIC_WIDTH) + 2 } else { 0 };
+            }
+        }
+        self.widths = w;
     }
 
     fn reorder(&mut self) {
         let (rows, cols, sort) = (&self.rows, &self.columns.columns, self.sort);
+        // The sort key of each row when sorting by a metric column.
+        let metric_kind = match sort.key {
+            SortKey::Column(i) => cols.get(i).map(|c| c.kind).filter(|k| k.is_metric()),
+            _ => None,
+        };
+        let metrics: Vec<Option<u64>> = match metric_kind {
+            Some(k) => rows.iter().map(|r| self.metric(r, k)).collect(),
+            None => Vec::new(),
+        };
         self.order.clear();
         let (filter, faults_only) = (&self.filter, self.faults_only);
         self.order.extend((0..rows.len() as u32).filter(|&i| {
@@ -356,8 +453,16 @@ impl TableModel {
                 && filter.as_ref().is_none_or(|f| f.matches(r))
         }));
         self.order.sort_unstable_by(|&a, &b| {
-            let (a, b) = (&rows[a as usize], &rows[b as usize]);
+            let (ia, ib) = (a as usize, b as usize);
+            let (a, b) = (&rows[ia], &rows[ib]);
             let primary = match sort.key {
+                SortKey::Column(_) if metric_kind.is_some() => match (metrics[ia], metrics[ib]) {
+                    (Some(x), Some(y)) => x.cmp(&y),
+                    // No usage (yet) sorts last either way.
+                    (None, Some(_)) => return std::cmp::Ordering::Greater,
+                    (Some(_), None) => return std::cmp::Ordering::Less,
+                    (None, None) => std::cmp::Ordering::Equal,
+                },
                 SortKey::Namespace => a.namespace.cmp(&b.namespace),
                 // A context sorts by its alias, the name the picker shows.
                 SortKey::Name => sort_name(a).cmp(sort_name(b)),
@@ -462,6 +567,130 @@ mod tests {
         assert_eq!(names(&m), vec!["new", "old", "never"]);
         m.sort_by(SortKey::Column(col));
         assert_eq!(names(&m), vec!["old", "new", "never"], "descending: still last");
+    }
+
+    fn usage(ns: &str, name: &str, cpu_milli: u64, mem_bytes: u64) -> Usage {
+        Usage { namespace: ns.into(), name: name.into(), cpu_milli, mem_bytes }
+    }
+
+    fn pod_model(names: &[&str]) -> TableModel {
+        let kind = crate::model::registry::Registry::builtin().lookup("po").unwrap().clone();
+        let mut m = TableModel::new(Arc::new(ColumnSet::for_kind(&kind)));
+        let rows = names
+            .iter()
+            .map(|n| {
+                let cells = vec![String::new(); m.columns.columns.len()];
+                Arc::new(Row {
+                    key: n.to_string(),
+                    namespace: "shop".into(),
+                    name: n.to_string(),
+                    cells: cells.into(),
+                    ..Row::default()
+                })
+            })
+            .collect();
+        m.set_rows(rows);
+        m
+    }
+
+    #[test]
+    fn the_metric_columns_have_no_width_until_usage_is_known() {
+        let mut m = pod_model(&["a"]);
+        let (cpu, mem) = (m.column("CPU").unwrap(), m.column("MEM").unwrap());
+        assert!(cpu < m.column("AGE").unwrap() && m.column("RESTARTS").unwrap() < cpu, "between RESTARTS and AGE");
+        assert_eq!((m.widths()[cpu + 2], m.widths()[mem + 2]), (0, 0), "not drawn, not even as dashes");
+        m.set_usage(Some(&[]));
+        assert!(m.widths()[cpu + 2] >= 6 && m.widths()[mem + 2] >= 6, "an empty list is still served");
+        m.set_usage(None);
+        assert_eq!(m.widths()[cpu + 2], 0, "hidden again");
+    }
+
+    #[test]
+    fn a_row_without_usage_sorts_last_both_ways() {
+        let mut m = pod_model(&["idle", "busy", "calm", "new"]);
+        m.set_usage(Some(&[
+            usage("shop", "busy", 900, 1 << 30),
+            usage("shop", "calm", 100, 2 << 30),
+            usage("shop", "idle", 0, 0),
+        ]));
+        let (cpu, mem) = (m.column("CPU").unwrap(), m.column("MEM").unwrap());
+        m.sort_by(SortKey::Column(cpu));
+        assert_eq!(names(&m), vec!["idle", "calm", "busy", "new"]);
+        m.sort_by(SortKey::Column(cpu));
+        assert_eq!(names(&m), vec!["busy", "calm", "idle", "new"], "descending: `new` has no usage yet, still last");
+        m.sort_by(SortKey::Column(mem));
+        assert_eq!(names(&m), vec!["idle", "busy", "calm", "new"]);
+        m.sort_by(SortKey::Column(mem));
+        assert_eq!(names(&m), vec!["calm", "busy", "idle", "new"]);
+    }
+
+    #[test]
+    fn new_usage_reorders_a_table_sorted_by_it() {
+        let mut m = pod_model(&["a", "b"]);
+        let cpu = m.column("CPU").unwrap();
+        m.set_usage(Some(&[usage("shop", "a", 10, 0), usage("shop", "b", 20, 0)]));
+        m.sort_by(SortKey::Column(cpu));
+        assert_eq!(names(&m), vec!["a", "b"]);
+        m.set_usage(Some(&[usage("shop", "a", 30, 0), usage("shop", "b", 20, 0)]));
+        assert_eq!(names(&m), vec!["b", "a"]);
+    }
+
+    #[test]
+    fn usage_going_away_resets_a_metric_sort_to_name() {
+        let mut m = pod_model(&["b", "a"]);
+        m.set_usage(Some(&[usage("shop", "a", 10, 0), usage("shop", "b", 20, 0)]));
+        let cpu = m.column("CPU").unwrap();
+        m.sort_by(SortKey::Column(cpu));
+        m.sort_by(SortKey::Column(cpu));
+        assert!(m.sort().desc);
+        m.set_usage(None);
+        assert_eq!(m.sort(), Sort { key: SortKey::Name, desc: false }, "no invisible sort key");
+        assert_eq!(names(&m), vec!["a", "b"]);
+        // Another sort key stays.
+        let status = m.column("STATUS").unwrap();
+        m.sort_by(SortKey::Column(status));
+        m.set_usage(Some(&[usage("shop", "a", 10, 0)]));
+        m.set_usage(None);
+        assert_eq!(m.sort().key, SortKey::Column(status));
+    }
+
+    #[test]
+    fn the_cursor_stays_on_its_row_when_usage_reorders() {
+        let mut m = pod_model(&["a", "b", "c"]);
+        let cpu = m.column("CPU").unwrap();
+        m.set_usage(Some(&[usage("shop", "a", 10, 0), usage("shop", "b", 20, 0), usage("shop", "c", 30, 0)]));
+        m.sort_by(SortKey::Column(cpu));
+        m.move_to(1);
+        assert_eq!(m.selected().unwrap().name, "b");
+        m.set_usage(Some(&[usage("shop", "a", 50, 0), usage("shop", "b", 20, 0), usage("shop", "c", 30, 0)]));
+        assert_eq!(names(&m), vec!["b", "c", "a"]);
+        assert_eq!(m.selected().unwrap().name, "b", "the key survives the reorder");
+        assert_eq!(m.cursor(), 0);
+    }
+
+    #[test]
+    fn a_nodes_percentages_divide_by_what_it_can_allocate() {
+        let kind = crate::model::registry::Registry::builtin().lookup("no").unwrap().clone();
+        let mut m = TableModel::new(Arc::new(ColumnSet::for_kind(&kind)));
+        let names: Vec<_> = m.columns.columns.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(&names[names.len() - 5..], ["CPU", "MEM", "%CPU", "%MEM", "AGE"]);
+        let node = |name: &str, alloc| {
+            Arc::new(Row {
+                key: name.into(),
+                name: name.into(),
+                cells: vec![String::new(); m.columns.columns.len()].into(),
+                allocatable: alloc,
+                ..Row::default()
+            })
+        };
+        let (a, b) = (node("a", Some((4000, 8 << 30))), node("b", None));
+        m.set_rows(vec![a.clone(), b.clone()]);
+        m.set_usage(Some(&[usage("", "a", 1000, 2 << 30), usage("", "b", 1000, 2 << 30)]));
+        assert_eq!(m.metric(&a, ColKind::Cpu), Some(1000));
+        assert_eq!(m.metric(&a, ColKind::CpuPct), Some(250), "25.0%");
+        assert_eq!(m.metric(&a, ColKind::MemPct), Some(250));
+        assert_eq!(m.metric(&b, ColKind::MemPct), None, "no allocatable: no share");
+        assert_eq!(m.metric(&b, ColKind::Mem), Some(2 << 30));
     }
 
     #[test]

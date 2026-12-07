@@ -111,7 +111,7 @@ pub fn render(obj: &DynamicObject, events: &[Event], now: i64) -> String {
 
 fn pod(o: &mut Out, obj: &DynamicObject) {
     let Some(p) = typed::<Pod>(obj) else { return generic(o, obj) };
-    let s = crate::model::pod_status::summarize(&p);
+    let s = crate::model::pod_status::summarize(obj);
     let spec = p.spec.unwrap_or_default();
     let status = p.status.unwrap_or_default();
     o.field(0, "Status", &s.status);

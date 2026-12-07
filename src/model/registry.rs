@@ -89,6 +89,8 @@ pub struct Registry {
     names: BTreeMap<String, usize>,
     /// The config's aliases: name to command line.
     user: BTreeMap<String, String>,
+    /// Whether the cluster serves the metrics.k8s.io API (metrics-server).
+    metrics: bool,
 }
 
 impl Registry {
@@ -130,6 +132,8 @@ impl Registry {
 
     /// Kinds that can't be listed and watched are left out.
     pub fn new(mut kinds: Vec<ResourceKind>) -> Self {
+        // Metrics kinds can't be watched, so ask before they're dropped.
+        let metrics = kinds.iter().any(|k| k.group == "metrics.k8s.io");
         kinds.retain(|k| k.can("list") && k.can("watch"));
         let rank = |g: &str| GROUP_RANK.iter().position(|r| *r == g).unwrap_or(GROUP_RANK.len());
         kinds.sort_by(|a, b| rank(&a.group).cmp(&rank(&b.group)).then_with(|| a.full_name().cmp(&b.full_name())));
@@ -152,7 +156,7 @@ impl Registry {
                 names.entry(alias.to_string()).or_insert(i);
             }
         }
-        Self { kinds, names, user: BTreeMap::new() }
+        Self { kinds, names, user: BTreeMap::new(), metrics }
     }
 
     /// Adds the config's aliases (`name = "resource [args]"`). One that
@@ -205,6 +209,11 @@ impl Registry {
         Some(if rest.is_empty() { target.clone() } else { format!("{target} {rest}") })
     }
 
+    /// Whether discovery found the metrics.k8s.io group.
+    pub fn has_metrics(&self) -> bool {
+        self.metrics
+    }
+
     pub fn kinds(&self) -> &[ResourceKind] {
         &self.kinds
     }
@@ -253,6 +262,16 @@ mod tests {
             namespaced: true,
             verbs: vec!["list".into(), "watch".into(), "get".into()],
         }
+    }
+
+    #[test]
+    fn has_metrics_follows_the_metrics_group() {
+        assert!(!Registry::builtin().has_metrics());
+        let mut pm = crd("metrics.k8s.io", "PodMetrics", "pods", &[]);
+        pm.verbs = vec!["get".into(), "list".into()];
+        let mut kinds = Registry::builtin().kinds().to_vec();
+        kinds.push(pm);
+        assert!(Registry::new(kinds).has_metrics());
     }
 
     #[test]

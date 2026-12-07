@@ -38,6 +38,9 @@ pub enum ClusterError {
     /// What was asked for isn't there (HTTP 404).
     #[error("{0}")]
     NotFound(String),
+    /// The cluster doesn't serve the metrics API (no metrics-server).
+    #[error("metrics API not available")]
+    MetricsNotServed,
     #[error("{0}")]
     Other(String),
 }
@@ -91,6 +94,11 @@ pub struct LogOpts {
     pub since_seconds: Option<i64>,
 }
 
+/// Objects per page of a watch's initial list. The feed reads a page ahead
+/// ([`crate::feed::read_ahead`]), so the next page is fetched while this one
+/// is projected.
+pub const LIST_PAGE: u32 = 500;
+
 /// kube's watcher events, minus its type parameter, plus errors (the
 /// watcher retries those itself, with backoff).
 #[derive(Debug, Clone)]
@@ -105,6 +113,24 @@ pub enum WatchEvent {
     /// The server refused to list (HTTP 403), with its message. Retried
     /// like any error, in case access is granted.
     Forbidden(String),
+}
+
+/// What `usage` measures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UsageKind {
+    Pods,
+    Nodes,
+}
+
+/// Current use of one pod (all its containers summed) or node, from
+/// metrics.k8s.io.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Usage {
+    /// Empty for a node.
+    pub namespace: String,
+    pub name: String,
+    pub cpu_milli: u64,
+    pub mem_bytes: u64,
 }
 
 /// A byte stream to a port on a pod.
@@ -147,6 +173,16 @@ pub trait Cluster: Send + Sync + 'static {
         label_selector: Option<&str>,
         field_selector: Option<&str>,
     ) -> Result<Vec<DynamicObject>, ClusterError>;
+
+    /// Current CPU and memory use from metrics.k8s.io; `namespace`
+    /// and `label_selector` are ignored for nodes. [`ClusterError::MetricsNotServed`]
+    /// if the cluster has no metrics API.
+    async fn usage(
+        &self,
+        kind: UsageKind,
+        namespace: Option<&str>,
+        label_selector: Option<&str>,
+    ) -> Result<Vec<Usage>, ClusterError>;
 
     /// Events about the object with this uid.
     async fn events_for(&self, namespace: Option<&str>, uid: &str) -> Result<Vec<Event>, ClusterError>;

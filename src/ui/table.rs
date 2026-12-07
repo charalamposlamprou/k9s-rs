@@ -17,6 +17,7 @@ use crate::feed::WatchHealth;
 use crate::model::age::{self, AgeBuf};
 use crate::model::columns::ColKind;
 use crate::model::ports::{ForwardInfo, ForwardState};
+use crate::model::quantity;
 use crate::model::row::{Health, Row};
 use crate::model::table::{SortKey, TableModel};
 
@@ -102,6 +103,7 @@ pub fn draw(
 
     let mut age_buf = AgeBuf::default();
     let mut restart_buf = String::new();
+    let mut metric_buf = String::new();
     // The cell that flashes for a changed row: NAME, or with NAME hidden
     // (events) the first column in sight.
     let flash_col = if layout.get(name_col).is_some_and(|c| c.1 == 0) {
@@ -160,7 +162,7 @@ pub fn draw(
         let arrow = if sort.key == *key { if sort.desc { "↓" } else { "↑" } } else { "" };
         let (style, arrow_style) = (theme::header(), theme::sort_arrow());
         let label_w = name.len() as u16 + arrow.chars().count() as u16;
-        let start = if *kind == ColKind::Number { x + w.saturating_sub(label_w) } else { x };
+        let start = if kind.right() { x + w.saturating_sub(label_w) } else { x };
         // A cut column's header is cut the same way.
         let label: std::borrow::Cow<str> = if cut.contains(name) && name.chars().count() > w as usize && w > 1 {
             format!("{}…", name.chars().take(w as usize - 1).collect::<String>()).into()
@@ -272,6 +274,18 @@ pub fn draw(
                     row.time(*c, creation)
                         .map_or(if creation { "" } else { "<none>" }, |t| age::format(t, now, &mut age_buf))
                 }
+                Some(_) if kind.is_metric() => {
+                    metric_buf.clear();
+                    match model.metric(row, *kind) {
+                        Some(v) => match kind {
+                            ColKind::Cpu => quantity::write_cpu(&mut metric_buf, v),
+                            ColKind::Mem => quantity::write_mem(&mut metric_buf, v),
+                            _ => quantity::write_percent(&mut metric_buf, v),
+                        },
+                        None => metric_buf.push('-'),
+                    }
+                    &metric_buf
+                }
                 Some(c) if *name == "RESTARTS" => {
                     let count = row.cells.get(*c).map_or("", String::as_str);
                     match restarted.filter(|_| !count.is_empty()) {
@@ -288,7 +302,7 @@ pub fn draw(
                 }
                 Some(c) => row.cells.get(*c).map_or("", String::as_str),
             };
-            let start = if *kind == ColKind::Number { x + w.saturating_sub(text.chars().count() as u16) } else { x };
+            let start = if kind.right() { x + w.saturating_sub(text.chars().count() as u16) } else { x };
             let style = if i == flash_col { name_style } else { style };
             if picker {
                 picker_cell(buf, (x, y, w), row, *cell, i + 1 == layout.len(), style);

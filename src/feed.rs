@@ -9,14 +9,14 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use futures::StreamExt;
 use futures::stream::BoxStream;
+use futures::{FutureExt, StreamExt};
 use kube::core::DynamicObject;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::time::Instant;
 
 use crate::app::{AppEvent, ViewId};
-use crate::cluster::WatchEvent;
+use crate::cluster::{LIST_PAGE, WatchEvent};
 use crate::model::age;
 use crate::model::columns::ColumnSet;
 use crate::model::row::RowRef;
@@ -79,13 +79,54 @@ fn changed(deadline: &mut Option<Instant>, ready: bool) {
     }
 }
 
-/// Runs until the stream ends or the UI goes away.
+/// `events`, pulled on a task of their own up to `ahead` events before they
+/// are taken, so a list's next page is fetched while this one is projected
+/// rather than after. With `ahead` a page, about two pages are held at once:
+/// the one waiting here and the one the watch is decoding. Dropping the
+/// stream stops the task, and the watch; a panic in the watch ends the
+/// stream, and is logged.
+pub fn read_ahead<T: Send + 'static>(mut events: BoxStream<'static, T>, ahead: usize) -> BoxStream<'static, T> {
+    let (tx, rx) = tokio::sync::mpsc::channel(ahead);
+    let pull = async move {
+        while let Some(event) = events.next().await {
+            if tx.send(event).await.is_err() {
+                break;
+            }
+        }
+    };
+    let pull = tokio::spawn(async move {
+        if let Err(panic) = std::panic::AssertUnwindSafe(pull).catch_unwind().await {
+            let why = panic
+                .downcast_ref::<&str>()
+                .map(|s| s.to_string())
+                .or_else(|| panic.downcast_ref::<String>().cloned())
+                .unwrap_or_default();
+            tracing::error!("watch read-ahead stopped: {why}");
+        }
+    });
+    let stop = AbortOnDrop(pull);
+    futures::stream::unfold((rx, stop), |(mut rx, stop)| async move { rx.recv().await.map(|e| (e, (rx, stop))) })
+        .boxed()
+}
+
+/// Aborts the task when dropped.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Runs until the stream ends or the UI goes away. Events are read ahead
+/// ([`read_ahead`]) while rows are projected.
 pub async fn run(
     view: ViewId,
-    mut events: BoxStream<'static, WatchEvent>,
+    events: BoxStream<'static, WatchEvent>,
     columns: Arc<ColumnSet>,
     tx: UnboundedSender<AppEvent>,
 ) {
+    let mut events = read_ahead(events, LIST_PAGE as usize);
     // By object (uid); most objects make one row, a pod's containers several.
     let mut rows: HashMap<String, Vec<RowRef>> = HashMap::new();
     // Rows of a (re)list in progress; they replace `rows` on InitDone.
@@ -277,6 +318,7 @@ mod tests {
     use crate::model::registry::Registry;
     use futures::stream;
     use serde_json::json;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use tokio::sync::mpsc;
 
     fn cm(name: &str) -> DynamicObject {
@@ -303,6 +345,66 @@ mod tests {
         let AppEvent::Rows { relist, .. } = &ev else { panic!("expected rows, got {ev:?}") };
         let relist = *relist;
         (names(ev), relist)
+    }
+
+    /// A source that counts what was pulled from it, and says when dropped.
+    fn counted(n: usize) -> (BoxStream<'static, usize>, Arc<AtomicUsize>, Arc<AtomicBool>) {
+        struct Dropped(Arc<AtomicBool>);
+        impl Drop for Dropped {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let pulled = Arc::new(AtomicUsize::new(0));
+        let dropped = Arc::new(AtomicBool::new(false));
+        let (p, guard) = (pulled.clone(), Dropped(dropped.clone()));
+        let source = stream::iter(0..n)
+            .map(move |i| {
+                let _ = &guard;
+                p.fetch_add(1, Ordering::SeqCst);
+                i
+            })
+            .chain(stream::pending())
+            .boxed();
+        (source, pulled, dropped)
+    }
+
+    #[tokio::test]
+    async fn the_next_events_are_pulled_before_they_are_taken() {
+        let (source, pulled, _) = counted(10);
+        let mut events = read_ahead(source, 4);
+        // Nothing taken yet; the task fills what it holds, plus the one it waits to hand over.
+        while pulled.load(Ordering::SeqCst) < 5 {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(pulled.load(Ordering::SeqCst), 5);
+        // In order, and the rest follows as they are taken.
+        let got: Vec<usize> = events.by_ref().take(10).collect().await;
+        assert_eq!(got, (0..10).collect::<Vec<_>>());
+    }
+
+    #[tokio::test]
+    async fn dropping_the_read_ahead_stops_the_watch() {
+        let (source, _, dropped) = counted(1);
+        let mut events = read_ahead(source, 4);
+        assert_eq!(events.next().await, Some(0));
+        // The source now waits forever, as an idle watch does.
+        drop(events);
+        for _ in 0..100 {
+            if dropped.load(Ordering::SeqCst) {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+        panic!("the source outlived its reader");
+    }
+
+    #[tokio::test]
+    async fn a_panicking_watch_ends_the_read_ahead() {
+        let source = stream::iter([1, 2]).map(|i| if i == 2 { panic!("watch bug") } else { i }).boxed();
+        let got: Vec<i32> = read_ahead(source, 4).collect().await;
+        assert_eq!(got, [1]);
     }
 
     #[tokio::test(start_paused = true)]

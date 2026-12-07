@@ -21,9 +21,11 @@ use kube::runtime::{WatchStreamExt, watcher};
 use kube::{Api, Client};
 
 use super::{
-    AsyncReadWrite, Cluster, ClusterError, ClusterInfo, LogOpts, LogTarget, WatchEvent, WatchParams, error_chain,
+    AsyncReadWrite, Cluster, ClusterError, ClusterInfo, LogOpts, LogTarget, Usage, UsageKind, WatchEvent, WatchParams,
+    error_chain,
 };
 use crate::model::columns::PrinterColumn;
+use crate::model::quantity;
 use crate::model::registry::ResourceKind;
 use k8s_openapi::apiextensions_apiserver::pkg::apis::apiextensions::v1::CustomResourceDefinition;
 
@@ -66,19 +68,46 @@ const RESTARTED_AT: &str = "kubectl.kubernetes.io/restartedAt";
 /// bash if the image has it, else sh.
 const SHELL: &str = "command -v bash >/dev/null 2>&1 && exec bash || exec sh";
 
+/// A context's kubeconfig, read and resolved: all of a connect but the
+/// credentials. Nothing runs (no exec plugin) and the terminal isn't used,
+/// so it can be done while the terminal is being asked something.
+pub struct Prepared {
+    info: ClusterInfo,
+    contexts: Vec<ClusterInfo>,
+    config: Config,
+    readonly: bool,
+    cli_readonly: bool,
+}
+
+impl Prepared {
+    /// Builds the client. A credential plugin (`exec`: `aws eks get-token`,
+    /// kubelogin) runs here, with the terminal's stdin and stderr, so the
+    /// terminal must be the user's. Needs the runtime: the client spawns a task.
+    pub fn connect(self) -> Result<KubeCluster> {
+        let client = Client::try_from(self.config)?;
+        let readonly = AtomicBool::new(self.readonly);
+        Ok(KubeCluster { info: self.info, contexts: self.contexts, client, readonly, cli_readonly: self.cli_readonly })
+    }
+}
+
 impl KubeCluster {
     /// Builds a client for a kubeconfig context. Nothing is sent to the API
     /// server yet, so this doesn't fail when the cluster is down.
     pub async fn connect(opts: ConnectOpts) -> Result<Self> {
+        Self::prepare(opts).await?.connect()
+    }
+
+    /// The first half of [`connect`](Self::connect): the kubeconfig, without
+    /// the credentials.
+    pub async fn prepare(opts: ConnectOpts) -> Result<Prepared> {
         let kubeconfig = read_kubeconfig(&opts)?;
         let info = resolve_info(&kubeconfig, opts.context.as_deref())?;
         let contexts = contexts_from(&kubeconfig)?.all;
         let options = KubeConfigOptions { context: Some(info.context.clone()), ..Default::default() };
         let config = Config::from_custom_kubeconfig(kubeconfig, &options).await?;
         let info = ClusterInfo { server: config.cluster_url.to_string(), ..info };
-        let client = Client::try_from(config)?;
-        let readonly = AtomicBool::new(opts.readonly || opts.cli_readonly);
-        Ok(Self { info, contexts, client, readonly, cli_readonly: opts.cli_readonly })
+        let readonly = opts.readonly || opts.cli_readonly;
+        Ok(Prepared { info, contexts, config, readonly, cli_readonly: opts.cli_readonly })
     }
 
     pub fn client(&self) -> &Client {
@@ -260,6 +289,25 @@ impl Cluster for KubeCluster {
                 Err(ClusterError::NotFound(error_chain(&e)))
             }
             done => Ok(done?),
+        }
+    }
+
+    async fn usage(
+        &self,
+        kind: UsageKind,
+        namespace: Option<&str>,
+        label_selector: Option<&str>,
+    ) -> Result<Vec<Usage>, ClusterError> {
+        let lp = label_selector.map_or_else(ListParams::default, |l| ListParams::default().labels(l));
+        let req = ::kube::core::request::Request::new(metrics_path(kind, namespace))
+            .list(&lp)
+            .map_err(|e| ClusterError::Other(e.to_string()))?;
+        match self.client.request::<::kube::core::ObjectList<DynamicObject>>(req).await {
+            // No metrics-server: the API group is missing (404) or its
+            // APIService has no backend (503).
+            Err(::kube::Error::Api(s)) if s.code == 404 || s.code == 503 => Err(ClusterError::MetricsNotServed),
+            Err(e) => Err(e.into()),
+            Ok(list) => Ok(list.items.iter().map(|o| usage_of(kind, o)).collect()),
         }
     }
 
@@ -466,7 +514,7 @@ impl Cluster for KubeCluster {
 
     fn watch(&self, kind: &ResourceKind, params: &WatchParams) -> BoxStream<'static, WatchEvent> {
         let api = self.dynamic_api(kind, params.namespace.as_deref());
-        let mut config = watcher::Config::default().page_size(500);
+        let mut config = watcher::Config::default().page_size(super::LIST_PAGE);
         if let Some(selector) = &params.label_selector {
             config = config.labels(selector);
         }
@@ -635,6 +683,40 @@ impl KubeCluster {
     }
 }
 
+/// Where metrics.k8s.io serves pod or node usage.
+fn metrics_path(kind: UsageKind, namespace: Option<&str>) -> String {
+    const BASE: &str = "/apis/metrics.k8s.io/v1beta1";
+    match (kind, namespace) {
+        (UsageKind::Nodes, _) => format!("{BASE}/nodes"),
+        (UsageKind::Pods, Some(ns)) => format!("{BASE}/namespaces/{ns}/pods"),
+        (UsageKind::Pods, None) => format!("{BASE}/pods"),
+    }
+}
+
+/// A PodMetrics (its containers summed) or NodeMetrics as a [`Usage`].
+/// Quantities that don't parse count as 0.
+fn usage_of(kind: UsageKind, obj: &DynamicObject) -> Usage {
+    let (mut cpu_milli, mut mem_bytes) = (0, 0);
+    let mut add = |u: &serde_json::Value| {
+        let q = |key: &str| u.get(key).and_then(|v| v.as_str());
+        cpu_milli = u64::saturating_add(cpu_milli, q("cpu").and_then(quantity::cpu_milli).unwrap_or(0));
+        mem_bytes = u64::saturating_add(mem_bytes, q("memory").and_then(quantity::bytes).unwrap_or(0));
+    };
+    match kind {
+        UsageKind::Nodes => obj.data.get("usage").into_iter().for_each(&mut add),
+        UsageKind::Pods => {
+            let containers = obj.data.get("containers").and_then(|c| c.as_array()).into_iter().flatten();
+            containers.filter_map(|c| c.get("usage")).for_each(&mut add);
+        }
+    }
+    Usage {
+        namespace: obj.metadata.namespace.clone().unwrap_or_default(),
+        name: obj.metadata.name.clone().unwrap_or_default(),
+        cpu_milli,
+        mem_bytes,
+    }
+}
+
 /// Each group's preferred (first) version's resources.
 fn from_aggregated<'a>(groups: impl Iterator<Item = &'a APIGroupDiscovery>) -> Vec<ResourceKind> {
     let mut kinds = Vec::new();
@@ -665,6 +747,61 @@ fn from_aggregated<'a>(groups: impl Iterator<Item = &'a APIGroupDiscovery>) -> V
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn metrics_paths() {
+        let base = "/apis/metrics.k8s.io/v1beta1";
+        assert_eq!(metrics_path(UsageKind::Pods, Some("shop")), format!("{base}/namespaces/shop/pods"));
+        assert_eq!(metrics_path(UsageKind::Pods, None), format!("{base}/pods"));
+        assert_eq!(metrics_path(UsageKind::Nodes, Some("shop")), format!("{base}/nodes"));
+        assert_eq!(metrics_path(UsageKind::Nodes, None), format!("{base}/nodes"));
+    }
+
+    #[test]
+    fn pod_usage_sums_containers_and_node_usage_reads_the_top() {
+        let pod: DynamicObject = serde_json::from_value(serde_json::json!({
+            "apiVersion": "metrics.k8s.io/v1beta1", "kind": "PodMetrics",
+            "metadata": {"name": "duo", "namespace": "shop"},
+            "containers": [
+                {"name": "main", "usage": {"cpu": "250m", "memory": "128Mi"}},
+                {"name": "side", "usage": {"cpu": "1500000n", "memory": "1Mi"}},
+            ],
+        }))
+        .unwrap();
+        let u = usage_of(UsageKind::Pods, &pod);
+        assert_eq!((u.namespace.as_str(), u.name.as_str()), ("shop", "duo"));
+        assert_eq!((u.cpu_milli, u.mem_bytes), (252, 129 * 1024 * 1024));
+
+        let node: DynamicObject = serde_json::from_value(serde_json::json!({
+            "metadata": {"name": "n1"}, "usage": {"cpu": "2", "memory": "1Gi"},
+        }))
+        .unwrap();
+        let u = usage_of(UsageKind::Nodes, &node);
+        assert_eq!((u.namespace.as_str(), u.name.as_str(), u.cpu_milli, u.mem_bytes), ("", "n1", 2000, 1 << 30));
+    }
+
+    #[test]
+    fn usage_counts_an_unparseable_quantity_as_zero_and_never_overflows() {
+        let pod: DynamicObject = serde_json::from_value(serde_json::json!({
+            "metadata": {"name": "odd", "namespace": "shop"},
+            "containers": [
+                {"name": "a", "usage": {"cpu": "lots", "memory": "128Mi"}},
+                {"name": "b", "usage": {"cpu": "100m", "memory": "plenty"}},
+                {"name": "c"},
+            ],
+        }))
+        .unwrap();
+        let u = usage_of(UsageKind::Pods, &pod);
+        assert_eq!((u.cpu_milli, u.mem_bytes), (100, 128 << 20));
+        let huge = serde_json::json!({"cpu": "18446744073709551Ki", "memory": "16000000000Ti"});
+        let pod: DynamicObject = serde_json::from_value(serde_json::json!({
+            "metadata": {"name": "big", "namespace": "shop"},
+            "containers": [{"name": "a", "usage": huge}, {"name": "b", "usage": huge}],
+        }))
+        .unwrap();
+        let u = usage_of(UsageKind::Pods, &pod);
+        assert!(u.cpu_milli >= 1 && u.mem_bytes >= 1, "sums saturate instead of panicking: {u:?}");
+    }
 
     #[test]
     fn a_403_is_forbidden_with_the_servers_message_and_anything_else_an_error() {
@@ -839,6 +976,44 @@ users:
             let d = b.next().unwrap();
             assert!(d >= Duration::from_secs(1) && d <= Duration::from_secs(10), "{d:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_credential_plugin_runs_on_connect_not_on_prepare() {
+        let dir = std::env::temp_dir().join(format!("k9srs-exec-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (path, ran) = (dir.join("kubeconfig"), dir.join("ran"));
+        let kubeconfig = format!(
+            r#"
+apiVersion: v1
+kind: Config
+current-context: eks
+contexts:
+  - name: eks
+    context: {{ cluster: c, user: u }}
+clusters:
+  - name: c
+    cluster: {{ server: "https://eks.example:443" }}
+users:
+  - name: u
+    user:
+      exec:
+        apiVersion: client.authentication.k8s.io/v1beta1
+        command: /bin/sh
+        args: ["-c", "touch '{}'; exit 1"]
+        interactiveMode: Never
+"#,
+            ran.display()
+        );
+        std::fs::write(&path, kubeconfig).unwrap();
+        let opts = ConnectOpts { kubeconfig: Some(path), ..Default::default() };
+        // The half that runs while the terminal is asked leaves the plugin alone.
+        let prepared = KubeCluster::prepare(opts).await.unwrap();
+        assert!(!ran.exists(), "the plugin ran while preparing");
+        // The credentials are the second half's.
+        assert!(prepared.connect().is_err());
+        assert!(ran.exists(), "the plugin didn't run on connect");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
