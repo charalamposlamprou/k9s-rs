@@ -35,7 +35,7 @@ clean-room rewrite: no k9s code, config formats or visuals are copied.
 | 20 | Flux and Argo CD actions | not started | |
 | 21 | Plugins, hotkeys, session timeline | not started | |
 | 22 | Parity fixes: missing times, recent restarts, kind-aware keys, events order, current namespace, logs notice, workload STATUS | done | |
-| 23 | Richer views: grouped explain, command list, describe colours, JSON logs | not started | |
+| 23 | Richer views: grouped explain, command list, describe colours, JSON logs | done | |
 | 24 | Metrics columns and startup | not started | |
 
 ---
@@ -683,6 +683,24 @@ snapshots and a kind run pasted into its PR.
 - **Hotkeys** (`[hotkeys]`): a key opens a command, e.g. `shift-1 = "pods kube-system"`.
 - **Session timeline** (`:timeline`): every change this session made or tried (what, where,
   when, result), and every view opened; kept in memory, optionally appended to a file.
+
+### M22: Parity fixes
+- Missing times show `<none>`, a recent restart shows in RESTARTS (`7 (4s ago)`) and in the
+  Warn colour, keys and the key grid follow the kind, events sort newest first, the current
+  namespace is clear, logs say when they have nothing, and workloads get a STATUS column.
+  Spec: `docs/superpowers/specs/2026-12-07-parity-design.md` (M22).
+
+### M23: Richer views
+- Explain: a headline, findings grouped (containers, scheduling, owner/rollout, volumes,
+  other) with a count in the title, and the last hour's Warning events as recent evidence
+  (`enter` opens their events).
+- The `:` prompt lists up to 10 ranked kinds, aliases, commands and recent lines; describe
+  is coloured by field and state; `J` pretty-prints JSON logs. Spec:
+  `docs/superpowers/specs/2026-12-07-parity-design.md` (M23).
+
+### M24: Metrics columns and startup
+- Planned. CPU/MEM columns when `metrics.k8s.io` is served, a faster first frame, and a
+  cheaper projection of very large tables. Spec: `docs/superpowers/specs/2026-12-07-parity-design.md` (M24).
 
 ## 7. Decisions (resolved 2026-12-02)
 
