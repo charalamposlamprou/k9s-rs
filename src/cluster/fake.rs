@@ -10,7 +10,9 @@ use futures::stream::{self, BoxStream};
 use kube::core::DynamicObject;
 use tokio::sync::broadcast;
 
-use super::{AsyncReadWrite, Cluster, ClusterError, ClusterInfo, LogOpts, LogTarget, WatchEvent, WatchParams};
+use super::{
+    AsyncReadWrite, Cluster, ClusterError, ClusterInfo, LogOpts, LogTarget, Usage, UsageKind, WatchEvent, WatchParams,
+};
 use crate::model::columns::PrinterColumn;
 use crate::model::registry::{Registry, ResourceKind};
 use k8s_openapi::api::core::v1::Event;
@@ -34,6 +36,11 @@ pub struct FakeCluster {
     /// The options of every `logs()` call.
     pub log_calls: Mutex<Vec<LogOpts>>,
     pub events: Vec<Event>,
+    /// What `usage` answers for pods; `None` is a cluster without a metrics
+    /// API (`MetricsNotServed`).
+    pub pod_usage: Mutex<Option<Vec<Usage>>>,
+    /// The same for nodes.
+    pub node_usage: Mutex<Option<Vec<Usage>>>,
     /// Every change asked of it, e.g. "delete pods shop/web-1".
     pub changes: Mutex<Vec<String>>,
     /// Evictions refused with `Blocked` before they succeed, by
@@ -103,6 +110,8 @@ impl FakeCluster {
             log_sessions: Mutex::default(),
             log_calls: Mutex::default(),
             events: Vec::new(),
+            pod_usage: Mutex::default(),
+            node_usage: Mutex::default(),
             changes: Mutex::default(),
             port_forward_failures: Mutex::default(),
             port_forward_stream_error: Mutex::default(),
@@ -290,6 +299,15 @@ impl Cluster for FakeCluster {
             .cloned()
             .collect();
         Ok(found)
+    }
+
+    async fn usage(&self, kind: UsageKind, namespace: Option<&str>) -> Result<Vec<Usage>, ClusterError> {
+        let set = match kind {
+            UsageKind::Pods => &self.pod_usage,
+            UsageKind::Nodes => &self.node_usage,
+        };
+        let all = set.lock().unwrap().clone().ok_or(ClusterError::MetricsNotServed)?;
+        Ok(all.into_iter().filter(|u| kind == UsageKind::Nodes || namespace.is_none_or(|n| n == u.namespace)).collect())
     }
 
     async fn events_for(&self, _namespace: Option<&str>, uid: &str) -> Result<Vec<Event>, ClusterError> {
@@ -546,6 +564,23 @@ impl tokio::io::AsyncWrite for BrokenStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn usage(ns: &str, name: &str, cpu: u64) -> Usage {
+        Usage { namespace: ns.into(), name: name.into(), cpu_milli: cpu, mem_bytes: cpu * 1024 }
+    }
+
+    #[tokio::test]
+    async fn usage_is_what_was_set_and_absent_is_not_served() {
+        let fake = FakeCluster::new();
+        assert!(matches!(fake.usage(UsageKind::Pods, None).await, Err(ClusterError::MetricsNotServed)));
+        *fake.pod_usage.lock().unwrap() = Some(vec![usage("shop", "web-1", 5), usage("infra", "dns", 7)]);
+        assert_eq!(fake.usage(UsageKind::Pods, None).await.unwrap().len(), 2);
+        assert_eq!(fake.usage(UsageKind::Pods, Some("shop")).await.unwrap(), vec![usage("shop", "web-1", 5)]);
+        // Nodes are a separate answer, still absent.
+        assert!(matches!(fake.usage(UsageKind::Nodes, None).await, Err(ClusterError::MetricsNotServed)));
+        *fake.node_usage.lock().unwrap() = Some(vec![usage("", "n1", 100)]);
+        assert_eq!(fake.usage(UsageKind::Nodes, Some("ignored")).await.unwrap().len(), 1);
+    }
 
     #[tokio::test]
     async fn read_only_refuses_writes_until_turned_off() {

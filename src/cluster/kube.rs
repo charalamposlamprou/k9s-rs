@@ -21,9 +21,11 @@ use kube::runtime::{WatchStreamExt, watcher};
 use kube::{Api, Client};
 
 use super::{
-    AsyncReadWrite, Cluster, ClusterError, ClusterInfo, LogOpts, LogTarget, WatchEvent, WatchParams, error_chain,
+    AsyncReadWrite, Cluster, ClusterError, ClusterInfo, LogOpts, LogTarget, Usage, UsageKind, WatchEvent, WatchParams,
+    error_chain,
 };
 use crate::model::columns::PrinterColumn;
+use crate::model::quantity;
 use crate::model::registry::ResourceKind;
 use k8s_openapi::apiextensions_apiserver::pkg::apis::apiextensions::v1::CustomResourceDefinition;
 
@@ -260,6 +262,19 @@ impl Cluster for KubeCluster {
                 Err(ClusterError::NotFound(error_chain(&e)))
             }
             done => Ok(done?),
+        }
+    }
+
+    async fn usage(&self, kind: UsageKind, namespace: Option<&str>) -> Result<Vec<Usage>, ClusterError> {
+        let req = ::kube::core::request::Request::new(metrics_path(kind, namespace))
+            .list(&ListParams::default())
+            .map_err(|e| ClusterError::Other(e.to_string()))?;
+        match self.client.request::<::kube::core::ObjectList<DynamicObject>>(req).await {
+            // No metrics-server: the API group is missing (404) or its
+            // APIService has no backend (503).
+            Err(::kube::Error::Api(s)) if s.code == 404 || s.code == 503 => Err(ClusterError::MetricsNotServed),
+            Err(e) => Err(e.into()),
+            Ok(list) => Ok(list.items.iter().map(|o| usage_of(kind, o)).collect()),
         }
     }
 
@@ -635,6 +650,40 @@ impl KubeCluster {
     }
 }
 
+/// Where metrics.k8s.io serves pod or node usage.
+fn metrics_path(kind: UsageKind, namespace: Option<&str>) -> String {
+    const BASE: &str = "/apis/metrics.k8s.io/v1beta1";
+    match (kind, namespace) {
+        (UsageKind::Nodes, _) => format!("{BASE}/nodes"),
+        (UsageKind::Pods, Some(ns)) => format!("{BASE}/namespaces/{ns}/pods"),
+        (UsageKind::Pods, None) => format!("{BASE}/pods"),
+    }
+}
+
+/// A PodMetrics (its containers summed) or NodeMetrics as a [`Usage`].
+/// Quantities that don't parse count as 0.
+fn usage_of(kind: UsageKind, obj: &DynamicObject) -> Usage {
+    let (mut cpu_milli, mut mem_bytes) = (0, 0);
+    let mut add = |u: &serde_json::Value| {
+        let q = |key: &str| u.get(key).and_then(|v| v.as_str());
+        cpu_milli += q("cpu").and_then(quantity::cpu_milli).unwrap_or(0);
+        mem_bytes += q("memory").and_then(quantity::bytes).unwrap_or(0);
+    };
+    match kind {
+        UsageKind::Nodes => obj.data.get("usage").into_iter().for_each(&mut add),
+        UsageKind::Pods => {
+            let containers = obj.data.get("containers").and_then(|c| c.as_array()).into_iter().flatten();
+            containers.filter_map(|c| c.get("usage")).for_each(&mut add);
+        }
+    }
+    Usage {
+        namespace: obj.metadata.namespace.clone().unwrap_or_default(),
+        name: obj.metadata.name.clone().unwrap_or_default(),
+        cpu_milli,
+        mem_bytes,
+    }
+}
+
 /// Each group's preferred (first) version's resources.
 fn from_aggregated<'a>(groups: impl Iterator<Item = &'a APIGroupDiscovery>) -> Vec<ResourceKind> {
     let mut kinds = Vec::new();
@@ -665,6 +714,38 @@ fn from_aggregated<'a>(groups: impl Iterator<Item = &'a APIGroupDiscovery>) -> V
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn metrics_paths() {
+        let base = "/apis/metrics.k8s.io/v1beta1";
+        assert_eq!(metrics_path(UsageKind::Pods, Some("shop")), format!("{base}/namespaces/shop/pods"));
+        assert_eq!(metrics_path(UsageKind::Pods, None), format!("{base}/pods"));
+        assert_eq!(metrics_path(UsageKind::Nodes, Some("shop")), format!("{base}/nodes"));
+        assert_eq!(metrics_path(UsageKind::Nodes, None), format!("{base}/nodes"));
+    }
+
+    #[test]
+    fn pod_usage_sums_containers_and_node_usage_reads_the_top() {
+        let pod: DynamicObject = serde_json::from_value(serde_json::json!({
+            "apiVersion": "metrics.k8s.io/v1beta1", "kind": "PodMetrics",
+            "metadata": {"name": "duo", "namespace": "shop"},
+            "containers": [
+                {"name": "main", "usage": {"cpu": "250m", "memory": "128Mi"}},
+                {"name": "side", "usage": {"cpu": "1500000n", "memory": "1Mi"}},
+            ],
+        }))
+        .unwrap();
+        let u = usage_of(UsageKind::Pods, &pod);
+        assert_eq!((u.namespace.as_str(), u.name.as_str()), ("shop", "duo"));
+        assert_eq!((u.cpu_milli, u.mem_bytes), (252, 129 * 1024 * 1024));
+
+        let node: DynamicObject = serde_json::from_value(serde_json::json!({
+            "metadata": {"name": "n1"}, "usage": {"cpu": "2", "memory": "1Gi"},
+        }))
+        .unwrap();
+        let u = usage_of(UsageKind::Nodes, &node);
+        assert_eq!((u.namespace.as_str(), u.name.as_str(), u.cpu_milli, u.mem_bytes), ("", "n1", 2000, 1 << 30));
+    }
 
     #[test]
     fn a_403_is_forbidden_with_the_servers_message_and_anything_else_an_error() {
