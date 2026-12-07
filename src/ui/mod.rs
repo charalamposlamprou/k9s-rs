@@ -928,6 +928,7 @@ fn key_grid(app: &App) -> KeyGrid {
             look.extend([
                 col(ALWAYS, [h("f", "follow"), h("t", "timestamps")]),
                 col(HIGH, [h("w", "wrap"), hint("F", "fullscreen", LOWEST)]),
+                col(LOW, [hint("J", "json", LOW)]),
             ]);
         }
         Some(View::Explain(e)) => {

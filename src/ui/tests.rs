@@ -630,9 +630,9 @@ fn help_scrolls_when_the_screen_is_too_short() {
     assert!(top.contains("j k scroll") && top.contains("describe") && !top.contains("sort by name"), "{top}");
     keys(&mut app, "j".repeat(40).as_str());
     let end = render_at(&mut app, 120, 24);
-    assert!(end.contains("sort by name") && end.contains("quit") && !end.contains("open: pods of"), "{end}");
+    assert!(end.contains("a color skin") && end.contains("quit") && !end.contains("open: pods of"), "{end}");
     keys(&mut app, "k");
-    assert!(render_at(&mut app, 120, 24).contains("sort by name"));
+    assert_ne!(render_at(&mut app, 120, 24), end, "k scrolls back up");
 }
 
 #[test]
@@ -4026,4 +4026,101 @@ fn a_search_match_in_a_coloured_describe_value_keeps_the_match_style() {
     let (x, y) = find(&buf, "    Last state:");
     let x = x + 4;
     assert_eq!((buf[(x, y)].bg, buf[(x + 12, y)].bg), (dark.accent, dark.accent));
+}
+
+fn json_logs(lines: &[&str]) -> App {
+    let mut app = app("shop", false);
+    pods(&mut app, &[("shop", "web-1", 45)]);
+    let effects = press(&mut app, KeyCode::Char('l'));
+    let crate::app::Effect::Logs { view, .. } = effects[0] else { panic!("{effects:?}") };
+    let lines = lines.iter().map(|l| format!("2026-01-01T00:00:00.000000000Z {l}")).collect();
+    app.update(AppEvent::LogLines { view, lines });
+    app
+}
+
+const JSON_ERR: &str = r#"{"level":"error","msg":"boom","user":"a","n":3}"#;
+
+#[test]
+fn json_lines_are_pretty_printed_with_the_level_coloured() {
+    let dark = theme::Palette::dark();
+    let mut app =
+        json_logs(&[JSON_ERR, r#"{"lvl":"warn","message":"slow","dur":1.5}"#, r#"{"severity":"info","msg":"ok"}"#]);
+    let raw = render(&mut app);
+    assert!(raw.contains(r#""level":"error""#) && !raw.contains("json"), "off by default: {raw}");
+    keys(&mut app, "J");
+    let screen = render(&mut app);
+    assert!(screen.contains("ERROR boom user=a n=3"), "{screen}");
+    assert!(screen.contains("WARN slow dur=1.5"), "{screen}");
+    assert!(screen.contains("INFO ok"), "{screen}");
+    assert!(screen.lines().nth(1).unwrap().contains("wrap json"), "json among the mode words: {screen}");
+    let buf = buffer_with(dark, &mut app);
+    let (x, y) = find(&buf, "ERROR");
+    assert_eq!(buf[(x, y)].fg, theme::with(dark, || theme::error().fg.unwrap()));
+    let (x, y) = find(&buf, "WARN");
+    assert_eq!(buf[(x, y)].fg, dark.warn);
+    keys(&mut app, "J");
+    assert!(render(&mut app).contains(r#""level":"error""#));
+}
+
+#[test]
+fn json_lines_drop_their_own_time_unless_timestamps_are_on() {
+    let mut app =
+        json_logs(&[r#"{"ts":"T-1","level":"info","msg":"hi","time":"T-2"}"#, r#"{"time":1700000000,"msg":"n"}"#]);
+    keys(&mut app, "J");
+    let screen = render(&mut app);
+    assert!(screen.contains("INFO hi") && !screen.contains("T-1"), "{screen}");
+    keys(&mut app, "t");
+    let screen = render(&mut app);
+    assert!(screen.contains("2026-01-01T00:00:00.000000000Z T-1 INFO hi time=T-2"), "{screen}");
+    assert!(screen.contains("1700000000 n"), "{screen}");
+}
+
+#[test]
+fn json_nested_values_are_compact_and_other_lines_stay_raw() {
+    let mut app = json_logs(&[
+        r#"{"msg":"m","obj":{"a":[1,2,{"b":null}]},"list":["x","y"]}"#,
+        r#"["not","an","object"]"#,
+        r#"{"msg":"truncated"#,
+        "plain text",
+        "{}",
+    ]);
+    keys(&mut app, "J");
+    let screen = render_at(&mut app, 100, 14);
+    assert!(screen.contains(r#"m obj={"a":[1,2,{"b":null}]} list=["x","y"]"#), "{screen}");
+    for raw in [r#"["not","an","object"]"#, r#"{"msg":"truncated"#, "plain text", "{}"] {
+        assert!(screen.contains(raw), "{raw} unchanged: {screen}");
+    }
+}
+
+#[test]
+fn json_filter_and_warn_plus_match_the_raw_line_and_agree_with_the_colour() {
+    let mut app =
+        json_logs(&[JSON_ERR, r#"{"level":"info","msg":"error budget fine"}"#, r#"{"level":"warn","msg":"w"}"#]);
+    keys(&mut app, "J!");
+    let screen = render_at(&mut app, 100, 12);
+    assert!(screen.contains("ERROR boom") && screen.contains("WARN w") && !screen.contains("INFO"), "{screen}");
+    keys(&mut app, "/\"user\":\"a\"\n");
+    let screen = render_at(&mut app, 100, 12);
+    assert!(screen.contains("ERROR boom") && !screen.contains("WARN"), "the filter matched the raw JSON: {screen}");
+}
+
+#[test]
+fn json_with_a_two_kilobyte_message_and_deep_nesting_draws() {
+    let big = "x".repeat(2048);
+    let deep = format!("{}1{}", "[".repeat(50), "]".repeat(50));
+    let a = format!(r#"{{"level":"error","msg":"{big}","d":{deep}}}"#);
+    let mut app = json_logs(&[&a]);
+    keys(&mut app, "J");
+    for w in ["w", ""] {
+        keys(&mut app, w);
+        let screen = render_at(&mut app, 60, 12);
+        assert!(screen.contains("ERROR") && screen.contains("xxxxxxxx"), "{screen}");
+    }
+}
+
+#[test]
+fn the_grid_offers_j_json_in_logs() {
+    let mut app = json_logs(&["a line"]);
+    let g = grid(&render_at(&mut app, 120, 12));
+    assert!(g.contains("<J> json"), "{g}");
 }

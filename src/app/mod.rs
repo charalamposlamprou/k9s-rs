@@ -1855,6 +1855,7 @@ impl App {
             }
             Action::Timestamps => l.timestamps = !l.timestamps,
             Action::Wrap => l.wrap = !l.wrap,
+            Action::Json => l.json = !l.json,
             // A paused view stays paused: `+N new` recounts with it.
             Action::Severity => l.toggle_severe(),
             Action::Since(n) => {

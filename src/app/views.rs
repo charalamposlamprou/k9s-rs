@@ -216,6 +216,12 @@ pub struct LogView {
     pub follow: bool,
     pub timestamps: bool,
     pub wrap: bool,
+    /// `J`: JSON lines drawn as `LEVEL message key=value…`.
+    pub json: bool,
+    /// The pretty form of lines (by index into `lines`) that start with
+    /// `{`; `None` when they are not a JSON object. Cleared when lines
+    /// are dropped, since the indexes move.
+    pretty: std::cell::RefCell<std::collections::HashMap<usize, Option<std::rc::Rc<PrettyJson>>>>,
     pub filter: Option<Filter>,
     /// `!`: only lines that look like warnings or errors.
     pub severe: bool,
@@ -251,6 +257,8 @@ impl LogView {
             follow: true,
             timestamps: false,
             wrap: false,
+            json: false,
+            pretty: Default::default(),
             filter: None,
             severe: false,
             window: None,
@@ -320,6 +328,7 @@ impl LogView {
             // move it.
             let shown = self.lines.iter().take(excess).filter(|l| self.visible(l)).count();
             self.lines.drain(..excess);
+            self.pretty.get_mut().clear();
             self.top = self.top.saturating_sub(shown);
         }
     }
@@ -377,6 +386,7 @@ impl LogView {
         self.id = id;
         self.window = window;
         self.lines.clear();
+        self.pretty.get_mut().clear();
         self.top = 0;
         self.ended = None;
         self.resume();
@@ -429,6 +439,19 @@ impl LogView {
         }
     }
 
+    /// Line `index` (kubelet timestamp and all) as pretty JSON, when `J`
+    /// is on and the message is a JSON object. Parsed once per line.
+    pub fn pretty(&self, index: usize, line: &str) -> Option<std::rc::Rc<PrettyJson>> {
+        if !self.json {
+            return None;
+        }
+        let msg = Self::message(line);
+        if !msg.starts_with('{') {
+            return None;
+        }
+        self.pretty.borrow_mut().entry(index).or_insert_with(|| PrettyJson::parse(msg).map(std::rc::Rc::new)).clone()
+    }
+
     pub fn visible(&self, line: &str) -> bool {
         if Self::is_mark(line) {
             return true;
@@ -436,6 +459,84 @@ impl LogView {
         let msg = Self::message(line);
         (!self.severe || is_severe(msg)) && self.filter.as_ref().is_none_or(|f| f.is_match(msg))
     }
+}
+
+/// A JSON log line, taken apart for drawing.
+pub struct PrettyJson {
+    /// The line's own `ts` or `time`, as text.
+    pub ts: Option<String>,
+    /// The level, upper-cased, and how bad it is by the rule `!` uses.
+    pub level: Option<(String, Severity)>,
+    /// The message, then `key=value` for the other fields.
+    pub body: String,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Severity {
+    Error,
+    Warn,
+    Other,
+}
+
+impl PrettyJson {
+    /// `None` unless `msg` is a non-empty JSON object.
+    pub fn parse(msg: &str) -> Option<Self> {
+        let serde_json::Value::Object(mut map) = serde_json::from_str(msg.trim_end()).ok()? else { return None };
+        if map.is_empty() {
+            return None;
+        }
+        let mut take = |keys: &[&str]| {
+            let key = keys.iter().find(|k| map.get(**k).is_some_and(|v| v.is_string()))?;
+            match map.shift_remove(*key) {
+                Some(serde_json::Value::String(s)) => Some(s),
+                _ => None,
+            }
+        };
+        // The same precedence `!` reads a level with.
+        let level = take(&["level", "severity", "lvl"]).map(|l| {
+            let sev = if is_error(msg) {
+                Severity::Error
+            } else if is_severe(msg) {
+                Severity::Warn
+            } else {
+                Severity::Other
+            };
+            (l.to_uppercase(), sev)
+        });
+        let message = take(&["msg", "message"]);
+        let ts = ["ts", "time"].iter().find_map(|k| map.shift_remove(*k)).map(|v| match v {
+            serde_json::Value::String(s) => s,
+            v => v.to_string(),
+        });
+        let mut body = message.map(|m| one_line(&m)).unwrap_or_default();
+        for (k, v) in &map {
+            if !body.is_empty() {
+                body.push(' ');
+            }
+            body.push_str(k);
+            body.push('=');
+            match v {
+                serde_json::Value::String(s) => body.push_str(&one_line(s)),
+                v => body.push_str(&v.to_string()),
+            }
+        }
+        Some(Self { ts, level, body })
+    }
+
+    /// Characters drawn, with or without the line's own timestamp.
+    pub fn width(&self, timestamps: bool) -> usize {
+        let ts = if timestamps { self.ts.as_ref().map_or(0, |t| t.chars().count() + 1) } else { 0 };
+        let level = self.level.as_ref().map_or(0, |(l, _)| l.chars().count() + 1);
+        ts + level + self.body.chars().count()
+    }
+}
+
+/// `s` with control characters (newlines, tabs, escapes) made visible.
+fn one_line(s: &str) -> String {
+    if !s.chars().any(char::is_control) {
+        return s.to_owned();
+    }
+    s.chars().flat_map(|c| if c.is_control() { c.escape_default().collect() } else { vec![c] }).collect()
 }
 
 /// Markers start with a control character no log line does.
@@ -690,6 +791,41 @@ mod tests {
         assert!(is_severe(r#"{"msg":"an error, no level"}"#), "words, without a level");
         assert!(is_severe(r#"{"level":"error" truncated"#), "not JSON: words");
         assert!(!is_severe(r#"{"nested":{"level":"error"},"level":"info"}"#), "top-level only");
+    }
+
+    #[test]
+    fn pretty_json_reads_levels_messages_and_fields() {
+        let p = PrettyJson::parse(r#"{"level":"error","msg":"boom","user":"a","n":3}"#).unwrap();
+        assert_eq!((p.level.clone(), p.body.as_str()), (Some(("ERROR".into(), Severity::Error)), "boom user=a n=3"));
+        for key in ["level", "lvl", "severity"] {
+            let p = PrettyJson::parse(&format!(r#"{{"{key}":"warn","message":"m"}}"#)).unwrap();
+            assert_eq!(p.level, Some(("WARN".into(), Severity::Warn)), "{key}");
+            assert_eq!(p.body, "m");
+        }
+        let p = PrettyJson::parse(r#"{"level":"info","msg":"error budget"}"#).unwrap();
+        assert_eq!(p.level.unwrap().1, Severity::Other, "the colour follows `!`");
+        let p = PrettyJson::parse(r#"{"ts":"t","time":1,"msg":"x"}"#).unwrap();
+        assert_eq!((p.ts.as_deref(), p.body.as_str()), (Some("t"), "x time=1"));
+        for raw in ["[1]", "{", "{}", "\"s\"", "{\"a\":1} trailing"] {
+            assert!(PrettyJson::parse(raw).is_none(), "{raw}");
+        }
+        let p = PrettyJson::parse("{\"msg\":\"a\\nb\"}").unwrap();
+        assert_eq!(p.body, "a\\nb", "newlines stay on one line");
+    }
+
+    #[test]
+    fn pretty_json_is_cached_per_line_and_dropped_with_trimmed_lines() {
+        let mut l = LogView::new(1, LogTarget { namespace: "shop".into(), pod: "p".into(), container: None }, false);
+        l.push(vec![r#"{"msg":"a"}"#.into(), "plain".into()]);
+        assert!(l.pretty(0, &l.lines[0]).is_none(), "off");
+        l.json = true;
+        let first = l.pretty(0, &l.lines[0]).unwrap();
+        assert!(std::rc::Rc::ptr_eq(&first, &l.pretty(0, &l.lines[0]).unwrap()), "parsed once");
+        assert!(l.pretty(1, &l.lines[1]).is_none());
+        assert_eq!(l.pretty.borrow().len(), 1, "only lines starting with {{ are cached");
+        l.push((0..LOG_LINES).map(|i| format!(r#"{{"msg":"{i}"}}"#)).collect());
+        assert!(l.pretty.borrow().is_empty(), "indexes moved");
+        assert_eq!(l.pretty(0, &l.lines[0]).unwrap().body, "0");
     }
 
     #[test]
