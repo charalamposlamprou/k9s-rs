@@ -48,7 +48,8 @@ pub fn draw(buf: &mut Buffer, area: Rect, view: &mut ExplainView) {
     let blocks: Vec<Vec<String>> = view.findings.iter().map(|f| detail_lines(f, width, view.wrap)).collect();
     // The heading of a group is drawn above its first finding, and above the first one in view.
     let heads = |i: usize, top: usize| i == top || view.findings[i].group != view.findings[i - 1].group;
-    let cost = |i: usize, top: usize| 1 + blocks[i].len() + usize::from(heads(i, top));
+    let heading = |i: usize| (!view.findings[i].group.heading().is_empty()).then_some(view.findings[i].group.heading());
+    let cost = |i: usize, top: usize| 1 + blocks[i].len() + usize::from(heads(i, top) && heading(i).is_some());
     // Keep the selection on screen: scroll up to it, or down until it fits.
     view.selected = view.selected.min(blocks.len() - 1);
     view.top = view.top.min(view.selected);
@@ -63,7 +64,7 @@ pub fn draw(buf: &mut Buffer, area: Rect, view: &mut ExplainView) {
         if y >= view.height {
             break;
         }
-        if heads(i, top) {
+        if heads(i, top) && heading(i).is_some() {
             let heading = Span::styled(finding.group.heading(), theme::title());
             buf.set_line(inner.x, inner.y + y as u16, &Line::from(heading), inner.width);
             y += 1;

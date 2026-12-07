@@ -4637,7 +4637,9 @@ fn enter_on_a_finding_still_describes_and_the_title_counts_findings_not_evidence
     let effects = app.update(key(KeyCode::Enter));
     let Effect::Fetch { what, .. } = &effects[0] else { panic!("{effects:?}") };
     assert_eq!(*what, TextKind::Describe);
-    let (app, _) = explaining(vec![finding(Severity::Info, "No problems found", Evidence::None)]);
+    let (app, _) = explaining(vec![grouped(Group::Healthy, Severity::Info, "No problems found", Evidence::None)]);
+    assert_eq!(explain_view(&app).title(), "explain pod/web-1 · no findings");
+    let (app, _) = explaining(vec![finding(Severity::Warn, "not ready", Evidence::None)]);
     assert_eq!(explain_view(&app).title(), "explain pod/web-1 · 1 finding");
 }
 

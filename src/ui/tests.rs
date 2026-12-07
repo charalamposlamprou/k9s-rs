@@ -943,13 +943,14 @@ fn explain_view_of_a_healthy_object_has_no_empty_headings() {
         title: "No problems found".into(),
         detail: String::new(),
         evidence: Evidence::None,
-        group: Group::Other,
+        group: Group::Healthy,
     };
     let mut app = explain_app_of("web-ok", "Deployment/web is Ready (3/3)", vec![ok]);
     let screen = render_at(&mut app, 70, 10);
     assert!(screen.contains("Deployment/web is Ready (3/3)") && screen.contains("No problems found"), "{screen}");
-    assert!(screen.contains("1 finding") && !screen.contains("0 findings"), "{screen}");
-    for heading in ["Containers", "Recent evidence", "Volumes", "Scheduling", "rollout"] {
+    assert!(screen.contains("no findings") && !screen.contains("0 findings"), "{screen}");
+    insta::assert_snapshot!(screen);
+    for heading in ["Containers", "Recent evidence", "Volumes", "Scheduling", "rollout", "Other"] {
         assert!(!screen.contains(heading), "{heading} in {screen}");
     }
 }

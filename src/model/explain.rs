@@ -20,6 +20,8 @@ pub enum Severity {
 /// What a finding is about; the view draws one heading per group, in this order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Group {
+    /// The placeholder `No problems found`; drawn without a heading.
+    Healthy,
     Containers,
     Scheduling,
     Rollout,
@@ -32,6 +34,7 @@ pub enum Group {
 impl Group {
     pub fn heading(self) -> &'static str {
         match self {
+            Group::Healthy => "",
             Group::Containers => "Containers",
             Group::Scheduling => "Scheduling / placement",
             Group::Rollout => "Owner / rollout",
@@ -117,11 +120,11 @@ pub fn explain(input: &ExplainInput) -> Vec<Finding> {
     }
     out.extend(warning_events(&input.events, input.now, &consumed));
     if out.is_empty() {
-        out.push(finding(Severity::Info, "No problems found", "", Evidence::None));
+        out.push(finding(Severity::Info, "No problems found", "", Evidence::None).in_group(Group::Healthy));
     }
     // Grouped, worst first within a group. Stable: rule order survives within a severity.
     out.sort_by_key(|f| (f.group, f.severity));
-    out.extend(recent_evidence(&input.events, input.now));
+    out.extend(recent_evidence(&input.target, &input.events, input.now));
     out
 }
 
@@ -681,27 +684,64 @@ fn warning_events(events: &[Event], now: i64, consumed: &Consumed) -> Vec<Findin
 /// titled `HH:MM:SS  reason: message` (UTC, like the pod's last termination).
 /// Unlike `warning_events` this includes events a specific finding already
 /// explains: here they are the evidence, not a finding of their own.
-fn recent_evidence(events: &[Event], now: i64) -> Vec<Finding> {
+/// Shows at most `MAX_EVIDENCE`, then one line saying how many more there are
+/// (selectable: enter opens all the target's events). Events about another
+/// object than `target` (a pod of a workload) name it after the time.
+fn recent_evidence(target: &DynamicObject, events: &[Event], now: i64) -> Vec<Finding> {
     let mut recent: Vec<(i64, &Event)> = events
         .iter()
         .filter(|e| e.type_.as_deref() == Some("Warning"))
         .filter_map(|e| event_time(e).filter(|t| *t >= now - EVENT_WINDOW).map(|t| (t, e)))
         .collect();
     recent.sort_by_key(|(t, _)| std::cmp::Reverse(*t));
-    recent
+    let more = recent.len().saturating_sub(MAX_EVIDENCE);
+    let all = match (&target.metadata.uid, recent.first()) {
+        (Some(uid), _) => Some(Evidence::Events {
+            namespace: target.metadata.namespace.clone(),
+            uid: uid.clone(),
+            label: format!(
+                "{}/{}",
+                target.types.as_ref().map_or("object", |t| t.kind.as_str()).to_lowercase(),
+                target.metadata.name.as_deref().unwrap_or("?")
+            ),
+        }),
+        (None, Some((_, e))) => Some(events_evidence(e)),
+        _ => None,
+    };
+    let own = |e: &Event| {
+        let o = &e.involved_object;
+        match (o.uid.as_deref(), target.metadata.uid.as_deref()) {
+            (Some(a), Some(b)) => a == b,
+            _ => o.name == target.metadata.name,
+        }
+    };
+    let mut out: Vec<Finding> = recent
         .into_iter()
+        .take(MAX_EVIDENCE)
         .map(|(at, e)| {
             let time = k8s_openapi::jiff::Timestamp::from_second(at).map(|t| t.strftime("%H:%M:%S").to_string());
+            let ev = events_evidence(e);
+            let who = match &ev {
+                Evidence::Events { label, .. } if !own(e) => format!("{label}  "),
+                _ => String::new(),
+            };
             let title = format!(
-                "{}  {}: {}",
+                "{}  {who}{}: {}",
                 time.unwrap_or_default(),
                 e.reason.as_deref().unwrap_or("Warning"),
                 e.message.as_deref().unwrap_or_default().trim()
             );
-            finding(Severity::Info, title, "", events_evidence(e)).in_group(Group::Evidence)
+            finding(Severity::Info, title, "", ev).in_group(Group::Evidence)
         })
-        .collect()
+        .collect();
+    if let (true, Some(all)) = (more > 0, all) {
+        out.push(finding(Severity::Info, format!("… {more} more (E for all)"), "", all).in_group(Group::Evidence));
+    }
+    out
 }
+
+/// Recent evidence entries shown before `… N more`.
+const MAX_EVIDENCE: usize = 20;
 
 #[cfg(test)]
 mod tests;

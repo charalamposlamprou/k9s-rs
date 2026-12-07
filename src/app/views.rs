@@ -535,7 +535,7 @@ impl ExplainView {
         if self.findings.is_empty() {
             return base;
         }
-        let n = self.findings.iter().filter(|f| f.group != Group::Evidence).count();
+        let n = self.findings.iter().filter(|f| !matches!(f.group, Group::Evidence | Group::Healthy)).count();
         match n {
             0 => format!("{base} · no findings"),
             1 => format!("{base} · 1 finding"),

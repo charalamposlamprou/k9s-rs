@@ -87,7 +87,7 @@ fn healthy_pod_has_one_info_finding() {
             title: "No problems found".into(),
             detail: String::new(),
             evidence: Evidence::None,
-            group: Group::Other,
+            group: Group::Healthy,
         }]
     );
 }
@@ -832,7 +832,7 @@ fn volume_findings_are_in_the_volumes_group_and_the_rest_is_other() {
         first(&input(json!({"apiVersion": "v1", "kind": "ConfigMap",
         "metadata": {"name": "c"}})))
         .group,
-        Group::Other
+        Group::Healthy
     );
 }
 
@@ -918,6 +918,40 @@ fn a_healthy_object_has_no_evidence() {
     let i = pod_target("web-1", json!({"phase": "Running"}));
     let found = explain(&i);
     assert_eq!(found.len(), 1);
-    assert_eq!(found[0].group, Group::Other);
+    assert_eq!(found[0].group, Group::Healthy);
     assert_eq!(findings_only(&i), 1);
+}
+
+fn n_warnings(n: i64) -> Vec<Event> {
+    (0..n).map(|k| event(warning("BackOff", &format!("msg {k}"), Some(-10 - k), None))).collect()
+}
+
+#[test]
+fn recent_evidence_is_capped_at_twenty_with_a_more_line_for_the_targets_events() {
+    let mut i = badimage();
+    i.events = n_warnings(25);
+    let found = explain(&i);
+    let ev: Vec<&Finding> = found.iter().filter(|f| f.group == Group::Evidence).collect();
+    assert_eq!(ev.len(), 21);
+    assert!(ev[0].title.ends_with("BackOff: msg 0"), "newest first: {}", ev[0].title);
+    assert!(ev[19].title.ends_with("BackOff: msg 19"));
+    assert_eq!(ev[20].title, "… 5 more (E for all)");
+    assert!(
+        matches!(&ev[20].evidence, Evidence::Events { uid, label, .. } if uid == "uid-web-1" && label == "pod/web-1")
+    );
+    // Exactly twenty: no more line.
+    i.events = n_warnings(20);
+    assert_eq!(explain(&i).iter().filter(|f| f.group == Group::Evidence).count(), 20);
+}
+
+#[test]
+fn evidence_about_another_object_names_it() {
+    let mut i = input(deploy(json!({"replicas": 3})));
+    let mut own = warning("ScalingReplicaSet", "scaled up", Some(-20), None);
+    own["involvedObject"] = json!({"kind": "Deployment", "name": "web", "namespace": "shop", "uid": "uid-web"});
+    i.events = vec![event(own), event(warning("BackOff", "pulling", Some(-60), None))];
+    let found = explain(&i);
+    let ev: Vec<&str> = found.iter().filter(|f| f.group == Group::Evidence).map(|f| f.title.as_str()).collect();
+    assert!(ev[0].ends_with("  ScalingReplicaSet: scaled up") && !ev[0].contains("deployment/"), "{ev:?}");
+    assert!(ev[1].contains("  pod/web-1  BackOff: pulling"), "{ev:?}");
 }
