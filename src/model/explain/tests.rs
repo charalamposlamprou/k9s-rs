@@ -86,7 +86,8 @@ fn healthy_pod_has_one_info_finding() {
             severity: Severity::Info,
             title: "No problems found".into(),
             detail: String::new(),
-            evidence: Evidence::None
+            evidence: Evidence::None,
+            group: Group::Other,
         }]
     );
 }
@@ -259,12 +260,12 @@ fn deployment_rollout_stuck_then_pod_findings() {
         json!({"phase": "Pending", "containerStatuses": [{"name": "web", "ready": false, "restartCount": 0,
             "image": "x", "imageID": "", "state": {"waiting": {"reason": "ImagePullBackOff", "message": "nope"}}}]}),
     ))];
-    let f = explain(&i);
-    assert_eq!(f[0].severity, Severity::Error);
-    assert!(f[0].title.contains("rollout stuck"));
-    assert_eq!(f[0].detail, "ReplicaSet \"web-2\" has timed out progressing.");
+    let f = found(&i);
+    let stuck = f.iter().find(|x| x.title.contains("rollout stuck")).expect("rollout stuck");
+    assert_eq!(stuck.severity, Severity::Error);
+    assert_eq!(stuck.detail, "ReplicaSet \"web-2\" has timed out progressing.");
     assert_eq!(
-        f[0].evidence,
+        stuck.evidence,
         Evidence::Object {
             kind: "deployments".into(),
             namespace: Some("shop".into()),
@@ -276,8 +277,8 @@ fn deployment_rollout_stuck_then_pod_findings() {
     let pod_f = f.iter().find(|x| x.title.contains("image can't be pulled")).unwrap();
     assert_eq!(pod_f.evidence, container_evidence("web-2-abc", false));
     assert!(pod_f.title.contains("web-2-abc"), "workload findings name the pod: {}", pod_f.title);
-    // Ranked: errors before warnings.
-    assert!(f.windows(2).all(|w| w[0].severity <= w[1].severity));
+    // Ranked: groups in order, errors before warnings within one.
+    assert!(f.windows(2).all(|w| (w[0].group, w[0].severity) <= (w[1].group, w[1].severity)));
 }
 
 #[test]
@@ -499,7 +500,7 @@ fn recent_warning_events_grouped_by_reason() {
         event(json!({"metadata": {"name": "n"}, "type": "Normal", "reason": "Pulled", "message": "ok",
             "lastTimestamp": ts(-10), "involvedObject": {"kind": "Pod", "name": "web-1"}})),
     ];
-    let f = explain(&i);
+    let f = found(&i);
     assert_eq!(f.len(), 2);
     assert_eq!(f[0].severity, Severity::Warn);
     assert_eq!(f[0].title, "BackOff ×4");
@@ -519,7 +520,7 @@ fn event_time_falls_back_to_creation_timestamp() {
     let mut old = warning("Old", "m", None, None);
     old["metadata"]["creationTimestamp"] = json!(ts(-5000));
     i.events = vec![event(recent), event(old)];
-    let f = explain(&i);
+    let f = found(&i);
     assert_eq!(f.len(), 1);
     assert_eq!(f[0].title, "Recent ×1");
 }
@@ -562,7 +563,7 @@ fn liveness_probe_failing_is_warn_on_the_named_container() {
     let mut e = warning("Unhealthy", "Liveness probe failed: HTTP probe failed with statuscode: 500", Some(-30), None);
     e["involvedObject"]["fieldPath"] = json!("spec.containers{web}");
     i.events = vec![event(e)];
-    let f = explain(&i);
+    let f = found(&i);
     assert_eq!(f.len(), 1, "{f:?}");
     assert_eq!(f[0].severity, Severity::Warn);
     assert!(f[0].title.contains("liveness probe failing"));
@@ -641,11 +642,11 @@ fn scheduling_and_readiness_events_are_not_repeated() {
             "reason": "Unschedulable", "message": "no nodes"}]}),
     );
     i.events = vec![event(warning("FailedScheduling", "no nodes", Some(-30), None))];
-    assert_eq!(explain(&i).len(), 1);
+    assert_eq!(findings_only(&i), 1);
 
     let mut i = running_unready("web-1");
     i.events = vec![event(warning("Unhealthy", "Readiness probe failed: 503", Some(-30), None))];
-    assert_eq!(explain(&i).len(), 1);
+    assert_eq!(findings_only(&i), 1);
 }
 
 #[test]
@@ -655,7 +656,7 @@ fn provisioning_failed_event_not_repeated_for_pvc() {
     e["involvedObject"] =
         json!({"kind": "PersistentVolumeClaim", "name": "data", "namespace": "shop", "uid": "uid-data"});
     i.events = vec![event(e)];
-    assert_eq!(explain(&i).len(), 1);
+    assert_eq!(findings_only(&i), 1);
 }
 
 #[test]
@@ -707,10 +708,10 @@ fn cronjob_with_a_running_newest_job_shows_that_jobs_pod_findings() {
     let f = explain(&i);
     assert!(f[0].title.contains("image can't be pulled"), "{f:?}");
 
-    // A failed newest job still comes first.
+    // A failed newest job is the first of its group.
     i.children = vec![obj(job("nightly-1", -100, true))];
     let f = explain(&i);
-    assert_eq!(f[0].title, "last job failed");
+    assert_eq!(f.iter().find(|f| f.group == Group::Rollout).unwrap().title, "last job failed");
     assert!(f.iter().any(|f| f.title.contains("image can't be pulled")));
 }
 
@@ -753,4 +754,170 @@ fn suspended_job_is_info() {
     let f = explain(&input(j));
     assert_eq!(f.len(), 1);
     assert_eq!((f[0].severity, f[0].title.as_str()), (Severity::Info, "suspended"));
+}
+
+// --- groups, headline, evidence ----------------------------------------------
+
+fn groups_of(i: &ExplainInput) -> Vec<(Group, String)> {
+    explain(i).into_iter().filter(|f| f.group != Group::Evidence).map(|f| (f.group, f.title)).collect()
+}
+
+fn found(i: &ExplainInput) -> Vec<Finding> {
+    explain(i).into_iter().filter(|f| f.group != Group::Evidence).collect()
+}
+
+fn findings_only(i: &ExplainInput) -> usize {
+    found(i).len()
+}
+
+fn badimage() -> ExplainInput {
+    pod_target(
+        "web-1",
+        json!({"phase": "Pending", "containerStatuses": [{"name": "web", "ready": false, "restartCount": 0,
+            "image": "x", "imageID": "",
+            "state": {"waiting": {"reason": "ImagePullBackOff", "message": "Back-off pulling image \"x\""}}}]}),
+    )
+}
+
+#[test]
+fn container_findings_are_in_the_containers_group() {
+    assert_eq!(first(&badimage()).group, Group::Containers);
+    assert_eq!(first(&crash("Error", 1)).group, Group::Containers);
+    assert_eq!(first(&crash("OOMKilled", 137)).group, Group::Containers);
+    let mut unready = running_unready("web-1");
+    unready.events = vec![event(warning("Unhealthy", "Readiness probe failed: 503", Some(-30), None))];
+    assert_eq!(first(&unready).group, Group::Containers);
+    let mut live = running_unready("web-1");
+    live.events = vec![event(warning("Unhealthy", "Liveness probe failed: 503", Some(-30), None))];
+    assert!(explain(&live).iter().any(|f| f.title.contains("liveness") && f.group == Group::Containers));
+}
+
+#[test]
+fn scheduling_findings_are_in_the_scheduling_group() {
+    let i = pod_target(
+        "web-1",
+        json!({"phase": "Pending", "conditions": [{"type": "PodScheduled", "status": "False",
+            "reason": "Unschedulable", "message": "no nodes"}]}),
+    );
+    assert_eq!(first(&i).group, Group::Scheduling);
+    // A FailedScheduling event nothing else explains.
+    let mut i = pod_target("web-1", json!({"phase": "Running"}));
+    i.events = vec![event(warning("FailedScheduling", "no nodes", Some(-30), None))];
+    assert_eq!(groups_of(&i), [(Group::Scheduling, "FailedScheduling ×1".to_string())]);
+    let n = input(node(json!({}), json!([{"type": "DiskPressure", "status": "True"}])));
+    assert_eq!(first(&n).group, Group::Scheduling);
+    let n = input(node(json!({}), json!([{"type": "Ready", "status": "False"}])));
+    assert_eq!(first(&n).group, Group::Other, "a node that is not ready is not a placement problem");
+}
+
+#[test]
+fn rollout_findings_are_in_the_rollout_group() {
+    let stalled = json!({"replicas": 3, "unavailableReplicas": 1, "conditions": [{"type": "Progressing",
+        "status": "False", "reason": "ProgressDeadlineExceeded", "message": "timed out"}]});
+    let i = input(deploy(stalled));
+    assert!(groups_of(&i).iter().all(|(g, _)| *g == Group::Rollout), "{:?}", groups_of(&i));
+    assert_eq!(groups_of(&i).len(), 2);
+    let job = input(json!({"apiVersion": "batch/v1", "kind": "Job",
+        "metadata": {"name": "j", "namespace": "shop", "uid": "uid-j"}, "spec": {"template": {"spec": {"containers": []}}},
+        "status": {"conditions": [{"type": "Failed", "status": "True", "reason": "BackoffLimitExceeded"}]}}));
+    assert_eq!(first(&job).group, Group::Rollout);
+}
+
+#[test]
+fn volume_findings_are_in_the_volumes_group_and_the_rest_is_other() {
+    assert_eq!(first(&input(pvc(None))).group, Group::Volumes);
+    let evicted = pod_target("web-1", json!({"phase": "Failed", "reason": "Evicted", "message": "low on memory"}));
+    assert_eq!(first(&evicted).group, Group::Other);
+    assert_eq!(
+        first(&input(json!({"apiVersion": "v1", "kind": "ConfigMap",
+        "metadata": {"name": "c"}})))
+        .group,
+        Group::Other
+    );
+}
+
+#[test]
+fn findings_are_ordered_by_group_then_worst_first_with_evidence_last() {
+    // A warn in Containers, an error in Scheduling-less Other (evicted would replace); use a deployment
+    // with a warning pod and a stuck rollout: Containers (warn) comes before Rollout (error).
+    let mut i = input(deploy(json!({"replicas": 3, "conditions": [{"type": "Progressing", "status": "False",
+        "reason": "ProgressDeadlineExceeded", "message": "timed out"}]})));
+    i.pods = vec![pod(pod_json(
+        "web-9",
+        json!({"phase": "Running", "containerStatuses": [{"name": "web", "ready": false, "restartCount": 0,
+            "image": "x", "imageID": "", "state": {"running": {"startedAt": ts(-500)}}}]}),
+    ))];
+    let found = explain(&i);
+    let order: Vec<(Group, Severity)> = found.iter().map(|f| (f.group, f.severity)).collect();
+    assert_eq!(order[0], (Group::Containers, Severity::Warn), "{found:?}");
+    assert_eq!(order[1], (Group::Rollout, Severity::Error));
+    assert!(order.windows(2).all(|w| w[0].0 <= w[1].0), "{order:?}");
+}
+
+#[test]
+fn headline_of_a_pod_names_its_status_and_readiness() {
+    assert_eq!(headline(&badimage()), "Pod/web-1 is ImagePullBackOff (0/1 ready)");
+}
+
+#[test]
+fn headline_of_a_deployment_uses_its_status_column() {
+    let healthy = input(deploy(json!({"replicas": 3, "readyReplicas": 3, "updatedReplicas": 3})));
+    assert_eq!(headline(&healthy), "Deployment/web is Ready (3/3)");
+    let rolling = input(deploy(json!({"replicas": 3, "readyReplicas": 1, "updatedReplicas": 2})));
+    assert_eq!(headline(&rolling), "Deployment/web is Progressing (1/3)");
+    let stalled = input(deploy(json!({"replicas": 3, "conditions": [{"type": "Progressing", "status": "False",
+        "reason": "ProgressDeadlineExceeded"}]})));
+    assert_eq!(headline(&stalled), "Deployment/web is Stalled (0/3)");
+}
+
+#[test]
+fn headline_of_other_kinds_is_kind_and_name() {
+    assert_eq!(headline(&input(node(json!({}), json!([])))), "Node/n1");
+    assert_eq!(headline(&input(pvc(None))), "PersistentVolumeClaim/data");
+}
+
+#[test]
+fn recent_evidence_lists_warnings_newest_first_with_utc_times() {
+    let mut i = badimage();
+    // NOW is 2027-01-15 08:00:00 UTC.
+    i.events = vec![
+        event(warning("Failed", "Failed to pull image \"x\"", Some(-120), None)),
+        event(warning("BackOff", "Back-off pulling image \"x\"", Some(-30), None)),
+        event(warning("Failed", "too old", Some(-7200), None)),
+        event(json!({"metadata": {"name": "n", "namespace": "shop", "creationTimestamp": ts(-10)},
+            "type": "Normal", "reason": "Pulling", "message": "pulling",
+            "involvedObject": {"kind": "Pod", "name": "web-1", "uid": "uid-web-1"}})),
+    ];
+    let found = explain(&i);
+    let ev: Vec<&Finding> = found.iter().filter(|f| f.group == Group::Evidence).collect();
+    let at = |off: i64| k8s_openapi::jiff::Timestamp::from_second(NOW + off).unwrap().strftime("%H:%M:%S").to_string();
+    assert_eq!(
+        ev.iter().map(|f| f.title.clone()).collect::<Vec<_>>(),
+        [
+            format!("{}  BackOff: Back-off pulling image \"x\"", at(-30)),
+            format!("{}  Failed: Failed to pull image \"x\"", at(-120)),
+        ]
+    );
+    assert!(ev.iter().all(|f| f.severity == Severity::Info && f.detail.is_empty()));
+    assert!(matches!(&ev[0].evidence, Evidence::Events { uid, .. } if uid == "uid-web-1"));
+    // Evidence is last, after the finding.
+    assert_eq!(found.iter().position(|f| f.group == Group::Evidence), Some(found.len() - 2));
+}
+
+#[test]
+fn consumed_events_are_evidence_but_not_findings() {
+    let mut i = badimage();
+    i.events = vec![event(warning("BackOff", "Back-off pulling image \"x\"", Some(-30), None))];
+    let found = explain(&i);
+    assert_eq!(found.iter().filter(|f| f.group != Group::Evidence).count(), 1, "{found:?}");
+    assert_eq!(found.iter().filter(|f| f.group == Group::Evidence).count(), 1);
+}
+
+#[test]
+fn a_healthy_object_has_no_evidence() {
+    let i = pod_target("web-1", json!({"phase": "Running"}));
+    let found = explain(&i);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].group, Group::Other);
+    assert_eq!(findings_only(&i), 1);
 }

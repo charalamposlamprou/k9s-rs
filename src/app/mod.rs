@@ -149,6 +149,8 @@ pub enum AppEvent {
     /// What gathering and judging an object came to.
     Explained {
         view: ViewId,
+        /// The one-line summary above the findings.
+        headline: String,
         report: Result<Vec<Finding>, String>,
     },
     /// A line the stream puts in the log view itself, such as that the
@@ -979,7 +981,7 @@ impl App {
                     self.dirty = true;
                 }
             }
-            AppEvent::Explained { view, report } => self.explained(view, report),
+            AppEvent::Explained { view, headline, report } => self.explained(view, headline, report),
             AppEvent::LogLines { view, lines } => {
                 if let Some(View::Logs(l)) = self.views.iter_mut().find(|v| v.id() == view) {
                     l.push(lines);

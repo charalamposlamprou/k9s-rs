@@ -856,12 +856,16 @@ fn a_403_without_a_message_has_no_blank_reason_line() {
 }
 
 fn explain_app(findings: Vec<crate::model::explain::Finding>) -> App {
+    explain_app_of("web-crash", "Pod/web-crash is CrashLoopBackOff (0/1 ready)", findings)
+}
+
+fn explain_app_of(pod: &str, headline: &str, findings: Vec<crate::model::explain::Finding>) -> App {
     use crate::app::Effect;
     let mut app = app("shop", false);
-    pods(&mut app, &[("shop", "web-crash", 45)]);
+    pods(&mut app, &[("shop", pod, 45)]);
     let effects = press(&mut app, KeyCode::Char('X'));
     let Effect::Explain { view, .. } = effects[0] else { panic!("{effects:?}") };
-    app.update(AppEvent::Explained { view, report: Ok(findings) });
+    app.update(AppEvent::Explained { view, headline: headline.into(), report: Ok(findings) });
     app
 }
 
@@ -872,6 +876,7 @@ fn findings() -> Vec<crate::model::explain::Finding> {
         title: title.into(),
         detail: detail.into(),
         evidence: Evidence::None,
+        group: crate::model::explain::Group::Containers,
     };
     vec![
         f(
@@ -897,6 +902,69 @@ fn explain_view_clips_details_to_one_line() {
     insta::assert_snapshot!(render_at(&mut app, 70, 12));
 }
 
+fn badimage_findings() -> Vec<crate::model::explain::Finding> {
+    use crate::model::explain::{Evidence, Finding, Group, Severity};
+    let events = Evidence::Events { namespace: Some("shop".into()), uid: "u".into(), label: "pod/web-badimage".into() };
+    let evidence = |title: &str| Finding {
+        severity: Severity::Info,
+        title: title.into(),
+        detail: String::new(),
+        evidence: events.clone(),
+        group: Group::Evidence,
+    };
+    vec![
+        Finding {
+            severity: Severity::Error,
+            title: "web: image can't be pulled".into(),
+            detail: "Back-off pulling image \"nginx:nope\"".into(),
+            evidence: Evidence::None,
+            group: Group::Containers,
+        },
+        evidence("08:00:12  BackOff: Back-off pulling image \"nginx:nope\""),
+        evidence("07:59:58  Failed: Error: ImagePullBackOff"),
+        evidence("07:59:31  Failed: Failed to pull image \"nginx:nope\": not found"),
+    ]
+}
+
+#[test]
+fn explain_view_of_a_bad_image_pod_shows_headline_groups_and_evidence() {
+    let mut app =
+        explain_app_of("web-badimage", "Pod/web-badimage is ImagePullBackOff (0/1 ready)", badimage_findings());
+    let screen = render_at(&mut app, 70, 16);
+    assert!(screen.contains("explain pod/web-badimage · 1 finding"), "{screen}");
+    insta::assert_snapshot!(screen);
+}
+
+#[test]
+fn explain_view_of_a_healthy_object_has_no_empty_headings() {
+    use crate::model::explain::{Evidence, Finding, Group, Severity};
+    let ok = Finding {
+        severity: Severity::Info,
+        title: "No problems found".into(),
+        detail: String::new(),
+        evidence: Evidence::None,
+        group: Group::Other,
+    };
+    let mut app = explain_app_of("web-ok", "Deployment/web is Ready (3/3)", vec![ok]);
+    let screen = render_at(&mut app, 70, 10);
+    assert!(screen.contains("Deployment/web is Ready (3/3)") && screen.contains("No problems found"), "{screen}");
+    assert!(screen.contains("1 finding") && !screen.contains("0 findings"), "{screen}");
+    for heading in ["Containers", "Recent evidence", "Volumes", "Scheduling", "rollout"] {
+        assert!(!screen.contains(heading), "{heading} in {screen}");
+    }
+}
+
+#[test]
+fn explain_view_scrolls_with_the_headline_and_a_heading_kept() {
+    let mut app =
+        explain_app_of("web-badimage", "Pod/web-badimage is ImagePullBackOff (0/1 ready)", badimage_findings());
+    keys(&mut app, "G");
+    // Headline (2 rows), heading, one evidence line: the last entry stays in view under its heading.
+    let screen = render_at(&mut app, 70, 10);
+    assert!(screen.contains("Pod/web-badimage is") && screen.contains("Recent evidence"), "{screen}");
+    assert!(screen.contains("07:59:31"), "{screen}");
+}
+
 #[test]
 fn explain_view_loading_and_failed() {
     let mut app = app("shop", false);
@@ -905,7 +973,7 @@ fn explain_view_loading_and_failed() {
     let crate::app::Effect::Explain { view, .. } = effects[0] else { panic!("{effects:?}") };
     let screen = render_at(&mut app, 70, 8);
     assert!(screen.contains("explain pod/web-1") && screen.contains("loading…"), "{screen}");
-    app.update(AppEvent::Explained { view, report: Err("pods \"web-1\" not found".into()) });
+    app.update(AppEvent::Explained { view, headline: String::new(), report: Err("pods \"web-1\" not found".into()) });
     let screen = render_at(&mut app, 70, 8);
     assert!(screen.contains("pods \"web-1\" not found") && !screen.contains("loading"), "{screen}");
 }
@@ -913,12 +981,12 @@ fn explain_view_loading_and_failed() {
 #[test]
 fn explain_view_scrolls_to_keep_the_selection_visible() {
     let mut app = explain_app(findings());
-    // Only two lines fit: the selection must stay on screen.
+    // Only one line fits under the headline and a heading: the selection must stay on screen.
     keys(&mut app, "G");
-    let screen = render_at(&mut app, 70, 8);
-    assert!(screen.contains("image pulled") && !screen.contains("CrashLoopBackOff"), "{screen}");
+    let screen = render_at(&mut app, 70, 10);
+    assert!(screen.contains("image pulled") && !screen.contains("app: CrashLoopBackOff"), "{screen}");
     keys(&mut app, "g");
-    assert!(render_at(&mut app, 70, 8).contains("CrashLoopBackOff"));
+    assert!(render_at(&mut app, 70, 10).contains("app: CrashLoopBackOff"));
 }
 
 #[test]

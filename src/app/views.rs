@@ -7,7 +7,7 @@ use regex::{Regex, RegexBuilder};
 use super::ViewId;
 use crate::cluster::LogTarget;
 use crate::feed::{PodCounts, WatchHealth};
-use crate::model::explain::Finding;
+use crate::model::explain::{Finding, Group};
 use crate::model::filter::Filter;
 use crate::model::pod_status::LastTermination;
 use crate::model::registry::ResourceKind;
@@ -494,6 +494,10 @@ fn has_level(message: &str, words: &[&str]) -> bool {
 pub struct ExplainView {
     pub id: ViewId,
     pub target: ObjectRef,
+    /// `Pod/web is ImagePullBackOff (0/1 ready)`; not selectable.
+    pub headline: String,
+    /// Grouped, in the order they are drawn; headings are drawn from the groups, so the
+    /// cursor, an index into this, never lands on one.
     pub findings: Vec<Finding>,
     pub selected: usize,
     /// A report is on its way; the old findings stay until it arrives.
@@ -513,6 +517,7 @@ impl ExplainView {
         Self {
             id,
             target,
+            headline: String::new(),
             findings: Vec::new(),
             selected: 0,
             loading: true,
@@ -523,9 +528,19 @@ impl ExplainView {
         }
     }
 
-    /// "explain deployment/web".
+    /// "explain deployment/web", with the findings count once there are some. Recent
+    /// evidence is not a finding and is not counted.
     pub fn title(&self) -> String {
-        format!("explain {}/{}", self.target.kind.singular, self.target.name)
+        let base = format!("explain {}/{}", self.target.kind.singular, self.target.name);
+        if self.findings.is_empty() {
+            return base;
+        }
+        let n = self.findings.iter().filter(|f| f.group != Group::Evidence).count();
+        match n {
+            0 => format!("{base} · no findings"),
+            1 => format!("{base} · 1 finding"),
+            n => format!("{base} · {n} findings"),
+        }
     }
 
     pub fn selected_finding(&self) -> Option<&Finding> {

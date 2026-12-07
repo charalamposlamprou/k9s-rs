@@ -484,7 +484,7 @@ fn rollout_status(desired: i32, ready: i32, updated: i32) -> (&'static str, Heal
 
 /// A Deployment's STATUS. Scaled to 0 comes first so a stale failing condition on an idle deployment does not
 /// show; then Unavailable (what the workload is now) before Stalled (why a rollout stopped); then the rollout.
-fn deployment_status(d: &Deployment) -> (&'static str, Health) {
+pub(crate) fn deployment_status(d: &Deployment) -> (&'static str, Health) {
     let desired = d.spec.as_ref().and_then(|s| s.replicas).unwrap_or(1);
     let st = d.status.clone().unwrap_or_default();
     if desired == 0 {

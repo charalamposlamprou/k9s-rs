@@ -1,4 +1,4 @@
-//! The explain view: one block per finding, worst first.
+//! The explain view: a headline, then findings under group headings, worst first in each.
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -37,22 +37,39 @@ pub fn draw(buf: &mut Buffer, area: Rect, view: &mut ExplainView) {
         return;
     }
 
+    // The headline is always shown; the findings scroll under it.
+    let mut y = 0;
+    if !view.headline.is_empty() {
+        let line = Span::styled(view.headline.as_str(), Style::new().add_modifier(Modifier::BOLD));
+        buf.set_stringn(inner.x, inner.y, line.content.as_ref(), width, line.style);
+        y = 2;
+    }
+    let avail = view.height.saturating_sub(y);
     let blocks: Vec<Vec<String>> = view.findings.iter().map(|f| detail_lines(f, width, view.wrap)).collect();
+    // The heading of a group is drawn above its first finding, and above the first one in view.
+    let heads = |i: usize, top: usize| i == top || view.findings[i].group != view.findings[i - 1].group;
+    let cost = |i: usize, top: usize| 1 + blocks[i].len() + usize::from(heads(i, top));
     // Keep the selection on screen: scroll up to it, or down until it fits.
     view.selected = view.selected.min(blocks.len() - 1);
     view.top = view.top.min(view.selected);
-    while view.top < view.selected
-        && blocks[view.top..=view.selected].iter().map(|b| b.len() + 1).sum::<usize>() > view.height
-    {
+    while view.top < view.selected && (view.top..=view.selected).map(|i| cost(i, view.top)).sum::<usize>() > avail {
         view.top += 1;
     }
 
-    let mut y = 0;
-    'blocks: for (i, (finding, details)) in view.findings.iter().zip(&blocks).enumerate().skip(view.top) {
+    let top = view.top;
+    'blocks: for (i, (finding, details)) in view.findings.iter().zip(&blocks).enumerate().skip(top) {
         let selected = i == view.selected;
         let row = |y: usize| Rect { x: inner.x, y: inner.y + y as u16, width: inner.width, height: 1 };
         if y >= view.height {
             break;
+        }
+        if heads(i, top) {
+            let heading = Span::styled(finding.group.heading(), theme::title());
+            buf.set_line(inner.x, inner.y + y as u16, &Line::from(heading), inner.width);
+            y += 1;
+            if y >= view.height {
+                break;
+            }
         }
         let (mark, style) = match finding.severity {
             Severity::Error => ("✗", theme::error()),
