@@ -551,12 +551,15 @@ fn builtin_cells(b: Builtin, obj: &DynamicObject) -> (Vec<String>, Health) {
     let n = |i: Option<i32>| i.unwrap_or(0).to_string();
     match b {
         Builtin::Pod => {
-            let Some(pod) = typed::<Pod>(obj) else { return (Vec::new(), Health::Warn) };
-            let s = pod_status::summarize(&pod);
-            let status = pod.status.as_ref();
-            let ip = status.and_then(|s| s.pod_ip.clone()).unwrap_or_default();
-            let node = pod.spec.as_ref().and_then(|s| s.node_name.clone()).unwrap_or_default();
-            let cells = vec![s.ready, s.status, s.restarts.to_string(), or_none(ip), or_none(node)];
+            let s = pod_status::summarize(obj);
+            let at = |ptr: &str| obj.data.pointer(ptr).and_then(|v| v.as_str()).unwrap_or_default().to_owned();
+            let cells = vec![
+                s.ready,
+                s.status,
+                s.restarts.to_string(),
+                or_none(at("/status/podIP")),
+                or_none(at("/spec/nodeName")),
+            ];
             (cells, s.health)
         }
         Builtin::Deployment => {

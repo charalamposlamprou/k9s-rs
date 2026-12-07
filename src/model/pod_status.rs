@@ -1,7 +1,8 @@
 //! A pod's READY / STATUS / RESTARTS, worked out the way `kubectl get pods`
 //! does, so the two tools agree.
 
-use k8s_openapi::api::core::v1::{ContainerStateTerminated, ContainerStatus, Pod};
+use k8s_openapi::api::core::v1::ContainerStateTerminated;
+use kube::core::DynamicObject;
 
 use super::row::Health;
 
@@ -15,11 +16,11 @@ pub struct PodSummary {
     pub health: Health,
 }
 
-fn terminated_reason(t: &ContainerStateTerminated) -> String {
-    match (&t.reason, t.signal) {
-        (Some(r), _) if !r.is_empty() => r.clone(),
+fn terminated_reason(t: &serde_json::Value) -> String {
+    match (t["reason"].as_str(), t["signal"].as_i64()) {
+        (Some(r), _) if !r.is_empty() => r.to_owned(),
         (_, Some(sig)) if sig != 0 => format!("Signal:{sig}"),
-        _ => format!("ExitCode:{}", t.exit_code),
+        _ => format!("ExitCode:{}", t["exitCode"].as_i64().unwrap_or(0)),
     }
 }
 
@@ -104,42 +105,48 @@ impl LastTermination {
     }
 }
 
-pub fn summarize(pod: &Pod) -> PodSummary {
-    let spec = pod.spec.as_ref();
-    let status = pod.status.as_ref();
-    let containers = spec.map_or(0, |s| s.containers.len());
-    let statuses: &[ContainerStatus] = status.and_then(|s| s.container_statuses.as_deref()).unwrap_or_default();
-    let init_statuses: &[ContainerStatus] =
-        status.and_then(|s| s.init_container_statuses.as_deref()).unwrap_or_default();
-    let init_count = spec.and_then(|s| s.init_containers.as_ref()).map_or(0, Vec::len);
+fn list(v: &serde_json::Value) -> std::slice::Iter<'_, serde_json::Value> {
+    v.as_array().map(Vec::as_slice).unwrap_or_default().iter()
+}
 
-    let mut reason = status
-        .and_then(|s| s.reason.clone().filter(|r| !r.is_empty()).or_else(|| s.phase.clone()))
-        .unwrap_or_else(|| "Unknown".into());
+fn non_empty(v: &serde_json::Value) -> Option<&str> {
+    v.as_str().filter(|s| !s.is_empty())
+}
+
+/// A pod's READY / STATUS / RESTARTS, read straight from the object's JSON
+/// (this runs for every pod on every watch event, so nothing is converted
+/// to typed structs). Matches kubectl's printer.
+pub fn summarize(obj: &DynamicObject) -> PodSummary {
+    let pod = &obj.data;
+    let spec = &pod["spec"];
+    let status = &pod["status"];
+    let containers = spec["containers"].as_array().map_or(0, Vec::len);
+    let init_count = spec["initContainers"].as_array().map_or(0, Vec::len);
+
+    let mut reason: String =
+        non_empty(&status["reason"]).or_else(|| status["phase"].as_str()).unwrap_or("Unknown").to_owned();
 
     let mut restarts = 0;
     let mut last_restart = None;
-    let mut note_restart = |cs: &ContainerStatus| {
-        restarts += cs.restart_count.max(0) as u32;
-        if let Some(t) = cs.last_state.as_ref().and_then(|s| s.terminated.as_ref()).and_then(|t| t.finished_at.as_ref())
-        {
-            let t = t.0.as_second();
+    let mut note_restart = |cs: &serde_json::Value| {
+        restarts += cs["restartCount"].as_i64().unwrap_or(0).max(0) as u32;
+        let finished = cs["lastState"]["terminated"]["finishedAt"].as_str();
+        if let Some(t) = finished.and_then(|f| f.parse::<k8s_openapi::jiff::Timestamp>().ok()) {
+            let t = t.as_second();
             last_restart = Some(last_restart.map_or(t, |l: i64| l.max(t)));
         }
     };
 
     let mut initializing = false;
-    for (i, cs) in init_statuses.iter().enumerate() {
+    for (i, cs) in list(&status["initContainerStatuses"]).enumerate() {
         note_restart(cs);
-        let state = cs.state.as_ref();
-        if let Some(t) = state.and_then(|s| s.terminated.as_ref()) {
-            if t.exit_code == 0 {
+        let state = &cs["state"];
+        if state["terminated"].is_object() {
+            if state["terminated"]["exitCode"].as_i64().unwrap_or(0) == 0 {
                 continue;
             }
-            reason = format!("Init:{}", terminated_reason(t));
-        } else if let Some(w) = state.and_then(|s| s.waiting.as_ref())
-            && let Some(r) = w.reason.as_ref().filter(|r| !r.is_empty() && *r != "PodInitializing")
-        {
+            reason = format!("Init:{}", terminated_reason(&state["terminated"]));
+        } else if let Some(r) = non_empty(&state["waiting"]["reason"]).filter(|r| *r != "PodInitializing") {
             reason = format!("Init:{r}");
         } else {
             reason = format!("Init:{i}/{init_count}");
@@ -152,38 +159,31 @@ pub fn summarize(pod: &Pod) -> PodSummary {
     let mut running = false;
     if !initializing {
         // As kubectl: the last container with something to say wins.
-        for cs in statuses.iter().rev() {
+        for cs in list(&status["containerStatuses"]).rev() {
             note_restart(cs);
-            let state = cs.state.as_ref();
-            if let Some(r) =
-                state.and_then(|s| s.waiting.as_ref()).and_then(|w| w.reason.clone()).filter(|r| !r.is_empty())
-            {
-                reason = r;
-            } else if let Some(t) = state.and_then(|s| s.terminated.as_ref()) {
-                reason = terminated_reason(t);
-            } else if state.and_then(|s| s.running.as_ref()).is_some() && cs.ready {
+            let state = &cs["state"];
+            if let Some(r) = non_empty(&state["waiting"]["reason"]) {
+                reason = r.to_owned();
+            } else if state["terminated"].is_object() {
+                reason = terminated_reason(&state["terminated"]);
+            } else if state["running"].is_object() && cs["ready"].as_bool() == Some(true) {
                 running = true;
                 ready += 1;
             }
         }
         if reason == "Completed" && running {
-            let pod_ready = status
-                .and_then(|s| s.conditions.as_ref())
-                .is_some_and(|c| c.iter().any(|c| c.type_ == "Ready" && c.status == "True"));
+            let pod_ready = list(&status["conditions"])
+                .any(|c| c["type"].as_str() == Some("Ready") && c["status"].as_str() == Some("True"));
             reason = if pod_ready { "Running".into() } else { "NotReady".into() };
         }
     } else {
-        for cs in statuses {
+        for cs in list(&status["containerStatuses"]) {
             note_restart(cs);
         }
     }
 
-    if pod.metadata.deletion_timestamp.is_some() {
-        reason = if status.and_then(|s| s.reason.as_deref()) == Some("NodeLost") {
-            "Unknown".into()
-        } else {
-            "Terminating".into()
-        };
+    if obj.metadata.deletion_timestamp.is_some() {
+        reason = if status["reason"].as_str() == Some("NodeLost") { "Unknown".into() } else { "Terminating".into() };
     }
 
     let health = match reason.as_str() {
@@ -199,7 +199,120 @@ pub fn summarize(pod: &Pod) -> PodSummary {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use k8s_openapi::api::core::v1::{ContainerStatus, Pod};
     use serde_json::json;
+
+    /// Both implementations, which must agree; every test below runs through this.
+    fn summarize(pod: &Pod) -> PodSummary {
+        let typed = summarize_typed(pod);
+        let obj: DynamicObject = serde_json::from_value(serde_json::to_value(pod).unwrap()).unwrap();
+        assert_eq!(super::summarize(&obj), typed);
+        typed
+    }
+
+    /// The typed implementation this module used to ship, kept as the oracle.
+    fn typed_terminated_reason(t: &ContainerStateTerminated) -> String {
+        match (&t.reason, t.signal) {
+            (Some(r), _) if !r.is_empty() => r.clone(),
+            (_, Some(sig)) if sig != 0 => format!("Signal:{sig}"),
+            _ => format!("ExitCode:{}", t.exit_code),
+        }
+    }
+
+    fn summarize_typed(pod: &Pod) -> PodSummary {
+        let spec = pod.spec.as_ref();
+        let status = pod.status.as_ref();
+        let containers = spec.map_or(0, |s| s.containers.len());
+        let statuses: &[ContainerStatus] = status.and_then(|s| s.container_statuses.as_deref()).unwrap_or_default();
+        let init_statuses: &[ContainerStatus] =
+            status.and_then(|s| s.init_container_statuses.as_deref()).unwrap_or_default();
+        let init_count = spec.and_then(|s| s.init_containers.as_ref()).map_or(0, Vec::len);
+
+        let mut reason = status
+            .and_then(|s| s.reason.clone().filter(|r| !r.is_empty()).or_else(|| s.phase.clone()))
+            .unwrap_or_else(|| "Unknown".into());
+
+        let mut restarts = 0;
+        let mut last_restart = None;
+        let mut note_restart = |cs: &ContainerStatus| {
+            restarts += cs.restart_count.max(0) as u32;
+            if let Some(t) =
+                cs.last_state.as_ref().and_then(|s| s.terminated.as_ref()).and_then(|t| t.finished_at.as_ref())
+            {
+                let t = t.0.as_second();
+                last_restart = Some(last_restart.map_or(t, |l: i64| l.max(t)));
+            }
+        };
+
+        let mut initializing = false;
+        for (i, cs) in init_statuses.iter().enumerate() {
+            note_restart(cs);
+            let state = cs.state.as_ref();
+            if let Some(t) = state.and_then(|s| s.terminated.as_ref()) {
+                if t.exit_code == 0 {
+                    continue;
+                }
+                reason = format!("Init:{}", typed_terminated_reason(t));
+            } else if let Some(w) = state.and_then(|s| s.waiting.as_ref())
+                && let Some(r) = w.reason.as_ref().filter(|r| !r.is_empty() && *r != "PodInitializing")
+            {
+                reason = format!("Init:{r}");
+            } else {
+                reason = format!("Init:{i}/{init_count}");
+            }
+            initializing = true;
+            break;
+        }
+
+        let mut ready = 0;
+        let mut running = false;
+        if !initializing {
+            // As kubectl: the last container with something to say wins.
+            for cs in statuses.iter().rev() {
+                note_restart(cs);
+                let state = cs.state.as_ref();
+                if let Some(r) =
+                    state.and_then(|s| s.waiting.as_ref()).and_then(|w| w.reason.clone()).filter(|r| !r.is_empty())
+                {
+                    reason = r;
+                } else if let Some(t) = state.and_then(|s| s.terminated.as_ref()) {
+                    reason = typed_terminated_reason(t);
+                } else if state.and_then(|s| s.running.as_ref()).is_some() && cs.ready {
+                    running = true;
+                    ready += 1;
+                }
+            }
+            if reason == "Completed" && running {
+                let pod_ready = status
+                    .and_then(|s| s.conditions.as_ref())
+                    .is_some_and(|c| c.iter().any(|c| c.type_ == "Ready" && c.status == "True"));
+                reason = if pod_ready { "Running".into() } else { "NotReady".into() };
+            }
+        } else {
+            for cs in statuses {
+                note_restart(cs);
+            }
+        }
+
+        if pod.metadata.deletion_timestamp.is_some() {
+            reason = if status.and_then(|s| s.reason.as_deref()) == Some("NodeLost") {
+                "Unknown".into()
+            } else {
+                "Terminating".into()
+            };
+        }
+
+        let health = match reason.as_str() {
+            "Running" if ready == containers => Health::Ok,
+            "Completed" | "Succeeded" => Health::Done,
+            "Running" | "Pending" | "ContainerCreating" | "PodInitializing" | "Terminating" | "NotReady" => {
+                Health::Warn
+            }
+            r if r.starts_with("Init:") && r[5..].contains('/') => Health::Warn,
+            _ => Health::Error,
+        };
+        PodSummary { ready: format!("{ready}/{containers}"), status: reason, restarts, last_restart, health }
+    }
 
     /// 2026-12-06T12:00:00Z.
     const DEC_6: i64 = 1_796_558_400;
@@ -394,5 +507,62 @@ mod tests {
              "state": {"terminated": {"exitCode": 0, "signal": 9}}}
         ])));
         assert_eq!(s.status, "Signal:9");
+    }
+
+    #[test]
+    fn odd_pods_agree_with_the_typed_path() {
+        let c = |n: &str| json!({"name": n});
+        let done = |n: &str| {
+            json!({"name": n, "ready": false, "restartCount": 2, "image": "x", "imageID": "",
+                   "state": {"terminated": {"exitCode": 0, "reason": "Completed"}},
+                   "lastState": {"terminated": {"exitCode": 1, "finishedAt": "2026-12-06T07:18:23Z"}}})
+        };
+        let odd = [
+            // No status at all.
+            json!({"metadata": {"name": "p"}, "spec": {"containers": [c("a")]}}),
+            // No spec, no status.
+            json!({"metadata": {"name": "p"}}),
+            // Init containers only, still waiting.
+            json!({"metadata": {"name": "p"}, "spec": {"containers": [c("a")], "initContainers": [c("i"), c("j")]},
+                   "status": {"phase": "Pending", "initContainerStatuses": [
+                       {"name": "i", "ready": false, "restartCount": 0, "image": "x", "imageID": "",
+                        "state": {"waiting": {"reason": "PodInitializing"}}}]}}),
+            // Completed container beside a running one, and no Ready condition.
+            json!({"metadata": {"name": "p"}, "spec": {"containers": [c("a"), c("b")]},
+                   "status": {"phase": "Running", "containerStatuses": [done("a"), running("b", true, 0)]}}),
+            // The same, with the Ready condition (and one that is False).
+            json!({"metadata": {"name": "p"}, "spec": {"containers": [c("a"), c("b")]},
+                   "status": {"phase": "Running", "conditions": [{"type": "Ready", "status": "True"}],
+                              "containerStatuses": [done("a"), running("b", true, 0)]}}),
+            json!({"metadata": {"name": "p"}, "spec": {"containers": [c("a"), c("b")]},
+                   "status": {"phase": "Running", "conditions": [{"type": "Ready", "status": "False"}],
+                              "containerStatuses": [done("a"), running("b", true, 0)]}}),
+            // Deleted, and deleted off a lost node.
+            json!({"metadata": {"name": "p", "deletionTimestamp": "2026-12-06T07:18:23Z"},
+                   "spec": {"containers": [c("a")]},
+                   "status": {"phase": "Running", "containerStatuses": [running("a", true, 0)]}}),
+            json!({"metadata": {"name": "p", "deletionTimestamp": "2026-12-06T07:18:23Z"},
+                   "spec": {"containers": [c("a")]}, "status": {"phase": "Running", "reason": "NodeLost"}}),
+            // An ephemeral container is not counted.
+            json!({"metadata": {"name": "p"},
+                   "spec": {"containers": [c("a")], "ephemeralContainers": [c("debug")]},
+                   "status": {"phase": "Running", "containerStatuses": [running("a", true, 0)],
+                              "ephemeralContainerStatuses": [running("debug", true, 0)]}}),
+            // Evicted, a signal, an empty reason, a failed init container.
+            json!({"metadata": {"name": "p"}, "spec": {"containers": [c("a")]},
+                   "status": {"phase": "Failed", "reason": "Evicted"}}),
+            json!({"metadata": {"name": "p"}, "spec": {"containers": [c("a")]},
+                   "status": {"phase": "Running", "containerStatuses": [
+                       {"name": "a", "ready": false, "restartCount": 1, "image": "x", "imageID": "",
+                        "state": {"terminated": {"exitCode": 137, "signal": 9, "reason": ""}}}]}}),
+            json!({"metadata": {"name": "p"}, "spec": {"containers": [c("a")], "initContainers": [c("i")]},
+                   "status": {"phase": "Pending", "containerStatuses": [running("a", false, 3)],
+                              "initContainerStatuses": [
+                       {"name": "i", "ready": false, "restartCount": 4, "image": "x", "imageID": "",
+                        "state": {"terminated": {"exitCode": 2}}}]}}),
+        ];
+        for v in odd {
+            summarize(&pod(v));
+        }
     }
 }
