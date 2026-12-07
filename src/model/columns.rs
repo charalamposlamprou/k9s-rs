@@ -21,6 +21,7 @@ use serde::de::DeserializeOwned;
 use super::container_choice;
 use super::jsonpath::JsonPath;
 use super::pod_status;
+use super::quantity;
 use super::registry::ResourceKind;
 use super::row::{Health, OwnerRef, Row};
 
@@ -32,6 +33,27 @@ pub enum ColKind {
     /// A time, drawn as an age. The cell holds Unix seconds, or is empty
     /// for the object's creation time.
     Age,
+    /// A pod's or node's CPU use, in millicores. Not in the row: drawn from
+    /// the table's usage map (metrics.k8s.io), and absent without one.
+    Cpu,
+    /// Memory use, in bytes; like [`ColKind::Cpu`].
+    Mem,
+    /// A node's CPU use as a share of its allocatable CPU.
+    CpuPct,
+    /// A node's memory use as a share of its allocatable memory.
+    MemPct,
+}
+
+impl ColKind {
+    /// A column of live usage, whose cells are empty in the row.
+    pub fn is_metric(self) -> bool {
+        matches!(self, Self::Cpu | Self::Mem | Self::CpuPct | Self::MemPct)
+    }
+
+    /// Right-aligned: numbers and usage.
+    pub fn right(self) -> bool {
+        self == Self::Number || self.is_metric()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -105,7 +127,7 @@ pub struct ColumnSet {
     projector: Projector,
 }
 
-use ColKind::{Age, Number, Text};
+use ColKind::{Age, Cpu, CpuPct, Mem, MemPct, Number, Text};
 
 fn cols(spec: &[(&str, ColKind)]) -> Vec<Column> {
     spec.iter().map(|(n, k)| Column { optional: OPTIONAL.contains(n), ..Column::new(n, *k) }).collect()
@@ -133,9 +155,16 @@ impl ColumnSet {
             _ => return Self { columns: cols(&[("AGE", Age)]), projector: Projector::Generic },
         };
         let columns = cols(match builtin {
-            Builtin::Pod => {
-                &[("READY", Text), ("STATUS", Text), ("RESTARTS", Number), ("IP", Text), ("NODE", Text), ("AGE", Age)]
-            }
+            Builtin::Pod => &[
+                ("READY", Text),
+                ("STATUS", Text),
+                ("RESTARTS", Number),
+                ("IP", Text),
+                ("NODE", Text),
+                ("CPU", Cpu),
+                ("MEM", Mem),
+                ("AGE", Age),
+            ],
             Builtin::Deployment => {
                 &[("READY", Text), ("STATUS", Text), ("UP-TO-DATE", Number), ("AVAILABLE", Number), ("AGE", Age)]
             }
@@ -159,6 +188,10 @@ impl ColumnSet {
                 ("PODS", Number),
                 ("VERSION", Text),
                 ("INTERNAL-IP", Text),
+                ("CPU", Cpu),
+                ("MEM", Mem),
+                ("%CPU", CpuPct),
+                ("%MEM", MemPct),
                 ("AGE", Age),
             ],
             Builtin::Namespace => &[("STATUS", Text), ("AGE", Age)],
@@ -306,11 +339,16 @@ impl ColumnSet {
             kind: o.kind.clone(),
             name: o.name.clone(),
         });
+        let allocatable = match &self.projector {
+            Projector::Builtin(Builtin::Node) => node_allocatable(obj),
+            _ => None,
+        };
         Row {
             key,
             namespace,
             name,
             cells: cells.into(),
+            allocatable,
             created,
             health,
             labels,
@@ -323,6 +361,12 @@ impl ColumnSet {
             current: false,
         }
     }
+}
+
+/// A node's allocatable CPU (millicores) and memory (bytes), for %CPU and %MEM.
+fn node_allocatable(obj: &DynamicObject) -> Option<(u64, u64)> {
+    let at = |key: &str| obj.data.pointer(&format!("/status/allocatable/{key}"))?.as_str();
+    Some((quantity::cpu_milli(at("cpu")?)?, quantity::bytes(at("memory")?)?))
 }
 
 /// `matchLabels` and `matchExpressions` as a label selector string.
@@ -512,7 +556,8 @@ fn builtin_cells(b: Builtin, obj: &DynamicObject) -> (Vec<String>, Health) {
             let status = pod.status.as_ref();
             let ip = status.and_then(|s| s.pod_ip.clone()).unwrap_or_default();
             let node = pod.spec.as_ref().and_then(|s| s.node_name.clone()).unwrap_or_default();
-            (vec![s.ready, s.status, s.restarts.to_string(), or_none(ip), or_none(node), String::new()], s.health)
+            let cells = vec![s.ready, s.status, s.restarts.to_string(), or_none(ip), or_none(node)];
+            (cells, s.health)
         }
         Builtin::Deployment => {
             let Some(d) = typed::<Deployment>(obj) else { return (Vec::new(), Health::Warn) };
@@ -634,7 +679,7 @@ fn builtin_cells(b: Builtin, obj: &DynamicObject) -> (Vec<String>, Health) {
                 .map(|a| a.address.clone())
                 .unwrap_or_default();
             // PODS is the app's to fill, from its own pod watch.
-            (vec![text, or_none(roles.join(",")), "…".to_owned(), version, or_none(ip), String::new()], health)
+            (vec![text, or_none(roles.join(",")), "…".to_owned(), version, or_none(ip)], health)
         }
         Builtin::Namespace => {
             let phase = typed::<Namespace>(obj).and_then(|n| n.status).and_then(|s| s.phase).unwrap_or_default();

@@ -4655,3 +4655,146 @@ fn the_headline_is_kept_with_the_report_and_cleared_by_an_error() {
     app.update(AppEvent::Explained { view, headline: String::new(), report: Err("gone".into()) });
     assert_eq!(explain_view(&app).headline, "");
 }
+
+fn metrics_kinds() -> Vec<ResourceKind> {
+    let mut pm = Registry::builtin().lookup("pods").unwrap().clone();
+    pm.group = "metrics.k8s.io".into();
+    pm.kind = "PodMetrics".into();
+    pm.verbs = vec!["get".into(), "list".into()];
+    let mut kinds = Registry::builtin().kinds().to_vec();
+    kinds.push(pm);
+    kinds
+}
+
+/// An app on pods whose cluster serves metrics.
+fn metrics_app() -> App {
+    let mut app = app();
+    app.update(AppEvent::Discovered { kinds: metrics_kinds(), fresh: true });
+    app
+}
+
+fn polls(effects: &[Effect]) -> Vec<(ViewId, UsageKind, Option<&str>, u64)> {
+    effects
+        .iter()
+        .filter_map(|e| match e {
+            Effect::PollUsage { view, kind, namespace, generation } => {
+                Some((*view, *kind, namespace.as_deref(), *generation))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn usage(ns: &str, name: &str, cpu_milli: u64, mem_mi: u64) -> Usage {
+    Usage { namespace: ns.into(), name: name.into(), cpu_milli, mem_bytes: mem_mi << 20 }
+}
+
+#[test]
+fn usage_is_polled_every_15_seconds_for_the_table_on_top() {
+    let mut app = metrics_app();
+    let id = top_table(&app).id;
+    let t0 = Instant::now();
+    let first = app.update(AppEvent::Tick(t0));
+    assert_eq!(polls(&first), vec![(id, UsageKind::Pods, Some("default"), 1)]);
+    assert!(polls(&app.update(AppEvent::Tick(t0 + Duration::from_secs(14)))).is_empty(), "not before 15 s");
+    let again = app.update(AppEvent::Tick(t0 + USAGE_EVERY));
+    assert_eq!(polls(&again), vec![(id, UsageKind::Pods, Some("default"), 2)], "15 s on: a newer poll");
+    // A view on top of the table is not a table: nothing polls for it.
+    set_rows(&mut app, vec![row_with("web-1", "default", |_| {})]);
+    app.update(key(KeyCode::Char('y')));
+    assert!(matches!(top(&app), View::Text(_)));
+    assert!(polls(&app.update(AppEvent::Tick(t0 + USAGE_EVERY * 3))).is_empty(), "only the top table polls");
+    // Back on the table: it polls at once.
+    app.update(key(KeyCode::Esc));
+    let back = app.update(AppEvent::Tick(t0 + USAGE_EVERY * 3 + Duration::from_secs(1)));
+    assert_eq!(polls(&back).len(), 1);
+}
+
+#[test]
+fn a_kind_change_polls_the_new_kind_and_esc_polls_the_one_below() {
+    let mut app = metrics_app();
+    let pods = top_table(&app).id;
+    let t0 = Instant::now();
+    app.update(AppEvent::Tick(t0));
+    let effects = type_str(&mut app, ":no\n");
+    assert!(matches!(effects[0], Effect::Unwatch(id) if id == pods), "the poll stops with the old view");
+    let nodes = top_table(&app).id;
+    let effects = app.update(AppEvent::Tick(t0 + Duration::from_secs(1)));
+    assert_eq!(polls(&effects), vec![(nodes, UsageKind::Nodes, None, 2)]);
+    // Something that is not pods or nodes does not poll.
+    type_str(&mut app, ":deploy\n");
+    assert!(polls(&app.update(AppEvent::Tick(t0 + Duration::from_secs(2)))).is_empty());
+}
+
+#[test]
+fn nothing_is_polled_without_metrics() {
+    let mut app = app();
+    assert!(polls(&app.update(AppEvent::Tick(Instant::now()))).is_empty());
+}
+
+#[test]
+fn usage_fills_the_columns_and_an_error_hides_them_without_a_flash() {
+    let mut app = metrics_app();
+    let id = top_table(&app).id;
+    assert!(!top_table(&app).model.has_usage(), "no columns before the first answer");
+    let Some(Effect::PollUsage { generation, .. }) = app.update(AppEvent::Tick(Instant::now())).pop() else {
+        panic!("no poll")
+    };
+    app.update(AppEvent::Usage { view: id, generation, rows: Ok(vec![usage("shop", "web-1", 250, 128)]) });
+    assert!(top_table(&app).model.has_usage());
+    app.update(AppEvent::Usage { view: id, generation, rows: Err("metrics.k8s.io is not served".into()) });
+    assert!(!top_table(&app).model.has_usage(), "hidden again");
+    assert!(app.flash.is_none(), "and nothing flashed");
+}
+
+#[test]
+fn losing_the_metrics_api_in_discovery_hides_the_columns() {
+    let mut app = metrics_app();
+    let id = top_table(&app).id;
+    let Some(Effect::PollUsage { generation, .. }) = app.update(AppEvent::Tick(Instant::now())).pop() else {
+        panic!("no poll")
+    };
+    app.update(AppEvent::Usage { view: id, generation, rows: Ok(Vec::new()) });
+    assert!(top_table(&app).model.has_usage(), "served but empty is still columns");
+    app.update(AppEvent::Discovered { kinds: Registry::builtin().kinds().to_vec(), fresh: true });
+    assert!(!top_table(&app).model.has_usage());
+}
+
+#[test]
+fn a_stale_usage_answer_is_ignored() {
+    let mut app = metrics_app();
+    let id = top_table(&app).id;
+    let t0 = Instant::now();
+    app.update(AppEvent::Tick(t0));
+    app.update(AppEvent::Tick(t0 + USAGE_EVERY));
+    // The first poll answers after the second was sent.
+    app.update(AppEvent::Usage { view: id, generation: 1, rows: Ok(Vec::new()) });
+    assert!(!top_table(&app).model.has_usage(), "an older poll's answer is dropped");
+    app.update(AppEvent::Usage { view: id, generation: 2, rows: Ok(Vec::new()) });
+    assert!(top_table(&app).model.has_usage());
+    // A view that is gone (esc, or a kind change) has no table to land in.
+    app.update(AppEvent::Usage { view: id + 100, generation: 2, rows: Ok(Vec::new()) });
+}
+
+#[test]
+fn usage_polled_before_a_context_switch_never_lands_in_the_new_context() {
+    let mut app = metrics_app();
+    let old = top_table(&app).id;
+    let Some(Effect::PollUsage { .. }) = app.update(AppEvent::Tick(Instant::now())).pop() else { panic!("no poll") };
+    let other = ClusterInfo { context: "kind-other".into(), namespace: "infra".into(), ..FakeCluster::info() };
+    let effects = app.update(AppEvent::ContextSwitched {
+        info: other,
+        contexts: Vec::new(),
+        settings: Box::default(),
+        remembered: Remembered::default(),
+    });
+    assert!(matches!(effects[0], Effect::Unwatch(id) if id == old), "the old poll is stopped with its view");
+    let new = top_table(&app).id;
+    assert_ne!(old, new);
+    // The poll was already on its way back: the new app's table is untouched,
+    // whatever generation the answer carries.
+    for generation in 0..3 {
+        app.update(AppEvent::Usage { view: old, generation, rows: Ok(vec![usage("shop", "web-1", 1, 1)]) });
+        assert!(!top_table(&app).model.has_usage());
+    }
+}

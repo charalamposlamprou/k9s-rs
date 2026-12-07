@@ -42,6 +42,39 @@ pub fn bytes(q: &str) -> Option<u64> {
     (b >= 0.0).then(|| (b - 1e-6).ceil().max(0.0) as u64)
 }
 
+/// CPU as a table shows it: `250m`, and cores with a decimal from 1000m (`1.2`).
+pub fn write_cpu(out: &mut String, milli: u64) {
+    use std::fmt::Write;
+    let _ = if milli < 1000 {
+        write!(out, "{milli}m")
+    } else {
+        let tenths = (milli + 50) / 100;
+        write!(out, "{}.{}", tenths / 10, tenths % 10)
+    };
+}
+
+/// Memory as a table shows it: `128Mi`, `1.5Gi` from 1Gi, `512Ki` below 1Mi.
+pub fn write_mem(out: &mut String, bytes: u64) {
+    use std::fmt::Write;
+    const KI: u64 = 1 << 10;
+    const MI: u64 = 1 << 20;
+    const GI: u64 = 1 << 30;
+    let _ = if bytes >= GI {
+        let tenths = (bytes as u128 * 10 + GI as u128 / 2) / GI as u128;
+        write!(out, "{}.{}Gi", tenths / 10, tenths % 10)
+    } else if bytes >= MI {
+        write!(out, "{}Mi", bytes / MI)
+    } else {
+        write!(out, "{}Ki", bytes / KI)
+    };
+}
+
+/// `permille` (tenths of a percent) as a whole percent: `37%`.
+pub fn write_percent(out: &mut String, permille: u64) {
+    use std::fmt::Write;
+    let _ = write!(out, "{}%", (permille + 5) / 10);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -71,5 +104,30 @@ mod tests {
         assert_eq!(cpu_milli(""), None);
         assert_eq!(cpu_milli("abc"), None);
         assert_eq!(bytes("12Xi"), None);
+    }
+
+    #[test]
+    fn usage_is_written_as_a_table_shows_it() {
+        let cpu = |m| {
+            let mut s = String::new();
+            write_cpu(&mut s, m);
+            s
+        };
+        let mem = |b| {
+            let mut s = String::new();
+            write_mem(&mut s, b);
+            s
+        };
+        assert_eq!(
+            [cpu(0), cpu(250), cpu(999), cpu(1000), cpu(1250), cpu(12_000)],
+            ["0m", "250m", "999m", "1.0", "1.3", "12.0"]
+        );
+        assert_eq!(mem(512 * 1024), "512Ki");
+        assert_eq!(mem(128 * 1024 * 1024), "128Mi");
+        assert_eq!(mem(1536 * 1024 * 1024), "1.5Gi");
+        assert_eq!(mem(1023 * 1024 * 1024), "1023Mi");
+        let mut s = String::new();
+        write_percent(&mut s, 374);
+        assert_eq!(s, "37%");
     }
 }

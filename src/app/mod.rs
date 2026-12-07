@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
 
-use crate::cluster::{Cluster, ClusterInfo, LogOpts, LogTarget, WatchParams};
+use crate::cluster::{Cluster, ClusterInfo, LogOpts, LogTarget, Usage, UsageKind, WatchParams};
 use crate::config::{Config, GuardAction, Settings, Skin};
 use crate::explain_gather::ExplainKinds;
 use crate::feed::{PodCounts, WatchHealth};
@@ -54,6 +54,8 @@ const MAX_LISTED: usize = 5;
 const MAX_TYPED: usize = 253;
 /// Log lines asked for when a log view opens.
 const LOG_TAIL: i64 = 200;
+/// How often the table on screen asks for CPU and memory use.
+pub const USAGE_EVERY: Duration = Duration::from_secs(15);
 
 /// The time windows `1`-`5` pick in logs, in seconds; `0` is the tail.
 const LOG_WINDOWS: [i64; 5] = [60, 5 * 60, 15 * 60, 3600, 6 * 3600];
@@ -124,6 +126,14 @@ pub enum AppEvent {
     PodCounts {
         view: ViewId,
         counts: PodCounts,
+    },
+    /// The answer to [`Effect::PollUsage`]: the use of every pod or node,
+    /// or why it couldn't be had. Only the newest poll's answer counts
+    /// (`generation`), and only while its view is still open.
+    Usage {
+        view: ViewId,
+        generation: u64,
+        rows: Result<Vec<Usage>, String>,
     },
     /// YAML or describe output.
     Text {
@@ -258,8 +268,16 @@ pub enum Effect {
         /// and stops with the view's watch.
         count_pods: Option<Box<ResourceKind>>,
     },
-    /// Stops whatever runs for the view: a watch or a log stream.
+    /// Stops whatever runs for the view: a watch, a log stream or a usage poll.
     Unwatch(ViewId),
+    /// Fetches the CPU and memory use of the pods (in `namespace`) or nodes
+    /// a table shows; the answer is [`AppEvent::Usage`] with `generation`.
+    PollUsage {
+        view: ViewId,
+        kind: UsageKind,
+        namespace: Option<String>,
+        generation: u64,
+    },
     Fetch {
         view: ViewId,
         target: Box<ObjectRef>,
@@ -557,6 +575,11 @@ pub struct App {
     /// title. (A context switch starts over, and sends one from `start`.)
     titled_ns: Option<String>,
     next_view: ViewId,
+    /// The table whose usage is polled, and when it is next due. Only the
+    /// table on top polls, so this is one slot.
+    usage_due: Option<(ViewId, Instant)>,
+    /// The number of the newest poll: an older answer is dropped.
+    usage_generation: u64,
     quit: bool,
     dirty: bool,
 }
@@ -604,6 +627,8 @@ impl App {
             fullscreen: false,
             titled_ns: Some(namespace.clone()),
             next_view: 1,
+            usage_due: None,
+            usage_generation: 0,
             quit: false,
             dirty: true,
         };
@@ -877,6 +902,7 @@ impl App {
                 }
                 // Ages moved on.
                 self.dirty = true;
+                return self.poll_usage(clock);
             }
             AppEvent::ServerVersion(res) => {
                 self.server_version = match res {
@@ -887,6 +913,14 @@ impl App {
             }
             AppEvent::Discovered { kinds, fresh } => {
                 self.registry = Registry::new(kinds).with_aliases(&self.aliases());
+                if !self.registry.has_metrics() {
+                    // The API went away: the columns do too.
+                    for v in &mut self.views {
+                        if let View::Table(t) = v {
+                            t.model.set_usage(None);
+                        }
+                    }
+                }
                 let mut effects = Vec::new();
                 if let Some(name) = self.pending_start.clone() {
                     if self.registry.lookup(&name).is_some() {
@@ -960,6 +994,16 @@ impl App {
                         t.model.set_rows(rows);
                     }
                     t.pod_counts = Some(counts);
+                    self.dirty = true;
+                }
+            }
+            AppEvent::Usage { view, generation, rows } => {
+                // A newer poll, another table on top since, or a new context
+                // (whose views have new ids): this answer is not for what is shown.
+                if generation == self.usage_generation
+                    && let Some(t) = self.table_by_id(view)
+                {
+                    t.model.set_usage(rows.ok().as_deref());
                     self.dirty = true;
                 }
             }
@@ -1193,6 +1237,23 @@ impl App {
         let id = self.next_view;
         self.next_view += 1;
         id
+    }
+
+    /// The poll for the table on top, when it lists pods or nodes, metrics
+    /// are served and its 15 s are up (or it was not the one polled last).
+    fn poll_usage(&mut self, now: Instant) -> Vec<Effect> {
+        let Some(View::Table(t)) = self.views.last() else { return Vec::new() };
+        let kind = match &t.mode {
+            TableMode::Resource if t.kind.is("", "pods") => UsageKind::Pods,
+            TableMode::Resource if t.kind.is("", "nodes") => UsageKind::Nodes,
+            _ => return Vec::new(),
+        };
+        if !self.registry.has_metrics() || self.usage_due.is_some_and(|(id, at)| id == t.id && now < at) {
+            return Vec::new();
+        }
+        self.usage_due = Some((t.id, now + USAGE_EVERY));
+        self.usage_generation += 1;
+        vec![Effect::PollUsage { view: t.id, kind, namespace: t.namespace.clone(), generation: self.usage_generation }]
     }
 
     /// Moves the clock on to `at` (never back) and returns it.

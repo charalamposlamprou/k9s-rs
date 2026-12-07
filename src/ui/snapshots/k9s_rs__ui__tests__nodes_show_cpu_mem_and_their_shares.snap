@@ -1,0 +1,14 @@
+---
+source: src/ui/tests.rs
+expression: "render_at(&mut app, 120, 10)"
+---
+" dev   shop                                                                                                       ● live"
+"╭ nodes[2] ────────────────────────────────────────────────────────────────────────────────────────────────────────────╮"
+"│NAME↑           STATUS    ROLES       PODS  VERSION    INTERNAL-IP         CPU       MEM      %CPU      %MEM  AGE     │"
+"▌kind-worker     Ready     worker         …  v1.35.0    172.18.0.2          1.0     3.0Gi       25%       38%  25h     │"
+"│kind-worker2    Ready     worker         …  v1.35.0    172.18.0.2         500m     1.0Gi         -         -  25h     │"
+"│                                                                                                                      │"
+"╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯"
+" nodes                                                                                                                  "
+" <enter> pods  </> filter  │ <E> events   <y> yaml  <c> copy │ <r> drain   <e> edit    │ <?> all keys                   "
+" <:> command   <^z> faults │ <X> explain  <d> desc           │ <u> cordon  <^d> delete │ <q> quit              v10.10.10"
