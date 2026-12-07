@@ -328,6 +328,8 @@ impl LogView {
             // move it.
             let shown = self.lines.iter().take(excess).filter(|l| self.visible(l)).count();
             self.lines.drain(..excess);
+            // At the cap every line index moves, so the whole cache goes;
+            // only the lines on screen are parsed again.
             self.pretty.get_mut().clear();
             self.top = self.top.saturating_sub(shown);
         }
@@ -481,16 +483,16 @@ pub enum Severity {
 impl PrettyJson {
     /// `None` unless `msg` is a non-empty JSON object.
     pub fn parse(msg: &str) -> Option<Self> {
-        let serde_json::Value::Object(mut map) = serde_json::from_str(msg.trim_end()).ok()? else { return None };
-        if map.is_empty() {
+        let Fields(mut fields) = serde_json::from_str(msg.trim_end()).ok()?;
+        if fields.is_empty() {
             return None;
         }
+        let string = |raw: &serde_json::value::RawValue| -> Option<String> {
+            raw.get().starts_with('"').then(|| serde_json::from_str(raw.get()).ok()).flatten()
+        };
         let mut take = |keys: &[&str]| {
-            let key = keys.iter().find(|k| map.get(**k).is_some_and(|v| v.is_string()))?;
-            match map.shift_remove(*key) {
-                Some(serde_json::Value::String(s)) => Some(s),
-                _ => None,
-            }
+            let at = keys.iter().find_map(|k| fields.iter().position(|(f, v)| f == k && string(v).is_some()))?;
+            string(&fields.remove(at).1)
         };
         // The same precedence `!` reads a level with.
         let level = take(&["level", "severity", "lvl"]).map(|l| {
@@ -504,20 +506,20 @@ impl PrettyJson {
             (l.to_uppercase(), sev)
         });
         let message = take(&["msg", "message"]);
-        let ts = ["ts", "time"].iter().find_map(|k| map.shift_remove(*k)).map(|v| match v {
-            serde_json::Value::String(s) => s,
-            v => v.to_string(),
+        let ts = ["ts", "time"].iter().find_map(|k| fields.iter().position(|(f, _)| f == k)).map(|at| {
+            let raw = fields.remove(at).1;
+            string(&raw).unwrap_or_else(|| compact(raw.get()))
         });
         let mut body = message.map(|m| one_line(&m)).unwrap_or_default();
-        for (k, v) in &map {
+        for (k, v) in &fields {
             if !body.is_empty() {
                 body.push(' ');
             }
-            body.push_str(k);
+            body.push_str(&one_line(k));
             body.push('=');
-            match v {
-                serde_json::Value::String(s) => body.push_str(&one_line(s)),
-                v => body.push_str(&v.to_string()),
+            match string(v) {
+                Some(s) => body.push_str(&one_line(&s)),
+                None => body.push_str(&compact(v.get())),
             }
         }
         Some(Self { ts, level, body })
@@ -529,6 +531,46 @@ impl PrettyJson {
         let level = self.level.as_ref().map_or(0, |(l, _)| l.chars().count() + 1);
         ts + level + self.body.chars().count()
     }
+}
+
+/// A JSON object's members in source order, values left as written.
+struct Fields(Vec<(String, Box<serde_json::value::RawValue>)>);
+
+impl<'de> serde::Deserialize<'de> for Fields {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = Fields;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a JSON object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut m: A) -> Result<Fields, A::Error> {
+                let mut fields = Vec::new();
+                while let Some(entry) = m.next_entry()? {
+                    fields.push(entry);
+                }
+                Ok(Fields(fields))
+            }
+        }
+        d.deserialize_map(V)
+    }
+}
+
+/// JSON text without the whitespace between tokens.
+fn compact(json: &str) -> String {
+    let (mut out, mut in_string, mut escaped) = (String::with_capacity(json.len()), false, false);
+    for c in json.chars() {
+        if in_string {
+            in_string = c != '"' || escaped;
+            escaped = c == '\\' && !escaped;
+        } else if c == '"' {
+            in_string = true;
+        } else if c.is_whitespace() {
+            continue;
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// `s` with control characters (newlines, tabs, escapes) made visible.
@@ -811,6 +853,8 @@ mod tests {
         }
         let p = PrettyJson::parse("{\"msg\":\"a\\nb\"}").unwrap();
         assert_eq!(p.body, "a\\nb", "newlines stay on one line");
+        let p = PrettyJson::parse("{\"z\":1,\"msg\":\"m\",\"a\\n\":{\"y\": [1, 2],\"b\":\"x y\"}}").unwrap();
+        assert_eq!(p.body, "m z=1 a\\n={\"y\":[1,2],\"b\":\"x y\"}", "source order, keys on one line, nested compact");
     }
 
     #[test]
