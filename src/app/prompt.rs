@@ -169,7 +169,8 @@ impl Prompt {
         }
         let first = self.input.split_whitespace().next().unwrap_or_default();
         let known = registry.lookup(first).is_some() || registry.is_alias(first) || KEYWORDS.contains(&first);
-        if known || self.input.contains(' ') {
+        // One character is too little to guess from: run it as typed.
+        if known || self.input.contains(' ') || self.input.chars().count() == 1 {
             return self.input.clone();
         }
         let lower = self.input.to_lowercase();
@@ -201,7 +202,7 @@ impl Prompt {
         }
         let q = self.input.to_lowercase();
         let dotted = q.contains('.');
-        // (class, length of the name that matched, entry)
+        // (class, length of the name shown, entry)
         let mut found: Vec<(u8, usize, Suggestion)> = Vec::new();
         for k in registry.kinds() {
             let names = k.names();
@@ -211,7 +212,7 @@ impl Prompt {
                 .chain(std::iter::once(&k.kind))
                 .filter_map(|n| match_class(n, &q).map(|c| (c, n.len())))
                 .min();
-            let Some((class, len)) = best else { continue };
+            let Some((class, _)) = best else { continue };
             let name = if registry.lookup(&k.plural) == Some(k) { k.plural.clone() } else { k.full_name() };
             let mut hint: Vec<&str> = Vec::new();
             for n in &names {
@@ -220,7 +221,7 @@ impl Prompt {
                     hint.push(n);
                 }
             }
-            found.push((class, len, Suggestion::new(&name, hint.join(", "), Tag::Kind)));
+            found.push((class, name.len(), Suggestion::new(&name, hint.join(", "), Tag::Kind)));
         }
         for (alias, line) in registry.user_aliases() {
             if let Some(class) = match_class(alias, &q) {
@@ -287,6 +288,32 @@ mod tests {
         let lens: Vec<usize> =
             p.suggestions.iter().take_while(|s| s.name.starts_with("de")).map(|s| s.name.len()).collect();
         assert!(!lens.is_empty() && lens.windows(2).all(|w| w[0] <= w[1]), "{:?}", names(&p));
+    }
+
+    #[test]
+    fn ties_in_a_match_class_break_by_the_displayed_name_length() {
+        for q in ["c", "cr", "co", "de", "d", "p", "po", "s", "se", "n", "no", "r", "re", "st", "i", "in"] {
+            let (p, _) = typed(q);
+            let keys: Vec<(u8, usize)> =
+                p.suggestions.iter().map(|s| (match_class(&s.name, q).unwrap_or(9), s.name.len())).collect();
+            // Only the names that themselves start with the query: another
+            // may be listed by a short name it matched through.
+            let by_name: Vec<(u8, usize)> = keys.iter().copied().filter(|k| k.0 == 0).collect();
+            assert!(by_name.windows(2).all(|w| w[0] <= w[1]), "{q}: {by_name:?} {:?}", names(&p));
+        }
+    }
+
+    #[test]
+    fn one_typed_character_runs_as_typed_with_nothing_highlighted() {
+        // `p` alone is not `pods`: with no highlight enter runs what was typed.
+        let (p, r) = typed("p");
+        assert_eq!(p.resolved(&r), "p");
+        // Two characters still stand for the best match, and a highlight wins.
+        let (p, r) = typed("dep");
+        assert_eq!(p.resolved(&r), "deployments");
+        let (mut p, r) = typed("p");
+        p.cycle(true);
+        assert_eq!(p.resolved(&r), p.suggestions[0].name);
     }
 
     #[test]
