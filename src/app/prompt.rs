@@ -174,7 +174,14 @@ impl Prompt {
         }
         let lower = self.input.to_lowercase();
         match self.suggestions.first() {
-            Some(s) if !self.input.is_empty() && s.name.to_lowercase().starts_with(&lower) => s.name.clone(),
+            Some(s)
+                if !self.input.is_empty()
+                    && (s.name.to_lowercase().starts_with(&lower)
+                        || (s.tag == Tag::Kind
+                            && s.hint.split(", ").any(|h| h.to_lowercase().starts_with(&lower)))) =>
+            {
+                s.name.clone()
+            }
             _ => self.input.clone(),
         }
     }
@@ -344,6 +351,10 @@ mod tests {
         assert_eq!(p.resolved(&r), "po");
         let (p, r) = typed("po kube-system");
         assert_eq!(p.resolved(&r), "po kube-system");
+        let (p, r) = typed("deploy shop");
+        assert_eq!(p.resolved(&r), "deploy shop");
+        let (p, r) = typed("sv");
+        assert_eq!(p.resolved(&r), "services", "a prefix of a short name");
         let (p, r) = typed("dep");
         assert_eq!(p.resolved(&r), "deployments", "a bare prefix still opens its best match");
     }

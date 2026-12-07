@@ -137,7 +137,9 @@ fn prompt_with_completion() {
     let mut app = app("shop", false);
     keys(&mut app, ":de");
     press(&mut app, KeyCode::Down);
-    insta::assert_snapshot!(render_at(&mut app, 120, 40));
+    let screen = render_at(&mut app, 120, 40);
+    assert_eq!(screen.matches('▸').count(), 1, "the highlighted row carries a marker: {screen}");
+    insta::assert_snapshot!(screen);
 }
 
 #[test]

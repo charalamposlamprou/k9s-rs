@@ -444,7 +444,8 @@ fn draw_suggestions(frame: &mut Frame, body: Rect, app: &App) {
         };
         let tag_text = s.tag.label();
         let room = (inner.width as usize).saturating_sub(tag_text.len() + 2);
-        let mut left = vec![Span::styled(format!(" {}", s.name), name)];
+        let marker = if picked { "▸ " } else { "  " };
+        let mut left = vec![Span::styled(format!("{marker}{}", s.name), name)];
         if !s.hint.is_empty() {
             left.push(Span::styled(format!("  {}", s.hint), hint));
         }

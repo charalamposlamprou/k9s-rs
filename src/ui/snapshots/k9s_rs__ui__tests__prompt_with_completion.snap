@@ -1,14 +1,14 @@
 ---
 source: src/ui/tests.rs
-expression: "render_at(&mut app, 120, 40)"
+expression: screen
 ---
 " dev   shop                                                                                                 ○ connecting"
 " :de                                                                                                                    "
 "┌──────────────────────────────────────────────────────────┐───────────────────────────────────────────────────────────╮"
-"│ deployments  deploy, dp                             kind │                                                           │"
-"│ customresourcedefinitions  crd, crds                kind │                                                           │"
-"│ nodes  no                                           kind │                                                           │"
-"│ daemonsets  ds                                      kind │                                                           │"
+"│▸ deployments  deploy, dp                            kind │                                                           │"
+"│  customresourcedefinitions  crd, crds               kind │                                                           │"
+"│  nodes  no                                          kind │                                                           │"
+"│  daemonsets  ds                                     kind │                                                           │"
 "└──────────────────────────────────────────────────────────┘                                                           │"
 "│                                                                                                                      │"
 "│                                                                                                                      │"
