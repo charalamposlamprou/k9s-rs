@@ -36,7 +36,7 @@ clean-room rewrite: no k9s code, config formats or visuals are copied.
 | 21 | Plugins, hotkeys, session timeline | not started | |
 | 22 | Parity fixes: missing times, recent restarts, kind-aware keys, events order, current namespace, logs notice, workload STATUS | done | |
 | 23 | Richer views: grouped explain, command list, describe colours, JSON logs | done | |
-| 24 | Metrics columns and startup | not started | |
+| 24 | Metrics columns and startup | done | |
 
 ---
 
@@ -268,7 +268,7 @@ with the current view's keys.
 
   | Benchmark | 5k pods | 50k pods |
   |---|---|---|
-  | project pods into rows | 20.0 ms | 212.5 ms |
+  | project pods into rows (M24: read from JSON; was 22.1 / 236 ms the same day) | 6.8 ms | 77 ms |
   | sort by name, then back (two re-orders) | 0.94 ms | 15.1 ms |
   | sort by age, then back (two re-orders) | 0.83 ms | 15.4 ms |
   | filter, regex | 0.97 ms | 10.3 ms |
@@ -277,17 +277,22 @@ with the current view's keys.
 
   Each sort and filter iteration is two re-orders (the change, then back), so one re-order is
   about half the figure. Projection includes building the `Row`s from `DynamicObject`s.
-- Head-to-head against k9s and sofka on the same kind cluster (1529 pods, 10 trials, the method
-  from sofka's published benchmark): [docs/benchmarks/2026-12-06-k9s-rs-vs-k9s-vs-sofka.md](benchmarks/2026-12-06-k9s-rs-vs-k9s-vs-sofka.md).
-  Run it with `uv run --with pyte --with psutil scripts/bench-tui.py`.
+- Head-to-head against k9s and sofka on the same kind cluster (~1530 pods, 10 trials, the
+  method from sofka's published benchmark). Run it with
+  `uv run --with pyte --with psutil scripts/bench-tui.py`. Latest:
+  [docs/benchmarks/2026-12-07-k9s-rs-vs-k9s-vs-sofka.md](benchmarks/2026-12-07-k9s-rs-vs-k9s-vs-sofka.md)
+  (after M24); first run: [2026-12-06](benchmarks/2026-12-06-k9s-rs-vs-k9s-vs-sofka.md).
 
-  | Median | k9s-rs | k9s | sofka |
-  |---|---:|---:|---:|
-  | startup to ready | 134 ms | 761 ms | 131 ms |
-  | RSS after ready | 45.9 MiB | 155.5 MiB | 63.9 MiB |
-  | idle CPU | 0.2% | 5.7% | 0.2% |
-  | filter apply / clear | 16 / 10 ms | 174 / 64 ms | 23 / 28 ms |
-  | open StatefulSets | 22 ms | 393 ms | 43 ms |
+  | Median | k9s-rs (12-06) | k9s-rs (12-07, M24) | k9s | sofka |
+  |---|---:|---:|---:|---:|
+  | startup to ready | 134 ms | 118 ms | 805 ms | 126 ms |
+  | RSS after ready | 45.9 MiB | 45.0 MiB | 157.9 MiB | 63.7 MiB |
+  | idle CPU | 0.2% | 0.2% | 5.4% | 0.2% |
+  | filter apply / clear | 16 / 10 ms | 16 / 9 ms | 186 / 67 ms | 27 / 27 ms |
+  | open StatefulSets | 22 ms | 19 ms | 394 ms | 42 ms |
+
+  k9s and sofka columns are from the 12-07 run. M24's startup gain measured alone (M23 and M24
+  builds alternated, 12 trials each, same session): 137 → 120 ms.
 
 ## 5. Engineering
 
@@ -699,8 +704,17 @@ snapshots and a kind run pasted into its PR.
   `docs/superpowers/specs/2026-12-07-parity-design.md` (M23).
 
 ### M24: Metrics columns and startup
-- Planned. CPU/MEM columns when `metrics.k8s.io` is served, a faster first frame, and a
-  cheaper projection of very large tables. Spec: `docs/superpowers/specs/2026-12-07-parity-design.md` (M24).
+- Done. CPU/MEM columns for pods, plus %CPU/%MEM for nodes, when `metrics.k8s.io` is served:
+  - polled every 15 s for the table on screen;
+  - hidden without metrics, and picked up within 60 s if metrics-server is installed later;
+  - sortable with `C`/`M`.
+- Startup: the kubeconfig is read while the terminal answers, and credential plugins still run
+  after, in normal mode. The LIST reads one page ahead. Together: 137 → 120 ms on 1530 pods.
+- Pod rows are built straight from JSON: 5k 22.1 → 6.8 ms, 50k 236 → 77 ms.
+- The dev cluster installs metrics-server. Spec: `docs/superpowers/specs/2026-12-07-parity-design.md` (M24).
+- Follow-up: a `:ctx` switch inside the TUI runs exec credential plugins (e.g. `aws eks
+  get-token` with an expired SSO session) while the TUI holds the terminal. Suspend the TUI
+  around it, as for the editor.
 
 ## 7. Decisions (resolved 2026-12-02)
 
