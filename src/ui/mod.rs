@@ -48,10 +48,10 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     if prompt_h > 0 {
         draw_prompt(frame, prompt, app);
     }
-    let (now, clock, forwards) = (app.now, app.clock, &app.forwards);
+    let (now, clock, forwards, scoped) = (app.now, app.clock, &app.forwards, app.namespace.as_deref());
     match app.views.last_mut() {
         Some(View::Table(t)) => {
-            let page = table::draw(frame.buffer_mut(), body, t, now, clock, forwards);
+            let page = table::draw(frame.buffer_mut(), body, t, now, clock, forwards, scoped);
             app.page = page;
         }
         Some(View::Text(t)) => text::draw(frame.buffer_mut(), body, t),
@@ -678,12 +678,16 @@ impl KeyGrid {
 /// on a pod (or container) that has restarted `X explain` over `p prev
 /// logs` (previous logs only exist after a restart), else `E events` over
 /// `X explain`. Also the cells it takes either way.
-fn look_slot(pods: bool, restarted: bool) -> (Col, usize) {
+fn look_slot(pods: bool, restarted: bool, explain: bool) -> Option<(Col, usize)> {
+    // An event has no events and nothing to explain.
+    if !explain {
+        return None;
+    }
     let ok = [hint("E", "events", LOW), hint("X", "explain", MEDIUM)];
     let bad = [hint("X", "explain", MEDIUM), hint("p", "prev logs", MEDIUM)];
     let variants = if pods { &[&ok, &bad][..] } else { &[&ok][..] };
     let width = variants.iter().flat_map(|v| v.iter()).map(Hint::cell_width).max().unwrap_or(0);
-    (col(ALWAYS, if pods && restarted { bad } else { ok }), width)
+    Some((col(ALWAYS, if pods && restarted { bad } else { ok }), width))
 }
 
 /// A resource table's change group: the kind's first keys (the column
@@ -716,7 +720,9 @@ fn change_cols(kk: help::KindKeys) -> Vec<Col> {
     }
     cols.push(edit);
     cols.extend(extras.map(|e| col(MEDIUM, e)));
-    cols.push(col(LOW, [write("^k", "kill", LOW)]));
+    if kk.kill {
+        cols.push(col(LOW, [write("^k", "kill", LOW)]));
+    }
     cols
 }
 
@@ -777,7 +783,10 @@ fn key_grid(app: &App) -> KeyGrid {
                 (false, false) => {}
             }
             if t.mode == TableMode::Resource && !refused {
-                rest.extend([hint("J", "owner", LOW), hint("space", "mark", LOWEST)]);
+                if help::KindKeys::of(&t.kind).owner {
+                    rest.push(hint("J", "owner", LOW));
+                }
+                rest.push(hint("space", "mark", LOWEST));
             }
             match enter {
                 Some(e) => mv.push(col(ALWAYS, [h("enter", e), command])),
@@ -796,7 +805,7 @@ fn key_grid(app: &App) -> KeyGrid {
                 // Nothing in the cluster changes: read-only keeps it.
                 TableMode::Forwards => change.push(col(ALWAYS, [h("^d", "stop")])),
                 TableMode::Containers { .. } => {
-                    let (slot, width) = look_slot(true, restarted);
+                    let (slot, width) = look_slot(true, restarted, true).expect("explain is on");
                     g.slot = width;
                     look.extend([slot, col(HIGH, [hint("y", "yaml", HIGH), hint("c", "copy", LOW)])]);
                     if !app.readonly {
@@ -805,9 +814,10 @@ fn key_grid(app: &App) -> KeyGrid {
                 }
                 TableMode::Resource => {
                     let kk = help::KindKeys::of(&t.kind);
-                    let (slot, width) = look_slot(kk.pods, restarted);
-                    g.slot = width;
-                    look.push(slot);
+                    if let Some((slot, width)) = look_slot(kk.pods, restarted, kk.explain) {
+                        g.slot = width;
+                        look.push(slot);
+                    }
                     look.push(col(HIGH, [hint("y", "yaml", HIGH), hint("d", "desc", HIGH)]));
                     if kk.pods {
                         let mut logs = vec![hint("l", "logs", MEDIUM)];

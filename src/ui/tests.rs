@@ -393,6 +393,22 @@ fn logs_show_a_marker_where_the_stream_was_reopened() {
     assert!(render(&mut app).contains("— reconnected —"));
 }
 
+#[test]
+fn logs_show_a_notice_when_the_container_is_down() {
+    let mut app = app("shop", false);
+    pods(&mut app, &[("shop", "web-1", 45)]);
+    let effects = press(&mut app, KeyCode::Char('l'));
+    let crate::app::Effect::Logs { view, .. } = effects[0] else { panic!("{effects:?}") };
+    app.update(AppEvent::LogLines { view, lines: vec!["2026-01-01T00:00:01.000000000Z before".into()] });
+    app.update(AppEvent::LogNotice { view, text: "container exited (Error, code 1); waiting for restart".into() });
+    app.update(AppEvent::LogLines { view, lines: vec!["2026-01-01T00:00:02.000000000Z after".into()] });
+    let screen = render(&mut app);
+    assert!(screen.contains("— container exited (Error, code 1); waiting for restart —"), "{screen}");
+    assert!(!screen.contains('\u{1}'));
+    let (b, n, a) = (screen.find("before"), screen.find("container exited"), screen.find("after"));
+    assert!(b < n && n < a, "{screen}");
+}
+
 fn open_logs_with(app: &mut App, n: usize) -> crate::app::ViewId {
     pods(app, &[("shop", "web-1", 45)]);
     let effects = press(app, KeyCode::Char('l'));
@@ -3442,7 +3458,8 @@ fn columns_give_way_by_their_rank_across_groups() {
     }
     for cmd in [":cj\n", ":deploy\n", ":no\n", ":ds\n", ":rs\n", ":sts\n"] {
         keys(&mut app, cmd);
-        assert!(grid(&render_at(&mut app, 200, 24)).contains("<^k> kill"), "{cmd}");
+        // Kill is for pods alone.
+        assert!(!grid(&render_at(&mut app, 200, 24)).contains("<^k> kill"), "{cmd}");
         for w in 60..=160u16 {
             let g = grid(&render_at(&mut app, w, 24));
             // A deployment's extras beyond its first column.
@@ -3537,4 +3554,259 @@ fn previous_logs_picker_lists_the_restarted_containers_and_why_they_ended() {
     assert!(screen.contains("copyutil   1 restart · killed by signal 9"), "{screen}");
     assert!(!screen.contains(" dex "), "{screen}");
     insta::assert_snapshot!(screen);
+}
+
+fn open_with_cells(app: &mut App, command: &str, rows: &[(&str, Vec<impl AsRef<str>>)]) {
+    keys(app, command);
+    let id = match app.top() {
+        Some(View::Table(t)) => t.id,
+        _ => panic!(),
+    };
+    let rows = rows
+        .iter()
+        .map(|(name, cells)| {
+            let cells: Vec<String> = cells.iter().map(|c| c.as_ref().to_string()).collect();
+            Arc::new(Row {
+                key: format!("shop/{name}"),
+                namespace: "shop".into(),
+                name: name.to_string(),
+                cells: cells.into(),
+                created: Some(T0),
+                ..Row::default()
+            })
+        })
+        .collect();
+    app.update(AppEvent::Rows { view: id, rows, relist: true, at: std::time::Instant::now() });
+}
+
+#[test]
+fn a_cronjob_that_never_ran_shows_none_for_last_schedule_not_its_age() {
+    let mut app = app("shop", false);
+    open_with_cells(&mut app, ":cj\n", &[("nightly", vec!["0 0 * * *", "false", "0", "", ""])]);
+    let out = render(&mut app);
+    let row = out.lines().find(|l| l.contains("nightly")).unwrap();
+    assert!(row.contains("<none>") && row.contains("25h"), "{row}");
+    assert_eq!(row.matches("25h").count(), 1, "AGE alone shows the creation age: {row}");
+}
+
+#[test]
+fn the_events_table_has_no_name_column() {
+    let mut app = app("shop", false);
+    let cells =
+        |seen: &str| vec![seen.to_string(), "Warning".into(), "BackOff".into(), "pod/web-1".into(), "Back-off".into()];
+    let (a, b) = (cells(&(T0 + 25 * 3600 - 60).to_string()), cells(&(T0 + 25 * 3600 - 3600).to_string()));
+    open_with_cells(&mut app, ":events\n", &[("web-1.17f3a9", a), ("web-1.17f3b0", b)]);
+    insta::assert_snapshot!(render(&mut app));
+    // The id stays out of sight even where it is sorted by.
+    keys(&mut app, "N");
+    let out = render(&mut app);
+    assert!(!out.contains("web-1.17f3a9"), "{out}");
+}
+
+/// A pod `web-1` (Running) with `restarts`, the last ended `ago` seconds
+/// before `app.now`; `ended` None for no end time.
+fn restarted_pod(app: &mut App, restarts: i32, ended: Option<i64>) {
+    use crate::model::container_choice::{ContainerInfo, ContainerKind};
+    use crate::model::pod_status::LastTermination;
+    keys(app, ":po\n");
+    let last = ended.map(|at| LastTermination {
+        exit_code: 1,
+        signal: None,
+        reason: None,
+        finished_at: Some(k8s_openapi::jiff::Timestamp::from_second(at).unwrap()),
+    });
+    let info = ContainerInfo { name: "app".into(), kind: ContainerKind::Regular, restarts, last };
+    let cells: Vec<String> =
+        vec!["1/1".into(), "Running".into(), restarts.to_string(), "10.0.0.1".into(), "node-a".into(), String::new()];
+    let row = Row {
+        key: "shop/web-1".into(),
+        namespace: "shop".into(),
+        name: "web-1".into(),
+        cells: cells.into(),
+        created: Some(T0),
+        containers: vec!["app".into()].into(),
+        container_info: vec![info].into(),
+        ..Row::default()
+    };
+    let id = top_id(app);
+    app.update(AppEvent::Rows { view: id, rows: vec![Arc::new(row)], relist: true, at: std::time::Instant::now() });
+}
+
+/// The fg of the first cell of `row`'s line that starts `text`.
+fn fg_of(app: &mut App, text: &str) -> (String, Option<Color>) {
+    let buf = buffer_with(theme::Palette::dark(), app);
+    let (x, y) = find(&buf, text);
+    (render_at(app, 100, 10), buf[(x, y)].fg.into())
+}
+
+#[test]
+fn a_recent_restart_shows_in_restarts_and_warns_until_it_is_old() {
+    let dark = theme::Palette::dark();
+    let mut app = app("shop", false);
+    let now = app.now;
+    restarted_pod(&mut app, 7, Some(now - 4));
+    let (screen, fg) = fg_of(&mut app, "7 (4s ago)");
+    assert!(screen.contains("Running") && screen.contains("7 (4s ago)"), "{screen}");
+    assert_eq!(fg, Some(dark.warn), "{screen}");
+    let (_, status_fg) = fg_of(&mut app, "Running");
+    assert_eq!(status_fg, Some(dark.warn), "the whole row warns");
+
+    app.now = now - 4 + 11 * 60;
+    let (screen, fg) = fg_of(&mut app, "7 (11m ago)");
+    assert_ne!(fg, Some(dark.warn), "{screen}");
+    // Only drawn: the stored health is untouched.
+    let Some(View::Table(t)) = app.top() else { panic!() };
+    assert_eq!(t.model.row(0).unwrap().health, Health::Ok);
+}
+
+#[test]
+fn restarts_without_a_time_or_without_restarts_draw_the_bare_count() {
+    let mut app = app("shop", false);
+    restarted_pod(&mut app, 0, None);
+    let screen = render(&mut app);
+    assert!(!screen.contains("ago"), "{screen}");
+    restarted_pod(&mut app, 3, None);
+    let screen = render(&mut app);
+    assert!(!screen.contains("ago"), "{screen}");
+    let row = screen.lines().find(|l| l.contains("web-1")).unwrap();
+    assert!(row.contains("Running") && row.contains(" 3 "), "{row}");
+}
+
+#[test]
+fn the_containers_table_shows_a_recent_restart_too() {
+    use crate::model::container_choice::{ContainerInfo, ContainerKind};
+    use crate::model::pod_status::LastTermination;
+    let mut app = app_rw();
+    app.now = T0 + 25 * 3600;
+    let pod = Row {
+        key: "shop/web-1".into(),
+        namespace: "shop".into(),
+        name: "web-1".into(),
+        containers: vec!["app".into()].into(),
+        ..Row::default()
+    };
+    let id = top_id(&app);
+    app.update(AppEvent::Rows { view: id, rows: vec![Arc::new(pod)], relist: true, at: std::time::Instant::now() });
+    press(&mut app, KeyCode::Enter);
+    let last = LastTermination {
+        exit_code: 1,
+        signal: None,
+        reason: None,
+        finished_at: Some(k8s_openapi::jiff::Timestamp::from_second(app.now - 30).unwrap()),
+    };
+    let info = ContainerInfo { name: "app".into(), kind: ContainerKind::Regular, restarts: 2, last: Some(last) };
+    let cells: Vec<String> =
+        vec!["main".into(), "img".into(), "true".into(), "Running".into(), "2".into(), String::new()];
+    let row = Row {
+        key: "shop/web-1/app".into(),
+        namespace: "shop".into(),
+        name: "app".into(),
+        cells: cells.into(),
+        created: Some(T0),
+        container_info: vec![info].into(),
+        ..Row::default()
+    };
+    let id = top_id(&app);
+    app.update(AppEvent::Rows { view: id, rows: vec![Arc::new(row)], relist: true, at: std::time::Instant::now() });
+    let (screen, fg) = fg_of(&mut app, "2 (30s ago)");
+    assert_eq!(fg, Some(theme::Palette::dark().warn), "{screen}");
+}
+
+// ---- M22: keys offered only where they work --------------------------------
+
+/// The key grid of `command`'s table with one row `x`, at 160 columns.
+fn grid_of(command: &str) -> String {
+    let mut app = app("shop", false);
+    open_with_cells(&mut app, command, &[("x", vec!["a"; 6])]);
+    grid(&render_at(&mut app, 160, 24))
+}
+
+#[test]
+fn events_namespaces_and_nodes_offer_no_kill_or_owner() {
+    let events = grid_of(":events\n");
+    for gone in ["kill", "owner", "events", "explain"] {
+        assert!(!events.contains(gone), "events: {gone}: {events}");
+    }
+    for cmd in [":ns\n", ":no\n"] {
+        let g = grid_of(cmd);
+        assert!(!g.contains("kill") && !g.contains("owner"), "{cmd:?}: {g}");
+    }
+    insta::assert_snapshot!("events_grid", events);
+}
+
+#[test]
+fn deployments_keep_owner_and_lose_kill_pods_keep_both() {
+    let d = grid_of(":deploy\n");
+    assert!(d.contains("owner") && !d.contains("kill"), "{d}");
+    let p = grid_of(":po\n");
+    assert!(p.contains("owner") && p.contains("kill"), "{p}");
+}
+
+#[test]
+fn help_lists_kill_and_owner_only_where_the_grid_does() {
+    let mut app = app("shop", false);
+    open_with_cells(&mut app, ":deploy\n", &[("x", vec!["a"; 6])]);
+    let flat = format!("{:?}", help::flat(&app));
+    assert!(flat.contains("jump to the controller") && !flat.contains("^k"), "{flat}");
+    open_with_cells(&mut app, ":ns\n", &[("x", vec!["a"; 6])]);
+    let flat = format!("{:?}", help::flat(&app));
+    assert!(!flat.contains("jump to the controller") && !flat.contains("^k"), "{flat}");
+}
+
+#[test]
+fn the_scoped_namespace_is_marked_in_the_namespaces_table() {
+    let mark_rows = |app: &mut App| {
+        open_with_cells(app, ":ns\n", &[("shop", vec!["Active", "1d"]), ("kube-system", vec!["Active", "1d"])]);
+        render(app)
+    };
+    let mut app = app("shop", false);
+    let out = mark_rows(&mut app);
+    let line = |s: &str, name: &str| s.lines().find(|l| l.contains(name)).unwrap().to_owned();
+    assert!(line(&out, "shop").contains('●'), "{out}");
+    assert!(!line(&out, "kube-system").contains('●'), "{out}");
+    // All namespaces: none is current.
+    let mut all = App::new(FakeCluster::info(), String::new(), false);
+    all.start();
+    let out = mark_rows(&mut all);
+    assert!(out.lines().filter(|l| l.contains("Active")).all(|l| !l.contains('●')), "{out}");
+}
+
+#[test]
+fn a_new_event_flashes_its_first_visible_cell_since_the_name_is_hidden() {
+    let dark = theme::Palette::dark();
+    let mut app = app("shop", false);
+    let cells = |seen: &str| vec![seen.to_string(), "Warning".into(), "BackOff".into(), "pod/web-1".into(), "x".into()];
+    open_with_cells(&mut app, ":events\n", &[("web-1.a", cells(&(T0 + 25 * 3600 - 60).to_string()))]);
+    let id = top_id(&app);
+    let mut rows = match app.top() {
+        Some(View::Table(t)) => (0..t.model.total()).filter_map(|i| t.model.row(i).cloned()).collect::<Vec<_>>(),
+        _ => panic!(),
+    };
+    rows.push(Arc::new(Row {
+        key: "shop/web-1.b".into(),
+        namespace: "shop".into(),
+        name: "web-1.b".into(),
+        cells: cells(&(T0 + 25 * 3600 - 3600).to_string()).into(),
+        created: Some(T0),
+        ..Row::default()
+    }));
+    app.update(AppEvent::Rows { view: id, rows, relist: false, at: std::time::Instant::now() });
+    let buf = buffer_with(dark, &mut app);
+    // The first visible cell (LAST SEEN) of the new row, and only of it.
+    let (x, y) = find(&buf, "60m");
+    assert_eq!(buf[(x, y)].fg, dark.changed);
+    let (x, y) = find(&buf, "60s");
+    assert_ne!(buf[(x, y)].fg, dark.changed);
+}
+
+#[test]
+fn events_of_another_group_keep_their_name_and_their_keys() {
+    let mut app = app("shop", false);
+    open_with_cells(&mut app, ":events\n", &[("web-1.a", vec!["1111", "Warning", "BackOff", "pod/web-1", "x"])]);
+    let Some(View::Table(t)) = app.top_mut() else { panic!() };
+    t.kind.group = "events.k8s.io".into();
+    let screen = render_at(&mut app, 160, 24);
+    assert!(screen.contains("NAME") && screen.contains("web-1.a"), "{screen}");
+    let g = grid(&screen);
+    assert!(g.contains("owner") && g.contains("explain"), "{g}");
 }

@@ -17,9 +17,11 @@ use crate::feed::WatchHealth;
 use crate::model::age::{self, AgeBuf};
 use crate::model::columns::ColKind;
 use crate::model::ports::{ForwardInfo, ForwardState};
-use crate::model::row::Row;
+use crate::model::row::{Health, Row};
 use crate::model::table::{SortKey, TableModel};
 
+/// A restart this recent colours its row Warn, though the pod runs again.
+const RECENT_RESTART: i64 = 10 * 60;
 /// Space between columns.
 const GAP: u16 = 2;
 /// NAME shrinks with the other columns down to this…
@@ -27,7 +29,8 @@ const NAME_FLOOR: u16 = 32;
 /// …and, as a last resort, down to this.
 const MIN_NAME: u16 = 20;
 /// In the picker, the column before CONTEXT that marks the current
-/// context: ` ● `.
+/// context (and, in the namespaces table, before NAME that marks the
+/// scoped namespace): ` ● `.
 const LEAD: u16 = 3;
 /// In the picker, FULL NAME shrinks down to this before it goes.
 const FULL_NAME_MIN: u16 = 12;
@@ -51,6 +54,7 @@ pub fn draw(
     now: i64,
     clock: Option<Instant>,
     forwards: &[ForwardInfo],
+    scoped: Option<&str>,
 ) -> usize {
     // Rows below the border and the header line.
     let height = area.height.saturating_sub(3) as usize;
@@ -70,7 +74,10 @@ pub fn draw(
     // One column for the mark, only while something is marked.
     let gutter = u16::from(marked > 0);
     let picker = view.mode == TableMode::Contexts;
-    let lead = if picker { LEAD } else { 0 };
+    // The namespaces table marks the namespace the app is scoped to, in
+    // the same lead; `scoped` is app state, so it is matched as drawn.
+    let namespaces = view.mode == TableMode::Resource && view.kind.is("", "namespaces");
+    let lead = if picker || namespaces { LEAD } else { 0 };
     let body = Rect { x: inner.x + gutter + lead, width: inner.width.saturating_sub(gutter + lead), ..inner };
 
     let show_ns = view.shows_namespace();
@@ -83,15 +90,25 @@ pub fn draw(
         Some(mark) => model.rows().iter().filter_map(|r| Some(r.name.width() + mark(r)?.width())).max().unwrap_or(0),
         None => 0,
     };
+    // An event's name is a generated id: OBJECT says what it is about.
+    let hide_name = view.mode == TableMode::Resource && view.kind.is("", "events");
     let (layout, cut, col_offset, hidden) = if picker {
         (picker_layout(model, body.width), Vec::new(), 0, (false, false))
     } else {
-        fit_columns(model, &view.mode, body.width, show_ns, view.col_offset, marked_name)
+        fit_columns(model, &view.mode, body.width, show_ns, view.col_offset, marked_name, hide_name)
     };
     view.col_offset = col_offset;
     view.hidden_cols = hidden;
 
     let mut age_buf = AgeBuf::default();
+    let mut restart_buf = String::new();
+    // The cell that flashes for a changed row: NAME, or with NAME hidden
+    // (events) the first column in sight.
+    let flash_col = if layout.get(name_col).is_some_and(|c| c.1 == 0) {
+        layout.iter().position(|c| c.1 > 0).unwrap_or(name_col)
+    } else {
+        name_col
+    };
     let mut title = vec![
         Span::styled(format!(" {}", view.base_title()), theme::title()),
         Span::styled(format!("[{count}]"), theme::count()),
@@ -203,7 +220,14 @@ pub fn draw(
         let y = body.y + 1 + line as u16;
         let selected = pos == cursor;
         // The cursor row keeps its health colour, on a tint.
-        let mut style = if selected { theme::cursor(row.health) } else { theme::health(row.health) };
+        // A restart in the last RECENT_RESTART warns, though the row is
+        // healthy: drawn only, so `row.health` (and the faults filter) stay.
+        let restarted = row.last_restart();
+        let health = match restarted {
+            Some(t) if row.health == Health::Ok && now - t < RECENT_RESTART => Health::Warn,
+            _ => row.health,
+        };
+        let mut style = if selected { theme::cursor(health) } else { theme::health(health) };
         if reconnecting {
             // Dimmed, but a selection keeps its colors.
             style =
@@ -221,8 +245,8 @@ pub fn draw(
             let mark = if selected { dim(theme::cursor_tint(theme::marker())) } else { theme::marker() };
             buf.set_string(inner.x, y, "●", mark);
         }
-        // The picker's current context: marked in the lead, and bold.
-        if picker && row.current {
+        // The current context (picker) or namespace: marked in the lead, and bold.
+        if (picker && row.current) || (namespaces && scoped == Some(row.name.as_str())) {
             if inner.width > gutter + 1 {
                 let mark = if selected { dim(theme::cursor_tint(theme::marker())) } else { theme::marker() };
                 buf.set_string(body.x - LEAD + 1, y, "●", mark);
@@ -232,7 +256,7 @@ pub fn draw(
         let name_style =
             if clock.is_some_and(|c| model.recent(&row.key, c)) { style.patch(theme::changed()) } else { style };
         let mut x = body.x;
-        for (i, (_, w, kind, _, cell, _)) in layout.iter().enumerate() {
+        for (i, (name, w, kind, _, cell, _)) in layout.iter().enumerate() {
             if *w == 0 {
                 continue;
             }
@@ -243,11 +267,29 @@ pub fn draw(
             let text: &str = match cell {
                 None if show_ns && i == 0 => &row.namespace,
                 None => &row.name,
-                Some(c) if *kind == ColKind::Age => row.time(*c).map_or("", |t| age::format(t, now, &mut age_buf)),
+                Some(c) if *kind == ColKind::Age => {
+                    let creation = model.columns.columns[*c].is_creation();
+                    row.time(*c, creation)
+                        .map_or(if creation { "" } else { "<none>" }, |t| age::format(t, now, &mut age_buf))
+                }
+                Some(c) if *name == "RESTARTS" => {
+                    let count = row.cells.get(*c).map_or("", String::as_str);
+                    match restarted.filter(|_| !count.is_empty()) {
+                        Some(t) => {
+                            restart_buf.clear();
+                            restart_buf.push_str(count);
+                            restart_buf.push_str(" (");
+                            restart_buf.push_str(age::format(t, now, &mut age_buf));
+                            restart_buf.push_str(" ago)");
+                            &restart_buf
+                        }
+                        None => count,
+                    }
+                }
                 Some(c) => row.cells.get(*c).map_or("", String::as_str),
             };
             let start = if *kind == ColKind::Number { x + w.saturating_sub(text.chars().count() as u16) } else { x };
-            let style = if cell.is_none() && i == name_col { name_style } else { style };
+            let style = if i == flash_col { name_style } else { style };
             if picker {
                 picker_cell(buf, (x, y, w), row, *cell, i + 1 == layout.len(), style);
                 x += w + GAP;
@@ -306,6 +348,7 @@ fn fit_columns<'a>(
     show_ns: bool,
     want_offset: usize,
     marked_name: usize,
+    hide_name: bool,
 ) -> (Vec<Col<'a>>, Vec<&'a str>, usize, (bool, bool)) {
     let cols = &model.columns.columns;
     let widths = model.widths();
@@ -316,7 +359,7 @@ fn fit_columns<'a>(
     // A port-forward's name is what it reaches.
     let name = if *mode == TableMode::Forwards { "TARGET" } else { "NAME" };
     // +2: room for the sort arrow; an empty table measures no wider than NAME.
-    let name_w = widths[1].max(marked_name).max(name.len() + 2);
+    let name_w = if hide_name { 0 } else { widths[1].max(marked_name).max(name.len() + 2) };
     layout.push((name, name_w as u16, ColKind::Text, SortKey::Name, None, false));
     for (i, c) in cols.iter().enumerate() {
         layout.push((c.name.as_str(), widths[i + 2] as u16, c.kind, SortKey::Column(i), Some(i), c.optional));
@@ -329,7 +372,8 @@ fn fit_columns<'a>(
     // column, at its full width, scrolls sideways from `col_offset`.
     let name_col = usize::from(show_ns);
     let squeeze = |layout: &mut Vec<Col>, fit: bool| -> u16 {
-        let mut overflow = layout.iter().map(|c| c.1 + GAP).sum::<u16>().saturating_sub(width + GAP);
+        let mut overflow =
+            layout.iter().filter(|c| c.1 > 0).map(|c| c.1 + GAP).sum::<u16>().saturating_sub(width + GAP);
         if fit {
             for i in (name_col + 1..layout.len()).rev() {
                 if overflow == 0 {
@@ -376,10 +420,10 @@ fn fit_columns<'a>(
     // Headers of the columns cut to the space left: their cells end in `…`.
     let mut cut: Vec<&str> = Vec::new();
     if overflow > 0 {
-        let pinned = |l: &[Col]| l[..=name_col].iter().map(|c| c.1 + GAP).sum::<u16>();
+        let pinned = |l: &[Col]| l[..=name_col].iter().filter(|c| c.1 > 0).map(|c| c.1 + GAP).sum::<u16>();
         let excess = pinned(&layout).saturating_sub(width);
         if excess > 0 {
-            layout[name_col].1 = layout[name_col].1.saturating_sub(excess).max(MIN_NAME);
+            layout[name_col].1 = layout[name_col].1.saturating_sub(excess).max(if hide_name { 0 } else { MIN_NAME });
         }
         let avail = width.saturating_sub(pinned(&layout));
         // A column wider than the space left is cut, so it can be reached.

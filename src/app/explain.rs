@@ -9,7 +9,6 @@ use crate::explain_gather::ExplainKinds;
 use crate::model::columns::ColumnSet;
 use crate::model::explain::{Evidence, Finding};
 use crate::model::registry::Registry;
-use crate::model::table::SortKey;
 
 impl App {
     /// `X`: explains the selected object (a container's pod, in a
@@ -181,11 +180,6 @@ impl App {
         };
         let effect =
             self.push_watched(kind, TableMode::Resource, params, columns, None, Some(format!("events of {label}")));
-        if let Some(t) = self.top_table()
-            && let Some(c) = t.model.column("LAST SEEN")
-        {
-            t.model.sort_by(SortKey::Column(c));
-        }
         vec![effect]
     }
 }

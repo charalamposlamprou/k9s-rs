@@ -1309,6 +1309,34 @@ fn capital_e_opens_the_events_of_a_finding_newest_first() {
 }
 
 #[test]
+fn colon_events_opens_sorted_by_last_seen_newest_first() {
+    let mut app = app();
+    type_str(&mut app, ":events\n");
+    let t = top_table(&app);
+    assert_eq!(t.kind.plural, "events");
+    let sort = t.model.sort();
+    let SortKey::Column(c) = sort.key else { panic!("sorted by a column") };
+    assert_eq!(t.model.columns.columns[c].name, "LAST SEEN");
+    assert!(!sort.desc, "ascending age is newest first");
+}
+
+#[test]
+fn n_on_an_events_table_keeps_a_valid_cursor() {
+    let mut app = app();
+    type_str(&mut app, ":events\n");
+    let t = top_table(&app);
+    let id = t.id;
+    let cells = |seen: &str| vec![seen.to_string(), "Normal".into(), "Pulled".into(), "pod/web".into(), "m".into()];
+    let rows =
+        ["1", "2", "3"].iter().map(|s| row_with(&format!("ev-{s}"), "shop", |r| r.cells = cells(s).into())).collect();
+    app.update(AppEvent::Rows { view: id, rows, relist: true, at: std::time::Instant::now() });
+    type_str(&mut app, "jN");
+    let t = top_table(&app);
+    assert_eq!(t.model.sort().key, SortKey::Name);
+    assert!(t.model.cursor() < t.model.len());
+}
+
+#[test]
 fn r_refreshes_and_keeps_the_old_findings_until_the_new_report() {
     let (mut app, view) = explaining(vec![finding(Severity::Error, "crash loop", crash_container(true))]);
     let effects = type_str(&mut app, "r");
@@ -3517,6 +3545,18 @@ fn new_lines_while_paused_count_only_those_the_filters_show() {
 }
 
 #[test]
+fn a_log_notice_is_a_marker_line_the_filters_keep() {
+    let mut app = app();
+    let view = open_test_logs(&mut app, false);
+    app.update(AppEvent::LogLines { view, lines: vec!["a".into()] });
+    app.update(AppEvent::LogNotice { view, text: "container exited (Error, code 1); waiting for restart".into() });
+    let l = top_logs(&app);
+    assert_eq!(l.lines.len(), 2);
+    assert_eq!(LogView::mark_text(&l.lines[1]), Some("container exited (Error, code 1); waiting for restart"));
+    assert!(l.visible(&l.lines[1]));
+}
+
+#[test]
 fn g_and_f_resume_following_at_the_newest_line() {
     let mut app = app();
     let view = open_test_logs(&mut app, false);
@@ -4514,4 +4554,24 @@ fn previous_logs_open_a_native_sidecar_that_restarted() {
     let effects = type_str(&mut app, "p");
     assert!(app.overlay.is_none());
     assert_eq!(logs_target(&effects), ("web-1".into(), Some("istio-proxy".into()), true));
+}
+
+#[test]
+fn keys_the_grid_does_not_offer_do_nothing_but_flash() {
+    let cases = [
+        (":deploy shop\n", ctrl('k'), "kill works on pods"),
+        (":ns\n", key(KeyCode::Char('J')), "this kind has no owner to jump to"),
+        (":no\n", key(KeyCode::Char('J')), "this kind has no owner to jump to"),
+        (":events\n", key(KeyCode::Char('J')), "this kind has no owner to jump to"),
+        (":events\n", key(KeyCode::Char('E')), "events have no events"),
+        (":events\n", key(KeyCode::Char('X')), "an event has nothing to explain"),
+    ];
+    for (command, k, flash) in cases {
+        let mut app = app();
+        type_str(&mut app, command);
+        set_rows(&mut app, vec![row_with("x", "shop", |_| {})]);
+        assert!(app.update(k).is_empty(), "{command:?}");
+        assert!(app.overlay.is_none(), "{command:?}: {:?}", app.overlay);
+        assert_eq!(app.flash.as_ref().unwrap().text, flash, "{command:?}");
+    }
 }

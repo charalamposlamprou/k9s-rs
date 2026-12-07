@@ -111,10 +111,10 @@ doesn't fit, it is a single line. `?` lists every key.
 | `y` / `d` | YAML / describe (with events). `/` searches, `n`/`N` jump between matches, `w` wraps |
 | `x` | in a Secret's YAML: reveal the decoded values (asks first); again to mask |
 | `l` / `p` | logs / previous logs of a pod or container. On a pod, `l` opens the container named by the `kubectl.kubernetes.io/default-container` annotation when it exists; else, when the pod has exactly one regular container, that one, even if it also has sidecars or init containers (as `kubectl logs` does); else it asks (default, regular, sidecars, then init containers). Sidecars and init containers are always reachable from the pod's containers view (`enter`). `p` opens the container that restarted (init containers and sidecars count), asks among them (latest to end first, with how each ended) when several did, and says so when none has. In logs: `f` follow (scrolling up pauses, the title counts the new lines; `G` or `f` follows again), `t` timestamps, `w` wrap, `/` filter, `!` only warnings and errors (with `/` too), `1`-`5` the last 1m, 5m, 15m, 1h, 6h, `0` the tail again |
-| `X` | explain: what is wrong with the object, worst first (pods; deployments, statefulsets, daemonsets, replicasets; jobs, cronjobs; PVCs; nodes; recent Warning events for anything else). `enter` shows the evidence, `l` the logs, `E` the events, `r` refreshes, `w` wraps |
+| `X` | explain (not on events): what is wrong with the object, worst first (pods; deployments, statefulsets, daemonsets, replicasets; jobs, cronjobs; PVCs; nodes; recent Warning events for anything else). `enter` shows the evidence, `l` the logs, `E` the events, `r` refreshes, `w` wraps |
 | `[` / `]` / `-` | back / forward through the resource commands you typed at `:` (up to 50, repeats stored once); `-` jumps to the view you were on before your last move, and again to return |
-| `E` | events of the selected object (a container row: of its pod), newest first |
-| `J` | jump to the controller that owns the selected object (pod to replicaset, replicaset to deployment), filtered to it; `esc` comes back |
+| `E` | events of the selected object (a container row: of its pod), newest first, without the event's generated NAME (OBJECT says what each is about). Not on an events table |
+| `J` | jump to the controller that owns the selected object (pod to replicaset, replicaset to deployment), filtered to it; `esc` comes back. Not on namespaces, nodes or events |
 | `c` | copy the selected name to the clipboard (`pbcopy`, `wl-copy`, `xclip` or `xsel`; else the terminal's OSC 52, and the name is in the message either way) |
 | `F` (shift) | in YAML, describe, logs, explain and events: fullscreen, the view alone with no header, breadcrumb or key grid; `esc` or `F` again restores it. In other tables: port-forward the selected pod or service: pick one of its TCP ports (skipped when there is one; a pod declaring none asks for the port), then the local port (pre-filled with the same number, or the number + 8000 below 1024). A service forwards to a ready pod behind it |
 | `:config` | the settings in effect for the current context and where each comes from (`--readonly`, a `[[context]]` section by number and match, the top level of the file, a guess from the context name, or the default), the config file's path (or `not created yet`), and the aliases and guardrails. A document view: `/` searches, `w` wraps, `F` is fullscreen; `e` edits the file (see [Config file](#config-file)) |
@@ -122,7 +122,7 @@ doesn't fit, it is a single line. `?` lists every key.
 | `ctrl-z` | faults only: hide rows that are not warning or failing; again to show all. Combines with `/` |
 | `space` / `ctrl-space` / `ctrl-\` | mark the row and move down / mark a range from the last mark to the cursor / clear all marks. Marks follow the rows across sorting, filtering and updates; only marked rows that are shown count |
 | `ctrl-d` | delete the marked rows, or the selected one (asks first, naming the count and the first five; the dialog starts on Cancel) |
-| `ctrl-k` | kill: delete with a grace period of 0 (same confirmation) |
+| `ctrl-k` | kill, on pods only: delete with a grace period of 0 (same confirmation) |
 | `e` | edit in `$KUBE_EDITOR` / `$EDITOR` / `vi`; a rejected change reopens the editor with the error, as `kubectl edit` does |
 | `s` | shell into a pod (asks which container) or container; or scale a deployment, statefulset, replicaset (asks for the count, then confirms) |
 | `r` | restart a deployment, statefulset, daemonset (asks first); on a node, drain it: cordon, then evict every pod except DaemonSet and static pods, and delete finished (Succeeded or Failed) pods as `kubectl drain` does. The dialog lists the first five pods to evict, how many finished pods it removes, what is skipped, and which pods lose emptyDir data or have no controller. Evictions a disruption budget refuses are retried for 60 s; the message says how many are still blocked. After its eviction is accepted, the drain waits for each pod to terminate (or be replaced under the same name by a new pod), up to 5 minutes from the start; it then says how many pods are gone (and how many of those were finished), and how many are still terminating, which counts as a failure. Pods that arrive after the dialog opened are evicted too |
@@ -151,6 +151,11 @@ terminal, optional columns (IP, NODE…) give way first, then the rest scroll
 sideways; either way the title shows `›` and `→` reaches them. A column cut
 to the space left ends in `…`.
 
+A pod that restarted in the last 10 minutes shows `N (Xs ago)` in RESTARTS and
+its row turns amber. Deployments, StatefulSets and DaemonSets have a STATUS
+column beside READY. In `:ns`, the namespace you are scoped to is marked `●`.
+Events open newest first (by LAST SEEN) and have no NAME column.
+
 `:nodes` adds a PODS column: how many pods are scheduled on each node,
 finished ones included, counted from a pod watch that runs only while the nodes
 table is open (or a view opened from it). It shows `…` until the pods are
@@ -166,7 +171,9 @@ drops them). Watches retry with a growing
 delay of up to about 10 seconds and the rows go live again as soon as the server is back.
 
 Logs follow through the same trouble: if the stream drops, it reopens where it
-left off and marks the gap with `— reconnected —`. It ends when the pod is gone
+left off and marks the gap with `— reconnected —`. While the container is down
+and waiting to be restarted, it says so once, with `— container exited (…);
+waiting for restart —`. It ends when the pod is gone
 or finished, or when that container has terminated and the pod won't restart it.
 
 Secrets are never shown decoded unless you ask: tables show their type and

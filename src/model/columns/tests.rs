@@ -59,7 +59,7 @@ fn deployment_not_ready_is_a_warning() {
             "status": {"readyReplicas": 1, "updatedReplicas": 3, "availableReplicas": 1}
         }),
     );
-    assert_eq!(cells(&r), vec!["1/3", "3", "1", ""]);
+    assert_eq!(cells(&r), vec!["1/3", "Progressing", "3", "1", ""]);
     assert_eq!(r.health, Health::Warn);
 }
 
@@ -275,4 +275,101 @@ fn only_the_controller_owner_is_kept() {
             "ownerReferences": [{"apiVersion": "v1", "kind": "Node", "name": "n1", "uid": "a"}]}, "spec": {}}),
     );
     assert_eq!(r.owner, None, "a non-controller owner is not the owner");
+}
+
+fn deploy(replicas: i64, status: serde_json::Value) -> Row {
+    row(
+        "deploy",
+        json!({
+            "apiVersion": "apps/v1", "kind": "Deployment", "metadata": {"name": "web"},
+            "spec": {"replicas": replicas, "selector": {}, "template": {}},
+            "status": status
+        }),
+    )
+}
+
+fn workload_status(r: &Row) -> (&str, Health) {
+    (r.cells[1].as_str(), r.health)
+}
+
+#[test]
+fn deployment_status_ready_progressing_and_scaled_to_zero() {
+    let ready = deploy(2, json!({"readyReplicas": 2, "updatedReplicas": 2, "availableReplicas": 2}));
+    assert_eq!(workload_status(&ready), ("Ready", Health::Ok));
+    let rolling = deploy(2, json!({"readyReplicas": 2, "updatedReplicas": 1, "availableReplicas": 2}));
+    assert_eq!(workload_status(&rolling), ("Progressing", Health::Warn));
+    let waiting = deploy(2, json!({"readyReplicas": 1, "updatedReplicas": 2, "availableReplicas": 1}));
+    assert_eq!(workload_status(&waiting), ("Progressing", Health::Warn));
+    let zero = deploy(0, json!({}));
+    assert_eq!(workload_status(&zero), ("Scaled to 0", Health::Done));
+}
+
+#[test]
+fn deployment_status_stalled_and_unavailable_are_errors() {
+    let stalled = json!({
+        "readyReplicas": 1, "updatedReplicas": 1, "availableReplicas": 1,
+        "conditions": [{"type": "Progressing", "status": "False", "reason": "ProgressDeadlineExceeded"}]
+    });
+    assert_eq!(workload_status(&deploy(2, stalled.clone())), ("Stalled", Health::Error));
+    let unavailable =
+        json!({"conditions": [{"type": "Available", "status": "False", "reason": "MinimumReplicasUnavailable"}]});
+    assert_eq!(workload_status(&deploy(2, unavailable)), ("Unavailable", Health::Error));
+    // Both at once: Unavailable wins, being the state the workload is in now.
+    let both = json!({"conditions": [
+        {"type": "Available", "status": "False"},
+        {"type": "Progressing", "status": "False", "reason": "ProgressDeadlineExceeded"}
+    ]});
+    assert_eq!(workload_status(&deploy(2, both)), ("Unavailable", Health::Error));
+    // An old ProgressDeadlineExceeded does not make a deployment scaled to 0 stalled.
+    assert_eq!(workload_status(&deploy(0, stalled)), ("Scaled to 0", Health::Done));
+}
+
+#[test]
+fn statefulset_status() {
+    let sts = |replicas: i64, status: serde_json::Value| {
+        row(
+            "sts",
+            json!({
+                "apiVersion": "apps/v1", "kind": "StatefulSet", "metadata": {"name": "db"},
+                "spec": {"replicas": replicas, "selector": {}, "template": {}, "serviceName": "db"},
+                "status": status
+            }),
+        )
+    };
+    let r = sts(2, json!({"replicas": 2, "readyReplicas": 2, "updatedReplicas": 2}));
+    assert_eq!(cells(&r), vec!["2/2", "Ready", ""]);
+    assert_eq!(r.health, Health::Ok);
+    let r = sts(2, json!({"replicas": 2, "readyReplicas": 1, "updatedReplicas": 2}));
+    assert_eq!((r.cells[1].as_str(), r.health), ("Progressing", Health::Warn));
+    let r = sts(2, json!({"replicas": 2, "readyReplicas": 2, "updatedReplicas": 1}));
+    assert_eq!(r.cells[1], "Progressing");
+    let r = sts(0, json!({"replicas": 0}));
+    assert_eq!((r.cells[1].as_str(), r.health), ("Scaled to 0", Health::Done));
+}
+
+#[test]
+fn daemonset_status() {
+    let ds = |status: serde_json::Value| {
+        row(
+            "ds",
+            json!({
+                "apiVersion": "apps/v1", "kind": "DaemonSet", "metadata": {"name": "agent"},
+                "spec": {"selector": {}, "template": {}},
+                "status": status
+            }),
+        )
+    };
+    let base = |desired: i64, ready: i64, updated: i64| {
+        json!({"desiredNumberScheduled": desired, "currentNumberScheduled": desired, "numberReady": ready,
+               "updatedNumberScheduled": updated, "numberAvailable": ready})
+    };
+    let r = ds(base(3, 3, 3));
+    assert_eq!(cells(&r), vec!["3", "3", "3", "Ready", "3", "3", ""]);
+    assert_eq!(r.health, Health::Ok);
+    let r = ds(base(3, 2, 3));
+    assert_eq!((r.cells[3].as_str(), r.health), ("Progressing", Health::Warn));
+    let r = ds(base(3, 3, 1));
+    assert_eq!(r.cells[3], "Progressing");
+    let r = ds(base(0, 0, 0));
+    assert_eq!((r.cells[3].as_str(), r.health), ("Scaled to 0", Health::Done));
 }

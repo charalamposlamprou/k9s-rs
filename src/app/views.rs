@@ -395,6 +395,11 @@ impl LogView {
         format!("{MARK_PREFIX}last {}", Self::window_label(secs))
     }
 
+    /// A marker that says `text`, such as that the container is down.
+    pub fn notice(text: &str) -> String {
+        format!("{MARK_PREFIX}{text}")
+    }
+
     /// The text after the timestamp kubelet puts in front.
     pub fn message(line: &str) -> &str {
         match Self::timestamp(line) {

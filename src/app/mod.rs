@@ -151,6 +151,12 @@ pub enum AppEvent {
         view: ViewId,
         report: Result<Vec<Finding>, String>,
     },
+    /// A line the stream puts in the log view itself, such as that the
+    /// container is down.
+    LogNotice {
+        view: ViewId,
+        text: String,
+    },
     /// The log stream dropped and was reopened.
     LogResumed {
         view: ViewId,
@@ -774,7 +780,7 @@ impl App {
     pub fn document_on_top(&self) -> bool {
         match self.top() {
             Some(View::Text(_) | View::Logs(_) | View::Explain(_)) => true,
-            Some(View::Table(t)) => t.mode == TableMode::Resource && t.kind.plural == "events",
+            Some(View::Table(t)) => t.mode == TableMode::Resource && t.kind.is("", "events"),
             None => false,
         }
     }
@@ -977,6 +983,12 @@ impl App {
             AppEvent::LogLines { view, lines } => {
                 if let Some(View::Logs(l)) = self.views.iter_mut().find(|v| v.id() == view) {
                     l.push(lines);
+                    self.dirty = true;
+                }
+            }
+            AppEvent::LogNotice { view, text } => {
+                if let Some(View::Logs(l)) = self.views.iter_mut().find(|v| v.id() == view) {
+                    l.push(vec![LogView::notice(&text)]);
                     self.dirty = true;
                 }
             }
@@ -1303,6 +1315,21 @@ impl App {
                 | Action::Rollback
                 | Action::PortForward => return Vec::new(),
                 _ => {}
+            }
+        }
+        // A key the grid doesn't offer for this kind does nothing but say so.
+        if let Some(t) = self.top_table().filter(|t| t.mode == TableMode::Resource) {
+            let kk = crate::ui::help::KindKeys::of(&t.kind);
+            let why = match action {
+                Action::Kill if !kk.kill => Some("kill works on pods"),
+                Action::JumpToOwner if !kk.owner => Some("this kind has no owner to jump to"),
+                Action::Events if !kk.explain => Some("events have no events"),
+                Action::Explain if !kk.explain => Some("an event has nothing to explain"),
+                _ => None,
+            };
+            if let Some(why) = why {
+                self.flash_info(why);
+                return Vec::new();
             }
         }
         let page = self.page.max(1) as isize;
@@ -2512,6 +2539,14 @@ impl App {
             columns: columns.clone(),
             count_pods,
         };
+        let mut model = TableModel::new(columns);
+        // Events open newest first, by LAST SEEN.
+        if mode == TableMode::Resource
+            && kind.is("", "events")
+            && let Some(c) = model.column("LAST SEEN")
+        {
+            model.sort_by(SortKey::Column(c));
+        }
         self.views.push(View::Table(TableView {
             id,
             kind,
@@ -2522,7 +2557,7 @@ impl App {
             field_selector: params.field_selector,
             parent,
             pod_counts: counts_pods.then_some(PodCounts::Loading),
-            model: TableModel::new(columns),
+            model,
             health: WatchHealth::Live,
             opened: self.clock,
             col_offset: 0,
