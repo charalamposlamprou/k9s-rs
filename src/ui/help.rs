@@ -186,7 +186,7 @@ fn view_section(app: &App) -> Section {
         }
         Some(View::Explain(_)) => {
             keys.extend([
-                ("enter", "describe the object a finding points at"),
+                ("enter", "describe the object a finding points at (a recent evidence row: its events)"),
                 ("l", "logs (the previous ones for a crash loop)"),
                 ("E", "events behind a finding"),
                 ("r", "refresh the report"),

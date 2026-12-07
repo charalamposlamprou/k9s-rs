@@ -941,10 +941,10 @@ fn explain_view_clips_details_to_one_line() {
 fn badimage_findings() -> Vec<crate::model::explain::Finding> {
     use crate::model::explain::{Evidence, Finding, Group, Severity};
     let events = Evidence::Events { namespace: Some("shop".into()), uid: "u".into(), label: "pod/web-badimage".into() };
-    let evidence = |title: &str| Finding {
+    let evidence = |title: &str, detail: &str| Finding {
         severity: Severity::Info,
         title: title.into(),
-        detail: String::new(),
+        detail: detail.into(),
         evidence: events.clone(),
         group: Group::Evidence,
     };
@@ -956,9 +956,9 @@ fn badimage_findings() -> Vec<crate::model::explain::Finding> {
             evidence: Evidence::None,
             group: Group::Containers,
         },
-        evidence("08:00:12  BackOff: Back-off pulling image \"nginx:nope\""),
-        evidence("07:59:58  Failed: Error: ImagePullBackOff"),
-        evidence("07:59:31  Failed: Failed to pull image \"nginx:nope\": not found"),
+        evidence("08:00:12  BackOff", "Back-off pulling image \"nginx:nope\""),
+        evidence("07:59:58  Failed", "Error: ImagePullBackOff"),
+        evidence("07:59:31  Failed", "Failed to pull image \"nginx:nope\": not found"),
     ]
 }
 
@@ -966,7 +966,7 @@ fn badimage_findings() -> Vec<crate::model::explain::Finding> {
 fn explain_view_of_a_bad_image_pod_shows_headline_groups_and_evidence() {
     let mut app =
         explain_app_of("web-badimage", "Pod/web-badimage is ImagePullBackOff (0/1 ready)", badimage_findings());
-    let screen = render_at(&mut app, 70, 16);
+    let screen = render_at(&mut app, 70, 19);
     assert!(screen.contains("explain pod/web-badimage · 1 finding"), "{screen}");
     insta::assert_snapshot!(screen);
 }
@@ -1043,6 +1043,19 @@ fn explain_hints_and_help() {
     pods(&mut app, &[("shop", "web-1", 45)]);
     let hints = grid(&render_at(&mut app, 200, 6));
     assert!(hints.contains("<d> desc") && hints.contains("<X> explain"), "{hints}");
+}
+
+#[test]
+fn explain_enter_hint_says_events_on_a_recent_evidence_row() {
+    let mut app = explain_app_of("web-badimage", "Pod/web-badimage is ImagePullBackOff", badimage_findings());
+    let hints = grid(&render_at(&mut app, 120, 8));
+    assert!(hints.contains("<enter> describe"), "{hints}");
+    keys(&mut app, "j");
+    let hints = grid(&render_at(&mut app, 120, 8));
+    assert!(hints.contains("<enter> events") && !hints.contains("<enter> describe"), "{hints}");
+    keys(&mut app, "?");
+    let screen = render_at(&mut app, 120, 30);
+    assert!(screen.contains("recent evidence"), "{screen}");
 }
 
 #[test]
@@ -4120,8 +4133,8 @@ fn json_lines_are_pretty_printed_with_the_level_coloured() {
     keys(&mut app, "J");
     let screen = render(&mut app);
     assert!(screen.contains("ERROR boom user=a n=3"), "{screen}");
-    assert!(screen.contains("WARN slow dur=1.5"), "{screen}");
-    assert!(screen.contains("INFO ok"), "{screen}");
+    assert!(screen.contains("WARN  slow dur=1.5"), "{screen}");
+    assert!(screen.contains("INFO  ok"), "{screen}");
     assert!(screen.lines().nth(1).unwrap().contains("wrap json"), "json among the mode words: {screen}");
     let buf = buffer_with(dark, &mut app);
     let (x, y) = find(&buf, "ERROR");
@@ -4138,10 +4151,10 @@ fn json_lines_drop_their_own_time_unless_timestamps_are_on() {
         json_logs(&[r#"{"ts":"T-1","level":"info","msg":"hi","time":"T-2"}"#, r#"{"time":1700000000,"msg":"n"}"#]);
     keys(&mut app, "J");
     let screen = render(&mut app);
-    assert!(screen.contains("INFO hi") && !screen.contains("T-1"), "{screen}");
+    assert!(screen.contains("INFO  hi") && !screen.contains("T-1"), "{screen}");
     keys(&mut app, "t");
     let screen = render(&mut app);
-    assert!(screen.contains("2026-01-01T00:00:00.000000000Z T-1 INFO hi time=T-2"), "{screen}");
+    assert!(screen.contains("2026-01-01T00:00:00.000000000Z T-1 INFO  hi time=T-2"), "{screen}");
     assert!(screen.contains("1700000000 n"), "{screen}");
 }
 
@@ -4168,7 +4181,7 @@ fn json_filter_and_warn_plus_match_the_raw_line_and_agree_with_the_colour() {
         json_logs(&[JSON_ERR, r#"{"level":"info","msg":"error budget fine"}"#, r#"{"level":"warn","msg":"w"}"#]);
     keys(&mut app, "J!");
     let screen = render_at(&mut app, 100, 12);
-    assert!(screen.contains("ERROR boom") && screen.contains("WARN w") && !screen.contains("INFO"), "{screen}");
+    assert!(screen.contains("ERROR boom") && screen.contains("WARN  w") && !screen.contains("INFO"), "{screen}");
     keys(&mut app, "/\"user\":\"a\"\n");
     let screen = render_at(&mut app, 100, 12);
     assert!(screen.contains("ERROR boom") && !screen.contains("WARN"), "the filter matched the raw JSON: {screen}");

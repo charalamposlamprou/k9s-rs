@@ -400,7 +400,7 @@ mod tests {
         assert_eq!(text(c('w')), Some(Action::Wrap));
         assert_eq!(logs(c('f')), Some(Action::Follow));
         assert_eq!(logs(c('t')), Some(Action::Timestamps));
-        assert_eq!(logs(c('J')), Some(Action::Json));
+        assert_eq!(logs(shift('J')), Some(Action::Json));
         assert_eq!(logs(c('w')), Some(Action::Wrap));
         assert_eq!(logs(c('x')), None);
         assert_eq!(text(c('f')), None);

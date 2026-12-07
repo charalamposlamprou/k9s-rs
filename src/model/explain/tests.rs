@@ -807,7 +807,7 @@ fn scheduling_findings_are_in_the_scheduling_group() {
     let n = input(node(json!({}), json!([{"type": "DiskPressure", "status": "True"}])));
     assert_eq!(first(&n).group, Group::Scheduling);
     let n = input(node(json!({}), json!([{"type": "Ready", "status": "False"}])));
-    assert_eq!(first(&n).group, Group::Other, "a node that is not ready is not a placement problem");
+    assert_eq!(first(&n).group, Group::Scheduling, "a node that is not ready affects placement");
 }
 
 #[test]
@@ -824,10 +824,10 @@ fn rollout_findings_are_in_the_rollout_group() {
 }
 
 #[test]
-fn volume_findings_are_in_the_volumes_group_and_the_rest_is_other() {
+fn volume_findings_are_in_the_volumes_group_and_the_rest_is_not() {
     assert_eq!(first(&input(pvc(None))).group, Group::Volumes);
     let evicted = pod_target("web-1", json!({"phase": "Failed", "reason": "Evicted", "message": "low on memory"}));
-    assert_eq!(first(&evicted).group, Group::Other);
+    assert_eq!(first(&evicted).group, Group::Scheduling);
     assert_eq!(
         first(&input(json!({"apiVersion": "v1", "kind": "ConfigMap",
         "metadata": {"name": "c"}})))
@@ -893,12 +893,10 @@ fn recent_evidence_lists_warnings_newest_first_with_utc_times() {
     let at = |off: i64| k8s_openapi::jiff::Timestamp::from_second(NOW + off).unwrap().strftime("%H:%M:%S").to_string();
     assert_eq!(
         ev.iter().map(|f| f.title.clone()).collect::<Vec<_>>(),
-        [
-            format!("{}  BackOff: Back-off pulling image \"x\"", at(-30)),
-            format!("{}  Failed: Failed to pull image \"x\"", at(-120)),
-        ]
+        [format!("{}  BackOff", at(-30)), format!("{}  Failed", at(-120)),]
     );
-    assert!(ev.iter().all(|f| f.severity == Severity::Info && f.detail.is_empty()));
+    assert_eq!(ev[0].detail, "Back-off pulling image \"x\"");
+    assert!(ev.iter().all(|f| f.severity == Severity::Info));
     assert!(matches!(&ev[0].evidence, Evidence::Events { uid, .. } if uid == "uid-web-1"));
     // Evidence is last, after the finding.
     assert_eq!(found.iter().position(|f| f.group == Group::Evidence), Some(found.len() - 2));
@@ -933,8 +931,8 @@ fn recent_evidence_is_capped_at_twenty_with_a_more_line_for_the_targets_events()
     let found = explain(&i);
     let ev: Vec<&Finding> = found.iter().filter(|f| f.group == Group::Evidence).collect();
     assert_eq!(ev.len(), 21);
-    assert!(ev[0].title.ends_with("BackOff: msg 0"), "newest first: {}", ev[0].title);
-    assert!(ev[19].title.ends_with("BackOff: msg 19"));
+    assert!(ev[0].title.ends_with("  BackOff") && ev[0].detail == "msg 0", "newest first: {:?}", ev[0]);
+    assert_eq!(ev[19].detail, "msg 19");
     assert_eq!(ev[20].title, "… 5 more (E for all)");
     assert!(
         matches!(&ev[20].evidence, Evidence::Events { uid, label, .. } if uid == "uid-web-1" && label == "pod/web-1")
@@ -951,7 +949,83 @@ fn evidence_about_another_object_names_it() {
     own["involvedObject"] = json!({"kind": "Deployment", "name": "web", "namespace": "shop", "uid": "uid-web"});
     i.events = vec![event(own), event(warning("BackOff", "pulling", Some(-60), None))];
     let found = explain(&i);
-    let ev: Vec<&str> = found.iter().filter(|f| f.group == Group::Evidence).map(|f| f.title.as_str()).collect();
-    assert!(ev[0].ends_with("  ScalingReplicaSet: scaled up") && !ev[0].contains("deployment/"), "{ev:?}");
-    assert!(ev[1].contains("  pod/web-1  BackOff: pulling"), "{ev:?}");
+    let ev: Vec<&Finding> = found.iter().filter(|f| f.group == Group::Evidence).collect();
+    assert!(ev[0].title.ends_with("  ScalingReplicaSet") && !ev[0].title.contains("deployment/"), "{ev:?}");
+    assert_eq!(ev[0].detail, "scaled up");
+    assert!(ev[1].title.ends_with("  pod/web-1  BackOff"), "{ev:?}");
+    assert_eq!(ev[1].detail, "pulling");
+}
+
+#[test]
+fn node_and_eviction_findings_group_under_scheduling() {
+    let not_ready = first(&input(node(json!({}), json!([{"type": "Ready", "status": "Unknown"}]))));
+    assert_eq!(not_ready.group, Group::Scheduling);
+    let cordoned = first(&input(node(json!({"unschedulable": true}), json!([{"type": "Ready", "status": "True"}]))));
+    assert_eq!(cordoned.group, Group::Scheduling);
+    let evicted = first(&pod_target("web-1", json!({"phase": "Failed", "reason": "Evicted", "message": "m"})));
+    assert_eq!(evicted.group, Group::Scheduling);
+    // Stuck terminating stays in Other.
+    let mut p = pod_json("web-1", json!({"phase": "Running"}));
+    p["metadata"]["deletionTimestamp"] = json!(ts(-120));
+    assert_eq!(first(&input(p)).group, Group::Other);
+}
+
+#[test]
+fn warning_events_are_grouped_by_what_they_say() {
+    let mut i = input(deploy(json!({"replicas": 3})));
+    i.events = ["FailedMount", "FailedAttachVolume", "BackOff", "Unhealthy", "Failed", "FailedScheduling", "Mystery"]
+        .iter()
+        .enumerate()
+        .map(|(k, r)| event(warning(r, "m", Some(-10 - k as i64), None)))
+        .collect();
+    let found = explain(&i);
+    let group_of = |r: &str| found.iter().find(|f| f.title.starts_with(&format!("{r} "))).map(|f| f.group);
+    for (r, g) in [
+        ("FailedMount", Group::Volumes),
+        ("FailedAttachVolume", Group::Volumes),
+        ("BackOff", Group::Containers),
+        ("Unhealthy", Group::Containers),
+        ("Failed", Group::Containers),
+        ("FailedScheduling", Group::Scheduling),
+        ("Mystery", Group::Other),
+    ] {
+        assert_eq!(group_of(r), Some(g), "{r}");
+    }
+}
+
+#[test]
+fn the_more_line_says_what_e_opens() {
+    let mut i = input(deploy(json!({"replicas": 3})));
+    let mut evs = Vec::new();
+    for k in 0..25 {
+        let mut e = warning("ScalingReplicaSet", &format!("m{k}"), Some(-10 - k), None);
+        e["involvedObject"] = json!({"kind": "Deployment", "name": "web", "namespace": "shop", "uid": "uid-web"});
+        evs.push(event(e));
+    }
+    i.events = evs;
+    let found = explain(&i);
+    let more = found.last().unwrap();
+    assert_eq!(more.title, "… 5 more (E: this object's events)");
+}
+
+fn sts(status: Value) -> Value {
+    json!({"apiVersion": "apps/v1", "kind": "StatefulSet",
+        "metadata": {"name": "db", "namespace": "shop", "uid": "uid-db"},
+        "spec": {"replicas": 3, "selector": {"matchLabels": {"a": "b"}}, "serviceName": "db",
+            "template": {"spec": {"containers": []}}},
+        "status": status})
+}
+
+#[test]
+fn headline_of_a_statefulset_and_daemonset_uses_the_rollout_status() {
+    let ready = input(sts(json!({"replicas": 3, "readyReplicas": 3, "updatedReplicas": 3})));
+    assert_eq!(headline(&ready), "StatefulSet/db is Ready (3/3)");
+    let rolling = input(sts(json!({"replicas": 3, "readyReplicas": 3, "updatedReplicas": 1})));
+    assert_eq!(headline(&rolling), "StatefulSet/db is Progressing (3/3)");
+    let ds = input(json!({"apiVersion": "apps/v1", "kind": "DaemonSet",
+        "metadata": {"name": "agent", "namespace": "shop"},
+        "spec": {"selector": {"matchLabels": {"a": "b"}}, "template": {"spec": {"containers": []}}},
+        "status": {"desiredNumberScheduled": 4, "currentNumberScheduled": 4, "numberMisscheduled": 0,
+            "numberReady": 2, "updatedNumberScheduled": 4}}));
+    assert_eq!(headline(&ds), "DaemonSet/agent is Progressing (2/4)");
 }

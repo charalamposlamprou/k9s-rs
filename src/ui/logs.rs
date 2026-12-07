@@ -128,7 +128,7 @@ pub fn draw(buf: &mut Buffer, area: Rect, view: &mut LogView) {
                         Severity::Warn => theme::warn(),
                         Severity::Other => theme::label(),
                     };
-                    spans.extend([Span::styled(level.clone(), style), Span::raw(" ")]);
+                    spans.extend([Span::styled(format!("{level:<5}"), style), Span::raw(" ")]);
                 }
                 spans.push(Span::raw(p.body.clone()));
                 Line::from(spans)

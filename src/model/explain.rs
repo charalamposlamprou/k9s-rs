@@ -144,6 +144,24 @@ pub fn headline(input: &ExplainInput) -> String {
             let ready = d.status.as_ref().and_then(|s| s.ready_replicas).unwrap_or(0);
             format!("{} ({ready}/{desired})", columns::deployment_status(&d).0)
         }),
+        "StatefulSet" => typed::<StatefulSet>(t).map(|s| {
+            let desired = s.spec.as_ref().and_then(|s| s.replicas).unwrap_or(1);
+            let st = s.status.unwrap_or_default();
+            let ready = st.ready_replicas.unwrap_or(0);
+            format!(
+                "{} ({ready}/{desired})",
+                columns::rollout_status(desired, ready, st.updated_replicas.unwrap_or(0)).0
+            )
+        }),
+        "DaemonSet" => typed::<DaemonSet>(t).map(|d| {
+            let s = d.status.unwrap_or_default();
+            let status = columns::rollout_status(
+                s.desired_number_scheduled,
+                s.number_ready,
+                s.updated_number_scheduled.unwrap_or(0),
+            );
+            format!("{} ({}/{})", status.0, s.number_ready, s.desired_number_scheduled)
+        }),
         _ => None,
     };
     match summary {
@@ -237,12 +255,10 @@ fn pod_findings(pod: &Pod, events: &[Event], now: i64, label: &str, consumed: &m
         && s.reason.as_deref() == Some("Evicted")
     {
         consume(&["Evicted"]);
-        out.push(finding(
-            Severity::Error,
-            format!("{label}evicted"),
-            s.message.clone().unwrap_or_default(),
-            this.clone(),
-        ));
+        out.push(
+            finding(Severity::Error, format!("{label}evicted"), s.message.clone().unwrap_or_default(), this.clone())
+                .in_group(Group::Scheduling),
+        );
     }
     if let Some(c) = status
         .and_then(|s| s.conditions.as_ref())
@@ -593,7 +609,7 @@ fn node(n: &Node, t: &DynamicObject) -> Vec<Finding> {
     let mut out = Vec::new();
     if let Some(c) = conditions.iter().find(|c| c.type_ == "Ready" && c.status != "True") {
         let detail = c.message.clone().unwrap_or_else(|| format!("Ready is {}", c.status));
-        out.push(finding(Severity::Error, "node not ready", detail, ev.clone()));
+        out.push(finding(Severity::Error, "node not ready", detail, ev.clone()).in_group(Group::Scheduling));
     }
     for c in conditions.iter().filter(|c| c.status == "True") {
         let title = match c.type_.as_str() {
@@ -608,7 +624,10 @@ fn node(n: &Node, t: &DynamicObject) -> Vec<Finding> {
         );
     }
     if n.spec.as_ref().and_then(|s| s.unschedulable) == Some(true) {
-        out.push(finding(Severity::Info, "cordoned", "New pods are not scheduled here until it is uncordoned.", ev));
+        out.push(
+            finding(Severity::Info, "cordoned", "New pods are not scheduled here until it is uncordoned.", ev)
+                .in_group(Group::Scheduling),
+        );
     }
     out
 }
@@ -668,7 +687,12 @@ fn warning_events(events: &[Event], now: i64, consumed: &Consumed) -> Vec<Findin
         .into_iter()
         .map(|r| {
             let (_, e) = groups[r];
-            let group = if r == "FailedScheduling" { Group::Scheduling } else { Group::Other };
+            let group = match r {
+                "FailedMount" | "FailedAttachVolume" => Group::Volumes,
+                "BackOff" | "Unhealthy" | "Failed" => Group::Containers,
+                "FailedScheduling" => Group::Scheduling,
+                _ => Group::Other,
+            };
             finding(
                 Severity::Warn,
                 format!("{r} ×{}", counts[r]),
@@ -681,7 +705,7 @@ fn warning_events(events: &[Event], now: i64, consumed: &Consumed) -> Vec<Findin
 }
 
 /// The object's Warning events of the last hour, newest first, as Info entries
-/// titled `HH:MM:SS  reason: message` (UTC, like the pod's last termination).
+/// titled `HH:MM:SS  reason` (the message is the detail) (UTC, like the pod's last termination).
 /// Unlike `warning_events` this includes events a specific finding already
 /// explains: here they are the evidence, not a finding of their own.
 /// Shows at most `MAX_EVIDENCE`, then one line saying how many more there are
@@ -725,17 +749,19 @@ fn recent_evidence(target: &DynamicObject, events: &[Event], now: i64) -> Vec<Fi
                 Evidence::Events { label, .. } if !own(e) => format!("{label}  "),
                 _ => String::new(),
             };
-            let title = format!(
-                "{}  {who}{}: {}",
-                time.unwrap_or_default(),
-                e.reason.as_deref().unwrap_or("Warning"),
-                e.message.as_deref().unwrap_or_default().trim()
-            );
-            finding(Severity::Info, title, "", ev).in_group(Group::Evidence)
+            let title = format!("{}  {who}{}", time.unwrap_or_default(), e.reason.as_deref().unwrap_or("Warning"));
+            finding(Severity::Info, title, e.message.as_deref().unwrap_or_default().trim(), ev)
+                .in_group(Group::Evidence)
         })
         .collect();
     if let (true, Some(all)) = (more > 0, all) {
-        out.push(finding(Severity::Info, format!("… {more} more (E for all)"), "", all).in_group(Group::Evidence));
+        // A pod's events are all there are; a workload's selector covers only its own.
+        let what = if target.types.as_ref().is_some_and(|t| t.kind == "Pod") {
+            "E for all"
+        } else {
+            "E: this object's events"
+        };
+        out.push(finding(Severity::Info, format!("… {more} more ({what})"), "", all).in_group(Group::Evidence));
     }
     out
 }

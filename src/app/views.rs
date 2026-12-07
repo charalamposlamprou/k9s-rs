@@ -528,7 +528,8 @@ impl PrettyJson {
     /// Characters drawn, with or without the line's own timestamp.
     pub fn width(&self, timestamps: bool) -> usize {
         let ts = if timestamps { self.ts.as_ref().map_or(0, |t| t.chars().count() + 1) } else { 0 };
-        let level = self.level.as_ref().map_or(0, |(l, _)| l.chars().count() + 1);
+        // Drawn padded to five characters so the messages line up.
+        let level = self.level.as_ref().map_or(0, |(l, _)| l.chars().count().max(5) + 1);
         ts + level + self.body.chars().count()
     }
 }

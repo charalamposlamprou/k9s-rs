@@ -472,7 +472,7 @@ fn replicas_health(ready: i32, desired: i32) -> Health {
 }
 
 /// The STATUS cell and row health of a workload that rolls out replicas.
-fn rollout_status(desired: i32, ready: i32, updated: i32) -> (&'static str, Health) {
+pub(crate) fn rollout_status(desired: i32, ready: i32, updated: i32) -> (&'static str, Health) {
     if desired == 0 {
         ("Scaled to 0", Health::Done)
     } else if updated < desired || ready < desired {
