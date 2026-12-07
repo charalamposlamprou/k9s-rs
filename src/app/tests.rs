@@ -1309,6 +1309,34 @@ fn capital_e_opens_the_events_of_a_finding_newest_first() {
 }
 
 #[test]
+fn colon_events_opens_sorted_by_last_seen_newest_first() {
+    let mut app = app();
+    type_str(&mut app, ":events\n");
+    let t = top_table(&app);
+    assert_eq!(t.kind.plural, "events");
+    let sort = t.model.sort();
+    let SortKey::Column(c) = sort.key else { panic!("sorted by a column") };
+    assert_eq!(t.model.columns.columns[c].name, "LAST SEEN");
+    assert!(!sort.desc, "ascending age is newest first");
+}
+
+#[test]
+fn n_on_an_events_table_keeps_a_valid_cursor() {
+    let mut app = app();
+    type_str(&mut app, ":events\n");
+    let t = top_table(&app);
+    let id = t.id;
+    let cells = |seen: &str| vec![seen.to_string(), "Normal".into(), "Pulled".into(), "pod/web".into(), "m".into()];
+    let rows =
+        ["1", "2", "3"].iter().map(|s| row_with(&format!("ev-{s}"), "shop", |r| r.cells = cells(s).into())).collect();
+    app.update(AppEvent::Rows { view: id, rows, relist: true, at: std::time::Instant::now() });
+    type_str(&mut app, "jN");
+    let t = top_table(&app);
+    assert_eq!(t.model.sort().key, SortKey::Name);
+    assert!(t.model.cursor() < t.model.len());
+}
+
+#[test]
 fn r_refreshes_and_keeps_the_old_findings_until_the_new_report() {
     let (mut app, view) = explaining(vec![finding(Severity::Error, "crash loop", crash_container(true))]);
     let effects = type_str(&mut app, "r");

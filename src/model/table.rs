@@ -351,8 +351,17 @@ impl TableModel {
                 // A context sorts by its alias, the name the picker shows.
                 SortKey::Name => sort_name(a).cmp(sort_name(b)),
                 SortKey::Column(i) => match cols.get(i).map(|c| c.kind) {
-                    // Ascending age: youngest, i.e. most recently created, first.
-                    Some(ColKind::Age) => b.time(i).cmp(&a.time(i)),
+                    Some(ColKind::Age) => {
+                        let creation = cols[i].is_creation();
+                        match (a.time(i, creation), b.time(i, creation)) {
+                            // Ascending age: youngest, i.e. most recently created, first.
+                            (Some(x), Some(y)) => y.cmp(&x),
+                            // A missing time (never scheduled) sorts last either way.
+                            (None, Some(_)) => return std::cmp::Ordering::Greater,
+                            (Some(_), None) => return std::cmp::Ordering::Less,
+                            (None, None) => std::cmp::Ordering::Equal,
+                        }
+                    }
                     Some(ColKind::Number) => number(&a.cells[i]).cmp(&number(&b.cells[i])),
                     _ => a.cells.get(i).cmp(&b.cells.get(i)),
                 },
@@ -420,6 +429,28 @@ mod tests {
 
     fn health_row(name: &str, health: crate::model::row::Health) -> RowRef {
         Arc::new(Row { health, ..Row::default() }.with(name))
+    }
+
+    #[test]
+    fn a_missing_last_schedule_sorts_last_both_ways() {
+        let kind = crate::model::registry::Registry::builtin().lookup("cj").unwrap().clone();
+        let mut m = TableModel::new(Arc::new(ColumnSet::for_kind(&kind)));
+        let cj = |name: &str, last: &str| {
+            let cells = vec!["* * * * *".into(), "false".into(), "0".into(), last.to_string(), String::new()];
+            Arc::new(Row {
+                key: name.into(),
+                name: name.into(),
+                cells: cells.into(),
+                created: Some(1),
+                ..Row::default()
+            })
+        };
+        m.set_rows(vec![cj("never", ""), cj("old", "100"), cj("new", "200")]);
+        let col = m.column("LAST SCHEDULE").unwrap();
+        m.sort_by(SortKey::Column(col));
+        assert_eq!(names(&m), vec!["new", "old", "never"]);
+        m.sort_by(SortKey::Column(col));
+        assert_eq!(names(&m), vec!["old", "new", "never"], "descending: still last");
     }
 
     #[test]

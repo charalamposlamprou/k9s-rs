@@ -43,6 +43,11 @@ pub struct Column {
 }
 
 impl Column {
+    /// The column that shows the object's age (empty cell: creation time).
+    pub fn is_creation(&self) -> bool {
+        self.kind == ColKind::Age && self.name == "AGE"
+    }
+
     pub fn new(name: &str, kind: ColKind) -> Self {
         Self { name: name.into(), kind, optional: false }
     }

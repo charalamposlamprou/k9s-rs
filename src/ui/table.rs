@@ -83,10 +83,12 @@ pub fn draw(
         Some(mark) => model.rows().iter().filter_map(|r| Some(r.name.width() + mark(r)?.width())).max().unwrap_or(0),
         None => 0,
     };
+    // An event's name is a generated id: OBJECT says what it is about.
+    let hide_name = view.mode == TableMode::Resource && view.kind.plural == "events";
     let (layout, cut, col_offset, hidden) = if picker {
         (picker_layout(model, body.width), Vec::new(), 0, (false, false))
     } else {
-        fit_columns(model, &view.mode, body.width, show_ns, view.col_offset, marked_name)
+        fit_columns(model, &view.mode, body.width, show_ns, view.col_offset, marked_name, hide_name)
     };
     view.col_offset = col_offset;
     view.hidden_cols = hidden;
@@ -232,7 +234,7 @@ pub fn draw(
         let name_style =
             if clock.is_some_and(|c| model.recent(&row.key, c)) { style.patch(theme::changed()) } else { style };
         let mut x = body.x;
-        for (i, (_, w, kind, _, cell, _)) in layout.iter().enumerate() {
+        for (i, (name, w, kind, _, cell, _)) in layout.iter().enumerate() {
             if *w == 0 {
                 continue;
             }
@@ -243,7 +245,11 @@ pub fn draw(
             let text: &str = match cell {
                 None if show_ns && i == 0 => &row.namespace,
                 None => &row.name,
-                Some(c) if *kind == ColKind::Age => row.time(*c).map_or("", |t| age::format(t, now, &mut age_buf)),
+                Some(c) if *kind == ColKind::Age => {
+                    let creation = *name == "AGE";
+                    row.time(*c, creation)
+                        .map_or(if creation { "" } else { "<none>" }, |t| age::format(t, now, &mut age_buf))
+                }
                 Some(c) => row.cells.get(*c).map_or("", String::as_str),
             };
             let start = if *kind == ColKind::Number { x + w.saturating_sub(text.chars().count() as u16) } else { x };
@@ -306,6 +312,7 @@ fn fit_columns<'a>(
     show_ns: bool,
     want_offset: usize,
     marked_name: usize,
+    hide_name: bool,
 ) -> (Vec<Col<'a>>, Vec<&'a str>, usize, (bool, bool)) {
     let cols = &model.columns.columns;
     let widths = model.widths();
@@ -316,7 +323,7 @@ fn fit_columns<'a>(
     // A port-forward's name is what it reaches.
     let name = if *mode == TableMode::Forwards { "TARGET" } else { "NAME" };
     // +2: room for the sort arrow; an empty table measures no wider than NAME.
-    let name_w = widths[1].max(marked_name).max(name.len() + 2);
+    let name_w = if hide_name { 0 } else { widths[1].max(marked_name).max(name.len() + 2) };
     layout.push((name, name_w as u16, ColKind::Text, SortKey::Name, None, false));
     for (i, c) in cols.iter().enumerate() {
         layout.push((c.name.as_str(), widths[i + 2] as u16, c.kind, SortKey::Column(i), Some(i), c.optional));
@@ -329,7 +336,8 @@ fn fit_columns<'a>(
     // column, at its full width, scrolls sideways from `col_offset`.
     let name_col = usize::from(show_ns);
     let squeeze = |layout: &mut Vec<Col>, fit: bool| -> u16 {
-        let mut overflow = layout.iter().map(|c| c.1 + GAP).sum::<u16>().saturating_sub(width + GAP);
+        let mut overflow =
+            layout.iter().filter(|c| c.1 > 0).map(|c| c.1 + GAP).sum::<u16>().saturating_sub(width + GAP);
         if fit {
             for i in (name_col + 1..layout.len()).rev() {
                 if overflow == 0 {
@@ -379,7 +387,7 @@ fn fit_columns<'a>(
         let pinned = |l: &[Col]| l[..=name_col].iter().map(|c| c.1 + GAP).sum::<u16>();
         let excess = pinned(&layout).saturating_sub(width);
         if excess > 0 {
-            layout[name_col].1 = layout[name_col].1.saturating_sub(excess).max(MIN_NAME);
+            layout[name_col].1 = layout[name_col].1.saturating_sub(excess).max(if hide_name { 0 } else { MIN_NAME });
         }
         let avail = width.saturating_sub(pinned(&layout));
         // A column wider than the space left is cut, so it can be reached.

@@ -2512,6 +2512,14 @@ impl App {
             columns: columns.clone(),
             count_pods,
         };
+        let mut model = TableModel::new(columns);
+        // Events open newest first, by LAST SEEN.
+        if mode == TableMode::Resource
+            && kind.plural == "events"
+            && let Some(c) = model.column("LAST SEEN")
+        {
+            model.sort_by(SortKey::Column(c));
+        }
         self.views.push(View::Table(TableView {
             id,
             kind,
@@ -2522,7 +2530,7 @@ impl App {
             field_selector: params.field_selector,
             parent,
             pod_counts: counts_pods.then_some(PodCounts::Loading),
-            model: TableModel::new(columns),
+            model,
             health: WatchHealth::Live,
             opened: self.clock,
             col_offset: 0,

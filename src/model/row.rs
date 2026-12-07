@@ -54,14 +54,30 @@ pub struct OwnerRef {
 }
 
 impl Row {
-    /// The time an Age column shows: the cell's Unix seconds, or the
-    /// creation time when the cell is empty.
-    pub fn time(&self, cell: usize) -> Option<i64> {
+    /// The time an Age column shows: the cell's Unix seconds. An empty cell
+    /// is the creation time in the creation column (AGE), and no time in
+    /// any other (a CronJob that never ran has no LAST SCHEDULE).
+    pub fn time(&self, cell: usize, creation: bool) -> Option<i64> {
         match self.cells.get(cell).map(String::as_str) {
-            None | Some("") => self.created,
+            None | Some("") => self.created.filter(|_| creation),
             Some(s) => s.parse().ok(),
         }
     }
 }
 
 pub type RowRef = Arc<Row>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_creation_column_falls_back_to_the_creation_time() {
+        let row = Row { cells: vec![String::new(), "100".into()].into(), created: Some(50), ..Row::default() };
+        assert_eq!(row.time(0, true), Some(50), "AGE: empty is the creation time");
+        assert_eq!(row.time(0, false), None, "any other time column: empty is no time");
+        assert_eq!(row.time(1, false), Some(100));
+        assert_eq!(row.time(1, true), Some(100));
+        assert_eq!(row.time(9, false), None);
+    }
+}

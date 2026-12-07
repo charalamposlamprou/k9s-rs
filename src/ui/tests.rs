@@ -3538,3 +3538,50 @@ fn previous_logs_picker_lists_the_restarted_containers_and_why_they_ended() {
     assert!(!screen.contains(" dex "), "{screen}");
     insta::assert_snapshot!(screen);
 }
+
+fn open_with_cells(app: &mut App, command: &str, rows: &[(&str, Vec<impl AsRef<str>>)]) {
+    keys(app, command);
+    let id = match app.top() {
+        Some(View::Table(t)) => t.id,
+        _ => panic!(),
+    };
+    let rows = rows
+        .iter()
+        .map(|(name, cells)| {
+            let cells: Vec<String> = cells.iter().map(|c| c.as_ref().to_string()).collect();
+            Arc::new(Row {
+                key: format!("shop/{name}"),
+                namespace: "shop".into(),
+                name: name.to_string(),
+                cells: cells.into(),
+                created: Some(T0),
+                ..Row::default()
+            })
+        })
+        .collect();
+    app.update(AppEvent::Rows { view: id, rows, relist: true, at: std::time::Instant::now() });
+}
+
+#[test]
+fn a_cronjob_that_never_ran_shows_none_for_last_schedule_not_its_age() {
+    let mut app = app("shop", false);
+    open_with_cells(&mut app, ":cj\n", &[("nightly", vec!["0 0 * * *", "false", "0", "", ""])]);
+    let out = render(&mut app);
+    let row = out.lines().find(|l| l.contains("nightly")).unwrap();
+    assert!(row.contains("<none>") && row.contains("25h"), "{row}");
+    assert_eq!(row.matches("25h").count(), 1, "AGE alone shows the creation age: {row}");
+}
+
+#[test]
+fn the_events_table_has_no_name_column() {
+    let mut app = app("shop", false);
+    let cells =
+        |seen: &str| vec![seen.to_string(), "Warning".into(), "BackOff".into(), "pod/web-1".into(), "Back-off".into()];
+    let (a, b) = (cells(&(T0 + 25 * 3600 - 60).to_string()), cells(&(T0 + 25 * 3600 - 3600).to_string()));
+    open_with_cells(&mut app, ":events\n", &[("web-1.17f3a9", a), ("web-1.17f3b0", b)]);
+    insta::assert_snapshot!(render(&mut app));
+    // The id stays out of sight even where it is sorted by.
+    keys(&mut app, "N");
+    let out = render(&mut app);
+    assert!(!out.contains("web-1.17f3a9"), "{out}");
+}
