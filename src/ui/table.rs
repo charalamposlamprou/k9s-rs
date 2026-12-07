@@ -29,7 +29,8 @@ const NAME_FLOOR: u16 = 32;
 /// …and, as a last resort, down to this.
 const MIN_NAME: u16 = 20;
 /// In the picker, the column before CONTEXT that marks the current
-/// context: ` ● `.
+/// context (and, in the namespaces table, before NAME that marks the
+/// scoped namespace): ` ● `.
 const LEAD: u16 = 3;
 /// In the picker, FULL NAME shrinks down to this before it goes.
 const FULL_NAME_MIN: u16 = 12;
@@ -53,6 +54,7 @@ pub fn draw(
     now: i64,
     clock: Option<Instant>,
     forwards: &[ForwardInfo],
+    scoped: Option<&str>,
 ) -> usize {
     // Rows below the border and the header line.
     let height = area.height.saturating_sub(3) as usize;
@@ -72,7 +74,10 @@ pub fn draw(
     // One column for the mark, only while something is marked.
     let gutter = u16::from(marked > 0);
     let picker = view.mode == TableMode::Contexts;
-    let lead = if picker { LEAD } else { 0 };
+    // The namespaces table marks the namespace the app is scoped to, in
+    // the same lead; `scoped` is app state, so it is matched as drawn.
+    let namespaces = view.mode == TableMode::Resource && view.kind.is("", "namespaces");
+    let lead = if picker || namespaces { LEAD } else { 0 };
     let body = Rect { x: inner.x + gutter + lead, width: inner.width.saturating_sub(gutter + lead), ..inner };
 
     let show_ns = view.shows_namespace();
@@ -233,8 +238,8 @@ pub fn draw(
             let mark = if selected { dim(theme::cursor_tint(theme::marker())) } else { theme::marker() };
             buf.set_string(inner.x, y, "●", mark);
         }
-        // The picker's current context: marked in the lead, and bold.
-        if picker && row.current {
+        // The current context (picker) or namespace: marked in the lead, and bold.
+        if (picker && row.current) || (namespaces && scoped == Some(row.name.as_str())) {
             if inner.width > gutter + 1 {
                 let mark = if selected { dim(theme::cursor_tint(theme::marker())) } else { theme::marker() };
                 buf.set_string(body.x - LEAD + 1, y, "●", mark);

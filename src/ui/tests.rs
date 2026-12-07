@@ -3442,7 +3442,8 @@ fn columns_give_way_by_their_rank_across_groups() {
     }
     for cmd in [":cj\n", ":deploy\n", ":no\n", ":ds\n", ":rs\n", ":sts\n"] {
         keys(&mut app, cmd);
-        assert!(grid(&render_at(&mut app, 200, 24)).contains("<^k> kill"), "{cmd}");
+        // Kill is for pods alone.
+        assert!(!grid(&render_at(&mut app, 200, 24)).contains("<^k> kill"), "{cmd}");
         for w in 60..=160u16 {
             let g = grid(&render_at(&mut app, w, 24));
             // A deployment's extras beyond its first column.
@@ -3693,4 +3694,63 @@ fn the_containers_table_shows_a_recent_restart_too() {
     app.update(AppEvent::Rows { view: id, rows: vec![Arc::new(row)], relist: true, at: std::time::Instant::now() });
     let (screen, fg) = fg_of(&mut app, "2 (30s ago)");
     assert_eq!(fg, Some(theme::Palette::dark().warn), "{screen}");
+}
+
+// ---- M22: keys offered only where they work --------------------------------
+
+/// The key grid of `command`'s table with one row `x`, at 160 columns.
+fn grid_of(command: &str) -> String {
+    let mut app = app("shop", false);
+    open_with_cells(&mut app, command, &[("x", vec!["a"; 6])]);
+    grid(&render_at(&mut app, 160, 24))
+}
+
+#[test]
+fn events_namespaces_and_nodes_offer_no_kill_or_owner() {
+    let events = grid_of(":events\n");
+    for gone in ["kill", "owner", "events", "explain"] {
+        assert!(!events.contains(gone), "events: {gone}: {events}");
+    }
+    for cmd in [":ns\n", ":no\n"] {
+        let g = grid_of(cmd);
+        assert!(!g.contains("kill") && !g.contains("owner"), "{cmd:?}: {g}");
+    }
+    insta::assert_snapshot!("events_grid", events);
+}
+
+#[test]
+fn deployments_keep_owner_and_lose_kill_pods_keep_both() {
+    let d = grid_of(":deploy\n");
+    assert!(d.contains("owner") && !d.contains("kill"), "{d}");
+    let p = grid_of(":po\n");
+    assert!(p.contains("owner") && p.contains("kill"), "{p}");
+}
+
+#[test]
+fn help_lists_kill_and_owner_only_where_the_grid_does() {
+    let mut app = app("shop", false);
+    open_with_cells(&mut app, ":deploy\n", &[("x", vec!["a"; 6])]);
+    let flat = format!("{:?}", help::flat(&app));
+    assert!(flat.contains("jump to the controller") && !flat.contains("^k"), "{flat}");
+    open_with_cells(&mut app, ":ns\n", &[("x", vec!["a"; 6])]);
+    let flat = format!("{:?}", help::flat(&app));
+    assert!(!flat.contains("jump to the controller") && !flat.contains("^k"), "{flat}");
+}
+
+#[test]
+fn the_scoped_namespace_is_marked_in_the_namespaces_table() {
+    let mark_rows = |app: &mut App| {
+        open_with_cells(app, ":ns\n", &[("shop", vec!["Active", "1d"]), ("kube-system", vec!["Active", "1d"])]);
+        render(app)
+    };
+    let mut app = app("shop", false);
+    let out = mark_rows(&mut app);
+    let line = |s: &str, name: &str| s.lines().find(|l| l.contains(name)).unwrap().to_owned();
+    assert!(line(&out, "shop").contains('●'), "{out}");
+    assert!(!line(&out, "kube-system").contains('●'), "{out}");
+    // All namespaces: none is current.
+    let mut all = App::new(FakeCluster::info(), String::new(), false);
+    all.start();
+    let out = mark_rows(&mut all);
+    assert!(out.lines().filter(|l| l.contains("Active")).all(|l| !l.contains('●')), "{out}");
 }

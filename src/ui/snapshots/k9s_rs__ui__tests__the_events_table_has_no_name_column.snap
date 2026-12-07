@@ -10,5 +10,5 @@ expression: render(&mut app)
 "│                                                                                                  │"
 "╰──────────────────────────────────────────────────────────────────────────────────────────────────╯"
 " events(shop)                                       <0> all  <1> shop  <2> default  <3> kube-system "
-" <enter> open  </> filter  │ <E> events   <y> yaml │ <e> edit    │ <?> all keys                     "
-" <:> command   <^z> faults │ <X> explain  <d> desc │ <^d> delete │ <q> quit                v10.10.10"
+" <enter> open  </> filter  │ <y> yaml  <F> fullscreen │ <e> edit    │ <?> all keys                  "
+" <:> command   <^z> faults │ <d> desc  <c> copy       │ <^d> delete │ <q> quit             v10.10.10"

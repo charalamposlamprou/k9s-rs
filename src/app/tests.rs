@@ -4543,3 +4543,21 @@ fn previous_logs_open_a_native_sidecar_that_restarted() {
     assert!(app.overlay.is_none());
     assert_eq!(logs_target(&effects), ("web-1".into(), Some("istio-proxy".into()), true));
 }
+
+#[test]
+fn keys_the_grid_does_not_offer_do_nothing_but_flash() {
+    let cases = [
+        (":deploy shop\n", ctrl('k'), "kill works on pods"),
+        (":ns\n", key(KeyCode::Char('J')), "this kind has no owner to jump to"),
+        (":no\n", key(KeyCode::Char('J')), "this kind has no owner to jump to"),
+        (":events\n", key(KeyCode::Char('J')), "this kind has no owner to jump to"),
+    ];
+    for (command, k, flash) in cases {
+        let mut app = app();
+        type_str(&mut app, command);
+        set_rows(&mut app, vec![row_with("x", "shop", |_| {})]);
+        assert!(app.update(k).is_empty(), "{command:?}");
+        assert!(app.overlay.is_none(), "{command:?}: {:?}", app.overlay);
+        assert_eq!(app.flash.as_ref().unwrap().text, flash, "{command:?}");
+    }
+}

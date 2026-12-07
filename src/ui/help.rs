@@ -25,6 +25,13 @@ pub struct KindKeys {
     pub restart: bool,
     /// An events table is a document: `F` is fullscreen there.
     pub events: bool,
+    /// `^k` kills a pod: the one kind a grace period of 0 is for.
+    pub kill: bool,
+    /// `J` jumps to the controller that owns the object; namespaces, nodes
+    /// and events have none.
+    pub owner: bool,
+    /// `E` events and `X` explain are about an object; an event is neither.
+    pub explain: bool,
 }
 
 impl KindKeys {
@@ -38,6 +45,9 @@ impl KindKeys {
             rollback: k.is("apps", "deployments"),
             restart: k.group == "apps" && k.plural != "replicasets",
             events: k.plural == "events",
+            kill: k.is("", "pods"),
+            owner: !(k.is("", "namespaces") || k.is("", "nodes") || k.plural == "events"),
+            explain: k.plural != "events",
         }
     }
 }
@@ -96,6 +106,11 @@ fn view_section(app: &App) -> Section {
                     ("c", "copy the selected name to the clipboard"),
                     ("space", "mark the row and move down; ^space marks a range, ^\\ clears the marks"),
                 ]);
+                keys.retain(|(key, _)| match *key {
+                    "X" | "E" => k.explain,
+                    "J" => k.owner,
+                    _ => true,
+                });
                 if k.pods {
                     keys.push(("l p", "logs, previous logs"));
                 }
@@ -109,8 +124,10 @@ fn view_section(app: &App) -> Section {
                     keys.extend([
                         ("e", "edit in $KUBE_EDITOR / $EDITOR"),
                         ("^d", "delete the marked rows, or the selected one (asks first)"),
-                        ("^k", "kill: delete with grace period 0 (asks first)"),
                     ]);
+                    if k.kill {
+                        keys.push(("^k", "kill: delete with grace period 0 (asks first)"));
+                    }
                     if k.pods {
                         keys.push(("s", "shell in a pod or container"));
                     } else if k.scale {

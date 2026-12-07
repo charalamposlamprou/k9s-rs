@@ -1305,6 +1305,21 @@ impl App {
                 _ => {}
             }
         }
+        // A key the grid doesn't offer for this kind does nothing but say so.
+        if let Some(t) = self.top_table().filter(|t| t.mode == TableMode::Resource) {
+            let kk = crate::ui::help::KindKeys::of(&t.kind);
+            let why = match action {
+                Action::Kill if !kk.kill => Some("kill works on pods"),
+                Action::JumpToOwner if !kk.owner => Some("this kind has no owner to jump to"),
+                Action::Events if !kk.explain => Some("events have no events"),
+                Action::Explain if !kk.explain => Some("an event has nothing to explain"),
+                _ => None,
+            };
+            if let Some(why) = why {
+                self.flash_info(why);
+                return Vec::new();
+            }
+        }
         let page = self.page.max(1) as isize;
         let resource_table = self.top_table().is_none_or(|t| t.mode == TableMode::Resource);
         let refused = self.top_table().is_some_and(|t| matches!(t.health, WatchHealth::Forbidden { .. }));
