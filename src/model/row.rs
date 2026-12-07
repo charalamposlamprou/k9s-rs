@@ -65,6 +65,18 @@ impl Row {
     }
 }
 
+impl Row {
+    /// When the newest of the restarted containers' last terminations
+    /// finished, Unix seconds: a restart's time, for a pod or a container row.
+    pub fn last_restart(&self) -> Option<i64> {
+        self.container_info
+            .iter()
+            .filter(|c| c.restarts > 0)
+            .filter_map(|c| Some(c.last.as_ref()?.finished_at?.as_second()))
+            .max()
+    }
+}
+
 pub type RowRef = Arc<Row>;
 
 #[cfg(test)]
@@ -79,5 +91,24 @@ mod tests {
         assert_eq!(row.time(1, false), Some(100));
         assert_eq!(row.time(1, true), Some(100));
         assert_eq!(row.time(9, false), None);
+    }
+
+    #[test]
+    fn the_last_restart_is_the_newest_end_among_restarted_containers() {
+        use crate::model::container_choice::{ContainerInfo, ContainerKind};
+        use crate::model::pod_status::LastTermination;
+        let at = |s: i64| LastTermination {
+            exit_code: 1,
+            signal: None,
+            reason: None,
+            finished_at: Some(k8s_openapi::jiff::Timestamp::from_second(s).unwrap()),
+        };
+        let c = |restarts, last| ContainerInfo { name: "c".into(), kind: ContainerKind::Regular, restarts, last };
+        let row = Row {
+            container_info: vec![c(1, Some(at(100))), c(2, Some(at(300))), c(0, Some(at(900)))].into(),
+            ..Row::default()
+        };
+        assert_eq!(row.last_restart(), Some(300), "a container with no restarts does not count");
+        assert_eq!(Row::default().last_restart(), None);
     }
 }

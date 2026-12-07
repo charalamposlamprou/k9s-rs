@@ -33,6 +33,8 @@ const WATCHED: [&str; 3] = ["STATUS", "READY", "RESTARTS"];
 
 /// Widest a column grows before its cells are cut.
 const MAX_WIDTH: usize = 60;
+/// What ` (` + an age such as `9m59s` + ` ago)` adds to a RESTARTS cell.
+pub const RESTART_AGE: usize = 14;
 
 pub struct TableModel {
     pub columns: Arc<ColumnSet>,
@@ -322,12 +324,21 @@ impl TableModel {
         let cols = &self.columns.columns;
         let mut w = vec!["NAMESPACE".len(), "NAME".len()];
         w.extend(cols.iter().map(|c| c.name.len().max(if c.kind == ColKind::Age { 5 } else { 0 })));
+        let restarts = cols.iter().position(|c| c.name == "RESTARTS").map(|i| i + 2);
         for r in &self.rows {
             w[0] = w[0].max(r.namespace.chars().count());
             w[1] = w[1].max(r.name.chars().count());
             for (i, c) in r.cells.iter().enumerate() {
                 if let Some(slot) = w.get_mut(i + 2) {
                     *slot = (*slot).max(c.chars().count());
+                }
+            }
+            // A restart's age is drawn after the count: room for it, fixed so
+            // the column doesn't shift as time passes.
+            if let (Some(i), Some(_)) = (restarts, r.last_restart()) {
+                let n = r.cells.get(i - 2).map_or(0, |c| c.chars().count());
+                if n > 0 {
+                    w[i] = w[i].max(n + RESTART_AGE);
                 }
             }
         }

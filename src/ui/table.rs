@@ -17,9 +17,11 @@ use crate::feed::WatchHealth;
 use crate::model::age::{self, AgeBuf};
 use crate::model::columns::ColKind;
 use crate::model::ports::{ForwardInfo, ForwardState};
-use crate::model::row::Row;
+use crate::model::row::{Health, Row};
 use crate::model::table::{SortKey, TableModel};
 
+/// A restart this recent colours its row Warn, though the pod runs again.
+const RECENT_RESTART: i64 = 10 * 60;
 /// Space between columns.
 const GAP: u16 = 2;
 /// NAME shrinks with the other columns down to this…
@@ -94,6 +96,7 @@ pub fn draw(
     view.hidden_cols = hidden;
 
     let mut age_buf = AgeBuf::default();
+    let mut restart_buf = String::new();
     let mut title = vec![
         Span::styled(format!(" {}", view.base_title()), theme::title()),
         Span::styled(format!("[{count}]"), theme::count()),
@@ -205,7 +208,14 @@ pub fn draw(
         let y = body.y + 1 + line as u16;
         let selected = pos == cursor;
         // The cursor row keeps its health colour, on a tint.
-        let mut style = if selected { theme::cursor(row.health) } else { theme::health(row.health) };
+        // A restart in the last RECENT_RESTART warns, though the row is
+        // healthy: drawn only, so `row.health` (and the faults filter) stay.
+        let restarted = row.last_restart();
+        let health = match restarted {
+            Some(t) if row.health == Health::Ok && now - t < RECENT_RESTART => Health::Warn,
+            _ => row.health,
+        };
+        let mut style = if selected { theme::cursor(health) } else { theme::health(health) };
         if reconnecting {
             // Dimmed, but a selection keeps its colors.
             style =
@@ -249,6 +259,20 @@ pub fn draw(
                     let creation = *name == "AGE";
                     row.time(*c, creation)
                         .map_or(if creation { "" } else { "<none>" }, |t| age::format(t, now, &mut age_buf))
+                }
+                Some(c) if *name == "RESTARTS" => {
+                    let count = row.cells.get(*c).map_or("", String::as_str);
+                    match restarted.filter(|_| !count.is_empty()) {
+                        Some(t) => {
+                            restart_buf.clear();
+                            restart_buf.push_str(count);
+                            restart_buf.push_str(" (");
+                            restart_buf.push_str(age::format(t, now, &mut age_buf));
+                            restart_buf.push_str(" ago)");
+                            &restart_buf
+                        }
+                        None => count,
+                    }
                 }
                 Some(c) => row.cells.get(*c).map_or("", String::as_str),
             };

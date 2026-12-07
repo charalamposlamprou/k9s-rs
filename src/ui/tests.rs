@@ -3585,3 +3585,112 @@ fn the_events_table_has_no_name_column() {
     let out = render(&mut app);
     assert!(!out.contains("web-1.17f3a9"), "{out}");
 }
+
+/// A pod `web-1` (Running) with `restarts`, the last ended `ago` seconds
+/// before `app.now`; `ended` None for no end time.
+fn restarted_pod(app: &mut App, restarts: i32, ended: Option<i64>) {
+    use crate::model::container_choice::{ContainerInfo, ContainerKind};
+    use crate::model::pod_status::LastTermination;
+    keys(app, ":po\n");
+    let last = ended.map(|at| LastTermination {
+        exit_code: 1,
+        signal: None,
+        reason: None,
+        finished_at: Some(k8s_openapi::jiff::Timestamp::from_second(at).unwrap()),
+    });
+    let info = ContainerInfo { name: "app".into(), kind: ContainerKind::Regular, restarts, last };
+    let cells: Vec<String> =
+        vec!["1/1".into(), "Running".into(), restarts.to_string(), "10.0.0.1".into(), "node-a".into(), String::new()];
+    let row = Row {
+        key: "shop/web-1".into(),
+        namespace: "shop".into(),
+        name: "web-1".into(),
+        cells: cells.into(),
+        created: Some(T0),
+        containers: vec!["app".into()].into(),
+        container_info: vec![info].into(),
+        ..Row::default()
+    };
+    let id = top_id(app);
+    app.update(AppEvent::Rows { view: id, rows: vec![Arc::new(row)], relist: true, at: std::time::Instant::now() });
+}
+
+/// The fg of the first cell of `row`'s line that starts `text`.
+fn fg_of(app: &mut App, text: &str) -> (String, Option<Color>) {
+    let buf = buffer_with(theme::Palette::dark(), app);
+    let (x, y) = find(&buf, text);
+    (render_at(app, 100, 10), buf[(x, y)].fg.into())
+}
+
+#[test]
+fn a_recent_restart_shows_in_restarts_and_warns_until_it_is_old() {
+    let dark = theme::Palette::dark();
+    let mut app = app("shop", false);
+    let now = app.now;
+    restarted_pod(&mut app, 7, Some(now - 4));
+    let (screen, fg) = fg_of(&mut app, "7 (4s ago)");
+    assert!(screen.contains("Running") && screen.contains("7 (4s ago)"), "{screen}");
+    assert_eq!(fg, Some(dark.warn), "{screen}");
+    let (_, status_fg) = fg_of(&mut app, "Running");
+    assert_eq!(status_fg, Some(dark.warn), "the whole row warns");
+
+    app.now = now - 4 + 11 * 60;
+    let (screen, fg) = fg_of(&mut app, "7 (11m ago)");
+    assert_ne!(fg, Some(dark.warn), "{screen}");
+    // Only drawn: the stored health is untouched.
+    let Some(View::Table(t)) = app.top() else { panic!() };
+    assert_eq!(t.model.row(0).unwrap().health, Health::Ok);
+}
+
+#[test]
+fn restarts_without_a_time_or_without_restarts_draw_the_bare_count() {
+    let mut app = app("shop", false);
+    restarted_pod(&mut app, 0, None);
+    let screen = render(&mut app);
+    assert!(!screen.contains("ago"), "{screen}");
+    restarted_pod(&mut app, 3, None);
+    let screen = render(&mut app);
+    assert!(!screen.contains("ago"), "{screen}");
+    let row = screen.lines().find(|l| l.contains("web-1")).unwrap();
+    assert!(row.contains("Running") && row.contains(" 3 "), "{row}");
+}
+
+#[test]
+fn the_containers_table_shows_a_recent_restart_too() {
+    use crate::model::container_choice::{ContainerInfo, ContainerKind};
+    use crate::model::pod_status::LastTermination;
+    let mut app = app_rw();
+    app.now = T0 + 25 * 3600;
+    let pod = Row {
+        key: "shop/web-1".into(),
+        namespace: "shop".into(),
+        name: "web-1".into(),
+        containers: vec!["app".into()].into(),
+        ..Row::default()
+    };
+    let id = top_id(&app);
+    app.update(AppEvent::Rows { view: id, rows: vec![Arc::new(pod)], relist: true, at: std::time::Instant::now() });
+    press(&mut app, KeyCode::Enter);
+    let last = LastTermination {
+        exit_code: 1,
+        signal: None,
+        reason: None,
+        finished_at: Some(k8s_openapi::jiff::Timestamp::from_second(app.now - 30).unwrap()),
+    };
+    let info = ContainerInfo { name: "app".into(), kind: ContainerKind::Regular, restarts: 2, last: Some(last) };
+    let cells: Vec<String> =
+        vec!["main".into(), "img".into(), "true".into(), "Running".into(), "2".into(), String::new()];
+    let row = Row {
+        key: "shop/web-1/app".into(),
+        namespace: "shop".into(),
+        name: "app".into(),
+        cells: cells.into(),
+        created: Some(T0),
+        container_info: vec![info].into(),
+        ..Row::default()
+    };
+    let id = top_id(&app);
+    app.update(AppEvent::Rows { view: id, rows: vec![Arc::new(row)], relist: true, at: std::time::Instant::now() });
+    let (screen, fg) = fg_of(&mut app, "2 (30s ago)");
+    assert_eq!(fg, Some(theme::Palette::dark().warn), "{screen}");
+}
