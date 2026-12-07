@@ -3913,3 +3913,83 @@ fn events_of_another_group_keep_their_name_and_their_keys() {
     let g = grid(&screen);
     assert!(g.contains("owner") && g.contains("explain"), "{g}");
 }
+
+// ---- M23: describe in colour ----------------------------------------------
+
+const CRASHY: &str = "\
+Name:            crashy
+Status:          CrashLoopBackOff
+Containers:
+  app:
+    State:       Waiting (CrashLoopBackOff)
+    Last state:  Terminated (Error, exit code 137)
+    Ready:       False
+    Pulling:     ImagePullBackOff ErrImagePull OOMKilled Error
+    Clean:       Terminated (Completed, exit code 0)
+Conditions:
+  Ready                        True
+  Running                      ok
+Events:
+  TYPE     REASON
+  Warning  BackOff   Back-off restarting
+";
+
+fn describe_app() -> App {
+    let mut app = app("shop", false);
+    pods(&mut app, &[("shop", "crashy", 45)]);
+    let effects = press(&mut app, KeyCode::Char('d'));
+    let crate::app::Effect::Fetch { view, .. } = effects[0] else { panic!() };
+    app.update(AppEvent::Text { view, text: Ok(CRASHY.into()) });
+    app
+}
+
+/// The fg of the cell where `text` starts, in a 100x30 frame.
+fn describe_fg(app: &mut App, text: &str) -> Option<Color> {
+    let buf = buffer_at(app, theme::Palette::dark(), 100, 30);
+    let (x, y) = find(&buf, text);
+    buf[(x, y)].fg.into()
+}
+
+#[test]
+fn describe_colours_fields_states_and_warnings_without_changing_text() {
+    let dark = theme::Palette::dark();
+    let mut app = describe_app();
+    let screen = render_at(&mut app, 100, 30);
+    for line in CRASHY.lines() {
+        assert!(screen.contains(line.trim_end()), "{line:?} changed in\n{screen}");
+    }
+    for key in ["Name:", "Status:", "State:", "Last state:"] {
+        assert_eq!(describe_fg(&mut app, key), Some(dark.accent), "{key}");
+    }
+    for bad in
+        ["CrashLoopBackOff)", "Error,", "exit code 137", "False", "ImagePullBackOff", "ErrImagePull", "OOMKilled"]
+    {
+        assert_eq!(describe_fg(&mut app, bad), Some(dark.error), "{bad}");
+    }
+    assert_ne!(describe_fg(&mut app, "exit code 0"), Some(dark.error), "a zero exit code is not an error");
+    for good in ["True", "Running  ", "Ready  "] {
+        assert_eq!(describe_fg(&mut app, good), Some(dark.ok), "{good}");
+    }
+    assert_eq!(describe_fg(&mut app, "Warning"), Some(dark.warn));
+    assert_eq!(describe_fg(&mut app, "Back-off"), Some(dark.warn));
+}
+
+#[test]
+fn a_search_match_in_a_coloured_describe_value_keeps_the_match_style() {
+    let dark = theme::Palette::dark();
+    let mut app = describe_app();
+    keys(&mut app, "/OOMKilled\n");
+    let buf = buffer_at(&mut app, dark, 100, 30);
+    // Not the title, which echoes the search.
+    let (x, y) = find(&buf, "ErrImagePull OOMKilled");
+    let x = x + 13;
+    assert_eq!(buf[(x, y)].bg, dark.accent, "the current match, not the error colour");
+    assert_eq!(buf[(x, y)].fg, dark.on_accent);
+    // A match across a key and its value, too.
+    press(&mut app, KeyCode::Esc);
+    keys(&mut app, "/Last state:  Term\n");
+    let buf = buffer_at(&mut app, dark, 100, 30);
+    let (x, y) = find(&buf, "    Last state:");
+    let x = x + 4;
+    assert_eq!((buf[(x, y)].bg, buf[(x + 12, y)].bg), (dark.accent, dark.accent));
+}
