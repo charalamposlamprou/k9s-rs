@@ -128,6 +128,10 @@ fn describe_parts(text: &str) -> Vec<(&str, Style)> {
     // text (an event's message) stays plain.
     let status_col =
         if keyed { None } else { body.find("  ").map(|g| indent + g + body[g..].len() - body[g..].trim_start().len()) };
+    // In a node's Conditions, `True` is the trouble for these types.
+    let inverted =
+        !keyed && body.split_whitespace().next().is_some_and(|t| t.ends_with("Pressure") || t == "NetworkUnavailable");
+    let lower_ok = keyed && &text[indent..start] == "Ready";
     let mut depth = 0usize;
     let mut at = start;
     let mut i = 0;
@@ -140,10 +144,14 @@ fn describe_parts(text: &str) -> Vec<(&str, Style)> {
         depth = depth.saturating_sub(text[words[i].0..words[i].1].matches(')').count());
         let style = match word {
             _ if !in_value => None,
-            "CrashLoopBackOff" | "Error" | "OOMKilled" | "ImagePullBackOff" | "ErrImagePull" | "False" => {
-                Some(theme::error())
-            }
-            "Running" | "True" => Some(theme::ok()),
+            _ if trouble(word) => Some(theme::error()),
+            "Running" => Some(theme::ok()),
+            "True" => Some(if inverted { theme::error() } else { theme::ok() }),
+            "False" => Some(if inverted { theme::ok() } else { theme::error() }),
+            // A container's `Ready: false`; other lowercase booleans (a node's
+            // `Unschedulable: false`) are not a health signal.
+            "true" if lower_ok => Some(theme::ok()),
+            "false" if lower_ok => Some(theme::error()),
             "exit" if i + 2 < words.len() && &text[words[i + 1].0..words[i + 1].1] == "code" => {
                 let (na, nb) = core(words[i + 2]);
                 let n = &text[na..nb];
@@ -167,6 +175,24 @@ fn describe_parts(text: &str) -> Vec<(&str, Style)> {
     }
     out.push((&text[at..], plain));
     out
+}
+
+/// A word that is a failing state: a pod phase or a container reason, with
+/// an init container's `Init:` prefix.
+fn trouble(word: &str) -> bool {
+    matches!(
+        word.strip_prefix("Init:").unwrap_or(word),
+        "CrashLoopBackOff"
+            | "Error"
+            | "OOMKilled"
+            | "ImagePullBackOff"
+            | "ErrImagePull"
+            | "Failed"
+            | "Evicted"
+            | "CreateContainerConfigError"
+            | "InvalidImageName"
+            | "ContainerCannotRun"
+    )
 }
 
 /// `parts` (which join to `text`) with the search matches over the whole

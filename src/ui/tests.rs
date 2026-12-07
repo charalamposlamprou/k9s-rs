@@ -3925,17 +3925,28 @@ Containers:
   app:
     State:       Waiting (CrashLoopBackOff)
     Last state:  Terminated (Error, exit code 137)
-    Ready:       False
+    Ready:       false
+    Restarts:    7
     Pull:        ImagePullBackOff
     Pull again:  ErrImagePull
     Killed:      OOMKilled
     Failed:      Error
     Up:          Running, started 60m ago
     Clean:       Terminated (Completed, exit code 0)
+    Phase:       Failed
+    Reason:      Evicted
+    Config:      CreateContainerConfigError
+    Image:       InvalidImageName
+    Run:         ContainerCannotRun
+    Init:        Init:CrashLoopBackOff
+    Init fail:   Init:Error
 Conditions:
   Ready                        True
   Running                      ok
   Ready                        False
+  MemoryPressure       False    KubeletHasSufficientMemory
+  DiskPressure         True     KubeletHasDiskPressure
+  NetworkUnavailable   False    RouteCreated
   kubectl.kubernetes.io/restartedAt: 2026
 Events:
   TYPE     REASON
@@ -3954,14 +3965,14 @@ fn describe_app() -> App {
 
 /// The fg of the cell where `text` starts, in a 100x30 frame.
 fn describe_fg(app: &mut App, text: &str) -> Option<Color> {
-    let buf = buffer_at(app, theme::Palette::dark(), 100, 30);
+    let buf = buffer_at(app, theme::Palette::dark(), 100, 60);
     let (x, y) = find(&buf, text);
     buf[(x, y)].fg.into()
 }
 
 /// The fg `at` columns into where `text` starts.
 fn describe_fg_at(app: &mut App, text: &str, at: u16) -> Option<Color> {
-    let buf = buffer_at(app, theme::Palette::dark(), 100, 30);
+    let buf = buffer_at(app, theme::Palette::dark(), 100, 60);
     let (x, y) = find(&buf, text);
     buf[(x + at, y)].fg.into()
 }
@@ -3970,8 +3981,8 @@ fn describe_fg_at(app: &mut App, text: &str, at: u16) -> Option<Color> {
 fn describe_colours_the_light_skin_too() {
     let light = theme::Palette::light();
     let mut app = describe_app();
-    let buf = buffer_at(&mut app, light, 100, 30);
-    let (x, y) = find(&buf, "Ready:       False");
+    let buf = buffer_at(&mut app, light, 100, 60);
+    let (x, y) = find(&buf, "Ready:       false");
     assert_eq!(buf[(x + 13, y)].fg, light.error);
     let (x, y) = find(&buf, "Ready                        True");
     assert_eq!(buf[(x + 29, y)].fg, light.ok);
@@ -3981,16 +3992,23 @@ fn describe_colours_the_light_skin_too() {
 fn describe_colours_fields_states_and_warnings_without_changing_text() {
     let dark = theme::Palette::dark();
     let mut app = describe_app();
-    let screen = render_at(&mut app, 100, 30);
+    let screen = render_at(&mut app, 100, 60);
     for line in CRASHY.lines() {
         assert!(screen.contains(line.trim_end()), "{line:?} changed in\n{screen}");
     }
     for key in ["Name:", "Status:", "State:", "Last state:", "kubectl.kubernetes.io/restartedAt:"] {
         assert_eq!(describe_fg(&mut app, key), Some(dark.accent), "{key}");
     }
-    for bad in
-        ["CrashLoopBackOff)", "Error,", "exit code 137", "False", "ImagePullBackOff", "ErrImagePull", "OOMKilled"]
-    {
+    for bad in [
+        "CrashLoopBackOff)",
+        "Error,",
+        "exit code 137",
+        "False",
+        "false",
+        "ImagePullBackOff",
+        "ErrImagePull",
+        "OOMKilled",
+    ] {
         assert_eq!(describe_fg(&mut app, bad), Some(dark.error), "{bad}");
     }
     assert_ne!(describe_fg(&mut app, "exit code 0"), Some(dark.error), "a zero exit code is not an error");
@@ -4008,6 +4026,56 @@ fn describe_colours_fields_states_and_warnings_without_changing_text() {
     }
     assert_eq!(describe_fg(&mut app, "Warning"), Some(dark.warn));
     assert_eq!(describe_fg(&mut app, "Back-off"), Some(dark.warn));
+}
+
+#[test]
+fn describe_colours_more_trouble_words_and_init_prefixes() {
+    let dark = theme::Palette::dark();
+    let mut app = describe_app();
+    for bad in [
+        "Failed\n",
+        "Evicted",
+        "CreateContainerConfigError",
+        "InvalidImageName",
+        "ContainerCannotRun",
+        "Init:CrashLoopBackOff",
+        "Init:Error",
+    ] {
+        let bad = bad.trim_end();
+        let bad = if bad == "Failed" { "Phase:       Failed" } else { bad };
+        let at = if bad.starts_with("Phase") { 13 } else { 0 };
+        assert_eq!(describe_fg_at(&mut app, bad, at), Some(dark.error), "{bad}");
+    }
+}
+
+#[test]
+fn describe_inverts_the_pressure_and_network_conditions() {
+    let dark = theme::Palette::dark();
+    let mut app = describe_app();
+    // On a node a healthy `False` here is good, and `True` is trouble.
+    let at = |app: &mut App, row: &str| describe_fg_at(app, row, 21);
+    assert_eq!(at(&mut app, "MemoryPressure       False"), Some(dark.ok));
+    assert_eq!(at(&mut app, "NetworkUnavailable   False"), Some(dark.ok));
+    assert_eq!(at(&mut app, "DiskPressure         True"), Some(dark.error));
+}
+
+#[test]
+fn the_describe_fixture_matches_real_pod_describe_output() {
+    let pod: kube::api::DynamicObject = serde_json::from_value(serde_json::json!({
+        "apiVersion": "v1", "kind": "Pod",
+        "metadata": {"name": "crashy", "namespace": "shop"},
+        "spec": {"containers": [{"name": "app", "image": "nginx:1.27"}]},
+        "status": {"containerStatuses": [{"name": "app", "ready": false, "restartCount": 7, "image": "nginx",
+            "imageID": "", "state": {"waiting": {"reason": "CrashLoopBackOff"}},
+            "lastState": {"terminated": {"reason": "Error", "exitCode": 137}}}]}
+    }))
+    .unwrap();
+    let real = crate::render::describe::render(&pod, &[], 0);
+    for line in real.lines().skip_while(|l| *l != "Containers:").take_while(|l| !l.is_empty()) {
+        if !line.contains("Image:") {
+            assert!(CRASHY.lines().any(|l| l == line), "{line:?} drifted from CRASHY");
+        }
+    }
 }
 
 #[test]
