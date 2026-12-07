@@ -136,7 +136,39 @@ fn all_namespaces_adds_the_namespace_column() {
 fn prompt_with_completion() {
     let mut app = app("shop", false);
     keys(&mut app, ":de");
-    insta::assert_snapshot!(render(&mut app));
+    press(&mut app, KeyCode::Down);
+    insta::assert_snapshot!(render_at(&mut app, 120, 40));
+}
+
+#[test]
+fn prompt_list_at_80x24() {
+    let mut app = app("shop", false);
+    pods(&mut app, &[("shop", "web-1", 45), ("shop", "api-7f9c", 3 * 86400)]);
+    keys(&mut app, ":s");
+    insta::assert_snapshot!(render_at(&mut app, 80, 24));
+}
+
+#[test]
+fn prompt_list_shrinks_and_never_leaves_its_place() {
+    for (w, h) in [(80, 24), (40, 10), (20, 6), (12, 5), (80, 4)] {
+        let mut app = app("shop", false);
+        keys(&mut app, ":s");
+        let screen = render_at(&mut app, w, h);
+        let lines: Vec<&str> = screen.lines().map(|l| l.trim_matches('"')).collect();
+        assert_eq!(lines.len(), h as usize, "{w}x{h}");
+        assert!(lines.iter().all(|l| l.chars().count() == w as usize), "{w}x{h}: {screen}");
+        let prompt = lines.iter().position(|l| l.starts_with(" :s")).unwrap_or_else(|| panic!("{w}x{h}: {screen}"));
+        assert!(lines[prompt].trim_end().ends_with(":s"), "the prompt line is not covered at {w}x{h}: {screen}");
+    }
+}
+
+#[test]
+fn an_empty_prompt_lists_recent_commands() {
+    let mut app = app("shop", false);
+    keys(&mut app, ":svc\n");
+    keys(&mut app, ":");
+    let screen = render_at(&mut app, 80, 24);
+    assert!(screen.contains("svc") && screen.contains("recent"), "{screen}");
 }
 
 #[test]
@@ -1481,7 +1513,7 @@ fn badge_readonly_and_a_flash_fit_80_columns() {
     insta::assert_snapshot!(screen);
     for (w, h) in [(120, 36), (200, 50)] {
         let screen = render_at(&mut app, w, h);
-        let lines: Vec<&str> = screen.lines().collect();
+        let lines: Vec<&str> = screen.lines().map(|l| l.trim_matches('"')).collect();
         assert!(lines[0].contains(" PRODUCTION-E dev ") && lines[0].contains("READONLY"), "{w}: {}", lines[0]);
         assert!(lines[h as usize - 4].contains("pods(shop)"), "{w}");
     }

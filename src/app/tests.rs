@@ -188,7 +188,7 @@ fn discovered_crds_become_commands() {
     kinds.push(ct);
     type_str(&mut app, ":cr");
     app.update(AppEvent::Discovered { kinds, fresh: true });
-    assert!(app.prompt.as_ref().unwrap().suggestions.contains(&"crontab".to_string()), "open prompt refreshed");
+    assert!(app.prompt.as_ref().unwrap().suggestions.iter().any(|s| s.name == "crontabs"), "open prompt refreshed");
     app.update(key(KeyCode::Esc));
     let effects = type_str(&mut app, ":ct\n");
     let Effect::Watch { kind, .. } = &effects[1] else { panic!("{effects:?}") };
@@ -2744,7 +2744,7 @@ fn ctrl_d_in_pf_stops_the_selected_forward_without_asking() {
 fn pf_completes_at_the_prompt() {
     let mut app = app();
     type_str(&mut app, ":p");
-    assert!(app.prompt.as_ref().unwrap().suggestions.iter().any(|s| s == "pf"));
+    assert!(app.prompt.as_ref().unwrap().suggestions.iter().any(|s| s.name == "pf"));
 }
 
 #[test]
@@ -3966,7 +3966,7 @@ fn config_is_a_document_view_that_goes_back() {
 fn config_completes_at_the_prompt() {
     let mut app = app();
     type_str(&mut app, ":conf");
-    assert!(app.prompt.as_ref().unwrap().suggestions.iter().any(|s| s == "config"));
+    assert!(app.prompt.as_ref().unwrap().suggestions.iter().any(|s| s.name == "config"));
 }
 
 // ---- editing the config -----------------------------------------------------

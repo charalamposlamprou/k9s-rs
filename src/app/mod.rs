@@ -902,7 +902,7 @@ impl App {
                     && p.kind == PromptKind::Command
                 {
                     let input = std::mem::take(&mut p.input);
-                    *p = Prompt::new(&self.registry);
+                    *p = Prompt::new(&self.registry, &self.history);
                     input.chars().for_each(|c| p.push(c, &self.registry));
                 }
                 self.dirty = true;
@@ -1281,7 +1281,7 @@ impl App {
             // F is port-forward in tables, except an events table, a document.
             Action::PortForward if self.document_on_top() => self.fullscreen = !self.fullscreen_now(),
             Action::Quit => self.quit = true,
-            Action::Command => self.prompt = Some(Prompt::new(&self.registry)),
+            Action::Command => self.prompt = Some(Prompt::new(&self.registry, &self.history)),
             Action::Help => {
                 self.help_scroll.set(0);
                 self.help = HelpState::default();
@@ -2233,7 +2233,7 @@ impl App {
                 self.prompt = None;
                 return self.run(&input);
             }
-            KeyCode::Tab | KeyCode::Right => p.complete(),
+            KeyCode::Tab | KeyCode::Right => p.complete(reg),
             KeyCode::Down => p.cycle(true),
             KeyCode::Up | KeyCode::BackTab => p.cycle(false),
             KeyCode::Backspace if p.input.is_empty() => self.prompt = None,

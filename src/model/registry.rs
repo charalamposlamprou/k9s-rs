@@ -186,6 +186,11 @@ impl Registry {
             .collect()
     }
 
+    /// The config's aliases: name and the command line it stands for.
+    pub fn user_aliases(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.user.iter().map(|(n, l)| (n.as_str(), l.as_str()))
+    }
+
     pub fn is_alias(&self, name: &str) -> bool {
         self.user.contains_key(&name.to_lowercase())
     }

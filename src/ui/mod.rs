@@ -11,7 +11,9 @@ pub mod theme;
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Clear};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::app::overlay::Overlay;
@@ -64,6 +66,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             }
         }
     }
+    draw_suggestions(frame, body, app);
     if crumbs_h > 0 {
         draw_crumbs(frame, crumbs, app);
     }
@@ -409,19 +412,78 @@ fn cut_start(s: &str, cells: usize) -> String {
 fn draw_prompt(frame: &mut Frame, area: Rect, app: &App) {
     let Some(p) = &app.prompt else { return };
     let sigil = if p.kind == PromptKind::Filter { " /" } else { " :" };
-    let mut spans = vec![
-        Span::styled(sigil, theme::key()),
-        Span::styled(p.input.clone(), theme::value()),
-        Span::styled(p.ghost().to_owned(), theme::ghost()),
-    ];
-    let others: Vec<&str> =
-        p.suggestions.iter().enumerate().filter(|(i, _)| *i != p.pick).map(|(_, s)| s.as_str()).take(8).collect();
-    if !others.is_empty() {
-        spans.push(Span::styled(format!("    {}", others.join("  ")), theme::label()));
-    }
-    frame.render_widget(Line::from(spans), area);
+    let line = Line::from(vec![Span::styled(sigil, theme::key()), Span::styled(p.input.clone(), theme::value())]);
+    frame.render_widget(line, area);
     let x = area.x + 2 + p.input.chars().count() as u16;
     frame.set_cursor_position(Position::new(x.min(area.right().saturating_sub(1)), area.y));
+}
+
+/// The suggestions, in a box over the top rows of `body` (the area under
+/// the prompt line, so never on it or off the screen). It shrinks with the
+/// room: a row each, borders included.
+fn draw_suggestions(frame: &mut Frame, body: Rect, app: &App) {
+    let Some(p) = &app.prompt else { return };
+    if p.suggestions.is_empty() || body.height < 3 || body.width < 12 {
+        return;
+    }
+    let rows = p.suggestions.len().min(body.height as usize - 2);
+    let width = body.width.min(60);
+    let area = Rect { x: body.x, y: body.y, width, height: rows as u16 + 2 };
+    frame.render_widget(Clear, area);
+    let block = Block::bordered().border_style(theme::border());
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    // Keep the highlight in view when the list is cut short.
+    let first = p.pick.map_or(0, |i| (i + 1).saturating_sub(rows));
+    for (row, (i, s)) in p.suggestions.iter().enumerate().skip(first).take(rows).enumerate() {
+        let picked = p.pick == Some(i);
+        let (name, hint, tag) = if picked {
+            (theme::selected(), theme::selected(), theme::selected())
+        } else {
+            (theme::value(), theme::ghost(), theme::ghost())
+        };
+        let tag_text = s.tag.label();
+        let room = (inner.width as usize).saturating_sub(tag_text.len() + 2);
+        let mut left = vec![Span::styled(format!(" {}", s.name), name)];
+        if !s.hint.is_empty() {
+            left.push(Span::styled(format!("  {}", s.hint), hint));
+        }
+        let left = cut_right(Line::from(left), room);
+        let pad = (inner.width as usize).saturating_sub(left.width() + tag_text.len() + 1);
+        let mut spans = left.spans;
+        spans.push(Span::styled(" ".repeat(pad), name));
+        spans.push(Span::styled(format!("{tag_text} "), tag));
+        let at = Rect { y: inner.y + row as u16, height: 1, ..inner };
+        frame.render_widget(Line::from(spans).style(if picked { theme::selected() } else { Style::new() }), at);
+    }
+}
+
+/// A line too wide for `width` loses its end, with an ellipsis.
+fn cut_right(line: Line<'static>, width: usize) -> Line<'static> {
+    if line.width() <= width || width == 0 {
+        return line;
+    }
+    let mut room = width - 1;
+    let mut spans = Vec::new();
+    for span in line.spans {
+        let mut text = String::new();
+        for c in span.content.chars() {
+            let w = c.width().unwrap_or(0);
+            if w > room {
+                room = 0;
+                break;
+            }
+            room -= w;
+            text.push(c);
+        }
+        let done = room == 0;
+        spans.push(Span::styled(text, span.style));
+        if done {
+            break;
+        }
+    }
+    spans.push(Span::raw("…"));
+    Line::from(spans)
 }
 
 /// The namespace keys, when they apply: "<0> all <1> shop <2> default".
