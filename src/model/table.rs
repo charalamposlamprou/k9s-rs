@@ -40,7 +40,7 @@ pub const RESTART_AGE: usize = 14;
 /// Current CPU (millicores) and memory (bytes) use by namespace, then name
 /// (a node's namespace is empty): two levels, so a row is looked up by
 /// `&str`s without building a key.
-type UsageMap = HashMap<String, HashMap<String, (u64, u64)>>;
+pub type UsageMap = HashMap<String, HashMap<String, (u64, u64)>>;
 
 /// Wide enough for `1023Mi`; the metric columns' width.
 const METRIC_WIDTH: usize = 6;
@@ -125,6 +125,21 @@ impl TableModel {
         if shown != self.usage.is_some() {
             self.measure();
         }
+        self.reorder();
+    }
+
+    /// Takes the usage out, for a table that replaces this one (a namespace
+    /// switch keeps the columns in place until its first poll).
+    pub fn take_usage(&mut self) -> Option<Box<UsageMap>> {
+        let usage = self.usage.take();
+        self.measure();
+        usage
+    }
+
+    /// The counterpart of [`Self::take_usage`].
+    pub fn restore_usage(&mut self, usage: Option<Box<UsageMap>>) {
+        self.usage = usage;
+        self.measure();
         self.reorder();
     }
 

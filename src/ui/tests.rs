@@ -4279,3 +4279,13 @@ fn nodes_show_cpu_mem_and_their_shares() {
     set_usage(&mut app, &[use_of("", "kind-worker", 1000, 3 << 30), use_of("", "kind-worker2", 500, 1 << 30)]);
     insta::assert_snapshot!(render_at(&mut app, 120, 10));
 }
+
+#[test]
+fn on_a_narrow_terminal_ip_and_node_give_way_before_cpu_and_mem() {
+    let mut app = app("shop", false);
+    pods(&mut app, &[("shop", "web-1", 3600)]);
+    set_usage(&mut app, &[use_of("shop", "web-1", 250, 128 << 20)]);
+    let screen = render_at(&mut app, 80, 8);
+    assert!(screen.contains("CPU") && screen.contains("MEM") && screen.contains("250m"), "{screen}");
+    assert!(!screen.contains("NODE") && !screen.contains("10.0.0.0"), "optional columns go first:\n{screen}");
+}

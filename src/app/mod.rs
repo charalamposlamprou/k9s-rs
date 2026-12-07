@@ -56,6 +56,9 @@ const MAX_TYPED: usize = 253;
 const LOG_TAIL: i64 = 200;
 /// How often the table on screen asks for CPU and memory use.
 pub const USAGE_EVERY: Duration = Duration::from_secs(15);
+/// How often a cluster without a metrics API is asked again, in case
+/// metrics-server was installed since discovery.
+pub const PROBE_EVERY: Duration = Duration::from_secs(60);
 
 /// The time windows `1`-`5` pick in logs, in seconds; `0` is the tail.
 const LOG_WINDOWS: [i64; 5] = [60, 5 * 60, 15 * 60, 3600, 6 * 3600];
@@ -68,6 +71,15 @@ fn log_opts(previous: bool, window: Option<i64>) -> LogOpts {
         previous,
         since_time: None,
         since_seconds: window,
+    }
+}
+
+/// What a table's usage is polled as: pods and nodes lists only.
+fn usage_kind(t: &TableView) -> Option<UsageKind> {
+    match &t.mode {
+        TableMode::Resource if t.kind.is("", "pods") => Some(UsageKind::Pods),
+        TableMode::Resource if t.kind.is("", "nodes") => Some(UsageKind::Nodes),
+        _ => None,
     }
 }
 
@@ -580,6 +592,14 @@ pub struct App {
     usage_due: Option<(ViewId, Instant)>,
     /// The number of the newest poll: an older answer is dropped.
     usage_generation: u64,
+    /// When a cluster without a metrics API is next probed with a poll.
+    probe_due: Option<Instant>,
+    /// A poll answered although discovery found no metrics API: it was
+    /// installed since, so keep polling as if discovery had seen it.
+    probed: bool,
+    /// Effects made outside `handle`'s returns (a view's first usage poll),
+    /// sent with the next result of `update`.
+    queued: Vec<Effect>,
     quit: bool,
     dirty: bool,
 }
@@ -629,6 +649,9 @@ impl App {
             next_view: 1,
             usage_due: None,
             usage_generation: 0,
+            probe_due: None,
+            probed: false,
+            queued: Vec::new(),
             quit: false,
             dirty: true,
         };
@@ -857,6 +880,7 @@ impl App {
         if self.view_kind() != before {
             self.fullscreen = false;
         }
+        effects.append(&mut self.queued);
         effects.extend(self.save_namespaces());
         if self.titled_ns != self.namespace {
             self.titled_ns.clone_from(&self.namespace);
@@ -913,7 +937,7 @@ impl App {
             }
             AppEvent::Discovered { kinds, fresh } => {
                 self.registry = Registry::new(kinds).with_aliases(&self.aliases());
-                if !self.registry.has_metrics() {
+                if !self.registry.has_metrics() && !self.probed {
                     // The API went away: the columns do too.
                     for v in &mut self.views {
                         if let View::Table(t) = v {
@@ -1000,11 +1024,18 @@ impl App {
             AppEvent::Usage { view, generation, rows } => {
                 // A newer poll, another table on top since, or a new context
                 // (whose views have new ids): this answer is not for what is shown.
+                let (ok, discovered) = (rows.is_ok(), self.registry.has_metrics());
+                let clock = self.clock;
                 if generation == self.usage_generation
                     && let Some(t) = self.table_by_id(view)
                 {
-                    t.model.set_usage(rows.ok().as_deref());
+                    t.model.set_usage(rows.as_deref().ok());
                     self.dirty = true;
+                    if ok && !discovered && !self.probed {
+                        // Installed since discovery: poll on from now.
+                        self.probed = true;
+                        self.usage_due = clock.map(|c| (view, c + USAGE_EVERY));
+                    }
                 }
             }
             AppEvent::Text { view, text } => {
@@ -1239,21 +1270,27 @@ impl App {
         id
     }
 
-    /// The poll for the table on top, when it lists pods or nodes, metrics
-    /// are served and its 15 s are up (or it was not the one polled last).
+    /// The poll for the table on top, when it lists pods or nodes: every 15 s
+    /// while metrics are served (and at once for a table that was not the one
+    /// polled last), else a probe every 60 s in case they are installed
+    /// later. A failed probe shows nothing.
     fn poll_usage(&mut self, now: Instant) -> Vec<Effect> {
         let Some(View::Table(t)) = self.views.last() else { return Vec::new() };
-        let kind = match &t.mode {
-            TableMode::Resource if t.kind.is("", "pods") => UsageKind::Pods,
-            TableMode::Resource if t.kind.is("", "nodes") => UsageKind::Nodes,
-            _ => return Vec::new(),
-        };
-        if !self.registry.has_metrics() || self.usage_due.is_some_and(|(id, at)| id == t.id && now < at) {
-            return Vec::new();
+        let Some(kind) = usage_kind(t) else { return Vec::new() };
+        let (view, namespace) = (t.id, t.namespace.clone());
+        if self.registry.has_metrics() || self.probed {
+            if self.usage_due.is_some_and(|(id, at)| id == view && now < at) {
+                return Vec::new();
+            }
+            self.usage_due = Some((view, now + USAGE_EVERY));
+        } else {
+            if self.probe_due.is_some_and(|at| now < at) {
+                return Vec::new();
+            }
+            self.probe_due = Some(now + PROBE_EVERY);
         }
-        self.usage_due = Some((t.id, now + USAGE_EVERY));
         self.usage_generation += 1;
-        vec![Effect::PollUsage { view: t.id, kind, namespace: t.namespace.clone(), generation: self.usage_generation }]
+        vec![Effect::PollUsage { view, kind, namespace, generation: self.usage_generation }]
     }
 
     /// Moves the clock on to `at` (never back) and returns it.
@@ -1456,6 +1493,14 @@ impl App {
                         Some(c) => m.sort_by(SortKey::Column(c)),
                         None => self.flash_info("no such column here"),
                     }
+                }
+            }
+            Action::SortCpu | Action::SortMem => {
+                let name = if action == Action::SortCpu { "CPU" } else { "MEM" };
+                // Columns that are not drawn (no metrics) don't count.
+                match model.and_then(|m| m.has_usage().then(|| m.column(name)).flatten().map(|c| (m, c))) {
+                    Some((m, c)) => m.sort_by(SortKey::Column(c)),
+                    None => self.flash_info(format!("no {name} column here")),
                 }
             }
             Action::Namespace(n) => return self.switch_namespace(n),
@@ -2375,7 +2420,13 @@ impl App {
         let field_selector = t.field_selector.clone();
         let filter = t.model.filter().map(|f| f.raw.clone());
         let (faults, sort) = (t.model.faults_only(), t.model.sort());
-        let old = self.views.pop().map(|v| Effect::Unwatch(v.id()));
+        let old_view = self.views.pop();
+        let old = old_view.as_ref().map(|v| Effect::Unwatch(v.id()));
+        // Same kind, so the usage stays on screen until the new table's poll.
+        let usage = match old_view {
+            Some(View::Table(mut t)) => t.model.take_usage(),
+            _ => None,
+        };
         let columns = Arc::new(ColumnSet::for_kind(&kind));
         let params = WatchParams {
             namespace: namespace.filter(|_| kind.namespaced),
@@ -2389,6 +2440,7 @@ impl App {
             t.label_filter = label;
             t.model.set_filter(filter.as_deref().unwrap_or(""));
             t.model.set_faults_only(faults);
+            t.model.restore_usage(usage);
             t.model.set_sort(sort);
         }
         old.into_iter().chain([watch]).collect()
@@ -2627,6 +2679,17 @@ impl App {
             col_offset: 0,
             hidden_cols: (false, false),
         }));
+        // Columns shouldn't wait for the next tick: a served table polls now.
+        let served = self.registry.has_metrics() || self.probed;
+        if served
+            && let Some(View::Table(t)) = self.views.last()
+            && let Some(kind) = usage_kind(t)
+        {
+            self.usage_generation += 1;
+            self.usage_due = self.clock.map(|c| (id, c + USAGE_EVERY));
+            let (view, namespace, generation) = (id, t.namespace.clone(), self.usage_generation);
+            self.queued.push(Effect::PollUsage { view, kind, namespace, generation });
+        }
         effect
     }
 
