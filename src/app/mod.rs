@@ -780,7 +780,7 @@ impl App {
     pub fn document_on_top(&self) -> bool {
         match self.top() {
             Some(View::Text(_) | View::Logs(_) | View::Explain(_)) => true,
-            Some(View::Table(t)) => t.mode == TableMode::Resource && t.kind.plural == "events",
+            Some(View::Table(t)) => t.mode == TableMode::Resource && t.kind.is("", "events"),
             None => false,
         }
     }
@@ -2542,7 +2542,7 @@ impl App {
         let mut model = TableModel::new(columns);
         // Events open newest first, by LAST SEEN.
         if mode == TableMode::Resource
-            && kind.plural == "events"
+            && kind.is("", "events")
             && let Some(c) = model.column("LAST SEEN")
         {
             model.sort_by(SortKey::Column(c));

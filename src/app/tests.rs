@@ -4563,6 +4563,8 @@ fn keys_the_grid_does_not_offer_do_nothing_but_flash() {
         (":ns\n", key(KeyCode::Char('J')), "this kind has no owner to jump to"),
         (":no\n", key(KeyCode::Char('J')), "this kind has no owner to jump to"),
         (":events\n", key(KeyCode::Char('J')), "this kind has no owner to jump to"),
+        (":events\n", key(KeyCode::Char('E')), "events have no events"),
+        (":events\n", key(KeyCode::Char('X')), "an event has nothing to explain"),
     ];
     for (command, k, flash) in cases {
         let mut app = app();

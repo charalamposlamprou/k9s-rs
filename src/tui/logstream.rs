@@ -240,7 +240,10 @@ pub async fn stream_logs(
                         return;
                     }
                 }
-                PodState::Running => {}
+                // The container is back, even if silent: the next time it is
+                // down is a new period. (pod_state also says Running on an API
+                // error or timeout, so a flaky API may repeat the notice.)
+                PodState::Running => told_down = false,
             }
         }
         if let Some(e) = &error {
@@ -521,6 +524,22 @@ mod tests {
         let got = collect(&mut rx, 5).await;
         handle.abort();
         assert_eq!(got, ["one", EXITED, "RESUMED", "two", EXITED]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_restart_between_two_down_periods_earns_a_second_notice() {
+        let c = scripted(vec![]);
+        c.insert("pods", crashlooping_pod(exited_error()));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let handle = tokio::spawn(stream_logs(1, c.clone(), target(), follow(), tx));
+        assert_eq!(collect(&mut rx, 1).await, [EXITED]);
+        // The container restarts and is seen running, with no line to show.
+        c.replace("pods", pod_in_phase("Running"));
+        tokio::time::sleep(Duration::from_secs(120)).await;
+        c.replace("pods", crashlooping_pod(exited_error()));
+        let again = tokio::time::timeout(Duration::from_secs(600), collect(&mut rx, 1)).await;
+        handle.abort();
+        assert_eq!(again.expect("a second notice"), [EXITED]);
     }
 
     #[tokio::test(start_paused = true)]

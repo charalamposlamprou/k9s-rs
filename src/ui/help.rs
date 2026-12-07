@@ -44,10 +44,10 @@ impl KindKeys {
             trigger: k.is("batch", "cronjobs"),
             rollback: k.is("apps", "deployments"),
             restart: k.group == "apps" && k.plural != "replicasets",
-            events: k.plural == "events",
+            events: k.is("", "events"),
             kill: k.is("", "pods"),
-            owner: !(k.is("", "namespaces") || k.is("", "nodes") || k.plural == "events"),
-            explain: k.plural != "events",
+            owner: !(k.is("", "namespaces") || k.is("", "nodes") || k.is("", "events")),
+            explain: !k.is("", "events"),
         }
     }
 }

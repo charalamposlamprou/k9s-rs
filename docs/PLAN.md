@@ -34,6 +34,9 @@ clean-room rewrite: no k9s code, config formats or visuals are copied.
 | 19 | Helm inspector | not started | |
 | 20 | Flux and Argo CD actions | not started | |
 | 21 | Plugins, hotkeys, session timeline | not started | |
+| 22 | Parity fixes: missing times, recent restarts, kind-aware keys, events order, current namespace, logs notice, workload STATUS | done | |
+| 23 | Richer views: grouped explain, command list, describe colours, JSON logs | not started | |
+| 24 | Metrics columns and startup | not started | |
 
 ---
 

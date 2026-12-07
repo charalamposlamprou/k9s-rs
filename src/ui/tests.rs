@@ -3770,3 +3770,43 @@ fn the_scoped_namespace_is_marked_in_the_namespaces_table() {
     let out = mark_rows(&mut all);
     assert!(out.lines().filter(|l| l.contains("Active")).all(|l| !l.contains('●')), "{out}");
 }
+
+#[test]
+fn a_new_event_flashes_its_first_visible_cell_since_the_name_is_hidden() {
+    let dark = theme::Palette::dark();
+    let mut app = app("shop", false);
+    let cells = |seen: &str| vec![seen.to_string(), "Warning".into(), "BackOff".into(), "pod/web-1".into(), "x".into()];
+    open_with_cells(&mut app, ":events\n", &[("web-1.a", cells(&(T0 + 25 * 3600 - 60).to_string()))]);
+    let id = top_id(&app);
+    let mut rows = match app.top() {
+        Some(View::Table(t)) => (0..t.model.total()).filter_map(|i| t.model.row(i).cloned()).collect::<Vec<_>>(),
+        _ => panic!(),
+    };
+    rows.push(Arc::new(Row {
+        key: "shop/web-1.b".into(),
+        namespace: "shop".into(),
+        name: "web-1.b".into(),
+        cells: cells(&(T0 + 25 * 3600 - 3600).to_string()).into(),
+        created: Some(T0),
+        ..Row::default()
+    }));
+    app.update(AppEvent::Rows { view: id, rows, relist: false, at: std::time::Instant::now() });
+    let buf = buffer_with(dark, &mut app);
+    // The first visible cell (LAST SEEN) of the new row, and only of it.
+    let (x, y) = find(&buf, "60m");
+    assert_eq!(buf[(x, y)].fg, dark.changed);
+    let (x, y) = find(&buf, "60s");
+    assert_ne!(buf[(x, y)].fg, dark.changed);
+}
+
+#[test]
+fn events_of_another_group_keep_their_name_and_their_keys() {
+    let mut app = app("shop", false);
+    open_with_cells(&mut app, ":events\n", &[("web-1.a", vec!["1111", "Warning", "BackOff", "pod/web-1", "x"])]);
+    let Some(View::Table(t)) = app.top_mut() else { panic!() };
+    t.kind.group = "events.k8s.io".into();
+    let screen = render_at(&mut app, 160, 24);
+    assert!(screen.contains("NAME") && screen.contains("web-1.a"), "{screen}");
+    let g = grid(&screen);
+    assert!(g.contains("owner") && g.contains("explain"), "{g}");
+}

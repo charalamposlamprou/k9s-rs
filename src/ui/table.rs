@@ -91,7 +91,7 @@ pub fn draw(
         None => 0,
     };
     // An event's name is a generated id: OBJECT says what it is about.
-    let hide_name = view.mode == TableMode::Resource && view.kind.plural == "events";
+    let hide_name = view.mode == TableMode::Resource && view.kind.is("", "events");
     let (layout, cut, col_offset, hidden) = if picker {
         (picker_layout(model, body.width), Vec::new(), 0, (false, false))
     } else {
@@ -102,6 +102,13 @@ pub fn draw(
 
     let mut age_buf = AgeBuf::default();
     let mut restart_buf = String::new();
+    // The cell that flashes for a changed row: NAME, or with NAME hidden
+    // (events) the first column in sight.
+    let flash_col = if layout.get(name_col).is_some_and(|c| c.1 == 0) {
+        layout.iter().position(|c| c.1 > 0).unwrap_or(name_col)
+    } else {
+        name_col
+    };
     let mut title = vec![
         Span::styled(format!(" {}", view.base_title()), theme::title()),
         Span::styled(format!("[{count}]"), theme::count()),
@@ -261,7 +268,7 @@ pub fn draw(
                 None if show_ns && i == 0 => &row.namespace,
                 None => &row.name,
                 Some(c) if *kind == ColKind::Age => {
-                    let creation = *name == "AGE";
+                    let creation = model.columns.columns[*c].is_creation();
                     row.time(*c, creation)
                         .map_or(if creation { "" } else { "<none>" }, |t| age::format(t, now, &mut age_buf))
                 }
@@ -282,7 +289,7 @@ pub fn draw(
                 Some(c) => row.cells.get(*c).map_or("", String::as_str),
             };
             let start = if *kind == ColKind::Number { x + w.saturating_sub(text.chars().count() as u16) } else { x };
-            let style = if cell.is_none() && i == name_col { name_style } else { style };
+            let style = if i == flash_col { name_style } else { style };
             if picker {
                 picker_cell(buf, (x, y, w), row, *cell, i + 1 == layout.len(), style);
                 x += w + GAP;
@@ -413,7 +420,7 @@ fn fit_columns<'a>(
     // Headers of the columns cut to the space left: their cells end in `…`.
     let mut cut: Vec<&str> = Vec::new();
     if overflow > 0 {
-        let pinned = |l: &[Col]| l[..=name_col].iter().map(|c| c.1 + GAP).sum::<u16>();
+        let pinned = |l: &[Col]| l[..=name_col].iter().filter(|c| c.1 > 0).map(|c| c.1 + GAP).sum::<u16>();
         let excess = pinned(&layout).saturating_sub(width);
         if excess > 0 {
             layout[name_col].1 = layout[name_col].1.saturating_sub(excess).max(if hide_name { 0 } else { MIN_NAME });

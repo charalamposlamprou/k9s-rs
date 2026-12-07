@@ -164,6 +164,11 @@ impl FakeCluster {
         self.objects.lock().unwrap().entry(plural.into()).or_default().push(obj);
     }
 
+    /// Makes `obj` the only object of `plural`.
+    pub fn replace(&self, plural: &str, obj: DynamicObject) {
+        self.objects.lock().unwrap().insert(plural.into(), vec![obj]);
+    }
+
     /// Sends an event to every running watch on `plural`.
     pub fn push(&self, plural: &str, event: WatchEvent) {
         let _ = self.live.send((plural.into(), event));
