@@ -43,6 +43,11 @@ metrics_server() {
   if ! "${k[@]}" -n kube-system get deployment metrics-server >/dev/null 2>&1; then
     echo "dev-cluster: installing metrics-server ${METRICS_SERVER_VERSION}…"
     "${k[@]}" apply -f "https://github.com/kubernetes-sigs/metrics-server/releases/download/$METRICS_SERVER_VERSION/components.yaml" >/dev/null
+  fi
+  # Patched whenever the flag is missing, not just on a fresh install: an
+  # earlier run that stopped after the apply must not leave it unpatched.
+  if ! "${k[@]}" -n kube-system get deployment metrics-server -o jsonpath='{.spec.template.spec.containers[0].args}' 2>/dev/null \
+    | grep -q -- '--kubelet-insecure-tls'; then
     "${k[@]}" -n kube-system patch deployment metrics-server --type=json \
       -p '[{"op":"add","path":"/spec/template/spec/containers/0/args/-","value":"--kubelet-insecure-tls"}]' >/dev/null
   fi
@@ -62,7 +67,8 @@ up() {
     kind create cluster --name "$NAME" --wait 180s >/dev/null
     touch "$MARK"
   fi
-  metrics_server
+  # Optional: `up` must work offline, where the manifest can't be fetched.
+  metrics_server || echo "dev-cluster: warning: metrics-server isn't available; CPU/MEM columns stay hidden" >&2
   kubectl --context "$CTX" version 2>/dev/null | sed -n 's/^Server Version: /dev-cluster: server /p'
 }
 

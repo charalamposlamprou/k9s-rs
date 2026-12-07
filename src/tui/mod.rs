@@ -842,21 +842,28 @@ impl Executor {
                     h.abort();
                 }
             }
-            Effect::PollUsage { view, kind, namespace, generation } => {
+            Effect::PollUsage { view, kind, namespace, label_selector, generation } => {
                 let logged = self.usage_logged.clone();
                 let task = tokio::spawn(async move {
                     // Any failure (not served, refused, slow) is the same to the
                     // table: no columns. Said once per context, never flashed.
-                    let rows =
-                        match tokio::time::timeout(USAGE_TIMEOUT, cluster.usage(kind, namespace.as_deref())).await {
-                            Ok(Ok(rows)) => Ok(rows),
-                            Ok(Err(e)) => Err(e.to_string()),
-                            Err(_) => Err("timed out".to_owned()),
-                        };
-                    if let Err(e) = &rows
-                        && !logged.swap(true, Ordering::SeqCst)
+                    let rows = match tokio::time::timeout(
+                        USAGE_TIMEOUT,
+                        cluster.usage(kind, namespace.as_deref(), label_selector.as_deref()),
+                    )
+                    .await
                     {
-                        tracing::debug!("usage of {kind:?} unavailable on {}: {e}", cluster.info().context);
+                        Ok(Ok(rows)) => Ok(rows),
+                        Ok(Err(e)) => Err(e.to_string()),
+                        Err(_) => Err("timed out".to_owned()),
+                    };
+                    match &rows {
+                        Err(e) if !logged.swap(true, Ordering::SeqCst) => {
+                            tracing::debug!("usage of {kind:?} unavailable on {}: {e}", cluster.info().context);
+                        }
+                        // Working again: the next failure is news.
+                        Ok(_) => logged.store(false, Ordering::SeqCst),
+                        Err(_) => {}
                     }
                     let _ = tx.send(AppEvent::Usage { view, generation, rows });
                 });
@@ -1978,6 +1985,7 @@ mod tests {
             view: 4,
             kind: UsageKind::Pods,
             namespace: Some("shop".into()),
+            label_selector: None,
             generation,
         };
         // No metrics API: an error answer (the app hides the columns), no panic.
@@ -1994,6 +2002,7 @@ mod tests {
             Some(AppEvent::Usage { view: 4, generation: 2, rows: Ok(rows) }) => assert_eq!(rows, vec![usage]),
             other => panic!("{other:?}"),
         }
+        assert!(!exec.usage_logged.load(Ordering::SeqCst), "working again: the next failure is logged anew");
         // Leaving the view (or switching context) stops a poll still running.
         exec.run(poll(3));
         exec.run(Effect::Unwatch(4));

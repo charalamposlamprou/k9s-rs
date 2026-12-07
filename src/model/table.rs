@@ -125,22 +125,38 @@ impl TableModel {
         if shown != self.usage.is_some() {
             self.measure();
         }
-        self.reorder();
+        if self.usage.is_none() && self.sorts_by_metric() {
+            // The sort key would be invisible: back to the default.
+            self.sort = Sort { key: SortKey::Name, desc: false };
+            self.reorder();
+        } else if self.sorts_by_metric() {
+            self.reorder();
+        }
+    }
+
+    /// Whether the rows are sorted by a metric column, whose order moves
+    /// with the usage.
+    fn sorts_by_metric(&self) -> bool {
+        match self.sort.key {
+            SortKey::Column(i) => self.columns.columns.get(i).is_some_and(|c| c.kind.is_metric()),
+            _ => false,
+        }
     }
 
     /// Takes the usage out, for a table that replaces this one (a namespace
-    /// switch keeps the columns in place until its first poll).
+    /// switch keeps the columns in place until its first poll). This table
+    /// is about to be dropped, so it is not laid out again.
     pub fn take_usage(&mut self) -> Option<Box<UsageMap>> {
-        let usage = self.usage.take();
-        self.measure();
-        usage
+        self.usage.take()
     }
 
     /// The counterpart of [`Self::take_usage`].
     pub fn restore_usage(&mut self, usage: Option<Box<UsageMap>>) {
         self.usage = usage;
         self.measure();
-        self.reorder();
+        if self.sorts_by_metric() {
+            self.reorder();
+        }
     }
 
     /// Whether usage is known, so the metric columns are drawn.
@@ -617,6 +633,39 @@ mod tests {
         assert_eq!(names(&m), vec!["a", "b"]);
         m.set_usage(Some(&[usage("shop", "a", 30, 0), usage("shop", "b", 20, 0)]));
         assert_eq!(names(&m), vec!["b", "a"]);
+    }
+
+    #[test]
+    fn usage_going_away_resets_a_metric_sort_to_name() {
+        let mut m = pod_model(&["b", "a"]);
+        m.set_usage(Some(&[usage("shop", "a", 10, 0), usage("shop", "b", 20, 0)]));
+        let cpu = m.column("CPU").unwrap();
+        m.sort_by(SortKey::Column(cpu));
+        m.sort_by(SortKey::Column(cpu));
+        assert!(m.sort().desc);
+        m.set_usage(None);
+        assert_eq!(m.sort(), Sort { key: SortKey::Name, desc: false }, "no invisible sort key");
+        assert_eq!(names(&m), vec!["a", "b"]);
+        // Another sort key stays.
+        let status = m.column("STATUS").unwrap();
+        m.sort_by(SortKey::Column(status));
+        m.set_usage(Some(&[usage("shop", "a", 10, 0)]));
+        m.set_usage(None);
+        assert_eq!(m.sort().key, SortKey::Column(status));
+    }
+
+    #[test]
+    fn the_cursor_stays_on_its_row_when_usage_reorders() {
+        let mut m = pod_model(&["a", "b", "c"]);
+        let cpu = m.column("CPU").unwrap();
+        m.set_usage(Some(&[usage("shop", "a", 10, 0), usage("shop", "b", 20, 0), usage("shop", "c", 30, 0)]));
+        m.sort_by(SortKey::Column(cpu));
+        m.move_to(1);
+        assert_eq!(m.selected().unwrap().name, "b");
+        m.set_usage(Some(&[usage("shop", "a", 50, 0), usage("shop", "b", 20, 0), usage("shop", "c", 30, 0)]));
+        assert_eq!(names(&m), vec!["b", "c", "a"]);
+        assert_eq!(m.selected().unwrap().name, "b", "the key survives the reorder");
+        assert_eq!(m.cursor(), 0);
     }
 
     #[test]

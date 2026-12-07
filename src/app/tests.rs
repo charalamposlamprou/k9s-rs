@@ -4669,6 +4669,8 @@ fn metrics_kinds() -> Vec<ResourceKind> {
 /// An app on pods whose cluster serves metrics.
 fn metrics_app() -> App {
     let mut app = app();
+    // Loaded first: usage is not polled before the first LIST is in.
+    set_rows(&mut app, Vec::new());
     app.update(AppEvent::Discovered { kinds: metrics_kinds(), fresh: true });
     app
 }
@@ -4677,7 +4679,7 @@ fn polls(effects: &[Effect]) -> Vec<(ViewId, UsageKind, Option<&str>, u64)> {
     effects
         .iter()
         .filter_map(|e| match e {
-            Effect::PollUsage { view, kind, namespace, generation } => {
+            Effect::PollUsage { view, kind, namespace, generation, .. } => {
                 Some((*view, *kind, namespace.as_deref(), *generation))
             }
             _ => None,
@@ -4719,7 +4721,11 @@ fn a_kind_change_polls_the_new_kind_at_once_and_esc_polls_the_one_below() {
     let effects = type_str(&mut app, ":no\n");
     assert!(matches!(effects[0], Effect::Unwatch(id) if id == pods), "the poll stops with the old view");
     let nodes = top_table(&app).id;
-    assert_eq!(polls(&effects), vec![(nodes, UsageKind::Nodes, None, 2)], "no wait for the next tick");
+    assert!(polls(&effects).is_empty(), "not before the new table's first LIST");
+    assert!(polls(&app.update(AppEvent::Tick(t0 + Duration::from_secs(1)))).is_empty(), "not on a tick either");
+    let id = top_table(&app).id;
+    let loaded = app.update(AppEvent::Rows { view: id, rows: Vec::new(), relist: true, at: t0 });
+    assert_eq!(polls(&loaded), vec![(nodes, UsageKind::Nodes, None, 2)], "then no wait for the next tick");
     assert!(polls(&app.update(AppEvent::Tick(t0 + Duration::from_secs(1)))).is_empty(), "and not twice");
     // Something that is not pods or nodes does not poll.
     let effects = type_str(&mut app, ":deploy\n");
@@ -4735,7 +4741,9 @@ fn a_table_opened_by_enter_polls_at_once() {
     let effects = app.update(key(KeyCode::Enter));
     let id = top_table(&app).id;
     assert_eq!(top_table(&app).kind.plural, "pods");
-    assert_eq!(polls(&effects).iter().map(|p| (p.0, p.1)).collect::<Vec<_>>(), vec![(id, UsageKind::Pods)]);
+    assert!(polls(&effects).is_empty(), "the table's first LIST goes first");
+    let loaded = app.update(AppEvent::Rows { view: id, rows: Vec::new(), relist: true, at: Instant::now() });
+    assert_eq!(polls(&loaded).iter().map(|p| (p.0, p.1)).collect::<Vec<_>>(), vec![(id, UsageKind::Pods)]);
 }
 
 #[test]
@@ -4750,13 +4758,16 @@ fn a_namespace_switch_keeps_the_usage_on_screen_and_polls_at_once() {
     let new = top_table(&app).id;
     assert_ne!(new, id);
     assert!(top_table(&app).model.has_usage(), "the columns stay put");
-    assert_eq!(polls(&effects).len(), 1, "and the new table asks for fresh values");
-    assert_eq!(polls(&effects)[0].0, new);
+    assert!(polls(&effects).is_empty(), "not before the new table's first LIST");
+    let loaded = app.update(AppEvent::Rows { view: new, rows: Vec::new(), relist: true, at: Instant::now() });
+    assert_eq!(polls(&loaded).len(), 1, "then the new table asks for fresh values");
+    assert_eq!(polls(&loaded)[0].0, new);
 }
 
 #[test]
 fn without_metrics_nothing_polls_but_a_slow_probe() {
     let mut app = app();
+    set_rows(&mut app, Vec::new());
     let (id, t0) = (top_table(&app).id, Instant::now());
     let first = app.update(AppEvent::Tick(t0));
     assert_eq!(polls(&first).len(), 1, "one probe");
@@ -4772,6 +4783,7 @@ fn without_metrics_nothing_polls_but_a_slow_probe() {
 #[test]
 fn a_failed_probe_shows_nothing_and_one_that_answers_shows_the_columns_and_polls_on() {
     let mut app = app();
+    set_rows(&mut app, Vec::new());
     let id = top_table(&app).id;
     let t0 = Instant::now();
     let Some(Effect::PollUsage { generation, .. }) = app.update(AppEvent::Tick(t0)).pop() else { panic!("no probe") };
@@ -4801,6 +4813,59 @@ fn usage_after_an_error_restores_the_columns_and_polling_goes_on_while_hidden() 
     let [Effect::PollUsage { generation: g2, .. }] = &again[..] else { panic!("{again:?}") };
     app.update(AppEvent::Usage { view: id, generation: *g2, rows: Ok(vec![usage("default", "web-1", 5, 5)]) });
     assert!(top_table(&app).model.has_usage(), "back");
+}
+
+#[test]
+fn the_first_poll_waits_for_the_first_list_and_is_not_repeated_by_the_tick() {
+    let mut app = app();
+    app.update(AppEvent::Discovered { kinds: metrics_kinds(), fresh: true });
+    let (id, t0) = (top_table(&app).id, Instant::now());
+    assert!(polls(&app.update(AppEvent::Tick(t0))).is_empty(), "the first LIST is not in yet");
+    let loaded = app.update(AppEvent::Rows { view: id, rows: Vec::new(), relist: true, at: t0 });
+    assert_eq!(polls(&loaded).len(), 1);
+    assert!(polls(&app.update(AppEvent::Tick(t0 + Duration::from_secs(1)))).is_empty(), "no duplicate first poll");
+    // A cluster without a metrics API is not probed before the LIST either.
+    let mut app = self::app();
+    assert!(polls(&app.update(AppEvent::Tick(t0))).is_empty());
+    set_rows(&mut app, Vec::new());
+    assert_eq!(polls(&app.update(AppEvent::Tick(t0))).len(), 1, "one probe");
+}
+
+#[test]
+fn a_poll_carries_the_tables_label_selector() {
+    let mut app = metrics_app();
+    type_str(&mut app, "/-l app=web\n");
+    let id = top_table(&app).id;
+    app.update(AppEvent::Rows { view: id, rows: Vec::new(), relist: true, at: Instant::now() });
+    let effects = app.update(AppEvent::Tick(Instant::now() + USAGE_EVERY));
+    let [Effect::PollUsage { label_selector, .. }] = &effects[..] else { panic!("{effects:?}") };
+    assert_eq!(label_selector.as_deref(), Some("app=web"));
+}
+
+#[test]
+fn discovery_without_metrics_keeps_the_columns_of_an_answered_probe() {
+    let mut app = app();
+    set_rows(&mut app, Vec::new());
+    let id = top_table(&app).id;
+    let Some(Effect::PollUsage { generation, .. }) = app.update(AppEvent::Tick(Instant::now())).pop() else {
+        panic!("no probe")
+    };
+    app.update(AppEvent::Usage { view: id, generation, rows: Ok(vec![usage("default", "web-1", 1, 1)]) });
+    assert!(top_table(&app).model.has_usage());
+    app.update(AppEvent::Discovered { kinds: Registry::builtin().kinds().to_vec(), fresh: false });
+    assert!(top_table(&app).model.has_usage(), "metrics were seen: discovery not listing them doesn't hide them");
+}
+
+#[test]
+fn a_cpu_sort_falls_back_to_name_when_the_usage_goes_away() {
+    let mut app = metrics_app();
+    let id = top_table(&app).id;
+    let Some(Effect::PollUsage { generation, .. }) = app.update(AppEvent::Tick(Instant::now())).pop() else { panic!() };
+    app.update(AppEvent::Usage { view: id, generation, rows: Ok(Vec::new()) });
+    app.update(shift_key('C'));
+    assert!(matches!(sorted_by(&app), SortKey::Column(_)));
+    app.update(AppEvent::Usage { view: id, generation, rows: Err("503".into()) });
+    assert_eq!(sorted_by(&app), SortKey::Name, "no sort by a column that is not drawn");
 }
 
 fn sorted_by(app: &App) -> SortKey {

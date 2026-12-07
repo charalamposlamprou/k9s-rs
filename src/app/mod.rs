@@ -74,6 +74,12 @@ fn log_opts(previous: bool, window: Option<i64>) -> LogOpts {
     }
 }
 
+/// The label selector a table's usage poll carries: the drill-down's and
+/// the user's, as the table's own watch has them.
+fn usage_selector(t: &TableView) -> Option<String> {
+    combined_selector(t.selector.as_deref(), t.label_filter.as_deref())
+}
+
 /// What a table's usage is polled as: pods and nodes lists only.
 fn usage_kind(t: &TableView) -> Option<UsageKind> {
     match &t.mode {
@@ -288,6 +294,9 @@ pub enum Effect {
         view: ViewId,
         kind: UsageKind,
         namespace: Option<String>,
+        /// The table's label selector, so a filtered pod list is not
+        /// measured whole.
+        label_selector: Option<String>,
         generation: u64,
     },
     Fetch {
@@ -978,7 +987,9 @@ impl App {
                 return effects;
             }
             AppEvent::Rows { view, rows, relist, at } => {
+                let mut first = false;
                 if let Some(t) = self.table_by_id(view) {
+                    first = !t.model.loaded();
                     let rows = match &t.pod_counts {
                         Some(counts) => with_pod_counts(&t.model, rows, counts),
                         None => rows,
@@ -990,6 +1001,9 @@ impl App {
                     }
                     self.advance_clock(at);
                     self.dirty = true;
+                }
+                if first {
+                    self.poll_usage_loaded(view);
                 }
             }
             AppEvent::Columns { view, columns } => {
@@ -1276,8 +1290,12 @@ impl App {
     /// later. A failed probe shows nothing.
     fn poll_usage(&mut self, now: Instant) -> Vec<Effect> {
         let Some(View::Table(t)) = self.views.last() else { return Vec::new() };
+        // Not before the first LIST is in: the poll must not compete with it.
+        if !t.model.loaded() {
+            return Vec::new();
+        }
         let Some(kind) = usage_kind(t) else { return Vec::new() };
-        let (view, namespace) = (t.id, t.namespace.clone());
+        let (view, namespace, label_selector) = (t.id, t.namespace.clone(), usage_selector(t));
         if self.registry.has_metrics() || self.probed {
             if self.usage_due.is_some_and(|(id, at)| id == view && now < at) {
                 return Vec::new();
@@ -1290,7 +1308,24 @@ impl App {
             self.probe_due = Some(now + PROBE_EVERY);
         }
         self.usage_generation += 1;
-        vec![Effect::PollUsage { view, kind, namespace, generation: self.usage_generation }]
+        vec![Effect::PollUsage { view, kind, namespace, label_selector, generation: self.usage_generation }]
+    }
+
+    /// The first poll of a table that was just loaded, if metrics are
+    /// served: the columns shouldn't wait for the next tick.
+    fn poll_usage_loaded(&mut self, id: ViewId) {
+        let served = self.registry.has_metrics() || self.probed;
+        if served
+            && let Some(View::Table(t)) = self.views.last()
+            && t.id == id
+            && let Some(kind) = usage_kind(t)
+        {
+            self.usage_generation += 1;
+            self.usage_due = self.clock.map(|c| (id, c + USAGE_EVERY));
+            let (namespace, label_selector, generation) =
+                (t.namespace.clone(), usage_selector(t), self.usage_generation);
+            self.queued.push(Effect::PollUsage { view: id, kind, namespace, label_selector, generation });
+        }
     }
 
     /// Moves the clock on to `at` (never back) and returns it.
@@ -2679,17 +2714,6 @@ impl App {
             col_offset: 0,
             hidden_cols: (false, false),
         }));
-        // Columns shouldn't wait for the next tick: a served table polls now.
-        let served = self.registry.has_metrics() || self.probed;
-        if served
-            && let Some(View::Table(t)) = self.views.last()
-            && let Some(kind) = usage_kind(t)
-        {
-            self.usage_generation += 1;
-            self.usage_due = self.clock.map(|c| (id, c + USAGE_EVERY));
-            let (view, namespace, generation) = (id, t.namespace.clone(), self.usage_generation);
-            self.queued.push(Effect::PollUsage { view, kind, namespace, generation });
-        }
         effect
     }
 

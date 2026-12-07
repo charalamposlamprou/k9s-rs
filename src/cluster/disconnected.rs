@@ -74,7 +74,7 @@ impl Cluster for Disconnected {
         none()
     }
 
-    async fn usage(&self, _: UsageKind, _: Option<&str>) -> Result<Vec<Usage>, ClusterError> {
+    async fn usage(&self, _: UsageKind, _: Option<&str>, _: Option<&str>) -> Result<Vec<Usage>, ClusterError> {
         none()
     }
 
@@ -145,7 +145,7 @@ mod tests {
         assert_eq!(c.contexts().len(), 1);
         assert_eq!(c.server_version().await.unwrap_err().to_string(), "no context selected");
         assert!(c.discover().await.is_err());
-        assert!(c.usage(UsageKind::Nodes, None).await.is_err());
+        assert!(c.usage(UsageKind::Nodes, None, None).await.is_err());
         let pods = crate::model::registry::Registry::builtin().lookup("po").unwrap().clone();
         assert!(c.list(&pods, None, None, None).await.is_err());
         let w =

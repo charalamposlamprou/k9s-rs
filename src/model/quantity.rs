@@ -53,13 +53,18 @@ pub fn write_cpu(out: &mut String, milli: u64) {
     };
 }
 
-/// Memory as a table shows it: `128Mi`, `1.5Gi` from 1Gi, `512Ki` below 1Mi.
+/// Memory as a table shows it: `128Mi`, `1.5Gi` from 1Gi, `1.5Ti` from 1Ti,
+/// `512Ki` below 1Mi.
 pub fn write_mem(out: &mut String, bytes: u64) {
     use std::fmt::Write;
     const KI: u64 = 1 << 10;
     const MI: u64 = 1 << 20;
     const GI: u64 = 1 << 30;
-    let _ = if bytes >= GI {
+    const TI: u64 = 1 << 40;
+    let _ = if bytes >= TI {
+        let tenths = (bytes as u128 * 10 + TI as u128 / 2) / TI as u128;
+        write!(out, "{}.{}Ti", tenths / 10, tenths % 10)
+    } else if bytes >= GI {
         let tenths = (bytes as u128 * 10 + GI as u128 / 2) / GI as u128;
         write!(out, "{}.{}Gi", tenths / 10, tenths % 10)
     } else if bytes >= MI {
@@ -126,6 +131,9 @@ mod tests {
         assert_eq!(mem(128 * 1024 * 1024), "128Mi");
         assert_eq!(mem(1536 * 1024 * 1024), "1.5Gi");
         assert_eq!(mem(1023 * 1024 * 1024), "1023Mi");
+        assert_eq!(mem(1024 * 1024 * 1024), "1.0Gi");
+        assert_eq!(mem(1 << 40), "1.0Ti");
+        assert_eq!(mem(3 << 39), "1.5Ti");
         let mut s = String::new();
         write_percent(&mut s, 374);
         assert_eq!(s, "37%");

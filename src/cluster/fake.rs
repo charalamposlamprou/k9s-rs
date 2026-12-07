@@ -301,7 +301,12 @@ impl Cluster for FakeCluster {
         Ok(found)
     }
 
-    async fn usage(&self, kind: UsageKind, namespace: Option<&str>) -> Result<Vec<Usage>, ClusterError> {
+    async fn usage(
+        &self,
+        kind: UsageKind,
+        namespace: Option<&str>,
+        _: Option<&str>,
+    ) -> Result<Vec<Usage>, ClusterError> {
         let set = match kind {
             UsageKind::Pods => &self.pod_usage,
             UsageKind::Nodes => &self.node_usage,
@@ -572,14 +577,14 @@ mod tests {
     #[tokio::test]
     async fn usage_is_what_was_set_and_absent_is_not_served() {
         let fake = FakeCluster::new();
-        assert!(matches!(fake.usage(UsageKind::Pods, None).await, Err(ClusterError::MetricsNotServed)));
+        assert!(matches!(fake.usage(UsageKind::Pods, None, None).await, Err(ClusterError::MetricsNotServed)));
         *fake.pod_usage.lock().unwrap() = Some(vec![usage("shop", "web-1", 5), usage("infra", "dns", 7)]);
-        assert_eq!(fake.usage(UsageKind::Pods, None).await.unwrap().len(), 2);
-        assert_eq!(fake.usage(UsageKind::Pods, Some("shop")).await.unwrap(), vec![usage("shop", "web-1", 5)]);
+        assert_eq!(fake.usage(UsageKind::Pods, None, None).await.unwrap().len(), 2);
+        assert_eq!(fake.usage(UsageKind::Pods, Some("shop"), None).await.unwrap(), vec![usage("shop", "web-1", 5)]);
         // Nodes are a separate answer, still absent.
-        assert!(matches!(fake.usage(UsageKind::Nodes, None).await, Err(ClusterError::MetricsNotServed)));
+        assert!(matches!(fake.usage(UsageKind::Nodes, None, None).await, Err(ClusterError::MetricsNotServed)));
         *fake.node_usage.lock().unwrap() = Some(vec![usage("", "n1", 100)]);
-        assert_eq!(fake.usage(UsageKind::Nodes, Some("ignored")).await.unwrap().len(), 1);
+        assert_eq!(fake.usage(UsageKind::Nodes, Some("ignored"), None).await.unwrap().len(), 1);
     }
 
     #[tokio::test]

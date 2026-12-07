@@ -174,10 +174,15 @@ pub trait Cluster: Send + Sync + 'static {
         field_selector: Option<&str>,
     ) -> Result<Vec<DynamicObject>, ClusterError>;
 
-    /// Current CPU and memory use from metrics.k8s.io; `namespace` is
-    /// ignored for nodes. [`ClusterError::MetricsNotServed`] if the cluster
-    /// has no metrics API.
-    async fn usage(&self, kind: UsageKind, namespace: Option<&str>) -> Result<Vec<Usage>, ClusterError>;
+    /// Current CPU and memory use from metrics.k8s.io; `namespace`
+    /// and `label_selector` are ignored for nodes. [`ClusterError::MetricsNotServed`]
+    /// if the cluster has no metrics API.
+    async fn usage(
+        &self,
+        kind: UsageKind,
+        namespace: Option<&str>,
+        label_selector: Option<&str>,
+    ) -> Result<Vec<Usage>, ClusterError>;
 
     /// Events about the object with this uid.
     async fn events_for(&self, namespace: Option<&str>, uid: &str) -> Result<Vec<Event>, ClusterError>;

@@ -292,9 +292,15 @@ impl Cluster for KubeCluster {
         }
     }
 
-    async fn usage(&self, kind: UsageKind, namespace: Option<&str>) -> Result<Vec<Usage>, ClusterError> {
+    async fn usage(
+        &self,
+        kind: UsageKind,
+        namespace: Option<&str>,
+        label_selector: Option<&str>,
+    ) -> Result<Vec<Usage>, ClusterError> {
+        let lp = label_selector.map_or_else(ListParams::default, |l| ListParams::default().labels(l));
         let req = ::kube::core::request::Request::new(metrics_path(kind, namespace))
-            .list(&ListParams::default())
+            .list(&lp)
             .map_err(|e| ClusterError::Other(e.to_string()))?;
         match self.client.request::<::kube::core::ObjectList<DynamicObject>>(req).await {
             // No metrics-server: the API group is missing (404) or its
@@ -693,8 +699,8 @@ fn usage_of(kind: UsageKind, obj: &DynamicObject) -> Usage {
     let (mut cpu_milli, mut mem_bytes) = (0, 0);
     let mut add = |u: &serde_json::Value| {
         let q = |key: &str| u.get(key).and_then(|v| v.as_str());
-        cpu_milli += q("cpu").and_then(quantity::cpu_milli).unwrap_or(0);
-        mem_bytes += q("memory").and_then(quantity::bytes).unwrap_or(0);
+        cpu_milli = u64::saturating_add(cpu_milli, q("cpu").and_then(quantity::cpu_milli).unwrap_or(0));
+        mem_bytes = u64::saturating_add(mem_bytes, q("memory").and_then(quantity::bytes).unwrap_or(0));
     };
     match kind {
         UsageKind::Nodes => obj.data.get("usage").into_iter().for_each(&mut add),
@@ -772,6 +778,29 @@ mod tests {
         .unwrap();
         let u = usage_of(UsageKind::Nodes, &node);
         assert_eq!((u.namespace.as_str(), u.name.as_str(), u.cpu_milli, u.mem_bytes), ("", "n1", 2000, 1 << 30));
+    }
+
+    #[test]
+    fn usage_counts_an_unparseable_quantity_as_zero_and_never_overflows() {
+        let pod: DynamicObject = serde_json::from_value(serde_json::json!({
+            "metadata": {"name": "odd", "namespace": "shop"},
+            "containers": [
+                {"name": "a", "usage": {"cpu": "lots", "memory": "128Mi"}},
+                {"name": "b", "usage": {"cpu": "100m", "memory": "plenty"}},
+                {"name": "c"},
+            ],
+        }))
+        .unwrap();
+        let u = usage_of(UsageKind::Pods, &pod);
+        assert_eq!((u.cpu_milli, u.mem_bytes), (100, 128 << 20));
+        let huge = serde_json::json!({"cpu": "18446744073709551Ki", "memory": "16000000000Ti"});
+        let pod: DynamicObject = serde_json::from_value(serde_json::json!({
+            "metadata": {"name": "big", "namespace": "shop"},
+            "containers": [{"name": "a", "usage": huge}, {"name": "b", "usage": huge}],
+        }))
+        .unwrap();
+        let u = usage_of(UsageKind::Pods, &pod);
+        assert!(u.cpu_milli >= 1 && u.mem_bytes >= 1, "sums saturate instead of panicking: {u:?}");
     }
 
     #[test]
