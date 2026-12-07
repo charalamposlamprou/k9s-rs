@@ -87,21 +87,23 @@ fn describe_parts(text: &str) -> Vec<(&str, Style)> {
     }
     let mut out = Vec::new();
     let mut start = 0;
+    let mut keyed = false;
     if let Some(colon) = body.find(':').filter(|&c| {
         let key = &body[..c];
         key.starts_with(|ch: char| ch.is_alphanumeric())
-            && key.chars().all(|ch| ch.is_alphanumeric() || matches!(ch, ' ' | '-' | '_' | '.'))
+            && key.chars().all(|ch| ch.is_alphanumeric() || matches!(ch, ' ' | '-' | '_' | '.' | '/'))
             && !key.contains("  ")
             && body[c + 1..].chars().next().is_none_or(|ch| ch == ' ')
     }) {
         start = indent + colon;
+        keyed = true;
         out.push((&text[..indent], plain));
-        out.push((&text[indent..start], theme::key()));
+        out.push((&text[indent..start], theme::yaml_key()));
     }
     // Words, with their byte ranges.
     let mut words: Vec<(usize, usize)> = Vec::new();
     let mut from = None;
-    for (i, ch) in text[start..].char_indices().map(|(i, c)| (i + start, c)) {
+    for (i, ch) in text[start + usize::from(keyed)..].char_indices().map(|(i, c)| (i + start + usize::from(keyed), c)) {
         match (ch.is_whitespace(), from) {
             (false, None) => from = Some(i),
             (true, Some(f)) => {
@@ -121,23 +123,34 @@ fn describe_parts(text: &str) -> Vec<(&str, Style)> {
         let t = t.trim_end_matches([',', ')', ':']);
         (a, a + t.len())
     };
+    // Only words in a value position count: a field's first value word or
+    // anything in parentheses, and a Conditions row's status column. Free
+    // text (an event's message) stays plain.
+    let status_col =
+        if keyed { None } else { body.find("  ").map(|g| indent + g + body[g..].len() - body[g..].trim_start().len()) };
+    let mut depth = 0usize;
     let mut at = start;
     let mut i = 0;
     while i < words.len() {
         let (a, b) = core(words[i]);
         let word = &text[a..b];
         let mut end = b;
+        depth += text[words[i].0..words[i].1].matches('(').count();
+        let in_value = depth > 0 || (keyed && i == 0) || status_col == Some(words[i].0);
+        depth = depth.saturating_sub(text[words[i].0..words[i].1].matches(')').count());
         let style = match word {
+            _ if !in_value => None,
             "CrashLoopBackOff" | "Error" | "OOMKilled" | "ImagePullBackOff" | "ErrImagePull" | "False" => {
                 Some(theme::error())
             }
-            "Running" | "True" | "Ready" => Some(theme::info()),
+            "Running" | "True" => Some(theme::ok()),
             "exit" if i + 2 < words.len() && &text[words[i + 1].0..words[i + 1].1] == "code" => {
                 let (na, nb) = core(words[i + 2]);
                 let n = &text[na..nb];
                 if !n.is_empty() && n.bytes().all(|d| d.is_ascii_digit()) && n.bytes().any(|d| d != b'0') {
                     end = nb;
                     i += 2;
+                    depth = depth.saturating_sub(text[words[i].0..words[i].1].matches(')').count());
                     Some(theme::error())
                 } else {
                     None

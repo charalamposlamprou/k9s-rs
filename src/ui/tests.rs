@@ -3924,14 +3924,21 @@ Containers:
     State:       Waiting (CrashLoopBackOff)
     Last state:  Terminated (Error, exit code 137)
     Ready:       False
-    Pulling:     ImagePullBackOff ErrImagePull OOMKilled Error
+    Pull:        ImagePullBackOff
+    Pull again:  ErrImagePull
+    Killed:      OOMKilled
+    Failed:      Error
+    Up:          Running, started 60m ago
     Clean:       Terminated (Completed, exit code 0)
 Conditions:
   Ready                        True
   Running                      ok
+  Ready                        False
+  kubectl.kubernetes.io/restartedAt: 2026
 Events:
   TYPE     REASON
   Warning  BackOff   Back-off restarting
+  Normal   Started   Error True Running seen
 ";
 
 fn describe_app() -> App {
@@ -3950,6 +3957,24 @@ fn describe_fg(app: &mut App, text: &str) -> Option<Color> {
     buf[(x, y)].fg.into()
 }
 
+/// The fg `at` columns into where `text` starts.
+fn describe_fg_at(app: &mut App, text: &str, at: u16) -> Option<Color> {
+    let buf = buffer_at(app, theme::Palette::dark(), 100, 30);
+    let (x, y) = find(&buf, text);
+    buf[(x + at, y)].fg.into()
+}
+
+#[test]
+fn describe_colours_the_light_skin_too() {
+    let light = theme::Palette::light();
+    let mut app = describe_app();
+    let buf = buffer_at(&mut app, light, 100, 30);
+    let (x, y) = find(&buf, "Ready:       False");
+    assert_eq!(buf[(x + 13, y)].fg, light.error);
+    let (x, y) = find(&buf, "Ready                        True");
+    assert_eq!(buf[(x + 29, y)].fg, light.ok);
+}
+
 #[test]
 fn describe_colours_fields_states_and_warnings_without_changing_text() {
     let dark = theme::Palette::dark();
@@ -3958,7 +3983,7 @@ fn describe_colours_fields_states_and_warnings_without_changing_text() {
     for line in CRASHY.lines() {
         assert!(screen.contains(line.trim_end()), "{line:?} changed in\n{screen}");
     }
-    for key in ["Name:", "Status:", "State:", "Last state:"] {
+    for key in ["Name:", "Status:", "State:", "Last state:", "kubectl.kubernetes.io/restartedAt:"] {
         assert_eq!(describe_fg(&mut app, key), Some(dark.accent), "{key}");
     }
     for bad in
@@ -3967,8 +3992,17 @@ fn describe_colours_fields_states_and_warnings_without_changing_text() {
         assert_eq!(describe_fg(&mut app, bad), Some(dark.error), "{bad}");
     }
     assert_ne!(describe_fg(&mut app, "exit code 0"), Some(dark.error), "a zero exit code is not an error");
-    for good in ["True", "Running  ", "Ready  "] {
+    for good in ["True", "Running,"] {
         assert_eq!(describe_fg(&mut app, good), Some(dark.ok), "{good}");
+    }
+    // A Conditions row: the type word is plain, the status carries the colour.
+    assert_ne!(describe_fg(&mut app, "Ready                        False"), Some(dark.ok));
+    assert_ne!(describe_fg(&mut app, "Ready                        False"), Some(dark.error));
+    assert_eq!(describe_fg_at(&mut app, "Ready                        False", 29), Some(dark.error));
+    // Free text is plain.
+    for (row, at) in [("Error True Running", 0), ("Error True Running", 6), ("Error True Running", 11)] {
+        let fg = describe_fg_at(&mut app, row, at);
+        assert!(fg != Some(dark.error) && fg != Some(dark.ok), "{row} +{at}");
     }
     assert_eq!(describe_fg(&mut app, "Warning"), Some(dark.warn));
     assert_eq!(describe_fg(&mut app, "Back-off"), Some(dark.warn));
@@ -3981,7 +4015,7 @@ fn a_search_match_in_a_coloured_describe_value_keeps_the_match_style() {
     keys(&mut app, "/OOMKilled\n");
     let buf = buffer_at(&mut app, dark, 100, 30);
     // Not the title, which echoes the search.
-    let (x, y) = find(&buf, "ErrImagePull OOMKilled");
+    let (x, y) = find(&buf, "Killed:      OOMKilled");
     let x = x + 13;
     assert_eq!(buf[(x, y)].bg, dark.accent, "the current match, not the error colour");
     assert_eq!(buf[(x, y)].fg, dark.on_accent);
