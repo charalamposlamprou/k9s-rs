@@ -190,24 +190,25 @@ impl Drop for TuiGuard {
     }
 }
 
-/// Runs `connect` on the runtime while `detect` asks the terminal here, and
+/// Runs `prepare` on the runtime while `detect` asks the terminal here, and
 /// returns both once both are done: startup waits for the slower of the two,
-/// not for one after the other. `connect` must not write to the terminal,
-/// and its outcome (an error too) is only acted on once `detect` is done.
-pub fn connect_while_detecting<T: Send + 'static>(
+/// not for one after the other. `prepare` must leave the terminal alone (no
+/// credential plugin: see [`KubeCluster::prepare`]), and its outcome, an
+/// error too, is only acted on once `detect` is done.
+pub fn prepare_while_detecting<T: Send + 'static>(
     rt: &Runtime,
-    connect: impl Future<Output = Result<T>> + Send + 'static,
+    prepare: impl Future<Output = Result<T>> + Send + 'static,
     detect: impl FnOnce() -> Option<bool>,
 ) -> (Result<T>, Option<bool>) {
-    let connecting = rt.spawn(connect);
+    let preparing = rt.spawn(prepare);
     let dark = detect();
-    let connected = match rt.block_on(connecting) {
+    let prepared = match rt.block_on(preparing) {
         Ok(res) => res,
         // As if it had run here: a panic stays a panic.
         Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
         Err(e) => Err(e.into()),
     };
-    (connected, dark)
+    (prepared, dark)
 }
 
 /// `dark_background` is what [`background::detect`] found (dark if it
@@ -1529,22 +1530,22 @@ mod tests {
     const SLOW: Duration = Duration::from_millis(300);
 
     #[test]
-    fn connect_runs_while_the_terminal_answers() {
+    fn the_kubeconfig_is_read_while_the_terminal_answers() {
         let rt = runtime();
-        let started = std::time::Instant::now();
-        let connect = async {
-            tokio::time::sleep(SLOW).await;
+        let prepared = Arc::new(AtomicBool::new(false));
+        let done = prepared.clone();
+        let prepare = async move {
+            tokio::time::sleep(SLOW / 3).await;
+            done.store(true, Ordering::SeqCst);
             Ok("cluster")
         };
         let detect = || {
             std::thread::sleep(SLOW);
-            Some(false)
+            // Ready before the terminal answered: the two overlapped.
+            prepared.load(Ordering::SeqCst)
         };
-        let (cluster, dark) = connect_while_detecting(&rt, connect, detect);
-        let took = started.elapsed();
-        assert_eq!((cluster.unwrap(), dark), ("cluster", Some(false)));
-        // The slower of the two, not both in turn.
-        assert!(took >= SLOW && took < SLOW * 3 / 2, "took {took:?}");
+        let (cluster, overlapped) = prepare_while_detecting(&rt, prepare, || Some(detect()));
+        assert_eq!((cluster.unwrap(), overlapped), ("cluster", Some(true)));
     }
 
     #[test]
@@ -1562,7 +1563,7 @@ mod tests {
             detected.store(true, Ordering::SeqCst);
             None
         };
-        let (cluster, dark) = connect_while_detecting(&rt, connect, detect);
+        let (cluster, dark) = prepare_while_detecting(&rt, connect, detect);
         // Detection finished before the error was handed back.
         assert!(detected.load(Ordering::SeqCst));
         assert_eq!(dark, None);
@@ -1579,7 +1580,7 @@ mod tests {
             #[allow(unreachable_code)]
             Ok(())
         };
-        let _ = connect_while_detecting(&rt, connect, || None);
+        let _ = prepare_while_detecting(&rt, connect, || None);
     }
 
     #[tokio::test]

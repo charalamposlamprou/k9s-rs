@@ -73,14 +73,17 @@ fn main() -> Result<()> {
         bail!("k9s-rs needs an interactive terminal");
     }
     // Before the TUI, so the reply never reaches the key reader; once, as
-    // the background doesn't change with the context. The connect runs
-    // meanwhile.
+    // the background doesn't change with the context. The kubeconfig is
+    // read meanwhile; the credentials only after, as a plugin that asks
+    // for them (`exec`) gets the terminal, which must be back to normal.
     let detect = || if config.may_use_auto_skin() { tui::background::detect() } else { None };
     let (start, dark_background) = match start {
         Startup::Connect(name) => {
             let (opts, settings) = connect_opts(&config, args.kubeconfig.clone(), &name, args.readonly);
-            let (cluster, dark) = tui::connect_while_detecting(&rt, KubeCluster::connect(opts), detect);
-            (Begin::Connected(Box::new(cluster.context("connecting")?), settings), dark)
+            let (prepared, dark) = tui::prepare_while_detecting(&rt, KubeCluster::prepare(opts), detect);
+            let _runtime = rt.enter();
+            let cluster = prepared.and_then(|p| p.connect()).context("connecting")?;
+            (Begin::Connected(Box::new(cluster), settings), dark)
         }
         Startup::Pick { reason } => (Begin::Pick(reason), detect()),
     };

@@ -68,19 +68,46 @@ const RESTARTED_AT: &str = "kubectl.kubernetes.io/restartedAt";
 /// bash if the image has it, else sh.
 const SHELL: &str = "command -v bash >/dev/null 2>&1 && exec bash || exec sh";
 
+/// A context's kubeconfig, read and resolved: all of a connect but the
+/// credentials. Nothing runs (no exec plugin) and the terminal isn't used,
+/// so it can be done while the terminal is being asked something.
+pub struct Prepared {
+    info: ClusterInfo,
+    contexts: Vec<ClusterInfo>,
+    config: Config,
+    readonly: bool,
+    cli_readonly: bool,
+}
+
+impl Prepared {
+    /// Builds the client. A credential plugin (`exec`: `aws eks get-token`,
+    /// kubelogin) runs here, with the terminal's stdin and stderr, so the
+    /// terminal must be the user's. Needs the runtime: the client spawns a task.
+    pub fn connect(self) -> Result<KubeCluster> {
+        let client = Client::try_from(self.config)?;
+        let readonly = AtomicBool::new(self.readonly);
+        Ok(KubeCluster { info: self.info, contexts: self.contexts, client, readonly, cli_readonly: self.cli_readonly })
+    }
+}
+
 impl KubeCluster {
     /// Builds a client for a kubeconfig context. Nothing is sent to the API
     /// server yet, so this doesn't fail when the cluster is down.
     pub async fn connect(opts: ConnectOpts) -> Result<Self> {
+        Self::prepare(opts).await?.connect()
+    }
+
+    /// The first half of [`connect`](Self::connect): the kubeconfig, without
+    /// the credentials.
+    pub async fn prepare(opts: ConnectOpts) -> Result<Prepared> {
         let kubeconfig = read_kubeconfig(&opts)?;
         let info = resolve_info(&kubeconfig, opts.context.as_deref())?;
         let contexts = contexts_from(&kubeconfig)?.all;
         let options = KubeConfigOptions { context: Some(info.context.clone()), ..Default::default() };
         let config = Config::from_custom_kubeconfig(kubeconfig, &options).await?;
         let info = ClusterInfo { server: config.cluster_url.to_string(), ..info };
-        let client = Client::try_from(config)?;
-        let readonly = AtomicBool::new(opts.readonly || opts.cli_readonly);
-        Ok(Self { info, contexts, client, readonly, cli_readonly: opts.cli_readonly })
+        let readonly = opts.readonly || opts.cli_readonly;
+        Ok(Prepared { info, contexts, config, readonly, cli_readonly: opts.cli_readonly })
     }
 
     pub fn client(&self) -> &Client {
@@ -481,7 +508,7 @@ impl Cluster for KubeCluster {
 
     fn watch(&self, kind: &ResourceKind, params: &WatchParams) -> BoxStream<'static, WatchEvent> {
         let api = self.dynamic_api(kind, params.namespace.as_deref());
-        let mut config = watcher::Config::default().page_size(500);
+        let mut config = watcher::Config::default().page_size(super::LIST_PAGE);
         if let Some(selector) = &params.label_selector {
             config = config.labels(selector);
         }
@@ -920,6 +947,44 @@ users:
             let d = b.next().unwrap();
             assert!(d >= Duration::from_secs(1) && d <= Duration::from_secs(10), "{d:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_credential_plugin_runs_on_connect_not_on_prepare() {
+        let dir = std::env::temp_dir().join(format!("k9srs-exec-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (path, ran) = (dir.join("kubeconfig"), dir.join("ran"));
+        let kubeconfig = format!(
+            r#"
+apiVersion: v1
+kind: Config
+current-context: eks
+contexts:
+  - name: eks
+    context: {{ cluster: c, user: u }}
+clusters:
+  - name: c
+    cluster: {{ server: "https://eks.example:443" }}
+users:
+  - name: u
+    user:
+      exec:
+        apiVersion: client.authentication.k8s.io/v1beta1
+        command: /bin/sh
+        args: ["-c", "touch '{}'; exit 1"]
+        interactiveMode: Never
+"#,
+            ran.display()
+        );
+        std::fs::write(&path, kubeconfig).unwrap();
+        let opts = ConnectOpts { kubeconfig: Some(path), ..Default::default() };
+        // The half that runs while the terminal is asked leaves the plugin alone.
+        let prepared = KubeCluster::prepare(opts).await.unwrap();
+        assert!(!ran.exists(), "the plugin ran while preparing");
+        // The credentials are the second half's.
+        assert!(prepared.connect().is_err());
+        assert!(ran.exists(), "the plugin didn't run on connect");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

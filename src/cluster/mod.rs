@@ -94,6 +94,11 @@ pub struct LogOpts {
     pub since_seconds: Option<i64>,
 }
 
+/// Objects per page of a watch's initial list. The feed reads a page ahead
+/// ([`crate::feed::read_ahead`]), so the next page is fetched while this one
+/// is projected.
+pub const LIST_PAGE: u32 = 500;
+
 /// kube's watcher events, minus its type parameter, plus errors (the
 /// watcher retries those itself, with backoff).
 #[derive(Debug, Clone)]

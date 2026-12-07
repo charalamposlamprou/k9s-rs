@@ -9,14 +9,14 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use futures::StreamExt;
 use futures::stream::BoxStream;
+use futures::{FutureExt, StreamExt};
 use kube::core::DynamicObject;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::time::Instant;
 
 use crate::app::{AppEvent, ViewId};
-use crate::cluster::WatchEvent;
+use crate::cluster::{LIST_PAGE, WatchEvent};
 use crate::model::age;
 use crate::model::columns::ColumnSet;
 use crate::model::row::RowRef;
@@ -79,19 +79,29 @@ fn changed(deadline: &mut Option<Instant>, ready: bool) {
     }
 }
 
-/// How many events [`read_ahead`] holds: a list page (the watch's page size).
-pub const AHEAD: usize = 500;
-
 /// `events`, pulled on a task of their own up to `ahead` events before they
 /// are taken, so a list's next page is fetched while this one is projected
-/// rather than after. Dropping the stream stops the task, and the watch.
+/// rather than after. With `ahead` a page, about two pages are held at once:
+/// the one waiting here and the one the watch is decoding. Dropping the
+/// stream stops the task, and the watch; a panic in the watch ends the
+/// stream, and is logged.
 pub fn read_ahead<T: Send + 'static>(mut events: BoxStream<'static, T>, ahead: usize) -> BoxStream<'static, T> {
     let (tx, rx) = tokio::sync::mpsc::channel(ahead);
-    let pull = tokio::spawn(async move {
+    let pull = async move {
         while let Some(event) = events.next().await {
             if tx.send(event).await.is_err() {
                 break;
             }
+        }
+    };
+    let pull = tokio::spawn(async move {
+        if let Err(panic) = std::panic::AssertUnwindSafe(pull).catch_unwind().await {
+            let why = panic
+                .downcast_ref::<&str>()
+                .map(|s| s.to_string())
+                .or_else(|| panic.downcast_ref::<String>().cloned())
+                .unwrap_or_default();
+            tracing::error!("watch read-ahead stopped: {why}");
         }
     });
     let stop = AbortOnDrop(pull);
@@ -116,7 +126,7 @@ pub async fn run(
     columns: Arc<ColumnSet>,
     tx: UnboundedSender<AppEvent>,
 ) {
-    let mut events = read_ahead(events, AHEAD);
+    let mut events = read_ahead(events, LIST_PAGE as usize);
     // By object (uid); most objects make one row, a pod's containers several.
     let mut rows: HashMap<String, Vec<RowRef>> = HashMap::new();
     // Rows of a (re)list in progress; they replace `rows` on InitDone.
@@ -388,6 +398,13 @@ mod tests {
             tokio::task::yield_now().await;
         }
         panic!("the source outlived its reader");
+    }
+
+    #[tokio::test]
+    async fn a_panicking_watch_ends_the_read_ahead() {
+        let source = stream::iter([1, 2]).map(|i| if i == 2 { panic!("watch bug") } else { i }).boxed();
+        let got: Vec<i32> = read_ahead(source, 4).collect().await;
+        assert_eq!(got, [1]);
     }
 
     #[tokio::test(start_paused = true)]
