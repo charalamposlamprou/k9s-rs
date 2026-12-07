@@ -136,7 +136,41 @@ fn all_namespaces_adds_the_namespace_column() {
 fn prompt_with_completion() {
     let mut app = app("shop", false);
     keys(&mut app, ":de");
-    insta::assert_snapshot!(render(&mut app));
+    press(&mut app, KeyCode::Down);
+    let screen = render_at(&mut app, 120, 40);
+    assert_eq!(screen.matches('▸').count(), 1, "the highlighted row carries a marker: {screen}");
+    insta::assert_snapshot!(screen);
+}
+
+#[test]
+fn prompt_list_at_80x24() {
+    let mut app = app("shop", false);
+    pods(&mut app, &[("shop", "web-1", 45), ("shop", "api-7f9c", 3 * 86400)]);
+    keys(&mut app, ":s");
+    insta::assert_snapshot!(render_at(&mut app, 80, 24));
+}
+
+#[test]
+fn prompt_list_shrinks_and_never_leaves_its_place() {
+    for (w, h) in [(80, 24), (40, 10), (20, 6), (12, 5), (80, 4)] {
+        let mut app = app("shop", false);
+        keys(&mut app, ":s");
+        let screen = render_at(&mut app, w, h);
+        let lines: Vec<&str> = screen.lines().map(|l| l.trim_matches('"')).collect();
+        assert_eq!(lines.len(), h as usize, "{w}x{h}");
+        assert!(lines.iter().all(|l| l.chars().count() == w as usize), "{w}x{h}: {screen}");
+        let prompt = lines.iter().position(|l| l.starts_with(" :s")).unwrap_or_else(|| panic!("{w}x{h}: {screen}"));
+        assert!(lines[prompt].trim_end().ends_with(":s"), "the prompt line is not covered at {w}x{h}: {screen}");
+    }
+}
+
+#[test]
+fn an_empty_prompt_lists_recent_commands() {
+    let mut app = app("shop", false);
+    keys(&mut app, ":svc\n");
+    keys(&mut app, ":");
+    let screen = render_at(&mut app, 80, 24);
+    assert!(screen.contains("svc") && screen.contains("recent"), "{screen}");
 }
 
 #[test]
@@ -596,9 +630,11 @@ fn help_scrolls_when_the_screen_is_too_short() {
     assert!(top.contains("j k scroll") && top.contains("describe") && !top.contains("sort by name"), "{top}");
     keys(&mut app, "j".repeat(40).as_str());
     let end = render_at(&mut app, 120, 24);
-    assert!(end.contains("sort by name") && end.contains("quit") && !end.contains("open: pods of"), "{end}");
-    keys(&mut app, "k");
-    assert!(render_at(&mut app, 120, 24).contains("sort by name"));
+    assert!(end.contains("a color skin") && end.contains("quit") && !end.contains("open: pods of"), "{end}");
+    // The Logs section grew a line, so one more step up than it once took.
+    keys(&mut app, "kk");
+    let up = render_at(&mut app, 120, 24);
+    assert!(up.contains("sort by name"), "k scrolls back up: {up}");
 }
 
 #[test]
@@ -856,12 +892,16 @@ fn a_403_without_a_message_has_no_blank_reason_line() {
 }
 
 fn explain_app(findings: Vec<crate::model::explain::Finding>) -> App {
+    explain_app_of("web-crash", "Pod/web-crash is CrashLoopBackOff (0/1 ready)", findings)
+}
+
+fn explain_app_of(pod: &str, headline: &str, findings: Vec<crate::model::explain::Finding>) -> App {
     use crate::app::Effect;
     let mut app = app("shop", false);
-    pods(&mut app, &[("shop", "web-crash", 45)]);
+    pods(&mut app, &[("shop", pod, 45)]);
     let effects = press(&mut app, KeyCode::Char('X'));
     let Effect::Explain { view, .. } = effects[0] else { panic!("{effects:?}") };
-    app.update(AppEvent::Explained { view, report: Ok(findings) });
+    app.update(AppEvent::Explained { view, headline: headline.into(), report: Ok(findings) });
     app
 }
 
@@ -872,6 +912,7 @@ fn findings() -> Vec<crate::model::explain::Finding> {
         title: title.into(),
         detail: detail.into(),
         evidence: Evidence::None,
+        group: crate::model::explain::Group::Containers,
     };
     vec![
         f(
@@ -897,6 +938,70 @@ fn explain_view_clips_details_to_one_line() {
     insta::assert_snapshot!(render_at(&mut app, 70, 12));
 }
 
+fn badimage_findings() -> Vec<crate::model::explain::Finding> {
+    use crate::model::explain::{Evidence, Finding, Group, Severity};
+    let events = Evidence::Events { namespace: Some("shop".into()), uid: "u".into(), label: "pod/web-badimage".into() };
+    let evidence = |title: &str, detail: &str| Finding {
+        severity: Severity::Info,
+        title: title.into(),
+        detail: detail.into(),
+        evidence: events.clone(),
+        group: Group::Evidence,
+    };
+    vec![
+        Finding {
+            severity: Severity::Error,
+            title: "web: image can't be pulled".into(),
+            detail: "Back-off pulling image \"nginx:nope\"".into(),
+            evidence: Evidence::None,
+            group: Group::Containers,
+        },
+        evidence("08:00:12  BackOff", "Back-off pulling image \"nginx:nope\""),
+        evidence("07:59:58  Failed", "Error: ImagePullBackOff"),
+        evidence("07:59:31  Failed", "Failed to pull image \"nginx:nope\": not found"),
+    ]
+}
+
+#[test]
+fn explain_view_of_a_bad_image_pod_shows_headline_groups_and_evidence() {
+    let mut app =
+        explain_app_of("web-badimage", "Pod/web-badimage is ImagePullBackOff (0/1 ready)", badimage_findings());
+    let screen = render_at(&mut app, 70, 19);
+    assert!(screen.contains("explain pod/web-badimage · 1 finding"), "{screen}");
+    insta::assert_snapshot!(screen);
+}
+
+#[test]
+fn explain_view_of_a_healthy_object_has_no_empty_headings() {
+    use crate::model::explain::{Evidence, Finding, Group, Severity};
+    let ok = Finding {
+        severity: Severity::Info,
+        title: "No problems found".into(),
+        detail: String::new(),
+        evidence: Evidence::None,
+        group: Group::Healthy,
+    };
+    let mut app = explain_app_of("web-ok", "Deployment/web is Ready (3/3)", vec![ok]);
+    let screen = render_at(&mut app, 70, 10);
+    assert!(screen.contains("Deployment/web is Ready (3/3)") && screen.contains("No problems found"), "{screen}");
+    assert!(screen.contains("no findings") && !screen.contains("0 findings"), "{screen}");
+    insta::assert_snapshot!(screen);
+    for heading in ["Containers", "Recent evidence", "Volumes", "Scheduling", "rollout", "Other"] {
+        assert!(!screen.contains(heading), "{heading} in {screen}");
+    }
+}
+
+#[test]
+fn explain_view_scrolls_with_the_headline_and_a_heading_kept() {
+    let mut app =
+        explain_app_of("web-badimage", "Pod/web-badimage is ImagePullBackOff (0/1 ready)", badimage_findings());
+    keys(&mut app, "G");
+    // Headline (2 rows), heading, one evidence line: the last entry stays in view under its heading.
+    let screen = render_at(&mut app, 70, 10);
+    assert!(screen.contains("Pod/web-badimage is") && screen.contains("Recent evidence"), "{screen}");
+    assert!(screen.contains("07:59:31"), "{screen}");
+}
+
 #[test]
 fn explain_view_loading_and_failed() {
     let mut app = app("shop", false);
@@ -905,7 +1010,7 @@ fn explain_view_loading_and_failed() {
     let crate::app::Effect::Explain { view, .. } = effects[0] else { panic!("{effects:?}") };
     let screen = render_at(&mut app, 70, 8);
     assert!(screen.contains("explain pod/web-1") && screen.contains("loading…"), "{screen}");
-    app.update(AppEvent::Explained { view, report: Err("pods \"web-1\" not found".into()) });
+    app.update(AppEvent::Explained { view, headline: String::new(), report: Err("pods \"web-1\" not found".into()) });
     let screen = render_at(&mut app, 70, 8);
     assert!(screen.contains("pods \"web-1\" not found") && !screen.contains("loading"), "{screen}");
 }
@@ -913,12 +1018,12 @@ fn explain_view_loading_and_failed() {
 #[test]
 fn explain_view_scrolls_to_keep_the_selection_visible() {
     let mut app = explain_app(findings());
-    // Only two lines fit: the selection must stay on screen.
+    // Only one line fits under the headline and a heading: the selection must stay on screen.
     keys(&mut app, "G");
-    let screen = render_at(&mut app, 70, 8);
-    assert!(screen.contains("image pulled") && !screen.contains("CrashLoopBackOff"), "{screen}");
+    let screen = render_at(&mut app, 70, 10);
+    assert!(screen.contains("image pulled") && !screen.contains("app: CrashLoopBackOff"), "{screen}");
     keys(&mut app, "g");
-    assert!(render_at(&mut app, 70, 8).contains("CrashLoopBackOff"));
+    assert!(render_at(&mut app, 70, 10).contains("app: CrashLoopBackOff"));
 }
 
 #[test]
@@ -938,6 +1043,19 @@ fn explain_hints_and_help() {
     pods(&mut app, &[("shop", "web-1", 45)]);
     let hints = grid(&render_at(&mut app, 200, 6));
     assert!(hints.contains("<d> desc") && hints.contains("<X> explain"), "{hints}");
+}
+
+#[test]
+fn explain_enter_hint_says_events_on_a_recent_evidence_row() {
+    let mut app = explain_app_of("web-badimage", "Pod/web-badimage is ImagePullBackOff", badimage_findings());
+    let hints = grid(&render_at(&mut app, 120, 8));
+    assert!(hints.contains("<enter> describe"), "{hints}");
+    keys(&mut app, "j");
+    let hints = grid(&render_at(&mut app, 120, 8));
+    assert!(hints.contains("<enter> events") && !hints.contains("<enter> describe"), "{hints}");
+    keys(&mut app, "?");
+    let screen = render_at(&mut app, 120, 30);
+    assert!(screen.contains("recent evidence"), "{screen}");
 }
 
 #[test]
@@ -1412,7 +1530,7 @@ fn badge_readonly_and_a_flash_fit_80_columns() {
     insta::assert_snapshot!(screen);
     for (w, h) in [(120, 36), (200, 50)] {
         let screen = render_at(&mut app, w, h);
-        let lines: Vec<&str> = screen.lines().collect();
+        let lines: Vec<&str> = screen.lines().map(|l| l.trim_matches('"')).collect();
         assert!(lines[0].contains(" PRODUCTION-E dev ") && lines[0].contains("READONLY"), "{w}: {}", lines[0]);
         assert!(lines[h as usize - 4].contains("pods(shop)"), "{w}");
     }
@@ -3809,4 +3927,283 @@ fn events_of_another_group_keep_their_name_and_their_keys() {
     assert!(screen.contains("NAME") && screen.contains("web-1.a"), "{screen}");
     let g = grid(&screen);
     assert!(g.contains("owner") && g.contains("explain"), "{g}");
+}
+
+// ---- M23: describe in colour ----------------------------------------------
+
+const CRASHY: &str = "\
+Name:            crashy
+Status:          CrashLoopBackOff
+Containers:
+  app:
+    State:       Waiting (CrashLoopBackOff)
+    Last state:  Terminated (Error, exit code 137)
+    Ready:       false
+    Restarts:    7
+    Pull:        ImagePullBackOff
+    Pull again:  ErrImagePull
+    Killed:      OOMKilled
+    Failed:      Error
+    Up:          Running, started 60m ago
+    Clean:       Terminated (Completed, exit code 0)
+    Phase:       Failed
+    Reason:      Evicted
+    Config:      CreateContainerConfigError
+    Image:       InvalidImageName
+    Run:         ContainerCannotRun
+    Init:        Init:CrashLoopBackOff
+    Init fail:   Init:Error
+Conditions:
+  Ready                        True
+  Running                      ok
+  Ready                        False
+  MemoryPressure       False    KubeletHasSufficientMemory
+  DiskPressure         True     KubeletHasDiskPressure
+  NetworkUnavailable   False    RouteCreated
+  kubectl.kubernetes.io/restartedAt: 2026
+Events:
+  TYPE     REASON
+  Warning  BackOff   Back-off restarting
+  Normal   Started   Error True Running seen
+";
+
+fn describe_app() -> App {
+    let mut app = app("shop", false);
+    pods(&mut app, &[("shop", "crashy", 45)]);
+    let effects = press(&mut app, KeyCode::Char('d'));
+    let crate::app::Effect::Fetch { view, .. } = effects[0] else { panic!() };
+    app.update(AppEvent::Text { view, text: Ok(CRASHY.into()) });
+    app
+}
+
+/// The fg of the cell where `text` starts, in a 100x30 frame.
+fn describe_fg(app: &mut App, text: &str) -> Option<Color> {
+    let buf = buffer_at(app, theme::Palette::dark(), 100, 60);
+    let (x, y) = find(&buf, text);
+    buf[(x, y)].fg.into()
+}
+
+/// The fg `at` columns into where `text` starts.
+fn describe_fg_at(app: &mut App, text: &str, at: u16) -> Option<Color> {
+    let buf = buffer_at(app, theme::Palette::dark(), 100, 60);
+    let (x, y) = find(&buf, text);
+    buf[(x + at, y)].fg.into()
+}
+
+#[test]
+fn describe_colours_the_light_skin_too() {
+    let light = theme::Palette::light();
+    let mut app = describe_app();
+    let buf = buffer_at(&mut app, light, 100, 60);
+    let (x, y) = find(&buf, "Ready:       false");
+    assert_eq!(buf[(x + 13, y)].fg, light.error);
+    let (x, y) = find(&buf, "Ready                        True");
+    assert_eq!(buf[(x + 29, y)].fg, light.ok);
+}
+
+#[test]
+fn describe_colours_fields_states_and_warnings_without_changing_text() {
+    let dark = theme::Palette::dark();
+    let mut app = describe_app();
+    let screen = render_at(&mut app, 100, 60);
+    for line in CRASHY.lines() {
+        assert!(screen.contains(line.trim_end()), "{line:?} changed in\n{screen}");
+    }
+    for key in ["Name:", "Status:", "State:", "Last state:", "kubectl.kubernetes.io/restartedAt:"] {
+        assert_eq!(describe_fg(&mut app, key), Some(dark.accent), "{key}");
+    }
+    for bad in [
+        "CrashLoopBackOff)",
+        "Error,",
+        "exit code 137",
+        "False",
+        "false",
+        "ImagePullBackOff",
+        "ErrImagePull",
+        "OOMKilled",
+    ] {
+        assert_eq!(describe_fg(&mut app, bad), Some(dark.error), "{bad}");
+    }
+    assert_ne!(describe_fg(&mut app, "exit code 0"), Some(dark.error), "a zero exit code is not an error");
+    for good in ["True", "Running,"] {
+        assert_eq!(describe_fg(&mut app, good), Some(dark.ok), "{good}");
+    }
+    // A Conditions row: the type word is plain, the status carries the colour.
+    assert_ne!(describe_fg(&mut app, "Ready                        False"), Some(dark.ok));
+    assert_ne!(describe_fg(&mut app, "Ready                        False"), Some(dark.error));
+    assert_eq!(describe_fg_at(&mut app, "Ready                        False", 29), Some(dark.error));
+    // Free text is plain.
+    for (row, at) in [("Error True Running", 0), ("Error True Running", 6), ("Error True Running", 11)] {
+        let fg = describe_fg_at(&mut app, row, at);
+        assert!(fg != Some(dark.error) && fg != Some(dark.ok), "{row} +{at}");
+    }
+    assert_eq!(describe_fg(&mut app, "Warning"), Some(dark.warn));
+    assert_eq!(describe_fg(&mut app, "Back-off"), Some(dark.warn));
+}
+
+#[test]
+fn describe_colours_more_trouble_words_and_init_prefixes() {
+    let dark = theme::Palette::dark();
+    let mut app = describe_app();
+    for bad in [
+        "Failed\n",
+        "Evicted",
+        "CreateContainerConfigError",
+        "InvalidImageName",
+        "ContainerCannotRun",
+        "Init:CrashLoopBackOff",
+        "Init:Error",
+    ] {
+        let bad = bad.trim_end();
+        let bad = if bad == "Failed" { "Phase:       Failed" } else { bad };
+        let at = if bad.starts_with("Phase") { 13 } else { 0 };
+        assert_eq!(describe_fg_at(&mut app, bad, at), Some(dark.error), "{bad}");
+    }
+}
+
+#[test]
+fn describe_inverts_the_pressure_and_network_conditions() {
+    let dark = theme::Palette::dark();
+    let mut app = describe_app();
+    // On a node a healthy `False` here is good, and `True` is trouble.
+    let at = |app: &mut App, row: &str| describe_fg_at(app, row, 21);
+    assert_eq!(at(&mut app, "MemoryPressure       False"), Some(dark.ok));
+    assert_eq!(at(&mut app, "NetworkUnavailable   False"), Some(dark.ok));
+    assert_eq!(at(&mut app, "DiskPressure         True"), Some(dark.error));
+}
+
+#[test]
+fn the_describe_fixture_matches_real_pod_describe_output() {
+    let pod: kube::api::DynamicObject = serde_json::from_value(serde_json::json!({
+        "apiVersion": "v1", "kind": "Pod",
+        "metadata": {"name": "crashy", "namespace": "shop"},
+        "spec": {"containers": [{"name": "app", "image": "nginx:1.27"}]},
+        "status": {"containerStatuses": [{"name": "app", "ready": false, "restartCount": 7, "image": "nginx",
+            "imageID": "", "state": {"waiting": {"reason": "CrashLoopBackOff"}},
+            "lastState": {"terminated": {"reason": "Error", "exitCode": 137}}}]}
+    }))
+    .unwrap();
+    let real = crate::render::describe::render(&pod, &[], 0);
+    for line in real.lines().skip_while(|l| *l != "Containers:").take_while(|l| !l.is_empty()) {
+        if !line.contains("Image:") {
+            assert!(CRASHY.lines().any(|l| l == line), "{line:?} drifted from CRASHY");
+        }
+    }
+}
+
+#[test]
+fn a_search_match_in_a_coloured_describe_value_keeps_the_match_style() {
+    let dark = theme::Palette::dark();
+    let mut app = describe_app();
+    keys(&mut app, "/OOMKilled\n");
+    let buf = buffer_at(&mut app, dark, 100, 30);
+    // Not the title, which echoes the search.
+    let (x, y) = find(&buf, "Killed:      OOMKilled");
+    let x = x + 13;
+    assert_eq!(buf[(x, y)].bg, dark.accent, "the current match, not the error colour");
+    assert_eq!(buf[(x, y)].fg, dark.on_accent);
+    // A match across a key and its value, too.
+    press(&mut app, KeyCode::Esc);
+    keys(&mut app, "/Last state:  Term\n");
+    let buf = buffer_at(&mut app, dark, 100, 30);
+    let (x, y) = find(&buf, "    Last state:");
+    let x = x + 4;
+    assert_eq!((buf[(x, y)].bg, buf[(x + 12, y)].bg), (dark.accent, dark.accent));
+}
+
+fn json_logs(lines: &[&str]) -> App {
+    let mut app = app("shop", false);
+    pods(&mut app, &[("shop", "web-1", 45)]);
+    let effects = press(&mut app, KeyCode::Char('l'));
+    let crate::app::Effect::Logs { view, .. } = effects[0] else { panic!("{effects:?}") };
+    let lines = lines.iter().map(|l| format!("2026-01-01T00:00:00.000000000Z {l}")).collect();
+    app.update(AppEvent::LogLines { view, lines });
+    app
+}
+
+const JSON_ERR: &str = r#"{"level":"error","msg":"boom","user":"a","n":3}"#;
+
+#[test]
+fn json_lines_are_pretty_printed_with_the_level_coloured() {
+    let dark = theme::Palette::dark();
+    let mut app =
+        json_logs(&[JSON_ERR, r#"{"lvl":"warn","message":"slow","dur":1.5}"#, r#"{"severity":"info","msg":"ok"}"#]);
+    let raw = render(&mut app);
+    assert!(raw.contains(r#""level":"error""#) && !raw.contains("json"), "off by default: {raw}");
+    keys(&mut app, "J");
+    let screen = render(&mut app);
+    assert!(screen.contains("ERROR boom user=a n=3"), "{screen}");
+    assert!(screen.contains("WARN  slow dur=1.5"), "{screen}");
+    assert!(screen.contains("INFO  ok"), "{screen}");
+    assert!(screen.lines().nth(1).unwrap().contains("wrap json"), "json among the mode words: {screen}");
+    let buf = buffer_with(dark, &mut app);
+    let (x, y) = find(&buf, "ERROR");
+    assert_eq!(buf[(x, y)].fg, theme::with(dark, || theme::error().fg.unwrap()));
+    let (x, y) = find(&buf, "WARN");
+    assert_eq!(buf[(x, y)].fg, dark.warn);
+    keys(&mut app, "J");
+    assert!(render(&mut app).contains(r#""level":"error""#));
+}
+
+#[test]
+fn json_lines_drop_their_own_time_unless_timestamps_are_on() {
+    let mut app =
+        json_logs(&[r#"{"ts":"T-1","level":"info","msg":"hi","time":"T-2"}"#, r#"{"time":1700000000,"msg":"n"}"#]);
+    keys(&mut app, "J");
+    let screen = render(&mut app);
+    assert!(screen.contains("INFO  hi") && !screen.contains("T-1"), "{screen}");
+    keys(&mut app, "t");
+    let screen = render(&mut app);
+    assert!(screen.contains("2026-01-01T00:00:00.000000000Z T-1 INFO  hi time=T-2"), "{screen}");
+    assert!(screen.contains("1700000000 n"), "{screen}");
+}
+
+#[test]
+fn json_nested_values_are_compact_and_other_lines_stay_raw() {
+    let mut app = json_logs(&[
+        r#"{"msg":"m","obj":{"a":[1,2,{"b":null}]},"list":["x","y"]}"#,
+        r#"["not","an","object"]"#,
+        r#"{"msg":"truncated"#,
+        "plain text",
+        "{}",
+    ]);
+    keys(&mut app, "J");
+    let screen = render_at(&mut app, 100, 14);
+    assert!(screen.contains(r#"m obj={"a":[1,2,{"b":null}]} list=["x","y"]"#), "{screen}");
+    for raw in [r#"["not","an","object"]"#, r#"{"msg":"truncated"#, "plain text", "{}"] {
+        assert!(screen.contains(raw), "{raw} unchanged: {screen}");
+    }
+}
+
+#[test]
+fn json_filter_and_warn_plus_match_the_raw_line_and_agree_with_the_colour() {
+    let mut app =
+        json_logs(&[JSON_ERR, r#"{"level":"info","msg":"error budget fine"}"#, r#"{"level":"warn","msg":"w"}"#]);
+    keys(&mut app, "J!");
+    let screen = render_at(&mut app, 100, 12);
+    assert!(screen.contains("ERROR boom") && screen.contains("WARN  w") && !screen.contains("INFO"), "{screen}");
+    keys(&mut app, "/\"user\":\"a\"\n");
+    let screen = render_at(&mut app, 100, 12);
+    assert!(screen.contains("ERROR boom") && !screen.contains("WARN"), "the filter matched the raw JSON: {screen}");
+}
+
+#[test]
+fn json_with_a_two_kilobyte_message_and_deep_nesting_draws() {
+    let big = "x".repeat(2048);
+    let deep = format!("{}1{}", "[".repeat(50), "]".repeat(50));
+    let a = format!(r#"{{"level":"error","msg":"{big}","d":{deep}}}"#);
+    let mut app = json_logs(&[&a]);
+    keys(&mut app, "J");
+    for w in ["w", ""] {
+        keys(&mut app, w);
+        let screen = render_at(&mut app, 60, 12);
+        assert!(screen.contains("ERROR") && screen.contains("xxxxxxxx"), "{screen}");
+    }
+}
+
+#[test]
+fn the_grid_offers_j_json_in_logs() {
+    let mut app = json_logs(&["a line"]);
+    let g = grid(&render_at(&mut app, 120, 12));
+    assert!(g.contains("<J> json"), "{g}");
 }

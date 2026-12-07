@@ -78,6 +78,8 @@ pub enum Action {
     Reveal,
     Follow,
     Timestamps,
+    /// Logs: `J`, pretty-print JSON lines.
+    Json,
     /// Logs: `!`, only warnings and errors.
     Severity,
     /// Logs: 0 is the tail, 1-5 a time window.
@@ -225,6 +227,7 @@ pub fn logs(key: KeyEvent) -> Option<Action> {
     let action = match key.code {
         KeyCode::Char('f') => Action::Follow,
         KeyCode::Char('t') => Action::Timestamps,
+        KeyCode::Char('J') => Action::Json,
         KeyCode::Char('w') => Action::Wrap,
         KeyCode::Char('F') => Action::Fullscreen,
         KeyCode::Char('!') => Action::Severity,
@@ -397,6 +400,7 @@ mod tests {
         assert_eq!(text(c('w')), Some(Action::Wrap));
         assert_eq!(logs(c('f')), Some(Action::Follow));
         assert_eq!(logs(c('t')), Some(Action::Timestamps));
+        assert_eq!(logs(shift('J')), Some(Action::Json));
         assert_eq!(logs(c('w')), Some(Action::Wrap));
         assert_eq!(logs(c('x')), None);
         assert_eq!(text(c('f')), None);

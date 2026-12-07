@@ -178,6 +178,7 @@ fn view_section(app: &App) -> Section {
                 ("0", "window: the tail (the default)"),
                 ("1-5", "window: the last 1m, 5m, 15m, 1h, 6h"),
                 ("t", "timestamps"),
+                ("J", "pretty-print JSON lines"),
                 ("w", "wrap lines"),
                 ("F", "fullscreen: the view alone (esc or F again restores)"),
             ]);
@@ -185,7 +186,7 @@ fn view_section(app: &App) -> Section {
         }
         Some(View::Explain(_)) => {
             keys.extend([
-                ("enter", "describe the object a finding points at"),
+                ("enter", "describe the object a finding points at (a recent evidence row: its events)"),
                 ("l", "logs (the previous ones for a crash loop)"),
                 ("E", "events behind a finding"),
                 ("r", "refresh the report"),
@@ -248,6 +249,7 @@ pub fn sections(app: &App) -> Vec<Section> {
                 ("f", "follow; G jumps to the newest line; scrolling up pauses"),
                 ("0 1-5", "the tail; the last 1m, 5m, 15m, 1h, 6h"),
                 ("t", "timestamps"),
+                ("J", "pretty-print JSON lines"),
                 ("w", "wrap lines"),
                 ("l p", "logs, previous logs, from a pod or container"),
             ],

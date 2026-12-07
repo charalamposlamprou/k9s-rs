@@ -7,7 +7,7 @@ use super::keymap::Action;
 use super::{App, Effect, ExplainView, LogTarget, ObjectRef, TableMode, TextKind, View, ViewId, WatchParams};
 use crate::explain_gather::ExplainKinds;
 use crate::model::columns::ColumnSet;
-use crate::model::explain::{Evidence, Finding};
+use crate::model::explain::{Evidence, Finding, Group};
 use crate::model::registry::Registry;
 
 impl App {
@@ -53,16 +53,18 @@ impl App {
     /// A report arrived: it replaces the findings, or, if gathering failed,
     /// is shown as the error in their place (stale findings would mislead,
     /// e.g. about an object that was deleted meanwhile).
-    pub(super) fn explained(&mut self, view: ViewId, report: Result<Vec<Finding>, String>) {
+    pub(super) fn explained(&mut self, view: ViewId, headline: String, report: Result<Vec<Finding>, String>) {
         let Some(View::Explain(e)) = self.views.iter_mut().find(|v| v.id() == view) else { return };
         e.loading = false;
         match report {
             Ok(findings) => {
                 e.findings = findings;
+                e.headline = headline;
                 e.error = None;
             }
             Err(msg) => {
                 e.findings.clear();
+                e.headline.clear();
                 e.error = Some(msg);
             }
         }
@@ -89,8 +91,14 @@ impl App {
                 return vec![self.explain_effect(id, target)];
             }
             Action::Enter | Action::Logs | Action::Events => {
-                let Some(evidence) = e.selected_finding().map(|f| f.evidence.clone()) else { return Vec::new() };
+                let Some((evidence, recent)) =
+                    e.selected_finding().map(|f| (f.evidence.clone(), f.group == Group::Evidence))
+                else {
+                    return Vec::new();
+                };
                 return match action {
+                    // A recent event is about the events behind it, not an object to describe.
+                    Action::Enter if recent => self.events_of_evidence(&evidence),
                     Action::Enter => self.describe_evidence(&evidence),
                     Action::Logs => self.logs_of_evidence(&evidence),
                     _ => self.events_of_evidence(&evidence),

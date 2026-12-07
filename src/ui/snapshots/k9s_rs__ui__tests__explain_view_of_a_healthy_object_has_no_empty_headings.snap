@@ -1,0 +1,14 @@
+---
+source: src/ui/tests.rs
+expression: screen
+---
+" dev   shop                                                     ● live"
+"╭ explain pod/web-ok · no findings ──────────────────────────────────╮"
+"│Deployment/web is Ready (3/3)                                       │"
+"│                                                                    │"
+"│i No problems found                                                 │"
+"│                                                                    │"
+"╰────────────────────────────────────────────────────────────────────╯"
+" pods(shop) › explain pod/web-ok · no findings                        "
+" <enter> describe  <esc> back │ <l> logs   │ <?> all keys             "
+" <:> command                  │ <E> events │ <q> quit        v10.10.10"

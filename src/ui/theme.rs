@@ -318,6 +318,11 @@ pub fn filter() -> Style {
     Style::new().fg(current().accent)
 }
 
+/// A healthy state in a describe.
+pub fn ok() -> Style {
+    Style::new().fg(current().ok)
+}
+
 pub fn yaml_key() -> Style {
     Style::new().fg(current().accent)
 }

@@ -42,7 +42,7 @@ use crate::explain_gather::gather;
 use crate::model::age;
 use crate::model::columns::ColumnSet;
 use crate::model::drain::{DrainPlan, count, drain_plan};
-use crate::model::explain::explain;
+use crate::model::explain::{explain, headline};
 use crate::model::ports::{ForwardInfo, ForwardState, pod_ports, resolve_service, service_ports};
 use crate::model::registry::ResourceKind;
 use crate::model::rollout::{RollbackTarget, job_from_cronjob, rollback_target};
@@ -841,11 +841,15 @@ impl Executor {
                 let handle = tokio::spawn(async move {
                     let report = tokio::time::timeout(REQUEST_TIMEOUT, async {
                         let input = gather(&*cluster, &kinds.registry(), &target, age::now()).await?;
-                        Ok(explain(&input))
+                        Ok((headline(&input), explain(&input)))
                     })
                     .await
                     .unwrap_or_else(|_| Err("timed out".into()));
-                    let _ = tx.send(AppEvent::Explained { view, report });
+                    let (headline, report) = match report {
+                        Ok((h, f)) => (h, Ok(f)),
+                        Err(e) => (String::new(), Err(e)),
+                    };
+                    let _ = tx.send(AppEvent::Explained { view, headline, report });
                 });
                 // Tracked, so leaving the view or switching context stops it.
                 self.track(view, handle);

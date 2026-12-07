@@ -188,7 +188,7 @@ fn discovered_crds_become_commands() {
     kinds.push(ct);
     type_str(&mut app, ":cr");
     app.update(AppEvent::Discovered { kinds, fresh: true });
-    assert!(app.prompt.as_ref().unwrap().suggestions.contains(&"crontab".to_string()), "open prompt refreshed");
+    assert!(app.prompt.as_ref().unwrap().suggestions.iter().any(|s| s.name == "crontabs"), "open prompt refreshed");
     app.update(key(KeyCode::Esc));
     let effects = type_str(&mut app, ":ct\n");
     let Effect::Watch { kind, .. } = &effects[1] else { panic!("{effects:?}") };
@@ -1137,10 +1137,14 @@ fn the_picker_stays_usable_after_a_failed_switch() {
 
 // ---- explain ----------------------------------------------------------------
 
-use crate::model::explain::{Evidence, Finding, Severity};
+use crate::model::explain::{Evidence, Finding, Group, Severity};
 
 fn finding(severity: Severity, title: &str, evidence: Evidence) -> Finding {
-    Finding { severity, title: title.into(), detail: format!("{title} detail"), evidence }
+    grouped(Group::Other, severity, title, evidence)
+}
+
+fn grouped(group: Group, severity: Severity, title: &str, evidence: Evidence) -> Finding {
+    Finding { severity, title: title.into(), detail: format!("{title} detail"), evidence, group }
 }
 
 fn crash_container(previous: bool) -> Evidence {
@@ -1159,7 +1163,7 @@ fn explaining(findings: Vec<Finding>) -> (App, ViewId) {
     set_rows(&mut app, vec![row_with("web-1", "shop", |_| {})]);
     let effects = type_str(&mut app, "X");
     let Effect::Explain { view, .. } = effects[0] else { panic!("{effects:?}") };
-    app.update(AppEvent::Explained { view, report: Ok(findings) });
+    app.update(AppEvent::Explained { view, headline: String::new(), report: Ok(findings) });
     (app, view)
 }
 
@@ -1344,7 +1348,11 @@ fn r_refreshes_and_keeps_the_old_findings_until_the_new_report() {
     assert_eq!((*v, target.name.as_str()), (view, "web-1"));
     let e = explain_view(&app);
     assert!(e.loading && e.findings.len() == 1, "old findings stay meanwhile");
-    app.update(AppEvent::Explained { view, report: Ok(vec![finding(Severity::Info, "fine", Evidence::None)]) });
+    app.update(AppEvent::Explained {
+        view,
+        headline: String::new(),
+        report: Ok(vec![finding(Severity::Info, "fine", Evidence::None)]),
+    });
     let e = explain_view(&app);
     assert!(!e.loading && e.findings[0].title == "fine");
 }
@@ -1353,7 +1361,7 @@ fn r_refreshes_and_keeps_the_old_findings_until_the_new_report() {
 fn a_failed_report_shows_the_error_and_no_stale_findings() {
     let (mut app, view) = explaining(vec![finding(Severity::Error, "crash loop", crash_container(true))]);
     type_str(&mut app, "r");
-    app.update(AppEvent::Explained { view, report: Err("pods \"web-1\" not found".into()) });
+    app.update(AppEvent::Explained { view, headline: String::new(), report: Err("pods \"web-1\" not found".into()) });
     let e = explain_view(&app);
     assert!(!e.loading && e.findings.is_empty());
     assert_eq!(e.error.as_deref(), Some("pods \"web-1\" not found"));
@@ -1361,7 +1369,11 @@ fn a_failed_report_shows_the_error_and_no_stale_findings() {
     assert!(type_str(&mut app, "l").is_empty());
     assert!(app.update(key(KeyCode::Enter)).is_empty());
     // A later good report clears the error.
-    app.update(AppEvent::Explained { view, report: Ok(vec![finding(Severity::Info, "fine", Evidence::None)]) });
+    app.update(AppEvent::Explained {
+        view,
+        headline: String::new(),
+        report: Ok(vec![finding(Severity::Info, "fine", Evidence::None)]),
+    });
     assert!(explain_view(&app).error.is_none());
 }
 
@@ -1377,7 +1389,7 @@ fn esc_goes_back_stopping_the_task() {
 fn a_late_report_for_a_closed_view_is_ignored() {
     let (mut app, view) = explaining(vec![]);
     app.update(key(KeyCode::Esc));
-    app.update(AppEvent::Explained { view, report: Ok(vec![]) });
+    app.update(AppEvent::Explained { view, headline: String::new(), report: Ok(vec![]) });
     assert!(matches!(top(&app), View::Table(_)));
 }
 
@@ -2732,7 +2744,7 @@ fn ctrl_d_in_pf_stops_the_selected_forward_without_asking() {
 fn pf_completes_at_the_prompt() {
     let mut app = app();
     type_str(&mut app, ":p");
-    assert!(app.prompt.as_ref().unwrap().suggestions.iter().any(|s| s == "pf"));
+    assert!(app.prompt.as_ref().unwrap().suggestions.iter().any(|s| s.name == "pf"));
 }
 
 #[test]
@@ -3954,7 +3966,7 @@ fn config_is_a_document_view_that_goes_back() {
 fn config_completes_at_the_prompt() {
     let mut app = app();
     type_str(&mut app, ":conf");
-    assert!(app.prompt.as_ref().unwrap().suggestions.iter().any(|s| s == "config"));
+    assert!(app.prompt.as_ref().unwrap().suggestions.iter().any(|s| s.name == "config"));
 }
 
 // ---- editing the config -----------------------------------------------------
@@ -4574,4 +4586,72 @@ fn keys_the_grid_does_not_offer_do_nothing_but_flash() {
         assert!(app.overlay.is_none(), "{command:?}: {:?}", app.overlay);
         assert_eq!(app.flash.as_ref().unwrap().text, flash, "{command:?}");
     }
+}
+
+fn events_entry() -> Evidence {
+    Evidence::Events { namespace: Some("shop".into()), uid: "p-uid".into(), label: "pod/web-1".into() }
+}
+
+fn grouped_view() -> (App, ViewId) {
+    explaining(vec![
+        grouped(Group::Containers, Severity::Error, "crash loop", crash_container(false)),
+        grouped(Group::Containers, Severity::Warn, "not ready", crash_container(false)),
+        grouped(Group::Evidence, Severity::Info, "08:00:00  BackOff: back-off", events_entry()),
+        grouped(Group::Evidence, Severity::Info, "07:59:00  Failed: pull", events_entry()),
+    ])
+}
+
+#[test]
+fn the_cursor_moves_over_findings_only_across_group_boundaries() {
+    let (mut app, _) = grouped_view();
+    let mut seen = vec![explain_view(&app).selected];
+    for _ in 0..5 {
+        type_str(&mut app, "j");
+        seen.push(explain_view(&app).selected);
+    }
+    // One step per finding, never an extra one for a heading, and it stops at the end.
+    assert_eq!(seen, [0, 1, 2, 3, 3, 3]);
+    for _ in 0..5 {
+        type_str(&mut app, "k");
+    }
+    assert_eq!(explain_view(&app).selected, 0);
+    type_str(&mut app, "G");
+    assert_eq!(explain_view(&app).selected, 3);
+}
+
+#[test]
+fn enter_on_an_evidence_entry_opens_the_events_of_its_object() {
+    let (mut app, _) = grouped_view();
+    type_str(&mut app, "jj");
+    let effects = app.update(key(KeyCode::Enter));
+    let Effect::Watch { kind, params, .. } = &effects[0] else { panic!("{effects:?}") };
+    assert_eq!(kind.plural, "events");
+    assert_eq!(params.field_selector.as_deref(), Some("involvedObject.uid=p-uid"));
+    assert_eq!(top_table(&app).title(), "events(shop) events of pod/web-1");
+}
+
+#[test]
+fn enter_on_a_finding_still_describes_and_the_title_counts_findings_not_evidence() {
+    let (mut app, _) = grouped_view();
+    assert_eq!(explain_view(&app).title(), "explain pod/web-1 · 2 findings");
+    let effects = app.update(key(KeyCode::Enter));
+    let Effect::Fetch { what, .. } = &effects[0] else { panic!("{effects:?}") };
+    assert_eq!(*what, TextKind::Describe);
+    let (app, _) = explaining(vec![grouped(Group::Healthy, Severity::Info, "No problems found", Evidence::None)]);
+    assert_eq!(explain_view(&app).title(), "explain pod/web-1 · no findings");
+    let (app, _) = explaining(vec![finding(Severity::Warn, "not ready", Evidence::None)]);
+    assert_eq!(explain_view(&app).title(), "explain pod/web-1 · 1 finding");
+}
+
+#[test]
+fn the_headline_is_kept_with_the_report_and_cleared_by_an_error() {
+    let mut app = app();
+    set_rows(&mut app, vec![row_with("web-1", "shop", |_| {})]);
+    let effects = type_str(&mut app, "X");
+    let Effect::Explain { view, .. } = effects[0] else { panic!("{effects:?}") };
+    let report = Ok(vec![finding(Severity::Info, "fine", Evidence::None)]);
+    app.update(AppEvent::Explained { view, headline: "Pod/web-1 is Running (1/1 ready)".into(), report });
+    assert_eq!(explain_view(&app).headline, "Pod/web-1 is Running (1/1 ready)");
+    app.update(AppEvent::Explained { view, headline: String::new(), report: Err("gone".into()) });
+    assert_eq!(explain_view(&app).headline, "");
 }

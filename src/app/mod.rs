@@ -149,6 +149,8 @@ pub enum AppEvent {
     /// What gathering and judging an object came to.
     Explained {
         view: ViewId,
+        /// The one-line summary above the findings.
+        headline: String,
         report: Result<Vec<Finding>, String>,
     },
     /// A line the stream puts in the log view itself, such as that the
@@ -900,7 +902,7 @@ impl App {
                     && p.kind == PromptKind::Command
                 {
                     let input = std::mem::take(&mut p.input);
-                    *p = Prompt::new(&self.registry);
+                    *p = Prompt::new(&self.registry, &self.history);
                     input.chars().for_each(|c| p.push(c, &self.registry));
                 }
                 self.dirty = true;
@@ -979,7 +981,7 @@ impl App {
                     self.dirty = true;
                 }
             }
-            AppEvent::Explained { view, report } => self.explained(view, report),
+            AppEvent::Explained { view, headline, report } => self.explained(view, headline, report),
             AppEvent::LogLines { view, lines } => {
                 if let Some(View::Logs(l)) = self.views.iter_mut().find(|v| v.id() == view) {
                     l.push(lines);
@@ -1279,7 +1281,7 @@ impl App {
             // F is port-forward in tables, except an events table, a document.
             Action::PortForward if self.document_on_top() => self.fullscreen = !self.fullscreen_now(),
             Action::Quit => self.quit = true,
-            Action::Command => self.prompt = Some(Prompt::new(&self.registry)),
+            Action::Command => self.prompt = Some(Prompt::new(&self.registry, &self.history)),
             Action::Help => {
                 self.help_scroll.set(0);
                 self.help = HelpState::default();
@@ -1853,6 +1855,7 @@ impl App {
             }
             Action::Timestamps => l.timestamps = !l.timestamps,
             Action::Wrap => l.wrap = !l.wrap,
+            Action::Json => l.json = !l.json,
             // A paused view stays paused: `+N new` recounts with it.
             Action::Severity => l.toggle_severe(),
             Action::Since(n) => {
@@ -2231,7 +2234,7 @@ impl App {
                 self.prompt = None;
                 return self.run(&input);
             }
-            KeyCode::Tab | KeyCode::Right => p.complete(),
+            KeyCode::Tab | KeyCode::Right => p.complete(reg),
             KeyCode::Down => p.cycle(true),
             KeyCode::Up | KeyCode::BackTab => p.cycle(false),
             KeyCode::Backspace if p.input.is_empty() => self.prompt = None,

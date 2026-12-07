@@ -8,6 +8,7 @@ use ratatui::widgets::{Block, BorderType, Paragraph, Widget, Wrap};
 
 use super::theme;
 use crate::app::LogView;
+use crate::app::views::Severity;
 
 pub fn draw(buf: &mut Buffer, area: Rect, view: &mut LogView) {
     let flag = |on: bool, name: &'static str| {
@@ -43,6 +44,9 @@ pub fn draw(buf: &mut Buffer, area: Rect, view: &mut LogView) {
         title.push(flag(view.follow, "follow"));
     }
     title.extend([flag(view.timestamps, "timestamps"), flag(view.wrap, "wrap")]);
+    if view.json {
+        title.push(flag(true, "json"));
+    }
     let block =
         Block::bordered().border_type(BorderType::Rounded).border_style(theme::border()).title(Line::from(title));
     let inner = block.inner(area);
@@ -62,14 +66,26 @@ pub fn draw(buf: &mut Buffer, area: Rect, view: &mut LogView) {
     });
     let room = height - usize::from(end_note.is_some());
     let width = inner.width.max(1) as usize;
-    let rows = |l: &str| if view.wrap { l.chars().count().max(1).div_ceil(width) } else { 1 };
+    let rows_of = |chars: usize| if view.wrap { chars.max(1).div_ceil(width) } else { 1 };
+    // Characters a line draws: pretty JSON, or the text as it is.
+    let chars = |(i, l): (usize, &str)| match view.pretty(i, l) {
+        Some(p) => {
+            let kubelet = if view.timestamps { LogView::timestamp(l).map_or(0, |t| t.len() + 1) } else { 0 };
+            kubelet + p.width(view.timestamps)
+        }
+        None => text(l, view.timestamps).chars().count(),
+    };
 
     let start = if view.follow {
         // From the bottom up, as many as fit.
         let (mut start, mut used) = (visible.len(), 0);
-        while start > 0 && used + rows(text(visible[start - 1].1, view.timestamps)) <= room {
+        while start > 0 && used + rows_of(chars(visible[start - 1])) <= room {
             start -= 1;
-            used += rows(text(visible[start].1, view.timestamps));
+            used += rows_of(chars(visible[start]));
+        }
+        // A line taller than the view still shows, from its top.
+        if start == visible.len() && start > 0 {
+            start -= 1;
         }
         view.top = start;
         start
@@ -96,6 +112,26 @@ pub fn draw(buf: &mut Buffer, area: Rect, view: &mut LogView) {
         .map(|&(i, l)| {
             let line = if let Some(mark) = LogView::mark_text(l) {
                 Line::styled(format!("— {mark} —"), theme::label())
+            } else if let Some(p) = view.pretty(i, l) {
+                let mut spans = Vec::new();
+                if view.timestamps {
+                    if let Some(ts) = LogView::timestamp(l) {
+                        spans.extend([Span::styled(ts.to_owned(), theme::label()), Span::raw(" ")]);
+                    }
+                    if let Some(ts) = &p.ts {
+                        spans.extend([Span::styled(ts.clone(), theme::label()), Span::raw(" ")]);
+                    }
+                }
+                if let Some((level, severity)) = &p.level {
+                    let style = match severity {
+                        Severity::Error => theme::error(),
+                        Severity::Warn => theme::warn(),
+                        Severity::Other => theme::label(),
+                    };
+                    spans.extend([Span::styled(format!("{level:<5}"), style), Span::raw(" ")]);
+                }
+                spans.push(Span::raw(p.body.clone()));
+                Line::from(spans)
             } else if view.timestamps {
                 match l.split_once(' ') {
                     Some((ts, rest)) if LogView::message(l) == rest => {

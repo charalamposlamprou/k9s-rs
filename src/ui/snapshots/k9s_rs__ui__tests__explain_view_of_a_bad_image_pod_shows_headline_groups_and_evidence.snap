@@ -1,0 +1,23 @@
+---
+source: src/ui/tests.rs
+expression: screen
+---
+" dev   shop                                                     ● live"
+"╭ explain pod/web-badimage · 1 finding ──────────────────────────────╮"
+"│Pod/web-badimage is ImagePullBackOff (0/1 ready)                    │"
+"│                                                                    │"
+"│Containers                                                          │"
+"│✗ web: image can't be pulled                                        │"
+"│  Back-off pulling image "nginx:nope"                               │"
+"│Recent evidence                                                     │"
+"│i 08:00:12  BackOff                                                 │"
+"│  Back-off pulling image "nginx:nope"                               │"
+"│i 07:59:58  Failed                                                  │"
+"│  Error: ImagePullBackOff                                           │"
+"│i 07:59:31  Failed                                                  │"
+"│  Failed to pull image "nginx:nope": not found                      │"
+"│                                                                    │"
+"╰────────────────────────────────────────────────────────────────────╯"
+" pods(shop) › explain pod/web-badimage · 1 finding                    "
+" <enter> describe  <esc> back │ <l> logs   │ <?> all keys             "
+" <:> command                  │ <E> events │ <q> quit        v10.10.10"

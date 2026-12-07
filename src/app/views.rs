@@ -7,7 +7,7 @@ use regex::{Regex, RegexBuilder};
 use super::ViewId;
 use crate::cluster::LogTarget;
 use crate::feed::{PodCounts, WatchHealth};
-use crate::model::explain::Finding;
+use crate::model::explain::{Finding, Group};
 use crate::model::filter::Filter;
 use crate::model::pod_status::LastTermination;
 use crate::model::registry::ResourceKind;
@@ -216,6 +216,12 @@ pub struct LogView {
     pub follow: bool,
     pub timestamps: bool,
     pub wrap: bool,
+    /// `J`: JSON lines drawn as `LEVEL message key=value…`.
+    pub json: bool,
+    /// The pretty form of lines (by index into `lines`) that start with
+    /// `{`; `None` when they are not a JSON object. Cleared when lines
+    /// are dropped, since the indexes move.
+    pretty: std::cell::RefCell<std::collections::HashMap<usize, Option<std::rc::Rc<PrettyJson>>>>,
     pub filter: Option<Filter>,
     /// `!`: only lines that look like warnings or errors.
     pub severe: bool,
@@ -251,6 +257,8 @@ impl LogView {
             follow: true,
             timestamps: false,
             wrap: false,
+            json: false,
+            pretty: Default::default(),
             filter: None,
             severe: false,
             window: None,
@@ -320,6 +328,9 @@ impl LogView {
             // move it.
             let shown = self.lines.iter().take(excess).filter(|l| self.visible(l)).count();
             self.lines.drain(..excess);
+            // At the cap every line index moves, so the whole cache goes;
+            // only the lines on screen are parsed again.
+            self.pretty.get_mut().clear();
             self.top = self.top.saturating_sub(shown);
         }
     }
@@ -377,6 +388,7 @@ impl LogView {
         self.id = id;
         self.window = window;
         self.lines.clear();
+        self.pretty.get_mut().clear();
         self.top = 0;
         self.ended = None;
         self.resume();
@@ -429,6 +441,19 @@ impl LogView {
         }
     }
 
+    /// Line `index` (kubelet timestamp and all) as pretty JSON, when `J`
+    /// is on and the message is a JSON object. Parsed once per line.
+    pub fn pretty(&self, index: usize, line: &str) -> Option<std::rc::Rc<PrettyJson>> {
+        if !self.json {
+            return None;
+        }
+        let msg = Self::message(line);
+        if !msg.starts_with('{') {
+            return None;
+        }
+        self.pretty.borrow_mut().entry(index).or_insert_with(|| PrettyJson::parse(msg).map(std::rc::Rc::new)).clone()
+    }
+
     pub fn visible(&self, line: &str) -> bool {
         if Self::is_mark(line) {
             return true;
@@ -436,6 +461,125 @@ impl LogView {
         let msg = Self::message(line);
         (!self.severe || is_severe(msg)) && self.filter.as_ref().is_none_or(|f| f.is_match(msg))
     }
+}
+
+/// A JSON log line, taken apart for drawing.
+pub struct PrettyJson {
+    /// The line's own `ts` or `time`, as text.
+    pub ts: Option<String>,
+    /// The level, upper-cased, and how bad it is by the rule `!` uses.
+    pub level: Option<(String, Severity)>,
+    /// The message, then `key=value` for the other fields.
+    pub body: String,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Severity {
+    Error,
+    Warn,
+    Other,
+}
+
+impl PrettyJson {
+    /// `None` unless `msg` is a non-empty JSON object.
+    pub fn parse(msg: &str) -> Option<Self> {
+        let Fields(mut fields) = serde_json::from_str(msg.trim_end()).ok()?;
+        if fields.is_empty() {
+            return None;
+        }
+        let string = |raw: &serde_json::value::RawValue| -> Option<String> {
+            raw.get().starts_with('"').then(|| serde_json::from_str(raw.get()).ok()).flatten()
+        };
+        let mut take = |keys: &[&str]| {
+            let at = keys.iter().find_map(|k| fields.iter().position(|(f, v)| f == k && string(v).is_some()))?;
+            string(&fields.remove(at).1)
+        };
+        // The same precedence `!` reads a level with.
+        let level = take(&["level", "severity", "lvl"]).map(|l| {
+            let sev = if is_error(msg) {
+                Severity::Error
+            } else if is_severe(msg) {
+                Severity::Warn
+            } else {
+                Severity::Other
+            };
+            (l.to_uppercase(), sev)
+        });
+        let message = take(&["msg", "message"]);
+        let ts = ["ts", "time"].iter().find_map(|k| fields.iter().position(|(f, _)| f == k)).map(|at| {
+            let raw = fields.remove(at).1;
+            string(&raw).unwrap_or_else(|| compact(raw.get()))
+        });
+        let mut body = message.map(|m| one_line(&m)).unwrap_or_default();
+        for (k, v) in &fields {
+            if !body.is_empty() {
+                body.push(' ');
+            }
+            body.push_str(&one_line(k));
+            body.push('=');
+            match string(v) {
+                Some(s) => body.push_str(&one_line(&s)),
+                None => body.push_str(&compact(v.get())),
+            }
+        }
+        Some(Self { ts, level, body })
+    }
+
+    /// Characters drawn, with or without the line's own timestamp.
+    pub fn width(&self, timestamps: bool) -> usize {
+        let ts = if timestamps { self.ts.as_ref().map_or(0, |t| t.chars().count() + 1) } else { 0 };
+        // Drawn padded to five characters so the messages line up.
+        let level = self.level.as_ref().map_or(0, |(l, _)| l.chars().count().max(5) + 1);
+        ts + level + self.body.chars().count()
+    }
+}
+
+/// A JSON object's members in source order, values left as written.
+struct Fields(Vec<(String, Box<serde_json::value::RawValue>)>);
+
+impl<'de> serde::Deserialize<'de> for Fields {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = Fields;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a JSON object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut m: A) -> Result<Fields, A::Error> {
+                let mut fields = Vec::new();
+                while let Some(entry) = m.next_entry()? {
+                    fields.push(entry);
+                }
+                Ok(Fields(fields))
+            }
+        }
+        d.deserialize_map(V)
+    }
+}
+
+/// JSON text without the whitespace between tokens.
+fn compact(json: &str) -> String {
+    let (mut out, mut in_string, mut escaped) = (String::with_capacity(json.len()), false, false);
+    for c in json.chars() {
+        if in_string {
+            in_string = c != '"' || escaped;
+            escaped = c == '\\' && !escaped;
+        } else if c == '"' {
+            in_string = true;
+        } else if c.is_whitespace() {
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// `s` with control characters (newlines, tabs, escapes) made visible.
+fn one_line(s: &str) -> String {
+    if !s.chars().any(char::is_control) {
+        return s.to_owned();
+    }
+    s.chars().flat_map(|c| if c.is_control() { c.escape_default().collect() } else { vec![c] }).collect()
 }
 
 /// Markers start with a control character no log line does.
@@ -494,6 +638,10 @@ fn has_level(message: &str, words: &[&str]) -> bool {
 pub struct ExplainView {
     pub id: ViewId,
     pub target: ObjectRef,
+    /// `Pod/web is ImagePullBackOff (0/1 ready)`; not selectable.
+    pub headline: String,
+    /// Grouped, in the order they are drawn; headings are drawn from the groups, so the
+    /// cursor, an index into this, never lands on one.
     pub findings: Vec<Finding>,
     pub selected: usize,
     /// A report is on its way; the old findings stay until it arrives.
@@ -513,6 +661,7 @@ impl ExplainView {
         Self {
             id,
             target,
+            headline: String::new(),
             findings: Vec::new(),
             selected: 0,
             loading: true,
@@ -523,9 +672,19 @@ impl ExplainView {
         }
     }
 
-    /// "explain deployment/web".
+    /// "explain deployment/web", with the findings count once there are some. Recent
+    /// evidence is not a finding and is not counted.
     pub fn title(&self) -> String {
-        format!("explain {}/{}", self.target.kind.singular, self.target.name)
+        let base = format!("explain {}/{}", self.target.kind.singular, self.target.name);
+        if self.findings.is_empty() {
+            return base;
+        }
+        let n = self.findings.iter().filter(|f| !matches!(f.group, Group::Evidence | Group::Healthy)).count();
+        match n {
+            0 => format!("{base} · no findings"),
+            1 => format!("{base} · 1 finding"),
+            n => format!("{base} · {n} findings"),
+        }
     }
 
     pub fn selected_finding(&self) -> Option<&Finding> {
@@ -675,6 +834,43 @@ mod tests {
         assert!(is_severe(r#"{"msg":"an error, no level"}"#), "words, without a level");
         assert!(is_severe(r#"{"level":"error" truncated"#), "not JSON: words");
         assert!(!is_severe(r#"{"nested":{"level":"error"},"level":"info"}"#), "top-level only");
+    }
+
+    #[test]
+    fn pretty_json_reads_levels_messages_and_fields() {
+        let p = PrettyJson::parse(r#"{"level":"error","msg":"boom","user":"a","n":3}"#).unwrap();
+        assert_eq!((p.level.clone(), p.body.as_str()), (Some(("ERROR".into(), Severity::Error)), "boom user=a n=3"));
+        for key in ["level", "lvl", "severity"] {
+            let p = PrettyJson::parse(&format!(r#"{{"{key}":"warn","message":"m"}}"#)).unwrap();
+            assert_eq!(p.level, Some(("WARN".into(), Severity::Warn)), "{key}");
+            assert_eq!(p.body, "m");
+        }
+        let p = PrettyJson::parse(r#"{"level":"info","msg":"error budget"}"#).unwrap();
+        assert_eq!(p.level.unwrap().1, Severity::Other, "the colour follows `!`");
+        let p = PrettyJson::parse(r#"{"ts":"t","time":1,"msg":"x"}"#).unwrap();
+        assert_eq!((p.ts.as_deref(), p.body.as_str()), (Some("t"), "x time=1"));
+        for raw in ["[1]", "{", "{}", "\"s\"", "{\"a\":1} trailing"] {
+            assert!(PrettyJson::parse(raw).is_none(), "{raw}");
+        }
+        let p = PrettyJson::parse("{\"msg\":\"a\\nb\"}").unwrap();
+        assert_eq!(p.body, "a\\nb", "newlines stay on one line");
+        let p = PrettyJson::parse("{\"z\":1,\"msg\":\"m\",\"a\\n\":{\"y\": [1, 2],\"b\":\"x y\"}}").unwrap();
+        assert_eq!(p.body, "m z=1 a\\n={\"y\":[1,2],\"b\":\"x y\"}", "source order, keys on one line, nested compact");
+    }
+
+    #[test]
+    fn pretty_json_is_cached_per_line_and_dropped_with_trimmed_lines() {
+        let mut l = LogView::new(1, LogTarget { namespace: "shop".into(), pod: "p".into(), container: None }, false);
+        l.push(vec![r#"{"msg":"a"}"#.into(), "plain".into()]);
+        assert!(l.pretty(0, &l.lines[0]).is_none(), "off");
+        l.json = true;
+        let first = l.pretty(0, &l.lines[0]).unwrap();
+        assert!(std::rc::Rc::ptr_eq(&first, &l.pretty(0, &l.lines[0]).unwrap()), "parsed once");
+        assert!(l.pretty(1, &l.lines[1]).is_none());
+        assert_eq!(l.pretty.borrow().len(), 1, "only lines starting with {{ are cached");
+        l.push((0..LOG_LINES).map(|i| format!(r#"{{"msg":"{i}"}}"#)).collect());
+        assert!(l.pretty.borrow().is_empty(), "indexes moved");
+        assert_eq!(l.pretty(0, &l.lines[0]).unwrap().body, "0");
     }
 
     #[test]
