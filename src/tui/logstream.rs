@@ -49,7 +49,24 @@ fn is_not_found(error: &str) -> bool {
 enum PodState {
     Gone(String),
     Finished,
+    /// The container exited and its pod will restart it: the reason (empty
+    /// when the pod doesn't say) and exit code of its last run.
+    Down {
+        reason: String,
+        code: Option<i32>,
+    },
     Running,
+}
+
+/// What a log view says while its container is down.
+fn notice_text(reason: &str, code: Option<i32>) -> String {
+    let how = match (reason, code) {
+        ("", None) => String::new(),
+        ("", Some(c)) => format!(" (code {c})"),
+        (r, None) => format!(" ({r})"),
+        (r, Some(c)) => format!(" ({r}, code {c})"),
+    };
+    format!("container exited{how}; waiting for restart")
 }
 
 /// Whether the pod is still there and may log more. When it can't be
@@ -85,15 +102,30 @@ fn classify(pod: &serde_json::Value, container: Option<&str>) -> PodState {
     if matches!(pod.pointer("/status/phase").and_then(|p| p.as_str()), Some("Succeeded" | "Failed")) {
         return PodState::Finished;
     }
-    if pod.pointer("/spec/restartPolicy").and_then(|p| p.as_str()).is_none_or(|p| p == "Always") {
-        return PodState::Running;
-    }
     let status = container_status(pod, container);
+    if pod.pointer("/spec/restartPolicy").and_then(|p| p.as_str()).is_none_or(|p| p == "Always") {
+        return down(status).unwrap_or(PodState::Running);
+    }
     if status.is_some_and(|s| s.pointer("/state/terminated").is_some()) {
         PodState::Finished
     } else {
         PodState::Running
     }
+}
+
+/// A container that has run and exited, and waits to be started again: it is
+/// terminated, or waiting (CrashLoopBackOff) with a last run on record. One
+/// that is waiting for its first start isn't down.
+fn down(status: Option<&serde_json::Value>) -> Option<PodState> {
+    let status = status?;
+    let ended = status
+        .pointer("/lastState/terminated")
+        .filter(|_| status.pointer("/state/waiting").is_some())
+        .or_else(|| status.pointer("/state/terminated"))?;
+    Some(PodState::Down {
+        reason: ended.get("reason").and_then(|r| r.as_str()).unwrap_or_default().to_owned(),
+        code: ended.get("exitCode").and_then(|c| c.as_i64()).and_then(|c| i32::try_from(c).ok()),
+    })
 }
 
 /// Forwards log lines in batches, so a chatty pod costs a redraw per batch,
@@ -112,6 +144,8 @@ pub async fn stream_logs(
     let mut first = true;
     // Lines shown at the last timestamp: a replay may start anywhere in them.
     let mut at_last: Vec<String> = Vec::new();
+    // Whether the view was told the container is down, in this down period.
+    let mut told_down = false;
     loop {
         let mut session_opts = opts.clone();
         if let Some(ts) = last.as_deref().and_then(line_timestamp) {
@@ -150,6 +184,7 @@ pub async fn stream_logs(
                             }
                         }
                         delivered = true;
+                        told_down = false;
                         if let Some(ts) = line_timestamp(&l) {
                             if last.as_deref().and_then(line_timestamp) != Some(ts) {
                                 at_last.clear();
@@ -197,6 +232,13 @@ pub async fn stream_logs(
                 PodState::Finished => {
                     let _ = tx.send(AppEvent::LogEnded { view, error: None });
                     return;
+                }
+                PodState::Down { reason, code } => {
+                    if !std::mem::replace(&mut told_down, true)
+                        && tx.send(AppEvent::LogNotice { view, text: notice_text(&reason, code) }).is_err()
+                    {
+                        return;
+                    }
                 }
                 PodState::Running => {}
             }
@@ -275,6 +317,7 @@ mod tests {
                     out.extend(lines.iter().map(|l| LogView::message(l).to_owned()));
                 }
                 AppEvent::LogResumed { .. } => out.push("RESUMED".into()),
+                AppEvent::LogNotice { text, .. } => out.push(format!("NOTICE {text}")),
                 AppEvent::LogEnded { error, .. } => out.push(format!("ENDED {error:?}")),
                 _ => {}
             }
@@ -438,6 +481,94 @@ mod tests {
         handle.abort();
         // 1 s, then 2 s, then 4 s before the fourth attempt.
         assert_eq!(start.elapsed().as_secs(), 7);
+    }
+
+    fn crashlooping_pod(last: serde_json::Value) -> kube::api::DynamicObject {
+        let mut pod: kube::api::DynamicObject = serde_json::from_value(pod_json(
+            "Always",
+            serde_json::json!([{"name": "app", "state": {"waiting": {"reason": "CrashLoopBackOff"}}, "lastState": last}]),
+        ))
+        .unwrap();
+        pod.metadata.name = Some("web".into());
+        pod.metadata.namespace = Some("shop".into());
+        pod
+    }
+
+    const EXITED: &str = "NOTICE container exited (Error, code 1); waiting for restart";
+
+    fn exited_error() -> serde_json::Value {
+        serde_json::json!({"terminated": {"exitCode": 1, "reason": "Error"}})
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_down_container_is_noticed_once_and_lines_resume_after() {
+        let c = scripted(vec![vec![Ok(L1.into())], vec![], vec![], vec![Ok(L2.into())]]);
+        c.insert("pods", crashlooping_pod(exited_error()));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let handle = tokio::spawn(stream_logs(1, c.clone(), target(), follow(), tx));
+        let got = collect(&mut rx, 4).await;
+        handle.abort();
+        assert_eq!(got, ["one", EXITED, "RESUMED", "two"], "one notice across the reconnect attempts");
+        assert_eq!(c.log_calls.lock().unwrap().len(), 4);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_notice_comes_again_for_the_next_down_period() {
+        let c = scripted(vec![vec![Ok(L1.into())], vec![Ok(L2.into())], vec![]]);
+        c.insert("pods", crashlooping_pod(exited_error()));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let handle = tokio::spawn(stream_logs(1, c, target(), follow(), tx));
+        let got = collect(&mut rx, 5).await;
+        handle.abort();
+        assert_eq!(got, ["one", EXITED, "RESUMED", "two", EXITED]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_running_container_gives_no_notice() {
+        let c = scripted(vec![vec![Ok(L1.into())], vec![Ok(L2.into())]]);
+        let mut pod = crashlooping_pod(exited_error());
+        pod.data["status"]["containerStatuses"][0]["state"] = serde_json::json!({"running": {}});
+        c.insert("pods", pod);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let handle = tokio::spawn(stream_logs(1, c, target(), follow(), tx));
+        let got = collect(&mut rx, 3).await;
+        handle.abort();
+        assert_eq!(got, ["one", "RESUMED", "two"]);
+    }
+
+    #[test]
+    fn down_is_a_waiting_or_terminated_container_that_has_ended_before() {
+        let down = |p: &serde_json::Value| match classify(p, Some("app")) {
+            PodState::Down { reason, code } => Some((reason, code)),
+            _ => None,
+        };
+        let pod = |status: serde_json::Value| pod_json("Always", serde_json::json!([status]));
+        let some = |r: &str, c| Some((r.to_owned(), c));
+        // Terminated now, and no last state to go by.
+        let now =
+            pod(serde_json::json!({"name": "app", "state": {"terminated": {"exitCode": 137, "reason": "OOMKilled"}}}));
+        assert_eq!(down(&now), some("OOMKilled", Some(137)));
+        // No reason: the code alone; no code either: neither.
+        let bare = pod(
+            serde_json::json!({"name": "app", "state": {"waiting": {}}, "lastState": {"terminated": {"exitCode": 2}}}),
+        );
+        assert_eq!(down(&bare), some("", Some(2)));
+        let none = pod(
+            serde_json::json!({"name": "app", "state": {"waiting": {"reason": "CrashLoopBackOff"}}, "lastState": {"terminated": {}}}),
+        );
+        assert_eq!(down(&none), some("", None));
+        // A first start that hasn't run yet is not down.
+        let fresh = pod(serde_json::json!({"name": "app", "state": {"waiting": {"reason": "ContainerCreating"}}}));
+        assert_eq!(down(&fresh), None);
+        assert_eq!(down(&pod(serde_json::json!({"name": "app", "state": {"running": {}}}))), None);
+    }
+
+    #[test]
+    fn the_notice_text_copes_with_a_missing_reason_or_code() {
+        assert_eq!(notice_text("Error", Some(1)), "container exited (Error, code 1); waiting for restart");
+        assert_eq!(notice_text("", Some(2)), "container exited (code 2); waiting for restart");
+        assert_eq!(notice_text("OOMKilled", None), "container exited (OOMKilled); waiting for restart");
+        assert_eq!(notice_text("", None), "container exited; waiting for restart");
     }
 
     #[tokio::test(start_paused = true)]

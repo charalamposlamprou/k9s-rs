@@ -3545,6 +3545,18 @@ fn new_lines_while_paused_count_only_those_the_filters_show() {
 }
 
 #[test]
+fn a_log_notice_is_a_marker_line_the_filters_keep() {
+    let mut app = app();
+    let view = open_test_logs(&mut app, false);
+    app.update(AppEvent::LogLines { view, lines: vec!["a".into()] });
+    app.update(AppEvent::LogNotice { view, text: "container exited (Error, code 1); waiting for restart".into() });
+    let l = top_logs(&app);
+    assert_eq!(l.lines.len(), 2);
+    assert_eq!(LogView::mark_text(&l.lines[1]), Some("container exited (Error, code 1); waiting for restart"));
+    assert!(l.visible(&l.lines[1]));
+}
+
+#[test]
 fn g_and_f_resume_following_at_the_newest_line() {
     let mut app = app();
     let view = open_test_logs(&mut app, false);

@@ -151,6 +151,12 @@ pub enum AppEvent {
         view: ViewId,
         report: Result<Vec<Finding>, String>,
     },
+    /// A line the stream puts in the log view itself, such as that the
+    /// container is down.
+    LogNotice {
+        view: ViewId,
+        text: String,
+    },
     /// The log stream dropped and was reopened.
     LogResumed {
         view: ViewId,
@@ -977,6 +983,12 @@ impl App {
             AppEvent::LogLines { view, lines } => {
                 if let Some(View::Logs(l)) = self.views.iter_mut().find(|v| v.id() == view) {
                     l.push(lines);
+                    self.dirty = true;
+                }
+            }
+            AppEvent::LogNotice { view, text } => {
+                if let Some(View::Logs(l)) = self.views.iter_mut().find(|v| v.id() == view) {
+                    l.push(vec![LogView::notice(&text)]);
                     self.dirty = true;
                 }
             }

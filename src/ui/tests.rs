@@ -393,6 +393,22 @@ fn logs_show_a_marker_where_the_stream_was_reopened() {
     assert!(render(&mut app).contains("— reconnected —"));
 }
 
+#[test]
+fn logs_show_a_notice_when_the_container_is_down() {
+    let mut app = app("shop", false);
+    pods(&mut app, &[("shop", "web-1", 45)]);
+    let effects = press(&mut app, KeyCode::Char('l'));
+    let crate::app::Effect::Logs { view, .. } = effects[0] else { panic!("{effects:?}") };
+    app.update(AppEvent::LogLines { view, lines: vec!["2026-01-01T00:00:01.000000000Z before".into()] });
+    app.update(AppEvent::LogNotice { view, text: "container exited (Error, code 1); waiting for restart".into() });
+    app.update(AppEvent::LogLines { view, lines: vec!["2026-01-01T00:00:02.000000000Z after".into()] });
+    let screen = render(&mut app);
+    assert!(screen.contains("— container exited (Error, code 1); waiting for restart —"), "{screen}");
+    assert!(!screen.contains('\u{1}'));
+    let (b, n, a) = (screen.find("before"), screen.find("container exited"), screen.find("after"));
+    assert!(b < n && n < a, "{screen}");
+}
+
 fn open_logs_with(app: &mut App, n: usize) -> crate::app::ViewId {
     pods(app, &[("shop", "web-1", 45)]);
     let effects = press(app, KeyCode::Char('l'));
