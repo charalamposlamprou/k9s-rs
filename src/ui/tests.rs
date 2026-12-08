@@ -153,6 +153,20 @@ fn a_namespace_word_completes_with_the_ghost_and_the_list() {
 }
 
 #[test]
+fn the_ghost_is_dim_and_the_typed_text_is_not() {
+    let mut app = app("shop", false);
+    keys(&mut app, ":dep");
+    let mut term = Terminal::new(TestBackend::new(60, 10)).unwrap();
+    term.draw(|f| draw(f, &mut app)).unwrap();
+    let buf = term.backend().buffer();
+    let line: String = (0..60).map(|x| buf[(x, 1)].symbol()).collect();
+    let at = line.find("dep").expect("the prompt is on row 1") as u16;
+    assert!(line.contains(":deployments"), "{line}");
+    assert_eq!(buf[(at + 3, 1)].fg, theme::ghost().fg.unwrap());
+    assert_ne!(buf[(at, 1)].fg, buf[(at + 3, 1)].fg);
+}
+
+#[test]
 fn prompt_list_at_80x24() {
     let mut app = app("shop", false);
     pods(&mut app, &[("shop", "web-1", 45), ("shop", "api-7f9c", 3 * 86400)]);

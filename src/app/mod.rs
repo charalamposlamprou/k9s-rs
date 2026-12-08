@@ -829,6 +829,7 @@ impl App {
             self.start_action(DISCOVERY_WAIT, waiting_text(&name));
             self.pending_start = Some(name);
         }
+        effects.extend(self.list_namespaces());
         // Last, with the namespace the start view settled on.
         self.titled_ns.clone_from(&self.namespace);
         effects.push(Effect::SetTitle(self.title_text()));
@@ -987,8 +988,8 @@ impl App {
                 cache.fetched = self.clock;
                 match result {
                     Ok(names) => cache.listed = Some(names),
+                    // A failed refresh keeps what was listed before.
                     Err(e) => {
-                        cache.listed = None;
                         if !std::mem::replace(&mut cache.warned, true) {
                             tracing::warn!("listing namespaces for completion: {e}");
                         }
@@ -2440,18 +2441,26 @@ impl App {
         let mut p = Prompt::new(&self.registry, &self.history);
         p.set_args(self.prompt_args(), &self.registry);
         self.prompt = Some(p);
-        let cache = &mut self.namespace_cache;
+        let cache = &self.namespace_cache;
         let stale = match (cache.fetched, self.clock) {
             (None, _) => true,
             (Some(at), Some(now)) => now.saturating_duration_since(at) >= NAMESPACES_TTL,
             (Some(_), None) => false,
         };
-        if cache.loading || !stale {
+        if !stale {
             return Vec::new();
         }
-        let Some(kind) = self.registry.lookup("namespaces") else { return Vec::new() };
-        cache.loading = true;
-        vec![Effect::ListNamespaces { context: self.info.context.clone(), kind: Box::new(kind.clone()) }]
+        self.list_namespaces().into_iter().collect()
+    }
+
+    /// Asks for the namespaces, unless nothing can be asked or a list is on its way.
+    fn list_namespaces(&mut self) -> Option<Effect> {
+        if self.server_version == ServerVersion::NoContext || self.namespace_cache.loading {
+            return None;
+        }
+        let kind = self.registry.lookup("namespaces")?.clone();
+        self.namespace_cache.loading = true;
+        Some(Effect::ListNamespaces { context: self.info.context.clone(), kind: Box::new(kind) })
     }
 
     fn prompt_key(&mut self, key: KeyEvent) -> Vec<Effect> {
@@ -2729,9 +2738,19 @@ impl App {
         labels: Option<String>,
     ) -> Result<Vec<Effect>, String> {
         let kind = self.registry.lookup(name).cloned().ok_or_else(|| format!("unknown resource {name:?}"))?;
+        let mut missing = None;
         match namespace {
             Some(NsArg::All) => self.namespace = None,
             Some(NsArg::Named(ns)) => {
+                if kind.namespaced
+                    && let Some(listed) = &self.namespace_cache.listed
+                    && !listed.contains(&ns)
+                {
+                    missing = Some(match prompt::closest(listed, &ns) {
+                        Some(near) => format!("no namespace {ns:?} — did you mean {near}?"),
+                        None => format!("no namespace {ns:?}"),
+                    });
+                }
                 self.remember_namespace(&ns);
                 self.namespace = Some(ns);
             }
@@ -2745,6 +2764,9 @@ impl App {
             t.selector = None;
             t.label_filter = labels;
             t.model.set_filter(filter.as_deref().unwrap_or(""));
+        }
+        if let Some(text) = missing {
+            self.flash_warn(text);
         }
         Ok(effects)
     }

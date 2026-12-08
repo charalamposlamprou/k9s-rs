@@ -89,7 +89,7 @@ pub struct Prompt {
 /// How `query` matches a name: 0 a prefix, 1 the start of a word in it
 /// (after `-`, `.`, `_`, or a capital: `set` in `ReplicaSet`), 2 its
 /// letters in order.
-fn match_class(name: &str, query: &str) -> Option<u8> {
+pub(super) fn match_class(name: &str, query: &str) -> Option<u8> {
     let lower = name.to_lowercase();
     if lower.starts_with(query) {
         return Some(0);
@@ -114,6 +114,17 @@ fn match_class(name: &str, query: &str) -> Option<u8> {
         }
     }
     None
+}
+
+/// The name `typed` most likely meant: the shortest that it prefixes or
+/// starts a word of.
+pub(super) fn closest<'a>(names: &'a [String], typed: &str) -> Option<&'a str> {
+    let q = typed.to_lowercase();
+    names
+        .iter()
+        .filter_map(|n| match_class(n, &q).filter(|c| *c <= 1).map(|c| (c, n.len(), n)))
+        .min()
+        .map(|(_, _, n)| n.as_str())
 }
 
 impl Prompt {
@@ -251,25 +262,29 @@ impl Prompt {
             }
             for (i, c) in self.args.contexts.iter().enumerate() {
                 if let Some(class) = match_class(c, &q) {
-                    found.push((
-                        class,
-                        0,
-                        if q.is_empty() { i } else { c.len() },
-                        Suggestion::new(c, String::new(), Tag::Context),
-                    ));
+                    let order = if q.is_empty() { i } else { c.len() };
+                    found.push((class, 0, order, Suggestion::new(c, String::new(), Tag::Context)));
                 }
             }
         } else {
-            if !(registry.lookup(&first_lower).is_some() || registry.is_alias(&first_lower)) {
+            // An alias stands for its target, which may name a namespace already.
+            let target = registry.expand(first);
+            let target_words: Vec<&str> = target.as_deref().map(|t| t.split_whitespace().collect()).unwrap_or_default();
+            let (kind_word, from_alias) = match target_words.split_first() {
+                Some((k, rest)) => (k.to_lowercase(), rest),
+                None => (first_lower.clone(), &[][..]),
+            };
+            let Some(kind) = registry.lookup(&kind_word) else { return };
+            if !kind.namespaced {
                 return;
             }
             // A flag eats the word after it; any other word is a namespace
             // (or a filter or selector) already given.
-            let mut words = given.iter();
+            let mut words = from_alias.iter().chain(given.iter());
             while let Some(w) = words.next() {
                 if matches!(*w, "-l" | "-f") {
                     words.next();
-                } else if !(w.starts_with(['-', '/']) || w.contains('=')) {
+                } else if matches!(*w, "-A" | "*") || !(w.starts_with(['-', '/']) || w.contains('=')) {
                     return;
                 }
             }
