@@ -526,6 +526,27 @@ pub(crate) fn rollout_status(desired: i32, ready: i32, updated: i32) -> (&'stati
     }
 }
 
+/// A Job's STATUS: Complete, Failed, Suspended or Running.
+pub(crate) fn job_status(job: &Job) -> (&'static str, Health) {
+    let conditions = job.status.as_ref().and_then(|s| s.conditions.as_deref()).unwrap_or_default();
+    let cond = |t: &str| conditions.iter().any(|c| c.type_ == t && c.status == "True");
+    if cond("Complete") {
+        ("Complete", Health::Done)
+    } else if cond("Failed") {
+        ("Failed", Health::Error)
+    } else if job.spec.as_ref().and_then(|s| s.suspend).unwrap_or(false) {
+        ("Suspended", Health::Warn)
+    } else {
+        ("Running", Health::Ok)
+    }
+}
+
+/// A Job's COMPLETIONS: pods succeeded of those wanted, `1/3`.
+pub(crate) fn job_completions(job: &Job) -> String {
+    let done = job.status.as_ref().and_then(|s| s.succeeded).unwrap_or(0);
+    format!("{done}/{}", job.spec.as_ref().and_then(|s| s.completions).unwrap_or(1))
+}
+
 /// A Deployment's STATUS. Scaled to 0 comes first so a stale failing condition on an idle deployment does not
 /// show; then Unavailable (what the workload is now) before Stalled (why a rollout stopped); then the rollout.
 pub(crate) fn deployment_status(d: &Deployment) -> (&'static str, Health) {
@@ -702,25 +723,8 @@ fn builtin_cells(b: Builtin, obj: &DynamicObject) -> (Vec<String>, Health) {
         }
         Builtin::Job => {
             let Some(job) = typed::<Job>(obj) else { return (Vec::new(), Health::Warn) };
-            let completions = job.spec.as_ref().and_then(|s| s.completions);
-            let suspended = job.spec.as_ref().and_then(|s| s.suspend).unwrap_or(false);
-            let s = job.status.unwrap_or_default();
-            let cond = |t: &str| s.conditions.iter().flatten().any(|c| c.type_ == t && c.status == "True");
-            let (status, health) = if cond("Complete") {
-                ("Complete", Health::Done)
-            } else if cond("Failed") {
-                ("Failed", Health::Error)
-            } else if suspended {
-                ("Suspended", Health::Warn)
-            } else {
-                ("Running", Health::Ok)
-            };
-            let done = s.succeeded.unwrap_or(0);
-            let comp = match completions {
-                Some(c) => format!("{done}/{c}"),
-                None => format!("{done}/1"),
-            };
-            (vec![status.into(), comp, String::new()], health)
+            let (status, health) = job_status(&job);
+            (vec![status.into(), job_completions(&job), String::new()], health)
         }
         Builtin::CronJob => {
             let Some(cj) = typed::<CronJob>(obj) else { return (Vec::new(), Health::Ok) };
