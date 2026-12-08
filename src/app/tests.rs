@@ -5258,7 +5258,7 @@ fn a_container_that_ends_leaves_one_marker_and_the_others_keep_going() {
         shown(l),
         [
             "install-otel: npm install 0",
-            "-: — install-otel exited (Completed, code 0) —",
+            "install-otel: — install-otel exited (Completed, code 0) —",
             "node-app: serving 0",
             "node-app: still 0"
         ]
@@ -5276,7 +5276,10 @@ fn the_view_ends_once_when_every_container_has_ended() {
     from(&mut app, view, NODE, LogEvent::Ended { error: None, how: " (Error, code 1)".into() });
     let l = top_logs(&app);
     assert_eq!(l.ended, Some(None));
-    assert_eq!(shown(l), ["-: — install-otel exited (Completed, code 0) —", "-: — node-app exited (Error, code 1) —"]);
+    assert_eq!(
+        shown(l),
+        ["install-otel: — install-otel exited (Completed, code 0) —", "node-app: — node-app exited (Error, code 1) —"]
+    );
 }
 
 #[test]
@@ -5330,6 +5333,29 @@ fn c_cycles_all_then_each_container_then_all() {
         ]
     );
     assert_eq!(top_logs(&app).lines.len(), 2, "the buffer is kept");
+    let mut titles = vec![top_logs(&app).title()];
+    for _ in 0..3 {
+        type_str(&mut app, "c");
+        titles.push(top_logs(&app).title());
+    }
+    assert_eq!(
+        titles,
+        [
+            "logs shop/web-1 · all containers",
+            "logs shop/web-1 · install-otel (1 of 2)",
+            "logs shop/web-1 · node-app (2 of 2)",
+            "logs shop/web-1 · all containers",
+        ]
+    );
+    // An exit marker is its container's: hidden with the others' lines.
+    from(&mut app, view, OTEL, LogEvent::Ended { error: None, how: " (Completed, code 0)".into() });
+    type_str(&mut app, "cc");
+    assert_eq!(shown(top_logs(&app)), ["node-app: serving 0"]);
+    type_str(&mut app, "cc");
+    assert_eq!(
+        shown(top_logs(&app)),
+        ["install-otel: npm install 0", "install-otel: — install-otel exited (Completed, code 0) —"]
+    );
 }
 
 #[test]

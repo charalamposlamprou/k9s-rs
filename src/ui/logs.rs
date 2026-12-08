@@ -29,9 +29,6 @@ pub fn draw(buf: &mut Buffer, area: Rect, view: &mut LogView) {
             title.push(Span::styled(format!("+{new} new "), theme::warn()));
         }
     }
-    if let Some(name) = view.only.and_then(|i| view.container(Some(i))) {
-        title.push(Span::styled(format!("{name} only "), theme::filter()));
-    }
     if let Some(secs) = view.window {
         title.push(Span::styled(format!("last {} ", LogView::window_label(secs)), theme::filter()));
     }
@@ -66,7 +63,7 @@ pub fn draw(buf: &mut Buffer, area: Rect, view: &mut LogView) {
     let visible: Vec<(usize, &LogLine)> = view.lines.iter().enumerate().filter(|(_, l)| view.visible(l)).collect();
     // The container's name and two spaces, before its lines.
     let names = view.name_width();
-    let prefix = |l: &LogLine| if view.container(l.source).is_some() { names + 2 } else { 0 };
+    let prefix = |l: &LogLine| if view.container(l.source).is_some() && !l.named { names + 2 } else { 0 };
     let mut end_note = view.ended.as_ref().map(|e| match e {
         Some(err) => (format!("— stream ended: {err} —"), theme::error()),
         None => ("— end of log —".to_owned(), theme::label()),
@@ -153,7 +150,7 @@ pub fn draw(buf: &mut Buffer, area: Rect, view: &mut LogView) {
             } else {
                 Line::raw(LogView::message(l))
             };
-            if let (Some(name), Some(source)) = (view.container(raw.source), raw.source) {
+            if let (Some(name), Some(source), false) = (view.container(raw.source), raw.source, raw.named) {
                 let name = Span::styled(format!("{name:<names$}"), theme::container(source));
                 line.spans.splice(0..0, [name, Span::raw("  ")]);
             }

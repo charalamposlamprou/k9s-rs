@@ -225,6 +225,10 @@ async fn stream(sink: Sink, cluster: Arc<dyn Cluster>, target: LogTarget, opts: 
     let mut at_last: Vec<String> = Vec::new();
     // Whether the view was told the container is down, in this down period.
     let mut told_down = false;
+    // Whether any line came yet: until then a container that hasn't
+    // started (PodInitializing) is asked again every second, and there is
+    // no gap to mark.
+    let mut ever_delivered = false;
     loop {
         let mut session_opts = opts.clone();
         if let Some(ts) = last.as_deref().and_then(line_timestamp) {
@@ -237,7 +241,7 @@ async fn stream(sink: Sink, cluster: Arc<dyn Cluster>, target: LogTarget, opts: 
         let mut lines = cluster.logs(&target, session_opts);
         let reopened = !first;
         first = false;
-        let mut marked = !reopened;
+        let mut marked = !reopened || !ever_delivered;
         let mut replaying = reopened;
         let mut delivered = false;
         let mut batch: Vec<String> = Vec::new();
@@ -330,9 +334,10 @@ async fn stream(sink: Sink, cluster: Arc<dyn Cluster>, target: LogTarget, opts: 
         }
         if delivered {
             backoff = BACKOFF_START;
+            ever_delivered = true;
         }
         tokio::time::sleep(backoff).await;
-        backoff = (backoff * 2).min(BACKOFF_MAX);
+        backoff = (backoff * 2).min(if ever_delivered { BACKOFF_MAX } else { BACKOFF_START });
     }
 }
 
@@ -555,14 +560,27 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn stream_logs_backs_off_between_attempts() {
-        let c = cluster(vec![vec![], vec![], vec![], vec![Ok(L1.into())]]);
+        let c = cluster(vec![vec![Ok(L1.into())], vec![], vec![], vec![Ok(L2.into())]]);
         let (tx, mut rx) = mpsc::unbounded_channel();
         let start = tokio::time::Instant::now();
         let handle = tokio::spawn(stream_logs(1, c, target(), follow(), tx));
-        collect(&mut rx, 1).await;
+        assert_eq!(collect(&mut rx, 3).await, ["one", "RESUMED", "two"]);
         handle.abort();
         // 1 s, then 2 s, then 4 s before the fourth attempt.
         assert_eq!(start.elapsed().as_secs(), 7);
+    }
+
+    const WAITING: &str = "container \"app\" in pod \"web\" is waiting to start: PodInitializing";
+
+    #[tokio::test(start_paused = true)]
+    async fn a_container_not_started_yet_is_retried_every_second_and_not_marked_resumed() {
+        let c = cluster(vec![vec![Err(WAITING.into())], vec![], vec![Err(WAITING.into())], vec![Ok(L1.into())]]);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let start = tokio::time::Instant::now();
+        let handle = tokio::spawn(stream_logs(1, c, target(), follow(), tx));
+        assert_eq!(collect(&mut rx, 1).await, ["one"], "no reconnect marker before the first line");
+        handle.abort();
+        assert_eq!(start.elapsed().as_secs(), 3, "a second between attempts until it has started");
     }
 
     fn crashlooping_pod(last: serde_json::Value) -> kube::api::DynamicObject {

@@ -3104,7 +3104,7 @@ impl App {
         match (default, &infos[..]) {
             (Some(d), _) => self.open_logs(LogTarget { container: Some(d.to_owned()), ..target }, false),
             (None, [only]) => self.open_logs(LogTarget { container: Some(only.name.clone()), ..target }, false),
-            (None, []) => self.open_logs(target, false),
+            // Never none: `logs_for_selection` picks by name without them.
             (None, _) => {
                 let id = self.next_id();
                 let containers: Vec<String> = infos.iter().map(|c| c.name.clone()).collect();

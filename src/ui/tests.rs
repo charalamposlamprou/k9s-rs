@@ -4410,8 +4410,13 @@ fn c_shows_one_container_and_says_which() {
     keys(&mut app, "cc");
     let screen = render_at(&mut app, 120, 30);
     assert!(screen.contains("node-app      listening") && !screen.contains("npm install"), "{screen}");
-    let title = screen.lines().find(|l| l.contains("logs shop/web-1")).unwrap();
-    assert!(title.contains("node-app only"), "{title}");
+    let title = screen.lines().find(|l| l.contains("╭ logs shop/web-1")).unwrap();
+    assert!(title.contains("logs shop/web-1 · node-app (2 of 2) follow"), "{title}");
+    assert!(!screen.contains("install-otel exited"), "c hides the other container's exit: {screen}");
+    keys(&mut app, "c");
+    let screen = render_at(&mut app, 120, 30);
+    assert!(screen.contains("logs shop/web-1 · all containers follow"), "{screen}");
+    assert!(screen.contains("│— install-otel exited (Completed, code 0) —"), "no prefix: {screen}");
     let g = grid(&screen);
     assert!(g.contains("<c> container"), "{g}");
 }

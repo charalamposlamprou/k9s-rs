@@ -216,6 +216,9 @@ pub struct LogLine {
     pub source: Option<u8>,
     /// The lines pushed before it: what arrived while paused is new.
     seq: u64,
+    /// It names its container itself (`install-otel exited…`), so it is
+    /// drawn without the name in front.
+    pub named: bool,
 }
 
 impl LogLine {
@@ -376,7 +379,10 @@ impl LogView {
         let t = &self.target;
         let container = match t.container.as_deref() {
             Some(c) => format!(":{c}"),
-            None if self.is_all() => " · all containers".to_owned(),
+            None if self.is_all() => match self.only {
+                Some(i) => format!(" · {} ({} of {})", self.containers[usize::from(i)], i + 1, self.containers.len()),
+                None => " · all containers".to_owned(),
+            },
             None => String::new(),
         };
         let prev = match (&self.last_termination, self.previous) {
@@ -425,7 +431,7 @@ impl LogView {
     /// The next line, as pushed now.
     fn line(&mut self, text: String, source: Option<u8>) -> LogLine {
         self.pushed += 1;
-        LogLine { text, source, seq: self.pushed - 1 }
+        LogLine { text, source, seq: self.pushed - 1, named: false }
     }
 
     pub fn push(&mut self, lines: Vec<String>) {
@@ -446,19 +452,14 @@ impl LogView {
             self.lines.extend(new);
             return self.cap();
         };
-        // Live lines: newer than the last one, as a rule.
-        let last = self.lines.back().filter(|l| !l.barrier()).and_then(|l| Self::timestamp(l));
-        if self.lines.is_empty() || last.is_some_and(|t| ts_order(t, first).is_le()) {
-            self.lines.extend(new);
-            return self.cap();
-        }
-        // The first line older than the first new one, past the last barrier.
-        let lo = self.lines.iter().rposition(LogLine::barrier).map_or(0, |i| i + 1);
-        let (mut a, mut b) = (lo, self.lines.len());
-        while a < b {
-            let mid = (a + b) / 2;
-            let ts = Self::timestamp(&self.lines[mid]).unwrap_or_default();
-            if ts_order(ts, first).is_gt() { b = mid } else { a = mid + 1 }
+        // Where the first new line goes: back from the end past the lines
+        // newer than it, up to a barrier. Live lines stop at once.
+        let mut a = self.lines.len();
+        while a > 0
+            && !self.lines[a - 1].barrier()
+            && Self::timestamp(&self.lines[a - 1]).is_some_and(|t| ts_order(t, first).is_gt())
+        {
+            a -= 1;
         }
         if a == self.lines.len() {
             self.lines.extend(new);
@@ -521,7 +522,8 @@ impl LogView {
         let name = self.containers[usize::from(source)].clone();
         let at = self.lines.iter().rposition(|l| l.source == Some(source)).map_or(self.lines.len(), |i| i + 1);
         let anchor = self.anchor();
-        let line = self.line(format!("{MARK_PREFIX}{name} exited{how}"), None);
+        let mut line = self.line(format!("{MARK_PREFIX}{name} exited{how}"), Some(source));
+        line.named = true;
         let shown = anchor.is_some_and(|raw| at <= raw) && self.visible(&line);
         self.lines.insert(at, line);
         self.top += usize::from(shown);
