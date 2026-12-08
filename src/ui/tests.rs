@@ -997,6 +997,29 @@ fn explain_view_of_a_bad_image_pod_shows_headline_groups_and_evidence() {
 }
 
 #[test]
+fn explain_view_of_a_recently_restarted_pod_counts_it_and_enter_opens_previous_logs() {
+    use crate::model::explain::{Evidence, Finding, Group, Severity};
+    let restart = Finding {
+        severity: Severity::Warn,
+        title: "dex: restarted 4s ago (Error, exit code 1)".into(),
+        detail: "Previous run ended 07:18:23 UTC after 3m2s".into(),
+        evidence: Evidence::Container {
+            namespace: "shop".into(),
+            pod: "dex-0".into(),
+            container: "dex".into(),
+            previous: true,
+            uid: Some("u".into()),
+        },
+        group: Group::Containers,
+    };
+    let mut app = explain_app_of("dex-0", "Pod/dex-0 is Running (1/1 ready)", vec![restart]);
+    let screen = render_at(&mut app, 70, 12);
+    assert!(screen.contains("explain pod/dex-0 · 1 finding"), "{screen}");
+    assert!(screen.contains("<enter> prev logs"), "{screen}");
+    insta::assert_snapshot!(screen);
+}
+
+#[test]
 fn explain_view_of_a_healthy_object_has_no_empty_headings() {
     use crate::model::explain::{Evidence, Finding, Group, Severity};
     let ok = Finding {

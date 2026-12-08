@@ -1263,6 +1263,14 @@ fn l_on_a_crash_loop_finding_opens_previous_logs() {
 }
 
 #[test]
+fn enter_on_a_restart_finding_opens_previous_logs_and_on_others_describes() {
+    let (mut app, _) = explaining(vec![finding(Severity::Warn, "app: restarted 4s ago", crash_container(true))]);
+    let effects = app.update(key(KeyCode::Enter));
+    let Effect::Logs { opts, .. } = &effects[0] else { panic!("{effects:?}") };
+    assert!(opts.previous && !opts.follow);
+}
+
+#[test]
 fn l_opens_live_logs_of_a_container_a_pods_containers_and_elsewhere_flashes() {
     let pod = Evidence::Object {
         kind: "pods".into(),

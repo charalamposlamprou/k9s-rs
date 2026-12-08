@@ -44,6 +44,10 @@ pub fn container_status<'a>(pod: &'a serde_json::Value, container: Option<&str>)
     }
 }
 
+/// A restart this recent (seconds) warns: the pods table colours the row and
+/// explain reports a finding, so the two agree.
+pub const RECENT_RESTART: i64 = 10 * 60;
+
 /// How a container's previous run ended: its `lastState.terminated`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LastTermination {

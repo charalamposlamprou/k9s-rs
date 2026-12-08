@@ -939,7 +939,17 @@ fn key_grid(app: &App) -> KeyGrid {
         }
         Some(View::Explain(e)) => {
             let recent = e.selected_finding().is_some_and(|f| f.group == crate::model::explain::Group::Evidence);
-            let enter = h("enter", if recent { "events" } else { "describe" });
+            let previous = e.selected_finding().is_some_and(|f| f.opens_previous_logs());
+            let enter = h(
+                "enter",
+                if recent {
+                    "events"
+                } else if previous {
+                    "prev logs"
+                } else {
+                    "describe"
+                },
+            );
             mv.extend([col(ALWAYS, [enter, command]), col(ALWAYS, [hint("esc", "back", ALWAYS)])]);
             look.extend([
                 col(ALWAYS, [h("l", "logs"), hint("E", "events", LOW)]),

@@ -8,7 +8,7 @@ use k8s_openapi::api::core::v1::{ContainerStatus, Event, Node, PersistentVolumeC
 use kube::core::DynamicObject;
 use serde::de::DeserializeOwned;
 
-use super::{columns, pod_status};
+use super::{age, columns, pod_status};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Severity {
@@ -63,6 +63,12 @@ pub struct Finding {
 }
 
 impl Finding {
+    /// A restart that already recovered: its story is in the previous run's
+    /// logs, so enter opens them. (A crash loop, an error, still describes.)
+    pub fn opens_previous_logs(&self) -> bool {
+        self.severity == Severity::Warn && matches!(self.evidence, Evidence::Container { previous: true, .. })
+    }
+
     fn in_group(mut self, group: Group) -> Self {
         self.group = group;
         self
@@ -280,6 +286,8 @@ fn pod_findings(pod: &Pod, events: &[Event], now: i64, label: &str, consumed: &m
         out.push(finding(Severity::Warn, format!("{label}stuck terminating"), detail, this.clone()));
     }
 
+    // Containers a worse finding already speaks for.
+    let mut covered: HashSet<&str> = HashSet::new();
     let init: &[ContainerStatus] = status.and_then(|s| s.init_container_statuses.as_deref()).unwrap_or_default();
     for cs in init {
         if let Some((detail, previous)) = init_failure(cs) {
@@ -288,6 +296,7 @@ fn pod_findings(pod: &Pod, events: &[Event], now: i64, label: &str, consumed: &m
             out.push(
                 finding(Severity::Error, title, detail, container(&cs.name, previous)).in_group(Group::Containers),
             );
+            covered.insert(cs.name.as_str());
         }
     }
 
@@ -296,6 +305,7 @@ fn pod_findings(pod: &Pod, events: &[Event], now: i64, label: &str, consumed: &m
         if let Some(f) = container_finding(cs, label, &container) {
             consume(&["BackOff", "Failed", "ErrImagePull"]);
             out.push(f.in_group(Group::Containers));
+            covered.insert(cs.name.as_str());
         }
     }
 
@@ -348,7 +358,42 @@ fn pod_findings(pod: &Pod, events: &[Event], now: i64, label: &str, consumed: &m
         };
         out.push(finding(Severity::Error, title, s.message.clone().unwrap_or_default(), this.clone()));
     }
+    for cs in init.iter().chain(statuses) {
+        if !covered.contains(cs.name.as_str())
+            && let Some(f) = recent_restart(cs, now, label, &container)
+        {
+            out.push(f.in_group(Group::Containers));
+        }
+    }
     out
+}
+
+/// A container that restarted within `RECENT_RESTART`, as the pods table shows it.
+fn recent_restart(
+    cs: &ContainerStatus,
+    now: i64,
+    label: &str,
+    evidence: &dyn Fn(&str, bool) -> Evidence,
+) -> Option<Finding> {
+    let t = cs.last_state.as_ref()?.terminated.as_ref()?;
+    let finished = t.finished_at.as_ref()?.0.as_second();
+    if cs.restart_count <= 0 || now - finished >= pod_status::RECENT_RESTART {
+        return None;
+    }
+    let mut buf = age::AgeBuf::default();
+    let mut why: Vec<String> = t.reason.clone().filter(|r| !r.is_empty()).into_iter().collect();
+    if let Some(sig) = t.signal.filter(|s| *s != 0) {
+        why.push(format!("signal {sig}"));
+    }
+    why.push(format!("exit code {}", t.exit_code));
+    let title =
+        format!("{label}{}: restarted {} ago ({})", cs.name, age::format(finished, now, &mut buf), why.join(", "));
+    let at = t.finished_at.as_ref()?.0.strftime("%H:%M:%S");
+    let mut detail = format!("Previous run ended {at} UTC");
+    if let Some(started) = t.started_at.as_ref().map(|s| s.0.as_second()).filter(|s| *s <= finished) {
+        detail.push_str(&format!(" after {}", age::format(started, finished, &mut buf)));
+    }
+    Some(finding(Severity::Warn, title, detail, evidence(&cs.name, true)))
 }
 
 /// Why an init container is failing and whether its logs live in the previous instance.

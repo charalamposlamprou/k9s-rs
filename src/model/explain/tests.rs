@@ -1029,3 +1029,72 @@ fn headline_of_a_statefulset_and_daemonset_uses_the_rollout_status() {
             "numberReady": 2, "updatedNumberScheduled": 4}}));
     assert_eq!(headline(&ds), "DaemonSet/agent is Progressing (2/4)");
 }
+
+// --- a recent restart --------------------------------------------------------
+
+/// A running container whose previous run ended `ago` seconds before NOW.
+fn restarted(name: &str, ago: i64, last: Value) -> ExplainInput {
+    input(restarted_pod(name, ago, last))
+}
+
+fn restarted_pod(name: &str, ago: i64, mut last: Value) -> Value {
+    last["finishedAt"] = json!(ts(-ago));
+    pod_json(
+        name,
+        json!({"phase": "Running", "containerStatuses": [{"name": "web", "ready": true, "restartCount": 1,
+            "image": "x", "imageID": "", "state": {"running": {"startedAt": ts(-ago + 1)}},
+            "lastState": {"terminated": last}}]}),
+    )
+}
+
+#[test]
+fn a_restart_seconds_ago_is_a_warning_with_previous_logs() {
+    let i = restarted("web-1", 4, json!({"exitCode": 1, "reason": "Error", "startedAt": ts(-4 - 3 * 60 - 2)}));
+    let f = found(&i);
+    assert_eq!(f.len(), 1, "{f:?}");
+    assert_eq!(f[0].severity, Severity::Warn);
+    assert_eq!(f[0].group, Group::Containers);
+    assert_eq!(f[0].title, "web: restarted 4s ago (Error, exit code 1)");
+    assert_eq!(f[0].detail, "Previous run ended 07:59:56 UTC after 3m2s");
+    assert_eq!(f[0].evidence, container_evidence("web-1", true));
+}
+
+#[test]
+fn a_restart_names_a_signal_and_omits_what_is_missing() {
+    let f = found(&restarted("web-1", 352, json!({"exitCode": 143, "signal": 15})));
+    assert_eq!(f[0].title, "web: restarted 5m52s ago (signal 15, exit code 143)");
+    assert!(f[0].detail.starts_with("Previous run ended ") && !f[0].detail.contains("after"), "{}", f[0].detail);
+}
+
+#[test]
+fn a_restart_older_than_ten_minutes_is_not_a_finding() {
+    let old = pod_status::RECENT_RESTART;
+    let f = found(&restarted("web-1", old, json!({"exitCode": 1, "reason": "Error"})));
+    assert_eq!(f.iter().map(|f| f.title.as_str()).collect::<Vec<_>>(), ["No problems found"]);
+    let just = found(&restarted("web-1", old - 1, json!({"exitCode": 1, "reason": "Error"})));
+    assert!(just[0].title.contains("restarted"), "{just:?}");
+}
+
+#[test]
+fn a_crash_loop_is_not_reported_twice() {
+    let mut i = crash("Error", 1);
+    let t = ts(-5);
+    i.target.data["status"]["containerStatuses"][0]["lastState"]["terminated"]["finishedAt"] = json!(t);
+    let f = found(&i);
+    assert_eq!(f.len(), 1, "{f:?}");
+    assert!(f[0].title.contains("crash loop"), "{}", f[0].title);
+}
+
+#[test]
+fn a_deployments_pods_with_recent_restarts_are_named() {
+    let mut i = input(deploy(json!({"replicas": 2, "readyReplicas": 2})));
+    let last = json!({"exitCode": 1, "reason": "Error"});
+    i.pods = vec![pod(restarted_pod("web-a", 4, last.clone())), pod(restarted_pod("web-b", 90, last))];
+    let f = found(&i);
+    let titles: Vec<_> = f.iter().map(|x| x.title.as_str()).collect();
+    assert_eq!(
+        titles,
+        ["web-a: web: restarted 4s ago (Error, exit code 1)", "web-b: web: restarted 90s ago (Error, exit code 1)"]
+    );
+    assert_eq!(f[0].evidence, container_evidence("web-a", true));
+}
