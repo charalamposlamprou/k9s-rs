@@ -1349,3 +1349,28 @@ fn last_runs_are_crash_loops_failing_init_containers_and_restarts() {
     let pods: Vec<_> = last_runs(&i).into_iter().map(|r| r.pod).collect();
     assert_eq!(pods, ["web-0", "web-1", "web-2"]);
 }
+
+#[test]
+fn a_container_that_fails_to_start_again_is_a_crash_loop() {
+    let mut i = crash("StartError", 128);
+    let cs = &mut i.target.data["status"]["containerStatuses"][0];
+    cs["state"] = json!({"waiting": {"reason": "RunContainerError", "message": "failed to create containerd task"}});
+    cs["lastState"]["terminated"]["message"] = json!("exec: \"/no/such/binary\": not found");
+    i.events = vec![about_web_1("BackOff"), about_web_1("Failed")];
+    let f = found(&i);
+    assert_eq!(f.len(), 1, "{f:?}");
+    assert_eq!(f[0].title, "web: crash loop");
+    assert_eq!(f[0].detail, "exited with code 128 (StartError), 5 restarts\nexec: \"/no/such/binary\": not found");
+    assert_eq!(f[0].evidence, container_evidence("web-1", true));
+}
+
+#[test]
+fn a_run_that_never_started_has_no_duration() {
+    // The kubelet reports a run that failed to start as started at the epoch.
+    let f = found(&restarted(
+        "web-1",
+        4,
+        json!({"exitCode": 128, "reason": "StartError", "startedAt": "1970-01-01T00:00:00Z"}),
+    ));
+    assert_eq!(f[0].detail, "Previous run ended 07:59:56 UTC");
+}

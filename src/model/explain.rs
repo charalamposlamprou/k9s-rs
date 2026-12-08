@@ -474,13 +474,13 @@ fn restarts_failed(pod: &Pod) -> bool {
 
 /// The failed run behind a crash loop, and whether it is the previous
 /// instance: caught between restarts (only when `restarted`), the current
-/// one, terminated; in back-off, the last one.
+/// one, terminated; in back-off or failing to start again, the last one.
 fn ended_run(cs: &ContainerStatus, restarted: bool) -> Option<(&ContainerStateTerminated, bool)> {
     let state = cs.state.as_ref()?;
     if let Some(t) = state.terminated.as_ref().filter(|t| t.exit_code != 0) {
         return restarted.then_some((t, false));
     }
-    if state.waiting.as_ref()?.reason.as_deref() != Some("CrashLoopBackOff") {
+    if !matches!(state.waiting.as_ref()?.reason.as_deref(), Some("CrashLoopBackOff" | "RunContainerError")) {
         return None;
     }
     Some((cs.last_state.as_ref()?.terminated.as_ref()?, true))
@@ -525,7 +525,8 @@ fn recent_restart(
         format!("{label}{}: restarted {} ago ({})", cs.name, age::format(finished, now, &mut buf), why.join(", "));
     let at = t.finished_at.as_ref()?.0.strftime("%H:%M:%S");
     let mut detail = format!("Previous run ended {at} UTC");
-    if let Some(started) = t.started_at.as_ref().map(|s| s.0.as_second()).filter(|s| *s <= finished) {
+    // A run that never started (StartError) is stamped with the epoch.
+    if let Some(started) = t.started_at.as_ref().map(|s| s.0.as_second()).filter(|s| *s > 0 && *s <= finished) {
         detail.push_str(&format!(" after {}", age::format(started, finished, &mut buf)));
     }
     Some(finding(Severity::Warn, title, detail, evidence(&cs.name, true)))
