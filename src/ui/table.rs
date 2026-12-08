@@ -21,7 +21,6 @@ use crate::model::quantity;
 use crate::model::row::{Health, Row};
 use crate::model::table::{SortKey, TableModel};
 
-/// A restart this recent colours its row Warn, though the pod runs again.
 /// Space between columns.
 const GAP: u16 = 2;
 /// NAME shrinks with the other columns down to this…

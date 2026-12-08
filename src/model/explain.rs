@@ -65,6 +65,8 @@ pub struct Finding {
 impl Finding {
     /// A restart that already recovered: its story is in the previous run's
     /// logs, so enter opens them. (A crash loop, an error, still describes.)
+    /// Only `recent_restart` makes Warn findings with previous-run evidence;
+    /// a new one would open logs too.
     pub fn opens_previous_logs(&self) -> bool {
         self.severity == Severity::Warn && matches!(self.evidence, Evidence::Container { previous: true, .. })
     }
