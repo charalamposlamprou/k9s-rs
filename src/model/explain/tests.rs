@@ -1112,6 +1112,17 @@ fn an_older_restart_is_not_added_to_a_crash_loop() {
 }
 
 #[test]
+fn many_pods_restarted_recently_collapse_into_a_line_that_still_opens_previous_logs() {
+    let mut i = input(deploy(json!({"replicas": 4, "readyReplicas": 4})));
+    i.pods =
+        (0..4).map(|n| pod(restarted_pod(&format!("web-{n}"), 4, json!({"exitCode": 1, "reason": "Error"})))).collect();
+    let f = found(&i);
+    assert_eq!(f.len(), 1, "{f:?}");
+    assert_eq!(f[0].title, "web: restarted 4s ago (Error, exit code 1) (4 pods)");
+    assert!(f[0].opens_previous_logs() && f[0].counts());
+}
+
+#[test]
 fn a_workload_lists_the_older_restarts_of_three_pods_at_most() {
     let mut i = input(deploy(json!({"replicas": 5, "readyReplicas": 5})));
     i.pods = (0..5)

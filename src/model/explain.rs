@@ -293,9 +293,10 @@ fn group_pod_findings(found: Vec<(String, Finding)>) -> Vec<Finding> {
         if v.len() > MAX_PER_PROBLEM {
             let n = v.len();
             let first = v.swap_remove(0);
-            out.push(
-                finding(severity, format!("{title} ({n} pods)"), first.detail, first.evidence).in_group(first.group),
-            );
+            out.push(Finding {
+                restart: first.restart,
+                ..finding(severity, format!("{title} ({n} pods)"), first.detail, first.evidence).in_group(first.group)
+            });
         } else {
             out.extend(v);
         }
