@@ -3,7 +3,7 @@ source: src/ui/tests.rs
 expression: screen
 ---
 " dev   shop                                                                                                 ○ connecting"
-" :de                                                                                                                    "
+" :deployments                                                                                                           "
 "┌──────────────────────────────────────────────────────────┐───────────────────────────────────────────────────────────╮"
 "│▸ deployments  deploy, dp                            kind │                                                           │"
 "│  customresourcedefinitions  crd, crds               kind │                                                           │"

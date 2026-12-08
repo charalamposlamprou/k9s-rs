@@ -25,6 +25,8 @@ pub enum Tag {
     Alias,
     Command,
     Recent,
+    Namespace,
+    Context,
 }
 
 impl Tag {
@@ -34,6 +36,8 @@ impl Tag {
             Tag::Alias => "alias",
             Tag::Command => "cmd",
             Tag::Recent => "recent",
+            Tag::Namespace => "ns",
+            Tag::Context => "context",
         }
     }
 }
@@ -53,6 +57,18 @@ impl Suggestion {
     }
 }
 
+/// What the words after the first can be, as the app knows it.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Args {
+    /// The cluster's namespaces, or (when they can't be listed) the
+    /// fallbacks: favourites and the current one.
+    pub namespaces: Vec<String>,
+    /// The `0`-`9` namespaces, most recently used first.
+    pub favorites: Vec<String>,
+    /// The kubeconfig's contexts.
+    pub contexts: Vec<String>,
+}
+
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Prompt {
     pub kind: PromptKind,
@@ -64,12 +80,16 @@ pub struct Prompt {
     recent: Vec<String>,
     /// A filter prompt: the row filter the view had when it opened.
     pub before: String,
+    /// Namespaces and contexts, for the words after the first.
+    args: Args,
+    /// Where the word being typed starts in `input`: what a suggestion replaces.
+    token_start: usize,
 }
 
 /// How `query` matches a name: 0 a prefix, 1 the start of a word in it
 /// (after `-`, `.`, `_`, or a capital: `set` in `ReplicaSet`), 2 its
 /// letters in order.
-fn match_class(name: &str, query: &str) -> Option<u8> {
+pub(super) fn match_class(name: &str, query: &str) -> Option<u8> {
     let lower = name.to_lowercase();
     if lower.starts_with(query) {
         return Some(0);
@@ -94,6 +114,17 @@ fn match_class(name: &str, query: &str) -> Option<u8> {
         }
     }
     None
+}
+
+/// The name `typed` most likely meant: the shortest that it prefixes or
+/// starts a word of.
+pub(super) fn closest<'a>(names: &'a [String], typed: &str) -> Option<&'a str> {
+    let q = typed.to_lowercase();
+    names
+        .iter()
+        .filter_map(|n| match_class(n, &q).filter(|c| *c <= 1).map(|c| (c, n.len(), n)))
+        .min()
+        .map(|(_, _, n)| n.as_str())
 }
 
 impl Prompt {
@@ -143,8 +174,31 @@ impl Prompt {
     /// goes into the input.
     pub fn complete(&mut self, registry: &Registry) {
         let Some(s) = self.suggestions.get(self.pick.unwrap_or(0)) else { return };
-        self.input = s.name.clone();
+        self.input = format!("{}{}", &self.input[..self.token_start], s.name);
         self.suggest(registry);
+    }
+
+    /// New namespaces or contexts: the list follows.
+    pub fn set_args(&mut self, args: Args, registry: &Registry) {
+        if self.args != args {
+            self.args = args;
+            self.suggest(registry);
+        }
+    }
+
+    /// The rest of the top suggestion past what is typed, to draw dim after
+    /// the input: the highlighted one, else the first. Only a prefix
+    /// completes in place, and an empty first word has no guess.
+    pub fn ghost(&self) -> String {
+        let Some(s) = self.suggestions.get(self.pick.unwrap_or(0)) else { return String::new() };
+        let typed = &self.input[self.token_start..];
+        if typed.is_empty() && self.token_start == 0 {
+            return String::new();
+        }
+        let n = typed.chars().count();
+        let (mut have, mut want) = (typed.chars().flat_map(char::to_lowercase), s.name.chars());
+        let prefix = want.by_ref().take(n).flat_map(char::to_lowercase).eq(have.by_ref());
+        if prefix { s.name.chars().skip(n).collect() } else { String::new() }
     }
 
     pub fn cycle(&mut self, forward: bool) {
@@ -165,7 +219,7 @@ impl Prompt {
     /// deployments) unless it already is a known name.
     pub fn resolved(&self, registry: &Registry) -> String {
         if let Some(s) = self.pick.and_then(|i| self.suggestions.get(i)) {
-            return s.name.clone();
+            return format!("{}{}", &self.input[..self.token_start], s.name);
         }
         let first = self.input.split_whitespace().next().unwrap_or_default();
         let known = registry.lookup(first).is_some() || registry.is_alias(first) || KEYWORDS.contains(&first);
@@ -187,9 +241,88 @@ impl Prompt {
         }
     }
 
+    /// The word after the first: a namespace for a resource, a context for
+    /// `:ctx`. Nothing after a flag (`-l`, `-f`, or a word starting with
+    /// `-`), for a filter or a selector, or once the namespace is given.
+    fn suggest_arg(&mut self, registry: &Registry) {
+        let start = self.input.rfind(char::is_whitespace).map_or(0, |i| i + 1);
+        let before: Vec<&str> = self.input[..start].split_whitespace().collect();
+        let cur = &self.input[start..];
+        let Some((first, given)) = before.split_first() else { return };
+        if cur.starts_with(['-', '/']) || cur.contains(['=', '(']) || self.input.contains('(') {
+            return;
+        }
+        let q = cur.to_lowercase();
+        // (class, order among the entries that rank first, length, entry)
+        let mut found: Vec<(u8, usize, usize, Suggestion)> = Vec::new();
+        let first_lower = first.to_lowercase();
+        if matches!(first_lower.as_str(), "ctx" | "context" | "contexts") {
+            if !given.is_empty() {
+                return;
+            }
+            for (i, c) in self.args.contexts.iter().enumerate() {
+                if let Some(class) = match_class(c, &q) {
+                    let order = if q.is_empty() { i } else { c.len() };
+                    found.push((class, 0, order, Suggestion::new(c, String::new(), Tag::Context)));
+                }
+            }
+        } else {
+            // An alias stands for its target, which may name a namespace already.
+            let target = registry.expand(first);
+            let target_words: Vec<&str> = target.as_deref().map(|t| t.split_whitespace().collect()).unwrap_or_default();
+            let (kind_word, from_alias) = match target_words.split_first() {
+                Some((k, rest)) => (k.to_lowercase(), rest),
+                None => (first_lower.clone(), &[][..]),
+            };
+            let Some(kind) = registry.lookup(&kind_word) else { return };
+            if !kind.namespaced {
+                return;
+            }
+            // A flag eats the word after it; any other word is a namespace
+            // (or a filter or selector) already given.
+            let mut words = from_alias.iter().chain(given.iter());
+            while let Some(w) = words.next() {
+                if matches!(*w, "-l" | "-f") {
+                    words.next();
+                } else if matches!(*w, "-A" | "*") || !(w.starts_with(['-', '/']) || w.contains('=')) {
+                    return;
+                }
+            }
+            if before.last().is_some_and(|w| matches!(*w, "-l" | "-f")) {
+                return;
+            }
+            let top: Vec<String> =
+                std::iter::once("all".to_owned()).chain(self.args.favorites.iter().cloned()).collect();
+            for (i, n) in top.iter().enumerate() {
+                if let Some(class) = match_class(n, &q)
+                    && !found.iter().any(|f| f.3.name == *n)
+                {
+                    let hint = if i == 0 { "every namespace" } else { "" };
+                    found.push((class, 0, i, Suggestion::new(n, hint.to_owned(), Tag::Namespace)));
+                }
+            }
+            for n in &self.args.namespaces {
+                if let Some(class) = match_class(n, &q)
+                    && !found.iter().any(|f| f.3.name == *n)
+                {
+                    found.push((
+                        class,
+                        1,
+                        if q.is_empty() { 0 } else { n.len() },
+                        Suggestion::new(n, String::new(), Tag::Namespace),
+                    ));
+                }
+            }
+        }
+        found.sort_by(|a, b| (a.0, a.1, a.2, &a.3.name).cmp(&(b.0, b.1, b.2, &b.3.name)));
+        self.token_start = start;
+        self.suggestions = found.into_iter().map(|f| f.3).take(MAX_SUGGESTIONS).collect();
+    }
+
     fn suggest(&mut self, registry: &Registry) {
         self.pick = None;
         self.suggestions.clear();
+        self.token_start = 0;
         if self.kind == PromptKind::Filter {
             return;
         }
@@ -198,6 +331,7 @@ impl Prompt {
             return;
         }
         if self.input.contains(char::is_whitespace) {
+            self.suggest_arg(registry);
             return;
         }
         let q = self.input.to_lowercase();
@@ -412,10 +546,136 @@ mod tests {
         assert_eq!((a.tag, a.hint.as_str()), (Tag::Alias, "pods shop app=web"));
     }
 
+    fn typed_args(s: &str) -> (Prompt, Registry) {
+        let r = Registry::builtin();
+        let mut p = Prompt::new(&r, &[]);
+        p.set_args(
+            Args {
+                namespaces: ["kube-system", "api-gateway", "apps", "default", "shop"].map(String::from).into(),
+                favorites: ["shop", "default"].map(String::from).into(),
+                contexts: ["prod-eu", "prod-us", "kind-dev", "staging"].map(String::from).into(),
+            },
+            &r,
+        );
+        for c in s.chars() {
+            p.push(c, &r);
+        }
+        (p, r)
+    }
+
     #[test]
-    fn no_suggestions_for_the_namespace_word_yet() {
-        let (p, _) = typed("po ");
-        assert!(p.suggestions.is_empty());
+    fn a_namespace_prefix_lists_the_matching_ones_with_the_rest_as_the_ghost() {
+        let (p, _) = typed_args("pods ap");
+        assert_eq!(names(&p), ["apps", "api-gateway"]);
+        assert!(p.suggestions.iter().all(|s| s.tag == Tag::Namespace));
+        assert_eq!(p.ghost(), "ps");
+    }
+
+    #[test]
+    fn tab_completes_the_current_word_only() {
+        let (mut p, r) = typed_args("pods ap");
+        p.complete(&r);
+        assert_eq!(p.input, "pods apps");
+        // A highlighted row goes in, and enter runs it after the earlier words.
+        let (mut p, r) = typed_args("pods ap");
+        p.cycle(true);
+        p.cycle(true);
+        assert_eq!(p.resolved(&r), "pods api-gateway");
+        p.complete(&r);
+        assert_eq!(p.input, "pods api-gateway");
+    }
+
+    #[test]
+    fn an_empty_namespace_word_lists_all_then_favourites_then_the_rest() {
+        let (p, _) = typed_args("pods ");
+        assert_eq!(names(&p), ["all", "shop", "default", "api-gateway", "apps", "kube-system"]);
+        assert_eq!(p.ghost(), "all");
+        // A resource's short name and a config alias take a namespace too.
+        assert_eq!(names(&typed_args("po ").0)[0], "all");
+    }
+
+    #[test]
+    fn favourites_and_all_lead_within_a_match_class() {
+        let (p, _) = typed_args("pods s");
+        // Prefix: the favourite `shop` before `staging`-like others; the word
+        // starts and scattered matches after.
+        assert_eq!(p.suggestions[0].name, "shop");
+        let (p, _) = typed_args("pods al");
+        assert_eq!(p.suggestions[0].name, "all");
+    }
+
+    #[test]
+    fn ctx_completes_contexts() {
+        let (p, _) = typed_args("ctx pr");
+        assert_eq!(names(&p), ["prod-eu", "prod-us"]);
+        assert!(p.suggestions.iter().all(|s| s.tag == Tag::Context));
+        assert_eq!(p.ghost(), "od-eu");
+        let (mut p, r) = typed_args("ctx pr");
+        p.complete(&r);
+        assert_eq!(p.input, "ctx prod-eu");
+        // Only the one word, and nothing for commands that take none.
+        assert!(typed_args("ctx prod-eu ").0.suggestions.is_empty());
+        assert!(typed_args("quit ").0.suggestions.is_empty());
+        assert!(typed_args("nosuchthing ").0.suggestions.is_empty());
+    }
+
+    #[test]
+    fn many_contexts_are_capped_at_ten() {
+        let r = Registry::builtin();
+        let mut p = Prompt::new(&r, &[]);
+        let contexts = (0..40).map(|i| format!("cluster-{i}")).collect();
+        p.set_args(Args { contexts, ..Args::default() }, &r);
+        "ctx ".chars().for_each(|c| p.push(c, &r));
+        assert_eq!(p.suggestions.len(), MAX_SUGGESTIONS);
+        assert_eq!(p.ghost(), "cluster-0");
+    }
+
+    #[test]
+    fn nothing_is_suggested_after_a_flag_or_for_a_selector() {
+        for line in [
+            "pods -l app=we",
+            "pods -l ",
+            "pods -l a",
+            "pods -f ",
+            "pods -",
+            "pods /ap",
+            "pods app=",
+            "pods env in (a, b",
+            "pods apps ",
+            "pods apps ap",
+        ] {
+            let (p, _) = typed_args(line);
+            assert!(p.suggestions.is_empty(), "{line}: {:?}", names(&p));
+            assert_eq!(p.ghost(), "", "{line}");
+        }
+        // A selector first leaves the namespace word open.
+        assert_eq!(typed_args("pods -l app=web ap").0.suggestions[0].name, "apps");
+        assert_eq!(typed_args("pods /x ap").0.suggestions[0].name, "apps");
+    }
+
+    #[test]
+    fn a_prefix_of_a_kind_has_its_rest_as_the_ghost() {
+        let (p, _) = typed("dep");
+        assert_eq!(p.ghost(), "loyments");
+        // Not a prefix (a word start), or an empty prompt.
+        assert_eq!(typed("set").0.ghost(), "");
+        assert_eq!(typed("").0.ghost(), "");
+        assert_eq!(typed("DEP").0.ghost(), "loyments");
+    }
+
+    #[test]
+    fn enter_with_nothing_highlighted_runs_as_typed() {
+        let (p, r) = typed_args("pods ap");
+        assert_eq!(p.resolved(&r), "pods ap");
+        let (p, r) = typed_args("ctx pr");
+        assert_eq!(p.resolved(&r), "ctx pr");
+    }
+
+    #[test]
+    fn new_args_refresh_the_list() {
+        let (mut p, r) = typed_args("pods ap");
+        p.set_args(Args { namespaces: vec!["apex".into()], ..Args::default() }, &r);
+        assert_eq!(names(&p), ["apex"]);
     }
 
     #[test]
