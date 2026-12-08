@@ -91,14 +91,17 @@ impl App {
                 return vec![self.explain_effect(id, target)];
             }
             Action::Enter | Action::Logs | Action::Events => {
-                let Some((evidence, recent)) =
-                    e.selected_finding().map(|f| (f.evidence.clone(), f.group == Group::Evidence))
+                let Some((evidence, recent, previous)) = e
+                    .selected_finding()
+                    .map(|f| (f.evidence.clone(), f.group == Group::Evidence, f.opens_previous_logs()))
                 else {
                     return Vec::new();
                 };
                 return match action {
                     // A recent event is about the events behind it, not an object to describe.
                     Action::Enter if recent => self.events_of_evidence(&evidence),
+                    // A crash or restart is explained by the run that ended.
+                    Action::Enter if previous => self.logs_of_evidence(&evidence),
                     Action::Enter => self.describe_evidence(&evidence),
                     Action::Logs => self.logs_of_evidence(&evidence),
                     _ => self.events_of_evidence(&evidence),

@@ -21,8 +21,6 @@ use crate::model::quantity;
 use crate::model::row::{Health, Row};
 use crate::model::table::{SortKey, TableModel};
 
-/// A restart this recent colours its row Warn, though the pod runs again.
-const RECENT_RESTART: i64 = 10 * 60;
 /// Space between columns.
 const GAP: u16 = 2;
 /// NAME shrinks with the other columns down to this…
@@ -226,7 +224,7 @@ pub fn draw(
         // healthy: drawn only, so `row.health` (and the faults filter) stay.
         let restarted = row.last_restart();
         let health = match restarted {
-            Some(t) if row.health == Health::Ok && now - t < RECENT_RESTART => Health::Warn,
+            Some(t) if row.health == Health::Ok && now - t < crate::model::pod_status::RECENT_RESTART => Health::Warn,
             _ => row.health,
         };
         let mut style = if selected { theme::cursor(health) } else { theme::health(health) };

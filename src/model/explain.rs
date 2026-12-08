@@ -4,11 +4,11 @@ use std::collections::{HashMap, HashSet};
 
 use k8s_openapi::api::apps::v1::{DaemonSet, Deployment, ReplicaSet, StatefulSet};
 use k8s_openapi::api::batch::v1::{CronJob, Job};
-use k8s_openapi::api::core::v1::{ContainerStatus, Event, Node, PersistentVolumeClaim, Pod};
+use k8s_openapi::api::core::v1::{ContainerStateTerminated, ContainerStatus, Event, Node, PersistentVolumeClaim, Pod};
 use kube::core::DynamicObject;
 use serde::de::DeserializeOwned;
 
-use super::{columns, pod_status};
+use super::{age, columns, pod_status};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Severity {
@@ -63,6 +63,14 @@ pub struct Finding {
 }
 
 impl Finding {
+    /// A restart that already recovered: its story is in the previous run's
+    /// logs, so enter opens them. (A crash loop, an error, still describes.)
+    /// Only `recent_restart` makes Warn findings with previous-run evidence;
+    /// a new one would open logs too.
+    pub fn opens_previous_logs(&self) -> bool {
+        self.severity == Severity::Warn && matches!(self.evidence, Evidence::Container { previous: true, .. })
+    }
+
     fn in_group(mut self, group: Group) -> Self {
         self.group = group;
         self
@@ -74,7 +82,63 @@ pub struct ExplainInput {
     pub pods: Vec<Pod>,
     pub children: Vec<DynamicObject>,
     pub events: Vec<Event>,
+    /// A pod target's claims (at most `MAX_CLAIMS`), each with its own events.
+    pub claims: Vec<(PersistentVolumeClaim, Vec<Event>)>,
+    /// The last lines of the runs [`last_runs`] asks for, by (pod, container),
+    /// oldest first; a container missing here just has none shown.
+    pub previous_tail: HashMap<(String, String), Vec<String>>,
     pub now: i64,
+}
+
+/// A container run whose last lines explain a finding: a crash loop, a
+/// failing init container or a recent restart.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LastRun {
+    pub namespace: String,
+    pub pod: String,
+    pub container: String,
+    /// The run is the previous instance (the current one restarted or waits).
+    pub previous: bool,
+}
+
+/// A pod target's claims looked up, at most.
+pub const MAX_CLAIMS: usize = 5;
+/// Runs whose last lines are fetched per explain, at most.
+pub const MAX_LAST_RUNS: usize = 3;
+
+/// The runs whose last lines [`explain`] shows: those of crash loops (an
+/// OOMKilled one too), failing init containers and recent restarts, pod by
+/// pod, init containers first; at most `MAX_LAST_RUNS`.
+pub fn last_runs(input: &ExplainInput) -> Vec<LastRun> {
+    let target = input.target.types.as_ref().filter(|t| t.kind == "Pod").and_then(|_| typed::<Pod>(&input.target));
+    let mut out = Vec::new();
+    for pod in target.iter().chain(&input.pods) {
+        let restarted = restarts_failed(pod);
+        let status = pod.status.as_ref();
+        let init = status.and_then(|s| s.init_container_statuses.as_deref()).unwrap_or_default();
+        let main = status.and_then(|s| s.container_statuses.as_deref()).unwrap_or_default();
+        let none = |_: &str, _: bool| Evidence::None;
+        let init_runs = init.iter().map(|cs| match init_failure(cs) {
+            Some(_) => (cs, ended_run(cs, true).map(|(_, previous)| previous)),
+            None => (cs, recent_restart(cs, input.now, "", &none).map(|_| true)),
+        });
+        let main_runs = main.iter().map(|cs| match container_finding(cs, "", restarted, &none) {
+            Some(_) => (cs, ended_run(cs, restarted).map(|(_, previous)| previous)),
+            None => (cs, recent_restart(cs, input.now, "", &none).map(|_| true)),
+        });
+        for (cs, previous) in init_runs.chain(main_runs) {
+            if let Some(previous) = previous {
+                out.push(LastRun {
+                    namespace: pod.metadata.namespace.clone().unwrap_or_default(),
+                    pod: pod.metadata.name.clone().unwrap_or_default(),
+                    container: cs.name.clone(),
+                    previous,
+                });
+            }
+        }
+    }
+    out.truncate(MAX_LAST_RUNS);
+    out
 }
 
 /// Warning events older than this no longer say anything about now.
@@ -90,14 +154,18 @@ pub fn explain(input: &ExplainInput) -> Vec<Finding> {
     // (object uid or name, reason) pairs a specific finding already explains.
     let mut consumed = Consumed::new();
     let mut out = match kind {
-        "Pod" => {
-            typed::<Pod>(t).map(|p| pod_findings(&p, &input.events, input.now, "", &mut consumed)).unwrap_or_default()
-        }
+        "Pod" => typed::<Pod>(t)
+            .map(|p| {
+                let mut out = pod_findings(&p, input, "", &mut consumed);
+                out.extend(unbound_claims(&input.claims, input.now));
+                out
+            })
+            .unwrap_or_default(),
         "Deployment" => typed::<Deployment>(t).map(|d| deployment(&d, t)).unwrap_or_default(),
         "StatefulSet" => typed::<StatefulSet>(t).map(|s| statefulset(&s, t)).unwrap_or_default(),
         "ReplicaSet" => typed::<ReplicaSet>(t).map(|r| replicaset(&r, t)).unwrap_or_default(),
         "DaemonSet" => typed::<DaemonSet>(t).map(|d| daemonset(&d, t)).unwrap_or_default(),
-        "Job" => typed::<Job>(t).map(|j| job(&j, t)).unwrap_or_default(),
+        "Job" => typed::<Job>(t).map(|j| job(&j, t, &mut consumed)).unwrap_or_default(),
         "CronJob" => typed::<CronJob>(t).map(|c| cronjob(&c, &input.children)).unwrap_or_default(),
         "PersistentVolumeClaim" => {
             typed::<PersistentVolumeClaim>(t).map(|p| pvc(&p, t, &input.events, &mut consumed)).unwrap_or_default()
@@ -111,7 +179,7 @@ pub fn explain(input: &ExplainInput) -> Vec<Finding> {
         for p in &input.pods {
             let label = format!("{}: ", p.metadata.name.as_deref().unwrap_or("?"));
             per_pod.extend(
-                pod_findings(p, &input.events, input.now, &label, &mut consumed)
+                pod_findings(p, input, &label, &mut consumed)
                     .into_iter()
                     .map(|f| (f.title.strip_prefix(&label).unwrap_or(&f.title).to_owned(), f)),
             );
@@ -129,7 +197,8 @@ pub fn explain(input: &ExplainInput) -> Vec<Finding> {
 }
 
 /// The one-line summary above the findings: `Pod/web is ImagePullBackOff (0/1 ready)`,
-/// `Deployment/web is Ready (3/3)`, else `<Kind>/<name>`.
+/// `Deployment/web is Ready (3/3)`, `Job/etl is Failed (BackoffLimitExceeded)`,
+/// `PersistentVolumeClaim/data is Pending`, else `<Kind>/<name>`.
 pub fn headline(input: &ExplainInput) -> String {
     let t = &input.target;
     let kind = t.types.as_ref().map_or("", |t| t.kind.as_str());
@@ -162,6 +231,15 @@ pub fn headline(input: &ExplainInput) -> String {
             );
             format!("{} ({}/{})", status.0, s.number_ready, s.desired_number_scheduled)
         }),
+        "Job" => typed::<Job>(t).map(|j| {
+            let reason = failed_condition(&j).and_then(|c| c.reason.clone()).filter(|r| !r.is_empty());
+            match (columns::job_status(&j).0, reason) {
+                ("Failed", Some(r)) => format!("Failed ({r})"),
+                (s @ ("Failed" | "Complete"), _) => s.to_owned(),
+                (s, _) => format!("{s} ({})", columns::job_completions(&j)),
+            }
+        }),
+        "PersistentVolumeClaim" => typed::<PersistentVolumeClaim>(t).and_then(|p| p.status?.phase),
         _ => None,
     };
     match summary {
@@ -203,6 +281,16 @@ fn group_pod_findings(found: Vec<(String, Finding)>) -> Vec<Finding> {
 /// Event reasons that a specific finding already covers, per involved object.
 type Consumed = HashSet<(String, &'static str)>;
 
+/// Marks `reasons` about `obj` (by name and uid) as explained.
+fn consume(consumed: &mut Consumed, obj: &DynamicObject, reasons: &[&'static str]) {
+    for r in reasons {
+        consumed.insert((obj.metadata.name.clone().unwrap_or_default(), *r));
+        if let Some(uid) = &obj.metadata.uid {
+            consumed.insert((uid.clone(), *r));
+        }
+    }
+}
+
 fn typed<K: DeserializeOwned>(obj: &DynamicObject) -> Option<K> {
     serde_json::to_value(obj).ok().and_then(|v| serde_json::from_value(v).ok())
 }
@@ -224,7 +312,8 @@ fn object_evidence(kind: &str, obj: &DynamicObject) -> Evidence {
 // --- pods ---------------------------------------------------------------
 
 /// `label` prefixes titles ("web-1: ") when the pod is not the explained object.
-fn pod_findings(pod: &Pod, events: &[Event], now: i64, label: &str, consumed: &mut Consumed) -> Vec<Finding> {
+fn pod_findings(pod: &Pod, input: &ExplainInput, label: &str, consumed: &mut Consumed) -> Vec<Finding> {
+    let (events, now) = (&input.events, input.now);
     let name = pod.metadata.name.clone().unwrap_or_default();
     let ns = pod.metadata.namespace.clone().unwrap_or_default();
     let this = Evidence::Object {
@@ -240,6 +329,17 @@ fn pod_findings(pod: &Pod, events: &[Event], now: i64, label: &str, consumed: &m
         previous,
         uid: pod.metadata.uid.clone(),
     };
+    // A container's finding, with its run's last lines when they were fetched.
+    let last_words = |mut f: Finding, c: &str| {
+        for line in input.previous_tail.get(&(name.clone(), c.to_owned())).into_iter().flatten() {
+            if !f.detail.is_empty() {
+                f.detail.push('\n');
+            }
+            f.detail.push_str(&format!("last output: {line}"));
+        }
+        f
+    };
+    let restarted = restarts_failed(pod);
     let status = pod.status.as_ref();
     let mut out = Vec::new();
     let mut consume = |reasons: &[&'static str]| {
@@ -280,22 +380,25 @@ fn pod_findings(pod: &Pod, events: &[Event], now: i64, label: &str, consumed: &m
         out.push(finding(Severity::Warn, format!("{label}stuck terminating"), detail, this.clone()));
     }
 
+    // Containers a worse finding already speaks for.
+    let mut covered: HashSet<&str> = HashSet::new();
     let init: &[ContainerStatus] = status.and_then(|s| s.init_container_statuses.as_deref()).unwrap_or_default();
     for cs in init {
         if let Some((detail, previous)) = init_failure(cs) {
-            consume(&["BackOff", "Failed"]);
+            consume(IMAGE_AND_BACK_OFF);
             let title = format!("{label}init container {} failing", cs.name);
-            out.push(
-                finding(Severity::Error, title, detail, container(&cs.name, previous)).in_group(Group::Containers),
-            );
+            let f = finding(Severity::Error, title, detail, container(&cs.name, previous));
+            out.push(last_words(f, &cs.name).in_group(Group::Containers));
+            covered.insert(cs.name.as_str());
         }
     }
 
     let statuses: &[ContainerStatus] = status.and_then(|s| s.container_statuses.as_deref()).unwrap_or_default();
     for cs in statuses {
-        if let Some(f) = container_finding(cs, label, &container) {
-            consume(&["BackOff", "Failed", "ErrImagePull"]);
-            out.push(f.in_group(Group::Containers));
+        if let Some(f) = container_finding(cs, label, restarted, &container) {
+            consume(IMAGE_AND_BACK_OFF);
+            out.push(last_words(f, &cs.name).in_group(Group::Containers));
+            covered.insert(cs.name.as_str());
         }
     }
 
@@ -348,21 +451,98 @@ fn pod_findings(pod: &Pod, events: &[Event], now: i64, label: &str, consumed: &m
         };
         out.push(finding(Severity::Error, title, s.message.clone().unwrap_or_default(), this.clone()));
     }
+    for cs in init.iter().chain(statuses) {
+        if !covered.contains(cs.name.as_str())
+            && let Some(f) = recent_restart(cs, now, label, &container)
+        {
+            out.push(last_words(f, &cs.name).in_group(Group::Containers));
+        }
+    }
     out
+}
+
+/// Events a failing container's finding explains: pulls, inspections, back-offs.
+const IMAGE_AND_BACK_OFF: &[&str] = &["BackOff", "Failed", "ErrImagePull", "InspectFailed", "ErrImageNeverPull"];
+
+/// Whether the kubelet starts `pod`'s failed containers again: its restart
+/// policy says so and the pod has neither ended nor is being deleted.
+fn restarts_failed(pod: &Pod) -> bool {
+    if pod.metadata.deletion_timestamp.is_some() {
+        return false;
+    }
+    let policy = pod.spec.as_ref().and_then(|s| s.restart_policy.as_deref()).unwrap_or("Always");
+    let phase = pod.status.as_ref().and_then(|s| s.phase.as_deref());
+    policy != "Never" && !matches!(phase, Some("Failed" | "Succeeded"))
+}
+
+/// The failed run behind a crash loop, and whether it is the previous
+/// instance: caught between restarts (only when `restarted` and it has
+/// restarted before: a first failure is not a loop yet), the current one,
+/// terminated; in back-off or failing to start again, the last one.
+fn ended_run(cs: &ContainerStatus, restarted: bool) -> Option<(&ContainerStateTerminated, bool)> {
+    let state = cs.state.as_ref()?;
+    if let Some(t) = state.terminated.as_ref().filter(|t| t.exit_code != 0) {
+        return (restarted && cs.restart_count > 0).then_some((t, false));
+    }
+    if !matches!(state.waiting.as_ref()?.reason.as_deref(), Some("CrashLoopBackOff" | "RunContainerError")) {
+        return None;
+    }
+    Some((cs.last_state.as_ref()?.terminated.as_ref()?, true))
+}
+
+/// `exited with code 2 (Error), 3 restarts`, then the termination message
+/// on a line of its own.
+fn exited(t: &ContainerStateTerminated, restarts: i32) -> String {
+    let mut s = format!("exited with code {}", t.exit_code);
+    if let Some(r) = t.reason.as_deref().filter(|r| !r.is_empty()) {
+        s.push_str(&format!(" ({r})"));
+    }
+    if restarts > 0 {
+        s.push_str(&format!(", {restarts} restart{}", if restarts == 1 { "" } else { "s" }));
+    }
+    if let Some(m) = t.message.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
+        s.push('\n');
+        s.push_str(m);
+    }
+    s
+}
+
+/// A container that restarted within `RECENT_RESTART`, as the pods table shows it.
+fn recent_restart(
+    cs: &ContainerStatus,
+    now: i64,
+    label: &str,
+    evidence: &dyn Fn(&str, bool) -> Evidence,
+) -> Option<Finding> {
+    let t = cs.last_state.as_ref()?.terminated.as_ref()?;
+    let finished = t.finished_at.as_ref()?.0.as_second();
+    if cs.restart_count <= 0 || now - finished >= pod_status::RECENT_RESTART {
+        return None;
+    }
+    let mut buf = age::AgeBuf::default();
+    let mut why: Vec<String> = t.reason.clone().filter(|r| !r.is_empty()).into_iter().collect();
+    if let Some(sig) = t.signal.filter(|s| *s != 0) {
+        why.push(format!("signal {sig}"));
+    }
+    why.push(format!("exit code {}", t.exit_code));
+    let title =
+        format!("{label}{}: restarted {} ago ({})", cs.name, age::format(finished, now, &mut buf), why.join(", "));
+    let at = t.finished_at.as_ref()?.0.strftime("%H:%M:%S");
+    let mut detail = format!("Previous run ended {at} UTC");
+    // A run that never started (StartError) is stamped with the epoch.
+    if let Some(started) = t.started_at.as_ref().map(|s| s.0.as_second()).filter(|s| *s > 0 && *s <= finished) {
+        detail.push_str(&format!(" after {}", age::format(started, finished, &mut buf)));
+    }
+    Some(finding(Severity::Warn, title, detail, evidence(&cs.name, true)))
 }
 
 /// Why an init container is failing and whether its logs live in the previous instance.
 fn init_failure(cs: &ContainerStatus) -> Option<(String, bool)> {
-    let state = cs.state.as_ref()?;
-    if let Some(t) = state.terminated.as_ref().filter(|t| t.exit_code != 0) {
-        let msg = t.message.clone().filter(|m| !m.is_empty());
-        let detail = match msg {
-            Some(m) => format!("exited with code {}: {m}", t.exit_code),
-            None => format!("exited with code {}", t.exit_code),
-        };
-        return Some((detail, false));
+    // Init containers are retried whatever the pod's policy, until it fails.
+    if let Some((t, previous)) = ended_run(cs, true) {
+        return Some((exited(t, cs.restart_count), previous));
     }
-    let w = state.waiting.as_ref()?;
+    let w = cs.state.as_ref()?.waiting.as_ref()?;
     let bad = matches!(
         w.reason.as_deref(),
         Some(
@@ -370,6 +550,7 @@ fn init_failure(cs: &ContainerStatus) -> Option<(String, bool)> {
                 | "ErrImagePull"
                 | "ImagePullBackOff"
                 | "InvalidImageName"
+                | "ErrImageNeverPull"
                 | "CreateContainerConfigError"
         )
     );
@@ -379,7 +560,13 @@ fn init_failure(cs: &ContainerStatus) -> Option<(String, bool)> {
     })
 }
 
-fn container_finding(cs: &ContainerStatus, label: &str, evidence: &dyn Fn(&str, bool) -> Evidence) -> Option<Finding> {
+/// `restarted`: the kubelet starts this container again when it fails ([`restarts_failed`]).
+fn container_finding(
+    cs: &ContainerStatus,
+    label: &str,
+    restarted: bool,
+    evidence: &dyn Fn(&str, bool) -> Evidence,
+) -> Option<Finding> {
     let name = &cs.name;
     let state = cs.state.as_ref();
     let waiting = state.and_then(|s| s.waiting.as_ref());
@@ -400,6 +587,10 @@ fn container_finding(cs: &ContainerStatus, label: &str, evidence: &dyn Fn(&str, 
             evidence(name, previous),
         ));
     }
+    if let Some((t, previous)) = ended_run(cs, restarted) {
+        let title = format!("{label}{name}: crash loop");
+        return Some(finding(Severity::Error, title, exited(t, cs.restart_count), evidence(name, previous)));
+    }
     if let Some(t) = current.filter(|t| t.exit_code != 0) {
         let reason = t.reason.clone().filter(|r| !r.is_empty());
         let title = match &reason {
@@ -416,21 +607,14 @@ fn container_finding(cs: &ContainerStatus, label: &str, evidence: &dyn Fn(&str, 
         return Some(finding(Severity::Error, title, detail, evidence(name, false)));
     }
     match waiting?.reason.as_deref()? {
-        "CrashLoopBackOff" => {
-            let detail = match last {
-                Some(t) => {
-                    let msg = t.message.clone().filter(|m| !m.is_empty());
-                    let base = format!("container {name} last exited with exit code {}", t.exit_code);
-                    match msg {
-                        Some(m) => format!("{base}: {m}"),
-                        None => base,
-                    }
-                }
-                None => waiting_message(),
-            };
-            Some(finding(Severity::Error, format!("{label}{name}: crash loop"), detail, evidence(name, last.is_some())))
-        }
-        "ErrImagePull" | "ImagePullBackOff" | "InvalidImageName" => {
+        // In back-off with no run on record; one with a run is an `ended_run` above.
+        "CrashLoopBackOff" => Some(finding(
+            Severity::Error,
+            format!("{label}{name}: crash loop"),
+            waiting_message(),
+            evidence(name, false),
+        )),
+        "ErrImagePull" | "ImagePullBackOff" | "InvalidImageName" | "ErrImageNeverPull" => {
             let title = format!("{label}{name}: image can't be pulled");
             Some(finding(Severity::Error, title, waiting_message(), evidence(name, false)))
         }
@@ -517,7 +701,7 @@ fn failed_condition(j: &Job) -> Option<&k8s_openapi::api::batch::v1::JobConditio
     j.status.as_ref()?.conditions.as_ref()?.iter().find(|c| c.type_ == "Failed" && c.status == "True")
 }
 
-fn job(j: &Job, t: &DynamicObject) -> Vec<Finding> {
+fn job(j: &Job, t: &DynamicObject, consumed: &mut Consumed) -> Vec<Finding> {
     let Some(c) = failed_condition(j) else {
         if j.spec.as_ref().and_then(|s| s.suspend) == Some(true) {
             let detail = "No pods run while spec.suspend is true.";
@@ -525,6 +709,7 @@ fn job(j: &Job, t: &DynamicObject) -> Vec<Finding> {
         }
         return Vec::new();
     };
+    consume(consumed, t, &["BackoffLimitExceeded", "DeadlineExceeded"]);
     let title = match c.reason.as_deref() {
         Some(r) if !r.is_empty() => format!("job failed ({r})"),
         _ => "job failed".into(),
@@ -576,10 +761,7 @@ fn pvc(p: &PersistentVolumeClaim, t: &DynamicObject, events: &[Event], consumed:
                 .filter(|e| e.reason.as_deref() == Some("ProvisioningFailed"))
                 .max_by_key(|e| event_time(e));
             if let Some(e) = failed {
-                consumed.insert((t.metadata.name.clone().unwrap_or_default(), "ProvisioningFailed"));
-                if let Some(uid) = &t.metadata.uid {
-                    consumed.insert((uid.clone(), "ProvisioningFailed"));
-                }
+                consume(consumed, t, &["ProvisioningFailed"]);
                 out.push(finding(
                     Severity::Error,
                     "provisioning failed",
@@ -601,6 +783,37 @@ fn pvc(p: &PersistentVolumeClaim, t: &DynamicObject, events: &[Event], consumed:
         _ => {}
     }
     out.into_iter().map(|f| f.in_group(Group::Volumes)).collect()
+}
+
+/// A pod's claims that are not Bound, each with its own latest recent
+/// warning (`ProvisioningFailed: …`) as the detail; enter describes the claim.
+fn unbound_claims(claims: &[(PersistentVolumeClaim, Vec<Event>)], now: i64) -> Vec<Finding> {
+    let mut out = Vec::new();
+    for (claim, events) in claims {
+        let phase = claim.status.as_ref().and_then(|s| s.phase.as_deref()).unwrap_or("Pending");
+        if phase == "Bound" {
+            continue;
+        }
+        let name = claim.metadata.name.as_deref().unwrap_or("?");
+        let latest = events
+            .iter()
+            .filter(|e| e.type_.as_deref() == Some("Warning"))
+            .filter(|e| event_time(e).is_some_and(|t| t >= now - EVENT_WINDOW))
+            .max_by_key(|e| event_time(e));
+        let detail = latest.map_or_else(String::new, |e| {
+            format!("{}: {}", e.reason.as_deref().unwrap_or("Warning"), e.message.as_deref().unwrap_or_default().trim())
+        });
+        let evidence = Evidence::Object {
+            kind: "persistentvolumeclaims".into(),
+            namespace: claim.metadata.namespace.clone(),
+            name: name.into(),
+            uid: claim.metadata.uid.clone(),
+        };
+        out.push(
+            finding(Severity::Error, format!("claim {name} is {phase}"), detail, evidence).in_group(Group::Volumes),
+        );
+    }
+    out
 }
 
 fn node(n: &Node, t: &DynamicObject) -> Vec<Finding> {

@@ -20,7 +20,15 @@ fn event(v: Value) -> Event {
 }
 
 fn input(target: Value) -> ExplainInput {
-    ExplainInput { target: obj(target), pods: vec![], children: vec![], events: vec![], now: NOW }
+    ExplainInput {
+        target: obj(target),
+        pods: vec![],
+        children: vec![],
+        events: vec![],
+        claims: vec![],
+        previous_tail: HashMap::new(),
+        now: NOW,
+    }
 }
 
 fn pod_json(name: &str, status: Value) -> Value {
@@ -146,9 +154,8 @@ fn crash(reason: &str, exit: i32) -> ExplainInput {
 fn crash_loop_reports_exit_code() {
     let f = first(&crash("Error", 1));
     assert_eq!(f.severity, Severity::Error);
-    assert!(f.title.contains("crash loop"), "{}", f.title);
-    assert!(f.detail.contains("exit code 1"), "{}", f.detail);
-    assert!(f.detail.contains("boom"), "{}", f.detail);
+    assert_eq!(f.title, "web: crash loop");
+    assert_eq!(f.detail, "exited with code 1 (Error), 5 restarts\nboom");
     assert_eq!(f.evidence, container_evidence("web-1", true));
 }
 
@@ -873,7 +880,7 @@ fn headline_of_a_deployment_uses_its_status_column() {
 #[test]
 fn headline_of_other_kinds_is_kind_and_name() {
     assert_eq!(headline(&input(node(json!({}), json!([])))), "Node/n1");
-    assert_eq!(headline(&input(pvc(None))), "PersistentVolumeClaim/data");
+    assert_eq!(headline(&input(configmap())), "ConfigMap/cfg");
 }
 
 #[test]
@@ -1028,4 +1035,355 @@ fn headline_of_a_statefulset_and_daemonset_uses_the_rollout_status() {
         "status": {"desiredNumberScheduled": 4, "currentNumberScheduled": 4, "numberMisscheduled": 0,
             "numberReady": 2, "updatedNumberScheduled": 4}}));
     assert_eq!(headline(&ds), "DaemonSet/agent is Progressing (2/4)");
+}
+
+// --- a recent restart --------------------------------------------------------
+
+/// A running container whose previous run ended `ago` seconds before NOW.
+fn restarted(name: &str, ago: i64, last: Value) -> ExplainInput {
+    input(restarted_pod(name, ago, last))
+}
+
+fn restarted_pod(name: &str, ago: i64, mut last: Value) -> Value {
+    last["finishedAt"] = json!(ts(-ago));
+    pod_json(
+        name,
+        json!({"phase": "Running", "containerStatuses": [{"name": "web", "ready": true, "restartCount": 1,
+            "image": "x", "imageID": "", "state": {"running": {"startedAt": ts(-ago + 1)}},
+            "lastState": {"terminated": last}}]}),
+    )
+}
+
+#[test]
+fn a_restart_seconds_ago_is_a_warning_with_previous_logs() {
+    let i = restarted("web-1", 4, json!({"exitCode": 1, "reason": "Error", "startedAt": ts(-4 - 3 * 60 - 2)}));
+    let f = found(&i);
+    assert_eq!(f.len(), 1, "{f:?}");
+    assert_eq!(f[0].severity, Severity::Warn);
+    assert_eq!(f[0].group, Group::Containers);
+    assert_eq!(f[0].title, "web: restarted 4s ago (Error, exit code 1)");
+    assert_eq!(f[0].detail, "Previous run ended 07:59:56 UTC after 3m2s");
+    assert_eq!(f[0].evidence, container_evidence("web-1", true));
+}
+
+#[test]
+fn a_restart_names_a_signal_and_omits_what_is_missing() {
+    let f = found(&restarted("web-1", 352, json!({"exitCode": 143, "signal": 15})));
+    assert_eq!(f[0].title, "web: restarted 5m52s ago (signal 15, exit code 143)");
+    assert!(f[0].detail.starts_with("Previous run ended ") && !f[0].detail.contains("after"), "{}", f[0].detail);
+}
+
+#[test]
+fn a_restart_older_than_ten_minutes_is_not_a_finding() {
+    let old = pod_status::RECENT_RESTART;
+    let f = found(&restarted("web-1", old, json!({"exitCode": 1, "reason": "Error"})));
+    assert_eq!(f.iter().map(|f| f.title.as_str()).collect::<Vec<_>>(), ["No problems found"]);
+    let just = found(&restarted("web-1", old - 1, json!({"exitCode": 1, "reason": "Error"})));
+    assert!(just[0].title.contains("restarted"), "{just:?}");
+}
+
+#[test]
+fn a_crash_loop_is_not_reported_twice() {
+    let mut i = crash("Error", 1);
+    let t = ts(-5);
+    i.target.data["status"]["containerStatuses"][0]["lastState"]["terminated"]["finishedAt"] = json!(t);
+    let f = found(&i);
+    assert_eq!(f.len(), 1, "{f:?}");
+    assert!(f[0].title.contains("crash loop"), "{}", f[0].title);
+}
+
+#[test]
+fn a_deployments_pods_with_recent_restarts_are_named() {
+    let mut i = input(deploy(json!({"replicas": 2, "readyReplicas": 2})));
+    let last = json!({"exitCode": 1, "reason": "Error"});
+    i.pods = vec![pod(restarted_pod("web-a", 4, last.clone())), pod(restarted_pod("web-b", 90, last))];
+    let f = found(&i);
+    let titles: Vec<_> = f.iter().map(|x| x.title.as_str()).collect();
+    assert_eq!(
+        titles,
+        ["web-a: web: restarted 4s ago (Error, exit code 1)", "web-b: web: restarted 90s ago (Error, exit code 1)"]
+    );
+    assert_eq!(f[0].evidence, container_evidence("web-a", true));
+}
+
+// --- crash loops, init failures, claims, jobs, last words ---------------------
+
+/// A container of a restarting pod caught between two runs: terminated, not yet waiting.
+fn between_restarts(policy: Option<&str>, phase: &str) -> ExplainInput {
+    let mut p = pod_json(
+        "web-1",
+        json!({"phase": phase, "containerStatuses": [{"name": "web", "ready": false, "restartCount": 3,
+            "image": "x", "imageID": "", "state": {"terminated": {"exitCode": 2, "reason": "Error"}}}]}),
+    );
+    if let Some(policy) = policy {
+        p["spec"]["restartPolicy"] = json!(policy);
+    }
+    input(p)
+}
+
+#[test]
+fn a_restarting_container_between_runs_is_a_crash_loop() {
+    for policy in [None, Some("Always"), Some("OnFailure")] {
+        let f = found(&between_restarts(policy, "Running"));
+        assert_eq!(f.len(), 1, "{f:?}");
+        assert_eq!(f[0].title, "web: crash loop", "{policy:?}");
+        assert_eq!(f[0].detail, "exited with code 2 (Error), 3 restarts");
+        // The run that ended is still the current instance.
+        assert_eq!(f[0].evidence, container_evidence("web-1", false));
+    }
+}
+
+#[test]
+fn a_crash_loop_without_a_reason_or_restarts_says_what_it_knows() {
+    let mut i = crash("", 1);
+    let cs = &mut i.target.data["status"]["containerStatuses"][0];
+    cs["restartCount"] = json!(1);
+    cs["lastState"]["terminated"]["message"] = json!("");
+    assert_eq!(first(&i).detail, "exited with code 1, 1 restart");
+}
+
+#[test]
+fn a_container_that_is_not_restarted_failed() {
+    let f = first(&between_restarts(Some("Never"), "Running"));
+    assert_eq!(f.title, "web: failed (Error)");
+    let f = first(&between_restarts(None, "Failed"));
+    assert_eq!(f.title, "web: failed (Error)", "a failed pod restarts nothing");
+}
+
+fn init_pod(state: Value, last: Value) -> ExplainInput {
+    let mut p = pod_json(
+        "web-1",
+        json!({"phase": "Pending", "initContainerStatuses": [{"name": "migrate", "ready": false, "restartCount": 3,
+            "image": "x", "imageID": "", "state": state, "lastState": last}]}),
+    );
+    p["spec"]["initContainers"] = json!([{"name": "migrate", "image": "x"}]);
+    input(p)
+}
+
+fn init_evidence(previous: bool) -> Evidence {
+    Evidence::Container {
+        namespace: "shop".into(),
+        pod: "web-1".into(),
+        container: "migrate".into(),
+        previous,
+        uid: Some("uid-web-1".into()),
+    }
+}
+
+#[test]
+fn an_init_crash_loop_shows_its_last_termination_not_the_back_off() {
+    let i = init_pod(
+        json!({"waiting": {"reason": "CrashLoopBackOff", "message": "back-off 1m20s restarting failed container"}}),
+        json!({"terminated": {"exitCode": 1, "reason": "Error"}}),
+    );
+    let f = first(&i);
+    assert_eq!(f.title, "init container migrate failing");
+    assert_eq!(f.detail, "exited with code 1 (Error), 3 restarts");
+    assert_eq!(f.evidence, init_evidence(true));
+
+    let f = first(&init_pod(json!({"terminated": {"exitCode": 1, "reason": "Error"}}), json!({})));
+    assert_eq!(f.detail, "exited with code 1 (Error), 3 restarts");
+    assert_eq!(f.evidence, init_evidence(false));
+}
+
+fn about_web_1(reason: &str) -> Event {
+    event(warning(reason, "m", Some(-30), Some(2)))
+}
+
+#[test]
+fn image_findings_consume_their_events() {
+    for (waiting, events) in [
+        ("InvalidImageName", ["InspectFailed", "Failed"]),
+        ("ErrImageNeverPull", ["ErrImageNeverPull", "Failed"]),
+        ("ImagePullBackOff", ["BackOff", "Failed"]),
+    ] {
+        let mut i = pod_target(
+            "web-1",
+            json!({"phase": "Pending", "containerStatuses": [{"name": "web", "ready": false, "restartCount": 0,
+                "image": "x", "imageID": "", "state": {"waiting": {"reason": waiting, "message": "bad"}}}]}),
+        );
+        i.events = events.iter().map(|r| about_web_1(r)).collect();
+        let f = found(&i);
+        assert_eq!(f.iter().map(|f| f.title.as_str()).collect::<Vec<_>>(), ["web: image can't be pulled"], "{waiting}");
+        assert_eq!(explain(&i).iter().filter(|f| f.group == Group::Evidence).count(), 2, "still evidence");
+    }
+}
+
+#[test]
+fn a_failed_jobs_finding_consumes_its_event() {
+    for reason in ["BackoffLimitExceeded", "DeadlineExceeded"] {
+        let mut j = job("etl", -100, true);
+        j["metadata"]["uid"] = json!("uid-etl");
+        j["status"]["conditions"][0]["reason"] = json!(reason);
+        let mut i = input(j);
+        let mut e = warning(reason, "Job has reached the specified backoff limit", Some(-30), None);
+        e["involvedObject"] = json!({"kind": "Job", "name": "etl", "namespace": "shop", "uid": "uid-etl"});
+        i.events = vec![event(e)];
+        let f = found(&i);
+        assert_eq!(f.iter().map(|f| f.title.clone()).collect::<Vec<_>>(), [format!("job failed ({reason})")]);
+    }
+}
+
+#[test]
+fn headline_of_a_job_says_how_it_ended_or_how_far_it_got() {
+    assert_eq!(headline(&input(job("etl", -100, true))), "Job/etl is Failed (BackoffLimitExceeded)");
+    let mut j = job("etl", -100, false);
+    j["status"] = json!({"succeeded": 1, "conditions": [{"type": "Complete", "status": "True"}]});
+    assert_eq!(headline(&input(j)), "Job/etl is Complete");
+    let mut j = job("etl", -100, false);
+    j["spec"]["completions"] = json!(3);
+    j["status"] = json!({"succeeded": 1, "active": 1});
+    assert_eq!(headline(&input(j.clone())), "Job/etl is Running (1/3)");
+    j["spec"]["suspend"] = json!(true);
+    assert_eq!(headline(&input(j)), "Job/etl is Suspended (1/3)");
+}
+
+#[test]
+fn headline_of_a_claim_is_its_phase() {
+    assert_eq!(headline(&input(pvc(Some("fast")))), "PersistentVolumeClaim/data is Pending");
+    let mut p = pvc(Some("fast"));
+    p["status"] = json!({});
+    assert_eq!(headline(&input(p)), "PersistentVolumeClaim/data");
+}
+
+fn claim(name: &str, phase: &str) -> PersistentVolumeClaim {
+    serde_json::from_value(json!({"metadata": {"name": name, "namespace": "shop", "uid": format!("uid-{name}")},
+        "spec": {"storageClassName": "no-such-class"}, "status": {"phase": phase}}))
+    .unwrap()
+}
+
+fn claim_warning(name: &str, reason: &str, message: &str, last: i64) -> Event {
+    let mut e = warning(reason, message, Some(last), None);
+    e["involvedObject"] =
+        json!({"kind": "PersistentVolumeClaim", "name": name, "namespace": "shop", "uid": format!("uid-{name}")});
+    event(e)
+}
+
+#[test]
+fn a_pods_unbound_claims_are_volume_findings_with_their_own_latest_warning() {
+    let mut i = pod_target(
+        "web-1",
+        json!({"phase": "Pending", "conditions": [{"type": "PodScheduled", "status": "False",
+            "reason": "Unschedulable", "message": "pod has unbound immediate PersistentVolumeClaims"}]}),
+    );
+    i.claims = vec![
+        (
+            claim("data", "Pending"),
+            vec![
+                claim_warning("data", "ProvisioningFailed", "old", -300),
+                claim_warning("data", "ProvisioningFailed", "storageclass \"no-such-class\" not found", -20),
+            ],
+        ),
+        (claim("logs", "Lost"), vec![]),
+        (claim("ok", "Bound"), vec![claim_warning("ok", "Whatever", "x", -20)]),
+    ];
+    let f = found(&i);
+    let volumes: Vec<_> = f.iter().filter(|f| f.group == Group::Volumes).collect();
+    assert_eq!(volumes.len(), 2, "{f:?}");
+    assert_eq!(volumes[0].severity, Severity::Error);
+    assert_eq!(volumes[0].title, "claim data is Pending");
+    assert_eq!(volumes[0].detail, "ProvisioningFailed: storageclass \"no-such-class\" not found");
+    assert_eq!(
+        volumes[0].evidence,
+        Evidence::Object {
+            kind: "persistentvolumeclaims".into(),
+            namespace: Some("shop".into()),
+            name: "data".into(),
+            uid: Some("uid-data".into())
+        }
+    );
+    assert_eq!((volumes[1].title.as_str(), volumes[1].detail.as_str()), ("claim logs is Lost", ""));
+    assert!(f.iter().any(|f| f.title == "can't be scheduled"), "the scheduling finding stays");
+}
+
+fn tail(i: &mut ExplainInput, pod: &str, container: &str, lines: &[&str]) {
+    i.previous_tail.insert((pod.into(), container.into()), lines.iter().map(|l| l.to_string()).collect());
+}
+
+#[test]
+fn a_crash_loop_shows_the_last_words_of_its_run() {
+    let mut i = crash("Error", 1);
+    tail(&mut i, "web-1", "web", &["starting", "fatal: config missing"]);
+    assert_eq!(
+        first(&i).detail,
+        "exited with code 1 (Error), 5 restarts\nboom\nlast output: starting\nlast output: fatal: config missing"
+    );
+}
+
+#[test]
+fn a_failing_init_container_and_a_restart_show_their_last_words() {
+    let mut i = init_pod(json!({"terminated": {"exitCode": 1, "reason": "Error"}}), json!({}));
+    tail(&mut i, "web-1", "migrate", &["migration failed: table locked"]);
+    assert_eq!(first(&i).detail, "exited with code 1 (Error), 3 restarts\nlast output: migration failed: table locked");
+
+    let mut i = restarted("web-1", 4, json!({"exitCode": 3, "reason": "Error"}));
+    tail(&mut i, "web-1", "web", &["panic: first start"]);
+    assert_eq!(first(&i).detail, "Previous run ended 07:59:56 UTC\nlast output: panic: first start");
+}
+
+#[test]
+fn last_runs_are_crash_loops_failing_init_containers_and_restarts() {
+    let run = |pod: &str, container: &str, previous: bool| LastRun {
+        namespace: "shop".into(),
+        pod: pod.into(),
+        container: container.into(),
+        previous,
+    };
+    assert_eq!(last_runs(&crash("Error", 1)), [run("web-1", "web", true)]);
+    assert_eq!(last_runs(&between_restarts(None, "Running")), [run("web-1", "web", false)]);
+    let init = init_pod(json!({"waiting": {"reason": "CrashLoopBackOff"}}), json!({"terminated": {"exitCode": 1}}));
+    assert_eq!(last_runs(&init), [run("web-1", "migrate", true)]);
+    let restart = restarted("web-1", 4, json!({"exitCode": 3}));
+    assert_eq!(last_runs(&restart), [run("web-1", "web", true)]);
+
+    // Nothing ran, or nothing ended badly: no logs to ask for.
+    assert!(last_runs(&badimage()).is_empty());
+    assert!(last_runs(&restarted("web-1", pod_status::RECENT_RESTART, json!({"exitCode": 3}))).is_empty());
+    let no_last = init_pod(json!({"waiting": {"reason": "CrashLoopBackOff"}}), json!({}));
+    assert!(last_runs(&no_last).is_empty());
+    assert!(last_runs(&between_restarts(Some("Never"), "Running")).is_empty(), "a plain failure is not asked for");
+
+    // A workload's pods, at most three.
+    let mut i = input(deploy(json!({"replicas": 5})));
+    i.pods = (0..5).map(|n| pod(restarted_pod(&format!("web-{n}"), 4, json!({"exitCode": 1})))).collect();
+    let pods: Vec<_> = last_runs(&i).into_iter().map(|r| r.pod).collect();
+    assert_eq!(pods, ["web-0", "web-1", "web-2"]);
+}
+
+#[test]
+fn a_container_that_fails_to_start_again_is_a_crash_loop() {
+    let mut i = crash("StartError", 128);
+    let cs = &mut i.target.data["status"]["containerStatuses"][0];
+    cs["state"] = json!({"waiting": {"reason": "RunContainerError", "message": "failed to create containerd task"}});
+    cs["lastState"]["terminated"]["message"] = json!("exec: \"/no/such/binary\": not found");
+    i.events = vec![about_web_1("BackOff"), about_web_1("Failed")];
+    let f = found(&i);
+    assert_eq!(f.len(), 1, "{f:?}");
+    assert_eq!(f[0].title, "web: crash loop");
+    assert_eq!(f[0].detail, "exited with code 128 (StartError), 5 restarts\nexec: \"/no/such/binary\": not found");
+    assert_eq!(f[0].evidence, container_evidence("web-1", true));
+}
+
+#[test]
+fn a_run_that_never_started_has_no_duration() {
+    // The kubelet reports a run that failed to start as started at the epoch.
+    let f = found(&restarted(
+        "web-1",
+        4,
+        json!({"exitCode": 128, "reason": "StartError", "startedAt": "1970-01-01T00:00:00Z"}),
+    ));
+    assert_eq!(f[0].detail, "Previous run ended 07:59:56 UTC");
+}
+
+#[test]
+fn a_first_failure_or_one_during_deletion_is_not_a_crash_loop() {
+    let mut first_failure = between_restarts(None, "Running");
+    first_failure.target.data["status"]["containerStatuses"][0]["restartCount"] = json!(0);
+    assert_eq!(first(&first_failure).title, "web: failed (Error)");
+    assert!(last_runs(&first_failure).is_empty());
+
+    let mut deleting = between_restarts(None, "Running");
+    deleting.target.data["metadata"]["deletionTimestamp"] = json!(ts(-5));
+    assert_eq!(first(&deleting).title, "web: failed (Error)");
+    assert!(last_runs(&deleting).is_empty());
 }

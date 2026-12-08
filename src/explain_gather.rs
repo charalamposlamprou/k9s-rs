@@ -1,17 +1,22 @@
 //! Collects what [`crate::model::explain::explain`] needs: the object, its
-//! pods or child jobs, and the events about all of them.
+//! pods or child jobs, the events about all of them, a pod's claims and the
+//! last lines of the runs that crashed.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::time::Duration;
 
-use k8s_openapi::api::core::v1::{Event, Pod};
+use futures::TryStreamExt;
+use futures::future::join_all;
+use futures::stream::BoxStream;
+use k8s_openapi::api::core::v1::{Event, PersistentVolumeClaim, Pod};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::LabelSelector;
 use kube::core::DynamicObject;
 use serde::de::DeserializeOwned;
 
-use crate::app::ObjectRef;
-use crate::cluster::Cluster;
+use crate::app::{LogView, ObjectRef};
+use crate::cluster::{Cluster, LogOpts, LogTarget};
 use crate::model::columns::selector_string;
-use crate::model::explain::ExplainInput;
+use crate::model::explain::{ExplainInput, LastRun, MAX_CLAIMS, last_runs};
 use crate::model::registry::{Registry, ResourceKind};
 
 /// The kinds [`gather`] looks up besides the target's own, so an effect can
@@ -21,6 +26,7 @@ pub struct ExplainKinds {
     pub pods: ResourceKind,
     pub jobs: ResourceKind,
     pub events: ResourceKind,
+    pub claims: ResourceKind,
 }
 
 impl ExplainKinds {
@@ -28,20 +34,21 @@ impl ExplainKinds {
     pub fn from_registry(registry: &Registry) -> Self {
         let builtin = Registry::builtin();
         let find = |name: &str| registry.lookup(name).or_else(|| builtin.lookup(name)).cloned().expect("builtin");
-        Self { pods: find("pods"), jobs: find("jobs"), events: find("events") }
+        Self { pods: find("pods"), jobs: find("jobs"), events: find("events"), claims: find("persistentvolumeclaims") }
     }
 
     /// A registry of just these, for [`gather`].
     pub fn registry(&self) -> Registry {
-        Registry::new(vec![self.pods.clone(), self.jobs.clone(), self.events.clone()])
+        Registry::new(vec![self.pods.clone(), self.jobs.clone(), self.events.clone(), self.claims.clone()])
     }
 }
 
 /// Everything [`explain`](crate::model::explain::explain) reads about
 /// `target`. The target is fetched first, so a deleted object is an error
 /// (its message) rather than a report on stale data. Pods that can't be
-/// listed fail the report; events that can't are left out (a missing RBAC
-/// grant shouldn't hide the rest).
+/// listed fail the report; events, claims and log lines that can't are left
+/// out (a missing RBAC grant shouldn't hide the rest). Those are fetched
+/// at the same time, each claim and run in parallel.
 pub async fn gather(
     cluster: &dyn Cluster,
     registry: &Registry,
@@ -74,8 +81,133 @@ pub async fn gather(
         .filter_map(|o| o.metadata.uid.clone())
         .chain(pods.iter().filter_map(|p| p.metadata.uid.clone()))
         .collect();
-    let events = events_about(cluster, registry, namespace.as_deref(), &uids).await;
-    Ok(ExplainInput { target: obj, pods, children, events, now })
+    let claim_names = if kind == "Pod" { claim_names(&obj) } else { Vec::new() };
+    let mut input = ExplainInput {
+        target: obj,
+        pods,
+        children,
+        events: Vec::new(),
+        claims: Vec::new(),
+        previous_tail: HashMap::new(),
+        now,
+    };
+    let runs = last_runs(&input);
+    let ns = namespace.as_deref();
+    let (events, claims, tails) = futures::join!(
+        events_about(cluster, registry, ns, &uids),
+        // Claims that don't come in time just aren't findings.
+        async {
+            tokio::time::timeout(CLAIMS_TIMEOUT, claims_of(cluster, registry, ns, &claim_names))
+                .await
+                .unwrap_or_default()
+        },
+        last_words(cluster, &runs),
+    );
+    (input.events, input.claims, input.previous_tail) = (events, claims, tails);
+    Ok(input)
+}
+
+/// The claims a pod's volumes use, ephemeral ones (`<pod>-<volume>`) too; at most `MAX_CLAIMS`.
+fn claim_names(pod: &DynamicObject) -> Vec<String> {
+    let Some(pod) = typed::<Pod>(pod) else { return Vec::new() };
+    let name = pod.metadata.name.unwrap_or_default();
+    let volumes = pod.spec.and_then(|s| s.volumes).unwrap_or_default();
+    volumes
+        .into_iter()
+        .filter_map(|v| match (v.persistent_volume_claim, v.ephemeral) {
+            (Some(c), _) => Some(c.claim_name),
+            (None, Some(_)) => Some(format!("{name}-{}", v.name)),
+            _ => None,
+        })
+        .take(MAX_CLAIMS)
+        .collect()
+}
+
+/// The claims named, each with its events; one that can't be read is left out.
+async fn claims_of(
+    cluster: &dyn Cluster,
+    registry: &Registry,
+    namespace: Option<&str>,
+    names: &[String],
+) -> Vec<(PersistentVolumeClaim, Vec<Event>)> {
+    let Some(kind) = registry.lookup("persistentvolumeclaims") else { return Vec::new() };
+    let found = join_all(names.iter().map(|name| async move {
+        let obj = match cluster.get(kind, namespace, name).await {
+            Ok(obj) => obj,
+            Err(e) => {
+                tracing::debug!("claim {name}: {e}");
+                return None;
+            }
+        };
+        let events = match obj.metadata.uid.as_deref() {
+            Some(uid) => cluster.events_for(namespace, uid).await.unwrap_or_else(|e| {
+                tracing::warn!("events for claim {name}: {e}");
+                Vec::new()
+            }),
+            None => Vec::new(),
+        };
+        Some((typed::<PersistentVolumeClaim>(&obj)?, events))
+    }))
+    .await;
+    found.into_iter().flatten().collect()
+}
+
+/// Claims (with their events) that take longer are left out.
+const CLAIMS_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Lines asked of a run's log, of which the last `KEEP_LINES` non-empty ones are kept.
+const TAIL_LINES: i64 = 20;
+const KEEP_LINES: usize = 3;
+/// A kept line longer than this is cut (with `…`).
+const LINE_CHARS: usize = 200;
+/// A run's lines that take longer are left out: explain stays fast.
+const LAST_WORDS_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// The last lines of each run, by (pod, container); runs without any are left out.
+async fn last_words(cluster: &dyn Cluster, runs: &[LastRun]) -> HashMap<(String, String), Vec<String>> {
+    let fetched = join_all(runs.iter().map(|r| async move {
+        let target =
+            LogTarget { namespace: r.namespace.clone(), pod: r.pod.clone(), container: Some(r.container.clone()) };
+        let opts = LogOpts {
+            follow: false,
+            tail_lines: Some(TAIL_LINES),
+            previous: r.previous,
+            since_time: None,
+            since_seconds: None,
+        };
+        let lines = last_lines(cluster.logs(&target, opts)).await?;
+        (!lines.is_empty()).then(|| ((r.pod.clone(), r.container.clone()), lines))
+    }))
+    .await;
+    fetched.into_iter().flatten().collect()
+}
+
+/// The last `KEEP_LINES` non-empty lines of a finished run's log, without
+/// kubelet timestamps or control characters, each cut to `LINE_CHARS`;
+/// `None` when the log fails or doesn't arrive within `LAST_WORDS_TIMEOUT`.
+async fn last_lines(log: BoxStream<'static, Result<String, String>>) -> Option<Vec<String>> {
+    let lines: Vec<String> = match tokio::time::timeout(LAST_WORDS_TIMEOUT, log.try_collect()).await {
+        Ok(Ok(lines)) => lines,
+        Ok(Err(e)) => {
+            tracing::debug!("last words: {e}");
+            return None;
+        }
+        Err(_) => return None,
+    };
+    let mut kept: Vec<String> = lines
+        .iter()
+        .map(|l| LogView::message(l).chars().filter(|c| !c.is_control()).collect::<String>())
+        .map(|l| l.trim().to_owned())
+        .filter(|l| !l.is_empty())
+        .collect();
+    let mut kept = kept.split_off(kept.len().saturating_sub(KEEP_LINES));
+    for l in &mut kept {
+        if let Some((at, _)) = l.char_indices().nth(LINE_CHARS) {
+            l.truncate(at);
+            l.push('…');
+        }
+    }
+    Some(kept)
 }
 
 fn typed<K: DeserializeOwned>(obj: &DynamicObject) -> Option<K> {
@@ -164,6 +296,7 @@ async fn events_about(
 mod tests {
     use super::*;
     use crate::cluster::fake::FakeCluster;
+    use futures::StreamExt;
     use serde_json::json;
 
     fn obj(v: serde_json::Value) -> DynamicObject {
@@ -328,6 +461,130 @@ mod tests {
         assert!(input.pods.is_empty());
         let reasons: Vec<_> = input.events.iter().filter_map(|e| e.reason.as_deref()).collect();
         assert_eq!(reasons, ["NodeNotReady"]);
+    }
+
+    fn claim(name: &str, uid: &str) -> DynamicObject {
+        obj(json!({"apiVersion": "v1", "kind": "PersistentVolumeClaim",
+            "metadata": {"name": name, "namespace": "shop", "uid": uid}, "status": {"phase": "Pending"}}))
+    }
+
+    #[tokio::test]
+    async fn gather_a_pod_fetches_its_claims_and_their_events() {
+        let mut c = FakeCluster::new();
+        let mut p = pod("web-1", "p1", "web");
+        p.data["spec"] = json!({"containers": [], "volumes": [
+            {"name": "d", "persistentVolumeClaim": {"claimName": "data"}},
+            {"name": "cfg", "configMap": {"name": "cfg"}},
+            {"name": "gone", "persistentVolumeClaim": {"claimName": "missing"}},
+            {"name": "scratch", "ephemeral": {"volumeClaimTemplate": {"spec": {}}}}]});
+        c.insert("pods", p);
+        c.insert("persistentvolumeclaims", claim("data", "c1"));
+        c.insert("persistentvolumeclaims", claim("web-1-scratch", "c2"));
+        c.insert("persistentvolumeclaims", claim("unrelated", "c3"));
+        c.events.push(typed(&event("c1", "ProvisioningFailed")).unwrap());
+        c.events.push(typed(&event("c3", "ProvisioningFailed")).unwrap());
+        let registry = Registry::builtin();
+        let input = gather(&c, &registry, &target(&registry, "po", "web-1"), 0).await.unwrap();
+        let claims: Vec<_> = input.claims.iter().map(|(c, e)| (c.metadata.name.clone().unwrap(), e.len())).collect();
+        assert_eq!(claims, [("data".to_owned(), 1), ("web-1-scratch".to_owned(), 0)], "a missing claim is left out");
+        assert!(input.events.is_empty(), "the claims' events are theirs, not the pod's");
+    }
+
+    #[tokio::test]
+    async fn gather_looks_up_at_most_five_claims() {
+        let c = FakeCluster::new();
+        let mut p = pod("web-1", "p1", "web");
+        let volumes: Vec<_> = (0..7)
+            .map(|i| json!({"name": format!("v{i}"), "persistentVolumeClaim": {"claimName": format!("c{i}")}}))
+            .collect();
+        p.data["spec"] = json!({"containers": [], "volumes": volumes});
+        c.insert("pods", p);
+        for i in 0..7 {
+            c.insert("persistentvolumeclaims", claim(&format!("c{i}"), &format!("u{i}")));
+        }
+        let registry = Registry::builtin();
+        let input = gather(&c, &registry, &target(&registry, "po", "web-1"), 0).await.unwrap();
+        assert_eq!(input.claims.len(), MAX_CLAIMS);
+    }
+
+    fn crash_looping(name: &str, uid: &str) -> DynamicObject {
+        let mut p = pod(name, uid, "web");
+        p.data["status"] = json!({"phase": "Running", "containerStatuses": [{"name": "web", "ready": false,
+            "restartCount": 3, "image": "x", "imageID": "",
+            "state": {"waiting": {"reason": "CrashLoopBackOff"}},
+            "lastState": {"terminated": {"exitCode": 2, "reason": "Error"}}}]});
+        p
+    }
+
+    #[tokio::test]
+    async fn gather_fetches_the_last_words_of_a_crashed_run() {
+        let mut c = FakeCluster::new();
+        c.insert("pods", crash_looping("web-1", "p1"));
+        let long = "x".repeat(300);
+        c.log_lines.insert(
+            "shop/web-1/web".into(),
+            [
+                "2026-12-08T20:14:22.000000001Z starting",
+                "2026-12-08T20:14:22.1Z ",
+                "loading config",
+                &long,
+                "  ",
+                "fatal: config missing",
+            ]
+            .map(String::from)
+            .to_vec(),
+        );
+        let registry = Registry::builtin();
+        let input = gather(&c, &registry, &target(&registry, "po", "web-1"), 0).await.unwrap();
+        let cut = format!("{}…", "x".repeat(LINE_CHARS));
+        assert_eq!(
+            input.previous_tail.get(&("web-1".to_owned(), "web".to_owned())),
+            Some(&vec!["loading config".to_owned(), cut, "fatal: config missing".to_owned()])
+        );
+        let calls = c.log_calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 1);
+        assert!(calls[0].previous && !calls[0].follow, "{calls:?}");
+        assert_eq!(calls[0].tail_lines, Some(20));
+    }
+
+    #[tokio::test]
+    async fn gather_leaves_out_last_words_it_cannot_read_and_healthy_pods_ask_for_none() {
+        let c = FakeCluster::new();
+        c.insert("pods", crash_looping("web-1", "p1"));
+        c.log_sessions
+            .lock()
+            .unwrap()
+            .insert("shop/web-1/web".into(), [vec![Err("previous terminated container not found".into())]].into());
+        let registry = Registry::builtin();
+        let input = gather(&c, &registry, &target(&registry, "po", "web-1"), 0).await.unwrap();
+        assert!(input.previous_tail.is_empty());
+
+        let c = FakeCluster::new();
+        c.insert("pods", pod("web-2", "p2", "web"));
+        gather(&c, &registry, &target(&registry, "po", "web-2"), 0).await.unwrap();
+        assert!(c.log_calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn last_words_that_do_not_come_in_time_are_left_out() {
+        let hanging = futures::stream::pending::<Result<String, String>>().boxed();
+        assert_eq!(last_lines(hanging).await, None);
+        let some = futures::stream::iter([Ok("a".to_owned())]).boxed();
+        assert_eq!(last_lines(some).await, Some(vec!["a".to_owned()]));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn claims_that_do_not_come_in_time_are_left_out() {
+        let mut c = FakeCluster::new();
+        let mut p = pod("web-1", "p1", "web");
+        p.data["spec"] =
+            json!({"containers": [], "volumes": [{"name": "d", "persistentVolumeClaim": {"claimName": "data"}}]});
+        c.insert("pods", p);
+        c.insert("persistentvolumeclaims", claim("data", "c1"));
+        c.get_hanging = vec!["data".into()];
+        let registry = Registry::builtin();
+        let input = gather(&c, &registry, &target(&registry, "po", "web-1"), 0).await.unwrap();
+        assert!(input.claims.is_empty());
     }
 
     #[tokio::test]

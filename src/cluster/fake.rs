@@ -59,6 +59,8 @@ pub struct FakeCluster {
     pub get_failing: Mutex<bool>,
     /// Cordoning never answers.
     pub cordon_hanging: bool,
+    /// Names whose `get` never answers.
+    pub get_hanging: Vec<String>,
     /// "namespace/pod"s whose eviction is refused with a 429 that isn't a
     /// disruption budget, for ever.
     pub evict_throttled: Vec<String>,
@@ -125,6 +127,7 @@ impl FakeCluster {
             get_failing: Mutex::default(),
             terminating: Mutex::default(),
             cordon_hanging: false,
+            get_hanging: Vec::new(),
             evict_throttled: Vec::new(),
             failing_deletes: Vec::new(),
             delete_hanging: Vec::new(),
@@ -251,6 +254,9 @@ impl Cluster for FakeCluster {
     ) -> Result<DynamicObject, ClusterError> {
         if *self.get_failing.lock().unwrap() {
             return Err(ClusterError::Other("the server is unavailable".into()));
+        }
+        if self.get_hanging.iter().any(|n| n == name) {
+            std::future::pending::<()>().await;
         }
         let key = format!("{}/{name}", namespace.unwrap_or(""));
         if kind.plural == "pods" {
