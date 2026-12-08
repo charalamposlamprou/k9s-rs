@@ -5137,9 +5137,9 @@ fn opening_a_namespace_the_list_lacks_flashes_a_hint() {
     ns_listed(&mut app, &["kube-system", "shop"]);
     type_str(&mut app, ":pods kube\n");
     let f = app.flash.as_ref().unwrap();
-    assert_eq!(f.text, "no namespace \"kube\" — did you mean kube-system?");
+    assert_eq!(f.text, "\"kube\" isn't a known namespace — did you mean kube-system?");
     type_str(&mut app, ":pods zzz\n");
-    assert_eq!(app.flash.as_ref().unwrap().text, "no namespace \"zzz\"");
+    assert_eq!(app.flash.as_ref().unwrap().text, "\"zzz\" isn't a known namespace");
     // Known namespaces, all, and cluster-scoped kinds say nothing.
     app.flash = None;
     type_str(&mut app, ":pods shop\n:pods all\n:nodes zzz\n");

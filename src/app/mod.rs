@@ -281,8 +281,9 @@ pub enum AppEvent {
 /// the connection: a context switch builds a new app.
 #[derive(Debug, Default)]
 struct NamespaceCache {
-    /// What the last list found; `None` if it failed (forbidden, say), and
-    /// completion falls back to what the app already knows.
+    /// What the last good list found; `None` until a list succeeds (never,
+    /// when it's forbidden), and completion falls back to what the app
+    /// already knows. A failed refresh keeps the last good list.
     listed: Option<Vec<String>>,
     /// When the last list answered, by the event clock.
     fetched: Option<Instant>,
@@ -2747,8 +2748,8 @@ impl App {
                     && !listed.contains(&ns)
                 {
                     missing = Some(match prompt::closest(listed, &ns) {
-                        Some(near) => format!("no namespace {ns:?} — did you mean {near}?"),
-                        None => format!("no namespace {ns:?}"),
+                        Some(near) => format!("{ns:?} isn't a known namespace — did you mean {near}?"),
+                        None => format!("{ns:?} isn't a known namespace"),
                     });
                 }
                 self.remember_namespace(&ns);
