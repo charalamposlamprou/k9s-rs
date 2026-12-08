@@ -938,6 +938,7 @@ fn findings() -> Vec<crate::model::explain::Finding> {
         detail: detail.into(),
         evidence: Evidence::None,
         group: crate::model::explain::Group::Containers,
+        restart: false,
     };
     vec![
         f(
@@ -972,6 +973,7 @@ fn badimage_findings() -> Vec<crate::model::explain::Finding> {
         detail: detail.into(),
         evidence: events.clone(),
         group: Group::Evidence,
+        restart: false,
     };
     vec![
         Finding {
@@ -980,6 +982,7 @@ fn badimage_findings() -> Vec<crate::model::explain::Finding> {
             detail: "Back-off pulling image \"nginx:nope\"".into(),
             evidence: Evidence::None,
             group: Group::Containers,
+            restart: false,
         },
         evidence("08:00:12  BackOff", "Back-off pulling image \"nginx:nope\""),
         evidence("07:59:58  Failed", "Error: ImagePullBackOff"),
@@ -1011,11 +1014,36 @@ fn explain_view_of_a_recently_restarted_pod_counts_it_and_enter_opens_previous_l
             uid: Some("u".into()),
         },
         group: Group::Containers,
+        restart: true,
     };
     let mut app = explain_app_of("dex-0", "Pod/dex-0 is Running (1/1 ready)", vec![restart]);
     let screen = render_at(&mut app, 70, 12);
     assert!(screen.contains("explain pod/dex-0 · 1 finding"), "{screen}");
     assert!(screen.contains("<enter> prev logs"), "{screen}");
+    insta::assert_snapshot!(screen);
+}
+
+#[test]
+fn explain_view_of_an_older_restart_is_info_without_a_finding_count() {
+    use crate::model::explain::{Evidence, Finding, Group, Severity};
+    let restart = Finding {
+        severity: Severity::Info,
+        title: "dex: last restarted 72m ago (Error, exit code 20)".into(),
+        detail: "Previous run ended 18:43:00 UTC after 90s\nlast output: level=error msg=\"connection refused\"".into(),
+        evidence: Evidence::Container {
+            namespace: "argocd".into(),
+            pod: "dex-0".into(),
+            container: "dex".into(),
+            previous: true,
+            uid: Some("u".into()),
+        },
+        group: Group::Containers,
+        restart: true,
+    };
+    let mut app = explain_app_of("dex-0", "Pod/dex-0 is Running (1/1 ready)", vec![restart]);
+    let screen = render_at(&mut app, 70, 12);
+    assert!(screen.contains("explain pod/dex-0 · no findings"), "{screen}");
+    assert!(screen.contains("<enter> prev logs") && !screen.contains("No problems found"), "{screen}");
     insta::assert_snapshot!(screen);
 }
 
@@ -1028,6 +1056,7 @@ fn explain_view_of_a_healthy_object_has_no_empty_headings() {
         detail: String::new(),
         evidence: Evidence::None,
         group: Group::Healthy,
+        restart: false,
     };
     let mut app = explain_app_of("web-ok", "Deployment/web is Ready (3/3)", vec![ok]);
     let screen = render_at(&mut app, 70, 10);
@@ -1103,7 +1132,7 @@ fn explain_enter_hint_says_events_on_a_recent_evidence_row() {
     assert!(hints.contains("<enter> events") && !hints.contains("<enter> describe"), "{hints}");
     keys(&mut app, "?");
     let screen = render_at(&mut app, 120, 30);
-    assert!(screen.contains("a recent restart: its previous logs; a recent-evidence row"), "{screen}");
+    assert!(screen.contains("a restart: its previous logs; a recent-evidence row"), "{screen}");
 }
 
 #[test]

@@ -7,7 +7,7 @@ use regex::{Regex, RegexBuilder};
 use super::ViewId;
 use crate::cluster::LogTarget;
 use crate::feed::{PodCounts, WatchHealth};
-use crate::model::explain::{Finding, Group};
+use crate::model::explain::Finding;
 use crate::model::filter::Filter;
 use crate::model::pod_status::LastTermination;
 use crate::model::registry::ResourceKind;
@@ -976,7 +976,7 @@ impl ExplainView {
         if self.findings.is_empty() {
             return base;
         }
-        let n = self.findings.iter().filter(|f| !matches!(f.group, Group::Evidence | Group::Healthy)).count();
+        let n = self.findings.iter().filter(|f| f.counts()).count();
         match n {
             0 => format!("{base} · no findings"),
             1 => format!("{base} · 1 finding"),

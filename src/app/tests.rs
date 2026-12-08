@@ -1153,7 +1153,7 @@ fn finding(severity: Severity, title: &str, evidence: Evidence) -> Finding {
 }
 
 fn grouped(group: Group, severity: Severity, title: &str, evidence: Evidence) -> Finding {
-    Finding { severity, title: title.into(), detail: format!("{title} detail"), evidence, group }
+    Finding { severity, title: title.into(), detail: format!("{title} detail"), evidence, group, restart: false }
 }
 
 fn crash_container(previous: bool) -> Evidence {
@@ -1264,7 +1264,19 @@ fn l_on_a_crash_loop_finding_opens_previous_logs() {
 
 #[test]
 fn enter_on_a_restart_finding_opens_previous_logs_and_on_others_describes() {
-    let (mut app, _) = explaining(vec![finding(Severity::Warn, "app: restarted 4s ago", crash_container(true))]);
+    let mut f = finding(Severity::Warn, "app: restarted 4s ago", crash_container(true));
+    f.restart = true;
+    let (mut app, _) = explaining(vec![f]);
+    let effects = app.update(key(KeyCode::Enter));
+    let Effect::Logs { opts, .. } = &effects[0] else { panic!("{effects:?}") };
+    assert!(opts.previous && !opts.follow);
+}
+
+#[test]
+fn enter_on_an_older_restart_info_line_opens_previous_logs() {
+    let mut f = finding(Severity::Info, "app: last restarted 1h12m ago (Error, exit code 20)", crash_container(true));
+    f.restart = true;
+    let (mut app, _) = explaining(vec![f]);
     let effects = app.update(key(KeyCode::Enter));
     let Effect::Logs { opts, .. } = &effects[0] else { panic!("{effects:?}") };
     assert!(opts.previous && !opts.follow);
