@@ -15,6 +15,10 @@ use crate::model::registry::Registry;
 const LOG_BATCH: Duration = Duration::from_millis(50);
 const BACKOFF_START: Duration = Duration::from_secs(1);
 const BACKOFF_MAX: Duration = Duration::from_secs(10);
+/// Attempts a second apart for a container that has never logged: about
+/// 30 s, enough for a normal init phase. Past them (a forbidden or failing
+/// API, an init container crash-looping ahead of it) the backoff grows.
+const QUICK_TRIES: u32 = 30;
 /// A pod lookup that hangs mustn't stall the resume loop.
 const POD_STATE_TIMEOUT: Duration = Duration::from_secs(10);
 /// The end of previous logs waits on how the container ended, but not for
@@ -226,9 +230,10 @@ async fn stream(sink: Sink, cluster: Arc<dyn Cluster>, target: LogTarget, opts: 
     // Whether the view was told the container is down, in this down period.
     let mut told_down = false;
     // Whether any line came yet: until then a container that hasn't
-    // started (PodInitializing) is asked again every second, and there is
-    // no gap to mark.
+    // started (PodInitializing) is asked again every second (the first
+    // `QUICK_TRIES` times), and there is no gap to mark.
     let mut ever_delivered = false;
+    let mut tries: u32 = 0;
     loop {
         let mut session_opts = opts.clone();
         if let Some(ts) = last.as_deref().and_then(line_timestamp) {
@@ -337,7 +342,9 @@ async fn stream(sink: Sink, cluster: Arc<dyn Cluster>, target: LogTarget, opts: 
             ever_delivered = true;
         }
         tokio::time::sleep(backoff).await;
-        backoff = (backoff * 2).min(if ever_delivered { BACKOFF_MAX } else { BACKOFF_START });
+        tries = tries.saturating_add(1);
+        let quick = !ever_delivered && tries < QUICK_TRIES;
+        backoff = (backoff * 2).min(if quick { BACKOFF_START } else { BACKOFF_MAX });
     }
 }
 
@@ -571,6 +578,22 @@ mod tests {
     }
 
     const WAITING: &str = "container \"app\" in pod \"web\" is waiting to start: PodInitializing";
+
+    #[tokio::test(start_paused = true)]
+    async fn a_container_that_never_logs_is_retried_quickly_30_times_then_backs_off() {
+        let c = cluster(vec![]);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let handle = tokio::spawn(stream_logs(1, c.clone(), target(), follow(), tx));
+        let start = tokio::time::Instant::now();
+        let mut seen = Vec::new();
+        for at in [29.5, 31.5, 35.5, 43.5, 44.5] {
+            tokio::time::sleep_until(start + Duration::from_secs_f64(at)).await;
+            seen.push(c.log_calls.lock().unwrap().len());
+        }
+        handle.abort();
+        // Attempts 1-31 a second apart (t = 0…30), then 2 s, 4 s, 8 s.
+        assert_eq!(seen, [30, 31, 32, 33, 34]);
+    }
 
     #[tokio::test(start_paused = true)]
     async fn a_container_not_started_yet_is_retried_every_second_and_not_marked_resumed() {
