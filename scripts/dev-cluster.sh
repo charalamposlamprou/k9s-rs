@@ -5,6 +5,7 @@
 #   scripts/dev-cluster.sh seed    create test workloads (idempotent)
 #   scripts/dev-cluster.sh load N  N Pending pods across 50 namespaces (load-00…)
 #   scripts/dev-cluster.sh unload  remove them
+#   scripts/dev-cluster.sh faults  one broken thing per failure mode, in namespace faults
 #   scripts/dev-cluster.sh down    delete the cluster
 #   scripts/dev-cluster.sh env     print `export KUBECONFIG=…`
 #
@@ -259,11 +260,176 @@ down() {
   rm -f "$MARK"
 }
 
+# One broken object per failure mode, to check what explain says about each.
+# Every name says what is wrong with it.
+faults() {
+  need kubectl
+  [ -f "$MARK" ] || { echo "dev-cluster: run 'up' first" >&2; exit 2; }
+  local k=(kubectl --context "$CTX")
+  "${k[@]}" create namespace faults --dry-run=client -o yaml | "${k[@]}" apply -f - >/dev/null
+  "${k[@]}" -n faults apply -f - >/dev/null <<'YAML'
+apiVersion: v1
+kind: Pod
+metadata: {name: crash-loop}
+spec:
+  containers: [{name: app, image: busybox:1.36, command: [sh, -c, "echo starting; echo 'fatal: config missing' >&2; exit 2"]}]
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: oom-killed}
+spec:
+  containers:
+  - name: app
+    image: busybox:1.36
+    command: [sh, -c, "echo allocating; head -c 200m /dev/zero | tail"]
+    resources: {limits: {memory: 32Mi}}
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: image-missing}
+spec:
+  containers: [{name: app, image: "busybox:no-such-tag-k9srs"}]
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: image-invalid}
+spec:
+  containers: [{name: app, image: "Busybox:UPPER:bad"}]
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: command-not-found}
+spec:
+  containers: [{name: app, image: busybox:1.36, command: [/no/such/binary]}]
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: missing-configmap}
+spec:
+  containers:
+  - name: app
+    image: busybox:1.36
+    command: [sleep, "1000000"]
+    env: [{name: X, valueFrom: {configMapKeyRef: {name: no-such-cm, key: x}}}]
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: missing-secret-volume}
+spec:
+  containers: [{name: app, image: busybox:1.36, command: [sleep, "1000000"], volumeMounts: [{name: s, mountPath: /s}]}]
+  volumes: [{name: s, secret: {secretName: no-such-secret}}]
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: unschedulable-selector}
+spec:
+  nodeSelector: {disk: nvme-k9srs}
+  containers: [{name: app, image: busybox:1.36, command: [sleep, "1000000"]}]
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: too-big}
+spec:
+  containers:
+  - {name: app, image: busybox:1.36, command: [sleep, "1000000"], resources: {requests: {cpu: "64", memory: 512Gi}}}
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: init-failing}
+spec:
+  initContainers: [{name: migrate, image: busybox:1.36, command: [sh, -c, "echo 'migration failed: table locked' >&2; exit 1"]}]
+  containers: [{name: app, image: busybox:1.36, command: [sleep, "1000000"]}]
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: not-ready}
+spec:
+  containers:
+  - name: app
+    image: busybox:1.36
+    command: [sleep, "1000000"]
+    readinessProbe: {exec: {command: ["false"]}, periodSeconds: 3}
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: liveness-failing}
+spec:
+  containers:
+  - name: app
+    image: busybox:1.36
+    command: [sleep, "1000000"]
+    livenessProbe: {exec: {command: ["false"]}, periodSeconds: 3, failureThreshold: 1}
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: restarted-once}
+spec:
+  containers:
+  - name: app
+    image: busybox:1.36
+    command: [sh, -c, "if [ ! -f /tmp/m/ran ]; then touch /tmp/m/ran; echo 'panic: first start' >&2; exit 3; fi; echo up; sleep 1000000"]
+    volumeMounts: [{name: m, mountPath: /tmp/m}]
+  volumes: [{name: m, emptyDir: {}}]
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: {name: pvc-no-class}
+spec: {storageClassName: no-such-class, accessModes: [ReadWriteOnce], resources: {requests: {storage: 1Gi}}}
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: pvc-pending}
+spec:
+  containers: [{name: app, image: busybox:1.36, command: [sleep, "1000000"], volumeMounts: [{name: d, mountPath: /d}]}]
+  volumes: [{name: d, persistentVolumeClaim: {claimName: pvc-no-class}}]
+---
+apiVersion: batch/v1
+kind: Job
+metadata: {name: job-failing}
+spec:
+  backoffLimit: 1
+  template:
+    spec:
+      restartPolicy: Never
+      containers: [{name: task, image: busybox:1.36, command: [sh, -c, "echo 'error: upstream 503' >&2; exit 1"]}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: deploy-stalled}
+spec:
+  replicas: 2
+  progressDeadlineSeconds: 30
+  selector: {matchLabels: {app: deploy-stalled}}
+  template:
+    metadata: {labels: {app: deploy-stalled}}
+    spec:
+      containers: [{name: app, image: "busybox:no-such-tag-k9srs"}]
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata: {name: sts-not-ready}
+spec:
+  serviceName: sts-not-ready
+  replicas: 2
+  selector: {matchLabels: {app: sts-not-ready}}
+  template:
+    metadata: {labels: {app: sts-not-ready}}
+    spec:
+      containers:
+      - name: app
+        image: busybox:1.36
+        command: [sleep, "1000000"]
+        readinessProbe: {exec: {command: ["false"]}, periodSeconds: 3}
+YAML
+  echo "dev-cluster: faults created in namespace faults (give them a minute to fail)"
+}
+
 case "${1:-}" in
   up) up ;;
   seed) seed ;;
   load) load "${2:-}" ;;
   unload) unload ;;
+  faults) faults ;;
   down) down ;;
   env) echo "export KUBECONFIG=$KUBECONFIG" ;;
   *) sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
