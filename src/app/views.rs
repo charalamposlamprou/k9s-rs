@@ -207,11 +207,74 @@ impl TextView {
 /// Lines a log view keeps; older ones are dropped.
 pub const LOG_LINES: usize = 10_000;
 
+/// A line of a log view: kubelet's timestamp and the text, or a marker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogLine {
+    pub text: String,
+    /// The container it came from (into the view's `containers`); `None`
+    /// in a one-container view, and for the view's own markers.
+    pub source: Option<u8>,
+    /// The lines pushed before it: what arrived while paused is new.
+    seq: u64,
+}
+
+impl LogLine {
+    pub fn as_str(&self) -> &str {
+        &self.text
+    }
+
+    /// A marker, or a line kubelet didn't stamp: nothing merges above it.
+    fn barrier(&self) -> bool {
+        LogView::is_mark(&self.text) || LogView::timestamp(&self.text).is_none()
+    }
+}
+
+impl std::ops::Deref for LogLine {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.text
+    }
+}
+
+impl PartialEq<str> for LogLine {
+    fn eq(&self, other: &str) -> bool {
+        self.text == other
+    }
+}
+
+impl PartialEq<&str> for LogLine {
+    fn eq(&self, other: &&str) -> bool {
+        self.text == *other
+    }
+}
+
+/// How two kubelet timestamps order: RFC 3339 in UTC, the fraction's
+/// trailing zeros trimmed (`…:01Z`, `…:01.5Z`, `…:01.123456789Z`).
+fn ts_order(a: &str, b: &str) -> std::cmp::Ordering {
+    fn split(t: &str) -> (&str, &str) {
+        let t = t.strip_suffix('Z').unwrap_or(t);
+        t.split_once('.').unwrap_or((t, ""))
+    }
+    fn pad(f: &str, digits: usize) -> impl Iterator<Item = u8> + '_ {
+        f.bytes().chain(std::iter::repeat(b'0')).take(digits)
+    }
+    let ((sa, fa), (sb, fb)) = (split(a), split(b));
+    let digits = fa.len().max(fb.len());
+    sa.cmp(sb).then_with(|| pad(fa, digits).cmp(pad(fb, digits)))
+}
+
 pub struct LogView {
     pub id: ViewId,
     pub target: LogTarget,
     pub previous: bool,
-    pub lines: VecDeque<String>,
+    pub lines: VecDeque<LogLine>,
+    /// All the pod's containers, when the view shows them all (`target`
+    /// names none then); empty for one container.
+    pub containers: Vec<String>,
+    /// `c`: the one container shown, of `containers`.
+    pub only: Option<u8>,
+    /// The containers whose stream has ended, by index.
+    done: Vec<bool>,
     /// Stick to the newest line. Off is "paused": lines keep arriving.
     pub follow: bool,
     pub timestamps: bool,
@@ -254,6 +317,9 @@ impl LogView {
             target,
             previous,
             lines: VecDeque::new(),
+            containers: Vec::new(),
+            only: None,
+            done: Vec::new(),
             follow: true,
             timestamps: false,
             wrap: false,
@@ -273,9 +339,46 @@ impl LogView {
         }
     }
 
+    /// Every container of `target`'s pod, each line prefixed with its own.
+    pub fn all(id: ViewId, target: LogTarget, containers: Vec<String>) -> Self {
+        let done = vec![false; containers.len()];
+        Self { containers, done, ..Self::new(id, target, false) }
+    }
+
+    /// Whether it shows all of a pod's containers.
+    pub fn is_all(&self) -> bool {
+        !self.containers.is_empty()
+    }
+
+    /// The name a line is prefixed with, in an all-containers view.
+    pub fn container(&self, source: Option<u8>) -> Option<&str> {
+        self.containers.get(usize::from(source?)).map(String::as_str)
+    }
+
+    /// The prefix's width: the longest container name.
+    pub fn name_width(&self) -> usize {
+        self.containers.iter().map(|c| c.chars().count()).max().unwrap_or(0)
+    }
+
+    /// `c`: all containers, then each in turn, then all again.
+    pub fn cycle_container(&mut self) {
+        let n = self.containers.len();
+        self.refilter(|l| {
+            l.only = match l.only {
+                None if n > 0 => Some(0),
+                Some(i) if usize::from(i) + 1 < n => Some(i + 1),
+                _ => None,
+            }
+        });
+    }
+
     pub fn title(&self) -> String {
         let t = &self.target;
-        let container = t.container.as_deref().map(|c| format!(":{c}")).unwrap_or_default();
+        let container = match t.container.as_deref() {
+            Some(c) => format!(":{c}"),
+            None if self.is_all() => " · all containers".to_owned(),
+            None => String::new(),
+        };
         let prev = match (&self.last_termination, self.previous) {
             (_, false) => String::new(),
             (Some((_, said)), true) => format!(" (previous · {said})"),
@@ -319,9 +422,128 @@ impl LogView {
         (!said.is_empty()).then(|| (said.join(" · "), !clean))
     }
 
+    /// The next line, as pushed now.
+    fn line(&mut self, text: String, source: Option<u8>) -> LogLine {
+        self.pushed += 1;
+        LogLine { text, source, seq: self.pushed - 1 }
+    }
+
     pub fn push(&mut self, lines: Vec<String>) {
-        self.pushed += lines.len() as u64;
-        self.lines.extend(lines);
+        for text in lines {
+            let line = self.line(text, None);
+            self.lines.push_back(line);
+        }
+        self.cap();
+    }
+
+    /// Lines from container `source` of an all-containers view, merged
+    /// in by kubelet's timestamp: a backlog older than what is shown goes
+    /// above it. Nothing merges above a marker; past the last one the
+    /// lines are in time order, and so are `lines`.
+    pub fn push_from(&mut self, source: u8, lines: Vec<String>) {
+        let new: Vec<LogLine> = lines.into_iter().map(|t| self.line(t, Some(source))).collect();
+        let Some(first) = new.first().and_then(|l| Self::timestamp(l)) else {
+            self.lines.extend(new);
+            return self.cap();
+        };
+        // Live lines: newer than the last one, as a rule.
+        let last = self.lines.back().filter(|l| !l.barrier()).and_then(|l| Self::timestamp(l));
+        if self.lines.is_empty() || last.is_some_and(|t| ts_order(t, first).is_le()) {
+            self.lines.extend(new);
+            return self.cap();
+        }
+        // The first line older than the first new one, past the last barrier.
+        let lo = self.lines.iter().rposition(LogLine::barrier).map_or(0, |i| i + 1);
+        let (mut a, mut b) = (lo, self.lines.len());
+        while a < b {
+            let mid = (a + b) / 2;
+            let ts = Self::timestamp(&self.lines[mid]).unwrap_or_default();
+            if ts_order(ts, first).is_gt() { b = mid } else { a = mid + 1 }
+        }
+        if a == self.lines.len() {
+            self.lines.extend(new);
+            return self.cap();
+        }
+        // Merged: a paused view keeps the line on its top.
+        let anchor = self.anchor().filter(|&raw| raw >= a);
+        let tail: Vec<LogLine> = self.lines.drain(a..).collect();
+        let mut shown_above = 0;
+        let (mut tail, mut new) = (tail.into_iter().enumerate().peekable(), new.into_iter().peekable());
+        loop {
+            let take_new = match (tail.peek(), new.peek()) {
+                (None, None) => break,
+                (Some(_), None) => false,
+                (None, Some(_)) => true,
+                (Some((_, t)), Some(n)) => match (Self::timestamp(t), Self::timestamp(n)) {
+                    (Some(t), Some(n)) => ts_order(n, t).is_lt(),
+                    _ => false,
+                },
+            };
+            if take_new {
+                let line = new.next().expect("peeked");
+                let above = anchor.is_some_and(|raw| tail.peek().is_some_and(|(i, _)| a + i <= raw));
+                if above && self.visible(&line) {
+                    shown_above += 1;
+                }
+                self.lines.push_back(line);
+            } else {
+                self.lines.push_back(tail.next().expect("peeked").1);
+            }
+        }
+        self.top += shown_above;
+        // The indexes moved.
+        self.pretty.get_mut().clear();
+        self.cap();
+    }
+
+    /// A marker from container `source`, or the view's own (`None`).
+    pub fn mark_from(&mut self, source: Option<u8>, mark: &str) {
+        let line = self.line(mark.to_owned(), source);
+        self.lines.push_back(line);
+        self.cap();
+    }
+
+    /// Container `source` has stopped logging: says how it exited, after
+    /// its last line, and ends the view once every container has. An error
+    /// (the pod is gone) ends the view at once, once.
+    pub fn container_ended(&mut self, source: u8, error: Option<String>, how: &str) {
+        if self.ended.is_some() {
+            return;
+        }
+        if error.is_some() {
+            self.ended = Some(error);
+            return;
+        }
+        let Some(done) = self.done.get_mut(usize::from(source)) else { return };
+        if std::mem::replace(done, true) {
+            return;
+        }
+        let name = self.containers[usize::from(source)].clone();
+        let at = self.lines.iter().rposition(|l| l.source == Some(source)).map_or(self.lines.len(), |i| i + 1);
+        let anchor = self.anchor();
+        let line = self.line(format!("{MARK_PREFIX}{name} exited{how}"), None);
+        let shown = anchor.is_some_and(|raw| at <= raw) && self.visible(&line);
+        self.lines.insert(at, line);
+        self.top += usize::from(shown);
+        if at + 1 < self.lines.len() {
+            self.pretty.get_mut().clear();
+        }
+        self.cap();
+        if self.done.iter().all(|d| *d) {
+            self.ended = Some(None);
+        }
+    }
+
+    /// The line on top of a paused view, by index into `lines`.
+    fn anchor(&self) -> Option<usize> {
+        if self.follow {
+            return None;
+        }
+        self.lines.iter().enumerate().filter(|(_, l)| self.visible(l)).nth(self.top).map(|(i, _)| i)
+    }
+
+    /// Drops the oldest lines past [`LOG_LINES`], whichever container's.
+    fn cap(&mut self) {
         let excess = self.lines.len().saturating_sub(LOG_LINES);
         if excess > 0 {
             // `top` counts shown lines, so only the shown ones moving out
@@ -349,11 +571,7 @@ impl LogView {
     /// Changes what shows; paused, the first line shown stays on top (or
     /// the next one that still shows).
     fn refilter(&mut self, change: impl FnOnce(&mut Self)) {
-        let anchor = if self.follow {
-            None
-        } else {
-            self.lines.iter().enumerate().filter(|(_, l)| self.visible(l)).nth(self.top).map(|(i, _)| i)
-        };
+        let anchor = self.anchor();
         change(self);
         if let Some(raw) = anchor {
             self.top = self.lines.iter().take(raw).filter(|l| self.visible(l)).count();
@@ -378,8 +596,8 @@ impl LogView {
     /// aside).
     pub fn new_lines(&self) -> usize {
         let Some(at) = self.paused_at else { return 0 };
-        let n = usize::try_from(self.pushed - at).unwrap_or(usize::MAX).min(self.lines.len());
-        self.lines.iter().skip(self.lines.len() - n).filter(|l| !Self::is_mark(l) && self.visible(l)).count()
+        // Merged lines may be anywhere, though most are at the end.
+        self.lines.iter().filter(|l| l.seq >= at && !Self::is_mark(l) && self.visible(l)).count()
     }
 
     /// Empties the view for a stream reopened as `id` with `window`; the
@@ -391,6 +609,7 @@ impl LogView {
         self.pretty.get_mut().clear();
         self.top = 0;
         self.ended = None;
+        self.done.iter_mut().for_each(|d| *d = false);
         self.resume();
         if let Some(secs) = window {
             self.push(vec![Self::window_mark(secs)]);
@@ -454,12 +673,22 @@ impl LogView {
         self.pretty.borrow_mut().entry(index).or_insert_with(|| PrettyJson::parse(msg).map(std::rc::Rc::new)).clone()
     }
 
-    pub fn visible(&self, line: &str) -> bool {
+    /// Whether the filters show `line`: `c`, then `!` and `/` (which
+    /// sees the container's name too). Markers always show, unless they
+    /// are a container's that `c` hides.
+    pub fn visible(&self, line: &LogLine) -> bool {
+        if let (Some(only), Some(source)) = (self.only, line.source)
+            && only != source
+        {
+            return false;
+        }
         if Self::is_mark(line) {
             return true;
         }
         let msg = Self::message(line);
-        (!self.severe || is_severe(msg)) && self.filter.as_ref().is_none_or(|f| f.is_match(msg))
+        let name = self.container(line.source);
+        (!self.severe || is_severe(msg))
+            && self.filter.as_ref().is_none_or(|f| f.is_match_any([Some(msg), name].into_iter().flatten()))
     }
 }
 
@@ -932,5 +1161,51 @@ mod tests {
         l.push((0..10).map(|i| format!("drop new {i}")).collect());
         assert_eq!(first(&l).as_deref(), Some("keep 200"), "top {}", l.top);
         assert_eq!(l.new_lines(), 0);
+    }
+
+    fn all(containers: &[&str]) -> LogView {
+        let target = LogTarget { namespace: "shop".into(), pod: "p".into(), container: None };
+        LogView::all(1, target, containers.iter().map(|c| c.to_string()).collect())
+    }
+
+    /// Line `i` of a run, a second apart from 2026-01-01T00:00:00Z.
+    fn at(i: usize, what: &str) -> String {
+        format!("2026-01-01T{:02}:{:02}:{:02}.000000000Z {what} {i}", i / 3600, i / 60 % 60, i % 60)
+    }
+
+    #[test]
+    fn the_cap_is_shared_and_drops_the_oldest_lines_whichever_container() {
+        let mut l = all(&["a", "b", "c", "d", "e"]);
+        // Five containers, each with a backlog of 3000 lines interleaved in
+        // time; the last to arrive holds the oldest lines.
+        for source in (0..5u8).rev() {
+            let lines = (0..3000).map(|i| at(i * 5 + source as usize, "x")).collect();
+            l.push_from(source, lines);
+        }
+        assert_eq!(l.lines.len(), LOG_LINES);
+        let first = l.lines.iter().map(|x| LogView::message(x).to_owned()).take(5).collect::<Vec<_>>();
+        assert_eq!(first, ["x 5000", "x 5001", "x 5002", "x 5003", "x 5004"], "the newest 10k of the 15k");
+        assert!(l.lines.iter().zip(l.lines.iter().skip(1)).all(|(a, b)| a.text < b.text), "in time order");
+        let sources: Vec<_> = l.lines.iter().take(5).map(|x| x.source).collect();
+        assert_eq!(sources, [Some(0), Some(1), Some(2), Some(3), Some(4)]);
+    }
+
+    #[test]
+    fn kubelet_timestamps_order_with_their_trailing_zeros_trimmed() {
+        let mut l = all(&["a", "b"]);
+        l.push_from(0, vec!["2026-01-01T00:00:01.5Z half".into(), "2026-01-01T00:00:02Z two".into()]);
+        l.push_from(1, vec!["2026-01-01T00:00:01Z one".into(), "2026-01-01T00:00:01.25Z quarter".into()]);
+        let order: Vec<_> = l.lines.iter().map(|x| LogView::message(x)).collect();
+        assert_eq!(order, ["one", "quarter", "half", "two"]);
+    }
+
+    #[test]
+    fn a_line_never_merges_above_a_marker() {
+        let mut l = all(&["a", "b"]);
+        l.push_from(0, vec![at(10, "a")]);
+        l.mark_from(Some(0), LogView::MARK);
+        l.push_from(1, vec![at(5, "b")]);
+        let order: Vec<_> = l.lines.iter().map(|x| x.text.as_str()).collect();
+        assert_eq!(order, [at(10, "a").as_str(), LogView::MARK, at(5, "b").as_str()]);
     }
 }

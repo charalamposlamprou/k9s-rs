@@ -47,6 +47,11 @@ impl Filter {
         self.hit(text) != self.inverse
     }
 
+    /// Whether any of `texts` matches (with `!`, whether none does).
+    pub fn is_match_any<'a>(&self, texts: impl IntoIterator<Item = &'a str>) -> bool {
+        texts.into_iter().any(|t| self.hit(t)) != self.inverse
+    }
+
     /// A fuzzy filter looks at the name alone; a regex at the namespace and
     /// cells too. Either also sees a context's pill (its alias, its TAG
     /// and the picker's chip for it).

@@ -52,6 +52,10 @@ pub struct Palette {
     pub on_env: Color,
     /// Text on the neutral pill.
     pub on_env_neutral: Color,
+    /// The container names before the lines of an all-containers log
+    /// view, by container index (round): distinct, and clear of the
+    /// warn and error colours.
+    pub containers: [Color; 6],
 }
 
 impl Palette {
@@ -80,6 +84,15 @@ impl Palette {
             env_neutral: Color::Indexed(240), // grey
             on_env: Color::Black,
             on_env_neutral: Color::Indexed(255),
+            // Sky blue, lavender, green, tan, pink, cyan.
+            containers: [
+                Color::Indexed(75),
+                Color::Indexed(141),
+                Color::Indexed(114),
+                Color::Indexed(180),
+                Color::Indexed(211),
+                Color::Indexed(116),
+            ],
         }
     }
 
@@ -109,6 +122,15 @@ impl Palette {
             env_neutral: Color::Indexed(247), // mid grey
             on_env: Color::Indexed(231),
             on_env_neutral: Color::Indexed(235),
+            // Blue, magenta, green, brown, teal, slate.
+            containers: [
+                Color::Indexed(25),
+                Color::Indexed(90),
+                Color::Indexed(28),
+                Color::Indexed(94),
+                Color::Indexed(23),
+                Color::Indexed(61),
+            ],
         }
     }
 
@@ -142,6 +164,14 @@ impl Palette {
             env_neutral: Color::DarkGray,
             on_env: Color::Black,
             on_env_neutral: Color::White,
+            containers: [
+                Color::LightBlue,
+                Color::LightMagenta,
+                Color::LightGreen,
+                Color::LightCyan,
+                Color::White,
+                Color::Magenta,
+            ],
         }
     }
 
@@ -310,6 +340,13 @@ pub fn health(h: Health) -> Style {
     }
 }
 
+/// The name before a line of an all-containers log view: container
+/// `index`'s own colour.
+pub fn container(index: u8) -> Style {
+    let colors = current().containers;
+    Style::new().fg(colors[usize::from(index) % colors.len()])
+}
+
 pub fn ghost() -> Style {
     Style::new().fg(current().dim)
 }
@@ -395,5 +432,22 @@ mod tests {
         }
         // Light no longer reuses dark's pale green.
         assert_ne!(p.env_dev, Palette::dark().env_dev);
+    }
+
+    #[test]
+    fn container_colours_are_distinct_and_read_on_their_background() {
+        let black = Color::Indexed(16);
+        let white = Color::Indexed(231);
+        for (name, p, bg) in [("dark", Palette::dark(), black), ("light", Palette::light(), white)] {
+            for (i, c) in p.containers.iter().enumerate() {
+                assert!(contrast(*c, bg) >= 4.5, "{name} {i}: {:.2}:1", contrast(*c, bg));
+                assert!(![p.warn, p.error].contains(c), "{name} {i}: not a warn or error colour");
+                assert!(!p.containers[..i].contains(c), "{name} {i}: distinct");
+            }
+        }
+        let hc = Palette::high_contrast();
+        for (i, c) in hc.containers.iter().enumerate() {
+            assert!(!hc.containers[..i].contains(c) && ![hc.warn, hc.error].contains(c), "high contrast {i}");
+        }
     }
 }

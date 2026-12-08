@@ -169,9 +169,16 @@ fn view_section(app: &App) -> Section {
                 TextKind::Config => "Config".to_owned(),
             }
         }
-        Some(View::Logs(_)) => {
+        Some(View::Logs(l)) => {
+            if l.is_all() {
+                keys.extend([
+                    ("c", "all containers, or one: cycles through them"),
+                    ("/", "filter the lines (the container's name too)"),
+                ]);
+            } else {
+                keys.push(("/", "filter the lines"));
+            }
             keys.extend([
-                ("/", "filter the lines"),
                 ("!", "only warnings and errors (with / too)"),
                 ("f", "follow (G too); scrolling up pauses"),
                 ("G", "jump to the newest line and follow"),
@@ -251,6 +258,7 @@ pub fn sections(app: &App) -> Vec<Section> {
                 ("t", "timestamps"),
                 ("J", "pretty-print JSON lines"),
                 ("w", "wrap lines"),
+                ("c", "all of a pod's containers, or one: cycles"),
                 ("l p", "logs, previous logs, from a pod or container"),
             ],
         ),

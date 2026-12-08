@@ -1,5 +1,7 @@
 //! A log view. Only the lines that fit are laid out; with wrapping on,
-//! lines are measured from the bottom up while following.
+//! lines are measured from the bottom up while following. In an
+//! all-containers view each container's lines start with its name, padded
+//! to the longest, in its own colour.
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -7,8 +9,8 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Paragraph, Widget, Wrap};
 
 use super::theme;
-use crate::app::LogView;
 use crate::app::views::Severity;
+use crate::app::{LogLine, LogView};
 
 pub fn draw(buf: &mut Buffer, area: Rect, view: &mut LogView) {
     let flag = |on: bool, name: &'static str| {
@@ -26,6 +28,9 @@ pub fn draw(buf: &mut Buffer, area: Rect, view: &mut LogView) {
         if new > 0 {
             title.push(Span::styled(format!("+{new} new "), theme::warn()));
         }
+    }
+    if let Some(name) = view.only.and_then(|i| view.container(Some(i))) {
+        title.push(Span::styled(format!("{name} only "), theme::filter()));
     }
     if let Some(secs) = view.window {
         title.push(Span::styled(format!("last {} ", LogView::window_label(secs)), theme::filter()));
@@ -58,8 +63,10 @@ pub fn draw(buf: &mut Buffer, area: Rect, view: &mut LogView) {
         return;
     }
 
-    let visible: Vec<(usize, &str)> =
-        view.lines.iter().enumerate().filter(|(_, l)| view.visible(l)).map(|(i, l)| (i, l.as_str())).collect();
+    let visible: Vec<(usize, &LogLine)> = view.lines.iter().enumerate().filter(|(_, l)| view.visible(l)).collect();
+    // The container's name and two spaces, before its lines.
+    let names = view.name_width();
+    let prefix = |l: &LogLine| if view.container(l.source).is_some() { names + 2 } else { 0 };
     let mut end_note = view.ended.as_ref().map(|e| match e {
         Some(err) => (format!("— stream ended: {err} —"), theme::error()),
         None => ("— end of log —".to_owned(), theme::label()),
@@ -68,12 +75,15 @@ pub fn draw(buf: &mut Buffer, area: Rect, view: &mut LogView) {
     let width = inner.width.max(1) as usize;
     let rows_of = |chars: usize| if view.wrap { chars.max(1).div_ceil(width) } else { 1 };
     // Characters a line draws: pretty JSON, or the text as it is.
-    let chars = |(i, l): (usize, &str)| match view.pretty(i, l) {
-        Some(p) => {
-            let kubelet = if view.timestamps { LogView::timestamp(l).map_or(0, |t| t.len() + 1) } else { 0 };
-            kubelet + p.width(view.timestamps)
-        }
-        None => text(l, view.timestamps).chars().count(),
+    let chars = |(i, l): (usize, &LogLine)| {
+        prefix(l)
+            + match view.pretty(i, l) {
+                Some(p) => {
+                    let kubelet = if view.timestamps { LogView::timestamp(l).map_or(0, |t| t.len() + 1) } else { 0 };
+                    kubelet + p.width(view.timestamps)
+                }
+                None => text(l, view.timestamps).chars().count(),
+            }
     };
 
     let start = if view.follow {
@@ -109,8 +119,9 @@ pub fn draw(buf: &mut Buffer, area: Rect, view: &mut LogView) {
     let mut lines: Vec<Line> = visible[start..]
         .iter()
         .take(room)
-        .map(|&(i, l)| {
-            let line = if let Some(mark) = LogView::mark_text(l) {
+        .map(|&(i, raw)| {
+            let l = raw.as_str();
+            let mut line = if let Some(mark) = LogView::mark_text(l) {
                 Line::styled(format!("— {mark} —"), theme::label())
             } else if let Some(p) = view.pretty(i, l) {
                 let mut spans = Vec::new();
@@ -142,6 +153,10 @@ pub fn draw(buf: &mut Buffer, area: Rect, view: &mut LogView) {
             } else {
                 Line::raw(LogView::message(l))
             };
+            if let (Some(name), Some(source)) = (view.container(raw.source), raw.source) {
+                let name = Span::styled(format!("{name:<names$}"), theme::container(source));
+                line.spans.splice(0..0, [name, Span::raw("  ")]);
+            }
             // The last error, jumped to: in the error colour until a key.
             if view.highlight == Some(i) { line.style(theme::error()) } else { line }
         })

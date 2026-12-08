@@ -918,6 +918,12 @@ impl Executor {
                 let handle = tokio::spawn(logstream::stream_logs(view, cluster, target, opts, tx));
                 self.track(view, handle);
             }
+            // One task for every container's stream: closing the view
+            // aborts them all.
+            Effect::AllLogs { view, target, containers, opts } => {
+                let handle = tokio::spawn(logstream::stream_all_logs(view, cluster, target, containers, opts, tx));
+                self.track(view, handle);
+            }
             Effect::Explain { view, target, kinds } => {
                 let handle = tokio::spawn(async move {
                     let report = tokio::time::timeout(REQUEST_TIMEOUT, async {
