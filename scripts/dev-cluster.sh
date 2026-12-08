@@ -432,5 +432,5 @@ case "${1:-}" in
   faults) faults ;;
   down) down ;;
   env) echo "export KUBECONFIG=$KUBECONFIG" ;;
-  *) sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+  *) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac

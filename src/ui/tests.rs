@@ -1103,7 +1103,7 @@ fn explain_enter_hint_says_events_on_a_recent_evidence_row() {
     assert!(hints.contains("<enter> events") && !hints.contains("<enter> describe"), "{hints}");
     keys(&mut app, "?");
     let screen = render_at(&mut app, 120, 30);
-    assert!(screen.contains("recent evidence"), "{screen}");
+    assert!(screen.contains("a recent restart: its previous logs; a recent-evidence row"), "{screen}");
 }
 
 #[test]

@@ -1374,3 +1374,16 @@ fn a_run_that_never_started_has_no_duration() {
     ));
     assert_eq!(f[0].detail, "Previous run ended 07:59:56 UTC");
 }
+
+#[test]
+fn a_first_failure_or_one_during_deletion_is_not_a_crash_loop() {
+    let mut first_failure = between_restarts(None, "Running");
+    first_failure.target.data["status"]["containerStatuses"][0]["restartCount"] = json!(0);
+    assert_eq!(first(&first_failure).title, "web: failed (Error)");
+    assert!(last_runs(&first_failure).is_empty());
+
+    let mut deleting = between_restarts(None, "Running");
+    deleting.target.data["metadata"]["deletionTimestamp"] = json!(ts(-5));
+    assert_eq!(first(&deleting).title, "web: failed (Error)");
+    assert!(last_runs(&deleting).is_empty());
+}

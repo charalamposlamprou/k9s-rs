@@ -465,20 +465,24 @@ fn pod_findings(pod: &Pod, input: &ExplainInput, label: &str, consumed: &mut Con
 const IMAGE_AND_BACK_OFF: &[&str] = &["BackOff", "Failed", "ErrImagePull", "InspectFailed", "ErrImageNeverPull"];
 
 /// Whether the kubelet starts `pod`'s failed containers again: its restart
-/// policy says so and the pod has not ended.
+/// policy says so and the pod has neither ended nor is being deleted.
 fn restarts_failed(pod: &Pod) -> bool {
+    if pod.metadata.deletion_timestamp.is_some() {
+        return false;
+    }
     let policy = pod.spec.as_ref().and_then(|s| s.restart_policy.as_deref()).unwrap_or("Always");
     let phase = pod.status.as_ref().and_then(|s| s.phase.as_deref());
     policy != "Never" && !matches!(phase, Some("Failed" | "Succeeded"))
 }
 
 /// The failed run behind a crash loop, and whether it is the previous
-/// instance: caught between restarts (only when `restarted`), the current
-/// one, terminated; in back-off or failing to start again, the last one.
+/// instance: caught between restarts (only when `restarted` and it has
+/// restarted before: a first failure is not a loop yet), the current one,
+/// terminated; in back-off or failing to start again, the last one.
 fn ended_run(cs: &ContainerStatus, restarted: bool) -> Option<(&ContainerStateTerminated, bool)> {
     let state = cs.state.as_ref()?;
     if let Some(t) = state.terminated.as_ref().filter(|t| t.exit_code != 0) {
-        return restarted.then_some((t, false));
+        return (restarted && cs.restart_count > 0).then_some((t, false));
     }
     if !matches!(state.waiting.as_ref()?.reason.as_deref(), Some("CrashLoopBackOff" | "RunContainerError")) {
         return None;

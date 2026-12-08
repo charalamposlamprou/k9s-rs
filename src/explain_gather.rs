@@ -95,7 +95,12 @@ pub async fn gather(
     let ns = namespace.as_deref();
     let (events, claims, tails) = futures::join!(
         events_about(cluster, registry, ns, &uids),
-        claims_of(cluster, registry, ns, &claim_names),
+        // Claims that don't come in time just aren't findings.
+        async {
+            tokio::time::timeout(CLAIMS_TIMEOUT, claims_of(cluster, registry, ns, &claim_names))
+                .await
+                .unwrap_or_default()
+        },
         last_words(cluster, &runs),
     );
     (input.events, input.claims, input.previous_tail) = (events, claims, tails);
@@ -146,6 +151,9 @@ async fn claims_of(
     .await;
     found.into_iter().flatten().collect()
 }
+
+/// Claims (with their events) that take longer are left out.
+const CLAIMS_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Lines asked of a run's log, of which the last `KEEP_LINES` non-empty ones are kept.
 const TAIL_LINES: i64 = 20;
@@ -563,6 +571,20 @@ mod tests {
         assert_eq!(last_lines(hanging).await, None);
         let some = futures::stream::iter([Ok("a".to_owned())]).boxed();
         assert_eq!(last_lines(some).await, Some(vec!["a".to_owned()]));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn claims_that_do_not_come_in_time_are_left_out() {
+        let mut c = FakeCluster::new();
+        let mut p = pod("web-1", "p1", "web");
+        p.data["spec"] =
+            json!({"containers": [], "volumes": [{"name": "d", "persistentVolumeClaim": {"claimName": "data"}}]});
+        c.insert("pods", p);
+        c.insert("persistentvolumeclaims", claim("data", "c1"));
+        c.get_hanging = vec!["data".into()];
+        let registry = Registry::builtin();
+        let input = gather(&c, &registry, &target(&registry, "po", "web-1"), 0).await.unwrap();
+        assert!(input.claims.is_empty());
     }
 
     #[tokio::test]
