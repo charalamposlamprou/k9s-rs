@@ -4529,23 +4529,27 @@ fn logs_honour_the_default_container_unless_it_is_missing() {
 
     let mut app = super::tests::app();
     set_rows(&mut app, vec![pod_with("web-1", infos(), Some("gone"))]);
-    assert!(type_str(&mut app, "l").is_empty());
-    let Some(Overlay::Pick(p)) = &app.overlay else { panic!("a picker") };
-    assert_eq!(p.items, ["web", "api"]);
-}
-
-#[test]
-fn logs_open_a_single_regular_container_past_its_init_containers() {
-    let mut app = app();
-    let infos =
-        vec![container("setup", ContainerKind::Init, 0, None), container("app", ContainerKind::Regular, 0, None)];
-    set_rows(&mut app, vec![pod_with("web-1", infos, None)]);
     let effects = type_str(&mut app, "l");
-    assert_eq!(logs_target(&effects), ("web-1".into(), Some("app".into()), false));
+    assert!(app.overlay.is_none());
+    let Effect::AllLogs { containers, .. } = &effects[0] else { panic!("{effects:?}") };
+    assert_eq!(containers, &["web", "api"], "a missing default: all of them");
 }
 
 #[test]
-fn logs_picker_lists_regular_then_sidecars_then_init_containers() {
+fn logs_of_a_pod_without_a_default_open_all_its_containers() {
+    let mut app = app();
+    set_rows(&mut app, vec![otel_pod(None)]);
+    let effects = type_str(&mut app, "l");
+    assert!(app.overlay.is_none());
+    let Effect::AllLogs { target, containers, opts, .. } = &effects[0] else { panic!("{effects:?}") };
+    assert_eq!((target.pod.as_str(), target.container.as_deref()), ("web-1", None));
+    assert_eq!(containers, &["install-otel", "node-app"], "two streams, init first");
+    assert!(opts.follow && !opts.previous);
+    assert_eq!(top_logs(&app).title(), "logs shop/web-1 · all containers");
+}
+
+#[test]
+fn all_containers_are_init_sidecar_and_regular_ones_in_spec_order() {
     let mut app = app();
     let infos = vec![
         container("setup", ContainerKind::Init, 0, None),
@@ -4554,13 +4558,37 @@ fn logs_picker_lists_regular_then_sidecars_then_init_containers() {
         container("worker", ContainerKind::Regular, 0, None),
     ];
     set_rows(&mut app, vec![pod_with("web-1", infos, None)]);
-    assert!(type_str(&mut app, "l").is_empty());
-    let Some(Overlay::Pick(p)) = &app.overlay else { panic!("a picker") };
-    assert_eq!(p.items, ["web", "worker", "proxy", "setup"]);
-    assert_eq!(p.selected, 0);
-    type_str(&mut app, "jj");
-    let effects = app.update(key(KeyCode::Enter));
-    assert_eq!(logs_target(&effects), ("web-1".into(), Some("proxy".into()), false));
+    let effects = type_str(&mut app, "l");
+    let Effect::AllLogs { containers, .. } = &effects[0] else { panic!("{effects:?}") };
+    assert_eq!(containers, &["setup", "proxy", "web", "worker"]);
+}
+
+#[test]
+fn logs_with_the_default_annotation_open_that_container_alone() {
+    let mut app = app();
+    set_rows(&mut app, vec![otel_pod(Some("node-app"))]);
+    let effects = type_str(&mut app, "l");
+    assert_eq!(logs_target(&effects), ("web-1".into(), Some("node-app".into()), false));
+    assert!(top_logs(&app).containers.is_empty());
+}
+
+#[test]
+fn logs_of_a_single_container_pod_are_not_all_containers() {
+    let mut app = app();
+    set_rows(&mut app, vec![pod_with("web-1", vec![container("app", ContainerKind::Regular, 0, None)], None)]);
+    let effects = type_str(&mut app, "l");
+    assert_eq!(logs_target(&effects), ("web-1".into(), Some("app".into()), false));
+    assert_eq!(top_logs(&app).title(), "logs shop/web-1:app");
+}
+
+#[test]
+fn a_container_row_still_opens_one_container() {
+    let mut app = app();
+    set_rows(&mut app, vec![otel_pod(None)]);
+    app.update(key(KeyCode::Enter));
+    set_rows(&mut app, vec![row_with("node-app", "shop", |_| {})]);
+    let effects = type_str(&mut app, "l");
+    assert_eq!(logs_target(&effects), ("web-1".into(), Some("node-app".into()), false));
 }
 
 #[test]
@@ -5155,4 +5183,258 @@ fn an_unknown_namespace_list_or_a_forbidden_one_flashes_nothing() {
     app.update(AppEvent::Namespaces { context, result: Err("forbidden".into()) });
     type_str(&mut app, ":pods kube\n");
     assert!(app.flash.is_none());
+}
+
+fn otel_pod(default: Option<&str>) -> RowRef {
+    let infos = vec![
+        container("install-otel", ContainerKind::Init, 0, None),
+        container("node-app", ContainerKind::Regular, 0, None),
+    ];
+    pod_with("web-1", infos, default)
+}
+
+/// `l` on a pod with init `install-otel` and regular `node-app`.
+fn open_all_logs(app: &mut App) -> ViewId {
+    set_rows(app, vec![otel_pod(None)]);
+    let effects = type_str(app, "l");
+    let Effect::AllLogs { view, .. } = effects[0] else { panic!("{effects:?}") };
+    view
+}
+
+const OTEL: u8 = 0;
+const NODE: u8 = 1;
+
+fn from(app: &mut App, view: ViewId, source: u8, event: LogEvent) {
+    app.update(AppEvent::ContainerLog { view, source, event });
+}
+
+/// Lines stamped at `hh:mm:ss` on 2026-12-08, saying `what i`.
+fn stamped(at: &[&str], what: &str) -> Vec<String> {
+    at.iter().enumerate().map(|(i, t)| format!("2026-12-08T{t}.000000000Z {what} {i}")).collect()
+}
+
+/// What the view shows, as `source: message`.
+fn shown(l: &LogView) -> Vec<String> {
+    l.lines
+        .iter()
+        .filter(|x| l.visible(x))
+        .map(|x| {
+            let who = x.source.map_or("-".to_owned(), |s| l.containers[s as usize].clone());
+            let text = LogView::mark_text(x).map_or_else(|| LogView::message(x).to_owned(), |m| format!("— {m} —"));
+            format!("{who}: {text}")
+        })
+        .collect()
+}
+
+#[test]
+fn the_backlogs_of_all_containers_merge_by_timestamp() {
+    let mut app = app();
+    let view = open_all_logs(&mut app);
+    // The app's backlog arrives first, the init container's (an hour
+    // older) after it.
+    from(&mut app, view, NODE, LogEvent::Lines(stamped(&["10:00:01", "10:00:02"], "serving")));
+    from(&mut app, view, OTEL, LogEvent::Lines(stamped(&["09:00:00", "09:00:05"], "npm install")));
+    assert_eq!(
+        shown(top_logs(&app)),
+        ["install-otel: npm install 0", "install-otel: npm install 1", "node-app: serving 0", "node-app: serving 1"]
+    );
+    // Later lines come after.
+    from(&mut app, view, NODE, LogEvent::Lines(stamped(&["10:00:03"], "later")));
+    assert_eq!(shown(top_logs(&app)).last().unwrap(), "node-app: later 0");
+}
+
+#[test]
+fn a_container_that_ends_leaves_one_marker_and_the_others_keep_going() {
+    let mut app = app();
+    let view = open_all_logs(&mut app);
+    from(&mut app, view, OTEL, LogEvent::Lines(stamped(&["09:00:00"], "npm install")));
+    from(&mut app, view, NODE, LogEvent::Lines(stamped(&["10:00:01"], "serving")));
+    let done = || LogEvent::Ended { error: None, how: " (Completed, code 0)".into() };
+    from(&mut app, view, OTEL, done());
+    from(&mut app, view, OTEL, done());
+    from(&mut app, view, NODE, LogEvent::Lines(stamped(&["10:00:02"], "still")));
+    let l = top_logs(&app);
+    assert_eq!(
+        shown(l),
+        [
+            "install-otel: npm install 0",
+            "install-otel: — install-otel exited (Completed, code 0) —",
+            "node-app: serving 0",
+            "node-app: still 0"
+        ]
+    );
+    assert_eq!(l.ended, None, "node-app still streams");
+    assert!(l.follow);
+}
+
+#[test]
+fn the_view_ends_once_when_every_container_has_ended() {
+    let mut app = app();
+    let view = open_all_logs(&mut app);
+    from(&mut app, view, OTEL, LogEvent::Ended { error: None, how: " (Completed, code 0)".into() });
+    assert_eq!(top_logs(&app).ended, None);
+    from(&mut app, view, NODE, LogEvent::Ended { error: None, how: " (Error, code 1)".into() });
+    let l = top_logs(&app);
+    assert_eq!(l.ended, Some(None));
+    assert_eq!(
+        shown(l),
+        ["install-otel: — install-otel exited (Completed, code 0) —", "node-app: — node-app exited (Error, code 1) —"]
+    );
+}
+
+#[test]
+fn a_gone_pod_ends_the_view_once() {
+    let mut app = app();
+    let view = open_all_logs(&mut app);
+    from(&mut app, view, OTEL, LogEvent::Lines(stamped(&["09:00:00"], "npm install")));
+    let gone = || LogEvent::Ended { error: Some("pods \"web-1\" not found".into()), how: String::new() };
+    from(&mut app, view, NODE, gone());
+    from(&mut app, view, OTEL, gone());
+    let l = top_logs(&app);
+    assert_eq!(l.ended, Some(Some("pods \"web-1\" not found".into())));
+    assert_eq!(shown(l), ["install-otel: npm install 0"], "no exit markers");
+}
+
+#[test]
+fn reconnects_and_notices_belong_to_their_container() {
+    let mut app = app();
+    let view = open_all_logs(&mut app);
+    from(&mut app, view, NODE, LogEvent::Lines(stamped(&["10:00:01"], "serving")));
+    from(&mut app, view, NODE, LogEvent::Notice("container exited (Error, code 1); waiting for restart".into()));
+    from(&mut app, view, NODE, LogEvent::Resumed);
+    assert_eq!(
+        shown(top_logs(&app)),
+        [
+            "node-app: serving 0",
+            "node-app: — container exited (Error, code 1); waiting for restart —",
+            "node-app: — reconnected —"
+        ]
+    );
+}
+
+#[test]
+fn c_cycles_all_then_each_container_then_all() {
+    let mut app = app();
+    let view = open_all_logs(&mut app);
+    from(&mut app, view, OTEL, LogEvent::Lines(stamped(&["09:00:00"], "npm install")));
+    from(&mut app, view, NODE, LogEvent::Lines(stamped(&["10:00:01"], "serving")));
+    let mut seen = vec![shown(top_logs(&app))];
+    for _ in 0..3 {
+        type_str(&mut app, "c");
+        seen.push(shown(top_logs(&app)));
+    }
+    assert_eq!(
+        seen,
+        [
+            vec!["install-otel: npm install 0", "node-app: serving 0"],
+            vec!["install-otel: npm install 0"],
+            vec!["node-app: serving 0"],
+            vec!["install-otel: npm install 0", "node-app: serving 0"],
+        ]
+    );
+    assert_eq!(top_logs(&app).lines.len(), 2, "the buffer is kept");
+    let mut titles = vec![top_logs(&app).title()];
+    for _ in 0..3 {
+        type_str(&mut app, "c");
+        titles.push(top_logs(&app).title());
+    }
+    assert_eq!(
+        titles,
+        [
+            "logs shop/web-1 · all containers",
+            "logs shop/web-1 · install-otel (1 of 2)",
+            "logs shop/web-1 · node-app (2 of 2)",
+            "logs shop/web-1 · all containers",
+        ]
+    );
+    // An exit marker is its container's: hidden with the others' lines.
+    from(&mut app, view, OTEL, LogEvent::Ended { error: None, how: " (Completed, code 0)".into() });
+    type_str(&mut app, "cc");
+    assert_eq!(shown(top_logs(&app)), ["node-app: serving 0"]);
+    type_str(&mut app, "cc");
+    assert_eq!(
+        shown(top_logs(&app)),
+        ["install-otel: npm install 0", "install-otel: — install-otel exited (Completed, code 0) —"]
+    );
+}
+
+#[test]
+fn c_does_nothing_in_a_single_container_view() {
+    let mut app = app();
+    let view = open_test_logs(&mut app, false);
+    app.update(AppEvent::LogLines { view, lines: vec!["a".into()] });
+    assert!(type_str(&mut app, "c").is_empty());
+    assert_eq!(top_logs(&app).only, None);
+}
+
+#[test]
+fn lines_of_a_hidden_container_neither_move_a_paused_view_nor_count_as_new() {
+    let mut app = app();
+    let view = open_all_logs(&mut app);
+    let at: Vec<String> = (0..60).map(|i| format!("10:{:02}:{:02}", i / 60, i % 60)).collect();
+    let at: Vec<&str> = at.iter().map(String::as_str).collect();
+    from(&mut app, view, NODE, LogEvent::Lines(stamped(&at, "serving")));
+    type_str(&mut app, "cc");
+    assert_eq!(top_logs(&app).only, Some(NODE));
+    type_str(&mut app, "k");
+    let first = |l: &LogView| l.lines.iter().filter(|x| l.visible(x)).nth(l.top).map(|x| x.to_string());
+    let before = (first(top_logs(&app)), top_logs(&app).top);
+    // The init container's backlog lands above, by its timestamps.
+    from(&mut app, view, OTEL, LogEvent::Lines(stamped(&["09:00:00", "09:00:01"], "npm install")));
+    from(&mut app, view, OTEL, LogEvent::Lines(stamped(&["10:05:00"], "late")));
+    let l = top_logs(&app);
+    assert_eq!((first(l), l.top), before);
+    assert_eq!(l.new_lines(), 0);
+    from(&mut app, view, NODE, LogEvent::Lines(stamped(&["10:05:01"], "new")));
+    assert_eq!(top_logs(&app).new_lines(), 1);
+}
+
+#[test]
+fn lines_of_a_shown_container_merged_above_keep_a_paused_view_still() {
+    let mut app = app();
+    let view = open_all_logs(&mut app);
+    let at: Vec<String> = (0..60).map(|i| format!("10:00:{i:02}")).collect();
+    let at: Vec<&str> = at.iter().map(String::as_str).collect();
+    from(&mut app, view, NODE, LogEvent::Lines(stamped(&at, "serving")));
+    type_str(&mut app, "k");
+    let first = |l: &LogView| l.lines.iter().filter(|x| l.visible(x)).nth(l.top).map(|x| x.to_string());
+    let before = first(top_logs(&app));
+    from(&mut app, view, OTEL, LogEvent::Lines(stamped(&["09:00:00", "09:00:01"], "npm install")));
+    assert_eq!(first(top_logs(&app)), before);
+}
+
+#[test]
+fn the_filter_matches_the_container_name() {
+    let mut app = app();
+    let view = open_all_logs(&mut app);
+    from(&mut app, view, OTEL, LogEvent::Lines(stamped(&["09:00:00"], "npm install")));
+    from(&mut app, view, NODE, LogEvent::Lines(stamped(&["10:00:01", "10:00:02"], "serving")));
+    type_str(&mut app, "/node-app\n");
+    assert_eq!(shown(top_logs(&app)), ["node-app: serving 0", "node-app: serving 1"]);
+    app.update(key(KeyCode::Esc));
+    type_str(&mut app, "/!node-app\n");
+    assert_eq!(shown(top_logs(&app)), ["install-otel: npm install 0"], "inverted, the name counts too");
+}
+
+#[test]
+fn a_time_window_reopens_every_container() {
+    let mut app = app();
+    let view = open_all_logs(&mut app);
+    from(&mut app, view, NODE, LogEvent::Lines(stamped(&["10:00:01"], "serving")));
+    from(&mut app, view, OTEL, LogEvent::Ended { error: None, how: String::new() });
+    type_str(&mut app, "c");
+    let effects = type_str(&mut app, "2");
+    let Some(Effect::AllLogs { view: new, containers, opts, .. }) =
+        effects.iter().find(|e| matches!(e, Effect::AllLogs { .. }))
+    else {
+        panic!("{effects:?}")
+    };
+    assert!(effects.iter().any(|e| matches!(e, Effect::Unwatch(old) if *old == view)));
+    assert_eq!(containers, &["install-otel", "node-app"]);
+    assert_eq!(opts.since_seconds, Some(300));
+    let l = top_logs(&app);
+    assert_eq!((l.id, l.only), (*new, Some(OTEL)), "the c choice stays");
+    // A fresh start: the earlier end doesn't count against the new streams.
+    from(&mut app, *new, NODE, LogEvent::Ended { error: None, how: String::new() });
+    assert_eq!(top_logs(&app).ended, None);
 }

@@ -83,6 +83,17 @@ seed() {
   "${k[@]}" -n shop create deployment api --image=busybox:1.36 --replicas=2 --dry-run=client -o yaml -- sh -c 'i=0; while true; do echo "api tick $i"; i=$((i+1)); sleep 2; done' | "${k[@]}" apply -f - >/dev/null
   # Structured logs: one JSON object per line, with levels.
   "${k[@]}" -n shop create deployment jsonlog --image=busybox:1.36 --dry-run=client -o yaml -- sh -c 'i=0; while true; do l=info; [ $((i % 5)) -eq 4 ] && l=warn; [ $((i % 11)) -eq 10 ] && l=error; echo "{\"ts\":\"$(date -u +%Y-%m-%dT%H:%M:%SZ)\",\"level\":\"$l\",\"msg\":\"order processed\",\"order\":$i,\"user\":{\"id\":\"u$((i % 7))\"}}"; i=$((i+1)); sleep 2; done' | "${k[@]}" apply -f - >/dev/null
+  # An init container that logs and exits, then an app that keeps logging.
+  "${k[@]}" apply -f - >/dev/null <<'YAML'
+apiVersion: v1
+kind: Pod
+metadata: {name: initlog, namespace: shop, labels: {app: initlog}}
+spec:
+  initContainers:
+  - {name: install, image: busybox:1.36, command: [sh, -c, "for p in alpha beta gamma; do echo installing $p; sleep 1; done; echo installed 3 packages"]}
+  containers:
+  - {name: app, image: busybox:1.36, command: [sh, -c, "echo app listening on 80; i=0; while true; do echo request $i; i=$((i+1)); sleep 3; done"]}
+YAML
   # Something failing, something finished, something with two containers.
   "${k[@]}" -n shop create deployment crashy --image=busybox:1.36 --dry-run=client -o yaml -- sh -c 'echo starting; sleep 3; echo boom >&2; exit 1' | "${k[@]}" apply -f - >/dev/null
   "${k[@]}" -n shop delete job once --ignore-not-found >/dev/null

@@ -928,6 +928,9 @@ fn key_grid(app: &App) -> KeyGrid {
                 col(HIGH, [h("/", "filter"), hint("!", "warn+", MEDIUM)]),
                 col(LOW, [hint("0–5", "window", LOW), hint("G", "newest", LOW)]),
             ]);
+            if l.is_all() {
+                mv.push(col(HIGH, [h("c", "container")]));
+            }
             look.extend([
                 col(ALWAYS, [h("f", "follow"), h("t", "timestamps")]),
                 col(HIGH, [h("w", "wrap"), hint("F", "fullscreen", LOWEST)]),

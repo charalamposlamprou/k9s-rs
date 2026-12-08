@@ -4314,3 +4314,134 @@ fn on_a_narrow_terminal_ip_and_node_give_way_before_cpu_and_mem() {
     assert!(screen.contains("CPU") && screen.contains("MEM") && screen.contains("250m"), "{screen}");
     assert!(!screen.contains("NODE") && !screen.contains("10.0.0.0"), "optional columns go first:\n{screen}");
 }
+
+/// A pods table with `web-1` (init `install-otel`, regular `node-app`),
+/// `l` on it, and each container's lines.
+fn all_container_logs(otel: &[&str], node: &[&str]) -> App {
+    use crate::app::LogEvent;
+    use crate::model::container_choice::{ContainerInfo, ContainerKind};
+    let mut app = app("shop", false);
+    pods(&mut app, &[("shop", "web-1", 45)]);
+    let info = |name: &str, kind| ContainerInfo { name: name.into(), kind, restarts: 0, last: None };
+    let infos = vec![info("install-otel", ContainerKind::Init), info("node-app", ContainerKind::Regular)];
+    if let Some(View::Table(t)) = app.views.last_mut() {
+        let mut row = Row::clone(&t.model.rows()[0]);
+        row.containers = infos.iter().map(|c| c.name.clone()).collect();
+        row.container_info = infos.into();
+        let id = t.id;
+        app.update(AppEvent::Rows { view: id, rows: vec![Arc::new(row)], relist: true, at: std::time::Instant::now() });
+    }
+    let effects = press(&mut app, KeyCode::Char('l'));
+    let crate::app::Effect::AllLogs { view, .. } = effects[0] else { panic!("{effects:?}") };
+    let stamp = |at: &str, l: &&str| format!("2026-12-08T{at}.000000000Z {l}");
+    let node: Vec<String> = node.iter().enumerate().map(|(i, l)| stamp(&format!("10:00:{i:02}"), l)).collect();
+    let otel: Vec<String> = otel.iter().enumerate().map(|(i, l)| stamp(&format!("09:00:{i:02}"), l)).collect();
+    app.update(AppEvent::ContainerLog { view, source: 1, event: LogEvent::Lines(node) });
+    app.update(AppEvent::ContainerLog { view, source: 0, event: LogEvent::Lines(otel) });
+    let how = " (Completed, code 0)".to_owned();
+    app.update(AppEvent::ContainerLog { view, source: 0, event: LogEvent::Ended { error: None, how } });
+    app
+}
+
+#[test]
+fn all_container_logs_prefix_each_line_with_its_container_padded() {
+    let mut app = all_container_logs(
+        &["npm install @opentelemetry/auto", "added 212 packages in 9s"],
+        &["listening on :8080", "GET /healthz 200", "GET /api/orders 200"],
+    );
+    let screen = render_at(&mut app, 120, 30);
+    for want in [
+        "install-otel  npm install @opentelemetry/auto",
+        "install-otel  added 212 packages in 9s",
+        "— install-otel exited (Completed, code 0) —",
+        "node-app      listening on :8080",
+        "node-app      GET /api/orders 200",
+        "logs shop/web-1 · all containers",
+    ] {
+        assert!(screen.contains(want), "{want}\n{screen}");
+    }
+    assert!(!screen.contains("2026-12-08T"), "timestamps hidden by default: {screen}");
+    let (otel, node) = (screen.find("added 212").unwrap(), screen.find("listening").unwrap());
+    assert!(otel < node, "the init container's older lines first");
+    insta::assert_snapshot!(screen);
+    keys(&mut app, "t");
+    let screen = render_at(&mut app, 120, 30);
+    assert!(screen.contains("node-app      2026-12-08T10:00:00.000000000Z listening on :8080"), "{screen}");
+}
+
+#[test]
+fn each_container_prefix_has_its_own_colour_on_dark_and_light() {
+    for palette in [theme::Palette::dark(), theme::Palette::light(), theme::Palette::high_contrast()] {
+        let mut app = all_container_logs(&["npm install"], &["listening"]);
+        let buf = buffer_at(&mut app, palette, 120, 30);
+        let (x, y) = find(&buf, "install-otel  npm");
+        let otel = buf[(x, y)].fg;
+        let (x, y) = find(&buf, "node-app      listening");
+        let node = buf[(x, y)].fg;
+        assert_ne!(otel, node, "{palette:?}");
+        assert_eq!(otel, palette.containers[0]);
+        assert_eq!(node, palette.containers[1]);
+        // The message itself keeps the terminal's colour.
+        let (x, y) = find(&buf, "listening");
+        assert_eq!(buf[(x, y)].fg, Color::Reset);
+    }
+}
+
+#[test]
+fn a_single_container_log_has_no_prefix() {
+    let mut app = app("shop", false);
+    let view = open_logs_with(&mut app, 1);
+    app.update(AppEvent::LogLines { view, lines: vec!["2026-01-01T00:00:01.000000000Z hello".into()] });
+    let screen = render(&mut app);
+    assert!(screen.contains("\"│line 0 ") && screen.contains("\"│hello "), "at the left edge: {screen}");
+}
+
+#[test]
+fn json_lines_are_pretty_printed_after_the_prefix() {
+    let mut app = all_container_logs(&[], &[r#"{"level":"error","msg":"boom","user":"a","n":3}"#]);
+    keys(&mut app, "J");
+    let screen = render_at(&mut app, 120, 30);
+    assert!(screen.contains("node-app      ERROR boom user=a n=3"), "{screen}");
+}
+
+#[test]
+fn c_shows_one_container_and_says_which() {
+    let mut app = all_container_logs(&["npm install"], &["listening"]);
+    keys(&mut app, "cc");
+    let screen = render_at(&mut app, 120, 30);
+    assert!(screen.contains("node-app      listening") && !screen.contains("npm install"), "{screen}");
+    let title = screen.lines().find(|l| l.contains("╭ logs shop/web-1")).unwrap();
+    assert!(title.contains("logs shop/web-1 · node-app (2 of 2) follow"), "{title}");
+    assert!(!screen.contains("install-otel exited"), "c hides the other container's exit: {screen}");
+    keys(&mut app, "c");
+    let screen = render_at(&mut app, 120, 30);
+    assert!(screen.contains("logs shop/web-1 · all containers follow"), "{screen}");
+    assert!(screen.contains("│— install-otel exited (Completed, code 0) —"), "no prefix: {screen}");
+    let g = grid(&screen);
+    assert!(g.contains("<c> container"), "{g}");
+}
+
+#[test]
+fn a_paused_view_does_not_move_for_a_hidden_container() {
+    let mut app = all_container_logs(&[], &[]);
+    let Some(View::Logs(l)) = app.views.last() else { panic!() };
+    let view = l.id;
+    let node: Vec<String> = (0..40).map(|i| format!("2026-12-08T10:00:{i:02}.000000000Z node {i}")).collect();
+    app.update(AppEvent::ContainerLog { view, source: 1, event: crate::app::LogEvent::Lines(node) });
+    keys(&mut app, "cc");
+    render_at(&mut app, 120, 20);
+    keys(&mut app, "k");
+    let before = render_at(&mut app, 120, 20);
+    let otel: Vec<String> = (0..5).map(|i| format!("2026-12-08T10:01:{i:02}.000000000Z otel {i}")).collect();
+    app.update(AppEvent::ContainerLog { view, source: 0, event: crate::app::LogEvent::Lines(otel) });
+    let after = render_at(&mut app, 120, 20);
+    assert_eq!(before, after, "neither the lines nor the new-line count change");
+}
+
+#[test]
+fn help_lists_c_in_logs() {
+    let mut app = all_container_logs(&["npm install"], &["listening"]);
+    keys(&mut app, "?");
+    let screen = render_at(&mut app, 120, 70);
+    assert!(screen.contains("all containers, or one"), "{screen}");
+}

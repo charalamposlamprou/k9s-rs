@@ -86,6 +86,8 @@ pub enum Action {
     Severity,
     /// Logs: 0 is the tail, 1-5 a time window.
     Since(u8),
+    /// Logs: `c`, all containers or the next one alone.
+    Container,
     // Explain
     Events,
     Refresh,
@@ -235,6 +237,7 @@ pub fn logs(key: KeyEvent) -> Option<Action> {
         KeyCode::Char('w') => Action::Wrap,
         KeyCode::Char('F') => Action::Fullscreen,
         KeyCode::Char('!') => Action::Severity,
+        KeyCode::Char('c') => Action::Container,
         KeyCode::Char(c @ '0'..='5') => Action::Since(c as u8 - b'0'),
         _ => return None,
     };
@@ -422,6 +425,8 @@ mod tests {
         assert_eq!(logs(c('6')), None, "only 0-5 are windows");
         assert_eq!(logs(c('!')), Some(Action::Severity));
         assert_eq!(logs(shift('!')), Some(Action::Severity), "shift is how ! is typed");
+        assert_eq!(logs(c('c')), Some(Action::Container));
+        assert_eq!(logs(ctrl('c')), Some(Action::Quit));
         assert_eq!(table(c('2')), Some(Action::Namespace(2)), "digits in tables stay namespaces");
         assert_eq!(text(c('2')), None);
         assert_eq!(text(c('!')), None);

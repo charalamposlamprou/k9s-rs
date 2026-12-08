@@ -23,7 +23,7 @@ use crate::explain_gather::ExplainKinds;
 use crate::feed::{PodCounts, WatchHealth};
 use crate::model::age;
 use crate::model::columns::{ColKind, ColumnSet};
-use crate::model::container_choice::{self, ContainerKind};
+use crate::model::container_choice;
 use crate::model::drain::{DrainPlan, count};
 use crate::model::explain::Finding;
 use crate::model::filter::Filter;
@@ -40,7 +40,9 @@ use command::{Command, NsArg};
 use keymap::Action;
 use overlay::{Confirm, ForwardChoice, ForwardStart, HelpState, Input, InputFor, Overlay, Pending, PickFor, Picker};
 use prompt::{Args, Prompt, PromptKind};
-pub use views::{ExplainView, LogView, ObjectRef, TableMode, TableView, TextKind, TextView, View, combined_selector};
+pub use views::{
+    ExplainView, LogLine, LogView, ObjectRef, TableMode, TableView, TextKind, TextView, View, combined_selector,
+};
 
 pub type ViewId = u64;
 
@@ -103,6 +105,23 @@ impl std::fmt::Debug for Connected {
         let context = self.result.as_ref().map(|(c, _)| &c.info().context);
         f.debug_struct("Connected").field("generation", &self.generation).field("context", &context).finish()
     }
+}
+
+/// One container's log stream, as an all-containers view hears it: what
+/// [`AppEvent::LogLines`] and its kin say of a one-container view.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LogEvent {
+    Lines(Vec<String>),
+    /// The stream dropped and was reopened.
+    Resumed,
+    /// Such as that the container is down.
+    Notice(String),
+    /// The stream is over: `error` if the pod is gone; else the container
+    /// has exited, `how` being e.g. " (Completed, code 0)", or empty.
+    Ended {
+        error: Option<String>,
+        how: String,
+    },
 }
 
 /// Everything the UI loop reacts to.
@@ -196,6 +215,13 @@ pub enum AppEvent {
     /// The log stream dropped and was reopened.
     LogResumed {
         view: ViewId,
+    },
+    /// What the stream of one container of an all-containers log view
+    /// says: container `source`, by index into the view's containers.
+    ContainerLog {
+        view: ViewId,
+        source: u8,
+        event: LogEvent,
     },
     /// Connected to a context: its settings from the config, and the
     /// namespaces remembered for it.
@@ -338,6 +364,14 @@ pub enum Effect {
     Logs {
         view: ViewId,
         target: LogTarget,
+        opts: LogOpts,
+    },
+    /// A stream per container of `target`'s pod, `containers` in order,
+    /// each tagged with its index ([`AppEvent::ContainerLog`]).
+    AllLogs {
+        view: ViewId,
+        target: LogTarget,
+        containers: Vec<String>,
         opts: LogOpts,
     },
     /// Gathers what `target` needs to be explained and reports the findings.
@@ -1146,6 +1180,17 @@ impl App {
             AppEvent::LogResumed { view } => {
                 if let Some(View::Logs(l)) = self.views.iter_mut().find(|v| v.id() == view) {
                     l.push(vec![LogView::MARK.to_owned()]);
+                    self.dirty = true;
+                }
+            }
+            AppEvent::ContainerLog { view, source, event } => {
+                if let Some(View::Logs(l)) = self.views.iter_mut().find(|v| v.id() == view) {
+                    match event {
+                        LogEvent::Lines(lines) => l.push_from(source, lines),
+                        LogEvent::Resumed => l.mark_from(Some(source), LogView::MARK),
+                        LogEvent::Notice(text) => l.mark_from(Some(source), &LogView::notice(&text)),
+                        LogEvent::Ended { error, how } => l.container_ended(source, error, &how),
+                    }
                     self.dirty = true;
                 }
             }
@@ -2059,6 +2104,8 @@ impl App {
             Action::Json => l.json = !l.json,
             // A paused view stays paused: `+N new` recounts with it.
             Action::Severity => l.toggle_severe(),
+            // A paused view keeps its top line, as with `!`.
+            Action::Container => l.cycle_container(),
             Action::Since(n) => {
                 if l.previous {
                     self.flash_warn("time windows don't apply to previous logs".to_owned());
@@ -2070,11 +2117,17 @@ impl App {
                     return Vec::new();
                 }
                 let old = l.id;
-                let target = l.target.clone();
+                let (target, containers) = (l.target.clone(), l.containers.clone());
                 let id = self.next_id();
                 let Some(View::Logs(l)) = self.views.last_mut() else { return Vec::new() };
                 l.reopen(id, window);
-                return vec![Effect::Unwatch(old), Effect::Logs { view: id, target, opts: log_opts(false, window) }];
+                let opts = log_opts(false, window);
+                let open = if containers.is_empty() {
+                    Effect::Logs { view: id, target, opts }
+                } else {
+                    Effect::AllLogs { view: id, target, containers, opts }
+                };
+                return vec![Effect::Unwatch(old), open];
             }
             Action::Filter => {
                 let current = l.filter.as_ref().map(|f| f.raw.clone()).unwrap_or_default();
@@ -3042,24 +3095,23 @@ impl App {
         }
     }
 
-    /// `l` on a pod: its default container, its one regular container, or
-    /// a pick (default, regular, sidecars, init).
+    /// `l` on a pod: its default container, its only one, or all of them
+    /// (init, sidecar and regular, in spec order) in one view.
     fn logs_of_pod(&mut self, row: &Row) -> Vec<Effect> {
         let infos = &row.container_info;
         let default = row.default_container.as_deref().filter(|d| infos.iter().any(|c| c.name == *d));
-        let regular: Vec<_> = infos.iter().filter(|c| c.kind == ContainerKind::Regular).collect();
-        let direct = match (default, regular.as_slice()) {
-            (Some(d), _) => Some(d.to_owned()),
-            (None, [only]) => Some(only.name.clone()),
-            _ => None,
-        };
-        if let Some(container) = direct {
-            let target =
-                LogTarget { namespace: row.namespace.clone(), pod: row.name.clone(), container: Some(container) };
-            return self.open_logs(target, false);
+        let target = LogTarget { namespace: row.namespace.clone(), pod: row.name.clone(), container: None };
+        match (default, &infos[..]) {
+            (Some(d), _) => self.open_logs(LogTarget { container: Some(d.to_owned()), ..target }, false),
+            (None, [only]) => self.open_logs(LogTarget { container: Some(only.name.clone()), ..target }, false),
+            // Never none: `logs_for_selection` picks by name without them.
+            (None, _) => {
+                let id = self.next_id();
+                let containers: Vec<String> = infos.iter().map(|c| c.name.clone()).collect();
+                self.views.push(View::Logs(LogView::all(id, target.clone(), containers.clone())));
+                vec![Effect::AllLogs { view: id, target, containers, opts: log_opts(false, None) }]
+            }
         }
-        let names: Vec<String> = container_choice::logs_order(infos, default).iter().map(|c| c.name.clone()).collect();
-        self.pick_container(row, names.clone(), names, false)
     }
 
     /// `p` on a pod: the container that restarted, or a pick of those that

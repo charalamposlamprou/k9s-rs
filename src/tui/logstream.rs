@@ -7,7 +7,7 @@ use std::time::Duration;
 use futures::StreamExt;
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::app::{AppEvent, LogView, ViewId};
+use crate::app::{AppEvent, LogEvent, LogView, ViewId};
 use crate::cluster::{Cluster, LogOpts, LogTarget};
 use crate::model::pod_status::{LastTermination, container_status};
 use crate::model::registry::Registry;
@@ -15,6 +15,10 @@ use crate::model::registry::Registry;
 const LOG_BATCH: Duration = Duration::from_millis(50);
 const BACKOFF_START: Duration = Duration::from_secs(1);
 const BACKOFF_MAX: Duration = Duration::from_secs(10);
+/// Attempts a second apart for a container that has never logged: about
+/// 30 s, enough for a normal init phase. Past them (a forbidden or failing
+/// API, an init container crash-looping ahead of it) the backoff grows.
+const QUICK_TRIES: u32 = 30;
 /// A pod lookup that hangs mustn't stall the resume loop.
 const POD_STATE_TIMEOUT: Duration = Duration::from_secs(10);
 /// The end of previous logs waits on how the container ended, but not for
@@ -48,7 +52,11 @@ fn is_not_found(error: &str) -> bool {
 
 enum PodState {
     Gone(String),
-    Finished,
+    /// Done logging; `how` the container exited, e.g. " (Completed, code
+    /// 0)", or empty when the pod doesn't say.
+    Finished {
+        how: String,
+    },
     /// The container exited and its pod will restart it: the reason (empty
     /// when the pod doesn't say) and exit code of its last run.
     Down {
@@ -58,15 +66,49 @@ enum PodState {
     Running,
 }
 
-/// What a log view says while its container is down.
-fn notice_text(reason: &str, code: Option<i32>) -> String {
-    let how = match (reason, code) {
+/// " (Error, code 1)": how a container exited, for after "exited".
+fn how(reason: &str, code: Option<i32>) -> String {
+    match (reason, code) {
         ("", None) => String::new(),
         ("", Some(c)) => format!(" (code {c})"),
         (r, None) => format!(" ({r})"),
         (r, Some(c)) => format!(" ({r}, code {c})"),
-    };
-    format!("container exited{how}; waiting for restart")
+    }
+}
+
+/// What a log view says while its container is down.
+fn notice_text(reason: &str, code: Option<i32>) -> String {
+    format!("container exited{}; waiting for restart", how(reason, code))
+}
+
+/// The reason and exit code of a terminated container (its last run, if
+/// it is waiting to start again).
+fn ended(status: &serde_json::Value) -> Option<(String, Option<i32>)> {
+    let ended = status
+        .pointer("/lastState/terminated")
+        .filter(|_| status.pointer("/state/waiting").is_some())
+        .or_else(|| status.pointer("/state/terminated"))?;
+    Some((
+        ended.get("reason").and_then(|r| r.as_str()).unwrap_or_default().to_owned(),
+        ended.get("exitCode").and_then(|c| c.as_i64()).and_then(|c| i32::try_from(c).ok()),
+    ))
+}
+
+/// How a finished container exited, as [`how`] says it.
+fn finished(status: Option<&serde_json::Value>) -> PodState {
+    let how = status.and_then(ended).map(|(r, c)| how(&r, c)).unwrap_or_default();
+    PodState::Finished { how }
+}
+
+/// An init container (not a native sidecar) of the pod, by name.
+fn is_init(pod: &serde_json::Value, container: Option<&str>) -> bool {
+    let Some(name) = container else { return false };
+    pod.pointer("/spec/initContainers").and_then(|c| c.as_array()).is_some_and(|list| {
+        list.iter().any(|c| {
+            c.get("name").and_then(|n| n.as_str()) == Some(name)
+                && c.get("restartPolicy").and_then(|p| p.as_str()) != Some("Always")
+        })
+    })
 }
 
 /// Whether the pod is still there and may log more. When it can't be
@@ -98,34 +140,70 @@ async fn last_termination(cluster: &dyn Cluster, target: &LogTarget) -> Option<L
 
 /// A finished pod, or a finished container of a pod that won't restart it
 /// (a Job's container beside a sidecar that keeps the pod running).
+/// An init container that completed is finished too: it never runs again.
 fn classify(pod: &serde_json::Value, container: Option<&str>) -> PodState {
-    if matches!(pod.pointer("/status/phase").and_then(|p| p.as_str()), Some("Succeeded" | "Failed")) {
-        return PodState::Finished;
-    }
     let status = container_status(pod, container);
+    if matches!(pod.pointer("/status/phase").and_then(|p| p.as_str()), Some("Succeeded" | "Failed")) {
+        return finished(status);
+    }
+    let completed = status.and_then(|s| s.pointer("/state/terminated/exitCode")).and_then(|c| c.as_i64()) == Some(0);
+    if completed && is_init(pod, container) {
+        return finished(status);
+    }
     if pod.pointer("/spec/restartPolicy").and_then(|p| p.as_str()).is_none_or(|p| p == "Always") {
         return down(status).unwrap_or(PodState::Running);
     }
-    if status.is_some_and(|s| s.pointer("/state/terminated").is_some()) {
-        PodState::Finished
-    } else {
-        PodState::Running
-    }
+    if status.is_some_and(|s| s.pointer("/state/terminated").is_some()) { finished(status) } else { PodState::Running }
 }
 
 /// A container that has run and exited, and waits to be started again: it is
 /// terminated, or waiting (CrashLoopBackOff) with a last run on record. One
 /// that is waiting for its first start isn't down.
 fn down(status: Option<&serde_json::Value>) -> Option<PodState> {
-    let status = status?;
-    let ended = status
-        .pointer("/lastState/terminated")
-        .filter(|_| status.pointer("/state/waiting").is_some())
-        .or_else(|| status.pointer("/state/terminated"))?;
-    Some(PodState::Down {
-        reason: ended.get("reason").and_then(|r| r.as_str()).unwrap_or_default().to_owned(),
-        code: ended.get("exitCode").and_then(|c| c.as_i64()).and_then(|c| i32::try_from(c).ok()),
-    })
+    let (reason, code) = ended(status?)?;
+    Some(PodState::Down { reason, code })
+}
+
+/// Where a stream's events go: a one-container view's own events, or, for
+/// one container of an all-containers view, tagged with its index.
+struct Sink {
+    view: ViewId,
+    source: Option<u8>,
+    tx: UnboundedSender<AppEvent>,
+}
+
+impl Sink {
+    /// False once the app is gone.
+    fn send(&self, event: LogEvent) -> bool {
+        let view = self.view;
+        let event = match (self.source, event) {
+            (Some(source), event) => AppEvent::ContainerLog { view, source, event },
+            (None, LogEvent::Lines(lines)) => AppEvent::LogLines { view, lines },
+            (None, LogEvent::Resumed) => AppEvent::LogResumed { view },
+            (None, LogEvent::Notice(text)) => AppEvent::LogNotice { view, text },
+            (None, LogEvent::Ended { error, .. }) => AppEvent::LogEnded { view, error },
+        };
+        self.tx.send(event).is_ok()
+    }
+}
+
+/// Every container of `target`'s pod at once, `containers` in order, each
+/// stream's events tagged with its container's index. One task: dropping
+/// it stops them all.
+pub async fn stream_all_logs(
+    view: ViewId,
+    cluster: Arc<dyn Cluster>,
+    target: LogTarget,
+    containers: Vec<String>,
+    opts: LogOpts,
+    tx: UnboundedSender<AppEvent>,
+) {
+    let streams = containers.into_iter().zip(0..=u8::MAX).map(|(container, source)| {
+        let target = LogTarget { container: Some(container), ..target.clone() };
+        let sink = Sink { view, source: Some(source), tx: tx.clone() };
+        stream(sink, cluster.clone(), target, opts.clone())
+    });
+    futures::future::join_all(streams).await;
 }
 
 /// Forwards log lines in batches, so a chatty pod costs a redraw per batch,
@@ -138,6 +216,11 @@ pub async fn stream_logs(
     opts: LogOpts,
     tx: UnboundedSender<AppEvent>,
 ) {
+    stream(Sink { view, source: None, tx }, cluster, target, opts).await;
+}
+
+async fn stream(sink: Sink, cluster: Arc<dyn Cluster>, target: LogTarget, opts: LogOpts) {
+    let view = sink.view;
     let resumable = opts.follow && !opts.previous;
     let mut last: Option<String> = None;
     let mut backoff = BACKOFF_START;
@@ -146,6 +229,11 @@ pub async fn stream_logs(
     let mut at_last: Vec<String> = Vec::new();
     // Whether the view was told the container is down, in this down period.
     let mut told_down = false;
+    // Whether any line came yet: until then a container that hasn't
+    // started (PodInitializing) is asked again every second (the first
+    // `QUICK_TRIES` times), and there is no gap to mark.
+    let mut ever_delivered = false;
+    let mut tries: u32 = 0;
     loop {
         let mut session_opts = opts.clone();
         if let Some(ts) = last.as_deref().and_then(line_timestamp) {
@@ -158,7 +246,7 @@ pub async fn stream_logs(
         let mut lines = cluster.logs(&target, session_opts);
         let reopened = !first;
         first = false;
-        let mut marked = !reopened;
+        let mut marked = !reopened || !ever_delivered;
         let mut replaying = reopened;
         let mut delivered = false;
         let mut batch: Vec<String> = Vec::new();
@@ -179,7 +267,7 @@ pub async fn stream_logs(
                         }
                         if !marked {
                             marked = true;
-                            if tx.send(AppEvent::LogResumed { view }).is_err() {
+                            if !sink.send(LogEvent::Resumed) {
                                 return;
                             }
                         }
@@ -200,13 +288,13 @@ pub async fn stream_logs(
                 },
                 _ = tokio::time::sleep_until(flush_at), if deadline.is_some() => {
                     deadline = None;
-                    if tx.send(AppEvent::LogLines { view, lines: std::mem::take(&mut batch) }).is_err() {
+                    if !sink.send(LogEvent::Lines(std::mem::take(&mut batch))) {
                         return;
                     }
                 }
             }
         };
-        if !batch.is_empty() && tx.send(AppEvent::LogLines { view, lines: batch }).is_err() {
+        if !batch.is_empty() && !sink.send(LogEvent::Lines(batch)) {
             return;
         }
         if !resumable || error.as_deref().is_some_and(is_not_found) {
@@ -215,27 +303,27 @@ pub async fn stream_logs(
             if opts.previous
                 && error.is_none()
                 && let Some(info) = last_termination(&*cluster, &target).await
-                && tx.send(AppEvent::LastTermination { view, info }).is_err()
+                && sink.tx.send(AppEvent::LastTermination { view, info }).is_err()
             {
                 return;
             }
-            let _ = tx.send(AppEvent::LogEnded { view, error });
+            sink.send(LogEvent::Ended { error, how: String::new() });
             return;
         }
         if error.is_none() {
             // A clean end may be the pod finishing, not the stream dropping.
             match pod_state(&*cluster, &target).await {
                 PodState::Gone(e) => {
-                    let _ = tx.send(AppEvent::LogEnded { view, error: Some(e) });
+                    sink.send(LogEvent::Ended { error: Some(e), how: String::new() });
                     return;
                 }
-                PodState::Finished => {
-                    let _ = tx.send(AppEvent::LogEnded { view, error: None });
+                PodState::Finished { how } => {
+                    sink.send(LogEvent::Ended { error: None, how });
                     return;
                 }
                 PodState::Down { reason, code } => {
                     if !std::mem::replace(&mut told_down, true)
-                        && tx.send(AppEvent::LogNotice { view, text: notice_text(&reason, code) }).is_err()
+                        && !sink.send(LogEvent::Notice(notice_text(&reason, code)))
                     {
                         return;
                     }
@@ -251,9 +339,12 @@ pub async fn stream_logs(
         }
         if delivered {
             backoff = BACKOFF_START;
+            ever_delivered = true;
         }
         tokio::time::sleep(backoff).await;
-        backoff = (backoff * 2).min(BACKOFF_MAX);
+        tries = tries.saturating_add(1);
+        let quick = !ever_delivered && tries < QUICK_TRIES;
+        backoff = (backoff * 2).min(if quick { BACKOFF_START } else { BACKOFF_MAX });
     }
 }
 
@@ -403,7 +494,7 @@ mod tests {
             {"name": "app", "state": {"terminated": {"exitCode": 0}}},
             {"name": "sidecar", "state": {"running": {}}},
         ]);
-        let finished = |p: &serde_json::Value, c| matches!(classify(p, c), PodState::Finished);
+        let finished = |p: &serde_json::Value, c| matches!(classify(p, c), PodState::Finished { .. });
         assert!(finished(&pod_json("Never", done.clone()), Some("app")));
         assert!(finished(&pod_json("OnFailure", done.clone()), Some("app")));
         assert!(!finished(&pod_json("Always", done.clone()), Some("app")));
@@ -476,14 +567,43 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn stream_logs_backs_off_between_attempts() {
-        let c = cluster(vec![vec![], vec![], vec![], vec![Ok(L1.into())]]);
+        let c = cluster(vec![vec![Ok(L1.into())], vec![], vec![], vec![Ok(L2.into())]]);
         let (tx, mut rx) = mpsc::unbounded_channel();
         let start = tokio::time::Instant::now();
         let handle = tokio::spawn(stream_logs(1, c, target(), follow(), tx));
-        collect(&mut rx, 1).await;
+        assert_eq!(collect(&mut rx, 3).await, ["one", "RESUMED", "two"]);
         handle.abort();
         // 1 s, then 2 s, then 4 s before the fourth attempt.
         assert_eq!(start.elapsed().as_secs(), 7);
+    }
+
+    const WAITING: &str = "container \"app\" in pod \"web\" is waiting to start: PodInitializing";
+
+    #[tokio::test(start_paused = true)]
+    async fn a_container_that_never_logs_is_retried_quickly_30_times_then_backs_off() {
+        let c = cluster(vec![]);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let handle = tokio::spawn(stream_logs(1, c.clone(), target(), follow(), tx));
+        let start = tokio::time::Instant::now();
+        let mut seen = Vec::new();
+        for at in [29.5, 31.5, 35.5, 43.5, 44.5] {
+            tokio::time::sleep_until(start + Duration::from_secs_f64(at)).await;
+            seen.push(c.log_calls.lock().unwrap().len());
+        }
+        handle.abort();
+        // Attempts 1-31 a second apart (t = 0…30), then 2 s, 4 s, 8 s.
+        assert_eq!(seen, [30, 31, 32, 33, 34]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_container_not_started_yet_is_retried_every_second_and_not_marked_resumed() {
+        let c = cluster(vec![vec![Err(WAITING.into())], vec![], vec![Err(WAITING.into())], vec![Ok(L1.into())]]);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let start = tokio::time::Instant::now();
+        let handle = tokio::spawn(stream_logs(1, c, target(), follow(), tx));
+        assert_eq!(collect(&mut rx, 1).await, ["one"], "no reconnect marker before the first line");
+        handle.abort();
+        assert_eq!(start.elapsed().as_secs(), 3, "a second between attempts until it has started");
     }
 
     fn crashlooping_pod(last: serde_json::Value) -> kube::api::DynamicObject {
@@ -623,5 +743,122 @@ mod tests {
         stream_logs(1, c, target(), LogOpts { previous: true, follow: false, ..follow() }, tx).await;
         assert_eq!(collect(&mut rx, 2).await, ["one", "ENDED None"]);
         assert!(rx.try_recv().is_err());
+    }
+
+    /// A running pod whose init container `install-otel` completed and
+    /// whose `node-app` runs.
+    fn otel_pod() -> kube::api::DynamicObject {
+        serde_json::from_value(serde_json::json!({
+            "apiVersion": "v1", "kind": "Pod",
+            "metadata": {"name": "web", "namespace": "shop"},
+            "spec": {"restartPolicy": "Always", "initContainers": [{"name": "install-otel"}], "containers": [{"name": "node-app"}]},
+            "status": {
+                "phase": "Running",
+                "initContainerStatuses": [{"name": "install-otel", "state": {"terminated": {"exitCode": 0, "reason": "Completed"}}}],
+                "containerStatuses": [{"name": "node-app", "state": {"running": {}}}]
+            }
+        }))
+        .unwrap()
+    }
+
+    fn sessions(c: &FakeCluster, container: &str, sessions: Vec<Vec<Result<String, String>>>) {
+        c.log_sessions.lock().unwrap().insert(format!("shop/web/{container}"), sessions.into());
+    }
+
+    /// `ContainerLog` events as `source: what`.
+    async fn collect_tagged(rx: &mut UnboundedReceiver<AppEvent>, until: usize) -> Vec<String> {
+        let mut out = Vec::new();
+        while out.len() < until {
+            match rx.recv().await.expect("stream stopped early") {
+                AppEvent::ContainerLog { source, event, .. } => match event {
+                    LogEvent::Lines(lines) => {
+                        out.extend(lines.iter().map(|l| format!("{source}: {}", LogView::message(l))));
+                    }
+                    LogEvent::Resumed => out.push(format!("{source}: RESUMED")),
+                    LogEvent::Notice(t) => out.push(format!("{source}: NOTICE {t}")),
+                    LogEvent::Ended { error, how } => out.push(format!("{source}: ENDED {error:?}{how}")),
+                },
+                e => panic!("untagged: {e:?}"),
+            }
+        }
+        out
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn all_containers_stream_at_once_each_tagged_and_a_completed_init_one_ends() {
+        let c = FakeCluster::new();
+        sessions(&c, "install-otel", vec![vec![Ok(L1.into())]]);
+        sessions(&c, "node-app", vec![vec![Ok(L2.into())], vec![Ok(L3.into())]]);
+        c.insert("pods", otel_pod());
+        let c = Arc::new(c);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let target = LogTarget { container: None, ..target() };
+        let containers = vec!["install-otel".to_owned(), "node-app".to_owned()];
+        let handle = tokio::spawn(stream_all_logs(1, c.clone(), target, containers, follow(), tx));
+        let mut got = collect_tagged(&mut rx, 5).await;
+        handle.abort();
+        got.sort();
+        assert_eq!(got, ["0: ENDED None (Completed, code 0)", "0: one", "1: RESUMED", "1: three", "1: two"]);
+        assert_eq!(c.log_calls.lock().unwrap().len(), 3, "two streams, and node-app's reopened");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stopping_all_containers_stops_every_stream() {
+        let c = FakeCluster::new();
+        sessions(&c, "a", vec![vec![]; 1000]);
+        sessions(&c, "b", vec![vec![]; 1000]);
+        c.insert("pods", pod_in_phase("Running"));
+        let c = Arc::new(c);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let target = LogTarget { container: None, ..target() };
+        let handle = tokio::spawn(stream_all_logs(1, c.clone(), target, vec!["a".into(), "b".into()], follow(), tx));
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        handle.abort();
+        let _ = handle.await;
+        let calls = c.log_calls.lock().unwrap().len();
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert_eq!(c.log_calls.lock().unwrap().len(), calls, "nothing reopens after the view closes");
+        assert!(calls >= 4, "both kept reopening until then: {calls}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_gone_pod_ends_every_container_with_the_error() {
+        let c = FakeCluster::new();
+        sessions(&c, "a", vec![vec![Ok(L1.into())]]);
+        sessions(&c, "b", vec![vec![]]);
+        let c = Arc::new(c);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let target = LogTarget { container: None, ..target() };
+        stream_all_logs(1, c, target, vec!["a".into(), "b".into()], follow(), tx).await;
+        let got = collect_tagged(&mut rx, 3).await;
+        assert_eq!(got.iter().filter(|e| e.contains("ENDED Some(")).count(), 2, "{got:?}");
+    }
+
+    #[test]
+    fn a_completed_init_container_is_finished_and_says_how() {
+        let pod = otel_pod();
+        match classify(&pod.data, Some("install-otel")) {
+            PodState::Finished { how } => assert_eq!(how, " (Completed, code 0)"),
+            _ => panic!("not finished"),
+        }
+        assert!(matches!(classify(&pod.data, Some("node-app")), PodState::Running));
+        // One that failed is retried: down, not finished.
+        let mut failed = pod.data.clone();
+        failed["status"]["initContainerStatuses"][0]["state"]["terminated"] =
+            serde_json::json!({"exitCode": 1, "reason": "Error"});
+        assert!(matches!(classify(&failed, Some("install-otel")), PodState::Down { .. }));
+        // A native sidecar isn't an init container that runs once.
+        let mut sidecar = pod.data.clone();
+        sidecar["spec"]["initContainers"][0]["restartPolicy"] = "Always".into();
+        assert!(matches!(classify(&sidecar, Some("install-otel")), PodState::Down { .. }));
+    }
+
+    #[test]
+    fn a_finished_pod_says_how_each_container_exited() {
+        let pod = pod_json("Never", serde_json::json!([{"name": "app", "state": {"terminated": {"exitCode": 2}}}]));
+        match classify(&pod, Some("app")) {
+            PodState::Finished { how } => assert_eq!(how, " (code 2)"),
+            _ => panic!("not finished"),
+        }
     }
 }
