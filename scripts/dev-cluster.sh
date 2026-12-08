@@ -94,6 +94,28 @@ spec:
   containers:
   - {name: app, image: busybox:1.36, command: [sh, -c, "echo app listening on 80; i=0; while true; do echo request $i; i=$((i+1)); sleep 3; done"]}
 YAML
+  # Like Grafana: a default container named by annotation, two sidecars,
+  # logfmt and JSON lines at every level.
+  "${k[@]}" apply -f - >/dev/null <<'YAML'
+apiVersion: v1
+kind: Pod
+metadata:
+  name: levels
+  namespace: shop
+  labels: {app: levels}
+  annotations: {kubectl.kubernetes.io/default-container: app}
+spec:
+  containers:
+  - name: sc-dashboard
+    image: busybox:1.36
+    command: [sh, -c, 'while true; do echo "{\"level\": \"INFO\", \"msg\": \"Writing dashboard\"}"; echo "{\"level\": \"WARNING\", \"msg\": \"Retrying\"}"; sleep 7; done']
+  - name: sc-datasources
+    image: busybox:1.36
+    command: [sh, -c, 'while true; do echo "{\"level\": \"INFO\", \"msg\": \"Writing datasource\"}"; sleep 9; done']
+  - name: app
+    image: busybox:1.36
+    command: [sh, -c, 'while true; do echo "logger=cleanup level=info msg=\"Completed cleanup jobs\""; echo "logger=sqlstore level=info msg=\"Database locked, retrying\" error=\"database is locked\""; echo "logger=alerting level=warn msg=\"Slow query\""; echo "logger=server level=error msg=\"Failed to start\""; echo "plain ERROR without a level key"; sleep 5; done']
+YAML
   # Something failing, something finished, something with two containers.
   "${k[@]}" -n shop create deployment crashy --image=busybox:1.36 --dry-run=client -o yaml -- sh -c 'echo starting; sleep 3; echo boom >&2; exit 1' | "${k[@]}" apply -f - >/dev/null
   "${k[@]}" -n shop delete job once --ignore-not-found >/dev/null

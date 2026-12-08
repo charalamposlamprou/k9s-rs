@@ -726,16 +726,7 @@ impl PrettyJson {
             string(&fields.remove(at).1)
         };
         // The same precedence `!` reads a level with.
-        let level = take(&["level", "severity", "lvl"]).map(|l| {
-            let sev = if is_error(msg) {
-                Severity::Error
-            } else if is_severe(msg) {
-                Severity::Warn
-            } else {
-                Severity::Other
-            };
-            (l.to_uppercase(), sev)
-        });
+        let level = take(&["level", "severity", "lvl"]).map(|l| (l.to_uppercase(), severity(msg)));
         let message = take(&["msg", "message"]);
         let ts = ["ts", "time"].iter().find_map(|k| fields.iter().position(|(f, _)| f == k)).map(|at| {
             let raw = fields.remove(at).1;
@@ -836,16 +827,44 @@ fn fit(s: &str, room: usize) -> String {
 /// [`SEVERE`] as a whole word, in any case. A JSON object with a top-level
 /// `level`, `severity` or `lvl` string is judged by that alone.
 pub fn is_severe(message: &str) -> bool {
-    has_level(message, &SEVERE)
+    severity(message) != Severity::Other
 }
 
 /// [`is_severe`], warnings left out: an error, fatal, panic…
 pub fn is_error(message: &str) -> bool {
-    has_level(message, &ERROR)
+    severity(message) == Severity::Error
 }
 
-fn has_level(message: &str, words: &[&str]) -> bool {
-    let word = |w: &str| words.iter().any(|x| x.eq_ignore_ascii_case(w));
+/// Level names a JSON or logfmt level value must be one of to decide.
+const LEVELS: [&str; 13] = [
+    "trace",
+    "debug",
+    "info",
+    "notice",
+    "warn",
+    "warning",
+    "error",
+    "err",
+    "fatal",
+    "panic",
+    "critical",
+    "crit",
+    "exception",
+];
+
+/// How bad a log message is, parsed once: by its JSON or logfmt level when
+/// that is a known level name, else by the words in it.
+pub fn severity(message: &str) -> Severity {
+    let by_word = |w: &str| {
+        if ERROR.iter().any(|x| x.eq_ignore_ascii_case(w)) {
+            Severity::Error
+        } else if SEVERE.iter().any(|x| x.eq_ignore_ascii_case(w)) {
+            Severity::Warn
+        } else {
+            Severity::Other
+        }
+    };
+    let known = |l: &str| LEVELS.iter().any(|x| x.eq_ignore_ascii_case(l));
     if message.trim_start().starts_with('{') {
         #[derive(serde::Deserialize)]
         struct Levels<'a> {
@@ -858,11 +877,58 @@ fn has_level(message: &str, words: &[&str]) -> bool {
         }
         if let Ok(l) = serde_json::from_str::<Levels>(message.trim())
             && let Some(level) = l.level.or(l.severity).or(l.lvl)
+            && known(&level)
         {
-            return word(&level);
+            return by_word(&level);
         }
     }
-    message.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(word)
+    if let Some(level) = logfmt_level(message).filter(|l| known(l)) {
+        return by_word(level);
+    }
+    message.split(|c: char| !(c.is_alphanumeric() || c == '_')).map(by_word).fold(Severity::Other, |worst, s| {
+        match (worst, s) {
+            (Severity::Error, _) | (_, Severity::Error) => Severity::Error,
+            (Severity::Warn, _) | (_, Severity::Warn) => Severity::Warn,
+            _ => Severity::Other,
+        }
+    })
+}
+
+/// The value of the first logfmt `level`, `lvl` or `severity` key; quoted
+/// values may hold spaces and other `key=` text, which are not keys.
+fn logfmt_level(message: &str) -> Option<&str> {
+    let mut rest = message;
+    loop {
+        rest = rest.trim_start();
+        let end = rest.find(|c: char| c.is_whitespace() || c == '=').unwrap_or(rest.len());
+        let (key, after) = rest.split_at(end);
+        let Some(after) = after.strip_prefix('=') else {
+            rest = after;
+            if rest.is_empty() {
+                return None;
+            }
+            continue;
+        };
+        let (value, tail) = if let Some(quoted) = after.strip_prefix('"') {
+            let mut escaped = false;
+            let close = quoted.char_indices().find(|&(_, c)| {
+                let end = c == '"' && !escaped;
+                escaped = c == '\\' && !escaped;
+                end
+            });
+            match close {
+                Some((at, _)) => (&quoted[..at], &quoted[at + 1..]),
+                None => (quoted, ""),
+            }
+        } else {
+            let end = after.find(char::is_whitespace).unwrap_or(after.len());
+            (&after[..end], &after[end..])
+        };
+        if ["level", "lvl", "severity"].iter().any(|k| k.eq_ignore_ascii_case(key)) && !value.is_empty() {
+            return Some(value);
+        }
+        rest = tail;
+    }
 }
 
 /// What is wrong with an object, worst first.
@@ -1065,6 +1131,23 @@ mod tests {
         assert!(is_severe(r#"{"msg":"an error, no level"}"#), "words, without a level");
         assert!(is_severe(r#"{"level":"error" truncated"#), "not JSON: words");
         assert!(!is_severe(r#"{"nested":{"level":"error"},"level":"info"}"#), "top-level only");
+    }
+
+    #[test]
+    fn a_logfmt_level_decides_like_a_json_one() {
+        let info = r#"level=info msg="Database locked" error="database is locked""#;
+        assert!(!is_severe(info) && !is_error(info), "the level decides");
+        assert!(is_severe("ts=1 level=warn msg=slow") && !is_error("ts=1 level=warn msg=slow"));
+        assert!(is_error(r#"time=x level="ERROR" msg=boom"#));
+        assert!(is_error("lvl=fatal msg=x") && is_error("severity=Critical msg=x"));
+        assert!(!is_severe("lvl=debug msg=x error=1"));
+        assert!(!is_severe(r#"level=info msg="saw level=error here""#), "the first key counts, quotes hide the rest");
+        assert!(is_severe(r#"msg="a level=info b" level=warn"#), "a quoted value is not a key");
+        assert!(is_error("msg=an error occurred"), "no level key: words");
+        assert!(is_error("level= error"), "empty level value: words");
+        assert!(is_error("ERROR connection refused level=5"), "not a level name: words");
+        assert!(is_error(r#"{"level":"5","msg":"an error"}"#), "a JSON value that is no level name: words");
+        assert!(is_severe("loglevel=info warn"), "only the exact keys decide");
     }
 
     #[test]

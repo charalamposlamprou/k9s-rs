@@ -3099,15 +3099,18 @@ impl App {
     /// (init, sidecar and regular, in spec order) in one view.
     fn logs_of_pod(&mut self, row: &Row) -> Vec<Effect> {
         let infos = &row.container_info;
-        let default = row.default_container.as_deref().filter(|d| infos.iter().any(|c| c.name == *d));
         let target = LogTarget { namespace: row.namespace.clone(), pod: row.name.clone(), container: None };
-        match (default, &infos[..]) {
-            (Some(d), _) => self.open_logs(LogTarget { container: Some(d.to_owned()), ..target }, false),
-            (None, [only]) => self.open_logs(LogTarget { container: Some(only.name.clone()), ..target }, false),
-            // Never none: `logs_for_selection` picks by name without them.
-            (None, _) => {
+        match &infos[..] {
+            [only] => self.open_logs(LogTarget { container: Some(only.name.clone()), ..target }, false),
+            // Never none: `logs_for_selection` picks by name without them. The
+            // annotated default comes first, the rest stay in spec order.
+            _ => {
                 let id = self.next_id();
-                let containers: Vec<String> = infos.iter().map(|c| c.name.clone()).collect();
+                let mut containers: Vec<String> = infos.iter().map(|c| c.name.clone()).collect();
+                if let Some(at) = row.default_container.as_deref().and_then(|d| containers.iter().position(|c| c == d))
+                {
+                    containers[..=at].rotate_right(1);
+                }
                 self.views.push(View::Logs(LogView::all(id, target.clone(), containers.clone())));
                 vec![Effect::AllLogs { view: id, target, containers, opts: log_opts(false, None) }]
             }

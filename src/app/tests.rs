@@ -4519,20 +4519,21 @@ fn previous_logs_of_a_container_row_that_never_restarted_warn() {
 }
 
 #[test]
-fn logs_honour_the_default_container_unless_it_is_missing() {
+fn logs_open_all_containers_with_the_default_first_and_a_missing_default_changes_nothing() {
     let mut app = app();
     let infos =
         || vec![container("web", ContainerKind::Regular, 0, None), container("api", ContainerKind::Regular, 0, None)];
     set_rows(&mut app, vec![pod_with("web-1", infos(), Some("api"))]);
     let effects = type_str(&mut app, "l");
-    assert_eq!(logs_target(&effects), ("web-1".into(), Some("api".into()), false));
+    let Effect::AllLogs { containers, .. } = &effects[0] else { panic!("{effects:?}") };
+    assert_eq!(containers, &["api", "web"], "the default first");
 
     let mut app = super::tests::app();
     set_rows(&mut app, vec![pod_with("web-1", infos(), Some("gone"))]);
     let effects = type_str(&mut app, "l");
     assert!(app.overlay.is_none());
     let Effect::AllLogs { containers, .. } = &effects[0] else { panic!("{effects:?}") };
-    assert_eq!(containers, &["web", "api"], "a missing default: all of them");
+    assert_eq!(containers, &["web", "api"], "a missing default: spec order");
 }
 
 #[test]
@@ -4564,11 +4565,38 @@ fn all_containers_are_init_sidecar_and_regular_ones_in_spec_order() {
 }
 
 #[test]
-fn logs_with_the_default_annotation_open_that_container_alone() {
+fn a_grafana_like_pod_opens_all_three_containers_with_the_default_first_in_the_cycle() {
+    let mut app = app();
+    let infos = vec![
+        container("grafana-sc-dashboard", ContainerKind::Regular, 0, None),
+        container("grafana-sc-datasources", ContainerKind::Regular, 0, None),
+        container("grafana", ContainerKind::Regular, 0, None),
+    ];
+    set_rows(&mut app, vec![pod_with("grafana-0", infos, Some("grafana"))]);
+    let effects = type_str(&mut app, "l");
+    let Effect::AllLogs { containers, .. } = &effects[0] else { panic!("{effects:?}") };
+    assert_eq!(containers, &["grafana", "grafana-sc-dashboard", "grafana-sc-datasources"]);
+    assert_eq!(top_logs(&app).containers, *containers);
+    assert_eq!(top_logs(&app).title(), "logs shop/grafana-0 · all containers");
+    type_str(&mut app, "c");
+    assert_eq!(top_logs(&app).title(), "logs shop/grafana-0 · grafana (1 of 3)", "c goes to the default first");
+}
+
+#[test]
+fn the_default_annotation_only_orders_the_containers() {
     let mut app = app();
     set_rows(&mut app, vec![otel_pod(Some("node-app"))]);
     let effects = type_str(&mut app, "l");
-    assert_eq!(logs_target(&effects), ("web-1".into(), Some("node-app".into()), false));
+    let Effect::AllLogs { containers, .. } = &effects[0] else { panic!("{effects:?}") };
+    assert_eq!(containers, &["node-app", "install-otel"]);
+}
+
+#[test]
+fn a_single_container_pod_still_opens_that_container() {
+    let mut app = app();
+    set_rows(&mut app, vec![pod_with("web-1", vec![container("web", ContainerKind::Regular, 0, None)], Some("web"))]);
+    let effects = type_str(&mut app, "l");
+    assert_eq!(logs_target(&effects), ("web-1".into(), Some("web".into()), false));
     assert!(top_logs(&app).containers.is_empty());
 }
 
