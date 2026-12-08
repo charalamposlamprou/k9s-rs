@@ -10,7 +10,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Paragraph, Widget, Wrap};
 
 use super::theme;
-use crate::app::views::{Severity, is_error, is_severe};
+use crate::app::views::{Severity, severity};
 use crate::app::{LogLine, LogView};
 
 pub fn draw(buf: &mut Buffer, area: Rect, view: &mut LogView) {
@@ -148,7 +148,11 @@ pub fn draw(buf: &mut Buffer, area: Rect, view: &mut LogView) {
                         Span::raw(" "),
                         Span::styled(rest, severity_style(rest)),
                     ]),
-                    _ => Line::styled(l, severity_style(LogView::message(l))),
+                    _ => {
+                        let message = LogView::message(l);
+                        let ts = l.len() - message.len();
+                        Line::from(vec![Span::raw(&l[..ts]), Span::styled(message, severity_style(message))])
+                    }
                 }
             } else {
                 let message = LogView::message(l);
@@ -174,12 +178,10 @@ pub fn draw(buf: &mut Buffer, area: Rect, view: &mut LogView) {
 
 /// A plain line's colour by the rule `!` uses: errors red, warnings amber.
 fn severity_style(message: &str) -> Style {
-    if is_error(message) {
-        theme::error()
-    } else if is_severe(message) {
-        theme::warn_text()
-    } else {
-        Style::new()
+    match severity(message) {
+        Severity::Error => theme::error(),
+        Severity::Warn => theme::warn_text(),
+        Severity::Other => Style::new(),
     }
 }
 
