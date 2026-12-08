@@ -4445,3 +4445,53 @@ fn help_lists_c_in_logs() {
     let screen = render_at(&mut app, 120, 70);
     assert!(screen.contains("all containers, or one"), "{screen}");
 }
+
+#[test]
+fn log_lines_are_coloured_by_severity_on_every_skin() {
+    for palette in [theme::Palette::dark(), theme::Palette::light(), theme::Palette::high_contrast()] {
+        let mut app = all_container_logs(
+            &["npm install"],
+            &[
+                "level=error msg=\"db down\"",
+                "WARN disk almost full",
+                "level=info msg=\"Database locked\" error=\"database is locked\"",
+                "listening on :8080",
+            ],
+        );
+        let buf = buffer_at(&mut app, palette, 120, 30);
+        let fg = |text: &str| {
+            let (x, y) = find(&buf, text);
+            buf[(x, y)].fg
+        };
+        assert_eq!(fg("level=error"), palette.error, "{palette:?}");
+        assert_eq!(fg("WARN disk"), palette.warn, "{palette:?}");
+        assert_eq!(fg("level=info"), Color::Reset, "{palette:?}: the level decides, not the word");
+        assert_eq!(fg("listening"), Color::Reset, "{palette:?}");
+        // The prefix keeps the container's colour.
+        let (x, y) = find(&buf, "node-app      level=error");
+        assert_eq!(buf[(x, y)].fg, palette.containers[1], "{palette:?}");
+        assert_eq!(fg("npm install"), Color::Reset, "{palette:?}");
+    }
+}
+
+#[test]
+fn every_wrapped_row_of_an_error_line_is_red() {
+    let long = format!("level=error msg=\"{}\"", "boom ".repeat(30));
+    let mut app = all_container_logs(&[], &[&long]);
+    keys(&mut app, "w");
+    let palette = theme::Palette::dark();
+    let buf = buffer_at(&mut app, palette, 60, 20);
+    let (_, y) = find(&buf, "level=error");
+    let mut red_rows = 0;
+    for row in y..y + 4 {
+        // Past the border and the prefix.
+        if (14..58).any(|x| buf[(x, row)].symbol() != " " && buf[(x, row)].fg == palette.error) {
+            red_rows += 1;
+        }
+        assert!(
+            (14..58).all(|x| buf[(x, row)].symbol() == " " || buf[(x, row)].fg == palette.error),
+            "row {row} of the error line:\n{buf:?}"
+        );
+    }
+    assert!(red_rows >= 3, "the line wraps over several rows: {red_rows}");
+}

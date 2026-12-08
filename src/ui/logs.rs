@@ -5,11 +5,12 @@
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Paragraph, Widget, Wrap};
 
 use super::theme;
-use crate::app::views::Severity;
+use crate::app::views::{Severity, is_error, is_severe};
 use crate::app::{LogLine, LogView};
 
 pub fn draw(buf: &mut Buffer, area: Rect, view: &mut LogView) {
@@ -142,13 +143,16 @@ pub fn draw(buf: &mut Buffer, area: Rect, view: &mut LogView) {
                 Line::from(spans)
             } else if view.timestamps {
                 match l.split_once(' ') {
-                    Some((ts, rest)) if LogView::message(l) == rest => {
-                        Line::from(vec![Span::styled(ts, theme::label()), Span::raw(" "), Span::raw(rest)])
-                    }
-                    _ => Line::raw(l),
+                    Some((ts, rest)) if LogView::message(l) == rest => Line::from(vec![
+                        Span::styled(ts, theme::label()),
+                        Span::raw(" "),
+                        Span::styled(rest, severity_style(rest)),
+                    ]),
+                    _ => Line::styled(l, severity_style(LogView::message(l))),
                 }
             } else {
-                Line::raw(LogView::message(l))
+                let message = LogView::message(l);
+                Line::styled(message, severity_style(message))
             };
             if let (Some(name), Some(source), false) = (view.container(raw.source), raw.source, raw.named) {
                 let name = Span::styled(format!("{name:<names$}"), theme::container(source));
@@ -166,6 +170,17 @@ pub fn draw(buf: &mut Buffer, area: Rect, view: &mut LogView) {
         p = p.wrap(Wrap { trim: false });
     }
     p.render(inner, buf);
+}
+
+/// A plain line's colour by the rule `!` uses: errors red, warnings amber.
+fn severity_style(message: &str) -> Style {
+    if is_error(message) {
+        theme::error()
+    } else if is_severe(message) {
+        theme::warn_text()
+    } else {
+        Style::new()
+    }
 }
 
 fn text(line: &str, timestamps: bool) -> &str {

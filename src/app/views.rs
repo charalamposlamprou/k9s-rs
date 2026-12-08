@@ -862,7 +862,47 @@ fn has_level(message: &str, words: &[&str]) -> bool {
             return word(&level);
         }
     }
+    if let Some(level) = logfmt_level(message) {
+        return word(level);
+    }
     message.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(word)
+}
+
+/// The value of the first logfmt `level`, `lvl` or `severity` key; quoted
+/// values may hold spaces and other `key=` text, which are not keys.
+fn logfmt_level(message: &str) -> Option<&str> {
+    let mut rest = message;
+    loop {
+        rest = rest.trim_start();
+        let end = rest.find(|c: char| c.is_whitespace() || c == '=').unwrap_or(rest.len());
+        let (key, after) = rest.split_at(end);
+        let Some(after) = after.strip_prefix('=') else {
+            rest = after;
+            if rest.is_empty() {
+                return None;
+            }
+            continue;
+        };
+        let (value, tail) = if let Some(quoted) = after.strip_prefix('"') {
+            let mut escaped = false;
+            let close = quoted.char_indices().find(|&(_, c)| {
+                let end = c == '"' && !escaped;
+                escaped = c == '\\' && !escaped;
+                end
+            });
+            match close {
+                Some((at, _)) => (&quoted[..at], &quoted[at + 1..]),
+                None => (quoted, ""),
+            }
+        } else {
+            let end = after.find(char::is_whitespace).unwrap_or(after.len());
+            (&after[..end], &after[end..])
+        };
+        if ["level", "lvl", "severity"].iter().any(|k| k.eq_ignore_ascii_case(key)) && !value.is_empty() {
+            return Some(value);
+        }
+        rest = tail;
+    }
 }
 
 /// What is wrong with an object, worst first.
@@ -1065,6 +1105,21 @@ mod tests {
         assert!(is_severe(r#"{"msg":"an error, no level"}"#), "words, without a level");
         assert!(is_severe(r#"{"level":"error" truncated"#), "not JSON: words");
         assert!(!is_severe(r#"{"nested":{"level":"error"},"level":"info"}"#), "top-level only");
+    }
+
+    #[test]
+    fn a_logfmt_level_decides_like_a_json_one() {
+        let info = r#"level=info msg="Database locked" error="database is locked""#;
+        assert!(!is_severe(info) && !is_error(info), "the level decides");
+        assert!(is_severe("ts=1 level=warn msg=slow") && !is_error("ts=1 level=warn msg=slow"));
+        assert!(is_error(r#"time=x level="ERROR" msg=boom"#));
+        assert!(is_error("lvl=fatal msg=x") && is_error("severity=Critical msg=x"));
+        assert!(!is_severe("lvl=debug msg=x error=1"));
+        assert!(!is_severe(r#"level=info msg="saw level=error here""#), "the first key counts, quotes hide the rest");
+        assert!(is_severe(r#"msg="a level=info b" level=warn"#), "a quoted value is not a key");
+        assert!(is_error("msg=an error occurred"), "no level key: words");
+        assert!(is_error("level= error"), "empty level value: words");
+        assert!(is_severe("loglevel=info warn"), "only the exact keys decide");
     }
 
     #[test]

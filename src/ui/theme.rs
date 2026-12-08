@@ -273,6 +273,11 @@ pub fn live() -> Style {
     Style::new().fg(current().accent)
 }
 
+/// A warning line's text: the warn colour, not bold.
+pub fn warn_text() -> Style {
+    Style::new().fg(current().warn)
+}
+
 pub fn error() -> Style {
     let p = current();
     Style::new().fg(p.error).add_modifier(p.emphasis)
