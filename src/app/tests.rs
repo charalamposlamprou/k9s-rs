@@ -15,7 +15,15 @@ fn key(code: KeyCode) -> AppEvent {
     AppEvent::Input(Event::Key(KeyEvent::new(code, KeyModifiers::NONE)))
 }
 
+/// The effects of typing `s`, without the namespace lists that opening `:`
+/// asks for (see `type_raw`): they are not what most tests are about.
 fn type_str(app: &mut App, s: &str) -> Vec<Effect> {
+    let mut effects = type_raw(app, s);
+    effects.retain(|e| !matches!(e, Effect::ListNamespaces { .. }));
+    effects
+}
+
+fn type_raw(app: &mut App, s: &str) -> Vec<Effect> {
     let mut effects = Vec::new();
     for c in s.chars() {
         let code = match c {
@@ -4978,4 +4986,102 @@ fn usage_polled_before_a_context_switch_never_lands_in_the_new_context() {
         app.update(AppEvent::Usage { view: old, generation, rows: Ok(vec![usage("shop", "web-1", 1, 1)]) });
         assert!(!top_table(&app).model.has_usage());
     }
+}
+
+fn ns_listed(app: &mut App, names: &[&str]) {
+    let context = app.info.context.clone();
+    app.update(AppEvent::Namespaces { context, result: Ok(names.iter().map(|n| n.to_string()).collect()) });
+}
+
+fn suggested(app: &App) -> Vec<&str> {
+    app.prompt.as_ref().unwrap().suggestions.iter().map(|s| s.name.as_str()).collect()
+}
+
+#[test]
+fn opening_the_prompt_lists_the_namespaces_once_while_they_are_fresh() {
+    let mut app = app();
+    let effects = type_raw(&mut app, ":");
+    let [Effect::ListNamespaces { context, kind }] = &effects[..] else { panic!("{effects:?}") };
+    assert_eq!((context.as_str(), kind.plural.as_str()), (app.info.context.as_str(), "namespaces"));
+    // Asked and not answered: no second list.
+    app.update(key(KeyCode::Esc));
+    assert!(type_raw(&mut app, ":").is_empty());
+    app.update(key(KeyCode::Esc));
+    let t0 = Instant::now();
+    app.update(AppEvent::Tick(t0));
+    ns_listed(&mut app, &["shop", "infra"]);
+    // Fresh: nothing, and the names complete.
+    app.update(key(KeyCode::Esc));
+    assert!(type_raw(&mut app, ":").is_empty());
+    type_str(&mut app, "pods in");
+    assert_eq!(suggested(&app), ["infra"]);
+    app.update(key(KeyCode::Esc));
+    app.update(AppEvent::Tick(t0 + NAMESPACES_TTL - Duration::from_secs(1)));
+    assert!(type_raw(&mut app, ":").is_empty());
+    app.update(key(KeyCode::Esc));
+    // Stale: asked again.
+    app.update(AppEvent::Tick(t0 + NAMESPACES_TTL));
+    let effects = type_raw(&mut app, ":");
+    assert!(matches!(&effects[..], [Effect::ListNamespaces { .. }]), "{effects:?}");
+}
+
+#[test]
+fn an_answer_reaches_a_prompt_already_open() {
+    let mut app = app();
+    type_str(&mut app, ":pods ap");
+    assert!(suggested(&app).is_empty());
+    ns_listed(&mut app, &["apps", "kube-system"]);
+    assert_eq!(suggested(&app), ["apps"]);
+    type_str(&mut app, "\t");
+    assert_eq!(app.prompt.as_ref().unwrap().input, "pods apps");
+}
+
+#[test]
+fn a_context_switch_drops_the_namespaces_and_a_late_answer_from_the_old_one() {
+    let mut app = app();
+    type_raw(&mut app, ":");
+    let old = app.info.context.clone();
+    ns_listed(&mut app, &["shop"]);
+    app.update(key(KeyCode::Esc));
+    let other = ClusterInfo { context: "kind-other".into(), namespace: "infra".into(), ..FakeCluster::info() };
+    app.update(AppEvent::ContextSwitched {
+        info: other,
+        contexts: Vec::new(),
+        settings: Box::default(),
+        remembered: Remembered::default(),
+    });
+    // Still loading the old one's list when it was switched: its answer is ignored.
+    app.update(AppEvent::Namespaces { context: old, result: Ok(vec!["shop".into()]) });
+    let effects = type_raw(&mut app, ":pods ");
+    let [Effect::ListNamespaces { context, .. }] = &effects[..] else { panic!("{effects:?}") };
+    assert_eq!(context, "kind-other");
+    assert!(!suggested(&app).contains(&"shop"), "{:?}", suggested(&app));
+    ns_listed(&mut app, &["infra"]);
+    assert_eq!(suggested(&app), ["all", "infra"]);
+}
+
+#[test]
+fn a_namespace_list_that_fails_falls_back_to_the_favourites_without_a_flash() {
+    let mut app = app();
+    app.favorites = vec!["shop".into(), "kube-system".into()];
+    type_raw(&mut app, ":pods ");
+    let context = app.info.context.clone();
+    app.flash = None;
+    app.update(AppEvent::Namespaces { context, result: Err("forbidden".into()) });
+    assert!(app.flash.is_none());
+    // Most recently used first, then the current namespace.
+    assert_eq!(suggested(&app), ["all", "kube-system", "shop", "default"]);
+    type_str(&mut app, "kube-sy");
+    assert_eq!(suggested(&app), ["kube-system"]);
+    assert_eq!(app.prompt.as_ref().unwrap().ghost(), "stem");
+}
+
+#[test]
+fn ctx_completes_the_kubeconfigs_contexts() {
+    let mut app = app();
+    app.contexts = ["prod-eu", "kind-dev"].map(|c| ClusterInfo { context: c.into(), ..FakeCluster::info() }).into();
+    type_str(&mut app, ":ctx pr");
+    assert_eq!(suggested(&app), ["prod-eu"]);
+    type_str(&mut app, "\t\n");
+    assert!(app.prompt.is_none());
 }

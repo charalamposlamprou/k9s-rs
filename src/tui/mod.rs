@@ -57,6 +57,8 @@ const TICK: Duration = Duration::from_secs(1);
 const VERSION_RETRY: Duration = Duration::from_secs(5);
 /// Bound one-shot requests, so a hung API server can't leave a view loading.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+/// Listing the namespaces for `:` completion gives up sooner.
+const NAMESPACES_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Connects to a kubeconfig context, for `:ctx`, and says what the config
 /// sets for it (the cluster already enforces its read-only mode).
@@ -788,6 +790,20 @@ impl Executor {
                             let _ = tx.send(AppEvent::DiscoveryFailed { error: e.to_string(), quiet: had_cache });
                         }
                     }
+                });
+            }
+            Effect::ListNamespaces { context, kind } => {
+                tokio::spawn(async move {
+                    let result = tokio::time::timeout(NAMESPACES_TIMEOUT, cluster.list(&kind, None, None, None))
+                        .await
+                        .map_err(|_| "timed out".to_owned())
+                        .and_then(|r| r.map_err(|e| e.to_string()))
+                        .map(|objs| {
+                            let mut names: Vec<String> = objs.into_iter().filter_map(|o| o.metadata.name).collect();
+                            names.sort();
+                            names
+                        });
+                    let _ = tx.send(AppEvent::Namespaces { context, result });
                 });
             }
             Effect::Watch { view, kind, params, columns, count_pods } => {

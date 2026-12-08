@@ -3,7 +3,7 @@ source: src/ui/tests.rs
 expression: "render_at(&mut app, 80, 24)"
 ---
 " dev   shop                                                               ● live"
-" :s                                                                             "
+" :skin                                                                          "
 "┌──────────────────────────────────────────────────────────┐───────────────────╮"
 "│  skin                                                cmd │E      AGE         │"
 "│  secrets  sec                                       kind │e-a    3d          │"

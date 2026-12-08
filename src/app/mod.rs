@@ -39,7 +39,7 @@ use crate::state::Remembered;
 use command::{Command, NsArg};
 use keymap::Action;
 use overlay::{Confirm, ForwardChoice, ForwardStart, HelpState, Input, InputFor, Overlay, Pending, PickFor, Picker};
-use prompt::{Prompt, PromptKind};
+use prompt::{Args, Prompt, PromptKind};
 pub use views::{ExplainView, LogView, ObjectRef, TableMode, TableView, TextKind, TextView, View, combined_selector};
 
 pub type ViewId = u64;
@@ -113,6 +113,12 @@ pub enum AppEvent {
     /// expire, as of this instant.
     Tick(Instant),
     ServerVersion(Result<String, String>),
+    /// The names of the namespaces (or why not), from a `context` that may
+    /// not be the current one by now.
+    Namespaces {
+        context: String,
+        result: Result<Vec<String>, String>,
+    },
     /// Discovery results: `fresh` is false for the on-disk cache.
     Discovered {
         kinds: Vec<ResourceKind>,
@@ -271,11 +277,35 @@ pub enum AppEvent {
     },
 }
 
+/// The cluster's namespaces, as `:` completes them. It lives and dies with
+/// the connection: a context switch builds a new app.
+#[derive(Debug, Default)]
+struct NamespaceCache {
+    /// What the last list found; `None` if it failed (forbidden, say), and
+    /// completion falls back to what the app already knows.
+    listed: Option<Vec<String>>,
+    /// When the last list answered, by the event clock.
+    fetched: Option<Instant>,
+    /// A list is on its way.
+    loading: bool,
+    /// A failure was logged already.
+    warned: bool,
+}
+
+/// How long a list of namespaces serves completion before `:` asks again.
+const NAMESPACES_TTL: Duration = Duration::from_secs(30);
+
 /// Work the app asks the runtime to do off the UI thread.
 #[derive(Debug, Clone)]
 pub enum Effect {
     FetchServerVersion,
     Discover,
+    /// Lists the namespaces for `:` completion; the answer is
+    /// [`AppEvent::Namespaces`] for the same `context`.
+    ListNamespaces {
+        context: String,
+        kind: Box<ResourceKind>,
+    },
     Watch {
         view: ViewId,
         kind: Box<ResourceKind>,
@@ -577,6 +607,8 @@ pub struct App {
     pub page: usize,
     /// Namespaces for 1-9, in the order they were first used.
     pub favorites: Vec<String>,
+    /// For `:` completion.
+    namespace_cache: NamespaceCache,
     /// Opened by `start()`; a picker start keeps it for the first context.
     pub start_view: StartView,
     /// A start resource discovery hasn't (yet) told us about.
@@ -647,6 +679,7 @@ impl App {
             clock: None,
             page: 20,
             favorites: Vec::new(),
+            namespace_cache: NamespaceCache::default(),
             start_view: StartView::default(),
             pending_start: None,
             first_context: false,
@@ -944,6 +977,29 @@ impl App {
                 };
                 self.dirty = true;
             }
+            AppEvent::Namespaces { context, result } => {
+                // A late answer from the cluster before a switch.
+                if context != self.info.context {
+                    return Vec::new();
+                }
+                let cache = &mut self.namespace_cache;
+                cache.loading = false;
+                cache.fetched = self.clock;
+                match result {
+                    Ok(names) => cache.listed = Some(names),
+                    Err(e) => {
+                        cache.listed = None;
+                        if !std::mem::replace(&mut cache.warned, true) {
+                            tracing::warn!("listing namespaces for completion: {e}");
+                        }
+                    }
+                }
+                let args = self.prompt_args();
+                if let Some(p) = &mut self.prompt {
+                    p.set_args(args, &self.registry);
+                }
+                self.dirty = true;
+            }
             AppEvent::Discovered { kinds, fresh } => {
                 self.registry = Registry::new(kinds).with_aliases(&self.aliases());
                 if !self.registry.has_metrics() && !self.probed {
@@ -965,11 +1021,13 @@ impl App {
                         self.flash_error(format!("unknown resource {name:?}"));
                     }
                 }
+                let args = self.prompt_args();
                 if let Some(p) = &mut self.prompt
                     && p.kind == PromptKind::Command
                 {
                     let input = std::mem::take(&mut p.input);
                     *p = Prompt::new(&self.registry, &self.history);
+                    p.set_args(args.clone(), &self.registry);
                     input.chars().for_each(|c| p.push(c, &self.registry));
                 }
                 self.dirty = true;
@@ -1414,7 +1472,7 @@ impl App {
             // F is port-forward in tables, except an events table, a document.
             Action::PortForward if self.document_on_top() => self.fullscreen = !self.fullscreen_now(),
             Action::Quit => self.quit = true,
-            Action::Command => self.prompt = Some(Prompt::new(&self.registry, &self.history)),
+            Action::Command => return self.open_command_prompt(),
             Action::Help => {
                 self.help_scroll.set(0);
                 self.help = HelpState::default();
@@ -2359,6 +2417,41 @@ impl App {
                 t.model.set_rows(rows.clone());
             }
         }
+    }
+
+    /// What `:` completes after the first word: the namespaces (or, when
+    /// they can't be listed, the favourites and the current one) and contexts.
+    fn prompt_args(&self) -> Args {
+        let mut favorites: Vec<String> = self.favorites.iter().rev().cloned().collect();
+        // A favourite since deleted is not offered, once the list is known.
+        if let Some(listed) = &self.namespace_cache.listed {
+            favorites.retain(|f| listed.contains(f));
+        }
+        let namespaces = self.namespace_cache.listed.clone().unwrap_or_else(|| {
+            let mut fallback = favorites.clone();
+            fallback.extend(self.namespace.clone().filter(|n| !fallback.contains(n)));
+            fallback
+        });
+        Args { namespaces, favorites, contexts: self.contexts.iter().map(|c| c.context.clone()).collect() }
+    }
+
+    /// Opens `:`, and asks for the namespaces if they are unknown or old.
+    fn open_command_prompt(&mut self) -> Vec<Effect> {
+        let mut p = Prompt::new(&self.registry, &self.history);
+        p.set_args(self.prompt_args(), &self.registry);
+        self.prompt = Some(p);
+        let cache = &mut self.namespace_cache;
+        let stale = match (cache.fetched, self.clock) {
+            (None, _) => true,
+            (Some(at), Some(now)) => now.saturating_duration_since(at) >= NAMESPACES_TTL,
+            (Some(_), None) => false,
+        };
+        if cache.loading || !stale {
+            return Vec::new();
+        }
+        let Some(kind) = self.registry.lookup("namespaces") else { return Vec::new() };
+        cache.loading = true;
+        vec![Effect::ListNamespaces { context: self.info.context.clone(), kind: Box::new(kind.clone()) }]
     }
 
     fn prompt_key(&mut self, key: KeyEvent) -> Vec<Effect> {

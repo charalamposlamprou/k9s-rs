@@ -143,6 +143,16 @@ fn prompt_with_completion() {
 }
 
 #[test]
+fn a_namespace_word_completes_with_the_ghost_and_the_list() {
+    let mut app = app("shop", false);
+    let context = app.info.context.clone();
+    let names = ["kube-system", "api-gateway", "apps", "shop"].map(String::from).into();
+    keys(&mut app, ":pods ap");
+    app.update(AppEvent::Namespaces { context, result: Ok(names) });
+    insta::assert_snapshot!(render_at(&mut app, 120, 40));
+}
+
+#[test]
 fn prompt_list_at_80x24() {
     let mut app = app("shop", false);
     pods(&mut app, &[("shop", "web-1", 45), ("shop", "api-7f9c", 3 * 86400)]);
@@ -160,7 +170,8 @@ fn prompt_list_shrinks_and_never_leaves_its_place() {
         assert_eq!(lines.len(), h as usize, "{w}x{h}");
         assert!(lines.iter().all(|l| l.chars().count() == w as usize), "{w}x{h}: {screen}");
         let prompt = lines.iter().position(|l| l.starts_with(" :s")).unwrap_or_else(|| panic!("{w}x{h}: {screen}"));
-        assert!(lines[prompt].trim_end().ends_with(":s"), "the prompt line is not covered at {w}x{h}: {screen}");
+        // The greyed rest of the top match may follow, but no box covers the line.
+        assert!(!lines[prompt].contains(['│', '┌']), "the prompt line is not covered at {w}x{h}: {screen}");
     }
 }
 

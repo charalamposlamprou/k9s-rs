@@ -412,8 +412,11 @@ fn cut_start(s: &str, cells: usize) -> String {
 fn draw_prompt(frame: &mut Frame, area: Rect, app: &App) {
     let Some(p) = &app.prompt else { return };
     let sigil = if p.kind == PromptKind::Filter { " /" } else { " :" };
-    let line = Line::from(vec![Span::styled(sigil, theme::key()), Span::styled(p.input.clone(), theme::value())]);
-    frame.render_widget(line, area);
+    let mut spans = vec![Span::styled(sigil, theme::key()), Span::styled(p.input.clone(), theme::value())];
+    if p.kind == PromptKind::Command {
+        spans.push(Span::styled(p.ghost(), theme::ghost()));
+    }
+    frame.render_widget(Line::from(spans), area);
     let x = area.x + 2 + p.input.chars().count() as u16;
     frame.set_cursor_position(Position::new(x.min(area.right().saturating_sub(1)), area.y));
 }
