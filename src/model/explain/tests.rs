@@ -96,6 +96,7 @@ fn healthy_pod_has_one_info_finding() {
             detail: String::new(),
             evidence: Evidence::None,
             group: Group::Healthy,
+            restart: false,
         }]
     );
 }
@@ -1074,12 +1075,53 @@ fn a_restart_names_a_signal_and_omits_what_is_missing() {
 }
 
 #[test]
-fn a_restart_older_than_ten_minutes_is_not_a_finding() {
+fn a_restart_older_than_ten_minutes_is_an_info_line_that_opens_previous_logs() {
+    let f =
+        found(&restarted("web-1", 72 * 60, json!({"exitCode": 20, "reason": "Error", "startedAt": ts(-72 * 60 - 90)})));
+    assert_eq!(f.len(), 1, "{f:?}");
+    assert_eq!(f[0].severity, Severity::Info);
+    assert_eq!(f[0].group, Group::Containers);
+    assert_eq!(f[0].title, "web: last restarted 72m ago (Error, exit code 20)");
+    assert_eq!(f[0].detail, "Previous run ended 06:48:00 UTC after 90s");
+    assert_eq!(f[0].evidence, container_evidence("web-1", true));
+    assert!(f[0].opens_previous_logs());
+    assert!(!f[0].counts(), "an info line is not a finding");
+    // Just past the recent window.
     let old = pod_status::RECENT_RESTART;
-    let f = found(&restarted("web-1", old, json!({"exitCode": 1, "reason": "Error"})));
-    assert_eq!(f.iter().map(|f| f.title.as_str()).collect::<Vec<_>>(), ["No problems found"]);
+    let at = found(&restarted("web-1", old, json!({"exitCode": 1, "reason": "Error"})));
+    assert_eq!(at[0].severity, Severity::Info);
     let just = found(&restarted("web-1", old - 1, json!({"exitCode": 1, "reason": "Error"})));
-    assert!(just[0].title.contains("restarted"), "{just:?}");
+    assert_eq!((just[0].severity, just[0].counts()), (Severity::Warn, true));
+    assert!(just[0].title.contains(": restarted "), "{just:?}");
+}
+
+#[test]
+fn a_pod_that_never_restarted_has_no_problems() {
+    let mut i = restarted("web-1", 72 * 60, json!({"exitCode": 1}));
+    i.target.data["status"]["containerStatuses"][0]["restartCount"] = json!(0);
+    assert_eq!(found(&i).iter().map(|f| f.title.as_str()).collect::<Vec<_>>(), ["No problems found"]);
+}
+
+#[test]
+fn an_older_restart_is_not_added_to_a_crash_loop() {
+    let mut i = crash("Error", 1);
+    i.target.data["status"]["containerStatuses"][0]["lastState"]["terminated"]["finishedAt"] = json!(ts(-72 * 60));
+    let f = found(&i);
+    assert_eq!(f.len(), 1, "{f:?}");
+    assert!(f[0].title.contains("crash loop"), "{}", f[0].title);
+}
+
+#[test]
+fn a_workload_lists_the_older_restarts_of_three_pods_at_most() {
+    let mut i = input(deploy(json!({"replicas": 5, "readyReplicas": 5})));
+    i.pods = (0..5)
+        .map(|n| pod(restarted_pod(&format!("web-{n}"), 72 * 60, json!({"exitCode": 20, "reason": "Error"}))))
+        .collect();
+    let f = found(&i);
+    let titles: Vec<_> = f.iter().map(|x| x.title.as_str()).collect();
+    assert_eq!(titles.len(), 3, "{titles:?}");
+    assert_eq!(titles[0], "web-0: web: last restarted 72m ago (Error, exit code 20)");
+    assert!(f.iter().all(|x| x.severity == Severity::Info && !x.counts()));
 }
 
 #[test]
@@ -1338,7 +1380,8 @@ fn last_runs_are_crash_loops_failing_init_containers_and_restarts() {
 
     // Nothing ran, or nothing ended badly: no logs to ask for.
     assert!(last_runs(&badimage()).is_empty());
-    assert!(last_runs(&restarted("web-1", pod_status::RECENT_RESTART, json!({"exitCode": 3}))).is_empty());
+    let older = restarted("web-1", pod_status::RECENT_RESTART, json!({"exitCode": 3}));
+    assert_eq!(last_runs(&older), [run("web-1", "web", true)], "an older restart is asked for too");
     let no_last = init_pod(json!({"waiting": {"reason": "CrashLoopBackOff"}}), json!({}));
     assert!(last_runs(&no_last).is_empty());
     assert!(last_runs(&between_restarts(Some("Never"), "Running")).is_empty(), "a plain failure is not asked for");
@@ -1348,6 +1391,24 @@ fn last_runs_are_crash_loops_failing_init_containers_and_restarts() {
     i.pods = (0..5).map(|n| pod(restarted_pod(&format!("web-{n}"), 4, json!({"exitCode": 1})))).collect();
     let pods: Vec<_> = last_runs(&i).into_iter().map(|r| r.pod).collect();
     assert_eq!(pods, ["web-0", "web-1", "web-2"]);
+}
+
+#[test]
+fn recent_runs_take_the_last_output_slots_before_older_restarts() {
+    let mut i = input(deploy(json!({"replicas": 5})));
+    let last = json!({"exitCode": 1});
+    i.pods = vec![
+        pod(restarted_pod("old-0", 72 * 60, last.clone())),
+        pod(restarted_pod("old-1", 72 * 60, last.clone())),
+        pod(restarted_pod("new-0", 4, last.clone())),
+        pod(restarted_pod("new-1", 4, last)),
+    ];
+    let pods: Vec<_> = last_runs(&i).into_iter().map(|r| r.pod).collect();
+    assert_eq!(pods, ["new-0", "new-1", "old-0"]);
+    // And an older restart shows what was fetched.
+    let mut one = restarted("web-1", 72 * 60, json!({"exitCode": 3}));
+    tail(&mut one, "web-1", "web", &["panic: boom"]);
+    assert_eq!(first(&one).detail, "Previous run ended 06:48:00 UTC\nlast output: panic: boom");
 }
 
 #[test]

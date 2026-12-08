@@ -60,15 +60,20 @@ pub struct Finding {
     pub detail: String,
     pub evidence: Evidence,
     pub group: Group,
+    /// A restart that already recovered (recent: Warn, older: Info): its story
+    /// is in the previous run's logs, so enter opens them. (A crash loop, an
+    /// error, still describes.)
+    pub restart: bool,
 }
 
 impl Finding {
-    /// A restart that already recovered: its story is in the previous run's
-    /// logs, so enter opens them. (A crash loop, an error, still describes.)
-    /// Only `recent_restart` makes Warn findings with previous-run evidence;
-    /// a new one would open logs too.
     pub fn opens_previous_logs(&self) -> bool {
-        self.severity == Severity::Warn && matches!(self.evidence, Evidence::Container { previous: true, .. })
+        self.restart
+    }
+
+    /// Whether the title counts it: an older restart is only for information.
+    pub fn counts(&self) -> bool {
+        !matches!(self.group, Group::Evidence | Group::Healthy) && (!self.restart || self.severity != Severity::Info)
     }
 
     fn in_group(mut self, group: Group) -> Self {
@@ -105,40 +110,54 @@ pub struct LastRun {
 pub const MAX_CLAIMS: usize = 5;
 /// Runs whose last lines are fetched per explain, at most.
 pub const MAX_LAST_RUNS: usize = 3;
+/// Pods whose older restarts a workload's explain lists, at most.
+const MAX_OLDER_PODS: usize = 3;
 
 /// The runs whose last lines [`explain`] shows: those of crash loops (an
 /// OOMKilled one too), failing init containers and recent restarts, pod by
 /// pod, init containers first; at most `MAX_LAST_RUNS`.
 pub fn last_runs(input: &ExplainInput) -> Vec<LastRun> {
     let target = input.target.types.as_ref().filter(|t| t.kind == "Pod").and_then(|_| typed::<Pod>(&input.target));
-    let mut out = Vec::new();
+    // Crash loops and recent restarts come first; older restarts fill what is left.
+    let (mut urgent, mut older) = (Vec::new(), Vec::new());
+    let mut older_pods = 0;
     for pod in target.iter().chain(&input.pods) {
         let restarted = restarts_failed(pod);
         let status = pod.status.as_ref();
         let init = status.and_then(|s| s.init_container_statuses.as_deref()).unwrap_or_default();
         let main = status.and_then(|s| s.container_statuses.as_deref()).unwrap_or_default();
         let none = |_: &str, _: bool| Evidence::None;
+        // (container, previous, whether the restart is an older one)
+        let restart = |cs| restart_finding(cs, input.now, "", &none).map(|f| (true, f.severity == Severity::Info));
         let init_runs = init.iter().map(|cs| match init_failure(cs) {
-            Some(_) => (cs, ended_run(cs, true).map(|(_, previous)| previous)),
-            None => (cs, recent_restart(cs, input.now, "", &none).map(|_| true)),
+            Some(_) => (cs, ended_run(cs, true).map(|(_, previous)| (previous, false))),
+            None => (cs, restart(cs)),
         });
         let main_runs = main.iter().map(|cs| match container_finding(cs, "", restarted, &none) {
-            Some(_) => (cs, ended_run(cs, restarted).map(|(_, previous)| previous)),
-            None => (cs, recent_restart(cs, input.now, "", &none).map(|_| true)),
+            Some(_) => (cs, ended_run(cs, restarted).map(|(_, previous)| (previous, false))),
+            None => (cs, restart(cs)),
         });
-        for (cs, previous) in init_runs.chain(main_runs) {
-            if let Some(previous) = previous {
-                out.push(LastRun {
-                    namespace: pod.metadata.namespace.clone().unwrap_or_default(),
-                    pod: pod.metadata.name.clone().unwrap_or_default(),
-                    container: cs.name.clone(),
-                    previous,
-                });
+        let mut pod_older = false;
+        for (cs, run) in init_runs.chain(main_runs) {
+            let Some((previous, is_older)) = run else { continue };
+            let run = LastRun {
+                namespace: pod.metadata.namespace.clone().unwrap_or_default(),
+                pod: pod.metadata.name.clone().unwrap_or_default(),
+                container: cs.name.clone(),
+                previous,
+            };
+            if !is_older {
+                urgent.push(run);
+            } else if target.is_some() || older_pods < MAX_OLDER_PODS {
+                pod_older = true;
+                older.push(run);
             }
         }
+        older_pods += usize::from(pod_older);
     }
-    out.truncate(MAX_LAST_RUNS);
-    out
+    urgent.extend(older);
+    urgent.truncate(MAX_LAST_RUNS);
+    urgent
 }
 
 /// Warning events older than this no longer say anything about now.
@@ -176,13 +195,19 @@ pub fn explain(input: &ExplainInput) -> Vec<Finding> {
     // A workload's own pods; a pod target is already covered above.
     if kind != "Pod" {
         let mut per_pod = Vec::new();
+        let mut older_pods = 0;
         for p in &input.pods {
             let label = format!("{}: ", p.metadata.name.as_deref().unwrap_or("?"));
-            per_pod.extend(
-                pod_findings(p, input, &label, &mut consumed)
-                    .into_iter()
-                    .map(|f| (f.title.strip_prefix(&label).unwrap_or(&f.title).to_owned(), f)),
-            );
+            let mut found = pod_findings(p, input, &label, &mut consumed);
+            // Older restarts are only for information: just the first few pods'.
+            let is_older = |f: &Finding| f.restart && f.severity == Severity::Info;
+            if found.iter().any(is_older) {
+                older_pods += 1;
+                if older_pods > MAX_OLDER_PODS {
+                    found.retain(|f| !is_older(f));
+                }
+            }
+            per_pod.extend(found.into_iter().map(|f| (f.title.strip_prefix(&label).unwrap_or(&f.title).to_owned(), f)));
         }
         out.extend(group_pod_findings(per_pod));
     }
@@ -296,7 +321,7 @@ fn typed<K: DeserializeOwned>(obj: &DynamicObject) -> Option<K> {
 }
 
 fn finding(severity: Severity, title: impl Into<String>, detail: impl Into<String>, evidence: Evidence) -> Finding {
-    Finding { severity, title: title.into(), detail: detail.into(), evidence, group: Group::Other }
+    Finding { severity, title: title.into(), detail: detail.into(), evidence, group: Group::Other, restart: false }
 }
 
 /// Evidence pointing at the explained object itself, with a plural resource name.
@@ -453,7 +478,7 @@ fn pod_findings(pod: &Pod, input: &ExplainInput, label: &str, consumed: &mut Con
     }
     for cs in init.iter().chain(statuses) {
         if !covered.contains(cs.name.as_str())
-            && let Some(f) = recent_restart(cs, now, label, &container)
+            && let Some(f) = restart_finding(cs, now, label, &container)
         {
             out.push(last_words(f, &cs.name).in_group(Group::Containers));
         }
@@ -507,8 +532,9 @@ fn exited(t: &ContainerStateTerminated, restarts: i32) -> String {
     s
 }
 
-/// A container that restarted within `RECENT_RESTART`, as the pods table shows it.
-fn recent_restart(
+/// A container that restarted: a Warn when within `RECENT_RESTART`, as the
+/// pods table shows it, else an Info line saying when it last did.
+fn restart_finding(
     cs: &ContainerStatus,
     now: i64,
     label: &str,
@@ -516,24 +542,25 @@ fn recent_restart(
 ) -> Option<Finding> {
     let t = cs.last_state.as_ref()?.terminated.as_ref()?;
     let finished = t.finished_at.as_ref()?.0.as_second();
-    if cs.restart_count <= 0 || now - finished >= pod_status::RECENT_RESTART {
+    if cs.restart_count <= 0 {
         return None;
     }
+    let recent = now - finished < pod_status::RECENT_RESTART;
     let mut buf = age::AgeBuf::default();
     let mut why: Vec<String> = t.reason.clone().filter(|r| !r.is_empty()).into_iter().collect();
     if let Some(sig) = t.signal.filter(|s| *s != 0) {
         why.push(format!("signal {sig}"));
     }
     why.push(format!("exit code {}", t.exit_code));
-    let title =
-        format!("{label}{}: restarted {} ago ({})", cs.name, age::format(finished, now, &mut buf), why.join(", "));
+    let (severity, when) = if recent { (Severity::Warn, "restarted") } else { (Severity::Info, "last restarted") };
+    let title = format!("{label}{}: {when} {} ago ({})", cs.name, age::format(finished, now, &mut buf), why.join(", "));
     let at = t.finished_at.as_ref()?.0.strftime("%H:%M:%S");
     let mut detail = format!("Previous run ended {at} UTC");
     // A run that never started (StartError) is stamped with the epoch.
     if let Some(started) = t.started_at.as_ref().map(|s| s.0.as_second()).filter(|s| *s > 0 && *s <= finished) {
         detail.push_str(&format!(" after {}", age::format(started, finished, &mut buf)));
     }
-    Some(finding(Severity::Warn, title, detail, evidence(&cs.name, true)))
+    Some(Finding { restart: true, ..finding(severity, title, detail, evidence(&cs.name, true)) })
 }
 
 /// Why an init container is failing and whether its logs live in the previous instance.
