@@ -1048,6 +1048,41 @@ fn explain_view_of_an_older_restart_is_info_without_a_finding_count() {
 }
 
 #[test]
+fn explain_view_of_a_pod_that_overcame_a_warning_shows_it_as_evidence() {
+    use crate::model::explain::{Evidence, Finding, Group, Severity};
+    let ok = Finding {
+        severity: Severity::Info,
+        title: "No problems found".into(),
+        detail: String::new(),
+        evidence: Evidence::None,
+        group: Group::Healthy,
+        restart: false,
+    };
+    let past = Finding {
+        severity: Severity::Info,
+        title: "16:13:20  FailedScheduling".into(),
+        detail: "0/3 nodes are available: 1 node(s) had untolerated taint.".into(),
+        evidence: Evidence::Events {
+            namespace: Some("argocd".into()),
+            uid: "u".into(),
+            label: "pod/argocd-application-controller-0".into(),
+        },
+        group: Group::Evidence,
+        restart: false,
+    };
+    let mut app = explain_app_of(
+        "argocd-application-controller-0",
+        "Pod/argocd-application-controller-0 is Running (1/1 ready) on local-k8s-cluster-worker2",
+        vec![ok, past],
+    );
+    let screen = render_at(&mut app, 90, 12);
+    assert!(screen.contains("explain pod/argocd-application-controller-0 · no findings"), "{screen}");
+    assert!(screen.contains("on local-k8s-cluster-worker2") && screen.contains("No problems found"), "{screen}");
+    assert!(screen.contains("Recent evidence") && screen.contains("FailedScheduling"), "{screen}");
+    insta::assert_snapshot!(screen);
+}
+
+#[test]
 fn explain_view_of_a_healthy_object_has_no_empty_headings() {
     use crate::model::explain::{Evidence, Finding, Group, Severity};
     let ok = Finding {

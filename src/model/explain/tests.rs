@@ -1459,3 +1459,89 @@ fn a_first_failure_or_one_during_deletion_is_not_a_crash_loop() {
     assert_eq!(first(&deleting).title, "web: failed (Error)");
     assert!(last_runs(&deleting).is_empty());
 }
+
+// --- warnings a pod has since overcome ------------------------------------------
+
+fn running_on_node(conditions: Value) -> ExplainInput {
+    let mut p = pod_json(
+        "web-1",
+        json!({"phase": "Running", "conditions": conditions,
+            "containerStatuses": [{"name": "web", "ready": true, "restartCount": 0, "image": "x", "imageID": "",
+                "state": {"running": {"startedAt": ts(-500)}}}]}),
+    );
+    p["spec"]["nodeName"] = json!("local-k8s-cluster-worker2");
+    input(p)
+}
+
+fn conditions(scheduled: i64, ready: i64) -> Value {
+    json!([{"type": "PodScheduled", "status": "True", "lastTransitionTime": ts(scheduled)},
+        {"type": "Ready", "status": "True", "lastTransitionTime": ts(ready)}])
+}
+
+fn titles(i: &ExplainInput) -> Vec<String> {
+    explain(i).into_iter().filter(|f| f.counts()).map(|f| f.title).collect()
+}
+
+#[test]
+fn failed_scheduling_before_the_pod_was_scheduled_is_evidence_only() {
+    let mut i = running_on_node(conditions(-1001, -960));
+    i.events = vec![event(warning("FailedScheduling", "untolerated taint", Some(-1002), None))];
+    assert!(titles(&i).is_empty(), "{:?}", titles(&i));
+    let f = explain(&i);
+    assert!(f.iter().any(|f| f.title == "No problems found"));
+    assert!(f.iter().any(|f| f.group == Group::Evidence && f.title.ends_with("FailedScheduling")));
+    assert_eq!(headline(&i), "Pod/web-1 is Running (1/1 ready) on local-k8s-cluster-worker2");
+}
+
+#[test]
+fn failed_scheduling_after_the_scheduled_transition_stays_a_finding() {
+    let mut i = running_on_node(conditions(-1001, -960));
+    i.events = vec![event(warning("FailedScheduling", "rescheduling", Some(-30), None))];
+    assert_eq!(titles(&i), ["FailedScheduling ×1"]);
+}
+
+#[test]
+fn a_readiness_warning_before_ready_is_evidence_only() {
+    let mut i = running_on_node(conditions(-1001, -960));
+    i.events = vec![event(warning("Unhealthy", "Readiness probe failed", Some(-980), None))];
+    assert!(titles(&i).is_empty());
+    assert!(explain(&i).iter().any(|f| f.group == Group::Evidence && f.title.ends_with("Unhealthy")));
+}
+
+#[test]
+fn a_warning_after_ready_stays_a_finding() {
+    let mut i = running_on_node(conditions(-1001, -960));
+    i.events = vec![event(warning("Unhealthy", "Liveness probe failed", Some(-30), None))];
+    assert_eq!(titles(&i), ["liveness probe failing"]);
+}
+
+#[test]
+fn a_warning_on_a_pod_that_is_not_ready_stays_a_finding() {
+    let mut i = pod_target(
+        "web-1",
+        json!({"phase": "Running", "conditions": [{"type": "Ready", "status": "False", "lastTransitionTime": ts(-100)}]}),
+    );
+    i.events = vec![event(warning("Unhealthy", "Readiness probe failed", Some(-30), None))];
+    assert_eq!(titles(&i), ["Unhealthy ×1"]);
+}
+
+#[test]
+fn overcome_uses_event_time_or_series_when_last_timestamp_is_absent() {
+    let mut i = running_on_node(conditions(-1001, -960));
+    let mut by_event_time = warning("Unhealthy", "early", None, None);
+    by_event_time["eventTime"] = json!(ts(-980));
+    let mut late_series = warning("BackOff", "late", None, None);
+    late_series["series"] = json!({"count": 2, "lastObservedTime": ts(-20)});
+    i.events = vec![event(by_event_time), event(late_series)];
+    assert_eq!(titles(&i), ["BackOff ×2"]);
+}
+
+#[test]
+fn a_workloads_pod_events_it_overcame_are_not_findings() {
+    let mut d = input(json!({"apiVersion": "apps/v1", "kind": "Deployment",
+        "metadata": {"name": "web", "namespace": "shop", "uid": "uid-d"},
+        "spec": {"replicas": 1}, "status": {"replicas": 1, "readyReplicas": 1, "availableReplicas": 1}}));
+    d.pods = vec![typed::<Pod>(&running_on_node(conditions(-1001, -960)).target).unwrap()];
+    d.events = vec![event(warning("FailedScheduling", "untolerated taint", Some(-1002), None))];
+    assert!(titles(&d).is_empty(), "{:?}", titles(&d));
+}
