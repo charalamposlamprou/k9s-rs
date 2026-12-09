@@ -140,13 +140,25 @@ pub const MAX_LAST_RUNS: usize = 3;
 /// Pods whose older restarts a workload's explain lists, at most.
 const MAX_OLDER_PODS: usize = 3;
 
-/// The runs whose last lines [`explain`] shows: those of crash loops (an
-/// OOMKilled one too), failing init containers and recent restarts, pod by
-/// pod, init containers first; at most `MAX_LAST_RUNS`.
+/// How soon a run's last lines are fetched, first first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Urgency {
+    /// A crash loop, a failing init container, a recent restart.
+    Crash,
+    /// A run that failed and is not restarted (a Job's), an init container still running.
+    Stopped,
+    /// An older restart.
+    Older,
+}
+
+/// The runs whose last lines [`explain`] shows, at most `MAX_LAST_RUNS`:
+/// those of crash loops (an OOMKilled one too), failing init containers and
+/// recent restarts first; then failed runs that are not restarted and init
+/// containers still running (their current run); then older restarts. Pod
+/// by pod, init containers first.
 pub fn last_runs(input: &ExplainInput) -> Vec<LastRun> {
     let target = input.target.types.as_ref().filter(|t| t.kind == "Pod").and_then(|_| typed::<Pod>(&input.target));
-    // Crash loops and recent restarts come first; older restarts fill what is left.
-    let (mut urgent, mut older) = (Vec::new(), Vec::new());
+    let (mut crash, mut stopped, mut older) = (Vec::new(), Vec::new(), Vec::new());
     let mut older_pods = 0;
     for pod in target.iter().chain(&input.pods) {
         let restarted = restarts_failed(pod);
@@ -154,37 +166,48 @@ pub fn last_runs(input: &ExplainInput) -> Vec<LastRun> {
         let init = status.and_then(|s| s.init_container_statuses.as_deref()).unwrap_or_default();
         let main = status.and_then(|s| s.container_statuses.as_deref()).unwrap_or_default();
         let none = |_: &str, _: bool| Evidence::None;
-        // (container, previous, whether the restart is an older one)
-        let restart = |cs| restart_finding(cs, input.now, "", &none).map(|f| (true, f.severity == Severity::Info));
+        // (previous, urgency)
+        let restart = |cs| {
+            restart_finding(cs, input.now, "", &none)
+                .map(|f| (true, if f.severity == Severity::Info { Urgency::Older } else { Urgency::Crash }))
+        };
         let init_runs = init.iter().map(|cs| match init_failure(cs) {
-            Some(_) => (cs, ended_run(cs, true).map(|(_, previous)| (previous, false))),
+            Some(_) => (cs, ended_run(cs, true).map(|(_, previous)| (previous, Urgency::Crash))),
+            None if init_still_running(pod, cs, input.now).is_some() => (cs, Some((false, Urgency::Stopped))),
             None => (cs, restart(cs)),
         });
         let main_runs = main.iter().map(|cs| match container_finding(cs, "", restarted, None, &none) {
-            Some(_) => (cs, ended_run(cs, restarted).map(|(_, previous)| (previous, false))),
+            Some(_) => {
+                let failed = failed_run(cs).map(|_| (false, Urgency::Stopped));
+                (cs, ended_run(cs, restarted).map(|(_, previous)| (previous, Urgency::Crash)).or(failed))
+            }
             None => (cs, restart(cs)),
         });
         let mut pod_older = false;
         for (cs, run) in init_runs.chain(main_runs) {
-            let Some((previous, is_older)) = run else { continue };
+            let Some((previous, urgency)) = run else { continue };
             let run = LastRun {
                 namespace: pod.metadata.namespace.clone().unwrap_or_default(),
                 pod: pod.metadata.name.clone().unwrap_or_default(),
                 container: cs.name.clone(),
                 previous,
             };
-            if !is_older {
-                urgent.push(run);
-            } else if target.is_some() || older_pods < MAX_OLDER_PODS {
-                pod_older = true;
-                older.push(run);
+            match urgency {
+                Urgency::Crash => crash.push(run),
+                Urgency::Stopped => stopped.push(run),
+                Urgency::Older if target.is_some() || older_pods < MAX_OLDER_PODS => {
+                    pod_older = true;
+                    older.push(run);
+                }
+                Urgency::Older => {}
             }
         }
         older_pods += usize::from(pod_older);
     }
-    urgent.extend(older);
-    urgent.truncate(MAX_LAST_RUNS);
-    urgent
+    crash.extend(stopped);
+    crash.extend(older);
+    crash.truncate(MAX_LAST_RUNS);
+    crash
 }
 
 /// Warning events older than this no longer say anything about now.
@@ -266,10 +289,17 @@ pub fn headline(input: &ExplainInput) -> String {
     let summary = match kind {
         "Pod" => {
             let s = pod_status::summarize(t);
-            let node = typed::<Pod>(t).and_then(|p| p.spec?.node_name).filter(|n| !n.is_empty());
+            let pod = typed::<Pod>(t);
+            let node = pod.as_ref().and_then(|p| p.spec.as_ref()?.node_name.clone()).filter(|n| !n.is_empty());
+            // A pod that has ended has nothing to be ready for.
+            let phase = pod.as_ref().and_then(|p| p.status.as_ref()?.phase.clone());
+            let ready = match phase.as_deref() {
+                Some("Succeeded" | "Failed") => String::new(),
+                _ => format!(" ({} ready)", s.ready),
+            };
             Some(match node {
-                Some(n) => format!("{} ({} ready) on {n}", s.status, s.ready),
-                None => format!("{} ({} ready)", s.status, s.ready),
+                Some(n) => format!("{}{ready} on {n}", s.status),
+                None => format!("{}{ready}", s.status),
             })
         }
         "Deployment" => typed::<Deployment>(t).map(|d| {
@@ -454,6 +484,19 @@ fn pod_findings(pod: &Pod, input: &ExplainInput, label: &str, consumed: &mut Con
             let f = finding(Severity::Error, title, detail, container(&cs.name, previous));
             out.push(last_words(f, &cs.name).in_group(Group::Containers));
             covered.insert(cs.name.as_str());
+        } else if let Some(started) = init_still_running(pod, cs, now) {
+            let mut buf = age::AgeBuf::default();
+            let ran = age::format(started, now, &mut buf);
+            let waiting = waiting_on_init(pod, &cs.name);
+            let wait = if waiting.len() == 1 { "waits" } else { "wait" };
+            let title = format!(
+                "{label}init container {} still running for {ran}; {} {wait} for it",
+                cs.name,
+                waiting.join(", ")
+            );
+            let f = finding(Severity::Warn, title, "", container(&cs.name, false));
+            out.push(last_words(f, &cs.name).in_group(Group::Containers));
+            covered.insert(cs.name.as_str());
         }
     }
 
@@ -507,6 +550,8 @@ fn pod_findings(pod: &Pod, input: &ExplainInput, label: &str, consumed: &mut Con
                 .in_group(Group::Containers),
         );
     }
+    // Placed here, but only once the restarts below are known: a kill it explains takes it in.
+    let mut liveness = None;
     if let Some(e) = probe("Liveness probe") {
         consume(&["Unhealthy"]);
         // The message does not name the container; the event's fieldPath does.
@@ -517,12 +562,11 @@ fn pod_findings(pod: &Pod, input: &ExplainInput, label: &str, consumed: &mut Con
             Some(n) => spec_of(n),
             None => pod.spec.as_ref().and_then(|s| s.containers.iter().find(|c| c.liveness_probe.is_some())),
         };
-        let detail =
-            probe_detail(e.message.as_deref().unwrap_or_default(), spec.and_then(|c| c.liveness_probe.as_ref()), spec);
-        out.push(
-            finding(Severity::Warn, format!("{label}liveness probe failing"), detail, evidence)
-                .in_group(Group::Containers),
-        );
+        let probe = spec.and_then(|c| c.liveness_probe.as_ref());
+        let detail = probe_detail(e.message.as_deref().unwrap_or_default(), probe, spec);
+        let f = finding(Severity::Warn, format!("{label}liveness probe failing"), detail, evidence)
+            .in_group(Group::Containers);
+        liveness = Some((out.len(), named.or(spec.map(|c| c.name.as_str())), f));
     }
     // Failed for a reason no container shows (shutdown, node affinity, admission, deadline).
     if out.is_empty()
@@ -541,7 +585,100 @@ fn pod_findings(pod: &Pod, input: &ExplainInput, label: &str, consumed: &mut Con
             out.push(last_words(f, &cs.name).in_group(Group::Containers));
         }
     }
+    if let Some((at, name, f)) = liveness {
+        // A container its liveness probe killed: one finding says both.
+        let killed = name.and_then(|n| {
+            out.iter_mut().find(|f| {
+                matches!(&f.evidence, Evidence::Container { container, .. } if container == n)
+                    && f.detail.lines().any(|l| l.ends_with(KILLED))
+            })
+        });
+        match killed {
+            Some(k) => k.detail = by_liveness(&k.detail, &f.detail),
+            None => out.insert(at.min(out.len()), f),
+        }
+    }
     out
+}
+
+/// What a SIGKILL line says when nothing more is known.
+const KILLED: &str = "killed (SIGKILL) \u{2014} a failed liveness probe, the node out of memory, or a kill from inside";
+
+/// The line a run killed by a signal adds: `exit 137: killed (SIGKILL) — …`,
+/// `exit 143: stopped (SIGTERM)`. None for an OOM kill, which says so itself.
+fn kill_line(t: &ContainerStateTerminated) -> Option<String> {
+    if t.reason.as_deref() == Some("OOMKilled") {
+        return None;
+    }
+    let by = |code: i32, signal: i32| match t.exit_code == code {
+        true => format!("exit {code}"),
+        false => format!("signal {signal}"),
+    };
+    match (t.exit_code, t.signal) {
+        (137, _) | (_, Some(9)) => Some(format!("{}: {KILLED}", by(137, 9))),
+        (143, _) | (_, Some(15)) => Some(format!("{}: stopped (SIGTERM)", by(143, 15))),
+        _ => None,
+    }
+}
+
+/// `detail` with its SIGKILL line saying the liveness probe did it,
+/// followed by all the probe finding said (`probe`: the failure, what the
+/// probe checks, what a refused connection proves).
+fn by_liveness(detail: &str, probe: &str) -> String {
+    let mut lines = Vec::new();
+    for line in detail.lines() {
+        match line.strip_suffix(KILLED) {
+            Some(head) => {
+                lines.push(format!("{head}killed by its liveness probe"));
+                lines.extend(probe.lines().filter(|l| !l.trim().is_empty()).map(str::to_owned));
+            }
+            None => lines.push(line.to_owned()),
+        }
+    }
+    lines.join("\n")
+}
+
+/// Init containers that have run this long are holding the pod up, not starting it.
+const INIT_STARTUP: i64 = 30;
+
+/// When an init container of a pod not yet started began the run that still
+/// holds the pod up, if it has gone on for `INIT_STARTUP`. A native sidecar
+/// (an init container with restartPolicy Always) runs on by design.
+fn init_still_running(pod: &Pod, cs: &ContainerStatus, now: i64) -> Option<i64> {
+    if pod.status.as_ref().and_then(|s| s.phase.as_deref()) != Some("Pending") {
+        return None;
+    }
+    let spec = pod.spec.as_ref().and_then(|s| s.init_containers.as_ref());
+    if spec.into_iter().flatten().any(|c| c.name == cs.name && c.restart_policy.as_deref() == Some("Always")) {
+        return None;
+    }
+    let started = cs.state.as_ref()?.running.as_ref()?.started_at.as_ref()?.0.as_second();
+    (now - started >= INIT_STARTUP).then_some(started)
+}
+
+/// The containers waiting for init container `init` to finish
+/// (PodInitializing); without statuses saying so, the pod's containers.
+fn waiting_on_init(pod: &Pod, init: &str) -> Vec<String> {
+    let status = pod.status.as_ref();
+    let statuses = status.and_then(|s| s.init_container_statuses.as_deref()).unwrap_or_default().iter();
+    let statuses = statuses.chain(status.and_then(|s| s.container_statuses.as_deref()).unwrap_or_default());
+    let waiting: Vec<String> = statuses
+        .filter(|c| c.name != init)
+        .filter(|c| {
+            let w = c.state.as_ref().and_then(|s| s.waiting.as_ref());
+            w.and_then(|w| w.reason.as_deref()) == Some("PodInitializing")
+        })
+        .map(|c| c.name.clone())
+        .collect();
+    if !waiting.is_empty() {
+        return waiting;
+    }
+    pod.spec.as_ref().map(|s| s.containers.iter().map(|c| c.name.clone()).collect()).unwrap_or_default()
+}
+
+/// The current run of a container that ended badly (a run that is not restarted, or not yet).
+fn failed_run(cs: &ContainerStatus) -> Option<&ContainerStateTerminated> {
+    cs.state.as_ref()?.terminated.as_ref().filter(|t| t.exit_code != 0)
 }
 
 /// Events a failing container's finding explains: pulls, inspections, back-offs.
@@ -587,6 +724,10 @@ fn exited(t: &ContainerStateTerminated, restarts: i32) -> String {
         s.push('\n');
         s.push_str(m);
     }
+    if let Some(k) = kill_line(t) {
+        s.push('\n');
+        s.push_str(&k);
+    }
     s
 }
 
@@ -617,6 +758,10 @@ fn restart_finding(
     // A run that never started (StartError) is stamped with the epoch.
     if let Some(started) = t.started_at.as_ref().map(|s| s.0.as_second()).filter(|s| *s > 0 && *s <= finished) {
         detail.push_str(&format!(" after {}", age::format(started, finished, &mut buf)));
+    }
+    if let Some(k) = kill_line(t) {
+        detail.push('\n');
+        detail.push_str(&k);
     }
     Some(Finding { restart: true, ..finding(severity, title, detail, evidence(&cs.name, true)) })
 }
@@ -701,6 +846,10 @@ fn container_finding(
         }
         if let Some(m) = t.message.as_deref().filter(|m| !m.is_empty()) {
             detail.push_str(&format!(": {m}"));
+        }
+        if let Some(k) = kill_line(t) {
+            detail.push('\n');
+            detail.push_str(&k);
         }
         return Some(finding(Severity::Error, title, detail, evidence(name, false)));
     }

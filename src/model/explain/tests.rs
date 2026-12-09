@@ -1398,7 +1398,8 @@ fn last_runs_are_crash_loops_failing_init_containers_and_restarts() {
     assert_eq!(last_runs(&older), [run("web-1", "web", true)], "an older restart is asked for too");
     let no_last = init_pod(json!({"waiting": {"reason": "CrashLoopBackOff"}}), json!({}));
     assert!(last_runs(&no_last).is_empty());
-    assert!(last_runs(&between_restarts(Some("Never"), "Running")).is_empty(), "a plain failure is not asked for");
+    // A failure that is not restarted: the run that failed, still the current one.
+    assert_eq!(last_runs(&between_restarts(Some("Never"), "Running")), [run("web-1", "web", false)]);
 
     // A workload's pods, at most three.
     let mut i = input(deploy(json!({"replicas": 5})));
@@ -1455,12 +1456,13 @@ fn a_first_failure_or_one_during_deletion_is_not_a_crash_loop() {
     let mut first_failure = between_restarts(None, "Running");
     first_failure.target.data["status"]["containerStatuses"][0]["restartCount"] = json!(0);
     assert_eq!(first(&first_failure).title, "web: failed (Error)");
-    assert!(last_runs(&first_failure).is_empty());
+    // Its current run is the failed one.
+    assert_eq!(last_runs(&first_failure), [run("web-1", "web", false)]);
 
     let mut deleting = between_restarts(None, "Running");
-    deleting.target.data["metadata"]["deletionTimestamp"] = json!(ts(-5));
+    deleting.target.metadata.deletion_timestamp = serde_json::from_value(json!(ts(-5))).unwrap();
     assert_eq!(first(&deleting).title, "web: failed (Error)");
-    assert!(last_runs(&deleting).is_empty());
+    assert_eq!(last_runs(&deleting), [run("web-1", "web", false)]);
 }
 
 // --- warnings a pod has since overcome ------------------------------------------
@@ -2049,4 +2051,212 @@ fn declared_ports_are_not_listed_for_other_probe_failures() {
         "Readiness probe failed: HTTP probe failed with statuscode: 503",
     );
     assert!(!probe_detail(&i, "readiness probe failing").contains("declares"));
+}
+
+// --- init containers still running, job failures, kills, completed pods -------
+
+/// A Pending pod whose init container `wait` has run for `ran` seconds; `app` waits for it.
+fn init_running(ran: i64, init_spec: Value) -> ExplainInput {
+    let mut p = pod_json(
+        "web-1",
+        json!({"phase": "Pending",
+            "initContainerStatuses": [{"name": "wait", "ready": false, "restartCount": 0, "image": "x", "imageID": "",
+                "started": true, "state": {"running": {"startedAt": ts(-ran)}}}],
+            "containerStatuses": [{"name": "app", "ready": false, "restartCount": 0, "image": "x", "imageID": "",
+                "state": {"waiting": {"reason": "PodInitializing"}}}]}),
+    );
+    p["spec"]["initContainers"] = json!([init_spec]);
+    p["spec"]["containers"] = json!([{"name": "app", "image": "x"}]);
+    input(p)
+}
+
+/// The target of `i` as JSON, to build on.
+fn json_of(i: &ExplainInput) -> Value {
+    serde_json::to_value(&i.target).unwrap()
+}
+
+fn run(pod: &str, container: &str, previous: bool) -> LastRun {
+    LastRun { namespace: "shop".into(), pod: pod.into(), container: container.into(), previous }
+}
+
+#[test]
+fn an_init_container_still_running_after_a_while_holds_up_the_pod() {
+    let mut i = init_running(12 * 60, json!({"name": "wait", "image": "x"}));
+    let f = found(&i);
+    assert_eq!(f.len(), 1, "{f:?}");
+    assert_eq!(f[0].severity, Severity::Warn);
+    assert_eq!(f[0].group, Group::Containers);
+    assert_eq!(f[0].title, "init container wait still running for 12m; app waits for it");
+    assert_eq!(
+        f[0].evidence,
+        Evidence::Container {
+            namespace: "shop".into(),
+            pod: "web-1".into(),
+            container: "wait".into(),
+            previous: false,
+            uid: Some("uid-web-1".into())
+        }
+    );
+    // Its current run's output is asked for, and shown.
+    assert_eq!(last_runs(&i), [run("web-1", "wait", false)]);
+    tail(&mut i, "web-1", "wait", &["waiting for db", "waiting for db"]);
+    assert_eq!(first(&i).detail, "last output: waiting for db\nlast output: waiting for db");
+}
+
+#[test]
+fn an_init_container_running_for_seconds_is_normal_startup() {
+    let i = init_running(10, json!({"name": "wait", "image": "x"}));
+    assert_eq!(first(&i).title, "No problems found");
+    assert!(last_runs(&i).is_empty());
+}
+
+#[test]
+fn a_native_sidecar_is_not_an_init_container_still_running() {
+    let i = init_running(12 * 60, json!({"name": "wait", "image": "x", "restartPolicy": "Always"}));
+    assert_eq!(first(&i).title, "No problems found");
+    assert!(last_runs(&i).is_empty());
+}
+
+#[test]
+fn several_containers_waiting_on_an_init_container_are_named() {
+    let mut i = init_running(12 * 60, json!({"name": "wait", "image": "x"}));
+    let status = &mut i.target.data["status"]["containerStatuses"];
+    status.as_array_mut().unwrap().push(json!({"name": "proxy", "ready": false, "restartCount": 0, "image": "x",
+        "imageID": "", "state": {"waiting": {"reason": "PodInitializing"}}}));
+    assert_eq!(first(&i).title, "init container wait still running for 12m; app, proxy wait for it");
+}
+
+/// A Job's pod (restartPolicy Never) whose container exited `exit`.
+fn job_pod(name: &str, exit: i32, reason: &str) -> Value {
+    let mut p = pod_json(
+        name,
+        json!({"phase": "Failed", "containerStatuses": [{"name": "web", "ready": false, "restartCount": 0,
+            "image": "x", "imageID": "", "state": {"terminated": {"exitCode": exit, "reason": reason}}}]}),
+    );
+    p["spec"]["restartPolicy"] = json!("Never");
+    p
+}
+
+#[test]
+fn a_failed_run_without_restarts_shows_its_last_output() {
+    let mut i = input(job_pod("etl-abc", 3, "Error"));
+    assert_eq!(last_runs(&i), [run("etl-abc", "web", false)]);
+    tail(&mut i, "etl-abc", "web", &["boom"]);
+    let f = first(&i);
+    assert_eq!(f.title, "web: failed (Error)");
+    assert_eq!(f.detail, "exit code 3, reason Error\nlast output: boom");
+
+    // A Job's pods, too.
+    let mut i = input(job("etl", -100, true));
+    i.pods = vec![pod(job_pod("etl-a", 3, "Error")), pod(job_pod("etl-b", 3, "Error"))];
+    assert_eq!(last_runs(&i), [run("etl-a", "web", false), run("etl-b", "web", false)]);
+}
+
+#[test]
+fn crash_loops_take_the_last_output_slots_before_failed_runs_and_running_init_containers() {
+    let mut i = input(deploy(json!({"replicas": 5})));
+    i.pods = vec![
+        pod(job_pod("failed-0", 1, "Error")),
+        pod(json_of(&init_running(12 * 60, json!({"name": "wait", "image": "x"})))),
+        pod(job_pod("failed-1", 1, "Error")),
+    ];
+    i.pods[1].metadata.name = Some("init-0".into());
+    let mut crashing: Pod = pod(json_of(&crash("Error", 1)));
+    crashing.metadata.name = Some("crash-0".into());
+    i.pods.push(crashing);
+    let pods: Vec<_> = last_runs(&i).into_iter().map(|r| r.pod).collect();
+    assert_eq!(pods, ["crash-0", "failed-0", "init-0"]);
+}
+
+#[test]
+fn exit_137_without_a_liveness_failure_says_what_kills() {
+    let f = first(&crash("Error", 137));
+    assert_eq!(
+        f.detail,
+        "exited with code 137 (Error), 5 restarts\nboom\n\
+         exit 137: killed (SIGKILL) \u{2014} a failed liveness probe, the node out of memory, or a kill from inside"
+    );
+    // A signal 9 says the same.
+    let mut i = crash("Error", 1);
+    i.target.data["status"]["containerStatuses"][0]["lastState"]["terminated"]["signal"] = json!(9);
+    assert!(first(&i).detail.contains("killed (SIGKILL)"), "{}", first(&i).detail);
+    // OOMKilled has its own finding.
+    assert!(!first(&crash("OOMKilled", 137)).detail.contains("SIGKILL"));
+    // A run that is not restarted too.
+    let f = first(&input(job_pod("etl-abc", 137, "Error")));
+    assert!(f.detail.ends_with("a kill from inside"), "{}", f.detail);
+}
+
+#[test]
+fn exit_143_says_stopped() {
+    let f = first(&crash("Error", 143));
+    assert_eq!(f.detail, "exited with code 143 (Error), 5 restarts\nboom\nexit 143: stopped (SIGTERM)");
+}
+
+#[test]
+fn exit_137_with_its_liveness_probe_failing_is_one_finding() {
+    let mut p = json_of(&crash("Error", 137));
+    p["spec"]["containers"][0]["livenessProbe"] =
+        json!({"exec": {"command": ["false"]}, "periodSeconds": 5, "failureThreshold": 2});
+    let mut i = input(p);
+    let mut e = warning("Unhealthy", "Liveness probe failed: ", Some(-30), Some(46));
+    e["involvedObject"]["fieldPath"] = json!("spec.containers{web}");
+    i.events = vec![event(e)];
+    tail(&mut i, "web-1", "web", &["serving"]);
+    let f = found(&i);
+    assert_eq!(f.iter().map(|f| f.title.as_str()).collect::<Vec<_>>(), ["web: crash loop"], "{f:?}");
+    assert_eq!(
+        f[0].detail,
+        "exited with code 137 (Error), 5 restarts\nboom\n\
+         exit 137: killed by its liveness probe\nLiveness probe failed (no output)\n\
+         checks: exec false every 5s, fails after 2\nlast output: serving"
+    );
+
+    // Another container's liveness failure is not merged.
+    let mut i = crash("Error", 137);
+    let mut e = warning("Unhealthy", "Liveness probe failed: ", Some(-30), Some(46));
+    e["involvedObject"]["fieldPath"] = json!("spec.containers{other}");
+    i.events = vec![event(e)];
+    let f = found(&i);
+    assert_eq!(f.len(), 2, "{f:?}");
+    assert!(f[0].detail.contains("killed (SIGKILL)"), "{}", f[0].detail);
+}
+
+#[test]
+fn headline_of_a_finished_pod_has_no_ready_count() {
+    let mut p = pod_json(
+        "etl-abc",
+        json!({"phase": "Succeeded", "containerStatuses": [{"name": "web", "ready": false, "restartCount": 0,
+            "image": "x", "imageID": "", "state": {"terminated": {"exitCode": 0, "reason": "Completed"}}}]}),
+    );
+    p["spec"]["nodeName"] = json!("worker2");
+    assert_eq!(headline(&input(p)), "Pod/etl-abc is Completed on worker2");
+    assert_eq!(headline(&input(job_pod("etl-abc", 3, "Error"))), "Pod/etl-abc is Error");
+}
+
+#[test]
+fn a_liveness_kill_keeps_everything_the_probe_finding_said() {
+    let mut p = json_of(&crash("Error", 137));
+    p["spec"]["containers"][0]["livenessProbe"] = json!({"httpGet": {"path": "/healthz", "port": 8080}});
+    p["spec"]["containers"][0]["ports"] = json!([{"containerPort": 3000, "name": "http"}]);
+    let mut i = input(p);
+    let mut e = warning(
+        "Unhealthy",
+        "Liveness probe failed: Get \"http://10.244.1.15:8080/healthz\": dial tcp 10.244.1.15:8080: connect: connection refused",
+        Some(-30),
+        Some(9),
+    );
+    e["involvedObject"]["fieldPath"] = json!("spec.containers{web}");
+    i.events = vec![event(e)];
+    let f = found(&i);
+    assert_eq!(f.len(), 1, "{f:?}");
+    assert_eq!(
+        f[0].detail,
+        "exited with code 137 (Error), 5 restarts\nboom\n\
+         exit 137: killed by its liveness probe\n\
+         Liveness probe failed: Get \"http://10.244.1.15:8080/healthz\": dial tcp 10.244.1.15:8080: connect: connection refused\n\
+         checks: GET :8080/healthz every 10s, fails after 3\n\
+         nothing accepts connections on 10.244.1.15:8080 \u{2014} the app may listen on another port, or only on localhost\n\
+         container declares port 3000 (http)"
+    );
 }

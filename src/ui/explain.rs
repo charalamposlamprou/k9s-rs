@@ -11,7 +11,16 @@ use crate::app::ExplainView;
 use crate::model::explain::{Finding, Severity};
 
 /// Columns a detail is indented by: under the title, past the mark.
-const INDENT: usize = 2;
+pub(crate) const INDENT: usize = 2;
+
+/// A finding's mark: `✗` an error, `!` a warning, `i` information.
+pub(crate) fn mark(severity: Severity) -> &'static str {
+    match severity {
+        Severity::Error => "✗",
+        Severity::Warn => "!",
+        Severity::Info => "i",
+    }
+}
 
 pub fn draw(buf: &mut Buffer, area: Rect, view: &mut ExplainView) {
     let mut title = vec![Span::styled(format!(" {} ", view.title()), theme::title())];
@@ -72,11 +81,12 @@ pub fn draw(buf: &mut Buffer, area: Rect, view: &mut ExplainView) {
                 break;
             }
         }
-        let (mark, style) = match finding.severity {
-            Severity::Error => ("✗", theme::error()),
-            Severity::Warn => ("!", theme::warn()),
-            Severity::Info => ("i", theme::label()),
+        let style = match finding.severity {
+            Severity::Error => theme::error(),
+            Severity::Warn => theme::warn(),
+            Severity::Info => theme::label(),
         };
+        let mark = mark(finding.severity);
         let mark_style = if selected { theme::selected() } else { style };
         let title_style = if selected { theme::selected() } else { Style::new() }.add_modifier(Modifier::BOLD);
         if selected {
@@ -115,7 +125,7 @@ fn detail_lines(f: &Finding, width: usize, wrapped: bool) -> Vec<String> {
 
 /// `text` broken into lines of at most `width` characters: at spaces where
 /// it can be, inside a word where it can't. Newlines stay.
-fn wrap(text: &str, width: usize) -> Vec<String> {
+pub(crate) fn wrap(text: &str, width: usize) -> Vec<String> {
     let width = width.max(1);
     let mut out = Vec::new();
     for para in text.lines() {

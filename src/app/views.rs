@@ -972,16 +972,7 @@ impl ExplainView {
     /// "explain deployment/web", with the findings count once there are some. Recent
     /// evidence is not a finding and is not counted.
     pub fn title(&self) -> String {
-        let base = format!("explain {}/{}", self.target.kind.singular, self.target.name);
-        if self.findings.is_empty() {
-            return base;
-        }
-        let n = self.findings.iter().filter(|f| f.counts()).count();
-        match n {
-            0 => format!("{base} · no findings"),
-            1 => format!("{base} · 1 finding"),
-            n => format!("{base} · {n} findings"),
-        }
+        explain_title(&self.target.kind.singular, &self.target.name, &self.findings)
     }
 
     pub fn selected_finding(&self) -> Option<&Finding> {
@@ -996,6 +987,21 @@ impl ExplainView {
     /// Findings per page for page up/down: each takes a few lines.
     pub fn page(&self) -> isize {
         (self.height / 3).max(1) as isize
+    }
+}
+
+/// "explain deployment/web · 2 findings": the explain view's title, and
+/// `k9s-rs explain`'s first line. Without findings yet (loading), just
+/// what is explained; recent evidence is not a finding and is not counted.
+pub fn explain_title(singular: &str, name: &str, findings: &[Finding]) -> String {
+    let base = format!("explain {singular}/{name}");
+    if findings.is_empty() {
+        return base;
+    }
+    match findings.iter().filter(|f| f.counts()).count() {
+        0 => format!("{base} · no findings"),
+        1 => format!("{base} · 1 finding"),
+        n => format!("{base} · {n} findings"),
     }
 }
 
