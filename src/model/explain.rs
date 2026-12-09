@@ -211,7 +211,11 @@ pub fn explain(input: &ExplainInput) -> Vec<Finding> {
         }
         out.extend(group_pod_findings(per_pod));
     }
-    out.extend(warning_events(&input.events, input.now, &consumed));
+    let pods: Vec<Pod> = match kind {
+        "Pod" => typed::<Pod>(t).into_iter().collect(),
+        _ => input.pods.clone(),
+    };
+    out.extend(warning_events(&input.events, input.now, &consumed, &pods));
     if out.is_empty() {
         out.push(finding(Severity::Info, "No problems found", "", Evidence::None).in_group(Group::Healthy));
     }
@@ -231,7 +235,11 @@ pub fn headline(input: &ExplainInput) -> String {
     let summary = match kind {
         "Pod" => {
             let s = pod_status::summarize(t);
-            Some(format!("{} ({} ready)", s.status, s.ready))
+            let node = typed::<Pod>(t).and_then(|p| p.spec?.node_name).filter(|n| !n.is_empty());
+            Some(match node {
+                Some(n) => format!("{} ({} ready) on {n}", s.status, s.ready),
+                None => format!("{} ({} ready)", s.status, s.ready),
+            })
         }
         "Deployment" => typed::<Deployment>(t).map(|d| {
             let desired = d.spec.as_ref().and_then(|s| s.replicas).unwrap_or(1);
@@ -896,8 +904,26 @@ fn events_evidence(e: &Event) -> Evidence {
     }
 }
 
+/// Whether the pod has moved past the warning `e` since it happened: a
+/// FailedScheduling once the pod was scheduled, any other warning once it
+/// became Ready (both at or after the event's last time). Evidence, not a
+/// finding; a warning after the transition still is one.
+fn overcome(e: &Event, at: i64, pods: &[Pod]) -> bool {
+    let Some(pod) = pods.iter().find(|p| about_pod(e, p)) else { return false };
+    if e.involved_object.kind.as_deref().is_some_and(|k| k != "Pod") {
+        return false;
+    }
+    let condition = if e.reason.as_deref() == Some("FailedScheduling") { "PodScheduled" } else { "Ready" };
+    pod.status
+        .as_ref()
+        .and_then(|s| s.conditions.as_ref())
+        .and_then(|cs| cs.iter().find(|c| c.type_ == condition))
+        .is_some_and(|c| c.status == "True" && c.last_transition_time.as_ref().is_some_and(|t| t.0.as_second() >= at))
+}
+
 /// Recent Warning events, one finding per reason with the occurrences summed.
-fn warning_events(events: &[Event], now: i64, consumed: &Consumed) -> Vec<Finding> {
+/// Those a pod has since overcome are left out (see [`overcome`]).
+fn warning_events(events: &[Event], now: i64, consumed: &Consumed, pods: &[Pod]) -> Vec<Finding> {
     let mut groups: HashMap<&str, (i64, &Event)> = HashMap::new();
     let mut counts: HashMap<&str, i64> = HashMap::new();
     let mut order = Vec::new();
@@ -910,6 +936,9 @@ fn warning_events(events: &[Event], now: i64, consumed: &Consumed) -> Vec<Findin
     };
     for e in events.iter().filter(|e| e.type_.as_deref() == Some("Warning") && !explained(e)) {
         let Some(at) = event_time(e).filter(|t| *t >= now - EVENT_WINDOW) else { continue };
+        if overcome(e, at, pods) {
+            continue;
+        }
         let reason = e.reason.as_deref().unwrap_or("Warning");
         *counts.entry(reason).or_default() +=
             i64::from(e.series.as_ref().and_then(|s| s.count).or(e.count).unwrap_or(1).max(1));
