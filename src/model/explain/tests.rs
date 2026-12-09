@@ -1827,7 +1827,7 @@ fn an_exec_liveness_probe_without_output_shows_its_command_and_no_dangling_line(
 }
 
 #[test]
-fn a_tcp_probe_refused_says_nothing_is_listening_with_default_period_and_threshold() {
+fn a_tcp_probe_refused_says_what_it_proves_with_default_period_and_threshold() {
     let i = probed(
         json!({"readinessProbe": {"tcpSocket": {"port": 5432}}}),
         "Readiness probe failed: dial tcp 10.244.0.5:5432: connect: connection refused",
@@ -1835,7 +1835,9 @@ fn a_tcp_probe_refused_says_nothing_is_listening_with_default_period_and_thresho
     assert_eq!(
         probe_detail(&i, "readiness probe failing"),
         "Readiness probe failed: dial tcp 10.244.0.5:5432: connect: connection refused\n\
-         checks: TCP :5432 every 10s, fails after 3\nnothing is listening on port 5432"
+         checks: TCP :5432 every 10s, fails after 3\n\
+         nothing accepts connections on 10.244.0.5:5432 \u{2014} the app may listen on another port, or only on localhost\n\
+         container declares no ports"
     );
 }
 
@@ -1857,7 +1859,11 @@ fn a_grpc_probe_and_a_named_http_port_are_shown() {
     );
     assert!(
         probe_detail(&i, "readiness probe failing")
-            .ends_with("\nchecks: GET :8080/ every 10s, fails after 3\nnothing is listening on port 8080"),
+            .ends_with(concat!(
+                "\nchecks: GET :8080/ every 10s, fails after 3\n",
+                "nothing accepts connections on 10.244.0.5:8080 \u{2014} the app may listen on another port, or only on localhost\n",
+                "container declares port 8080 (http)"
+            )),
         "{}",
         probe_detail(&i, "readiness probe failing")
     );
@@ -1886,7 +1892,9 @@ fn a_refused_connection_without_a_known_probe_takes_the_port_from_the_message() 
     ))];
     assert_eq!(
         probe_detail(&i, "readiness probe failing"),
-        "Readiness probe failed: dial tcp 10.244.0.5:6379: connect: connection refused\nnothing is listening on port 6379"
+        "Readiness probe failed: dial tcp 10.244.0.5:6379: connect: connection refused\n\
+         nothing accepts connections on 10.244.0.5:6379 \u{2014} the app may listen on another port, or only on localhost\n\
+         container declares no ports"
     );
 }
 
@@ -1991,9 +1999,54 @@ fn an_unresolved_named_port_is_not_said_to_have_nothing_listening() {
     );
     assert!(
         probe_detail(&i, "readiness probe failing")
-            .ends_with("\nchecks: TCP :db every 10s, fails after 3\nnothing is listening on port 5432")
+            .ends_with(concat!(
+                "\nchecks: TCP :db every 10s, fails after 3\n",
+                "nothing accepts connections on 10.0.0.5:5432 \u{2014} the app may listen on another port, or only on localhost\n",
+                "container declares no ports"
+            ))
     );
     let i =
         probed(json!({"readinessProbe": {"tcpSocket": {"port": "db"}}}), "Readiness probe failed: connection refused");
-    assert!(!probe_detail(&i, "readiness probe failing").contains("nothing is listening"));
+    assert!(!probe_detail(&i, "readiness probe failing").contains("nothing accepts"));
+}
+
+const REFUSED_TAIL: &str = "\u{2014} the app may listen on another port, or only on localhost";
+
+#[test]
+fn a_refused_probe_without_an_address_says_port() {
+    let i =
+        probed(json!({"readinessProbe": {"tcpSocket": {"port": 8080}}}), "Readiness probe failed: connection refused");
+    let d = probe_detail(&i, "readiness probe failing");
+    assert!(d.contains(&format!("\nnothing accepts connections on port 8080 {REFUSED_TAIL}\n")), "{d}");
+}
+
+#[test]
+fn a_refused_probe_lists_declared_ports_with_names_and_non_tcp_protocols() {
+    let i = probed(
+        json!({"ports": [{"containerPort": 3000, "name": "http"}, {"containerPort": 53, "protocol": "UDP"},
+                {"containerPort": 9090, "name": "metrics", "protocol": "TCP"}],
+            "readinessProbe": {"tcpSocket": {"port": 8080}}}),
+        "Readiness probe failed: dial tcp 10.244.1.15:8080: connect: connection refused",
+    );
+    let d = probe_detail(&i, "readiness probe failing");
+    assert!(d.ends_with("\ncontainer declares ports 3000 (http), 53/UDP, 9090 (metrics)"), "{d}");
+    assert!(d.contains(&format!("\nnothing accepts connections on 10.244.1.15:8080 {REFUSED_TAIL}\n")), "{d}");
+}
+
+#[test]
+fn a_single_declared_port_is_singular_and_shown_even_when_it_is_the_probed_one() {
+    let i = probed(
+        json!({"ports": [{"containerPort": 8080}], "readinessProbe": {"tcpSocket": {"port": 8080}}}),
+        "Readiness probe failed: dial tcp 10.244.1.15:8080: connect: connection refused",
+    );
+    assert!(probe_detail(&i, "readiness probe failing").ends_with("\ncontainer declares port 8080"));
+}
+
+#[test]
+fn declared_ports_are_not_listed_for_other_probe_failures() {
+    let i = probed(
+        json!({"ports": [{"containerPort": 8080}], "readinessProbe": {"httpGet": {"port": 8080}}}),
+        "Readiness probe failed: HTTP probe failed with statuscode: 503",
+    );
+    assert!(!probe_detail(&i, "readiness probe failing").contains("declares"));
 }
