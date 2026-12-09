@@ -726,15 +726,24 @@ fn container_finding(
 
 /// A probe finding's detail: the kubelet's message ([`quote`]d), what the
 /// probe checks (`checks: GET :8080/healthz every 5s, fails after 3`) and,
-/// for a refused connection, `nothing is listening on port 8080`.
+/// for a refused connection, what that proves (`nothing accepts connections on
+/// 10.244.1.15:8080 — …`) and the ports the container declares.
 fn probe_detail(message: &str, probe: Option<&Probe>, container: Option<&Container>) -> String {
     let mut lines = vec![quote(message)];
     let def = probe.zip(container);
     lines.extend(def.and_then(|(p, c)| probe_definition(p, c)));
-    if message.contains("connection refused")
-        && let Some(port) = def.and_then(|(p, c)| probe_port(p, c)).or_else(|| refused_port(message))
-    {
-        lines.push(format!("nothing is listening on port {port}"));
+    if message.contains("connection refused") {
+        let (host, msg_port) = refused_addr(message).unzip();
+        if let Some(port) = def.and_then(|(p, c)| probe_port(p, c)).or(msg_port) {
+            let on = match host {
+                Some(h) => format!("{h}:{port}"),
+                None => format!("port {port}"),
+            };
+            lines.push(format!(
+                "nothing accepts connections on {on} \u{2014} the app may listen on another port, or only on localhost"
+            ));
+        }
+        lines.extend(container.map(declared_ports));
     }
     lines.join("\n")
 }
@@ -813,10 +822,31 @@ fn port_number(port: &IntOrString, c: &Container) -> Option<String> {
     }
 }
 
-/// The port of `dial tcp 10.244.0.5:8080: connect: connection refused`.
-fn refused_port(message: &str) -> Option<String> {
-    let addr = message.split("dial tcp ").nth(1)?.split(':').nth(1)?;
-    (!addr.is_empty() && addr.chars().all(|c| c.is_ascii_digit())).then(|| addr.to_owned())
+/// The address and port of `dial tcp 10.244.0.5:8080: connect: connection refused`.
+fn refused_addr(message: &str) -> Option<(String, String)> {
+    let addr = message.split("dial tcp ").nth(1)?.split(": ").next()?;
+    let (host, port) = addr.rsplit_once(':')?;
+    (!host.is_empty() && !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()))
+        .then(|| (host.to_owned(), port.to_owned()))
+}
+
+/// `container declares port 3000 (http)`, `container declares ports 3000 (http), 53/UDP`, or none.
+fn declared_ports(c: &Container) -> String {
+    let ports: Vec<String> = c
+        .ports
+        .iter()
+        .flatten()
+        .map(|p| {
+            let proto = p.protocol.as_deref().filter(|x| *x != "TCP").map(|x| format!("/{x}")).unwrap_or_default();
+            let name = p.name.as_deref().filter(|n| !n.is_empty()).map(|n| format!(" ({n})")).unwrap_or_default();
+            format!("{}{proto}{name}", p.container_port)
+        })
+        .collect();
+    match ports.len() {
+        0 => "container declares no ports".to_owned(),
+        1 => format!("container declares port {}", ports[0]),
+        _ => format!("container declares ports {}", ports.join(", ")),
+    }
 }
 
 /// The container a probe event is about, from its fieldPath (`spec.containers{web}`).
