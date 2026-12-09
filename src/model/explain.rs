@@ -1,14 +1,20 @@
 //! Rule-based triage: what is wrong with an object, worst first.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use k8s_openapi::api::apps::v1::{DaemonSet, Deployment, ReplicaSet, StatefulSet};
 use k8s_openapi::api::batch::v1::{CronJob, Job};
-use k8s_openapi::api::core::v1::{ContainerStateTerminated, ContainerStatus, Event, Node, PersistentVolumeClaim, Pod};
+use k8s_openapi::api::core::v1::{
+    Container, ContainerStateTerminated, ContainerStatus, Event, Node, PersistentVolumeClaim, Pod, Probe,
+};
+use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
+use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
 use kube::core::DynamicObject;
 use serde::de::DeserializeOwned;
 
-use super::{age, columns, pod_status};
+use super::{age, columns, pod_status, quantity};
+
+mod placement;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Severity {
@@ -92,7 +98,28 @@ pub struct ExplainInput {
     /// The last lines of the runs [`last_runs`] asks for, by (pod, container),
     /// oldest first; a container missing here just has none shown.
     pub previous_tail: HashMap<(String, String), Vec<String>>,
+    /// The cluster's nodes, listed only for a pod target that can't be
+    /// scheduled ([`wants_nodes`]); empty when not listed or the list failed.
+    pub nodes: Vec<Node>,
     pub now: i64,
+}
+
+/// Whether [`explain`] would use the cluster's nodes: the target is a pod
+/// the scheduler couldn't place (PodScheduled False, Unschedulable, no node).
+pub fn wants_nodes(input: &ExplainInput) -> bool {
+    let t = &input.target;
+    let Some(pod) = t.types.as_ref().filter(|t| t.kind == "Pod").and_then(|_| typed::<Pod>(t)) else { return false };
+    pod.spec.as_ref().and_then(|s| s.node_name.as_deref()).is_none_or(str::is_empty) && unschedulable(&pod).is_some()
+}
+
+/// The PodScheduled condition saying the scheduler couldn't place `pod`.
+fn unschedulable(pod: &Pod) -> Option<&k8s_openapi::api::core::v1::PodCondition> {
+    pod.status
+        .as_ref()?
+        .conditions
+        .as_ref()?
+        .iter()
+        .find(|c| c.type_ == "PodScheduled" && c.status == "False" && c.reason.as_deref() == Some("Unschedulable"))
 }
 
 /// A container run whose last lines explain a finding: a crash loop, a
@@ -133,7 +160,7 @@ pub fn last_runs(input: &ExplainInput) -> Vec<LastRun> {
             Some(_) => (cs, ended_run(cs, true).map(|(_, previous)| (previous, false))),
             None => (cs, restart(cs)),
         });
-        let main_runs = main.iter().map(|cs| match container_finding(cs, "", restarted, &none) {
+        let main_runs = main.iter().map(|cs| match container_finding(cs, "", restarted, None, &none) {
             Some(_) => (cs, ended_run(cs, restarted).map(|(_, previous)| (previous, false))),
             None => (cs, restart(cs)),
         });
@@ -221,7 +248,11 @@ pub fn explain(input: &ExplainInput) -> Vec<Finding> {
     }
     // Grouped, worst first within a group. Stable: rule order survives within a severity.
     out.sort_by_key(|f| (f.group, f.severity));
-    out.extend(recent_evidence(&input.target, &input.events, input.now));
+    // What the findings above already quote: their details' first lines.
+    let quoted: HashSet<&str> =
+        out.iter().filter_map(|f| f.detail.lines().next().map(str::trim)).filter(|l| !l.is_empty()).collect();
+    let evidence = recent_evidence(&input.target, &input.events, input.now, &quoted);
+    out.extend(evidence);
     out
 }
 
@@ -394,17 +425,16 @@ fn pod_findings(pod: &Pod, input: &ExplainInput, label: &str, consumed: &mut Con
                 .in_group(Group::Scheduling),
         );
     }
-    if let Some(c) = status
-        .and_then(|s| s.conditions.as_ref())
-        .and_then(|cs| cs.iter().find(|c| c.type_ == "PodScheduled" && c.status == "False"))
-        && c.reason.as_deref() == Some("Unschedulable")
-    {
+    if let Some(c) = unschedulable(pod) {
         consume(&["FailedScheduling"]);
         let title = format!("{label}can't be scheduled");
-        out.push(
-            finding(Severity::Error, title, c.message.clone().unwrap_or_default(), this.clone())
-                .in_group(Group::Scheduling),
-        );
+        // The scheduler's message first, then what the nodes say about it.
+        let mut detail = c.message.clone().unwrap_or_default();
+        for line in placement::reasons(pod, &input.nodes) {
+            detail.push('\n');
+            detail.push_str(&line);
+        }
+        out.push(finding(Severity::Error, title, detail, this.clone()).in_group(Group::Scheduling));
     }
     if let Some(del) = pod.metadata.deletion_timestamp.as_ref()
         && now > del.0.as_second() + TERMINATING_SLACK
@@ -428,8 +458,9 @@ fn pod_findings(pod: &Pod, input: &ExplainInput, label: &str, consumed: &mut Con
     }
 
     let statuses: &[ContainerStatus] = status.and_then(|s| s.container_statuses.as_deref()).unwrap_or_default();
+    let spec_of = |name: &str| pod.spec.as_ref().and_then(|s| s.containers.iter().find(|c| c.name == name));
     for cs in statuses {
-        if let Some(f) = container_finding(cs, label, restarted, &container) {
+        if let Some(f) = container_finding(cs, label, restarted, spec_of(&cs.name), &container) {
             consume(IMAGE_AND_BACK_OFF);
             out.push(last_words(f, &cs.name).in_group(Group::Containers));
             covered.insert(cs.name.as_str());
@@ -445,14 +476,31 @@ fn pod_findings(pod: &Pod, input: &ExplainInput, label: &str, consumed: &mut Con
             .filter(|e| e.message.as_deref().is_some_and(|m| m.contains(what)))
             .max_by_key(|e| event_time(e))
     };
-    // Running but not serving.
-    if let Some(cs) = statuses.iter().find(|c| !c.ready && c.state.as_ref().is_some_and(|s| s.running.is_some())) {
-        let (title, detail) = match probe("Readiness probe") {
-            Some(e) => {
+    // Running but not serving: still starting, or not ready.
+    let unready: Vec<&ContainerStatus> =
+        statuses.iter().filter(|c| !c.ready && c.state.as_ref().is_some_and(|s| s.running.is_some())).collect();
+    if let Some(&first) = unready.first() {
+        // The unready container an event is about: the one its fieldPath names, else the first.
+        let about = |e: &Event| {
+            probed_container(e).and_then(|n| unready.iter().copied().find(|c| c.name == n)).unwrap_or(first)
+        };
+        type Def = fn(&Container) -> Option<&Probe>;
+        let startup = probe("Startup probe")
+            .map(|e| (e, about(e)))
+            // A container that has started is past its startup probe: that event is stale.
+            .filter(|(_, cs)| cs.started != Some(true))
+            .map(|(e, cs)| (e, cs, "startup probe failing", (|c| c.startup_probe.as_ref()) as Def));
+        let readiness = || {
+            probe("Readiness probe")
+                .map(|e| (e, about(e), "readiness probe failing", (|c| c.readiness_probe.as_ref()) as Def))
+        };
+        let (cs, title, detail) = match startup.or_else(readiness) {
+            Some((e, cs, title, def)) => {
                 consume(&["Unhealthy"]);
-                ("readiness probe failing", e.message.clone().unwrap_or_default())
+                let spec = spec_of(&cs.name);
+                (cs, title, probe_detail(e.message.as_deref().unwrap_or_default(), spec.and_then(def), spec))
             }
-            None => ("not ready", String::new()),
+            None => (first, "not ready", String::new()),
         };
         out.push(
             finding(Severity::Warn, format!("{label}{title}"), detail, container(&cs.name, false))
@@ -462,17 +510,18 @@ fn pod_findings(pod: &Pod, input: &ExplainInput, label: &str, consumed: &mut Con
     if let Some(e) = probe("Liveness probe") {
         consume(&["Unhealthy"]);
         // The message does not name the container; the event's fieldPath does.
-        let named =
-            e.involved_object.field_path.as_deref().and_then(|f| f.strip_prefix("spec.containers{")?.strip_suffix('}'));
+        let named = probed_container(e);
         let evidence = named.map_or_else(|| this.clone(), |c| container(c, false));
+        // Unnamed, the container with a liveness probe.
+        let spec = match named {
+            Some(n) => spec_of(n),
+            None => pod.spec.as_ref().and_then(|s| s.containers.iter().find(|c| c.liveness_probe.is_some())),
+        };
+        let detail =
+            probe_detail(e.message.as_deref().unwrap_or_default(), spec.and_then(|c| c.liveness_probe.as_ref()), spec);
         out.push(
-            finding(
-                Severity::Warn,
-                format!("{label}liveness probe failing"),
-                e.message.clone().unwrap_or_default(),
-                evidence,
-            )
-            .in_group(Group::Containers),
+            finding(Severity::Warn, format!("{label}liveness probe failing"), detail, evidence)
+                .in_group(Group::Containers),
         );
     }
     // Failed for a reason no container shows (shutdown, node affinity, admission, deadline).
@@ -596,11 +645,13 @@ fn init_failure(cs: &ContainerStatus) -> Option<(String, bool)> {
     })
 }
 
-/// `restarted`: the kubelet starts this container again when it fails ([`restarts_failed`]).
+/// `restarted`: the kubelet starts this container again when it fails
+/// ([`restarts_failed`]); `spec`: the container's spec, when known.
 fn container_finding(
     cs: &ContainerStatus,
     label: &str,
     restarted: bool,
+    spec: Option<&Container>,
     evidence: &dyn Fn(&str, bool) -> Evidence,
 ) -> Option<Finding> {
     let name = &cs.name;
@@ -615,7 +666,18 @@ fn container_finding(
         .map(|t| (t, false))
         .or_else(|| last.filter(|t| t.reason.as_deref() == Some("OOMKilled") && waiting.is_some()).map(|t| (t, true)));
     if let Some((t, previous)) = oom {
-        let detail = format!("container {name} was OOMKilled (exit code {}); raise its memory limit", t.exit_code);
+        let mut detail = format!("container {name} was OOMKilled (exit code {}); raise its memory limit", t.exit_code);
+        if let Some(c) = spec {
+            let resources = c.resources.as_ref();
+            let memory = |set: Option<&BTreeMap<String, Quantity>>| {
+                set.and_then(|m| m.get("memory"))
+                    .and_then(|q| quantity::bytes(&q.0))
+                    .map_or_else(|| "none".to_owned(), quantity::spec_mem)
+            };
+            let limit = memory(resources.and_then(|r| r.limits.as_ref()));
+            let request = memory(resources.and_then(|r| r.requests.as_ref()));
+            detail.push_str(&format!("\nlimit {limit}, request {request}"));
+        }
         return Some(finding(
             Severity::Error,
             format!("{label}{name}: out of memory"),
@@ -660,6 +722,106 @@ fn container_finding(
         }
         _ => None,
     }
+}
+
+/// A probe finding's detail: the kubelet's message ([`quote`]d), what the
+/// probe checks (`checks: GET :8080/healthz every 5s, fails after 3`) and,
+/// for a refused connection, `nothing is listening on port 8080`.
+fn probe_detail(message: &str, probe: Option<&Probe>, container: Option<&Container>) -> String {
+    let mut lines = vec![quote(message)];
+    let def = probe.zip(container);
+    lines.extend(def.and_then(|(p, c)| probe_definition(p, c)));
+    if message.contains("connection refused")
+        && let Some(port) = def.and_then(|(p, c)| probe_port(p, c)).or_else(|| refused_port(message))
+    {
+        lines.push(format!("nothing is listening on port {port}"));
+    }
+    lines.join("\n")
+}
+
+/// How a finding quotes an event's message: trimmed, and a probe failure
+/// with no output (`Liveness probe failed:`) says so instead of dangling.
+fn quote(message: &str) -> String {
+    let m = message.trim();
+    match m.strip_suffix(':') {
+        Some(head) if head.ends_with("probe failed") => format!("{head} (no output)"),
+        _ => m.to_owned(),
+    }
+}
+
+/// Exec commands longer than this are cut (with `…`).
+const COMMAND_CHARS: usize = 60;
+
+/// `checks: GET :8080/healthz every 5s, fails after 3`, `checks: exec false …`,
+/// `checks: TCP :5432 …`, `checks: gRPC :9000 …`; the kubelet's defaults when unset.
+fn probe_definition(p: &Probe, c: &Container) -> Option<String> {
+    let port = |p: &IntOrString| container_port(p, c);
+    let what = if let Some(h) = &p.http_get {
+        let scheme = if h.scheme.as_deref() == Some("HTTPS") { "HTTPS " } else { "" };
+        let path = h.path.as_deref().filter(|p| !p.is_empty()).unwrap_or("/");
+        format!("{scheme}GET {}:{}{path}", h.host.as_deref().unwrap_or_default(), port(&h.port))
+    } else if let Some(e) = &p.exec {
+        let mut cmd = e.command.as_deref().unwrap_or_default().join(" ");
+        if let Some((at, _)) = cmd.char_indices().nth(COMMAND_CHARS) {
+            cmd.truncate(at);
+            cmd.push('…');
+        }
+        format!("exec {cmd}")
+    } else if let Some(t) = &p.tcp_socket {
+        format!("TCP :{}", port(&t.port))
+    } else if let Some(g) = &p.grpc {
+        match g.service.as_deref().filter(|s| !s.is_empty()) {
+            Some(s) => format!("gRPC :{} (service {s})", g.port),
+            None => format!("gRPC :{}", g.port),
+        }
+    } else {
+        return None;
+    };
+    Some(format!(
+        "checks: {what} every {}s, fails after {}",
+        p.period_seconds.unwrap_or(10),
+        p.failure_threshold.unwrap_or(3)
+    ))
+}
+
+/// The port number a network probe connects to; `None` for a named port the container doesn't declare.
+fn probe_port(p: &Probe, c: &Container) -> Option<String> {
+    let port = p.http_get.as_ref().map(|h| &h.port).or(p.tcp_socket.as_ref().map(|t| &t.port));
+    match port {
+        Some(port) => port_number(port, c),
+        None => p.grpc.as_ref().map(|g| g.port.to_string()),
+    }
+}
+
+/// A probe's port as shown: its number, a named one looked up in the container's ports (else the name).
+fn container_port(port: &IntOrString, c: &Container) -> String {
+    port_number(port, c).unwrap_or_else(|| match port {
+        IntOrString::String(name) => name.clone(),
+        IntOrString::Int(n) => n.to_string(),
+    })
+}
+
+fn port_number(port: &IntOrString, c: &Container) -> Option<String> {
+    match port {
+        IntOrString::Int(n) => Some(n.to_string()),
+        IntOrString::String(name) => c
+            .ports
+            .iter()
+            .flatten()
+            .find(|p| p.name.as_deref() == Some(name.as_str()))
+            .map(|p| p.container_port.to_string()),
+    }
+}
+
+/// The port of `dial tcp 10.244.0.5:8080: connect: connection refused`.
+fn refused_port(message: &str) -> Option<String> {
+    let addr = message.split("dial tcp ").nth(1)?.split(':').nth(1)?;
+    (!addr.is_empty() && addr.chars().all(|c| c.is_ascii_digit())).then(|| addr.to_owned())
+}
+
+/// The container a probe event is about, from its fieldPath (`spec.containers{web}`).
+fn probed_container(e: &Event) -> Option<&str> {
+    e.involved_object.field_path.as_deref().and_then(|f| f.strip_prefix("spec.containers{")?.strip_suffix('}'))
 }
 
 fn about_pod(e: &Event, pod: &Pod) -> bool {
@@ -980,8 +1142,10 @@ fn warning_events(events: &[Event], now: i64, consumed: &Consumed, pods: &[Pod])
 /// explains: here they are the evidence, not a finding of their own.
 /// Shows at most `MAX_EVIDENCE`, then one line saying how many more there are
 /// (selectable: enter opens all the target's events). Events about another
-/// object than `target` (a pod of a workload) name it after the time.
-fn recent_evidence(target: &DynamicObject, events: &[Event], now: i64) -> Vec<Finding> {
+/// object than `target` (a pod of a workload) name it after the time. One
+/// whose message a finding above `quoted` (its detail's first line) is just
+/// `HH:MM:SS  reason (see above)`.
+fn recent_evidence(target: &DynamicObject, events: &[Event], now: i64, quoted: &HashSet<&str>) -> Vec<Finding> {
     let mut recent: Vec<(i64, &Event)> = events
         .iter()
         .filter(|e| e.type_.as_deref() == Some("Warning"))
@@ -1019,9 +1183,15 @@ fn recent_evidence(target: &DynamicObject, events: &[Event], now: i64) -> Vec<Fi
                 Evidence::Events { label, .. } if !own(e) => format!("{label}  "),
                 _ => String::new(),
             };
-            let title = format!("{}  {who}{}", time.unwrap_or_default(), e.reason.as_deref().unwrap_or("Warning"));
-            finding(Severity::Info, title, e.message.as_deref().unwrap_or_default().trim(), ev)
-                .in_group(Group::Evidence)
+            let mut title = format!("{}  {who}{}", time.unwrap_or_default(), e.reason.as_deref().unwrap_or("Warning"));
+            let message = e.message.as_deref().unwrap_or_default().trim();
+            let detail = if quoted.contains(quote(message).as_str()) {
+                title.push_str(" (see above)");
+                ""
+            } else {
+                message
+            };
+            finding(Severity::Info, title, detail, ev).in_group(Group::Evidence)
         })
         .collect();
     if let (true, Some(all)) = (more > 0, all) {

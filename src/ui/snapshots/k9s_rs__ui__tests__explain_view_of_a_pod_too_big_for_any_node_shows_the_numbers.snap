@@ -1,0 +1,18 @@
+---
+source: src/ui/tests.rs
+expression: screen
+---
+" dev   shop                                                               ● live"
+"╭ explain pod/too-big · 1 finding ─────────────────────────────────────────────╮"
+"│Pod/too-big is Pending (0/1 ready)                                            │"
+"│                                                                              │"
+"│Scheduling / placement                                                        │"
+"│✗ can't be scheduled                                                          │"
+"│  0/1 nodes are available: 1 Insufficient cpu, 1 Insufficient memory.         │"
+"│  requests cpu 64, memory 512Gi; largest node allows cpu 8, memory 7.6Gi      │"
+"│Recent evidence                                                               │"
+"│i 08:00:12  FailedScheduling (see above)                                      │"
+"╰──────────────────────────────────────────────────────────────────────────────╯"
+" pods(shop) › explain pod/too-big · 1 finding                                   "
+" <enter> describe  <esc> back │ <l> logs   │ <?> all keys                       "
+" <:> command                  │ <E> events │ <q> quit                  v10.10.10"
