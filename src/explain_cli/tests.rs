@@ -1,0 +1,185 @@
+use super::*;
+use crate::cluster::fake::FakeCluster;
+use crate::model::explain::{Evidence, Group};
+use kube::core::DynamicObject;
+use serde_json::json;
+
+fn obj(v: serde_json::Value) -> DynamicObject {
+    serde_json::from_value(v).unwrap()
+}
+
+fn f(severity: Severity, group: Group, title: &str, detail: &str) -> Finding {
+    Finding { severity, title: title.into(), detail: detail.into(), evidence: Evidence::None, group, restart: false }
+}
+
+fn report() -> Vec<Finding> {
+    vec![
+        f(
+            Severity::Error,
+            Group::Containers,
+            "app: crash loop",
+            "exited with code 137 (Error), 27 restarts\nexit 137: killed by its liveness probe",
+        ),
+        f(Severity::Warn, Group::Containers, "init container wait still running for 12m; app waits for it", ""),
+        f(Severity::Warn, Group::Other, "FailedMount ×2", "MountVolume.SetUp failed for volume \"cfg\""),
+        f(Severity::Info, Group::Evidence, "18:56:51  BackOff (see above)", ""),
+    ]
+}
+
+#[test]
+fn a_target_is_kind_slash_name_with_any_name_of_the_kind_or_a_pods_name() {
+    let r = Registry::builtin();
+    let plural = |t: &str| parse_target(&r, t).map(|(k, n)| (k.plural, n));
+    assert_eq!(plural("pod/web-1"), Ok(("pods".into(), "web-1".into())));
+    assert_eq!(plural("deploy/web"), Ok(("deployments".into(), "web".into())));
+    assert_eq!(plural("Deployment/web"), Ok(("deployments".into(), "web".into())));
+    assert_eq!(plural("sts/db"), Ok(("statefulsets".into(), "db".into())));
+    assert_eq!(plural("web-1"), Ok(("pods".into(), "web-1".into())), "a bare name is a pod");
+    assert_eq!(plural("nope/x"), Err("unknown kind \"nope\"".into()));
+    for bad in ["pod/", "/x", "a/b/c", ""] {
+        assert!(plural(bad).is_err(), "{bad:?}");
+    }
+}
+
+#[test]
+fn a_report_is_the_views_text_without_colour_or_wrapping() {
+    let text =
+        render("explain pod/web-1 · 3 findings", "Pod/web-1 is CrashLoopBackOff (0/1 ready)", &report(), None, false);
+    assert_eq!(
+        text,
+        "\
+explain pod/web-1 · 3 findings
+
+Pod/web-1 is CrashLoopBackOff (0/1 ready)
+
+Containers
+✗ app: crash loop
+  exited with code 137 (Error), 27 restarts
+  exit 137: killed by its liveness probe
+! init container wait still running for 12m; app waits for it
+Other
+! FailedMount ×2
+  MountVolume.SetUp failed for volume \"cfg\"
+Recent evidence
+i 18:56:51  BackOff (see above)
+"
+    );
+}
+
+#[test]
+fn a_report_for_a_terminal_wraps_details_to_its_width() {
+    let text = render("t", "h", &report()[..1], Some(24), false);
+    assert_eq!(
+        text,
+        "t\n\nh\n\nContainers\n✗ app: crash loop\n  exited with code 137\n  (Error), 27 restarts\n  exit 137: killed by\n  its liveness probe\n"
+    );
+}
+
+#[test]
+fn colour_marks_severities_and_never_means_none() {
+    let plain = render("t", "h", &report(), None, false);
+    assert!(!plain.contains('\x1b'), "{plain}");
+    let coloured = render("t", "h", &report(), None, true);
+    assert!(coloured.contains("\x1b[31m✗\x1b[0m"), "{coloured:?}");
+    assert!(coloured.contains("\x1b[33m!\x1b[0m"), "{coloured:?}");
+    assert_eq!(strip_ansi(&coloured), plain);
+}
+
+#[test]
+fn colour_when_auto_follows_the_terminal_and_no_color() {
+    assert!(use_colour(ColorWhen::Always, false, false));
+    assert!(!use_colour(ColorWhen::Never, true, false));
+    assert!(use_colour(ColorWhen::Auto, true, false));
+    assert!(!use_colour(ColorWhen::Auto, false, false));
+    assert!(!use_colour(ColorWhen::Auto, true, true), "NO_COLOR");
+}
+
+fn strip_ansi(s: &str) -> String {
+    let mut out = String::new();
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            for c in chars.by_ref() {
+                if c == 'm' {
+                    break;
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn pod(name: &str, status: serde_json::Value) -> DynamicObject {
+    obj(json!({"apiVersion": "v1", "kind": "Pod",
+        "metadata": {"name": name, "namespace": "broken", "uid": format!("uid-{name}")},
+        "spec": {"containers": [{"name": "app", "image": "x"}]}, "status": status}))
+}
+
+fn healthy() -> serde_json::Value {
+    json!({"phase": "Running", "conditions": [{"type": "Ready", "status": "True"}],
+        "containerStatuses": [{"name": "app", "ready": true, "restartCount": 0, "image": "x", "imageID": "",
+            "state": {"running": {"startedAt": "2026-12-09T17:00:00Z"}}}]})
+}
+
+fn bad_image() -> serde_json::Value {
+    json!({"phase": "Pending", "containerStatuses": [{"name": "app", "ready": false, "restartCount": 0,
+        "image": "x", "imageID": "", "state": {"waiting": {"reason": "ImagePullBackOff", "message": "no such image"}}}]})
+}
+
+fn cluster() -> FakeCluster {
+    let c = FakeCluster::new();
+    c.insert("pods", pod("healthy", healthy()));
+    c.insert("pods", pod("imagepull", bad_image()));
+    c
+}
+
+async fn explained(c: &FakeCluster, target: Option<&str>, all: bool) -> (Outcome, String) {
+    let req = Request { target: target.map(Into::into), all, namespace: "broken".into() };
+    let mut out = Vec::new();
+    let outcome = run(c, &req, None, false, 1_800_000_000, &mut out).await;
+    (outcome, String::from_utf8(out).unwrap())
+}
+
+#[tokio::test]
+async fn a_healthy_pod_exits_clean_and_a_broken_one_with_findings() {
+    let c = cluster();
+    let (outcome, text) = explained(&c, Some("healthy"), false).await;
+    assert_eq!(outcome.exit_code(), 0, "{text}");
+    assert_eq!(
+        text,
+        "explain pod/healthy · no findings\n\nPod/healthy is Running (1/1 ready)\n\ni No problems found\n"
+    );
+
+    let (outcome, text) = explained(&c, Some("pod/imagepull"), false).await;
+    assert_eq!(outcome.exit_code(), 1, "{text}");
+    assert!(text.starts_with("explain pod/imagepull · 1 finding\n"), "{text}");
+    assert!(text.contains("✗ app: image can't be pulled\n  no such image\n"), "{text}");
+}
+
+#[tokio::test]
+async fn an_error_exits_2_and_says_why() {
+    let c = cluster();
+    let (outcome, text) = explained(&c, Some("pod/gone"), false).await;
+    assert_eq!(outcome.exit_code(), 2);
+    assert!(outcome.errors[0].contains("pod/gone") && outcome.errors[0].contains("not found"), "{outcome:?}");
+    assert_eq!(text, "");
+    let (outcome, _) = explained(&c, Some("nope/x"), false).await;
+    assert_eq!(outcome.exit_code(), 2);
+    assert!(outcome.errors[0].contains("unknown kind"), "{outcome:?}");
+}
+
+#[tokio::test]
+async fn all_explains_every_pod_of_the_namespace_by_name() {
+    let c = cluster();
+    c.insert(
+        "pods",
+        obj(json!({"apiVersion": "v1", "kind": "Pod", "metadata": {"name": "elsewhere", "namespace": "other"}})),
+    );
+    let (outcome, text) = explained(&c, None, true).await;
+    assert_eq!(outcome.exit_code(), 1, "{text}");
+    let titles: Vec<&str> = text.lines().filter(|l| l.starts_with("explain ")).collect();
+    assert_eq!(titles, ["explain pod/healthy · no findings", "explain pod/imagepull · 1 finding"]);
+    assert!(text.contains("No problems found\n\nexplain pod/imagepull"), "separated by a blank line: {text}");
+}

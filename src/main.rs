@@ -2,15 +2,16 @@ use std::io::{self, IsTerminal};
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use clap::{CommandFactory, Parser};
 
 use k9s_rs::app::{App, ServerVersion, StartView, alias_warnings};
-use k9s_rs::cli::{Args, Sub};
+use k9s_rs::cli::{Args, ExplainArgs, Sub};
 use k9s_rs::cluster::Cluster;
 use k9s_rs::cluster::disconnected::Disconnected;
 use k9s_rs::cluster::kube::{ConnectOpts, KubeCluster, Startup, connect_opts, load_contexts, startup};
 use k9s_rs::config::{Settings, SharedConfig};
+use k9s_rs::explain_cli::{self, Request, use_colour};
 use k9s_rs::ui::theme::{self, Palette};
 use k9s_rs::{config, logging, state, tui, update};
 
@@ -27,6 +28,14 @@ fn main() -> Result<()> {
     if let Some(Sub::Completion { shell }) = args.command {
         clap_complete::generate(shell, &mut Args::command(), "k9s-rs", &mut io::stdout());
         return Ok(());
+    }
+    // Never the TUI: its own exit status (0, 1, 2).
+    if let Some(Sub::Explain(explain)) = &args.command {
+        let code = explain_command(&args, explain).unwrap_or_else(|e| {
+            eprintln!("k9s-rs: {e:#}");
+            2
+        });
+        std::process::exit(code);
     }
     let log = logging::init(args.log_file.as_deref(), &args.log_level)?;
     tracing::info!(version = env!("CARGO_PKG_VERSION"), log = %log.path.display(), "starting");
@@ -142,4 +151,59 @@ fn main() -> Result<()> {
     rt.shutdown_timeout(Duration::from_millis(200));
     tracing::info!("exiting");
     res
+}
+
+/// `k9s-rs explain`: connects as the TUI would, read-only, and prints the
+/// reports; the exit status says whether there were findings. A credential
+/// plugin may have the terminal for a login only when both stdin and stdout
+/// are one; otherwise it runs quietly.
+fn explain_command(args: &Args, explain: &ExplainArgs) -> Result<i32> {
+    if args.all_namespaces {
+        bail!("explain works in one namespace: name it with -n");
+    }
+    let log = logging::init(args.log_file.as_deref(), &args.log_level)?;
+    tracing::info!(version = env!("CARGO_PKG_VERSION"), log = %log.path.display(), "explain");
+    let (config, _) = config::load(args.config.as_deref()).map_err(|e| {
+        let path = config::config_path(args.config.as_deref()).unwrap_or_default();
+        anyhow!("config {}: {e}", path.display())
+    })?;
+    let opts = ConnectOpts {
+        kubeconfig: args.kubeconfig.clone(),
+        context: args.context.clone(),
+        readonly: true,
+        cli_readonly: true,
+    };
+    let contexts = load_contexts(&opts).context("loading kubeconfig")?;
+    let name = match startup(&contexts, args.context.as_deref(), false)? {
+        Startup::Connect(name) => name,
+        Startup::Pick { reason } => bail!("{}", reason.unwrap_or_else(|| "no context to connect to".into())),
+    };
+    // Read-only, whatever the config says: explain never writes.
+    let (opts, _) = connect_opts(&config, args.kubeconfig.clone(), &name, true);
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+    let prepared = rt.block_on(KubeCluster::prepare(opts)).context("connecting")?;
+    let tty = io::stdout().is_terminal();
+    let cluster = {
+        let _runtime = rt.enter();
+        match tty && io::stdin().is_terminal() {
+            true => prepared.connect_or_login(),
+            false => prepared.connect(),
+        }
+    }
+    .context("connecting")?;
+    let width = if tty { crossterm::terminal::size().ok().map(|(w, _)| usize::from(w)) } else { None };
+    let no_color = std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty());
+    let req = Request {
+        target: explain.target.clone(),
+        all: explain.all,
+        namespace: args.namespace.clone().unwrap_or_else(|| cluster.info().namespace.clone()),
+    };
+    let now = k9s_rs::model::age::now();
+    let colour = use_colour(explain.color, tty, no_color);
+    let outcome = rt.block_on(explain_cli::run(&cluster, &req, width, colour, now, &mut io::stdout().lock()));
+    for e in &outcome.errors {
+        eprintln!("k9s-rs: explain {e}");
+    }
+    rt.shutdown_timeout(Duration::from_millis(200));
+    Ok(outcome.exit_code())
 }

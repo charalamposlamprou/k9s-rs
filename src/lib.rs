@@ -8,6 +8,7 @@ pub mod app;
 pub mod cli;
 pub mod cluster;
 pub mod config;
+pub mod explain_cli;
 pub mod explain_gather;
 pub mod feed;
 pub mod logging;

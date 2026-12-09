@@ -1,0 +1,206 @@
+//! `k9s-rs explain`: the explain view's report as text, without the TUI.
+//! The same gathering and rules; the same layout, on stdout.
+
+use std::io::Write;
+use std::time::Duration;
+
+use futures::StreamExt;
+
+use crate::app::{ObjectRef, explain_title};
+use crate::cli::ColorWhen;
+use crate::cluster::Cluster;
+use crate::explain_gather::{ExplainKinds, gather};
+use crate::model::explain::{Finding, Severity, explain, headline};
+use crate::model::registry::{Registry, ResourceKind};
+use crate::ui::explain::{INDENT, mark, wrap};
+
+/// What to explain: one target, or every pod of `namespace`.
+pub struct Request {
+    pub target: Option<String>,
+    pub all: bool,
+    /// The namespace a namespaced target (and `--all`) is looked up in.
+    pub namespace: String,
+}
+
+/// How a run went: whether any report had findings, and what failed.
+#[derive(Debug, Default)]
+pub struct Outcome {
+    pub findings: bool,
+    pub errors: Vec<String>,
+}
+
+impl Outcome {
+    /// 2 on any error, else 1 when there are findings, else 0.
+    pub fn exit_code(&self) -> i32 {
+        match (self.errors.is_empty(), self.findings) {
+            (false, _) => 2,
+            (true, true) => 1,
+            (true, false) => 0,
+        }
+    }
+}
+
+/// One report takes at most this long, as in the TUI.
+const REPORT_TIMEOUT: Duration = Duration::from_secs(20);
+/// Pods `--all` explains at the same time.
+const PARALLEL: usize = 4;
+
+/// `<kind>/<name>`, the kind any name the registry knows (`deploy`,
+/// `Deployment`, `deployments`), or a bare name: a pod.
+pub fn parse_target(registry: &Registry, target: &str) -> Result<(ResourceKind, String), String> {
+    let bad = || format!("{target:?}: expected <kind>/<name> or a pod's name");
+    let (kind, name) = target.split_once('/').unwrap_or(("pods", target));
+    if kind.is_empty() || name.is_empty() || name.contains('/') {
+        return Err(bad());
+    }
+    let kind = registry.lookup(kind).ok_or_else(|| format!("unknown kind {kind:?}"))?;
+    Ok((kind.clone(), name.to_owned()))
+}
+
+/// Colour for `--color`: `auto` only on a terminal, and not with `NO_COLOR` set.
+pub fn use_colour(when: ColorWhen, tty: bool, no_color: bool) -> bool {
+    match when {
+        ColorWhen::Always => true,
+        ColorWhen::Never => false,
+        ColorWhen::Auto => tty && !no_color,
+    }
+}
+
+const RESET: &str = "\x1b[0m";
+const BOLD: &str = "\x1b[1m";
+const HEADING: &str = "\x1b[1;36m";
+const DIM: &str = "\x1b[2m";
+
+/// A report as the explain view lays it out: the title line, the headline,
+/// then each group's heading over its findings, a finding's mark and title
+/// over its detail, indented. `width` wraps the details (a terminal's);
+/// without it every detail line is one line. `colour` adds ANSI colours.
+pub fn render(title: &str, headline: &str, findings: &[Finding], width: Option<usize>, colour: bool) -> String {
+    let paint = |code: &str, text: &str| if colour { format!("{code}{text}{RESET}") } else { text.to_owned() };
+    let mut out = format!("{}\n\n", paint(BOLD, title));
+    if !headline.is_empty() {
+        out.push_str(&format!("{}\n\n", paint(BOLD, headline)));
+    }
+    for (i, f) in findings.iter().enumerate() {
+        let heading = f.group.heading();
+        if !heading.is_empty() && (i == 0 || findings[i - 1].group != f.group) {
+            out.push_str(&format!("{}\n", paint(HEADING, heading)));
+        }
+        let code = match f.severity {
+            Severity::Error => "\x1b[31m",
+            Severity::Warn => "\x1b[33m",
+            Severity::Info => DIM,
+        };
+        out.push_str(&format!("{} {}\n", paint(code, mark(f.severity)), f.title));
+        if f.detail.trim().is_empty() {
+            continue;
+        }
+        let lines = match width {
+            Some(w) => wrap(&f.detail, w.saturating_sub(INDENT)),
+            None => f.detail.lines().map(|l| l.trim_end().to_owned()).collect(),
+        };
+        for l in lines {
+            out.push_str(&format!("{}{l}\n", " ".repeat(INDENT)));
+        }
+    }
+    out
+}
+
+/// Explains what `req` asks for and writes the reports to `out`, one after
+/// another with a blank line between. An object that can't be explained is
+/// an error in the outcome; the others are still reported.
+pub async fn run(
+    cluster: &dyn Cluster,
+    req: &Request,
+    width: Option<usize>,
+    colour: bool,
+    now: i64,
+    out: &mut dyn Write,
+) -> Outcome {
+    let mut outcome = Outcome::default();
+    let builtin = Registry::builtin();
+    let targets = match (&req.target, req.all) {
+        (Some(t), _) => match resolve(cluster, &builtin, t).await {
+            Ok((kind, name)) => {
+                let namespace = kind.namespaced.then(|| req.namespace.clone());
+                vec![ObjectRef { kind, namespace, name }]
+            }
+            Err(e) => {
+                outcome.errors.push(e);
+                return outcome;
+            }
+        },
+        (None, _) => match all_pods(cluster, &builtin, &req.namespace).await {
+            Ok(targets) => targets,
+            Err(e) => {
+                outcome.errors.push(e);
+                return outcome;
+            }
+        },
+    };
+    let registry = ExplainKinds::from_registry(&builtin).registry();
+    let reports = futures::stream::iter(targets)
+        .map(|target| {
+            let registry = &registry;
+            async move {
+                let label = format!("{}/{}", target.kind.singular, target.name);
+                let report = tokio::time::timeout(REPORT_TIMEOUT, gather(cluster, registry, &target, now))
+                    .await
+                    .unwrap_or_else(|_| Err("timed out".into()));
+                (target, label, report)
+            }
+        })
+        .buffered(PARALLEL)
+        .collect::<Vec<_>>()
+        .await;
+    let mut first = true;
+    for (target, label, report) in reports {
+        let input = match report {
+            Ok(input) => input,
+            Err(e) => {
+                outcome.errors.push(format!("{label}: {e}"));
+                continue;
+            }
+        };
+        let findings = explain(&input);
+        outcome.findings |= findings.iter().any(Finding::counts);
+        let title = explain_title(&target.kind.singular, &target.name, &findings);
+        if !first {
+            let _ = writeln!(out);
+        }
+        first = false;
+        let _ = out.write_all(render(&title, &headline(&input), &findings, width, colour).as_bytes());
+    }
+    let _ = out.flush();
+    outcome
+}
+
+/// The target's kind from the built-in kinds, else from the cluster's (a CRD's).
+async fn resolve(cluster: &dyn Cluster, builtin: &Registry, target: &str) -> Result<(ResourceKind, String), String> {
+    match parse_target(builtin, target) {
+        Ok(t) => Ok(t),
+        Err(e) if e.starts_with("unknown kind") => match cluster.discover().await {
+            Ok(kinds) => parse_target(&Registry::new(kinds), target),
+            Err(_) => Err(e),
+        },
+        Err(e) => Err(e),
+    }
+}
+
+/// Every pod of `namespace`, by name.
+async fn all_pods(cluster: &dyn Cluster, registry: &Registry, namespace: &str) -> Result<Vec<ObjectRef>, String> {
+    let kind = registry.lookup("pods").ok_or("pods are not served")?.clone();
+    let pods = cluster
+        .list(&kind, Some(namespace), None, None)
+        .await
+        .map_err(|e| format!("listing pods in {namespace}: {e}"))?;
+    let mut names: Vec<String> = pods.into_iter().filter_map(|p| p.metadata.name).collect();
+    names.sort();
+    Ok(names
+        .into_iter()
+        .map(|name| ObjectRef { kind: kind.clone(), namespace: Some(namespace.to_owned()), name })
+        .collect())
+}
+
+#[cfg(test)]
+mod tests;

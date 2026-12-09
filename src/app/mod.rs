@@ -42,6 +42,7 @@ use overlay::{Confirm, ForwardChoice, ForwardStart, HelpState, Input, InputFor, 
 use prompt::{Args, Prompt, PromptKind};
 pub use views::{
     ExplainView, LogLine, LogView, ObjectRef, TableMode, TableView, TextKind, TextView, View, combined_selector,
+    explain_title,
 };
 
 pub type ViewId = u64;

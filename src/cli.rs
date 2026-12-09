@@ -46,7 +46,7 @@ pub struct Args {
     pub log_level: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::Subcommand)]
+#[derive(Debug, Clone, PartialEq, Eq, clap::Subcommand)]
 pub enum Sub {
     /// Pick a context, then connect
     Ctx,
@@ -55,6 +55,36 @@ pub enum Sub {
         #[arg(value_enum)]
         shell: clap_complete::Shell,
     },
+    /// Print what is wrong with an object, as the explain view (`X`) shows it
+    #[command(after_help = EXPLAIN_EXIT_CODES)]
+    Explain(ExplainArgs),
+}
+
+const EXPLAIN_EXIT_CODES: &str = "\
+Exit status: 0 when nothing is found, 1 when there are findings, 2 on an error.
+Read-only: explain never changes the cluster.";
+
+#[derive(Debug, Clone, PartialEq, Eq, clap::Args)]
+pub struct ExplainArgs {
+    /// `<kind>/<name>`, the kind any resource name or short name (`deploy/web`), or a pod's name
+    #[arg(value_name = "TARGET", required_unless_present = "all", conflicts_with = "all")]
+    pub target: Option<String>,
+
+    /// Explain every pod in the namespace
+    #[arg(long)]
+    pub all: bool,
+
+    /// Colour the output: auto (when stdout is a terminal), always, never
+    #[arg(long, value_enum, value_name = "WHEN", default_value_t = ColorWhen::Auto)]
+    pub color: ColorWhen,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum ColorWhen {
+    #[default]
+    Auto,
+    Always,
+    Never,
 }
 
 #[cfg(test)]
@@ -116,6 +146,29 @@ mod tests {
         let a = Args::try_parse_from(["k9s-rs", "completion", "zsh"]).unwrap();
         assert_eq!(a.command, Some(Sub::Completion { shell: clap_complete::Shell::Zsh }));
         assert!(Args::try_parse_from(["k9s-rs", "completion", "nope"]).is_err());
+    }
+
+    #[test]
+    fn explain_subcommand_takes_a_target_and_the_global_flags() {
+        let a =
+            Args::try_parse_from(["k9s-rs", "explain", "pod/web-1", "-n", "broken", "--context", "kind-a"]).unwrap();
+        let Some(Sub::Explain(e)) = &a.command else { panic!("{a:?}") };
+        assert_eq!((e.target.as_deref(), e.all, e.color), (Some("pod/web-1"), false, ColorWhen::Auto));
+        assert_eq!((a.namespace.as_deref(), a.context.as_deref(), a.resource), (Some("broken"), Some("kind-a"), None));
+        let a = Args::try_parse_from(["k9s-rs", "--kubeconfig", "/x", "explain", "web-1", "--color", "never"]).unwrap();
+        let Some(Sub::Explain(e)) = &a.command else { panic!("{a:?}") };
+        assert_eq!((e.target.as_deref(), e.color), (Some("web-1"), ColorWhen::Never));
+        assert_eq!(a.kubeconfig.as_deref(), Some(std::path::Path::new("/x")));
+    }
+
+    #[test]
+    fn explain_all_takes_no_target_and_needs_one_or_the_other() {
+        let a = Args::try_parse_from(["k9s-rs", "explain", "--all", "-n", "broken", "--color=always"]).unwrap();
+        let Some(Sub::Explain(e)) = &a.command else { panic!("{a:?}") };
+        assert_eq!((e.target.as_deref(), e.all, e.color), (None, true, ColorWhen::Always));
+        assert!(Args::try_parse_from(["k9s-rs", "explain"]).is_err(), "a target or --all");
+        assert!(Args::try_parse_from(["k9s-rs", "explain", "pod/x", "--all"]).is_err());
+        assert!(Args::try_parse_from(["k9s-rs", "explain", "pod/x", "--color", "sometimes"]).is_err());
     }
 
     #[test]
