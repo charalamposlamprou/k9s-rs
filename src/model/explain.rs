@@ -477,20 +477,30 @@ fn pod_findings(pod: &Pod, input: &ExplainInput, label: &str, consumed: &mut Con
             .max_by_key(|e| event_time(e))
     };
     // Running but not serving: still starting, or not ready.
-    if let Some(cs) = statuses.iter().find(|c| !c.ready && c.state.as_ref().is_some_and(|s| s.running.is_some())) {
-        let spec = spec_of(&cs.name);
-        let startup =
-            probe("Startup probe").map(|e| (e, "startup probe failing", spec.and_then(|c| c.startup_probe.as_ref())));
+    let unready: Vec<&ContainerStatus> =
+        statuses.iter().filter(|c| !c.ready && c.state.as_ref().is_some_and(|s| s.running.is_some())).collect();
+    if let Some(&first) = unready.first() {
+        // The unready container an event is about: the one its fieldPath names, else the first.
+        let about = |e: &Event| {
+            probed_container(e).and_then(|n| unready.iter().copied().find(|c| c.name == n)).unwrap_or(first)
+        };
+        type Def = fn(&Container) -> Option<&Probe>;
+        let startup = probe("Startup probe")
+            .map(|e| (e, about(e)))
+            // A container that has started is past its startup probe: that event is stale.
+            .filter(|(_, cs)| cs.started != Some(true))
+            .map(|(e, cs)| (e, cs, "startup probe failing", (|c| c.startup_probe.as_ref()) as Def));
         let readiness = || {
             probe("Readiness probe")
-                .map(|e| (e, "readiness probe failing", spec.and_then(|c| c.readiness_probe.as_ref())))
+                .map(|e| (e, about(e), "readiness probe failing", (|c| c.readiness_probe.as_ref()) as Def))
         };
-        let (title, detail) = match startup.or_else(readiness) {
-            Some((e, title, def)) => {
+        let (cs, title, detail) = match startup.or_else(readiness) {
+            Some((e, cs, title, def)) => {
                 consume(&["Unhealthy"]);
-                (title, probe_detail(e.message.as_deref().unwrap_or_default(), def, spec))
+                let spec = spec_of(&cs.name);
+                (cs, title, probe_detail(e.message.as_deref().unwrap_or_default(), spec.and_then(def), spec))
             }
-            None => ("not ready", String::new()),
+            None => (first, "not ready", String::new()),
         };
         out.push(
             finding(Severity::Warn, format!("{label}{title}"), detail, container(&cs.name, false))
@@ -500,8 +510,7 @@ fn pod_findings(pod: &Pod, input: &ExplainInput, label: &str, consumed: &mut Con
     if let Some(e) = probe("Liveness probe") {
         consume(&["Unhealthy"]);
         // The message does not name the container; the event's fieldPath does.
-        let named =
-            e.involved_object.field_path.as_deref().and_then(|f| f.strip_prefix("spec.containers{")?.strip_suffix('}'));
+        let named = probed_container(e);
         let evidence = named.map_or_else(|| this.clone(), |c| container(c, false));
         // Unnamed, the container with a liveness probe.
         let spec = match named {
@@ -750,7 +759,7 @@ fn probe_definition(p: &Probe, c: &Container) -> Option<String> {
     let what = if let Some(h) = &p.http_get {
         let scheme = if h.scheme.as_deref() == Some("HTTPS") { "HTTPS " } else { "" };
         let path = h.path.as_deref().filter(|p| !p.is_empty()).unwrap_or("/");
-        format!("{scheme}GET :{}{path}", port(&h.port))
+        format!("{scheme}GET {}:{}{path}", h.host.as_deref().unwrap_or_default(), port(&h.port))
     } else if let Some(e) = &p.exec {
         let mut cmd = e.command.as_deref().unwrap_or_default().join(" ");
         if let Some((at, _)) = cmd.char_indices().nth(COMMAND_CHARS) {
@@ -775,22 +784,32 @@ fn probe_definition(p: &Probe, c: &Container) -> Option<String> {
     ))
 }
 
-/// The port a network probe connects to.
+/// The port number a network probe connects to; `None` for a named port the container doesn't declare.
 fn probe_port(p: &Probe, c: &Container) -> Option<String> {
     let port = p.http_get.as_ref().map(|h| &h.port).or(p.tcp_socket.as_ref().map(|t| &t.port));
-    port.map(|port| container_port(port, c)).or_else(|| p.grpc.as_ref().map(|g| g.port.to_string()))
+    match port {
+        Some(port) => port_number(port, c),
+        None => p.grpc.as_ref().map(|g| g.port.to_string()),
+    }
 }
 
-/// A probe's port as a number: a named one looked up in the container's ports.
+/// A probe's port as shown: its number, a named one looked up in the container's ports (else the name).
 fn container_port(port: &IntOrString, c: &Container) -> String {
-    match port {
+    port_number(port, c).unwrap_or_else(|| match port {
+        IntOrString::String(name) => name.clone(),
         IntOrString::Int(n) => n.to_string(),
+    })
+}
+
+fn port_number(port: &IntOrString, c: &Container) -> Option<String> {
+    match port {
+        IntOrString::Int(n) => Some(n.to_string()),
         IntOrString::String(name) => c
             .ports
             .iter()
             .flatten()
             .find(|p| p.name.as_deref() == Some(name.as_str()))
-            .map_or_else(|| name.clone(), |p| p.container_port.to_string()),
+            .map(|p| p.container_port.to_string()),
     }
 }
 
@@ -798,6 +817,11 @@ fn container_port(port: &IntOrString, c: &Container) -> String {
 fn refused_port(message: &str) -> Option<String> {
     let addr = message.split("dial tcp ").nth(1)?.split(':').nth(1)?;
     (!addr.is_empty() && addr.chars().all(|c| c.is_ascii_digit())).then(|| addr.to_owned())
+}
+
+/// The container a probe event is about, from its fieldPath (`spec.containers{web}`).
+fn probed_container(e: &Event) -> Option<&str> {
+    e.involved_object.field_path.as_deref().and_then(|f| f.strip_prefix("spec.containers{")?.strip_suffix('}'))
 }
 
 fn about_pod(e: &Event, pod: &Pod) -> bool {

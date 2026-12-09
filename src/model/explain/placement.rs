@@ -11,6 +11,8 @@ use crate::model::quantity;
 const MAX_NODES: usize = 3;
 /// The taint the node controller puts on a cordoned node; `cordoned` says it.
 const CORDON_TAINT: &str = "node.kubernetes.io/unschedulable";
+/// Other values of a nodeSelector key named before `… N more`.
+const MAX_VALUES: usize = 5;
 
 /// Lines that say why no node in `nodes` takes `pod`:
 /// `requests cpu 64, memory 512Gi; largest node allows cpu 8, memory 7.6Gi`,
@@ -34,6 +36,7 @@ pub(super) fn reasons(pod: &Pod, nodes: &[Node]) -> Vec<String> {
     let selected =
         |n: &Node| selector.iter().all(|(k, v)| label(n, k) == Some(v)) && terms.is_none_or(|t| affine(t, n));
     let untolerated = |n| untolerated(n, tolerations);
+    let cordoned = |n| cordoned(n, tolerations);
     let open: Vec<&Node> = nodes.iter().filter(|n| !cordoned(n) && untolerated(n).is_empty()).collect();
     let fits = |n: &Node| requests.iter().all(|(r, want)| *want <= allocatable(n, r));
     if open.iter().any(|n| selected(n) && fits(n)) {
@@ -41,21 +44,39 @@ pub(super) fn reasons(pod: &Pod, nodes: &[Node]) -> Vec<String> {
     }
 
     let mut out = Vec::new();
-    // Bigger than every node it could go to, whatever runs there.
-    let too_big: Vec<(&str, u64, u64)> = requests
+    // Bigger than every node it could go to (those its selector picks, else
+    // any open one), whatever runs there.
+    let picked: Vec<&Node> = open.iter().copied().filter(|n| selected(n)).collect();
+    let candidates = if picked.is_empty() { &open } else { &picked };
+    let too_big: Vec<(String, String)> = requests
         .iter()
-        .map(|(r, want)| (r.as_str(), *want, open.iter().map(|n| allocatable(n, r)).max().unwrap_or(0)))
+        .map(|(r, want)| (r.as_str(), *want, candidates.iter().map(|n| allocatable(n, r)).max().unwrap_or(0)))
         .filter(|(_, want, largest)| want > largest)
+        .map(|(r, want, largest)| {
+            let (w, l) = shown(r, want, largest);
+            (format!("{r} {w}"), format!("{r} {l}"))
+        })
         .collect();
     if !too_big.is_empty() && !open.is_empty() {
-        let list = |amount: fn(&(&str, u64, u64)) -> u64| {
-            too_big.iter().map(|t| format!("{} {}", t.0, show(t.0, amount(t)))).collect::<Vec<_>>().join(", ")
-        };
-        out.push(format!("requests {}; largest node allows {}", list(|t| t.1), list(|t| t.2)));
+        let (wants, allows): (Vec<String>, Vec<String>) = too_big.into_iter().unzip();
+        out.push(format!("requests {}; largest node allows {}", wants.join(", "), allows.join(", ")));
     }
     for (k, v) in &selector {
-        if !nodes.iter().any(|n| label(n, k) == Some(v)) {
+        if nodes.iter().any(|n| label(n, k) == Some(v)) {
+            continue;
+        }
+        let mut others: Vec<&str> = nodes.iter().filter_map(|n| label(n, k)).map(String::as_str).collect();
+        others.sort_unstable();
+        others.dedup();
+        if others.is_empty() {
             out.push(format!("nodeSelector {k}={v}: no node has this label"));
+        } else {
+            let more = others.len().saturating_sub(MAX_VALUES);
+            let mut list = others.into_iter().take(MAX_VALUES).collect::<Vec<_>>().join(", ");
+            if more > 0 {
+                list.push_str(&format!(", … {more} more"));
+            }
+            out.push(format!("nodeSelector: no node has {k}={v} (nodes have: {list})"));
         }
     }
     if let Some(t) = terms
@@ -87,8 +108,15 @@ pub(super) fn reasons(pod: &Pod, nodes: &[Node]) -> Vec<String> {
     out
 }
 
-fn cordoned(n: &Node) -> bool {
+fn unschedulable(n: &Node) -> bool {
     n.spec.as_ref().and_then(|s| s.unschedulable) == Some(true)
+}
+
+/// Cordoned for a pod with `tolerations`: a DaemonSet's pods tolerate the
+/// cordon taint and may still go there.
+fn cordoned(n: &Node, tolerations: &[Toleration]) -> bool {
+    let cordon = Taint { key: CORDON_TAINT.into(), effect: "NoSchedule".into(), ..Taint::default() };
+    unschedulable(n) && !tolerations.iter().any(|t| tolerates(t, &cordon))
 }
 
 /// `n`'s taints that keep a pod with `tolerations` off it (a cordoned node's own is `cordoned`).
@@ -97,7 +125,7 @@ fn untolerated<'a>(n: &'a Node, tolerations: &[Toleration]) -> Vec<&'a Taint> {
     taints
         .iter()
         .filter(|t| matches!(t.effect.as_str(), "NoSchedule" | "NoExecute"))
-        .filter(|t| !(cordoned(n) && t.key == CORDON_TAINT))
+        .filter(|t| !(unschedulable(n) && t.key == CORDON_TAINT))
         .filter(|t| !tolerations.iter().any(|tol| tolerates(tol, t)))
         .collect()
 }
@@ -153,6 +181,21 @@ fn show(resource: &str, amount: u64) -> String {
         "memory" | "ephemeral-storage" => quantity::spec_mem(amount),
         r if r.starts_with("hugepages-") => quantity::spec_mem(amount),
         _ => amount.to_string(),
+    }
+}
+
+/// A request and an allowance as shown, in the finer unit (`8040m`,
+/// `8200Mi`) when the usual one would make them read the same.
+fn shown(resource: &str, want: u64, largest: u64) -> (String, String) {
+    let (w, l) = (show(resource, want), show(resource, largest));
+    if w != l {
+        return (w, l);
+    }
+    match resource {
+        "cpu" => (format!("{want}m"), format!("{largest}m")),
+        // The request rounded up and the allowance down: they still differ.
+        _ if w.ends_with('i') => (format!("{}Mi", want.div_ceil(1 << 20)), format!("{}Mi", largest >> 20)),
+        _ => (w, l),
     }
 }
 

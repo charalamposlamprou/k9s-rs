@@ -74,14 +74,15 @@ pub fn write_mem(out: &mut String, bytes: u64) {
     };
 }
 
-/// CPU as a spec writes it: whole cores bare (`64`), else as a table shows it (`250m`, `1.5`).
+/// CPU as a spec writes it: whole cores bare (`64`), else as a table shows it (`250m`, `1.5`),
+/// without a `.0` (8040m is `8`).
 pub fn spec_cpu(milli: u64) -> String {
     if milli > 0 && milli.is_multiple_of(1000) {
         return (milli / 1000).to_string();
     }
     let mut s = String::new();
     write_cpu(&mut s, milli);
-    s
+    s.replace(".0", "")
 }
 
 /// Memory as a spec writes it: as a table shows it without a `.0` (`512Gi`, `7.6Gi`, `32Mi`).
@@ -159,8 +160,8 @@ mod tests {
     #[test]
     fn requests_and_limits_are_written_as_a_spec_would() {
         assert_eq!(
-            [spec_cpu(0), spec_cpu(250), spec_cpu(1500), spec_cpu(8000), spec_cpu(64_000)],
-            ["0m", "250m", "1.5", "8", "64"]
+            [spec_cpu(0), spec_cpu(250), spec_cpu(1500), spec_cpu(8000), spec_cpu(64_000), spec_cpu(8040)],
+            ["0m", "250m", "1.5", "8", "64", "8"]
         );
         assert_eq!(spec_mem(32 << 20), "32Mi");
         assert_eq!(spec_mem(512 << 30), "512Gi");

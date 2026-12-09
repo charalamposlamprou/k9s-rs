@@ -1636,8 +1636,52 @@ fn a_node_selector_no_node_matches_is_named() {
     i.nodes = vec![
         k8s_node("n1", "8", "16Gi", json!({"zone": "a"}), json!({})),
         k8s_node("n2", "8", "16Gi", json!({"zone": "b", "disk": "ssd"}), json!({})),
+        k8s_node("n3", "8", "16Gi", json!({"zone": "b", "disk": "hdd"}), json!({})),
     ];
+    assert_eq!(
+        scheduling_detail(&i),
+        format!("{SCHEDULER}\nnodeSelector: no node has disk=nvme-k9srs (nodes have: hdd, ssd)")
+    );
+    // No node has the key at all.
+    i.nodes.truncate(1);
     assert_eq!(scheduling_detail(&i), format!("{SCHEDULER}\nnodeSelector disk=nvme-k9srs: no node has this label"));
+}
+
+#[test]
+fn the_largest_node_is_among_those_the_selector_picks() {
+    let mut i = unscheduled(json!({"nodeSelector": {"zone": "a"},
+        "containers": [{"name": "web", "image": "x", "resources": {"requests": {"cpu": "8"}}}]}));
+    i.nodes = vec![
+        k8s_node("n1", "4", "16Gi", json!({"zone": "a"}), json!({})),
+        k8s_node("n2", "16", "16Gi", json!({"zone": "b"}), json!({})),
+    ];
+    assert_eq!(scheduling_detail(&i), format!("{SCHEDULER}\nrequests cpu 8; largest node allows cpu 4"));
+}
+
+#[test]
+fn a_pod_tolerating_cordons_may_use_a_cordoned_node() {
+    let mut i = unscheduled(json!({
+        "tolerations": [{"key": "node.kubernetes.io/unschedulable", "operator": "Exists", "effect": "NoSchedule"}],
+        "containers": [{"name": "web", "image": "x", "resources": {"requests": {"cpu": "64"}}}]}));
+    i.nodes = vec![k8s_node(
+        "n1",
+        "8",
+        "16Gi",
+        json!({}),
+        json!({"unschedulable": true, "taints": [taint("node.kubernetes.io/unschedulable", "NoSchedule")]}),
+    )];
+    assert_eq!(scheduling_detail(&i), format!("{SCHEDULER}\nrequests cpu 64; largest node allows cpu 8"));
+}
+
+#[test]
+fn amounts_that_would_read_the_same_use_the_finer_unit() {
+    let mut i = unscheduled(requesting(json!([
+        {"name": "web", "image": "x", "resources": {"requests": {"cpu": "8040m", "memory": "8200Mi"}}}])));
+    i.nodes = vec![k8s_node("n1", "8", "8Gi", json!({}), json!({}))];
+    assert_eq!(
+        scheduling_detail(&i),
+        format!("{SCHEDULER}\nrequests cpu 8040m, memory 8200Mi; largest node allows cpu 8000m, memory 8192Mi")
+    );
 }
 
 #[test]
@@ -1887,4 +1931,69 @@ fn an_empty_probe_message_quoted_above_is_one_line_too() {
     let i = probed(json!({"livenessProbe": {"exec": {"command": ["false"]}}}), "Liveness probe failed: ");
     let ev: Vec<Finding> = explain(&i).into_iter().filter(|f| f.group == Group::Evidence).collect();
     assert!(ev[0].title.ends_with("  Unhealthy (see above)") && ev[0].detail.is_empty(), "{ev:?}");
+}
+
+#[test]
+fn a_started_container_failing_readiness_is_not_a_stale_startup_finding() {
+    let mut i = probed(json!({"readinessProbe": {"tcpSocket": {"port": 5432}}}), "Readiness probe failed: x");
+    let mut p = serde_json::to_value(&i.target).unwrap();
+    p["status"]["containerStatuses"][0]["started"] = json!(true);
+    i.target = obj(p);
+    let mut old = warning("Unhealthy", "Startup probe failed: y", Some(-1000), None);
+    old["metadata"]["name"] = json!("e-startup");
+    i.events.push(event(old));
+    assert!(found(&i).iter().any(|f| f.title == "readiness probe failing"), "{:?}", found(&i));
+    assert!(!found(&i).iter().any(|f| f.title.contains("startup")));
+}
+
+#[test]
+fn a_readiness_failure_is_about_the_container_its_event_names() {
+    let mut i = running_unready("web-1");
+    let mut p = serde_json::to_value(&i.target).unwrap();
+    p["spec"]["containers"] = json!([{"name": "web", "image": "x", "readinessProbe": {"httpGet": {"port": 80}}},
+        {"name": "side", "image": "x", "readinessProbe": {"tcpSocket": {"port": 5432}}}]);
+    let unready = |name: &str| {
+        json!({"name": name, "ready": false, "restartCount": 0, "image": "x", "imageID": "",
+        "state": {"running": {"startedAt": ts(-500)}}})
+    };
+    p["status"]["containerStatuses"] = json!([unready("web"), unready("side")]);
+    i.target = obj(p);
+    let mut e = warning(
+        "Unhealthy",
+        "Readiness probe failed: dial tcp 10.0.0.5:5432: connect: connection refused",
+        Some(-30),
+        None,
+    );
+    e["involvedObject"]["fieldPath"] = json!("spec.containers{side}");
+    i.events = vec![event(e)];
+    let f = found(&i).into_iter().find(|f| f.title == "readiness probe failing").unwrap();
+    assert!(f.detail.contains("checks: TCP :5432"), "{}", f.detail);
+    assert!(matches!(&f.evidence, Evidence::Container { container, .. } if container == "side"), "{:?}", f.evidence);
+}
+
+#[test]
+fn an_http_probe_names_its_host_when_set() {
+    let i = probed(
+        json!({"readinessProbe": {"httpGet": {"host": "10.0.0.1", "path": "/healthz", "port": 8080}}}),
+        "Readiness probe failed: 503",
+    );
+    assert!(
+        probe_detail(&i, "readiness probe failing")
+            .ends_with("\nchecks: GET 10.0.0.1:8080/healthz every 10s, fails after 3")
+    );
+}
+
+#[test]
+fn an_unresolved_named_port_is_not_said_to_have_nothing_listening() {
+    let i = probed(
+        json!({"readinessProbe": {"tcpSocket": {"port": "db"}}}),
+        "Readiness probe failed: dial tcp 10.0.0.5:5432: connect: connection refused",
+    );
+    assert!(
+        probe_detail(&i, "readiness probe failing")
+            .ends_with("\nchecks: TCP :db every 10s, fails after 3\nnothing is listening on port 5432")
+    );
+    let i =
+        probed(json!({"readinessProbe": {"tcpSocket": {"port": "db"}}}), "Readiness probe failed: connection refused");
+    assert!(!probe_detail(&i, "readiness probe failing").contains("nothing is listening"));
 }
