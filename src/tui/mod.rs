@@ -388,9 +388,9 @@ async fn event_loop(
 }
 
 /// A credential plugin failed: the app offers `L`.
-fn login_needed(failed: ExecFailure) -> AppEvent {
+fn login_needed(failed: ExecFailure, switching: bool) -> AppEvent {
     let ExecFailure { context, message, interactive, .. } = failed;
-    AppEvent::ExecLoginNeeded { context, message, interactive }
+    AppEvent::ExecLoginNeeded { context, message, interactive, switching }
 }
 
 /// What a config edit tells the app. A saved config goes to the connector
@@ -750,12 +750,8 @@ impl Executor {
         {
             return;
         }
-        if matches!(event, AppEvent::Tick(_))
-            && !self.exec_reported
-            && let Some(failed) = self.cluster.exec_failure()
-        {
-            self.exec_reported = true;
-            self.deliver(app, login_needed(failed));
+        if matches!(event, AppEvent::Tick(_)) {
+            self.watch_exec(app);
         }
         if let AppEvent::CopyFallback(text) = &event {
             // On the loop thread, between frames.
@@ -766,6 +762,25 @@ impl Executor {
             return;
         }
         self.deliver(app, event);
+    }
+
+    /// Tells the app when the current cluster's credential plugin starts
+    /// failing (once each time), and when it works again.
+    fn watch_exec(&mut self, app: &mut App) {
+        match self.cluster.exec_failure() {
+            Some(failed) if !self.exec_reported => {
+                self.exec_reported = true;
+                self.deliver(app, login_needed(failed, false));
+            }
+            Some(_) => {}
+            None => {
+                self.exec_reported = false;
+                let context = &self.cluster.info().context;
+                if app.exec_login.as_ref().is_some_and(|l| !l.switch && l.context == *context) {
+                    self.deliver(app, AppEvent::ExecLoginCleared);
+                }
+            }
+        }
     }
 
     /// Tells the app, and carries out what it asks for.
@@ -806,7 +821,7 @@ impl Executor {
                 AppEvent::ContextSwitched { info, contexts, settings: Box::new(settings), remembered }
             }
             Err(e) => match exec_failure {
-                Some(failed) => login_needed(failed),
+                Some(failed) => login_needed(failed, true),
                 None => AppEvent::ContextFailed(e),
             },
         })
@@ -1085,6 +1100,10 @@ impl Executor {
             Effect::SetSkin(skin) => ui::theme::set(self.palette(skin)),
             // The same client, between frames: nothing is reconnected.
             Effect::SetClusterReadonly(on) => self.cluster.set_readonly(on),
+            Effect::ClearExecFailure => {
+                self.cluster.clear_exec_failure();
+                self.exec_reported = false;
+            }
             Effect::SetTitle(title) => {
                 if let Err(e) = write_title(&mut io::stdout(), self.titles, &title) {
                     tracing::warn!("setting the terminal title: {e}");
@@ -2874,6 +2893,43 @@ mod tests {
         app.flash = None;
         exec.handle(&mut app, AppEvent::Tick(std::time::Instant::now()));
         assert!(app.flash.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_failure_that_clears_takes_l_away_and_a_later_one_is_told_again() {
+        let cluster = Arc::new(FakeCluster::new());
+        let (mut exec, _rx) = executor(cluster.clone());
+        let start = crate::app::StartView::default();
+        let mut app = App::connected(FakeCluster::info(), Settings::default(), Remembered::default(), start);
+        let tick = || AppEvent::Tick(std::time::Instant::now());
+        *cluster.exec_failure.lock().unwrap() = Some(plugin_failure("kind-dev", true));
+        exec.handle(&mut app, tick());
+        assert!(app.exec_login.is_some());
+        // A request got through (a login elsewhere): the hint goes.
+        *cluster.exec_failure.lock().unwrap() = None;
+        exec.handle(&mut app, tick());
+        assert!(app.exec_login.is_none());
+        // It expires again on the same cluster: told again.
+        app.flash = None;
+        *cluster.exec_failure.lock().unwrap() = Some(plugin_failure("kind-dev", true));
+        exec.handle(&mut app, tick());
+        assert!(app.exec_login.is_some());
+        assert!(app.flash.as_ref().unwrap().text.ends_with("(L log in)"));
+    }
+
+    #[tokio::test]
+    async fn a_login_for_the_connected_cluster_closes_its_breaker_without_reconnecting() {
+        let cluster = Arc::new(FakeCluster::new());
+        let (mut exec, _rx) = executor(cluster.clone());
+        exec.connector = Arc::new(|_| panic!("no reconnect after a refresh login"));
+        let start = crate::app::StartView::default();
+        let mut app = App::connected(FakeCluster::info(), Settings::default(), Remembered::default(), start);
+        *cluster.exec_failure.lock().unwrap() = Some(plugin_failure("kind-dev", true));
+        exec.handle(&mut app, AppEvent::Tick(std::time::Instant::now()));
+        exec.handle(&mut app, AppEvent::LoggedIn { context: "kind-dev".into(), result: Ok(()) });
+        assert_eq!(*cluster.exec_failure.lock().unwrap(), None, "the breaker is closed");
+        assert!(app.exec_login.is_none());
+        assert!(!exec.exec_reported);
     }
 
     #[tokio::test]

@@ -162,6 +162,9 @@ pub trait Cluster: Send + Sync + 'static {
         None
     }
 
+    /// The user logged in (`L`): requests go through to the plugin again.
+    fn clear_exec_failure(&self) {}
+
     /// Every resource kind the server serves, CRDs included.
     async fn discover(&self) -> Result<Vec<ResourceKind>, ClusterError>;
 

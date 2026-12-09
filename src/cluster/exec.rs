@@ -10,13 +10,16 @@
 //! TUI starts, or with the TUI suspended (`L`).
 
 use std::error::Error as StdError;
+use std::io::{Read, Write};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
 
+use futures::future::BoxFuture;
 use kube::client::AuthError;
 use kube::config::{Config, ExecConfig, ExecInteractiveMode};
-use tower::BoxError;
-use tower::util::MapErrLayer;
+use tower::{BoxError, Layer, Service};
 
 /// A credential plugin failed, on connect or on a token refresh.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -48,7 +51,12 @@ pub fn quiet(config: &mut Config) -> bool {
 /// its first error line, after `command`'s name (else "credential
 /// plugin"), and whether it ran (see [`ExecFailure::ran`]).
 pub fn describe(err: &(dyn StdError + 'static), command: Option<&str>) -> Option<(String, bool)> {
-    let auth = std::iter::successors(Some(err), |&e| e.source()).find_map(|e| e.downcast_ref::<AuthError>())?;
+    let chain = || std::iter::successors(Some(err), |&e| e.source());
+    // One the client's breaker already put into words.
+    if let Some(f) = chain().find_map(|e| e.downcast_ref::<ExecFailure>()) {
+        return Some((f.message.clone(), f.ran));
+    }
+    let auth = chain().find_map(|e| e.downcast_ref::<AuthError>())?;
     let (what, ran) = match auth {
         AuthError::AuthExecRun { out, .. } => {
             // stderr only: stdout is where a credential would be.
@@ -81,9 +89,10 @@ pub fn failure(
 }
 
 /// Runs the plugin as kube would (command, args, env, `KUBERNETES_EXEC_INFO`),
-/// but with the terminal's stdin and stderr, so the user can log in. Its
-/// stdout, the credential, is captured and dropped: the plugin caches it,
-/// and the next quiet run picks it up.
+/// but with the terminal, so the user can log in: stdin and stderr are the
+/// terminal's, and stdout is passed through as it comes (a device-code URL,
+/// a prompt), all but the credential it ends with ([`StdoutFilter`]): the
+/// plugin caches that, and the next quiet run picks it up.
 pub fn run_interactive(exec: &ExecConfig) -> Result<(), String> {
     let command = exec.command.as_deref().ok_or("the credential plugin has no command")?;
     let mut cmd = Command::new(command);
@@ -104,16 +113,85 @@ pub fn run_interactive(exec: &ExecConfig) -> Result<(), String> {
         cmd.env_remove(env);
     }
     let name = name(Some(command));
-    let out = cmd
+    let mut child = cmd
         .stdin(Stdio::inherit())
         .stderr(Stdio::inherit())
         .stdout(Stdio::piped())
-        .output()
+        .spawn()
         .map_err(|e| format!("starting {name}: {e}"))?;
-    if !out.status.success() {
-        return Err(format!("{name} exited with {}", out.status));
+    let mut stdout = child.stdout.take().expect("piped");
+    let pass = std::thread::spawn(move || {
+        let (mut filter, mut term, mut buf) = (StdoutFilter::default(), std::io::stdout(), [0u8; 4096]);
+        while let Ok(n @ 1..) = stdout.read(&mut buf) {
+            filter.feed(&buf[..n], &mut term);
+        }
+        filter.finish(&mut term);
+    });
+    let status = child.wait().map_err(|e| format!("waiting for {name}: {e}"))?;
+    let _ = pass.join();
+    if !status.success() {
+        return Err(format!("{name} exited with {status}"));
     }
     Ok(())
+}
+
+/// A plugin's stdout on its way to the terminal: everything from the first
+/// line that starts a credential (`{`, or YAML's `apiVersion:` / `kind:`)
+/// on is dropped, so a token never lands in the scrollback.
+#[derive(Default)]
+struct StdoutFilter {
+    /// The start of the current line, held until it shows whether it is a
+    /// credential; `None` once it was let through.
+    held: Option<Vec<u8>>,
+    dropping: bool,
+    started: bool,
+}
+
+const CREDENTIAL_STARTS: [&[u8]; 3] = [b"{", b"apiVersion:", b"kind:"];
+
+impl StdoutFilter {
+    fn feed(&mut self, chunk: &[u8], out: &mut impl Write) {
+        if !self.started {
+            (self.started, self.held) = (true, Some(Vec::new()));
+        }
+        for &b in chunk {
+            if self.dropping {
+                return;
+            }
+            match &mut self.held {
+                Some(held) => {
+                    held.push(b);
+                    let start = held.iter().position(|c| !matches!(c, b' ' | b'\t')).map_or(&[][..], |i| &held[i..]);
+                    if b == b'\n' {
+                        let _ = out.write_all(held);
+                        held.clear();
+                    } else if CREDENTIAL_STARTS.iter().any(|k| start.starts_with(k)) {
+                        self.dropping = true;
+                    } else if start.is_empty() || CREDENTIAL_STARTS.iter().any(|k| k.starts_with(start)) {
+                        // Can't tell yet.
+                    } else {
+                        let _ = out.write_all(held);
+                        self.held = None;
+                    }
+                }
+                None => {
+                    let _ = out.write_all(&[b]);
+                    if b == b'\n' {
+                        self.held = Some(Vec::new());
+                    }
+                }
+            }
+        }
+        let _ = out.flush();
+    }
+
+    /// The output ended: a held line start that wasn't a credential shows.
+    fn finish(&mut self, out: &mut impl Write) {
+        if let (Some(held), false) = (self.held.take(), self.dropping) {
+            let _ = out.write_all(&held);
+            let _ = out.flush();
+        }
+    }
 }
 
 /// The startup connect: quiet first. When that fails because the plugin
@@ -133,23 +211,171 @@ pub fn login_then_retry<T>(
     quiet()
 }
 
-/// Where a cluster's client notes its plugin's failures on token refresh.
-pub type FailureSlot = Arc<Mutex<Option<ExecFailure>>>;
+/// How long an open [`Breaker`] fails requests before it lets one through
+/// to try the plugin again.
+pub const COOLDOWN: Duration = Duration::from_secs(60);
 
-/// A client layer that notes, in `slot`, a request that failed because the
-/// plugin did (a token refresh), as `template` with the plugin's message.
-pub fn record_layer(
-    slot: FailureSlot,
+/// A circuit breaker on a cluster's client, around kube's auth. kube runs
+/// the plugin again for every request while its token is expired; once
+/// one fails because the plugin did, the breaker opens: requests fail at
+/// once with that failure, and no plugin runs. It closes on `L`'s login
+/// ([`Breaker::close`]), on any response, or when, after [`COOLDOWN`], the
+/// one request it lets through gets past the plugin. The failure, while
+/// open, is what the TUI offers a login for.
+#[derive(Clone)]
+pub struct Breaker {
+    state: Arc<Mutex<BreakerState>>,
+    /// What a failure is reported as, but for its message and `ran`.
     template: ExecFailure,
+    /// The plugin's command, to name it.
     command: Option<String>,
-) -> MapErrLayer<impl Fn(BoxError) -> BoxError + Clone> {
-    MapErrLayer::new(move |e: BoxError| {
-        if let Some((message, ran)) = describe(&*e, command.as_deref()) {
-            tracing::warn!(context = %template.context, "credential plugin: {message}");
-            *slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(ExecFailure { message, ran, ..template.clone() });
+    cooldown: Duration,
+}
+
+struct BreakerState {
+    failure: Option<ExecFailure>,
+    opened: Instant,
+    /// The request let through after the cooldown hasn't come back yet.
+    probing: bool,
+}
+
+impl Breaker {
+    pub fn new(template: ExecFailure, command: Option<String>) -> Self {
+        let state = BreakerState { failure: None, opened: Instant::now(), probing: false };
+        Self { state: Arc::new(Mutex::new(state)), template, command, cooldown: COOLDOWN }
+    }
+
+    pub fn with_cooldown(self, cooldown: Duration) -> Self {
+        Self { cooldown, ..self }
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, BreakerState> {
+        self.state.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// The plugin's failure, while open.
+    pub fn failure(&self) -> Option<ExecFailure> {
+        self.state().failure.clone()
+    }
+
+    /// The user logged in: requests go through again.
+    pub fn close(&self) {
+        let mut state = self.state();
+        (state.failure, state.probing) = (None, false);
+    }
+
+    /// Whether a request may go on (`Some(true)`: as the probe), or the
+    /// failure it fails with.
+    fn admit(&self) -> Result<bool, ExecFailure> {
+        let mut state = self.state();
+        match &state.failure {
+            None => Ok(false),
+            Some(_) if !state.probing && state.opened.elapsed() >= self.cooldown => {
+                state.probing = true;
+                Ok(true)
+            }
+            Some(f) => Err(f.clone()),
         }
-        e
-    })
+    }
+
+    /// A request came back: a plugin failure opens the breaker (logged
+    /// once per opening) and is put into words; a response closes it, and
+    /// so does any other error of the probe (it got past the plugin).
+    fn observe<T>(&self, res: Result<T, BoxError>, probe: bool) -> Result<T, BoxError> {
+        let mut state = self.state();
+        if probe {
+            state.probing = false;
+        }
+        match res {
+            Ok(t) => {
+                state.failure = None;
+                Ok(t)
+            }
+            Err(e) => match describe(&*e, self.command.as_deref()) {
+                Some((message, ran)) => {
+                    let failure = ExecFailure { message, ran, ..self.template.clone() };
+                    if state.failure.is_none() {
+                        tracing::warn!(context = %failure.context, "credential plugin: {}; requests fail until a login", failure.message);
+                    } else {
+                        tracing::debug!(context = %failure.context, "credential plugin still failing: {}", failure.message);
+                    }
+                    state.failure = Some(failure.clone());
+                    state.opened = Instant::now();
+                    Err(Box::new(failure))
+                }
+                None => {
+                    if probe {
+                        state.failure = None;
+                    }
+                    Err(e)
+                }
+            },
+        }
+    }
+}
+
+/// Clears a dropped probe, so the next request probes instead.
+struct ProbeGuard(Option<Breaker>);
+
+impl ProbeGuard {
+    /// The probe came back: [`Breaker::observe`] settles it.
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for ProbeGuard {
+    fn drop(&mut self) {
+        if let Some(b) = self.0.take() {
+            b.state().probing = false;
+        }
+    }
+}
+
+impl<S> Layer<S> for Breaker {
+    type Service = BreakerService<S>;
+
+    fn layer(&self, inner: S) -> Self::Service {
+        BreakerService { inner, breaker: self.clone() }
+    }
+}
+
+/// The client's service behind a [`Breaker`].
+pub struct BreakerService<S> {
+    inner: S,
+    breaker: Breaker,
+}
+
+impl<S, R> Service<R> for BreakerService<S>
+where
+    S: Service<R>,
+    S::Error: Into<BoxError>,
+    S::Future: Send + 'static,
+    S::Response: Send + 'static,
+{
+    type Response = S::Response;
+    type Error = BoxError;
+    type Future = BoxFuture<'static, Result<S::Response, BoxError>>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), BoxError>> {
+        self.inner.poll_ready(cx).map_err(Into::into)
+    }
+
+    fn call(&mut self, req: R) -> Self::Future {
+        let probe = match self.breaker.admit() {
+            Ok(probe) => probe,
+            Err(failure) => return Box::pin(futures::future::ready(Err(Box::new(failure) as BoxError))),
+        };
+        let fut = self.inner.call(req);
+        let breaker = self.breaker.clone();
+        // Moved into the future, so dropping it unpolled frees the probe too.
+        let mut guard = ProbeGuard(probe.then(|| breaker.clone()));
+        Box::pin(async move {
+            let res = fut.await.map_err(Into::into);
+            guard.disarm();
+            breaker.observe(res, probe)
+        })
+    }
 }
 
 #[cfg(test)]
@@ -286,6 +512,137 @@ pub(crate) mod tests {
         let err = run_interactive(&exec_config(&failing, None)).unwrap_err();
         assert!(err.contains("fails") && err.contains('2'), "{err}");
         std::fs::remove_dir_all(d).unwrap();
+    }
+
+    /// What kube's auth layer fails a request with when the plugin does.
+    fn auth_failure() -> BoxError {
+        use std::os::unix::process::ExitStatusExt;
+        let out = std::process::Output {
+            status: std::process::ExitStatus::from_raw(255 << 8),
+            stdout: Vec::new(),
+            stderr: b"Token has expired and refresh failed\n".to_vec(),
+        };
+        Box::new(AuthError::AuthExecRun { cmd: "aws".into(), out: Box::new(out) })
+    }
+
+    fn template() -> ExecFailure {
+        ExecFailure { context: "eks".into(), message: String::new(), interactive: true, ran: true }
+    }
+
+    /// A service behind `breaker` whose answers are scripted, and how often
+    /// it was called (each call is a plugin run, in the real client).
+    fn guarded(
+        breaker: &Breaker,
+        script: Vec<Result<u32, BoxError>>,
+    ) -> (impl Service<(), Response = u32, Error = BoxError>, Arc<Mutex<usize>>) {
+        let calls = Arc::new(Mutex::new(0usize));
+        let script = Arc::new(Mutex::new(std::collections::VecDeque::from(script)));
+        let counted = calls.clone();
+        let inner = tower::service_fn(move |()| {
+            *counted.lock().unwrap() += 1;
+            let next = script.lock().unwrap().pop_front().unwrap_or(Ok(0));
+            async move { next }
+        });
+        (breaker.layer(inner), calls)
+    }
+
+    async fn send(svc: &mut impl Service<(), Response = u32, Error = BoxError>) -> Result<u32, String> {
+        std::future::poll_fn(|cx| svc.poll_ready(cx)).await.unwrap();
+        svc.call(()).await.map_err(|e| crate::cluster::error_chain(&*e))
+    }
+
+    #[tokio::test]
+    async fn the_breaker_opens_on_a_plugin_failure_and_then_fails_fast_without_running_it() {
+        let breaker = Breaker::new(template(), Some("/usr/bin/aws".into()));
+        let (mut svc, calls) = guarded(&breaker, vec![Ok(1), Err(auth_failure())]);
+        assert_eq!(send(&mut svc).await, Ok(1));
+        assert_eq!(breaker.failure(), None);
+        assert_eq!(send(&mut svc).await.unwrap_err(), "aws: Token has expired and refresh failed");
+        assert_eq!(breaker.failure().map(|f| f.message), Some("aws: Token has expired and refresh failed".into()));
+        for _ in 0..5 {
+            assert_eq!(send(&mut svc).await.unwrap_err(), "aws: Token has expired and refresh failed");
+        }
+        assert_eq!(*calls.lock().unwrap(), 2, "no request reached the plugin while open");
+        // A login closes it.
+        breaker.close();
+        assert_eq!(breaker.failure(), None);
+        assert_eq!(send(&mut svc).await, Ok(0));
+        assert_eq!(*calls.lock().unwrap(), 3);
+    }
+
+    #[tokio::test]
+    async fn after_the_cooldown_one_probe_goes_through_and_its_answer_decides() {
+        let breaker = Breaker::new(template(), Some("aws".into())).with_cooldown(Duration::from_millis(30));
+        let (mut svc, calls) = guarded(&breaker, vec![Err(auth_failure()), Err(auth_failure()), Ok(7)]);
+        assert!(send(&mut svc).await.is_err());
+        assert!(send(&mut svc).await.is_err());
+        assert_eq!(*calls.lock().unwrap(), 1);
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        // The probe fails: open again, for another cooldown.
+        assert!(send(&mut svc).await.is_err());
+        assert_eq!(*calls.lock().unwrap(), 2);
+        assert!(send(&mut svc).await.is_err());
+        assert_eq!(*calls.lock().unwrap(), 2);
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        // This one gets a token: closed.
+        assert_eq!(send(&mut svc).await, Ok(7));
+        assert_eq!(breaker.failure(), None);
+        assert_eq!(send(&mut svc).await, Ok(0));
+    }
+
+    #[tokio::test]
+    async fn only_one_probe_at_a_time_and_a_dropped_probe_frees_the_slot() {
+        let breaker = Breaker::new(template(), None).with_cooldown(Duration::from_millis(10));
+        let (mut svc, calls) = guarded(&breaker, vec![Err(auth_failure())]);
+        assert!(send(&mut svc).await.is_err());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        std::future::poll_fn(|cx| svc.poll_ready(cx)).await.unwrap();
+        let probe = svc.call(());
+        // While the probe is out, others still fail fast.
+        assert!(send(&mut svc).await.is_err());
+        assert_eq!(*calls.lock().unwrap(), 2, "the probe and the first request only");
+        drop(probe);
+        assert_eq!(send(&mut svc).await, Ok(0), "the next request probes and closes it");
+    }
+
+    #[tokio::test]
+    async fn other_errors_neither_open_the_breaker_nor_read_as_plugin_failures() {
+        let breaker = Breaker::new(template(), None);
+        let (mut svc, _) = guarded(&breaker, vec![Err("connection refused".into())]);
+        assert_eq!(send(&mut svc).await.unwrap_err(), "connection refused");
+        assert_eq!(breaker.failure(), None);
+    }
+
+    fn filtered(chunks: &[&str]) -> String {
+        let (mut filter, mut out) = (StdoutFilter::default(), Vec::new());
+        for c in chunks {
+            filter.feed(c.as_bytes(), &mut out);
+        }
+        filter.finish(&mut out);
+        String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn the_plugins_stdout_shows_but_its_credential_does_not() {
+        let cred = r#"{"kind":"ExecCredential","status":{"token":"secret"}}"#;
+        assert_eq!(
+            filtered(&["Open https://device.example/ and enter ABCD\n", cred, "\n"]),
+            "Open https://device.example/ and enter ABCD\n"
+        );
+        // A prompt with no newline shows at once, split anywhere.
+        assert_eq!(filtered(&["Pass", "word: "]), "Password: ");
+        assert_eq!(filtered(&["ki", "ck off\n"]), "kick off\n");
+        // An indented or YAML credential is dropped too, split anywhere.
+        assert_eq!(filtered(&["line\n  {", "\"token\":\"secret\"}\n"]), "line\n");
+        assert_eq!(
+            filtered(&[
+                "apiVer",
+                "sion: client.authentication.k8s.io/v1\nkind: ExecCredential\nstatus:\n  token: secret\n"
+            ]),
+            ""
+        );
+        assert_eq!(filtered(&["ok\n", "kind: ExecCredential\n"]), "ok\n");
+        assert_eq!(filtered(&[]), "");
     }
 
     fn failed(ran: bool, interactive: bool) -> anyhow::Error {

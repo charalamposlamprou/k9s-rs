@@ -25,7 +25,7 @@ use super::{
     AsyncReadWrite, Cluster, ClusterError, ClusterInfo, LogOpts, LogTarget, Usage, UsageKind, WatchEvent, WatchParams,
     error_chain,
 };
-use crate::cluster::exec::{self, ExecFailure, FailureSlot};
+use crate::cluster::exec::{self, Breaker, ExecFailure};
 use crate::model::columns::PrinterColumn;
 use crate::model::quantity;
 use crate::model::registry::ResourceKind;
@@ -63,9 +63,9 @@ pub struct KubeCluster {
     readonly: AtomicBool,
     /// `--readonly`: `readonly` can't be turned off.
     cli_readonly: bool,
-    /// Where the client notes its credential plugin failing on a token
-    /// refresh, for the TUI to offer a login.
-    exec_failed: FailureSlot,
+    /// Opens when the credential plugin fails on a token refresh: requests
+    /// then fail fast, and the TUI offers a login.
+    breaker: Breaker,
 }
 
 /// What `kubectl rollout restart` sets on a pod template.
@@ -94,11 +94,11 @@ impl Prepared {
     /// closed, output captured. Its failure is an [`ExecFailure`]. Needs
     /// the runtime: the client spawns a task.
     pub fn connect(self) -> Result<KubeCluster> {
-        let exec_failed = FailureSlot::default();
-        let client = self.client(&exec_failed)?;
+        let breaker = self.breaker();
+        let client = self.client(&breaker)?;
         let readonly = AtomicBool::new(self.readonly);
         let (info, contexts, cli_readonly) = (self.info, self.contexts, self.cli_readonly);
-        Ok(KubeCluster { info, contexts, client, readonly, cli_readonly, exec_failed })
+        Ok(KubeCluster { info, contexts, client, readonly, cli_readonly, breaker })
     }
 
     /// The startup connect, before the TUI, with the terminal in its normal
@@ -106,9 +106,9 @@ impl Prepared {
     /// it runs once with the terminal (so the user can log in), then quiet
     /// again, picking up what the login cached.
     pub fn connect_or_login(self) -> Result<KubeCluster> {
-        let exec_failed = FailureSlot::default();
+        let breaker = self.breaker();
         let client = exec::login_then_retry(
-            || self.client(&exec_failed),
+            || self.client(&breaker),
             |failed| {
                 eprintln!("k9s-rs: {}: {}", failed.context, failed.message);
                 eprintln!("k9s-rs: running the credential plugin so you can log in…");
@@ -117,7 +117,7 @@ impl Prepared {
         )?;
         let readonly = AtomicBool::new(self.readonly);
         let (info, contexts, cli_readonly) = (self.info, self.contexts, self.cli_readonly);
-        Ok(KubeCluster { info, contexts, client, readonly, cli_readonly, exec_failed })
+        Ok(KubeCluster { info, contexts, client, readonly, cli_readonly, breaker })
     }
 
     /// Runs the context's credential plugin with the terminal, so the user
@@ -131,8 +131,19 @@ impl Prepared {
         exec::run_interactive(exec)
     }
 
-    /// A client that notes its plugin's refresh failures in `exec_failed`.
-    fn client(&self, exec_failed: &FailureSlot) -> Result<Client> {
+    /// The breaker for this context's client.
+    fn breaker(&self) -> Breaker {
+        let template = ExecFailure {
+            context: self.info.context.clone(),
+            message: String::new(),
+            interactive: self.interactive,
+            ran: true,
+        };
+        Breaker::new(template, self.config.auth_info.exec.as_ref().and_then(|e| e.command.clone()))
+    }
+
+    /// A client behind `breaker`.
+    fn client(&self, breaker: &Breaker) -> Result<Client> {
         let exec = self.config.auth_info.exec.as_ref();
         let builder = ClientBuilder::try_from(self.config.clone()).map_err(|e| {
             match exec::failure(&e, &self.info.context, exec, self.interactive) {
@@ -143,14 +154,7 @@ impl Prepared {
                 None => e.into(),
             }
         })?;
-        let template = ExecFailure {
-            context: self.info.context.clone(),
-            message: String::new(),
-            interactive: self.interactive,
-            ran: true,
-        };
-        let layer = exec::record_layer(exec_failed.clone(), template, exec.and_then(|e| e.command.clone()));
-        Ok(builder.with_layer(&layer).build())
+        Ok(builder.with_layer(breaker).build())
     }
 }
 
@@ -340,7 +344,11 @@ impl Cluster for KubeCluster {
     }
 
     fn exec_failure(&self) -> Option<ExecFailure> {
-        self.exec_failed.lock().unwrap_or_else(|p| p.into_inner()).clone()
+        self.breaker.failure()
+    }
+
+    fn clear_exec_failure(&self) {
+        self.breaker.close();
     }
 
     fn contexts(&self) -> Vec<ClusterInfo> {
@@ -1193,16 +1201,30 @@ users:
         // The first run (on connect) hands out a credential already due;
         // the refresh on the first request fails as an expired login does.
         let body = format!(
-            "if [ -f \"$(dirname \"$0\")/used\" ]; then {EXPIRED}; fi\ntouch \"$(dirname \"$0\")/used\"\n{CREDENTIAL}"
+            "echo run >> \"$(dirname \"$0\")/runs\"\n\
+             if [ -f \"$(dirname \"$0\")/used\" ]; then {EXPIRED}; fi\ntouch \"$(dirname \"$0\")/used\"\n{CREDENTIAL}"
         );
         let (dir, path) = exec_kubeconfig("refresh", &body, None);
+        let runs = || std::fs::read_to_string(dir.join("runs")).unwrap_or_default().lines().count();
         let cluster = KubeCluster::connect(opts(&path)).await.unwrap();
         assert_eq!(cluster.exec_failure(), None);
         let err = cluster.server_version().await.unwrap_err().to_string();
-        assert_eq!(err, "credential plugin: Token has expired and refresh failed");
+        assert_eq!(err, "aws: Token has expired and refresh failed");
         let failed = cluster.exec_failure().expect("noted for the TUI");
         assert_eq!(failed.message, "aws: Token has expired and refresh failed");
         assert!(failed.interactive && failed.ran && failed.context == "eks");
+        // Open: later requests fail at once, and the plugin isn't run for them.
+        let before = runs();
+        for _ in 0..3 {
+            let err = cluster.server_version().await.unwrap_err().to_string();
+            assert_eq!(err, "aws: Token has expired and refresh failed");
+        }
+        assert_eq!(runs(), before, "the plugin ran while the breaker was open");
+        // After a login (`L`), the next request tries the plugin again.
+        cluster.clear_exec_failure();
+        assert_eq!(cluster.exec_failure(), None);
+        let _ = cluster.server_version().await;
+        assert_eq!(runs(), before + 1);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

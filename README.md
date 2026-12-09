@@ -90,9 +90,15 @@ connect and on every token refresh.
   reported, not retried.
 - In the TUI, a failure on `:ctx` or on a token refresh flashes the plugin's own
   first error line, e.g. `aws: Token has expired and refresh failed (L log in)`,
-  and the key grid shows `L log in`. `L` (in a table) suspends the TUI, runs
-  the plugin with the terminal, then reconnects the context. Nothing is
-  retried by itself.
+  and the key grid shows `L log in`. After a refresh failure, requests fail at
+  once with that message instead of running the plugin again for each one; once
+  a minute one request tries it again, and the first that gets through clears
+  the failure and the `L` (a login in another terminal counts too).
+- `L` (in a table) suspends the TUI and runs the plugin with the terminal: its
+  prompts and URLs show (not the credential it prints), and ctrl-c stops the
+  plugin, not k9s-rs. After a refresh failure the views stay and their watches
+  pick up again; after a failed `:ctx`, the context is connected. A failed
+  login waits for enter so you can read why. Nothing is retried by itself.
 - A plugin the kubeconfig marks `interactiveMode: Never` is never run with the
   terminal, at startup or on `L`; log in outside k9s-rs, then `:ctx` again.
 

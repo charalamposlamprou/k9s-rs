@@ -250,6 +250,10 @@ impl Cluster for FakeCluster {
         self.exec_failure.lock().unwrap().clone()
     }
 
+    fn clear_exec_failure(&self) {
+        *self.exec_failure.lock().unwrap() = None;
+    }
+
     async fn discover(&self) -> Result<Vec<ResourceKind>, ClusterError> {
         Ok(self.kinds.clone())
     }

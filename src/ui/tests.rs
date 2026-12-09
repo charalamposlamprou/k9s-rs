@@ -4651,6 +4651,7 @@ fn the_key_grid_offers_l_while_a_login_is_pending() {
         context: "kind-dev".into(),
         message: "aws: Token has expired".into(),
         interactive,
+        switch: false,
     };
     // A non-interactive plugin can't be run from here: no key for it.
     a.exec_login = Some(login(false));
