@@ -428,6 +428,12 @@ scripts/dev-cluster.sh faults   # one broken object per failure mode, in namespa
 cargo run -- --kubeconfig .dev/kubeconfig
 scripts/dev-cluster.sh down
 
+# Screenshots in colour (PNG + text) of scripted scenes, each in a fresh terminal (needs uv)
+uv run --with pyte --with pillow scripts/tui_snap.py --out snaps \
+  -s 'pods | wait:Running ; shot' \
+  -s 'explain | wait:Running ; keys:/my-pod<enter> ; keys:X ; sleep:3 ; shot' \
+  -- k9s-rs --readonly -n my-namespace pods
+
 # Drive the TUI headless and print the screen (needs uv)
 uv run --with pyte scripts/tui_drive.py -s 'wait:k8s v1' -s screen -s 'keys:q' -s exit \
   -- target/debug/k9s-rs --kubeconfig .dev/kubeconfig
