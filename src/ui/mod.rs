@@ -290,6 +290,16 @@ fn header_line(app: &App, width: usize) -> Line<'static> {
             (Connection::NoContext, true) => Span::styled("○ no context", theme::label()),
             (Connection::Connecting | Connection::NoContext, false) => Span::styled("○", theme::label()),
         }]);
+        // The plugin's login ran out: stays while it does, after the flash.
+        if let Some(login) = app.exec_login.as_ref().filter(|l| l.context == app.info.context) {
+            let text = match (s.words, login.interactive) {
+                (true, true) => "login expired · L",
+                (true, false) => "login expired",
+                (false, true) => "⚠ L",
+                (false, false) => "⚠",
+            };
+            items.push(vec![Span::styled(text, theme::warn())]);
+        }
         if app.readonly {
             items.push(vec![Span::styled("READONLY", theme::warn())]);
         }

@@ -10,6 +10,7 @@
 //! TUI starts, or with the TUI suspended (`L`).
 
 use std::error::Error as StdError;
+use std::future::Future;
 use std::io::{Read, Write};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -94,25 +95,7 @@ pub fn failure(
 /// a prompt), all but the credential it ends with ([`StdoutFilter`]): the
 /// plugin caches that, and the next quiet run picks it up.
 pub fn run_interactive(exec: &ExecConfig) -> Result<(), String> {
-    let command = exec.command.as_deref().ok_or("the credential plugin has no command")?;
-    let mut cmd = Command::new(command);
-    cmd.args(exec.args.iter().flatten());
-    for env in exec.env.iter().flatten() {
-        if let (Some(name), Some(value)) = (env.get("name"), env.get("value")) {
-            cmd.env(name, value);
-        }
-    }
-    let mut spec = serde_json::json!({ "interactive": true });
-    if exec.provide_cluster_info {
-        let cluster = exec.cluster.as_ref().ok_or("the kubeconfig gives the plugin no cluster info")?;
-        spec["cluster"] = serde_json::to_value(cluster).map_err(|e| e.to_string())?;
-    }
-    let info = serde_json::json!({ "kind": "ExecCredential", "apiVersion": exec.api_version, "spec": spec });
-    cmd.env("KUBERNETES_EXEC_INFO", info.to_string());
-    for env in exec.drop_env.iter().flatten() {
-        cmd.env_remove(env);
-    }
-    let name = name(Some(command));
+    let (mut cmd, name) = command(exec, true)?;
     let mut child = cmd
         .stdin(Stdio::inherit())
         .stderr(Stdio::inherit())
@@ -133,6 +116,224 @@ pub fn run_interactive(exec: &ExecConfig) -> Result<(), String> {
         return Err(format!("{name} exited with {status}"));
     }
     Ok(())
+}
+
+/// The plugin's command as kube builds it: command, args, env (less
+/// `drop_env`), and `KUBERNETES_EXEC_INFO` saying whether it may be
+/// interactive. With the plugin's name, for messages.
+fn command(exec: &ExecConfig, interactive: bool) -> Result<(Command, &str), String> {
+    let command = exec.command.as_deref().ok_or("the credential plugin has no command")?;
+    let mut cmd = Command::new(command);
+    cmd.args(exec.args.iter().flatten());
+    for env in exec.env.iter().flatten() {
+        if let (Some(name), Some(value)) = (env.get("name"), env.get("value")) {
+            cmd.env(name, value);
+        }
+    }
+    let mut spec = serde_json::json!({ "interactive": interactive });
+    if exec.provide_cluster_info {
+        let cluster = exec.cluster.as_ref().ok_or("the kubeconfig gives the plugin no cluster info")?;
+        spec["cluster"] = serde_json::to_value(cluster).map_err(|e| e.to_string())?;
+    }
+    let info = serde_json::json!({ "kind": "ExecCredential", "apiVersion": exec.api_version, "spec": spec });
+    cmd.env("KUBERNETES_EXEC_INFO", info.to_string());
+    for env in exec.drop_env.iter().flatten() {
+        cmd.env_remove(env);
+    }
+    Ok((cmd, name(Some(command))))
+}
+
+/// What a quiet run of the plugin handed out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Credential {
+    /// A bearer token, and when it expires (never, if not said).
+    Token { token: String, expires: Option<k8s_openapi::jiff::Timestamp> },
+    /// A client certificate: kube's own exec support handles those (in
+    /// its TLS setup), so k9s-rs leaves them to it.
+    Certificate,
+}
+
+#[derive(serde::Deserialize)]
+struct ExecCredentialOut {
+    status: Option<ExecCredentialStatus>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ExecCredentialStatus {
+    token: Option<String>,
+    expiration_timestamp: Option<String>,
+    client_certificate_data: Option<String>,
+}
+
+/// Runs the plugin as kube does with `interactiveMode: Never`: input
+/// closed, output captured. Why not: its first error line, after its name,
+/// and whether it ran (see [`ExecFailure::ran`]).
+pub fn run_quiet(exec: &ExecConfig) -> Result<Credential, (String, bool)> {
+    let (mut cmd, name) = command(exec, false).map_err(|e| (e, false))?;
+    let out = match cmd.stdin(Stdio::null()).output() {
+        Ok(out) => out,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err((format!("{name}: command not found"), false));
+        }
+        Err(e) => return Err((format!("{name}: couldn't start: {e}"), false)),
+    };
+    if !out.status.success() {
+        let line =
+            String::from_utf8_lossy(&out.stderr).lines().map(str::trim).find(|l| !l.is_empty()).map(str::to_owned);
+        return Err((format!("{name}: {}", line.unwrap_or_else(|| format!("exited with {}", out.status))), true));
+    }
+    let no_credential = |why: String| (format!("{name}: printed no credential: {why}"), false);
+    let parsed: ExecCredentialOut = serde_saphyr::from_slice(&out.stdout).map_err(|e| no_credential(e.to_string()))?;
+    let status = parsed.status.ok_or_else(|| no_credential("no status".into()))?;
+    match (status.token, status.client_certificate_data) {
+        (Some(token), _) => {
+            let expires = match status.expiration_timestamp {
+                Some(t) => Some(t.parse().map_err(|e| no_credential(format!("expirationTimestamp {t:?}: {e}")))?),
+                None => None,
+            };
+            Ok(Credential::Token { token, expires })
+        }
+        (None, Some(_)) => Ok(Credential::Certificate),
+        (None, None) => Err(no_credential("neither a token nor a certificate".into())),
+    }
+}
+
+/// When a token from the plugin is due to be fetched again: a minute
+/// before it expires, as kube does, but for a short-lived one halfway
+/// through its life, so it isn't fetched again for every request.
+fn refresh_at(expires: Option<k8s_openapi::jiff::Timestamp>) -> Option<Instant> {
+    let left = expires?.as_second() - k8s_openapi::jiff::Timestamp::now().as_second();
+    let margin = (left / 2).min(60);
+    Some(Instant::now() + Duration::from_secs((left - margin).max(0) as u64))
+}
+
+/// The plugin's token, cached until it's due.
+struct Cached {
+    token: String,
+    refresh_at: Option<Instant>,
+}
+
+impl Cached {
+    fn due(&self) -> bool {
+        self.refresh_at.is_some_and(|at| Instant::now() >= at)
+    }
+}
+
+/// k9s-rs's own exec auth for a plugin that hands out tokens: kube's runs
+/// the plugin three times per client (for the token, and twice more in
+/// its TLS setup, in case it hands out a certificate), and again for every
+/// request once its token is within 60 s of expiring. This runs it once
+/// per connect (the credential [`run_quiet`] fetched), then only when the
+/// token is due ([`refresh_at`]); requests wait for that one run.
+#[derive(Clone)]
+pub struct ExecAuth {
+    exec: Arc<ExecConfig>,
+    cached: Arc<Mutex<Cached>>,
+    /// What a failed refresh is reported as, but for its message and `ran`.
+    template: ExecFailure,
+}
+
+impl ExecAuth {
+    pub fn new(
+        exec: ExecConfig,
+        token: String,
+        expires: Option<k8s_openapi::jiff::Timestamp>,
+        template: ExecFailure,
+    ) -> Self {
+        let cached = Cached { token, refresh_at: refresh_at(expires) };
+        Self { exec: Arc::new(exec), cached: Arc::new(Mutex::new(cached)), template }
+    }
+
+    fn cached(&self) -> std::sync::MutexGuard<'_, Cached> {
+        self.cached.lock().unwrap_or_else(|p| p.into_inner())
+    }
+}
+
+impl<S> Layer<S> for ExecAuth {
+    type Service = ExecAuthService<S>;
+
+    fn layer(&self, inner: S) -> Self::Service {
+        ExecAuthService { inner, auth: self.clone(), refreshing: None, failed: None }
+    }
+}
+
+/// The client's service behind [`ExecAuth`]: a due token is fetched in
+/// `poll_ready`, so `call` only adds the header.
+pub struct ExecAuthService<S> {
+    inner: S,
+    auth: ExecAuth,
+    refreshing: Option<tokio::task::JoinHandle<Result<Credential, (String, bool)>>>,
+    /// The refresh failed: the next request fails with it.
+    failed: Option<ExecFailure>,
+}
+
+impl<S> ExecAuthService<S> {
+    fn fail(&self, (message, ran): (String, bool)) -> ExecFailure {
+        ExecFailure { message, ran, ..self.auth.template.clone() }
+    }
+}
+
+impl<S, B> Service<http::Request<B>> for ExecAuthService<S>
+where
+    S: Service<http::Request<B>>,
+    S::Error: Into<BoxError>,
+    S::Future: Send + 'static,
+    S::Response: Send + 'static,
+{
+    type Response = S::Response;
+    type Error = BoxError;
+    type Future = BoxFuture<'static, Result<S::Response, BoxError>>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), BoxError>> {
+        if self.failed.is_some() {
+            return Poll::Ready(Ok(()));
+        }
+        if self.refreshing.is_none() && self.auth.cached().due() {
+            let exec = self.auth.exec.clone();
+            self.refreshing = Some(tokio::task::spawn_blocking(move || run_quiet(&exec)));
+        }
+        if let Some(refreshing) = &mut self.refreshing {
+            let res = std::task::ready!(std::pin::Pin::new(refreshing).poll(cx));
+            self.refreshing = None;
+            match res {
+                Ok(Ok(Credential::Token { token, expires })) => {
+                    *self.auth.cached() = Cached { token, refresh_at: refresh_at(expires) };
+                }
+                Ok(Ok(Credential::Certificate)) => {
+                    self.failed = Some(self.fail((
+                        "credential plugin: handed out a certificate instead of a token; reconnect".into(),
+                        false,
+                    )));
+                }
+                Ok(Err(why)) => self.failed = Some(self.fail(why)),
+                Err(e) => self.failed = Some(self.fail((format!("credential plugin: {e}"), false))),
+            }
+            if self.failed.is_some() {
+                return Poll::Ready(Ok(()));
+            }
+        }
+        self.inner.poll_ready(cx).map_err(Into::into)
+    }
+
+    fn call(&mut self, mut req: http::Request<B>) -> Self::Future {
+        if let Some(failed) = self.failed.take() {
+            return Box::pin(futures::future::ready(Err(Box::new(failed) as BoxError)));
+        }
+        let token = self.auth.cached().token.clone();
+        match http::HeaderValue::from_str(&format!("Bearer {token}")) {
+            Ok(mut value) => {
+                value.set_sensitive(true);
+                req.headers_mut().insert(http::header::AUTHORIZATION, value);
+            }
+            Err(_) => {
+                let failed = self.fail(("credential plugin: its token isn't a valid header".into(), false));
+                return Box::pin(futures::future::ready(Err(Box::new(failed) as BoxError)));
+            }
+        }
+        let fut = self.inner.call(req);
+        Box::pin(async move { fut.await.map_err(Into::into) })
+    }
 }
 
 /// A plugin's stdout on its way to the terminal: everything from the first
@@ -245,6 +446,11 @@ impl Breaker {
         Self { state: Arc::new(Mutex::new(state)), template, command, cooldown: COOLDOWN }
     }
 
+    /// What its failures are reported as, but for their message.
+    pub fn template(&self) -> &ExecFailure {
+        &self.template
+    }
+
     pub fn with_cooldown(self, cooldown: Duration) -> Self {
         Self { cooldown, ..self }
     }
@@ -266,13 +472,13 @@ impl Breaker {
 
     /// Whether a request may go on (`Some(true)`: as the probe), or the
     /// failure it fails with.
-    fn admit(&self) -> Result<bool, ExecFailure> {
+    fn admit(&self) -> Result<ProbeGuard, ExecFailure> {
         let mut state = self.state();
         match &state.failure {
-            None => Ok(false),
+            None => Ok(ProbeGuard(None)),
             Some(_) if !state.probing && state.opened.elapsed() >= self.cooldown => {
                 state.probing = true;
-                Ok(true)
+                Ok(ProbeGuard(Some(self.clone())))
             }
             Some(f) => Err(f.clone()),
         }
@@ -336,14 +542,18 @@ impl<S> Layer<S> for Breaker {
     type Service = BreakerService<S>;
 
     fn layer(&self, inner: S) -> Self::Service {
-        BreakerService { inner, breaker: self.clone() }
+        BreakerService { inner, breaker: self.clone(), admitted: None }
     }
 }
 
-/// The client's service behind a [`Breaker`].
+/// The client's service behind a [`Breaker`]. Whether a request goes on
+/// is decided in `poll_ready`, so an open breaker doesn't wait for (or
+/// make) the service below ready: that is where a token is refreshed.
 pub struct BreakerService<S> {
     inner: S,
     breaker: Breaker,
+    /// `poll_ready`'s decision for the next `call`.
+    admitted: Option<Result<ProbeGuard, ExecFailure>>,
 }
 
 impl<S, R> Service<R> for BreakerService<S>
@@ -358,18 +568,22 @@ where
     type Future = BoxFuture<'static, Result<S::Response, BoxError>>;
 
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), BoxError>> {
+        let admitted = self.admitted.get_or_insert_with(|| self.breaker.admit());
+        if admitted.is_err() {
+            return Poll::Ready(Ok(()));
+        }
         self.inner.poll_ready(cx).map_err(Into::into)
     }
 
     fn call(&mut self, req: R) -> Self::Future {
-        let probe = match self.breaker.admit() {
-            Ok(probe) => probe,
+        let mut guard = match self.admitted.take().unwrap_or_else(|| self.breaker.admit()) {
+            Ok(guard) => guard,
             Err(failure) => return Box::pin(futures::future::ready(Err(Box::new(failure) as BoxError))),
         };
+        let probe = guard.0.is_some();
         let fut = self.inner.call(req);
         let breaker = self.breaker.clone();
         // Moved into the future, so dropping it unpolled frees the probe too.
-        let mut guard = ProbeGuard(probe.then(|| breaker.clone()));
         Box::pin(async move {
             let res = fut.await.map_err(Into::into);
             guard.disarm();
@@ -611,6 +825,50 @@ pub(crate) mod tests {
         let (mut svc, _) = guarded(&breaker, vec![Err("connection refused".into())]);
         assert_eq!(send(&mut svc).await.unwrap_err(), "connection refused");
         assert_eq!(breaker.failure(), None);
+    }
+
+    #[test]
+    fn a_quiet_run_reads_a_token_its_expiry_or_a_certificate() {
+        let d = dir("run-quiet");
+        let token = script(
+            &d,
+            "tok",
+            r#"echo '{"kind":"ExecCredential","status":{"token":"t","expirationTimestamp":"2099-01-01T00:00:00Z"}}'"#,
+        );
+        let Credential::Token { token, expires } = run_quiet(&exec_config(&token, None)).unwrap() else { panic!() };
+        assert_eq!(token, "t");
+        assert_eq!(expires.unwrap().to_string(), "2099-01-01T00:00:00Z");
+        // YAML, as client-go accepts; no expiry: never refreshed.
+        let yaml = script(&d, "yaml", "printf 'kind: ExecCredential\\nstatus:\\n  token: y\\n'");
+        assert_eq!(run_quiet(&exec_config(&yaml, None)), Ok(Credential::Token { token: "y".into(), expires: None }));
+        let cert = script(&d, "cert", r#"echo '{"status":{"clientCertificateData":"c","clientKeyData":"k"}}'"#);
+        assert_eq!(run_quiet(&exec_config(&cert, None)), Ok(Credential::Certificate));
+        let junk = script(&d, "junk", "echo nope");
+        let (message, ran) = run_quiet(&exec_config(&junk, None)).unwrap_err();
+        assert!(message.starts_with("junk: printed no credential") && !ran, "{message}");
+        let failing = script(&d, "aws", "echo 'Token has expired' >&2; exit 1");
+        assert_eq!(run_quiet(&exec_config(&failing, None)), Err(("aws: Token has expired".into(), true)));
+        // Not interactive, and stdin closed.
+        let info = script(
+            &d,
+            "info",
+            r#"read x && exit 9; case "$KUBERNETES_EXEC_INFO" in *'"interactive":false'*) echo '{"status":{"token":"q"}}';; *) exit 8;; esac"#,
+        );
+        assert_eq!(run_quiet(&exec_config(&info, None)), Ok(Credential::Token { token: "q".into(), expires: None }));
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn a_token_is_due_a_minute_early_or_halfway_through_a_short_life() {
+        let now = k8s_openapi::jiff::Timestamp::now();
+        let at = |secs: i64| {
+            let t = k8s_openapi::jiff::Timestamp::from_second(now.as_second() + secs).unwrap();
+            refresh_at(Some(t)).unwrap().saturating_duration_since(Instant::now()).as_secs_f64()
+        };
+        assert!((838.0..=841.0).contains(&at(900)), "15 min: due after 14");
+        assert!((18.0..=21.0).contains(&at(40)), "40 s: due after 20");
+        assert!(at(-5) < 0.5, "already expired: due now");
+        assert_eq!(refresh_at(None), None, "no expiry: never");
     }
 
     fn filtered(chunks: &[&str]) -> String {

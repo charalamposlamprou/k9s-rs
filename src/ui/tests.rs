@@ -4666,3 +4666,44 @@ fn the_key_grid_offers_l_while_a_login_is_pending() {
     assert!(screen.contains("<L> log in"), "{screen}");
     assert!(help_for(&a).iter().any(|(k, w)| *k == "L" && w.contains("credential plugin")));
 }
+
+#[test]
+fn an_expired_login_is_marked_in_the_header_until_it_clears() {
+    let mut a = app("default", false);
+    a.server_version = ServerVersion::Known("v1.35.0".into());
+    let context = a.info.context.clone();
+    a.update(AppEvent::ExecLoginNeeded {
+        context: context.clone(),
+        message: "aws: Token has expired and refresh failed".into(),
+        interactive: true,
+        switching: false,
+    });
+    // After the flash has gone.
+    a.flash = None;
+    let screen = render(&mut a);
+    insta::assert_snapshot!(screen);
+    let header = screen.lines().next().unwrap().to_owned();
+    assert!(header.contains("login expired · L"), "{header}");
+    // In the warn colour.
+    let mut term = Terminal::new(TestBackend::new(100, 10)).unwrap();
+    term.draw(|f| draw(f, &mut a)).unwrap();
+    let buf = term.backend().buffer().clone();
+    let x = (0..100)
+        .find(|&x| buf[(x, 0)].symbol() == "l" && buf[(x + 1, 0)].symbol() == "o" && buf[(x + 2, 0)].symbol() == "g")
+        .unwrap();
+    assert_eq!(buf[(x, 0)].fg, theme::warn().fg.unwrap());
+    // Narrow: it shrinks, but stays.
+    let narrow = render_at(&mut a, 34, 10);
+    assert!(narrow.lines().next().unwrap().contains("⚠ L"), "{narrow}");
+    // A failed :ctx to another context isn't this one's.
+    a.update(AppEvent::ExecLoginCleared);
+    assert!(!render(&mut a).lines().next().unwrap().contains("login"));
+    a.update(AppEvent::ExecLoginNeeded {
+        context: "eks".into(),
+        message: "aws: expired".into(),
+        interactive: true,
+        switching: true,
+    });
+    a.flash = None;
+    assert!(!render(&mut a).lines().next().unwrap().contains("login"));
+}

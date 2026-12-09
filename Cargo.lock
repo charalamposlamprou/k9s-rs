@@ -1463,6 +1463,7 @@ dependencies = [
  "criterion",
  "crossterm",
  "futures",
+ "http",
  "http-body-util",
  "hyper",
  "hyper-rustls",

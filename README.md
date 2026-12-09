@@ -82,7 +82,10 @@ A kubeconfig user with an `exec` credential plugin (`aws eks get-token`,
 kubelogin, gke-gcloud-auth-plugin) never gets the terminal while the TUI runs:
 k9s-rs runs it as if the kubeconfig said `interactiveMode: Never` (in memory;
 the file isn't changed), with its input closed and its output captured, on
-connect and on every token refresh.
+connect and when its token is due: once per connect, then a minute before
+the token expires (halfway through, for one that lives under two minutes),
+however many requests are made meanwhile. (A plugin that hands out a client
+certificate instead is left to kube's own exec support, quiet too.)
 
 - At startup, before the TUI, a plugin that fails (an expired SSO session, say)
   runs once more with the terminal so you can log in, then k9s-rs connects
@@ -90,7 +93,8 @@ connect and on every token refresh.
   reported, not retried.
 - In the TUI, a failure on `:ctx` or on a token refresh flashes the plugin's own
   first error line, e.g. `aws: Token has expired and refresh failed (L log in)`,
-  and the key grid shows `L log in`. After a refresh failure, requests fail at
+  and the key grid shows `L log in`. While the login is out, the header says
+  `login expired · L` (in the warn colour). After a refresh failure, requests fail at
   once with that message instead of running the plugin again for each one; once
   a minute one request tries it again, and the first that gets through clears
   the failure and the `L` (a login in another terminal counts too).

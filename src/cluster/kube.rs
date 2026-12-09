@@ -142,19 +142,45 @@ impl Prepared {
         Breaker::new(template, self.config.auth_info.exec.as_ref().and_then(|e| e.command.clone()))
     }
 
-    /// A client behind `breaker`.
+    /// A client behind `breaker`. A credential plugin that hands out
+    /// tokens runs here once, quietly, and then only when its token is due
+    /// ([`exec::ExecAuth`]); one that hands out a client certificate is
+    /// left to kube (quiet too).
     fn client(&self, breaker: &Breaker) -> Result<Client> {
-        let exec = self.config.auth_info.exec.as_ref();
-        let builder = ClientBuilder::try_from(self.config.clone()).map_err(|e| {
-            match exec::failure(&e, &self.info.context, exec, self.interactive) {
-                Some(failed) => {
-                    tracing::warn!(context = %failed.context, "credential plugin: {}", failed.message);
-                    anyhow::Error::new(failed)
-                }
-                None => e.into(),
+        let mut config = self.config.clone();
+        let auth = &config.auth_info;
+        // kube would use the plugin only without these.
+        let plugin = auth.exec.clone().filter(|_| {
+            auth.auth_provider.is_none()
+                && (auth.username.is_none() || auth.password.is_none())
+                && auth.token.is_none()
+                && auth.token_file.is_none()
+        });
+        let Some(exec) = plugin else {
+            return Ok(ClientBuilder::try_from(config)?.with_layer(breaker).build());
+        };
+        let failed = |(message, ran): (String, bool)| {
+            let failed =
+                ExecFailure { context: self.info.context.clone(), message, interactive: self.interactive, ran };
+            tracing::warn!(context = %failed.context, "credential plugin: {}", failed.message);
+            anyhow::Error::new(failed)
+        };
+        match exec::run_quiet(&exec).map_err(failed)? {
+            exec::Credential::Token { token, expires } => {
+                config.auth_info.exec = None;
+                let auth = exec::ExecAuth::new(exec, token, expires, breaker.template().clone());
+                Ok(ClientBuilder::try_from(config)?.with_layer(&auth).with_layer(breaker).build())
             }
-        })?;
-        Ok(builder.with_layer(breaker).build())
+            exec::Credential::Certificate => {
+                let builder = ClientBuilder::try_from(config).map_err(|e| {
+                    match exec::failure(&e, &self.info.context, Some(&exec), self.interactive) {
+                        Some(f) => failed((f.message, f.ran)),
+                        None => e.into(),
+                    }
+                })?;
+                Ok(builder.with_layer(breaker).build())
+            }
+        }
     }
 }
 
@@ -1193,6 +1219,61 @@ users:
         let prepared = KubeCluster::prepare(opts(&path)).await.unwrap();
         let err = prepared.connect_or_login().err().unwrap();
         assert!(format!("{err:#}").contains("aws: command not found"), "{err:#}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A plugin that counts its runs and hands out a token valid for
+    /// `lifetime` (`date -v` is BSD's, `-d` GNU's).
+    fn counting_plugin(name: &str, lifetime_secs: u32) -> (PathBuf, PathBuf) {
+        let body = format!(
+            "echo run >> \"$(dirname \"$0\")/runs\"\n\
+             exp=$(date -u -v+{lifetime_secs}S +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -d \"+{lifetime_secs} seconds\" +%Y-%m-%dT%H:%M:%SZ)\n\
+             printf '{{\"apiVersion\":\"client.authentication.k8s.io/v1beta1\",\"kind\":\"ExecCredential\",\"status\":{{\"token\":\"t\",\"expirationTimestamp\":\"%s\"}}}}' \"$exp\""
+        );
+        exec_kubeconfig(name, &body, None)
+    }
+
+    fn runs(dir: &std::path::Path) -> usize {
+        std::fs::read_to_string(dir.join("runs")).unwrap_or_default().lines().count()
+    }
+
+    async fn burst(cluster: &KubeCluster, n: usize) {
+        futures::future::join_all((0..n).map(|_| cluster.server_version())).await;
+    }
+
+    #[tokio::test]
+    async fn a_connect_and_a_burst_of_requests_run_the_plugin_once() {
+        let (dir, path) = counting_plugin("runs-once", 900);
+        let cluster = KubeCluster::connect(opts(&path)).await.unwrap();
+        assert_eq!(runs(&dir), 1, "on connect");
+        burst(&cluster, 20).await;
+        burst(&cluster, 20).await;
+        assert_eq!(runs(&dir), 1, "the token is cached");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// kube refreshes a token 60 s before it expires, so one that lives 40 s
+    /// would be refreshed on every request: the margin shrinks with it.
+    #[tokio::test]
+    async fn a_short_lived_token_is_still_cached_for_a_while() {
+        let (dir, path) = counting_plugin("runs-short", 40);
+        let cluster = KubeCluster::connect(opts(&path)).await.unwrap();
+        burst(&cluster, 20).await;
+        burst(&cluster, 20).await;
+        assert_eq!(runs(&dir), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_due_token_is_fetched_once_for_a_burst() {
+        // Lives 2 s: due after 1 s (halfway).
+        let (dir, path) = counting_plugin("runs-due", 2);
+        let cluster = KubeCluster::connect(opts(&path)).await.unwrap();
+        burst(&cluster, 20).await;
+        assert_eq!(runs(&dir), 1);
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        burst(&cluster, 20).await;
+        assert_eq!(runs(&dir), 2, "one refresh for the whole burst");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
