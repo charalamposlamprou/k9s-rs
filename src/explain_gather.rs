@@ -14,6 +14,7 @@ use k8s_openapi::apimachinery::pkg::apis::meta::v1::LabelSelector;
 use kube::core::DynamicObject;
 use serde::de::DeserializeOwned;
 
+use crate::app::views::is_error;
 use crate::app::{LogView, ObjectRef};
 use crate::cluster::{Cluster, LogOpts, LogTarget};
 use crate::model::columns::selector_string;
@@ -193,7 +194,7 @@ async fn nodes(cluster: &dyn Cluster, registry: &Registry) -> Vec<Node> {
     }
 }
 
-/// Lines asked of a run's log, of which the last `KEEP_LINES` non-empty ones are kept.
+/// Lines asked of a run's log, of which up to `KEEP_LINES` non-empty ones are kept.
 const TAIL_LINES: i64 = 20;
 const KEEP_LINES: usize = 3;
 /// A kept line longer than this is cut (with `…`).
@@ -220,8 +221,22 @@ async fn last_words(cluster: &dyn Cluster, runs: &[LastRun]) -> HashMap<(String,
     fetched.into_iter().flatten().collect()
 }
 
-/// The last `KEEP_LINES` non-empty lines of a finished run's log, without
-/// kubelet timestamps or control characters, each cut to `LINE_CHARS`;
+/// Up to `KEEP_LINES` of `lines`: the last error lines, then the lines right
+/// after the last of them to fill up (a panic's first frame); with no error
+/// line, the last lines.
+fn pick(mut lines: Vec<String>) -> Vec<String> {
+    let errors: Vec<usize> = (0..lines.len()).filter(|&i| is_error(&lines[i])).collect();
+    let Some(&last) = errors.last() else {
+        return lines.split_off(lines.len().saturating_sub(KEEP_LINES));
+    };
+    let mut at: Vec<usize> = errors.split_at(errors.len().saturating_sub(KEEP_LINES)).1.to_vec();
+    at.extend((last + 1..lines.len()).take(KEEP_LINES - at.len()));
+    at.into_iter().map(|i| std::mem::take(&mut lines[i])).collect()
+}
+
+/// The error lines of a finished run's log (else its last lines), at most
+/// `KEEP_LINES`, without kubelet timestamps or control characters, each cut
+/// to `LINE_CHARS`;
 /// `None` when the log fails or doesn't arrive within `LAST_WORDS_TIMEOUT`.
 async fn last_lines(log: BoxStream<'static, Result<String, String>>) -> Option<Vec<String>> {
     let lines: Vec<String> = match tokio::time::timeout(LAST_WORDS_TIMEOUT, log.try_collect()).await {
@@ -232,13 +247,13 @@ async fn last_lines(log: BoxStream<'static, Result<String, String>>) -> Option<V
         }
         Err(_) => return None,
     };
-    let mut kept: Vec<String> = lines
+    let all: Vec<String> = lines
         .iter()
         .map(|l| LogView::message(l).chars().filter(|c| !c.is_control()).collect::<String>())
         .map(|l| l.trim().to_owned())
         .filter(|l| !l.is_empty())
         .collect();
-    let mut kept = kept.split_off(kept.len().saturating_sub(KEEP_LINES));
+    let mut kept = pick(all);
     for l in &mut kept {
         if let Some((at, _)) = l.char_indices().nth(LINE_CHARS) {
             l.truncate(at);
@@ -564,10 +579,10 @@ mod tests {
             [
                 "2026-12-08T20:14:22.000000001Z starting",
                 "2026-12-08T20:14:22.1Z ",
-                "loading config",
-                &long,
-                "  ",
                 "fatal: config missing",
+                "loading config",
+                "  ",
+                &long,
             ]
             .map(String::from)
             .to_vec(),
@@ -577,7 +592,7 @@ mod tests {
         let cut = format!("{}…", "x".repeat(LINE_CHARS));
         assert_eq!(
             input.previous_tail.get(&("web-1".to_owned(), "web".to_owned())),
-            Some(&vec!["loading config".to_owned(), cut, "fatal: config missing".to_owned()])
+            Some(&vec!["fatal: config missing".to_owned(), "loading config".to_owned(), cut])
         );
         let calls = c.log_calls.lock().unwrap().clone();
         assert_eq!(calls.len(), 1);
@@ -601,6 +616,59 @@ mod tests {
         c.insert("pods", pod("web-2", "p2", "web"));
         gather(&c, &registry, &target(&registry, "po", "web-2"), 0).await.unwrap();
         assert!(c.log_calls.lock().unwrap().is_empty());
+    }
+
+    async fn kept(lines: &[&str]) -> Vec<String> {
+        let log = futures::stream::iter(lines.iter().map(|l| Ok(l.to_string())).collect::<Vec<_>>()).boxed();
+        last_lines(log).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn last_lines_start_at_the_error_not_the_stack_trace() {
+        let got = kept(&[
+            "starting worker",
+            r#"level=error msg="connection failed" error="dial tcp 10.96.12.7:5432: connect: connection refused""#,
+            "panic: could not initialise database pool after 3 attempts",
+            "",
+            "goroutine 1 [running]:",
+            "main.main()",
+            "\t/app/cmd/worker/main.go:42 +0x1c4",
+        ])
+        .await;
+        assert_eq!(
+            got,
+            [
+                r#"level=error msg="connection failed" error="dial tcp 10.96.12.7:5432: connect: connection refused""#,
+                "panic: could not initialise database pool after 3 attempts",
+                "goroutine 1 [running]:",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn last_lines_keep_the_last_three_errors() {
+        let got = kept(&["error 1", "error 2", "error 3", "error 4", "error 5", "after"]).await;
+        assert_eq!(got, ["error 3", "error 4", "error 5"]);
+    }
+
+    #[tokio::test]
+    async fn last_lines_let_a_level_decide() {
+        let got = kept(&[
+            r#"{"level":"info","msg":"fine"}"#,
+            r#"{"level":"error","msg":"bad"}"#,
+            "level=info msg=\"no error here\"",
+            "tail",
+        ])
+        .await;
+        assert_eq!(got, [r#"{"level":"error","msg":"bad"}"#, "level=info msg=\"no error here\"", "tail"]);
+        let got = kept(&["level=info msg=\"error handled\"", "b", "c", "d"]).await;
+        assert_eq!(got, ["b", "c", "d"]);
+    }
+
+    #[tokio::test]
+    async fn last_lines_without_errors_are_the_last_three() {
+        assert_eq!(kept(&["a", "", "b", "c", "d"]).await, ["b", "c", "d"]);
+        assert_eq!(kept(&["", "  "]).await, Vec::<String>::new());
     }
 
     #[tokio::test(start_paused = true)]
