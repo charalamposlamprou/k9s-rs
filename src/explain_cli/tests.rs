@@ -163,7 +163,7 @@ async fn an_error_exits_2_and_says_why() {
     let c = cluster();
     let (outcome, text) = explained(&c, Some("pod/gone"), false).await;
     assert_eq!(outcome.exit_code(), 2);
-    assert!(outcome.errors[0].contains("pod/gone") && outcome.errors[0].contains("not found"), "{outcome:?}");
+    assert_eq!(outcome.errors, ["pod/gone not found in namespace broken"]);
     assert_eq!(text, "");
     let (outcome, _) = explained(&c, Some("nope/x"), false).await;
     assert_eq!(outcome.exit_code(), 2);
@@ -182,4 +182,22 @@ async fn all_explains_every_pod_of_the_namespace_by_name() {
     let titles: Vec<&str> = text.lines().filter(|l| l.starts_with("explain ")).collect();
     assert_eq!(titles, ["explain pod/healthy · no findings", "explain pod/imagepull · 1 finding"]);
     assert!(text.contains("No problems found\n\nexplain pod/imagepull"), "separated by a blank line: {text}");
+}
+
+#[tokio::test]
+async fn not_found_says_which_object_and_namespace() {
+    let (outcome, _) = explained(&cluster(), Some("pod/nope"), false).await;
+    assert_eq!(outcome.errors, ["pod/nope not found in namespace broken"]);
+}
+
+#[tokio::test]
+async fn all_skips_a_pod_deleted_after_the_list() {
+    let mut c = cluster();
+    // Listed, but gone by the time it is explained.
+    c.insert("pods", pod("vanishing", healthy()));
+    c.get_gone = vec!["vanishing".into()];
+    let (outcome, text) = explained(&c, None, true).await;
+    assert_eq!(outcome.exit_code(), 1, "{outcome:?}");
+    assert!(outcome.errors.is_empty(), "{outcome:?}");
+    assert!(!text.contains("vanishing"), "{text}");
 }

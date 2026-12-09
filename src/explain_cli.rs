@@ -8,7 +8,7 @@ use futures::StreamExt;
 
 use crate::app::{ObjectRef, explain_title};
 use crate::cli::ColorWhen;
-use crate::cluster::Cluster;
+use crate::cluster::{Cluster, ClusterError};
 use crate::explain_gather::{ExplainKinds, gather};
 use crate::model::explain::{Finding, Severity, explain, headline};
 use crate::model::registry::{Registry, ResourceKind};
@@ -42,6 +42,8 @@ impl Outcome {
 
 /// One report takes at most this long, as in the TUI.
 const REPORT_TIMEOUT: Duration = Duration::from_secs(20);
+/// Asking whether an object that failed to explain is gone takes at most this long.
+const GONE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Pods `--all` explains at the same time.
 const PARALLEL: usize = 4;
 
@@ -106,9 +108,10 @@ pub fn render(title: &str, headline: &str, findings: &[Finding], width: Option<u
     out
 }
 
-/// Explains what `req` asks for and writes the reports to `out`, one after
-/// another with a blank line between. An object that can't be explained is
-/// an error in the outcome; the others are still reported.
+/// Explains what `req` asks for and writes the reports to `out` as each is
+/// ready (in order), with a blank line between. An object that can't be
+/// explained is an error in the outcome; the others are still reported. With
+/// `--all`, a pod deleted since the list is left out.
 pub async fn run(
     cluster: &dyn Cluster,
     req: &Request,
@@ -139,7 +142,7 @@ pub async fn run(
         },
     };
     let registry = ExplainKinds::from_registry(&builtin).registry();
-    let reports = futures::stream::iter(targets)
+    let mut reports = futures::stream::iter(targets)
         .map(|target| {
             let registry = &registry;
             async move {
@@ -147,16 +150,26 @@ pub async fn run(
                 let report = tokio::time::timeout(REPORT_TIMEOUT, gather(cluster, registry, &target, now))
                     .await
                     .unwrap_or_else(|_| Err("timed out".into()));
-                (target, label, report)
+                // gather's error is text: whether the object is gone, ask again.
+                let gone = report.is_err() && {
+                    let get = cluster.get(&target.kind, target.namespace.as_deref(), &target.name);
+                    matches!(tokio::time::timeout(GONE_TIMEOUT, get).await, Ok(Err(ClusterError::NotFound(_))))
+                };
+                (target, label, report, gone)
             }
         })
-        .buffered(PARALLEL)
-        .collect::<Vec<_>>()
-        .await;
+        .buffered(PARALLEL);
     let mut first = true;
-    for (target, label, report) in reports {
+    while let Some((target, label, report, gone)) = reports.next().await {
         let input = match report {
             Ok(input) => input,
+            // Deleted since the list: nothing to explain.
+            Err(_) if gone && req.all => continue,
+            Err(_) if gone => {
+                let place = target.namespace.as_deref().map(|ns| format!(" in namespace {ns}")).unwrap_or_default();
+                outcome.errors.push(format!("{label} not found{place}"));
+                continue;
+            }
             Err(e) => {
                 outcome.errors.push(format!("{label}: {e}"));
                 continue;
@@ -170,6 +183,7 @@ pub async fn run(
         }
         first = false;
         let _ = out.write_all(render(&title, &headline(&input), &findings, width, colour).as_bytes());
+        let _ = out.flush();
     }
     let _ = out.flush();
     outcome

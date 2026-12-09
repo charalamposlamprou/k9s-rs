@@ -2208,7 +2208,8 @@ fn exit_137_with_its_liveness_probe_failing_is_one_finding() {
     assert_eq!(
         f[0].detail,
         "exited with code 137 (Error), 5 restarts\nboom\n\
-         exit 137: killed by its liveness probe\nchecks: exec false every 5s, fails after 2\nlast output: serving"
+         exit 137: killed by its liveness probe\nLiveness probe failed (no output)\n\
+         checks: exec false every 5s, fails after 2\nlast output: serving"
     );
 
     // Another container's liveness failure is not merged.
@@ -2231,4 +2232,31 @@ fn headline_of_a_finished_pod_has_no_ready_count() {
     p["spec"]["nodeName"] = json!("worker2");
     assert_eq!(headline(&input(p)), "Pod/etl-abc is Completed on worker2");
     assert_eq!(headline(&input(job_pod("etl-abc", 3, "Error"))), "Pod/etl-abc is Error");
+}
+
+#[test]
+fn a_liveness_kill_keeps_everything_the_probe_finding_said() {
+    let mut p = json_of(&crash("Error", 137));
+    p["spec"]["containers"][0]["livenessProbe"] = json!({"httpGet": {"path": "/healthz", "port": 8080}});
+    p["spec"]["containers"][0]["ports"] = json!([{"containerPort": 3000, "name": "http"}]);
+    let mut i = input(p);
+    let mut e = warning(
+        "Unhealthy",
+        "Liveness probe failed: Get \"http://10.244.1.15:8080/healthz\": dial tcp 10.244.1.15:8080: connect: connection refused",
+        Some(-30),
+        Some(9),
+    );
+    e["involvedObject"]["fieldPath"] = json!("spec.containers{web}");
+    i.events = vec![event(e)];
+    let f = found(&i);
+    assert_eq!(f.len(), 1, "{f:?}");
+    assert_eq!(
+        f[0].detail,
+        "exited with code 137 (Error), 5 restarts\nboom\n\
+         exit 137: killed by its liveness probe\n\
+         Liveness probe failed: Get \"http://10.244.1.15:8080/healthz\": dial tcp 10.244.1.15:8080: connect: connection refused\n\
+         checks: GET :8080/healthz every 10s, fails after 3\n\
+         nothing accepts connections on 10.244.1.15:8080 \u{2014} the app may listen on another port, or only on localhost\n\
+         container declares port 3000 (http)"
+    );
 }

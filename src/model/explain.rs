@@ -566,8 +566,7 @@ fn pod_findings(pod: &Pod, input: &ExplainInput, label: &str, consumed: &mut Con
         let detail = probe_detail(e.message.as_deref().unwrap_or_default(), probe, spec);
         let f = finding(Severity::Warn, format!("{label}liveness probe failing"), detail, evidence)
             .in_group(Group::Containers);
-        let checks = probe.zip(spec).and_then(|(p, c)| probe_definition(p, c));
-        liveness = Some((out.len(), named.or(spec.map(|c| c.name.as_str())), checks, f));
+        liveness = Some((out.len(), named.or(spec.map(|c| c.name.as_str())), f));
     }
     // Failed for a reason no container shows (shutdown, node affinity, admission, deadline).
     if out.is_empty()
@@ -586,7 +585,7 @@ fn pod_findings(pod: &Pod, input: &ExplainInput, label: &str, consumed: &mut Con
             out.push(last_words(f, &cs.name).in_group(Group::Containers));
         }
     }
-    if let Some((at, name, checks, f)) = liveness {
+    if let Some((at, name, f)) = liveness {
         // A container its liveness probe killed: one finding says both.
         let killed = name.and_then(|n| {
             out.iter_mut().find(|f| {
@@ -595,7 +594,7 @@ fn pod_findings(pod: &Pod, input: &ExplainInput, label: &str, consumed: &mut Con
             })
         });
         match killed {
-            Some(k) => k.detail = by_liveness(&k.detail, checks.as_deref()),
+            Some(k) => k.detail = by_liveness(&k.detail, &f.detail),
             None => out.insert(at.min(out.len()), f),
         }
     }
@@ -622,14 +621,16 @@ fn kill_line(t: &ContainerStateTerminated) -> Option<String> {
     }
 }
 
-/// `detail` with its SIGKILL line saying the liveness probe did it, and what the probe checks.
-fn by_liveness(detail: &str, checks: Option<&str>) -> String {
+/// `detail` with its SIGKILL line saying the liveness probe did it,
+/// followed by all the probe finding said (`probe`: the failure, what the
+/// probe checks, what a refused connection proves).
+fn by_liveness(detail: &str, probe: &str) -> String {
     let mut lines = Vec::new();
     for line in detail.lines() {
         match line.strip_suffix(KILLED) {
             Some(head) => {
                 lines.push(format!("{head}killed by its liveness probe"));
-                lines.extend(checks.map(str::to_owned));
+                lines.extend(probe.lines().filter(|l| !l.trim().is_empty()).map(str::to_owned));
             }
             None => lines.push(line.to_owned()),
         }

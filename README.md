@@ -89,7 +89,10 @@ k9s-rs explain no/worker-1 --context kind-dev --color never > report.txt
 ```
 
 It connects like the TUI (same kubeconfig, context and config) but always
-read-only. The output is what the view shows: the title line with the count
+read-only. A namespaced target (and `--all`) is looked up in `-n`, else the
+context's namespace from the kubeconfig (else `default`); the namespace the
+TUI last remembered for the context is not used. With `--all`, reports print as
+each is ready, in name order, and a pod deleted since the list is skipped. The output is what the view shows: the title line with the count
 (`explain pod/web-1 · 1 finding`), the headline, the findings under their group
 headings with `✗ ! i` marks, details indented, then the recent evidence. On a
 terminal the details wrap to its width and are coloured; piped, each detail
@@ -97,7 +100,7 @@ line stays one line, uncoloured (`--color auto|always|never`; `NO_COLOR` turns
 `auto` off). A credential plugin may have the terminal for a login only when
 stdin and stdout are both a terminal; otherwise it runs quietly and a failure is
 an error. Exit status: `0` nothing found, `1` findings, `2` an error (no
-kubeconfig, unknown kind, object not found).
+kubeconfig, unknown kind, `pod/x not found in namespace y`).
 
 ### Credential plugins
 

@@ -388,10 +388,8 @@ impl Cluster for KubeCluster {
         name: &str,
     ) -> Result<DynamicObject, ClusterError> {
         match self.dynamic_api(kind, namespace).get(name).await {
-            Err(e) if matches!(&e, ::kube::Error::Api(s) if s.code == 404) => {
-                Err(ClusterError::NotFound(error_chain(&e)))
-            }
-            done => Ok(done?),
+            Err(e) => Err(not_found(&e).unwrap_or(e.into())),
+            Ok(obj) => Ok(obj),
         }
     }
 
@@ -847,8 +845,32 @@ fn from_aggregated<'a>(groups: impl Iterator<Item = &'a APIGroupDiscovery>) -> V
     kinds
 }
 
+/// A 404 as the server says it (`pods "web" not found`), not kube's dump of the whole status.
+fn not_found(e: &::kube::Error) -> Option<ClusterError> {
+    let ::kube::Error::Api(s) = e else { return None };
+    (s.code == 404).then(|| {
+        let message = s.message.trim();
+        ClusterError::NotFound(if message.is_empty() { error_chain(e) } else { message.to_owned() })
+    })
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn not_found_says_the_servers_message_not_the_status_dump() {
+        let status: ::kube::core::Status = serde_json::from_value(serde_json::json!({
+            "status": "Failure", "code": 404, "reason": "NotFound", "message": "pods \"nope\" not found",
+            "details": {"name": "nope", "kind": "pods"}}))
+        .unwrap();
+        let e = ::kube::Error::Api(Box::new(status));
+        let msg = not_found(&e).expect("a 404").to_string();
+        assert_eq!(msg, "pods \"nope\" not found");
+        assert!(!msg.contains("ErrorResponse") && !msg.contains("Status {"), "{msg}");
+        let other: ::kube::core::Status =
+            serde_json::from_value(serde_json::json!({"code": 500, "message": "boom"})).unwrap();
+        assert!(not_found(&::kube::Error::Api(Box::new(other))).is_none());
+    }
+
     use super::*;
 
     #[test]

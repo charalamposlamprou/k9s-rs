@@ -61,6 +61,8 @@ pub struct FakeCluster {
     pub cordon_hanging: bool,
     /// Names whose `get` never answers.
     pub get_hanging: Vec<String>,
+    /// Names that are listed but whose `get` finds nothing: deleted in between.
+    pub get_gone: Vec<String>,
     /// Plurals whose `list` fails.
     pub list_failing: Vec<String>,
     /// Plurals whose `list` never returns.
@@ -135,6 +137,7 @@ impl FakeCluster {
             terminating: Mutex::default(),
             cordon_hanging: false,
             get_hanging: Vec::new(),
+            get_gone: Vec::new(),
             list_failing: Vec::new(),
             list_hanging: Vec::new(),
             evict_throttled: Vec::new(),
@@ -271,6 +274,9 @@ impl Cluster for FakeCluster {
     ) -> Result<DynamicObject, ClusterError> {
         if *self.get_failing.lock().unwrap() {
             return Err(ClusterError::Other("the server is unavailable".into()));
+        }
+        if self.get_gone.iter().any(|n| n == name) {
+            return Err(ClusterError::NotFound(format!("{} {name:?} not found", kind.plural)));
         }
         if self.get_hanging.iter().any(|n| n == name) {
             std::future::pending::<()>().await;
