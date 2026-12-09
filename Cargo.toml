@@ -31,6 +31,8 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 # Cluster access. rustls so release binaries are fully static.
 kube = { version = "5", default-features = false, features = ["client", "config", "runtime", "ws", "rustls-tls", "ring", "oidc", "http-proxy", "jsonpatch"] }
 backon = "1.7"
+# A client layer that notes credential plugin failures (kube's own tower).
+tower = { version = "0.5", default-features = false, features = ["util"] }
 # The once-a-day release check: the HTTP and TLS crates kube already
 # brings, with the same rustls (ring) and OS trust store, not reqwest.
 hyper = { version = "1", features = ["client", "http1"] }

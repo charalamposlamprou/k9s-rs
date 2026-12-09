@@ -35,7 +35,8 @@ use tokio::task::JoinHandle;
 use crate::app::overlay::ForwardChoice;
 use crate::app::views::ObjectRef;
 use crate::app::{App, AppEvent, Effect, TextKind, ViewId};
-use crate::cluster::kube::{KubeCluster, connect_opts};
+use crate::cluster::exec::ExecFailure;
+use crate::cluster::kube::{ConnectOpts, KubeCluster, connect_opts};
 use crate::cluster::{Cluster, ClusterError, WatchParams, cache};
 use crate::config::{Settings, SharedConfig};
 use crate::explain_gather::gather;
@@ -75,6 +76,23 @@ pub fn kube_connector(config: SharedConfig, kubeconfig: Option<PathBuf>, cli_rea
             connect_opts(&config, kubeconfig.clone(), &context, cli_readonly)
         };
         Box::pin(async move { Ok((Arc::new(KubeCluster::connect(opts).await?) as Arc<dyn Cluster>, settings)) })
+    })
+}
+
+/// Runs a context's credential plugin with the terminal, for `L`: the TUI
+/// is suspended meanwhile. The error says why the login failed.
+pub type Login = Arc<dyn Fn(String) -> BoxFuture<'static, Result<(), String>> + Send + Sync>;
+
+/// The `L` login for real clusters: the context's plugin, as the
+/// kubeconfig has it now, run with the terminal; never one that says
+/// `interactiveMode: Never`.
+pub fn kube_login(kubeconfig: Option<PathBuf>) -> Login {
+    Arc::new(move |context| {
+        let opts = ConnectOpts { kubeconfig: kubeconfig.clone(), context: Some(context), ..Default::default() };
+        Box::pin(async move {
+            let prepared = KubeCluster::prepare(opts).await.map_err(|e| format!("{e:#}"))?;
+            tokio::task::spawn_blocking(move || prepared.login()).await.map_err(|e| e.to_string())?
+        })
     })
 }
 
@@ -216,10 +234,12 @@ pub fn prepare_while_detecting<T: Send + 'static>(
 /// `dark_background` is what [`background::detect`] found (dark if it
 /// found nothing), for the `auto` skin on every `:ctx`. `config` is the
 /// connector's: a config saved from `:config` is put there.
+#[allow(clippy::too_many_arguments)]
 pub fn run(
     rt: &Runtime,
     cluster: Arc<dyn Cluster>,
     connector: Connector,
+    login: Login,
     app: App,
     memory: Memory,
     dark_background: bool,
@@ -238,13 +258,15 @@ pub fn run(
     save_title();
     let _guard = TuiGuard;
     let mut term = Terminal::new(CrosstermBackend::new(io::stdout()))?;
-    rt.block_on(event_loop(&mut term, cluster, connector, app, memory, dark_background, config))
+    rt.block_on(event_loop(&mut term, cluster, connector, login, app, memory, dark_background, config))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn event_loop(
     term: &mut Term,
     cluster: Arc<dyn Cluster>,
     connector: Connector,
+    login: Login,
     mut app: App,
     mut memory: Memory,
     dark_background: bool,
@@ -261,6 +283,8 @@ async fn event_loop(
     let mut exec = Executor {
         cluster,
         connector,
+        login,
+        exec_reported: false,
         switch_gen: 0,
         takeovers: Vec::new(),
         tx: tx.clone(),
@@ -319,6 +343,10 @@ async fn event_loop(
                 Effect::Edit(target) => AppEvent::Resumed(suspend::edit(&*cluster, &target).await),
                 Effect::Shell(target) => AppEvent::Resumed(suspend::shell(&*cluster, &target).await),
                 Effect::EditConfig { path } => config_edited(&config, &path, suspend::edit_config(&path).await),
+                Effect::ExecLogin { context } => {
+                    let result = suspend::exec_login(&exec.login, &context).await;
+                    AppEvent::LoggedIn { context, result }
+                }
                 _ => unreachable!("only takeovers"),
             };
             if let AppEvent::Resumed(Err(e)) = &event {
@@ -357,6 +385,12 @@ async fn event_loop(
     // The last namespace change should make it to disk.
     exec.saver.flush().await;
     res
+}
+
+/// A credential plugin failed: the app offers `L`.
+fn login_needed(failed: ExecFailure) -> AppEvent {
+    let ExecFailure { context, message, interactive, .. } = failed;
+    AppEvent::ExecLoginNeeded { context, message, interactive }
 }
 
 /// What a config edit tells the app. A saved config goes to the connector
@@ -487,6 +521,11 @@ async fn crd_columns(
 struct Executor {
     cluster: Arc<dyn Cluster>,
     connector: Connector,
+    /// Runs a credential plugin with the terminal, for `L`.
+    login: Login,
+    /// The current cluster's plugin failure was told to the app: once per
+    /// cluster, however often the plugin fails again.
+    exec_reported: bool,
     /// The number of the newest `:ctx`: only its answer is adopted.
     switch_gen: u64,
     /// The edits and shells asked for in this batch of events, for the
@@ -711,6 +750,13 @@ impl Executor {
         {
             return;
         }
+        if matches!(event, AppEvent::Tick(_))
+            && !self.exec_reported
+            && let Some(failed) = self.cluster.exec_failure()
+        {
+            self.exec_reported = true;
+            self.deliver(app, login_needed(failed));
+        }
         if let AppEvent::CopyFallback(text) = &event {
             // On the loop thread, between frames.
             let _ = self.tx.send(AppEvent::Done(match clipboard::write_osc52(text) {
@@ -719,6 +765,11 @@ impl Executor {
             }));
             return;
         }
+        self.deliver(app, event);
+    }
+
+    /// Tells the app, and carries out what it asks for.
+    fn deliver(&mut self, app: &mut App, event: AppEvent) {
         for effect in app.update(event) {
             if effect.takes_terminal() {
                 self.takeovers.push(effect);
@@ -732,7 +783,7 @@ impl Executor {
     /// and all; the newest one's cluster is installed here, in the same step
     /// as the app hears of it, so the two can't disagree.
     fn adopt(&mut self, connected: crate::app::Connected) -> Option<AppEvent> {
-        let crate::app::Connected { generation, result, remembered } = connected;
+        let crate::app::Connected { generation, result, remembered, exec_failure } = connected;
         if generation != self.switch_gen {
             tracing::info!(generation, newest = self.switch_gen, "dropping a superseded context switch");
             return None;
@@ -751,9 +802,13 @@ impl Executor {
                 }
                 let (info, contexts) = (cluster.info().clone(), cluster.contexts());
                 self.cluster = cluster;
+                self.exec_reported = false;
                 AppEvent::ContextSwitched { info, contexts, settings: Box::new(settings), remembered }
             }
-            Err(e) => AppEvent::ContextFailed(e),
+            Err(e) => match exec_failure {
+                Some(failed) => login_needed(failed),
+                None => AppEvent::ContextFailed(e),
+            },
         })
     }
 
@@ -1021,7 +1076,9 @@ impl Executor {
                     let _ = tx.send(AppEvent::CopyFallback(text));
                 }
             },
-            Effect::Edit(_) | Effect::Shell(_) | Effect::EditConfig { .. } => unreachable!("run by the event loop"),
+            Effect::Edit(_) | Effect::Shell(_) | Effect::EditConfig { .. } | Effect::ExecLogin { .. } => {
+                unreachable!("run by the event loop")
+            }
             Effect::SaveNamespaces { context, favorites, namespace } => {
                 self.saver.save(context, Remembered { favorites, namespace: Some(namespace) });
             }
@@ -1039,8 +1096,10 @@ impl Executor {
                 let (connector, generation) = (self.connector.clone(), self.switch_gen);
                 let remembered = self.saver.remembered(&name);
                 tokio::spawn(async move {
-                    let result = connector(name).await.map_err(|e| format!("{e:#}"));
-                    let connected = crate::app::Connected { generation, result, remembered };
+                    let result = connector(name).await;
+                    let exec_failure = result.as_ref().err().and_then(|e| e.downcast_ref::<ExecFailure>()).cloned();
+                    let result = result.map_err(|e| format!("{e:#}"));
+                    let connected = crate::app::Connected { generation, result, remembered, exec_failure };
                     let _ = tx.send(AppEvent::Connected(Box::new(connected)));
                 });
             }
@@ -2042,9 +2101,12 @@ mod tests {
             state: State::default(),
             update: None,
         };
+        let login: Login = Arc::new(|_| Box::pin(async { Err("no".to_owned()) }));
         let exec = Executor {
             cluster,
             connector,
+            login,
+            exec_reported: false,
             switch_gen: 0,
             takeovers: Vec::new(),
             tx,
@@ -2216,6 +2278,7 @@ mod tests {
             generation: 1,
             result: Ok((Arc::new(FakeCluster::new()) as Arc<dyn Cluster>, Settings::default())),
             remembered: Remembered::default(),
+            exec_failure: None,
         };
         exec.handle(&mut app, AppEvent::Connected(Box::new(connected)));
         assert!(app.in_flight.is_empty());
@@ -2784,6 +2847,79 @@ mod tests {
         assert_eq!(exec.palette(crate::config::Skin::Auto), Palette::light());
         exec.dark_background = true;
         assert_eq!(exec.palette(crate::config::Skin::Auto), Palette::dark());
+    }
+
+    fn plugin_failure(context: &str, interactive: bool) -> crate::cluster::exec::ExecFailure {
+        crate::cluster::exec::ExecFailure {
+            context: context.into(),
+            message: "aws: Token has expired and refresh failed".into(),
+            interactive,
+            ran: true,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refresh_failure_offers_a_login_once_per_cluster() {
+        let cluster = Arc::new(FakeCluster::new());
+        let (mut exec, _rx) = executor(cluster.clone());
+        let start = crate::app::StartView::default();
+        let mut app = App::connected(FakeCluster::info(), Settings::default(), Remembered::default(), start);
+        exec.handle(&mut app, AppEvent::Tick(std::time::Instant::now()));
+        assert!(app.exec_login.is_none());
+        *cluster.exec_failure.lock().unwrap() = Some(plugin_failure("kind-dev", true));
+        exec.handle(&mut app, AppEvent::Tick(std::time::Instant::now()));
+        assert_eq!(app.exec_login.as_ref().map(|l| l.context.as_str()), Some("kind-dev"));
+        assert!(app.flash.as_ref().unwrap().text.ends_with("(L log in)"));
+        // Told once: later ticks (and the plugin's later failures) don't flash again.
+        app.flash = None;
+        exec.handle(&mut app, AppEvent::Tick(std::time::Instant::now()));
+        assert!(app.flash.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_ctx_connect_whose_plugin_fails_offers_a_login() {
+        let (mut exec, mut rx) = executor(Arc::new(FakeCluster::new()));
+        exec.connector = Arc::new(|context| {
+            Box::pin(async move { Err(anyhow::Error::new(plugin_failure(&context, true)).context("connecting")) })
+        });
+        let start = crate::app::StartView::default();
+        let mut app = App::connected(FakeCluster::info(), Settings::default(), Remembered::default(), start);
+        exec.run(Effect::SwitchContext("eks".into()));
+        let event = rx.recv().await.unwrap();
+        exec.handle(&mut app, event);
+        let login = app.exec_login.as_ref().expect("a login is offered");
+        assert_eq!(login.context, "eks");
+        let flash = app.flash.as_ref().unwrap();
+        assert_eq!(flash.text, "switching to eks: aws: Token has expired and refresh failed (L log in)");
+    }
+
+    #[tokio::test]
+    async fn kube_login_runs_the_plugin_with_the_terminal_unless_it_is_never() {
+        let dir = std::env::temp_dir().join(format!("k9srs-kube-login-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let flag = dir.join("logged-in");
+        let body =
+            format!("case \"$KUBERNETES_EXEC_INFO\" in *'\"interactive\":true'*) touch '{}';; esac", flag.display());
+        let aws = crate::cluster::exec::tests::script(&dir, "aws", &body);
+        let kubeconfig = |mode: &str| {
+            format!(
+                "apiVersion: v1\nkind: Config\ncontexts:\n  - name: eks\n    context: {{ cluster: c, user: u }}\n\
+                 clusters:\n  - name: c\n    cluster: {{ server: \"https://127.0.0.1:1\" }}\nusers:\n  - name: u\n    user:\n      exec:\n\
+                 \x20       apiVersion: client.authentication.k8s.io/v1beta1\n        command: {}\n{mode}",
+                aws.display()
+            )
+        };
+        let path = dir.join("kubeconfig");
+        std::fs::write(&path, kubeconfig("")).unwrap();
+        kube_login(Some(path.clone()))("eks".into()).await.unwrap();
+        assert!(flag.exists(), "the plugin ran interactively");
+        std::fs::remove_file(&flag).unwrap();
+        std::fs::write(&path, kubeconfig("        interactiveMode: Never\n")).unwrap();
+        let err = kube_login(Some(path))("eks".into()).await.unwrap_err();
+        assert!(err.contains("non-interactive"), "{err}");
+        assert!(!flag.exists());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

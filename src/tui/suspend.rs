@@ -120,6 +120,30 @@ async fn edit_loop(cluster: &dyn Cluster, target: &ObjectRef, path: &Path, origi
     }
 }
 
+/// `L`: runs the context's credential plugin with the terminal, so the
+/// user can log in (its prompts show, and what is typed reaches it). A
+/// failure waits for enter, so its message can be read before the TUI
+/// comes back over it.
+pub async fn exec_login(login: &super::Login, context: &str) -> Result<(), String> {
+    let mut out = io::stdout();
+    let _ = writeln!(out, "{}", login_banner(context));
+    let res = login(context.to_owned()).await;
+    if let Err(e) = &res {
+        let _ = write!(out, "{}", login_failed(e));
+        let _ = out.flush();
+        let _ = io::stdin().read_line(&mut String::new());
+    }
+    res
+}
+
+fn login_banner(context: &str) -> String {
+    format!("k9s-rs: logging in to {context} with its credential plugin; k9s-rs comes back when it exits.")
+}
+
+fn login_failed(err: &str) -> String {
+    format!("\nk9s-rs: the login failed: {err}\nPress enter to go back to k9s-rs. ")
+}
+
 /// What editing the config file came to.
 #[derive(Debug, PartialEq)]
 pub enum ConfigEdit {

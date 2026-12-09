@@ -76,6 +76,26 @@ context that can't be used (an empty entry, say) is reported with its error.
 If connecting to one fails, the picker stays up so you can try another. Until
 one is picked, resource commands are refused.
 
+### Credential plugins
+
+A kubeconfig user with an `exec` credential plugin (`aws eks get-token`,
+kubelogin, gke-gcloud-auth-plugin) never gets the terminal while the TUI runs:
+k9s-rs runs it as if the kubeconfig said `interactiveMode: Never` (in memory;
+the file isn't changed), with its input closed and its output captured, on
+connect and on every token refresh.
+
+- At startup, before the TUI, a plugin that fails (an expired SSO session, say)
+  runs once more with the terminal so you can log in, then k9s-rs connects
+  quietly with what it cached. One that can't start (not installed) is
+  reported, not retried.
+- In the TUI, a failure on `:ctx` or on a token refresh flashes the plugin's own
+  first error line, e.g. `aws: Token has expired and refresh failed (L log in)`,
+  and the key grid shows `L log in`. `L` (in a table) suspends the TUI, runs
+  the plugin with the terminal, then reconnects the context. Nothing is
+  retried by itself.
+- A plugin the kubeconfig marks `interactiveMode: Never` is never run with the
+  terminal, at startup or on `L`; log in outside k9s-rs, then `:ctx` again.
+
 Completions, for `zsh`, `bash`, `fish`, `elvish` or `powershell`:
 
 ```sh

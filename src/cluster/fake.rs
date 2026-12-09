@@ -101,6 +101,8 @@ pub struct FakeCluster {
     terminating: Mutex<HashMap<String, usize>>,
     /// By plural.
     objects: Mutex<HashMap<String, Vec<DynamicObject>>>,
+    /// What `exec_failure` reports: a credential plugin failing on refresh.
+    pub exec_failure: Mutex<Option<super::exec::ExecFailure>>,
     live: broadcast::Sender<(String, WatchEvent)>,
 }
 
@@ -110,6 +112,7 @@ impl FakeCluster {
             info: Self::info(),
             version: Ok("v1.35.0".into()),
             version_script: Mutex::default(),
+            exec_failure: Mutex::default(),
             kinds: Registry::builtin().kinds().to_vec(),
             printer_columns: HashMap::new(),
             log_lines: HashMap::new(),
@@ -241,6 +244,10 @@ impl Cluster for FakeCluster {
     async fn server_version(&self) -> Result<String, ClusterError> {
         let scripted = self.version_script.lock().unwrap().pop_front();
         scripted.unwrap_or_else(|| self.version.clone()).map_err(ClusterError::Other)
+    }
+
+    fn exec_failure(&self) -> Option<super::exec::ExecFailure> {
+        self.exec_failure.lock().unwrap().clone()
     }
 
     async fn discover(&self) -> Result<Vec<ResourceKind>, ClusterError> {

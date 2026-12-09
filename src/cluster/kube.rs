@@ -14,6 +14,7 @@ use kube::api::{
     AttachParams, AttachedProcess, DeleteParams, EvictParams, ListParams, LogParams, Patch, PatchParams, PostParams,
     PropagationPolicy, TerminalSize,
 };
+use kube::client::ClientBuilder;
 use kube::config::{Config, KubeConfigOptions, Kubeconfig};
 use kube::core::DynamicObject;
 use kube::core::discovery::v2::APIGroupDiscovery;
@@ -24,6 +25,7 @@ use super::{
     AsyncReadWrite, Cluster, ClusterError, ClusterInfo, LogOpts, LogTarget, Usage, UsageKind, WatchEvent, WatchParams,
     error_chain,
 };
+use crate::cluster::exec::{self, ExecFailure, FailureSlot};
 use crate::model::columns::PrinterColumn;
 use crate::model::quantity;
 use crate::model::registry::ResourceKind;
@@ -61,6 +63,9 @@ pub struct KubeCluster {
     readonly: AtomicBool,
     /// `--readonly`: `readonly` can't be turned off.
     cli_readonly: bool,
+    /// Where the client notes its credential plugin failing on a token
+    /// refresh, for the TUI to offer a login.
+    exec_failed: FailureSlot,
 }
 
 /// What `kubectl rollout restart` sets on a pod template.
@@ -74,19 +79,78 @@ const SHELL: &str = "command -v bash >/dev/null 2>&1 && exec bash || exec sh";
 pub struct Prepared {
     info: ClusterInfo,
     contexts: Vec<ClusterInfo>,
+    /// Its credential plugin, if any, set to run quietly ([`exec::quiet`]).
     config: Config,
+    /// The kubeconfig lets the plugin have the terminal (no
+    /// `interactiveMode: Never`).
+    interactive: bool,
     readonly: bool,
     cli_readonly: bool,
 }
 
 impl Prepared {
     /// Builds the client. A credential plugin (`exec`: `aws eks get-token`,
-    /// kubelogin) runs here, with the terminal's stdin and stderr, so the
-    /// terminal must be the user's. Needs the runtime: the client spawns a task.
+    /// kubelogin) runs here, and on every token refresh, quietly: input
+    /// closed, output captured. Its failure is an [`ExecFailure`]. Needs
+    /// the runtime: the client spawns a task.
     pub fn connect(self) -> Result<KubeCluster> {
-        let client = Client::try_from(self.config)?;
+        let exec_failed = FailureSlot::default();
+        let client = self.client(&exec_failed)?;
         let readonly = AtomicBool::new(self.readonly);
-        Ok(KubeCluster { info: self.info, contexts: self.contexts, client, readonly, cli_readonly: self.cli_readonly })
+        let (info, contexts, cli_readonly) = (self.info, self.contexts, self.cli_readonly);
+        Ok(KubeCluster { info, contexts, client, readonly, cli_readonly, exec_failed })
+    }
+
+    /// The startup connect, before the TUI, with the terminal in its normal
+    /// mode: quiet first, and if the plugin failed and may be interactive,
+    /// it runs once with the terminal (so the user can log in), then quiet
+    /// again, picking up what the login cached.
+    pub fn connect_or_login(self) -> Result<KubeCluster> {
+        let exec_failed = FailureSlot::default();
+        let client = exec::login_then_retry(
+            || self.client(&exec_failed),
+            |failed| {
+                eprintln!("k9s-rs: {}: {}", failed.context, failed.message);
+                eprintln!("k9s-rs: running the credential plugin so you can log in…");
+                self.login()
+            },
+        )?;
+        let readonly = AtomicBool::new(self.readonly);
+        let (info, contexts, cli_readonly) = (self.info, self.contexts, self.cli_readonly);
+        Ok(KubeCluster { info, contexts, client, readonly, cli_readonly, exec_failed })
+    }
+
+    /// Runs the context's credential plugin with the terminal, so the user
+    /// can log in; refused when the kubeconfig says `interactiveMode: Never`.
+    /// Blocks until it exits.
+    pub fn login(&self) -> Result<(), String> {
+        let exec = self.config.auth_info.exec.as_ref().ok_or("this context has no credential plugin")?;
+        if !self.interactive {
+            return Err("this context's credential plugin is non-interactive (interactiveMode: Never)".into());
+        }
+        exec::run_interactive(exec)
+    }
+
+    /// A client that notes its plugin's refresh failures in `exec_failed`.
+    fn client(&self, exec_failed: &FailureSlot) -> Result<Client> {
+        let exec = self.config.auth_info.exec.as_ref();
+        let builder = ClientBuilder::try_from(self.config.clone()).map_err(|e| {
+            match exec::failure(&e, &self.info.context, exec, self.interactive) {
+                Some(failed) => {
+                    tracing::warn!(context = %failed.context, "credential plugin: {}", failed.message);
+                    anyhow::Error::new(failed)
+                }
+                None => e.into(),
+            }
+        })?;
+        let template = ExecFailure {
+            context: self.info.context.clone(),
+            message: String::new(),
+            interactive: self.interactive,
+            ran: true,
+        };
+        let layer = exec::record_layer(exec_failed.clone(), template, exec.and_then(|e| e.command.clone()));
+        Ok(builder.with_layer(&layer).build())
     }
 }
 
@@ -104,10 +168,11 @@ impl KubeCluster {
         let info = resolve_info(&kubeconfig, opts.context.as_deref())?;
         let contexts = contexts_from(&kubeconfig)?.all;
         let options = KubeConfigOptions { context: Some(info.context.clone()), ..Default::default() };
-        let config = Config::from_custom_kubeconfig(kubeconfig, &options).await?;
+        let mut config = Config::from_custom_kubeconfig(kubeconfig, &options).await?;
+        let interactive = exec::quiet(&mut config);
         let info = ClusterInfo { server: config.cluster_url.to_string(), ..info };
         let readonly = opts.readonly || opts.cli_readonly;
-        Ok(Prepared { info, contexts, config, readonly, cli_readonly: opts.cli_readonly })
+        Ok(Prepared { info, contexts, config, interactive, readonly, cli_readonly: opts.cli_readonly })
     }
 
     pub fn client(&self) -> &Client {
@@ -272,6 +337,10 @@ impl Cluster for KubeCluster {
 
     async fn server_version(&self) -> Result<String, ClusterError> {
         Ok(self.client.apiserver_version().await?.git_version)
+    }
+
+    fn exec_failure(&self) -> Option<ExecFailure> {
+        self.exec_failed.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
 
     fn contexts(&self) -> Vec<ClusterInfo> {
@@ -1013,6 +1082,127 @@ users:
         // The credentials are the second half's.
         assert!(prepared.connect().is_err());
         assert!(ran.exists(), "the plugin didn't run on connect");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A kubeconfig in a fresh dir whose context `eks` signs in with
+    /// `plugin` (`mode`: its interactiveMode line, if any).
+    fn exec_kubeconfig(name: &str, plugin_body: &str, mode: Option<&str>) -> (PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("k9srs-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let aws = crate::cluster::exec::tests::script(&dir, "aws", plugin_body);
+        let mode = mode.map(|m| format!("        interactiveMode: {m}\n")).unwrap_or_default();
+        let kubeconfig = format!(
+            "apiVersion: v1\nkind: Config\ncurrent-context: eks\ncontexts:\n  - name: eks\n    context: {{ cluster: c, user: u }}\n\
+             clusters:\n  - name: c\n    cluster: {{ server: \"https://127.0.0.1:1\" }}\nusers:\n  - name: u\n    user:\n      exec:\n\
+             \x20       apiVersion: client.authentication.k8s.io/v1beta1\n        command: {}\n{mode}",
+            aws.display()
+        );
+        let path = dir.join("kubeconfig");
+        std::fs::write(&path, kubeconfig).unwrap();
+        (dir, path)
+    }
+
+    fn opts(path: &std::path::Path) -> ConnectOpts {
+        ConnectOpts { kubeconfig: Some(path.to_owned()), ..Default::default() }
+    }
+
+    const EXPIRED: &str = "echo >&2; echo 'Token has expired and refresh failed' >&2; exit 255";
+    /// A credential that is already due for refresh: the next request runs the plugin again.
+    const CREDENTIAL: &str = r#"echo '{"apiVersion":"client.authentication.k8s.io/v1beta1","kind":"ExecCredential","status":{"token":"t","expirationTimestamp":"2000-01-01T00:00:00Z"}}'"#;
+
+    #[tokio::test]
+    async fn prepare_makes_the_plugin_quiet_in_memory_only() {
+        for (mode, interactive) in [(None, true), (Some("IfAvailable"), true), (Some("Never"), false)] {
+            let (dir, path) = exec_kubeconfig("quiet-prepare", "exit 1", mode);
+            let before = std::fs::read(&path).unwrap();
+            let prepared = KubeCluster::prepare(opts(&path)).await.unwrap();
+            let exec = prepared.config.auth_info.exec.as_ref().unwrap();
+            assert_eq!(exec.interactive_mode, Some(kube::config::ExecInteractiveMode::Never), "{mode:?}");
+            assert_eq!(prepared.interactive, interactive, "{mode:?}");
+            assert_eq!(std::fs::read(&path).unwrap(), before, "the kubeconfig on disk is untouched");
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+        // A context without a plugin is left alone.
+        let (dir, path) = unreachable_kubeconfig("quiet-token");
+        let prepared = KubeCluster::prepare(opts(&path)).await.unwrap();
+        assert!(prepared.config.auth_info.exec.is_none() && !prepared.interactive);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_quiet_connect_failure_carries_the_plugins_first_line() {
+        let (dir, path) = exec_kubeconfig("quiet-connect", EXPIRED, None);
+        let err = KubeCluster::connect(opts(&path)).await.err().expect("the plugin fails");
+        let failed = err.downcast_ref::<ExecFailure>().expect("a plugin failure");
+        assert_eq!(failed.message, "aws: Token has expired and refresh failed");
+        assert_eq!(failed.context, "eks");
+        assert!(failed.interactive && failed.ran);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The plugin wants a login: quietly it fails until an interactive run
+    /// (KUBERNETES_EXEC_INFO says so) has logged in, then it hands out
+    /// credentials. Each run is counted in `runs`.
+    fn login_plugin(dir_name: &str, mode: Option<&str>) -> (PathBuf, PathBuf) {
+        let body = format!(
+            "echo run >> \"$(dirname \"$0\")/runs\"\n\
+             case \"$KUBERNETES_EXEC_INFO\" in *'\"interactive\":true'*) touch \"$(dirname \"$0\")/logged-in\"; exit 0;; esac\n\
+             [ -f \"$(dirname \"$0\")/logged-in\" ] || {{ {EXPIRED}; }}\n{CREDENTIAL}"
+        );
+        exec_kubeconfig(dir_name, &body, mode)
+    }
+
+    #[tokio::test]
+    async fn startup_logs_in_with_the_terminal_once_then_connects_quietly() {
+        let (dir, path) = login_plugin("startup-login", None);
+        let prepared = KubeCluster::prepare(opts(&path)).await.unwrap();
+        prepared.connect_or_login().expect("connected after the login");
+        assert!(dir.join("logged-in").exists(), "the plugin ran interactively");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn startup_never_runs_a_never_plugin_with_the_terminal() {
+        let (dir, path) = login_plugin("startup-never", Some("Never"));
+        let prepared = KubeCluster::prepare(opts(&path)).await.unwrap();
+        let err = prepared.connect_or_login().err().expect("no login, so no credential");
+        assert!(format!("{err:#}").contains("Token has expired"), "{err:#}");
+        assert!(!dir.join("logged-in").exists(), "a Never plugin ran interactively");
+        // And `L` refuses it too.
+        let prepared = KubeCluster::prepare(opts(&path)).await.unwrap();
+        assert!(prepared.login().unwrap_err().contains("non-interactive"));
+        assert!(!dir.join("logged-in").exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_plugin_that_cannot_start_is_tried_once_at_startup() {
+        let (dir, path) = exec_kubeconfig("startup-missing", "exit 0", None);
+        // Not executable any more: it can't start, and a login can't help.
+        std::fs::remove_file(dir.join("aws")).unwrap();
+        let prepared = KubeCluster::prepare(opts(&path)).await.unwrap();
+        let err = prepared.connect_or_login().err().unwrap();
+        assert!(format!("{err:#}").contains("aws: command not found"), "{err:#}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_refresh_failure_mid_session_is_noted_and_reads_cleanly() {
+        // The first run (on connect) hands out a credential already due;
+        // the refresh on the first request fails as an expired login does.
+        let body = format!(
+            "if [ -f \"$(dirname \"$0\")/used\" ]; then {EXPIRED}; fi\ntouch \"$(dirname \"$0\")/used\"\n{CREDENTIAL}"
+        );
+        let (dir, path) = exec_kubeconfig("refresh", &body, None);
+        let cluster = KubeCluster::connect(opts(&path)).await.unwrap();
+        assert_eq!(cluster.exec_failure(), None);
+        let err = cluster.server_version().await.unwrap_err().to_string();
+        assert_eq!(err, "credential plugin: Token has expired and refresh failed");
+        let failed = cluster.exec_failure().expect("noted for the TUI");
+        assert_eq!(failed.message, "aws: Token has expired and refresh failed");
+        assert!(failed.interactive && failed.ran && failed.context == "eks");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

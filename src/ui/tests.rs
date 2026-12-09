@@ -4642,3 +4642,26 @@ fn every_wrapped_row_of_an_error_line_is_red() {
     }
     assert!(red_rows >= 3, "the line wraps over several rows: {red_rows}");
 }
+
+#[test]
+fn the_key_grid_offers_l_while_a_login_is_pending() {
+    let mut a = app("default", false);
+    assert!(!render(&mut a).contains("log in"));
+    let login = |interactive| crate::app::ExecLogin {
+        context: "kind-dev".into(),
+        message: "aws: Token has expired".into(),
+        interactive,
+    };
+    // A non-interactive plugin can't be run from here: no key for it.
+    a.exec_login = Some(login(false));
+    assert!(!render(&mut a).contains("log in"));
+    a.exec_login = Some(login(true));
+    a.flash = None;
+    let screen = render(&mut a);
+    assert!(screen.contains("<L> log in"), "{screen}");
+    assert!(screen.contains("<?> all keys") && screen.contains("<q> quit"), "{screen}");
+    // Narrow: it still shows.
+    let screen = render_at(&mut a, 60, 10);
+    assert!(screen.contains("<L> log in"), "{screen}");
+    assert!(help_for(&a).iter().any(|(k, w)| *k == "L" && w.contains("credential plugin")));
+}
