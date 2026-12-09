@@ -27,6 +27,7 @@ fn input(target: Value) -> ExplainInput {
         events: vec![],
         claims: vec![],
         previous_tail: HashMap::new(),
+        nodes: vec![],
         now: NOW,
     }
 }
@@ -901,9 +902,10 @@ fn recent_evidence_lists_warnings_newest_first_with_utc_times() {
     let at = |off: i64| k8s_openapi::jiff::Timestamp::from_second(NOW + off).unwrap().strftime("%H:%M:%S").to_string();
     assert_eq!(
         ev.iter().map(|f| f.title.clone()).collect::<Vec<_>>(),
-        [format!("{}  BackOff", at(-30)), format!("{}  Failed", at(-120)),]
+        [format!("{}  BackOff (see above)", at(-30)), format!("{}  Failed", at(-120)),]
     );
-    assert_eq!(ev[0].detail, "Back-off pulling image \"x\"");
+    assert_eq!(ev[0].detail, "", "the finding above quotes it");
+    assert_eq!(ev[1].detail, "Failed to pull image \"x\"");
     assert!(ev.iter().all(|f| f.severity == Severity::Info));
     assert!(matches!(&ev[0].evidence, Evidence::Events { uid, .. } if uid == "uid-web-1"));
     // Evidence is last, after the finding.
@@ -958,10 +960,11 @@ fn evidence_about_another_object_names_it() {
     i.events = vec![event(own), event(warning("BackOff", "pulling", Some(-60), None))];
     let found = explain(&i);
     let ev: Vec<&Finding> = found.iter().filter(|f| f.group == Group::Evidence).collect();
-    assert!(ev[0].title.ends_with("  ScalingReplicaSet") && !ev[0].title.contains("deployment/"), "{ev:?}");
-    assert_eq!(ev[0].detail, "scaled up");
-    assert!(ev[1].title.ends_with("  pod/web-1  BackOff"), "{ev:?}");
-    assert_eq!(ev[1].detail, "pulling");
+    // Both are quoted by the `ScalingReplicaSet ×1` and `BackOff ×1` findings above.
+    assert!(ev[0].title.ends_with("  ScalingReplicaSet (see above)") && !ev[0].title.contains("deployment/"), "{ev:?}");
+    assert_eq!(ev[0].detail, "");
+    assert!(ev[1].title.ends_with("  pod/web-1  BackOff (see above)"), "{ev:?}");
+    assert_eq!(ev[1].detail, "");
 }
 
 #[test]
@@ -1544,4 +1547,344 @@ fn a_workloads_pod_events_it_overcame_are_not_findings() {
     d.pods = vec![typed::<Pod>(&running_on_node(conditions(-1001, -960)).target).unwrap()];
     d.events = vec![event(warning("FailedScheduling", "untolerated taint", Some(-1002), None))];
     assert!(titles(&d).is_empty(), "{:?}", titles(&d));
+}
+
+// --- scheduling with numbers and names -------------------------------------------
+
+fn k8s_node(name: &str, cpu: &str, memory: &str, labels: Value, spec: Value) -> Node {
+    serde_json::from_value(json!({"metadata": {"name": name, "labels": labels}, "spec": spec,
+        "status": {"allocatable": {"cpu": cpu, "memory": memory, "pods": "110"}}}))
+    .unwrap()
+}
+
+fn plain_node(name: &str) -> Node {
+    k8s_node(name, "8", "16Gi", json!({"kubernetes.io/hostname": name}), json!({}))
+}
+
+fn taint(key: &str, effect: &str) -> Value {
+    json!({"key": key, "effect": effect})
+}
+
+fn tainted(name: &str, taints: Value) -> Node {
+    k8s_node(name, "8", "16Gi", json!({}), json!({"taints": taints}))
+}
+
+const SCHEDULER: &str = "0/4 nodes are available: preemption is not helpful for scheduling.";
+
+/// A pod the scheduler couldn't place, with `spec` merged into its spec.
+fn unscheduled(spec: Value) -> ExplainInput {
+    let mut p = pod_json(
+        "web-1",
+        json!({"phase": "Pending", "conditions": [{"type": "PodScheduled", "status": "False",
+            "reason": "Unschedulable", "message": SCHEDULER}]}),
+    );
+    for (k, v) in spec.as_object().into_iter().flatten() {
+        p["spec"][k] = v.clone();
+    }
+    input(p)
+}
+
+fn scheduling_detail(i: &ExplainInput) -> String {
+    found(i).into_iter().find(|f| f.title == "can't be scheduled").expect("a scheduling finding").detail
+}
+
+fn requesting(containers: Value) -> Value {
+    json!({"containers": containers})
+}
+
+#[test]
+fn wants_nodes_only_for_a_pod_that_cannot_be_scheduled() {
+    assert!(wants_nodes(&unscheduled(json!({}))));
+    assert!(!wants_nodes(&unscheduled(json!({"nodeName": "n1"}))));
+    assert!(!wants_nodes(&badimage()));
+    assert!(!wants_nodes(&input(deploy(json!({"replicas": 1})))));
+}
+
+#[test]
+fn a_pod_too_big_for_every_node_says_what_it_requests_and_the_largest_node_allows() {
+    let mut i = unscheduled(requesting(json!([
+        {"name": "web", "image": "x", "resources": {"requests": {"cpu": "60", "memory": "512Gi"}}},
+        {"name": "side", "image": "x", "resources": {"requests": {"cpu": "4"}}}])));
+    let mut cordoned = k8s_node("big", "96", "1Ti", json!({}), json!({"unschedulable": true}));
+    cordoned.spec.as_mut().unwrap().taints =
+        Some(vec![serde_json::from_value(taint("node.kubernetes.io/unschedulable", "NoSchedule")).unwrap()]);
+    i.nodes = vec![
+        k8s_node("n1", "8", "8000000Ki", json!({}), json!({})),
+        k8s_node("n2", "4", "4Gi", json!({}), json!({})),
+        cordoned,
+    ];
+    assert_eq!(
+        scheduling_detail(&i),
+        format!(
+            "{SCHEDULER}\nrequests cpu 64, memory 512Gi; largest node allows cpu 8, memory 7.6Gi\nnode big: cordoned"
+        )
+    );
+}
+
+#[test]
+fn an_init_container_bigger_than_the_rest_sets_the_request() {
+    let mut i = unscheduled(json!({
+        "initContainers": [{"name": "migrate", "image": "x", "resources": {"requests": {"cpu": "100"}}}],
+        "containers": [{"name": "web", "image": "x", "resources": {"requests": {"cpu": "2", "memory": "1Gi"}}}]}));
+    i.nodes = vec![plain_node("n1")];
+    assert_eq!(scheduling_detail(&i), format!("{SCHEDULER}\nrequests cpu 100; largest node allows cpu 8"));
+}
+
+#[test]
+fn a_node_selector_no_node_matches_is_named() {
+    let mut i = unscheduled(json!({"nodeSelector": {"disk": "nvme-k9srs", "zone": "a"}}));
+    i.nodes = vec![
+        k8s_node("n1", "8", "16Gi", json!({"zone": "a"}), json!({})),
+        k8s_node("n2", "8", "16Gi", json!({"zone": "b", "disk": "ssd"}), json!({})),
+    ];
+    assert_eq!(scheduling_detail(&i), format!("{SCHEDULER}\nnodeSelector disk=nvme-k9srs: no node has this label"));
+}
+
+#[test]
+fn required_node_affinity_that_matches_no_node_is_said() {
+    let affinity = json!({"nodeAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": {"nodeSelectorTerms": [
+        {"matchExpressions": [{"key": "gpu", "operator": "In", "values": ["a100"]}]},
+        {"matchExpressions": [{"key": "zone", "operator": "NotIn", "values": ["a", "b"]},
+            {"key": "zone", "operator": "Exists"}]}]}}});
+    let mut i = unscheduled(json!({"affinity": affinity}));
+    i.nodes = vec![
+        k8s_node("n1", "8", "16Gi", json!({"zone": "a", "gpu": "t4"}), json!({})),
+        k8s_node("n2", "8", "16Gi", json!({"zone": "b"}), json!({})),
+    ];
+    assert_eq!(scheduling_detail(&i), format!("{SCHEDULER}\nrequired node affinity matches no node"));
+    // A node in another zone satisfies the second term: schedulable elsewhere.
+    i.nodes.push(k8s_node("n3", "8", "16Gi", json!({"zone": "c"}), json!({})));
+    assert_eq!(scheduling_detail(&i), SCHEDULER);
+}
+
+/// The default tolerations an admission plugin adds to every pod.
+fn default_tolerations() -> Value {
+    json!([{"key": "node.kubernetes.io/not-ready", "operator": "Exists", "effect": "NoExecute", "tolerationSeconds": 300},
+        {"key": "node.kubernetes.io/unreachable", "operator": "Exists", "effect": "NoExecute", "tolerationSeconds": 300}])
+}
+
+#[test]
+fn nodes_rejected_by_taints_are_named_three_at_most() {
+    let not_ready = || {
+        json!([
+            taint("node.kubernetes.io/not-ready", "NoSchedule"),
+            taint("node.kubernetes.io/unreachable", "NoExecute")
+        ])
+    };
+    let mut i = unscheduled(json!({"tolerations": default_tolerations()}));
+    i.nodes = vec![
+        tainted(
+            "local-k8s-cluster-control-plane",
+            json!([taint("node-role.kubernetes.io/control-plane", "NoSchedule")]),
+        ),
+        tainted("local-k8s-cluster-worker", not_ready()),
+        tainted("local-k8s-cluster-worker2", json!([{"key": "dedicated", "value": "infra", "effect": "NoSchedule"}])),
+        tainted("local-k8s-cluster-worker3", not_ready()),
+    ];
+    assert_eq!(
+        scheduling_detail(&i),
+        [
+            SCHEDULER,
+            "node local-k8s-cluster-control-plane: taint node-role.kubernetes.io/control-plane:NoSchedule not tolerated",
+            "node local-k8s-cluster-worker: taint node.kubernetes.io/not-ready:NoSchedule not tolerated",
+            "node local-k8s-cluster-worker2: taint dedicated=infra:NoSchedule not tolerated",
+            "… and 1 more",
+        ]
+        .join("\n")
+    );
+}
+
+#[test]
+fn a_tolerated_taint_leaves_the_pod_schedulable_elsewhere() {
+    let mut tolerations = default_tolerations();
+    tolerations
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"key": "node-role.kubernetes.io/control-plane", "operator": "Exists"}));
+    let mut i = unscheduled(json!({"tolerations": tolerations}));
+    i.nodes = vec![
+        tainted("cp", json!([taint("node-role.kubernetes.io/control-plane", "NoSchedule")])),
+        tainted("w1", json!([taint("node.kubernetes.io/not-ready", "NoSchedule")])),
+    ];
+    assert_eq!(scheduling_detail(&i), SCHEDULER, "cp takes it; the reason is elsewhere");
+}
+
+#[test]
+fn a_cordoned_node_is_named() {
+    let mut i = unscheduled(json!({}));
+    i.nodes = vec![k8s_node(
+        "n1",
+        "8",
+        "16Gi",
+        json!({}),
+        json!({"unschedulable": true, "taints": [taint("node.kubernetes.io/unschedulable", "NoSchedule")]}),
+    )];
+    assert_eq!(scheduling_detail(&i), format!("{SCHEDULER}\nnode n1: cordoned"));
+}
+
+#[test]
+fn a_pod_some_node_could_take_gets_no_extra_lines() {
+    let mut i = unscheduled(requesting(json!([
+        {"name": "web", "image": "x", "resources": {"requests": {"cpu": "2", "memory": "1Gi"}}}])));
+    i.nodes = vec![plain_node("n1"), tainted("n2", json!([taint("x", "NoSchedule")]))];
+    assert_eq!(scheduling_detail(&i), SCHEDULER);
+}
+
+#[test]
+fn without_nodes_the_scheduler_message_is_all() {
+    let i = unscheduled(requesting(json!([
+        {"name": "web", "image": "x", "resources": {"requests": {"cpu": "64"}}}])));
+    assert!(i.nodes.is_empty());
+    assert_eq!(scheduling_detail(&i), SCHEDULER);
+}
+
+// --- probe definitions -------------------------------------------------------------
+
+/// A running, unready pod whose container `web` has `probes` (and `ports`).
+fn probed(probes: Value, message: &str) -> ExplainInput {
+    let mut i = running_unready("web-1");
+    let mut p = serde_json::to_value(&i.target).unwrap();
+    for (k, v) in probes.as_object().into_iter().flatten() {
+        p["spec"]["containers"][0][k] = v.clone();
+    }
+    i.target = obj(p);
+    let mut e = warning("Unhealthy", message, Some(-30), None);
+    e["involvedObject"]["fieldPath"] = json!("spec.containers{web}");
+    i.events = vec![event(e)];
+    i
+}
+
+fn probe_detail(i: &ExplainInput, title: &str) -> String {
+    found(i).into_iter().find(|f| f.title == title).unwrap_or_else(|| panic!("{title} in {:?}", found(i))).detail
+}
+
+#[test]
+fn an_http_readiness_probe_shows_what_it_checks() {
+    let i = probed(
+        json!({"readinessProbe": {"httpGet": {"path": "/healthz", "port": 8080}, "periodSeconds": 5}}),
+        "Readiness probe failed: HTTP probe failed with statuscode: 503",
+    );
+    assert_eq!(
+        probe_detail(&i, "readiness probe failing"),
+        "Readiness probe failed: HTTP probe failed with statuscode: 503\nchecks: GET :8080/healthz every 5s, fails after 3"
+    );
+}
+
+#[test]
+fn an_exec_liveness_probe_without_output_shows_its_command_and_no_dangling_line() {
+    let i = probed(
+        json!({"livenessProbe": {"exec": {"command": ["false"]}, "periodSeconds": 3, "failureThreshold": 1}}),
+        "Liveness probe failed: ",
+    );
+    assert_eq!(
+        probe_detail(&i, "liveness probe failing"),
+        "Liveness probe failed (no output)\nchecks: exec false every 3s, fails after 1"
+    );
+}
+
+#[test]
+fn a_tcp_probe_refused_says_nothing_is_listening_with_default_period_and_threshold() {
+    let i = probed(
+        json!({"readinessProbe": {"tcpSocket": {"port": 5432}}}),
+        "Readiness probe failed: dial tcp 10.244.0.5:5432: connect: connection refused",
+    );
+    assert_eq!(
+        probe_detail(&i, "readiness probe failing"),
+        "Readiness probe failed: dial tcp 10.244.0.5:5432: connect: connection refused\n\
+         checks: TCP :5432 every 10s, fails after 3\nnothing is listening on port 5432"
+    );
+}
+
+#[test]
+fn a_grpc_probe_and_a_named_http_port_are_shown() {
+    let i = probed(
+        json!({"livenessProbe": {"grpc": {"port": 9000}, "periodSeconds": 20, "failureThreshold": 6}}),
+        "Liveness probe failed: timeout: failed to connect service \":9000\" within 1s",
+    );
+    assert!(
+        probe_detail(&i, "liveness probe failing").ends_with("\nchecks: gRPC :9000 every 20s, fails after 6"),
+        "{}",
+        probe_detail(&i, "liveness probe failing")
+    );
+    let i = probed(
+        json!({"ports": [{"name": "http", "containerPort": 8080}],
+            "readinessProbe": {"httpGet": {"port": "http"}}}),
+        "Readiness probe failed: Get \"http://10.244.0.5:8080/\": dial tcp 10.244.0.5:8080: connect: connection refused",
+    );
+    assert!(
+        probe_detail(&i, "readiness probe failing")
+            .ends_with("\nchecks: GET :8080/ every 10s, fails after 3\nnothing is listening on port 8080"),
+        "{}",
+        probe_detail(&i, "readiness probe failing")
+    );
+}
+
+#[test]
+fn a_failing_startup_probe_is_named_with_its_definition() {
+    let i = probed(
+        json!({"startupProbe": {"httpGet": {"path": "/started", "port": 8080}, "failureThreshold": 30}}),
+        "Startup probe failed: HTTP probe failed with statuscode: 500",
+    );
+    assert_eq!(
+        probe_detail(&i, "startup probe failing"),
+        "Startup probe failed: HTTP probe failed with statuscode: 500\nchecks: GET :8080/started every 10s, fails after 30"
+    );
+}
+
+#[test]
+fn a_refused_connection_without_a_known_probe_takes_the_port_from_the_message() {
+    let mut i = running_unready("web-1");
+    i.events = vec![event(warning(
+        "Unhealthy",
+        "Readiness probe failed: dial tcp 10.244.0.5:6379: connect: connection refused",
+        Some(-30),
+        None,
+    ))];
+    assert_eq!(
+        probe_detail(&i, "readiness probe failing"),
+        "Readiness probe failed: dial tcp 10.244.0.5:6379: connect: connection refused\nnothing is listening on port 6379"
+    );
+}
+
+// --- memory limits ------------------------------------------------------------------
+
+#[test]
+fn out_of_memory_shows_the_memory_limit_and_request() {
+    let mut i = crash("OOMKilled", 137);
+    let mut p = serde_json::to_value(&i.target).unwrap();
+    p["spec"]["containers"][0]["resources"] = json!({"limits": {"memory": "32Mi"}});
+    i.target = obj(p.clone());
+    assert_eq!(
+        first(&i).detail,
+        "container web was OOMKilled (exit code 137); raise its memory limit\nlimit 32Mi, request none"
+    );
+    p["spec"]["containers"][0]["resources"] = json!({"limits": {"memory": "1Gi"}, "requests": {"memory": "512Mi"}});
+    i.target = obj(p);
+    assert!(first(&i).detail.ends_with("\nlimit 1Gi, request 512Mi"), "{}", first(&i).detail);
+    // No limit at all: the node ran out.
+    assert!(first(&crash("OOMKilled", 137)).detail.ends_with("\nlimit none, request none"));
+}
+
+// --- evidence a finding already quotes -----------------------------------------------
+
+#[test]
+fn evidence_a_finding_quotes_is_one_line_and_the_rest_is_kept_in_full() {
+    let mut i = badimage();
+    i.events = vec![
+        event(warning("BackOff", "  Back-off pulling image \"x\" ", Some(-30), None)),
+        event(warning("Failed", "Failed to pull image \"x\": not found", Some(-60), None)),
+    ];
+    let ev: Vec<Finding> = explain(&i).into_iter().filter(|f| f.group == Group::Evidence).collect();
+    let at = |off: i64| k8s_openapi::jiff::Timestamp::from_second(NOW + off).unwrap().strftime("%H:%M:%S").to_string();
+    assert_eq!(ev[0].title, format!("{}  BackOff (see above)", at(-30)));
+    assert_eq!(ev[0].detail, "");
+    assert_eq!(ev[1].title, format!("{}  Failed", at(-60)));
+    assert_eq!(ev[1].detail, "Failed to pull image \"x\": not found");
+}
+
+#[test]
+fn an_empty_probe_message_quoted_above_is_one_line_too() {
+    let i = probed(json!({"livenessProbe": {"exec": {"command": ["false"]}}}), "Liveness probe failed: ");
+    let ev: Vec<Finding> = explain(&i).into_iter().filter(|f| f.group == Group::Evidence).collect();
+    assert!(ev[0].title.ends_with("  Unhealthy (see above)") && ev[0].detail.is_empty(), "{ev:?}");
 }

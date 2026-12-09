@@ -61,6 +61,10 @@ pub struct FakeCluster {
     pub cordon_hanging: bool,
     /// Names whose `get` never answers.
     pub get_hanging: Vec<String>,
+    /// Plurals whose `list` fails.
+    pub list_failing: Vec<String>,
+    /// Plurals whose `list` never returns.
+    pub list_hanging: Vec<String>,
     /// "namespace/pod"s whose eviction is refused with a 429 that isn't a
     /// disruption budget, for ever.
     pub evict_throttled: Vec<String>,
@@ -128,6 +132,8 @@ impl FakeCluster {
             terminating: Mutex::default(),
             cordon_hanging: false,
             get_hanging: Vec::new(),
+            list_failing: Vec::new(),
+            list_hanging: Vec::new(),
             evict_throttled: Vec::new(),
             failing_deletes: Vec::new(),
             delete_hanging: Vec::new(),
@@ -293,6 +299,12 @@ impl Cluster for FakeCluster {
         label_selector: Option<&str>,
         field_selector: Option<&str>,
     ) -> Result<Vec<DynamicObject>, ClusterError> {
+        if self.list_failing.contains(&kind.plural) {
+            return Err(ClusterError::Other(format!("{} is forbidden", kind.plural)));
+        }
+        if self.list_hanging.contains(&kind.plural) {
+            std::future::pending::<()>().await;
+        }
         let objects = self.objects.lock().unwrap();
         let namespace = namespace.filter(|_| kind.namespaced);
         let found = objects

@@ -1,6 +1,7 @@
 //! Collects what [`crate::model::explain::explain`] needs: the object, its
-//! pods or child jobs, the events about all of them, a pod's claims and the
-//! last lines of the runs that crashed.
+//! pods or child jobs, the events about all of them, a pod's claims, the
+//! last lines of the runs that crashed and, for a pod that can't be
+//! scheduled, the cluster's nodes.
 
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
@@ -8,7 +9,7 @@ use std::time::Duration;
 use futures::TryStreamExt;
 use futures::future::join_all;
 use futures::stream::BoxStream;
-use k8s_openapi::api::core::v1::{Event, PersistentVolumeClaim, Pod};
+use k8s_openapi::api::core::v1::{Event, Node, PersistentVolumeClaim, Pod};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::LabelSelector;
 use kube::core::DynamicObject;
 use serde::de::DeserializeOwned;
@@ -16,7 +17,7 @@ use serde::de::DeserializeOwned;
 use crate::app::{LogView, ObjectRef};
 use crate::cluster::{Cluster, LogOpts, LogTarget};
 use crate::model::columns::selector_string;
-use crate::model::explain::{ExplainInput, LastRun, MAX_CLAIMS, last_runs};
+use crate::model::explain::{ExplainInput, LastRun, MAX_CLAIMS, last_runs, wants_nodes};
 use crate::model::registry::{Registry, ResourceKind};
 
 /// The kinds [`gather`] looks up besides the target's own, so an effect can
@@ -27,6 +28,7 @@ pub struct ExplainKinds {
     pub jobs: ResourceKind,
     pub events: ResourceKind,
     pub claims: ResourceKind,
+    pub nodes: ResourceKind,
 }
 
 impl ExplainKinds {
@@ -34,21 +36,33 @@ impl ExplainKinds {
     pub fn from_registry(registry: &Registry) -> Self {
         let builtin = Registry::builtin();
         let find = |name: &str| registry.lookup(name).or_else(|| builtin.lookup(name)).cloned().expect("builtin");
-        Self { pods: find("pods"), jobs: find("jobs"), events: find("events"), claims: find("persistentvolumeclaims") }
+        Self {
+            pods: find("pods"),
+            jobs: find("jobs"),
+            events: find("events"),
+            claims: find("persistentvolumeclaims"),
+            nodes: find("nodes"),
+        }
     }
 
     /// A registry of just these, for [`gather`].
     pub fn registry(&self) -> Registry {
-        Registry::new(vec![self.pods.clone(), self.jobs.clone(), self.events.clone(), self.claims.clone()])
+        Registry::new(vec![
+            self.pods.clone(),
+            self.jobs.clone(),
+            self.events.clone(),
+            self.claims.clone(),
+            self.nodes.clone(),
+        ])
     }
 }
 
 /// Everything [`explain`](crate::model::explain::explain) reads about
 /// `target`. The target is fetched first, so a deleted object is an error
 /// (its message) rather than a report on stale data. Pods that can't be
-/// listed fail the report; events, claims and log lines that can't are left
-/// out (a missing RBAC grant shouldn't hide the rest). Those are fetched
-/// at the same time, each claim and run in parallel.
+/// listed fail the report; events, claims, log lines and nodes that can't
+/// are left out (a missing RBAC grant shouldn't hide the rest). Those are
+/// fetched at the same time, each claim and run in parallel.
 pub async fn gather(
     cluster: &dyn Cluster,
     registry: &Registry,
@@ -89,11 +103,13 @@ pub async fn gather(
         events: Vec::new(),
         claims: Vec::new(),
         previous_tail: HashMap::new(),
+        nodes: Vec::new(),
         now,
     };
     let runs = last_runs(&input);
+    let unscheduled = wants_nodes(&input);
     let ns = namespace.as_deref();
-    let (events, claims, tails) = futures::join!(
+    let (events, claims, tails, nodes) = futures::join!(
         events_about(cluster, registry, ns, &uids),
         // Claims that don't come in time just aren't findings.
         async {
@@ -102,8 +118,15 @@ pub async fn gather(
                 .unwrap_or_default()
         },
         last_words(cluster, &runs),
+        // Only a pod that can't be scheduled needs them; late ones are left out.
+        async {
+            match unscheduled {
+                true => tokio::time::timeout(NODES_TIMEOUT, nodes(cluster, registry)).await.unwrap_or_default(),
+                false => Vec::new(),
+            }
+        },
     );
-    (input.events, input.claims, input.previous_tail) = (events, claims, tails);
+    (input.events, input.claims, input.previous_tail, input.nodes) = (events, claims, tails, nodes);
     Ok(input)
 }
 
@@ -154,6 +177,21 @@ async fn claims_of(
 
 /// Claims (with their events) that take longer are left out.
 const CLAIMS_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Nodes that take longer are left out.
+const NODES_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// The cluster's nodes; none when they can't be listed.
+async fn nodes(cluster: &dyn Cluster, registry: &Registry) -> Vec<Node> {
+    let Some(kind) = registry.lookup("nodes") else { return Vec::new() };
+    match cluster.list(kind, None, None, None).await {
+        Ok(list) => list.iter().filter_map(typed).collect(),
+        Err(e) => {
+            tracing::debug!("nodes: {e}");
+            Vec::new()
+        }
+    }
+}
 
 /// Lines asked of a run's log, of which the last `KEEP_LINES` non-empty ones are kept.
 const TAIL_LINES: i64 = 20;
@@ -585,6 +623,65 @@ mod tests {
         let registry = Registry::builtin();
         let input = gather(&c, &registry, &target(&registry, "po", "web-1"), 0).await.unwrap();
         assert!(input.claims.is_empty());
+    }
+
+    fn unscheduled(name: &str) -> DynamicObject {
+        let mut p = pod(name, "p1", "web");
+        p.data["spec"] = json!({"containers": [{"name": "web", "image": "x"}]});
+        p.data["status"] = json!({"phase": "Pending", "conditions": [{"type": "PodScheduled", "status": "False",
+            "reason": "Unschedulable", "message": "0/2 nodes are available"}]});
+        p
+    }
+
+    fn node(name: &str) -> DynamicObject {
+        obj(json!({"apiVersion": "v1", "kind": "Node", "metadata": {"name": name, "uid": format!("uid-{name}")},
+            "status": {"allocatable": {"cpu": "4", "memory": "8Gi"}}}))
+    }
+
+    fn node_names(input: &ExplainInput) -> Vec<String> {
+        input.nodes.iter().filter_map(|n| n.metadata.name.clone()).collect()
+    }
+
+    #[tokio::test]
+    async fn gather_lists_the_nodes_only_for_a_pod_that_cannot_be_scheduled() {
+        let c = FakeCluster::new();
+        c.insert("pods", unscheduled("web-1"));
+        c.insert("pods", pod("web-2", "p2", "web"));
+        c.insert("nodes", node("n1"));
+        c.insert("nodes", node("n2"));
+        let registry = Registry::builtin();
+        let input = gather(&c, &registry, &target(&registry, "po", "web-1"), 0).await.unwrap();
+        assert_eq!(node_names(&input), ["n1", "n2"]);
+        let input = gather(&c, &registry, &target(&registry, "po", "web-2"), 0).await.unwrap();
+        assert!(input.nodes.is_empty(), "a scheduled pod needs no nodes");
+    }
+
+    #[tokio::test]
+    async fn nodes_that_cannot_be_listed_are_left_out() {
+        let mut c = FakeCluster::new();
+        c.insert("pods", unscheduled("web-1"));
+        c.insert("nodes", node("n1"));
+        c.list_failing = vec!["nodes".into()];
+        let registry = Registry::builtin();
+        let input = gather(&c, &registry, &target(&registry, "po", "web-1"), 0).await.unwrap();
+        assert!(input.nodes.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn nodes_that_do_not_come_in_time_are_left_out() {
+        let mut c = FakeCluster::new();
+        c.insert("pods", unscheduled("web-1"));
+        c.insert("nodes", node("n1"));
+        c.list_hanging = vec!["nodes".into()];
+        let registry = Registry::builtin();
+        let input = gather(&c, &registry, &target(&registry, "po", "web-1"), 0).await.unwrap();
+        assert!(input.nodes.is_empty());
+    }
+
+    #[test]
+    fn explain_kinds_carry_nodes() {
+        let kinds = ExplainKinds::from_registry(&Registry::builtin());
+        assert!(kinds.registry().lookup("nodes").is_some());
     }
 
     #[tokio::test]

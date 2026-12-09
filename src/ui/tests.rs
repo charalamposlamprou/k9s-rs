@@ -1114,6 +1114,66 @@ fn explain_view_scrolls_with_the_headline_and_a_heading_kept() {
     assert!(screen.contains("07:59:31"), "{screen}");
 }
 
+fn finding_in(
+    group: crate::model::explain::Group,
+    severity: crate::model::explain::Severity,
+    title: &str,
+    detail: &str,
+) -> crate::model::explain::Finding {
+    use crate::model::explain::{Evidence, Finding, Group};
+    let evidence = match group {
+        Group::Evidence => {
+            Evidence::Events { namespace: Some("faults".into()), uid: "u".into(), label: "pod/x".into() }
+        }
+        _ => Evidence::None,
+    };
+    Finding { severity, title: title.into(), detail: detail.into(), evidence, group, restart: false }
+}
+
+#[test]
+fn explain_view_of_a_pod_too_big_for_any_node_shows_the_numbers() {
+    use crate::model::explain::{Group, Severity};
+    let findings = vec![
+        finding_in(
+            Group::Scheduling,
+            Severity::Error,
+            "can't be scheduled",
+            "0/1 nodes are available: 1 Insufficient cpu, 1 Insufficient memory.\n\
+             requests cpu 64, memory 512Gi; largest node allows cpu 8, memory 7.6Gi",
+        ),
+        finding_in(Group::Evidence, Severity::Info, "08:00:12  FailedScheduling (see above)", ""),
+    ];
+    let mut app = explain_app_of("too-big", "Pod/too-big is Pending (0/1 ready)", findings);
+    let screen = render_at(&mut app, 80, 14);
+    assert!(screen.contains("(see above)"), "{screen}");
+    assert!(screen.contains("largest node allows cpu 8, memory 7.6Gi"), "{screen}");
+    insta::assert_snapshot!(screen);
+}
+
+#[test]
+fn explain_view_of_a_failing_liveness_probe_shows_what_it_checks() {
+    use crate::model::explain::{Group, Severity};
+    let findings = vec![
+        finding_in(
+            Group::Containers,
+            Severity::Warn,
+            "liveness probe failing",
+            "Liveness probe failed (no output)\nchecks: exec false every 3s, fails after 1",
+        ),
+        finding_in(Group::Evidence, Severity::Info, "08:00:12  Unhealthy (see above)", ""),
+        finding_in(
+            Group::Evidence,
+            Severity::Info,
+            "08:00:03  BackOff",
+            "Back-off restarting failed container app in pod liveness-failing_faults",
+        ),
+    ];
+    let mut app = explain_app_of("liveness-failing", "Pod/liveness-failing is Running (1/1 ready)", findings);
+    let screen = render_at(&mut app, 80, 17);
+    assert!(screen.contains("checks: exec false every 3s, fails after 1"), "{screen}");
+    insta::assert_snapshot!(screen);
+}
+
 #[test]
 fn explain_view_loading_and_failed() {
     let mut app = app("shop", false);
