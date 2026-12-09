@@ -24,7 +24,8 @@ comments). Examples:
 Each launch gets a clean environment (PATH, HOME, KUBECONFIG, LANG kept;
 fresh XDG_* dirs) so the user's TUI config doesn't leak in, unless
 --keep-env. Terminal queries (DA1) are answered so a TUI that waits for them
-doesn't stall.
+doesn't stall. A clean environment drops variables like AWS_PROFILE that
+kubeconfig credential plugins may need; use --keep-env for those clusters.
 """
 
 import argparse
@@ -138,10 +139,11 @@ def scene(name, steps, cmd, args, font, bold):
     pid, fd = pty.fork()
     if pid == 0:
         try:
+            # The size before the TUI's first draw: set on our own terminal.
+            fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", args.rows, args.cols, 0, 0))
             os.execvpe(cmd[0], cmd, env)
         finally:
             os._exit(127)
-    fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", args.rows, args.cols, 0, 0))
 
     def pump(secs):
         end = time.time() + secs
@@ -159,6 +161,22 @@ def scene(name, steps, cmd, args, font, bold):
     def text():
         return "\n".join(line.rstrip() for line in screen.display)
 
+    try:
+        return run_steps(name, steps, fd, pump, text, screen, args, font, bold)
+    finally:
+        # Close the pty before waiting: on macOS a process can't finish
+        # exiting while its terminal still holds output nobody reads.
+        try:
+            os.killpg(os.getpgid(pid), signal.SIGKILL)
+        except OSError:
+            pass
+        os.close(fd)
+        os.waitpid(pid, 0)
+        if tmp:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+def run_steps(name, steps, fd, pump, text, screen, args, font, bold):
     ok = True
     pump(0.3)
     for step in [s.strip() for s in steps.split(";") if s.strip()]:
@@ -187,16 +205,6 @@ def scene(name, steps, cmd, args, font, bold):
         else:
             print(f"{name}: unknown step {step!r}", file=sys.stderr)
             ok = False
-    # Close the pty before waiting: on macOS a process can't finish exiting
-    # while its terminal still holds output nobody reads.
-    try:
-        os.killpg(os.getpgid(pid), signal.SIGKILL)
-    except OSError:
-        pass
-    os.close(fd)
-    os.waitpid(pid, 0)
-    if tmp:
-        shutil.rmtree(tmp, ignore_errors=True)
     return ok
 
 
