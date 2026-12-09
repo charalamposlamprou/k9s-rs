@@ -82,7 +82,9 @@ fn main() -> Result<()> {
             let (opts, settings) = connect_opts(&config, args.kubeconfig.clone(), &name, args.readonly);
             let (prepared, dark) = tui::prepare_while_detecting(&rt, KubeCluster::prepare(opts), detect);
             let _runtime = rt.enter();
-            let cluster = prepared.and_then(|p| p.connect()).context("connecting")?;
+            // Cooked mode, before the TUI: a plugin that needs a login
+            // may have the terminal here (and only here and on `L`).
+            let cluster = prepared.and_then(|p| p.connect_or_login()).context("connecting")?;
             (Begin::Connected(Box::new(cluster), settings), dark)
         }
         Startup::Pick { reason } => (Begin::Pick(reason), detect()),
@@ -134,7 +136,8 @@ fn main() -> Result<()> {
     let update = update::Plan::at_startup(state_path.as_deref(), config.update_check, env!("CARGO_PKG_VERSION"), now);
     app.newer_release = update.cached.clone();
     let memory = tui::Memory { path: state_path, state, update: update.due(now) };
-    let res = tui::run(&rt, cluster, connector, app, memory, dark_background, shared);
+    let login = tui::kube_login(args.kubeconfig.clone());
+    let res = tui::run(&rt, cluster, connector, login, app, memory, dark_background, shared);
     // Don't wait on a hung API request on the way out.
     rt.shutdown_timeout(Duration::from_millis(200));
     tracing::info!("exiting");

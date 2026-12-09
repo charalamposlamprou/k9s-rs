@@ -88,6 +88,8 @@ pub enum Action {
     Since(u8),
     /// Logs: `c`, all containers or the next one alone.
     Container,
+    /// `L`: run a failed credential plugin with the terminal, to log in.
+    Login,
     // Explain
     Events,
     Refresh,
@@ -196,6 +198,7 @@ pub fn table(key: KeyEvent) -> Option<Action> {
         KeyCode::Char('P') => Action::SortNamespace,
         KeyCode::Char('C') => Action::SortCpu,
         KeyCode::Char('M') => Action::SortMem,
+        KeyCode::Char('L') => Action::Login,
         KeyCode::Char(c @ '0'..='9') => Action::Namespace(c as u8 - b'0'),
         _ => return None,
     };
@@ -310,8 +313,8 @@ mod tests {
         assert_eq!(table(k(KeyCode::Left)), Some(Action::ColumnsLeft));
         assert_eq!(table(shifted(KeyCode::Right)), Some(Action::ColumnsEnd));
         assert_eq!(table(shifted(KeyCode::Left)), Some(Action::ColumnsStart));
-        // H and L are not column keys, and l is still logs.
-        assert_eq!(table(shift('L')), None);
+        // H and L are not column keys (L logs in), and l is still logs.
+        assert_eq!(table(shift('L')), Some(Action::Login));
         assert_eq!(table(c('l')), Some(Action::Logs));
         assert_eq!(text(k(KeyCode::Right)), None);
     }

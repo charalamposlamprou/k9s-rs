@@ -5486,3 +5486,135 @@ fn a_time_window_reopens_every_container() {
     from(&mut app, *new, NODE, LogEvent::Ended { error: None, how: String::new() });
     assert_eq!(top_logs(&app).ended, None);
 }
+
+// ---- credential plugin login (L) --------------------------------------------
+
+/// The plugin failed: `switching` on a `:ctx` connect, else on a refresh.
+fn login_needed(context: &str, interactive: bool, switching: bool) -> AppEvent {
+    AppEvent::ExecLoginNeeded {
+        context: context.into(),
+        message: "aws: Token has expired and refresh failed".into(),
+        interactive,
+        switching,
+    }
+}
+
+#[test]
+fn a_failed_credential_plugin_flashes_its_message_and_offers_l() {
+    let mut app = app();
+    let context = app.info.context.clone();
+    assert!(app.update(login_needed(&context, true, false)).is_empty(), "nothing runs by itself");
+    let flash = app.flash.as_ref().unwrap();
+    assert!(flash.is_error(), "{flash:?}");
+    assert_eq!(flash.text, "aws: Token has expired and refresh failed (L log in)");
+    assert_eq!(app.exec_login.as_ref().map(|l| l.context.as_str()), Some(context.as_str()));
+}
+
+#[test]
+fn l_suspends_and_logs_in_while_a_login_is_pending() {
+    let mut app = app();
+    let context = app.info.context.clone();
+    app.update(login_needed(&context, true, false));
+    let effects = type_str(&mut app, "L");
+    assert!(matches!(&effects[..], [Effect::ExecLogin { context: c }] if *c == context), "{effects:?}");
+    assert!(effects[0].takes_terminal(), "the TUI is suspended for it");
+}
+
+#[test]
+fn l_without_a_pending_login_does_nothing_but_say_so() {
+    let mut app = app();
+    assert!(type_str(&mut app, "L").is_empty());
+    assert_eq!(app.flash.as_ref().unwrap().text, "no login needed");
+}
+
+#[test]
+fn l_never_runs_a_non_interactive_plugin() {
+    let mut app = app();
+    let context = app.info.context.clone();
+    app.update(login_needed(&context, false, false));
+    assert!(!app.flash.as_ref().unwrap().text.contains("L log in"), "L isn't offered");
+    assert!(type_str(&mut app, "L").is_empty());
+    let flash = app.flash.as_ref().unwrap();
+    assert!(flash.text.contains("non-interactive"), "{flash:?}");
+}
+
+#[test]
+fn a_login_after_a_refresh_failure_keeps_the_views_and_a_failed_one_waits_for_l() {
+    let mut app = app();
+    let context = app.info.context.clone();
+    type_str(&mut app, ":deploy\n");
+    let views = app.views.len();
+    app.update(login_needed(&context, true, false));
+    // Failed: one error, nothing retried until L is pressed again.
+    let effects = app.update(AppEvent::LoggedIn { context: context.clone(), result: Err("aws exited with 1".into()) });
+    assert!(effects.is_empty(), "{effects:?}");
+    assert!(app.flash.as_ref().unwrap().is_error());
+    assert!(app.flash.as_ref().unwrap().text.contains("aws exited with 1"));
+    assert!(app.exec_login.is_some(), "still pending");
+    assert!(app.update(AppEvent::Tick(Instant::now())).iter().all(|e| !matches!(e, Effect::ExecLogin { .. })));
+    let effects = type_str(&mut app, "L");
+    assert!(matches!(&effects[..], [Effect::ExecLogin { .. }]), "{effects:?}");
+    // Logged in: the client lets requests through again; no reconnect, the
+    // views stay and their watches recover by themselves.
+    let effects = app.update(AppEvent::LoggedIn { context: context.clone(), result: Ok(()) });
+    assert!(matches!(&effects[..], [Effect::ClearExecFailure]), "{effects:?}");
+    assert!(app.exec_login.is_none());
+    assert_eq!(app.views.len(), views);
+    assert_eq!(top_table(&app).kind.plural, "deployments");
+}
+
+#[test]
+fn a_ctx_switch_whose_plugin_fails_offers_a_login_to_that_context() {
+    let mut app = App::picker(FakeCluster::new().contexts_list(), false, None, Default::default());
+    app.start();
+    let effects = app.update(key(KeyCode::Enter));
+    let [Effect::SwitchContext(name)] = &effects[..] else { panic!("{effects:?}") };
+    let name = name.clone();
+    app.update(login_needed(&name, true, true));
+    assert!(!app.switch_pending);
+    let flash = app.flash.as_ref().unwrap();
+    assert!(flash.text.starts_with(&format!("switching to {name}: aws: Token has expired")), "{flash:?}");
+    assert_eq!(top_table(&app).title(), "contexts", "the picker stays");
+    let effects = type_str(&mut app, "L");
+    assert!(matches!(&effects[..], [Effect::ExecLogin { context }] if *context == name), "{effects:?}");
+    // No client yet: the login is followed by the connect.
+    let effects = app.update(AppEvent::LoggedIn { context: name.clone(), result: Ok(()) });
+    assert!(matches!(&effects[..], [Effect::SwitchContext(c)] if *c == name), "{effects:?}");
+}
+
+#[test]
+fn a_refresh_failure_during_a_ctx_switch_leaves_the_switch_alone() {
+    let mut app = app();
+    app.contexts = FakeCluster::new().contexts_list();
+    let other = app.contexts.iter().find(|c| c.context != app.info.context).unwrap().context.clone();
+    let effects = type_str(&mut app, &format!(":ctx {other}\n"));
+    assert!(effects.iter().any(|e| matches!(e, Effect::SwitchContext(_))), "{effects:?}");
+    assert!(app.switch_pending);
+    app.reloaded_mid_switch = true;
+    let current = app.info.context.clone();
+    app.update(login_needed(&current, true, false));
+    assert!(app.switch_pending && app.reloaded_mid_switch, "the switch in flight is untouched");
+    let flash = app.flash.as_ref().unwrap();
+    assert_eq!(flash.text, "aws: Token has expired and refresh failed (L log in)");
+}
+
+#[test]
+fn a_cleared_failure_takes_the_l_hint_away_but_not_a_failed_switchs() {
+    let mut app = app();
+    let context = app.info.context.clone();
+    app.update(login_needed(&context, true, false));
+    app.update(AppEvent::ExecLoginCleared);
+    assert!(app.exec_login.is_none());
+    app.update(login_needed("eks", true, true));
+    app.update(AppEvent::ExecLoginCleared);
+    assert!(app.exec_login.is_some(), "a failed :ctx has no client to recover");
+}
+
+#[test]
+fn sigint_quits_as_q_does_even_from_a_prompt() {
+    let mut app = app();
+    type_str(&mut app, ":po");
+    assert!(app.prompt.is_some());
+    assert!(app.update(AppEvent::Interrupt).is_empty());
+    assert!(app.should_quit());
+}

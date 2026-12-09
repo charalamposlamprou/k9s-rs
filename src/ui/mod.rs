@@ -290,6 +290,16 @@ fn header_line(app: &App, width: usize) -> Line<'static> {
             (Connection::NoContext, true) => Span::styled("○ no context", theme::label()),
             (Connection::Connecting | Connection::NoContext, false) => Span::styled("○", theme::label()),
         }]);
+        // The plugin's login ran out: stays while it does, after the flash.
+        if let Some(login) = app.exec_login.as_ref().filter(|l| l.context == app.info.context) {
+            let text = match (s.words, login.interactive) {
+                (true, true) => "login expired · L",
+                (true, false) => "login expired",
+                (false, true) => "⚠ L",
+                (false, false) => "⚠",
+            };
+            items.push(vec![Span::styled(text, theme::warn())]);
+        }
         if app.readonly {
             items.push(vec![Span::styled("READONLY", theme::warn())]);
         }
@@ -813,6 +823,13 @@ fn key_grid(app: &App) -> KeyGrid {
     }
     let [mv, look, change, help] = &mut g.groups;
     help.push(col(ALWAYS, [hint("?", "all keys", ALWAYS), hint("q", "quit", ALWAYS)]));
+    // A credential plugin failed: `L` logs in (in a table, the only views
+    // it works in), until a login or a new connection clears it. It comes
+    // first, so it shows however narrow; `?` and `q` follow if they fit.
+    let tables = matches!(app.top(), Some(View::Table(_)) | None);
+    if tables && app.exec_login.as_ref().is_some_and(|l| l.interactive) {
+        help.insert(0, col(ALWAYS, [hint("L", "log in", ALWAYS)]));
+    }
     let command = hint(":", "command", ALWAYS);
     match app.top() {
         Some(View::Table(t)) => {
@@ -1044,7 +1061,9 @@ fn place(g: &KeyGrid, width: usize, version: &Line) -> Placed {
     loop {
         // (priority, after the ALWAYS columns, group); `None`: the version.
         let next = (0..4)
-            .filter(|&i| i != HELP && !closed[i] && p.shown[i] > 0 && p.shown[i] < g.groups[i].len())
+            .filter(|&i| !closed[i] && p.shown[i] > 0 && p.shown[i] < g.groups[i].len())
+            // Help shows its first column only, but for one that must show (`L`).
+            .filter(|&i| i != HELP || g.groups[i][p.shown[i]].priority == ALWAYS)
             .map(|i| ((g.groups[i][p.shown[i]].priority, 0, i), Some(i)))
             .chain((!version_tried).then_some(((ALWAYS, 1, 0), None)))
             .min_by_key(|(rank, _)| *rank);

@@ -120,6 +120,50 @@ async fn edit_loop(cluster: &dyn Cluster, target: &ObjectRef, path: &Path, origi
     }
 }
 
+/// `L`: runs the context's credential plugin with the terminal, so the
+/// user can log in (its prompts show, and what is typed reaches it). A
+/// failure waits for enter, so its message can be read before the TUI
+/// comes back over it.
+pub async fn exec_login(login: &super::Login, context: &str) -> Result<(), String> {
+    exec_login_with(login, context, &mut io::stdout(), || {
+        let _ = io::stdin().read_line(&mut String::new());
+    })
+    .await
+}
+
+/// [`exec_login`], writing to `out` and waiting with `wait_enter`.
+///
+/// Ctrl-C while the plugin runs is for the plugin: the terminal sends
+/// SIGINT to k9s-rs too, but k9s-rs handles it from the TUI's start
+/// ([`super::forward_interrupts`]), and drops it during a takeover. A
+/// handler, not SIG_IGN, which the plugin would inherit: a handler is
+/// reset to the default on exec. The plugin then fails, and the failure
+/// path below follows.
+async fn exec_login_with(
+    login: &super::Login,
+    context: &str,
+    out: &mut impl Write,
+    wait_enter: impl FnOnce(),
+) -> Result<(), String> {
+    let _ = writeln!(out, "{}", login_banner(context));
+    let _ = out.flush();
+    let res = login(context.to_owned()).await;
+    if let Err(e) = &res {
+        let _ = write!(out, "{}", login_failed(e));
+        let _ = out.flush();
+        wait_enter();
+    }
+    res
+}
+
+fn login_banner(context: &str) -> String {
+    format!("k9s-rs: logging in to {context} with its credential plugin; k9s-rs comes back when it exits.")
+}
+
+fn login_failed(err: &str) -> String {
+    format!("\nk9s-rs: the login failed: {err}\nPress enter to go back to k9s-rs. ")
+}
+
 /// What editing the config file came to.
 #[derive(Debug, PartialEq)]
 pub enum ConfigEdit {
@@ -352,6 +396,45 @@ mod tests {
     use crate::cluster::fake::FakeCluster;
     use crate::model::registry::Registry;
     use serde_json::json;
+
+    /// A `Login` that runs `script` with sh, as the plugin would be run.
+    fn login_running(script: &'static str) -> crate::tui::Login {
+        std::sync::Arc::new(move |_| {
+            Box::pin(async move {
+                tokio::task::spawn_blocking(move || {
+                    let status = Command::new("/bin/sh").arg("-c").arg(script).status().map_err(|e| e.to_string())?;
+                    if status.success() { Ok(()) } else { Err(format!("plugin exited with {status}")) }
+                })
+                .await
+                .map_err(|e| e.to_string())?
+            })
+        })
+    }
+
+    /// Ctrl-C at the terminal reaches k9s-rs and the plugin both: the
+    /// plugin here sends SIGINT to its parent (this test process), which
+    /// would die of it without the handler held, then exits as one killed
+    /// by ctrl-c does. The failure path (wait for enter) follows.
+    #[tokio::test]
+    async fn ctrl_c_during_a_login_reaches_only_the_plugin_and_the_failure_waits_for_enter() {
+        // Installed at the TUI's start.
+        let _sigint = signal(SignalKind::interrupt()).unwrap();
+        let login = login_running("kill -INT $PPID; sleep 0.2; exit 130");
+        let (mut out, mut waited) = (Vec::new(), false);
+        let res = exec_login_with(&login, "eks", &mut out, || waited = true).await;
+        assert!(res.unwrap_err().contains("130"));
+        assert!(waited, "the failure waits for enter");
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.contains("logging in to eks") && out.contains("Press enter"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn a_successful_login_returns_at_once() {
+        let login = login_running("exit 0");
+        let (mut out, mut waited) = (Vec::new(), false);
+        exec_login_with(&login, "eks", &mut out, || waited = true).await.unwrap();
+        assert!(!waited);
+    }
 
     #[test]
     fn comments_in_column_one_are_dropped() {

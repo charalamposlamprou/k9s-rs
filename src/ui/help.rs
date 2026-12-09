@@ -204,6 +204,10 @@ fn view_section(app: &App) -> Section {
         }
         None => "Resources".to_owned(),
     };
+    // Only while it does something, as the key grid.
+    if matches!(app.top(), Some(View::Table(_)) | None) && app.exec_login.as_ref().is_some_and(|l| l.interactive) {
+        keys.push(("L", "log in: the credential plugin failed; run it with the terminal, then reconnect"));
+    }
     Section { title, keys }
 }
 

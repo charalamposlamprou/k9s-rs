@@ -3,6 +3,7 @@
 
 pub mod cache;
 pub mod disconnected;
+pub mod exec;
 pub mod fake;
 pub mod kube;
 
@@ -47,8 +48,13 @@ pub enum ClusterError {
 
 /// An error with its causes, e.g. "ServiceError: client error (Connect):
 /// tcp connect error: Connection refused (os error 61)". kube's own
-/// messages often leave out the part that explains what went wrong.
-pub fn error_chain(err: &dyn std::error::Error) -> String {
+/// messages often leave out the part that explains what went wrong. A
+/// failed credential plugin is its own first error line instead: kube's
+/// message dumps the whole command and its output.
+pub fn error_chain(err: &(dyn std::error::Error + 'static)) -> String {
+    if let Some((message, _)) = exec::describe(err, None) {
+        return message;
+    }
     let mut out = err.to_string();
     let mut source = err.source();
     while let Some(e) = source {
@@ -149,6 +155,15 @@ pub trait Cluster: Send + Sync + 'static {
 
     /// The API server's version, e.g. "v1.35.0".
     async fn server_version(&self) -> Result<String, ClusterError>;
+
+    /// The credential plugin's last failure on a token refresh, if any:
+    /// the TUI offers a login (`L`). Only a real cluster has a plugin.
+    fn exec_failure(&self) -> Option<exec::ExecFailure> {
+        None
+    }
+
+    /// The user logged in (`L`): requests go through to the plugin again.
+    fn clear_exec_failure(&self) {}
 
     /// Every resource kind the server serves, CRDs included.
     async fn discover(&self) -> Result<Vec<ResourceKind>, ClusterError>;

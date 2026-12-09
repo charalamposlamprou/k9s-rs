@@ -91,6 +91,21 @@ fn usage_kind(t: &TableView) -> Option<UsageKind> {
     }
 }
 
+/// A credential plugin that failed, for `L` to run with the terminal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecLogin {
+    pub context: String,
+    /// Its own first error line.
+    pub message: String,
+    /// The kubeconfig lets it be interactive.
+    pub interactive: bool,
+    /// It failed a `:ctx` connect, so there's no client yet: a login is
+    /// followed by the connect. Otherwise it failed the connected
+    /// cluster's token refresh, whose client just lets requests through
+    /// again after a login.
+    pub switch: bool,
+}
+
 /// The answer to one `:ctx` connect: the cluster and its settings, or why
 /// not. `generation` numbers the switch, so an older one finishing late is
 /// dropped.
@@ -98,6 +113,9 @@ pub struct Connected {
     pub generation: u64,
     pub result: Result<(Arc<dyn Cluster>, Settings), String>,
     pub remembered: Remembered,
+    /// The connect failed because the context's credential plugin did: a
+    /// login (`L`) is offered instead of a plain failure.
+    pub exec_failure: Option<crate::cluster::exec::ExecFailure>,
 }
 
 impl std::fmt::Debug for Connected {
@@ -232,6 +250,27 @@ pub enum AppEvent {
         remembered: Remembered,
     },
     ContextFailed(String),
+    /// A context's credential plugin failed, quietly: on a `:ctx` connect,
+    /// or on a token refresh mid-session. `message` is its own first error
+    /// line; `interactive`: the kubeconfig lets it have the terminal, so
+    /// `L` can run it for a login. `switching`: it failed the `:ctx`
+    /// connect (from the runtime's adopt), not a refresh (from a tick).
+    ExecLoginNeeded {
+        context: String,
+        message: String,
+        interactive: bool,
+        switching: bool,
+    },
+    /// The connected cluster's plugin works again (a request got through,
+    /// e.g. after a login outside k9s-rs): `L` isn't needed any more.
+    ExecLoginCleared,
+    /// SIGINT while the TUI is up (not during a takeover): quit, as `q`.
+    Interrupt,
+    /// Back from running a credential plugin with the terminal (`L`).
+    LoggedIn {
+        context: String,
+        result: Result<(), String>,
+    },
     /// A `:ctx` connect came back. For the runtime only: it adopts the
     /// cluster if this is still the newest switch, and tells the app with
     /// `ContextSwitched` or `ContextFailed`.
@@ -452,6 +491,15 @@ pub enum Effect {
     EditConfig {
         path: std::path::PathBuf,
     },
+    /// Runs the context's credential plugin with the terminal (the TUI
+    /// suspended) so the user can log in; comes back as
+    /// [`AppEvent::LoggedIn`].
+    ExecLogin {
+        context: String,
+    },
+    /// After a login: the current cluster's client lets requests reach the
+    /// plugin again (its breaker closes); watches recover by themselves.
+    ClearExecFailure,
     /// Puts text on the clipboard; reports the result as [`AppEvent::Done`].
     Copy(String),
     /// Listens on 127.0.0.1:`local` and forwards each connection to a pod
@@ -482,7 +530,7 @@ pub enum Effect {
 impl Effect {
     /// Runs with the TUI suspended, on the UI thread.
     pub fn takes_terminal(&self) -> bool {
-        matches!(self, Effect::Edit(_) | Effect::Shell(_) | Effect::EditConfig { .. })
+        matches!(self, Effect::Edit(_) | Effect::Shell(_) | Effect::EditConfig { .. } | Effect::ExecLogin { .. })
     }
 }
 
@@ -606,6 +654,9 @@ pub struct App {
     /// The config was reloaded while a switch was on its way, so the
     /// settings it brings may be the old file's.
     reloaded_mid_switch: bool,
+    /// A credential plugin failed and a login may fix it: `L` runs it.
+    /// Cleared by a login or a new connection.
+    pub exec_login: Option<ExecLogin>,
     /// The config as it applies to this context.
     pub settings: Settings,
     pub server_version: ServerVersion,
@@ -695,6 +746,7 @@ impl App {
             newer_release: None,
             switch_pending: false,
             reloaded_mid_switch: false,
+            exec_login: None,
             settings: Settings { readonly, ..Settings::default() },
             server_version: ServerVersion::Loading,
             registry: Registry::builtin(),
@@ -1224,6 +1276,43 @@ impl App {
                 (self.switch_pending, self.reloaded_mid_switch) = (false, false);
                 self.flash_error(format!("switching context: {e}"));
             }
+            AppEvent::ExecLoginNeeded { context, message, interactive, switching } => {
+                let mut text = message.clone();
+                // Only the switch's own answer ends it: a refresh failure
+                // of the cluster in use can arrive while a `:ctx` is out.
+                if switching {
+                    (self.switch_pending, self.reloaded_mid_switch) = (false, false);
+                    text = format!("switching to {context}: {text}");
+                }
+                if interactive {
+                    text.push_str(" (L log in)");
+                }
+                self.flash_error(text);
+                self.exec_login = Some(ExecLogin { context, message, interactive, switch: switching });
+            }
+            AppEvent::Interrupt => {
+                self.quit = true;
+                return Vec::new();
+            }
+            AppEvent::ExecLoginCleared => {
+                if self.exec_login.as_ref().is_some_and(|l| !l.switch && l.context == self.info.context) {
+                    self.exec_login = None;
+                    self.dirty = true;
+                }
+            }
+            AppEvent::LoggedIn { context, result } => match result {
+                Ok(()) => {
+                    let switch = context != self.info.context
+                        || self.exec_login.as_ref().is_some_and(|l| l.context == context && l.switch);
+                    self.exec_login = None;
+                    if switch {
+                        return self.switch_context(&context);
+                    }
+                    self.flash_info(format!("logged in to {context}"));
+                    return vec![Effect::ClearExecFailure];
+                }
+                Err(e) => self.flash_error(format!("logging in to {context}: {e} (L to try again)")),
+            },
             AppEvent::ConfigReloaded { config, warnings } => return self.reload_config(config, warnings),
             AppEvent::KeptEdit(kept) => {
                 self.kept_edit = kept;
@@ -1538,6 +1627,9 @@ impl App {
     }
 
     fn table_action(&mut self, action: Action) -> Vec<Effect> {
+        if action == Action::Login {
+            return self.exec_login();
+        }
         if self.top_table().is_some_and(|t| t.mode == TableMode::Forwards) {
             match action {
                 // Stopping changes nothing in the cluster: no confirmation,
@@ -3242,6 +3334,23 @@ impl App {
             col_offset: 0,
             hidden_cols: (false, false),
         }));
+        Vec::new()
+    }
+
+    /// `L`: runs the failed credential plugin with the terminal, once per
+    /// press, and only when the kubeconfig lets it be interactive.
+    fn exec_login(&mut self) -> Vec<Effect> {
+        match &self.exec_login {
+            None => self.flash_info("no login needed"),
+            Some(l) if !l.interactive => {
+                let text = format!(
+                    "{}'s credential plugin is non-interactive (interactiveMode: Never): log in outside k9s-rs, then :ctx {}",
+                    l.context, l.context
+                );
+                self.flash_warn(text);
+            }
+            Some(l) => return vec![Effect::ExecLogin { context: l.context.clone() }],
+        }
         Vec::new()
     }
 
