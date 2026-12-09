@@ -254,11 +254,19 @@ pub fn run(
         tracing::error!("panic: {info}");
         prev(info);
     }));
+    // From here on SIGINT (a `kill -INT`, or ctrl-c during a takeover, as
+    // the TUI's raw mode sends none) is k9s-rs's to handle, whether or
+    // not `L` was pressed: it quits with the terminal restored, but not
+    // while a plugin or an editor has the terminal.
+    let sigint = {
+        let _runtime = rt.enter();
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?
+    };
     enter_tui()?;
     save_title();
     let _guard = TuiGuard;
     let mut term = Terminal::new(CrosstermBackend::new(io::stdout()))?;
-    rt.block_on(event_loop(&mut term, cluster, connector, login, app, memory, dark_background, config))
+    rt.block_on(event_loop(&mut term, cluster, connector, login, sigint, app, memory, dark_background, config))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -267,6 +275,7 @@ async fn event_loop(
     cluster: Arc<dyn Cluster>,
     connector: Connector,
     login: Login,
+    sigint: tokio::signal::unix::Signal,
     mut app: App,
     mut memory: Memory,
     dark_background: bool,
@@ -280,6 +289,8 @@ async fn event_loop(
     }
     let mut input = Some(InputThread::start(tx.clone()));
     let ticker = spawn_ticker(tx.clone());
+    let taken_over = Arc::new(AtomicBool::new(false));
+    let interrupts = tokio::spawn(forward_interrupts(sigint, tx.clone(), taken_over.clone()));
     let mut exec = Executor {
         cluster,
         connector,
@@ -329,6 +340,7 @@ async fn event_loop(
             if let Some(i) = input.take() {
                 i.stop();
             }
+            taken_over.store(true, Ordering::SeqCst);
             let _ = leave_tui();
             // The saved copy stays on the stack, so a panic meanwhile, or
             // quitting later, still restores the user's own title.
@@ -360,6 +372,7 @@ async fn event_loop(
                 tracing::warn!("setting the terminal title: {e}");
             }
             input = Some(InputThread::start(tx.clone()));
+            taken_over.store(false, Ordering::SeqCst);
             exec.handle(&mut app, event);
             if let Some(path) = edited_config {
                 let kept = crate::config::failed_edit_path(&path);
@@ -377,6 +390,7 @@ async fn event_loop(
         i.stop();
     }
     ticker.abort();
+    interrupts.abort();
     exec.stop_all();
     // Give the terminal back first: the flush can wait on another copy's
     // lock, and the screen shouldn't look frozen meanwhile.
@@ -454,6 +468,24 @@ impl InputThread {
     fn stop(self) {
         self.stop.store(true, Ordering::SeqCst);
         let _ = self.handle.join();
+    }
+}
+
+/// SIGINT, as [`AppEvent::Interrupt`]: but not while something else has
+/// the terminal (`taken_over`), where ctrl-c is the plugin's or editor's.
+async fn forward_interrupts(
+    mut sigint: tokio::signal::unix::Signal,
+    tx: UnboundedSender<AppEvent>,
+    taken_over: Arc<AtomicBool>,
+) {
+    while sigint.recv().await.is_some() {
+        if taken_over.load(Ordering::SeqCst) {
+            tracing::info!("ctrl-c went to the program that has the terminal");
+            continue;
+        }
+        if tx.send(AppEvent::Interrupt).is_err() {
+            return;
+        }
     }
 }
 
@@ -2930,6 +2962,25 @@ mod tests {
         assert_eq!(*cluster.exec_failure.lock().unwrap(), None, "the breaker is closed");
         assert!(app.exec_login.is_none());
         assert!(!exec.exec_reported);
+    }
+
+    /// SIGINT (here sent to this process) quits while the TUI is up, and is
+    /// dropped while something else has the terminal.
+    #[tokio::test]
+    async fn sigint_quits_but_not_during_a_takeover() {
+        let sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let taken_over = Arc::new(AtomicBool::new(true));
+        let task = tokio::spawn(forward_interrupts(sigint, tx, taken_over.clone()));
+        let raise = || unsafe { libc::kill(libc::getpid(), libc::SIGINT) };
+        raise();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(rx.try_recv().is_err(), "dropped during a takeover");
+        taken_over.store(false, Ordering::SeqCst);
+        raise();
+        let event = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await.unwrap();
+        assert!(matches!(event, Some(AppEvent::Interrupt)), "{event:?}");
+        task.abort();
     }
 
     #[tokio::test]

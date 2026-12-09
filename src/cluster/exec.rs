@@ -103,15 +103,26 @@ pub fn run_interactive(exec: &ExecConfig) -> Result<(), String> {
         .spawn()
         .map_err(|e| format!("starting {name}: {e}"))?;
     let mut stdout = child.stdout.take().expect("piped");
-    let pass = std::thread::spawn(move || {
+    // Shut when the plugin has exited and its output had time to show: a
+    // child it left behind (a browser opener) may hold the pipe open for
+    // long after, and the reader is left to it, writing nothing more.
+    let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (done_tx, done) = std::sync::mpsc::channel::<()>();
+    let shut = closed.clone();
+    std::thread::spawn(move || {
         let (mut filter, mut term, mut buf) = (StdoutFilter::default(), std::io::stdout(), [0u8; 4096]);
         while let Ok(n @ 1..) = stdout.read(&mut buf) {
+            if shut.load(std::sync::atomic::Ordering::SeqCst) {
+                return;
+            }
             filter.feed(&buf[..n], &mut term);
         }
         filter.finish(&mut term);
+        let _ = done_tx.send(());
     });
     let status = child.wait().map_err(|e| format!("waiting for {name}: {e}"))?;
-    let _ = pass.join();
+    let _ = done.recv_timeout(OUTPUT_GRACE);
+    closed.store(true, std::sync::atomic::Ordering::SeqCst);
     if !status.success() {
         return Err(format!("{name} exited with {status}"));
     }
@@ -143,14 +154,34 @@ fn command(exec: &ExecConfig, interactive: bool) -> Result<(Command, &str), Stri
     Ok((cmd, name(Some(command))))
 }
 
+/// How long the output of a plugin that has exited is waited for: a child
+/// it left behind can hold its pipes open.
+const OUTPUT_GRACE: Duration = Duration::from_millis(200);
+
+/// The most a quiet run may take: one that waits for a login that can't
+/// come (a browser flow with nobody told) is stopped.
+pub const QUIET_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// What a quiet run of the plugin handed out.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum Credential {
     /// A bearer token, and when it expires (never, if not said).
     Token { token: String, expires: Option<k8s_openapi::jiff::Timestamp> },
     /// A client certificate: kube's own exec support handles those (in
     /// its TLS setup), so k9s-rs leaves them to it.
     Certificate,
+}
+
+/// Never the token itself.
+impl std::fmt::Debug for Credential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Credential::Token { expires, .. } => {
+                f.debug_struct("Token").field("token", &"<redacted>").field("expires", expires).finish()
+            }
+            Credential::Certificate => f.write_str("Certificate"),
+        }
+    }
 }
 
 #[derive(serde::Deserialize)]
@@ -164,59 +195,124 @@ struct ExecCredentialStatus {
     token: Option<String>,
     expiration_timestamp: Option<String>,
     client_certificate_data: Option<String>,
+    client_key_data: Option<String>,
+}
+
+/// A pipe read to its end on a thread; what it had by a deadline can be
+/// taken without waiting for the end.
+struct Drain {
+    buf: Arc<Mutex<Vec<u8>>>,
+    done: std::sync::mpsc::Receiver<()>,
+}
+
+impl Drain {
+    fn start(mut pipe: impl Read + Send + 'static) -> Self {
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let (tx, done) = std::sync::mpsc::channel();
+        let into = buf.clone();
+        std::thread::spawn(move || {
+            let mut chunk = [0u8; 4096];
+            while let Ok(n @ 1..) = pipe.read(&mut chunk) {
+                into.lock().unwrap_or_else(|p| p.into_inner()).extend_from_slice(&chunk[..n]);
+            }
+            let _ = tx.send(());
+        });
+        Self { buf, done }
+    }
+
+    /// What was read, once the pipe ended or `grace` passed.
+    fn take(self, grace: Duration) -> Vec<u8> {
+        let _ = self.done.recv_timeout(grace);
+        std::mem::take(&mut *self.buf.lock().unwrap_or_else(|p| p.into_inner()))
+    }
 }
 
 /// Runs the plugin as kube does with `interactiveMode: Never`: input
 /// closed, output captured. Why not: its first error line, after its name,
 /// and whether it ran (see [`ExecFailure::ran`]).
 pub fn run_quiet(exec: &ExecConfig) -> Result<Credential, (String, bool)> {
+    run_quiet_within(exec, QUIET_TIMEOUT)
+}
+
+/// [`run_quiet`], stopping the plugin after `timeout`.
+fn run_quiet_within(exec: &ExecConfig, timeout: Duration) -> Result<Credential, (String, bool)> {
     let (mut cmd, name) = command(exec, false).map_err(|e| (e, false))?;
-    let out = match cmd.stdin(Stdio::null()).output() {
-        Ok(out) => out,
+    let spawned = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn();
+    let mut child = match spawned {
+        Ok(child) => child,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Err((format!("{name}: command not found"), false));
+            let hint = exec.install_hint.as_deref().map(|h| format!(". {}", h.trim())).unwrap_or_default();
+            return Err((format!("{name}: command not found{hint}"), false));
         }
         Err(e) => return Err((format!("{name}: couldn't start: {e}"), false)),
     };
-    if !out.status.success() {
-        let line =
-            String::from_utf8_lossy(&out.stderr).lines().map(str::trim).find(|l| !l.is_empty()).map(str::to_owned);
-        return Err((format!("{name}: {}", line.unwrap_or_else(|| format!("exited with {}", out.status))), true));
+    let stdout = Drain::start(child.stdout.take().expect("piped"));
+    let stderr = Drain::start(child.stderr.take().expect("piped"));
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err((format!("{name}: no credential within {} s; stopped it", timeout.as_secs()), true));
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            Err(e) => return Err((format!("{name}: {e}"), false)),
+        }
+    };
+    let (stdout, stderr) = (stdout.take(OUTPUT_GRACE), stderr.take(OUTPUT_GRACE));
+    if !status.success() {
+        let line = String::from_utf8_lossy(&stderr).lines().map(str::trim).find(|l| !l.is_empty()).map(str::to_owned);
+        return Err((format!("{name}: {}", line.unwrap_or_else(|| format!("exited with {status}"))), true));
     }
     let no_credential = |why: String| (format!("{name}: printed no credential: {why}"), false);
-    let parsed: ExecCredentialOut = serde_saphyr::from_slice(&out.stdout).map_err(|e| no_credential(e.to_string()))?;
+    let parsed: ExecCredentialOut = serde_saphyr::from_slice(&stdout).map_err(|e| no_credential(e.to_string()))?;
     let status = parsed.status.ok_or_else(|| no_credential("no status".into()))?;
-    match (status.token, status.client_certificate_data) {
-        (Some(token), _) => {
-            let expires = match status.expiration_timestamp {
-                Some(t) => Some(t.parse().map_err(|e| no_credential(format!("expirationTimestamp {t:?}: {e}")))?),
-                None => None,
-            };
-            Ok(Credential::Token { token, expires })
-        }
-        (None, Some(_)) => Ok(Credential::Certificate),
-        (None, None) => Err(no_credential("neither a token nor a certificate".into())),
+    // As kube: a certificate with its key wins; a token is next.
+    if status.client_certificate_data.is_some() && status.client_key_data.is_some() {
+        return Ok(Credential::Certificate);
     }
+    let token = status.token.ok_or_else(|| no_credential("neither a token nor a certificate and key".into()))?;
+    let expires = match status.expiration_timestamp {
+        Some(t) => Some(t.parse().map_err(|e| no_credential(format!("expirationTimestamp {t:?}: {e}")))?),
+        None => None,
+    };
+    Ok(Credential::Token { token, expires })
 }
 
 /// When a token from the plugin is due to be fetched again: a minute
 /// before it expires, as kube does, but for a short-lived one halfway
-/// through its life, so it isn't fetched again for every request.
-fn refresh_at(expires: Option<k8s_openapi::jiff::Timestamp>) -> Option<Instant> {
-    let left = expires?.as_second() - k8s_openapi::jiff::Timestamp::now().as_second();
-    let margin = (left / 2).min(60);
-    Some(Instant::now() + Duration::from_secs((left - margin).max(0) as u64))
+/// through its life, so it isn't fetched again for every request. By the
+/// wall clock, which (unlike `Instant`) moves on while the machine sleeps.
+fn refresh_at(expires: Option<Timestamp>) -> Option<Timestamp> {
+    let expires = expires?;
+    let left = expires.as_second() - Timestamp::now().as_second();
+    let margin = (left / 2).clamp(0, 60);
+    Some(expires.checked_sub(k8s_openapi::jiff::SignedDuration::from_secs(margin)).unwrap_or(expires))
 }
+
+type Timestamp = k8s_openapi::jiff::Timestamp;
 
 /// The plugin's token, cached until it's due.
 struct Cached {
     token: String,
-    refresh_at: Option<Instant>,
+    refresh_at: Option<Timestamp>,
+    /// The server refused it (401): fetch a new one for the next request.
+    refused: bool,
+    /// It was fetched because the last one was refused: if the server
+    /// refuses it too, a new one won't help, so it isn't fetched again
+    /// until it is due.
+    after_refusal: bool,
 }
 
 impl Cached {
+    fn new(token: String, expires: Option<Timestamp>, after_refusal: bool) -> Self {
+        Self { token, refresh_at: refresh_at(expires), refused: false, after_refusal }
+    }
+
     fn due(&self) -> bool {
-        self.refresh_at.is_some_and(|at| Instant::now() >= at)
+        self.refused || self.refresh_at.is_some_and(|at| Timestamp::now() >= at)
     }
 }
 
@@ -230,19 +326,15 @@ impl Cached {
 pub struct ExecAuth {
     exec: Arc<ExecConfig>,
     cached: Arc<Mutex<Cached>>,
-    /// What a failed refresh is reported as, but for its message and `ran`.
-    template: ExecFailure,
+    /// Opened at once by a failed refresh, so the requests queued behind
+    /// it fail fast instead of each running the plugin again.
+    breaker: Breaker,
 }
 
 impl ExecAuth {
-    pub fn new(
-        exec: ExecConfig,
-        token: String,
-        expires: Option<k8s_openapi::jiff::Timestamp>,
-        template: ExecFailure,
-    ) -> Self {
-        let cached = Cached { token, refresh_at: refresh_at(expires) };
-        Self { exec: Arc::new(exec), cached: Arc::new(Mutex::new(cached)), template }
+    pub fn new(exec: ExecConfig, token: String, expires: Option<Timestamp>, breaker: Breaker) -> Self {
+        let cached = Cached::new(token, expires, false);
+        Self { exec: Arc::new(exec), cached: Arc::new(Mutex::new(cached)), breaker }
     }
 
     fn cached(&self) -> std::sync::MutexGuard<'_, Cached> {
@@ -270,13 +362,13 @@ pub struct ExecAuthService<S> {
 
 impl<S> ExecAuthService<S> {
     fn fail(&self, (message, ran): (String, bool)) -> ExecFailure {
-        ExecFailure { message, ran, ..self.auth.template.clone() }
+        ExecFailure { message, ran, ..self.auth.breaker.template().clone() }
     }
 }
 
-impl<S, B> Service<http::Request<B>> for ExecAuthService<S>
+impl<S, B, RB: Send + 'static> Service<http::Request<B>> for ExecAuthService<S>
 where
-    S: Service<http::Request<B>>,
+    S: Service<http::Request<B>, Response = http::Response<RB>>,
     S::Error: Into<BoxError>,
     S::Future: Send + 'static,
     S::Response: Send + 'static,
@@ -298,7 +390,9 @@ where
             self.refreshing = None;
             match res {
                 Ok(Ok(Credential::Token { token, expires })) => {
-                    *self.auth.cached() = Cached { token, refresh_at: refresh_at(expires) };
+                    let mut cached = self.auth.cached();
+                    let after_refusal = cached.refused;
+                    *cached = Cached::new(token, expires, after_refusal);
                 }
                 Ok(Ok(Credential::Certificate)) => {
                     self.failed = Some(self.fail((
@@ -309,7 +403,8 @@ where
                 Ok(Err(why)) => self.failed = Some(self.fail(why)),
                 Err(e) => self.failed = Some(self.fail((format!("credential plugin: {e}"), false))),
             }
-            if self.failed.is_some() {
+            if let Some(failed) = &self.failed {
+                self.auth.breaker.open(failed.clone());
                 return Poll::Ready(Ok(()));
             }
         }
@@ -332,13 +427,27 @@ where
             }
         }
         let fut = self.inner.call(req);
-        Box::pin(async move { fut.await.map_err(Into::into) })
+        let cached = self.auth.cached.clone();
+        Box::pin(async move {
+            let res = fut.await.map_err(Into::into);
+            // Refused (as client-go does): this token, once, is fetched anew.
+            if let Ok(resp) = &res
+                && resp.status() == http::StatusCode::UNAUTHORIZED
+            {
+                let mut cached = cached.lock().unwrap_or_else(|p| p.into_inner());
+                if cached.token == token && !cached.after_refusal {
+                    cached.refused = true;
+                }
+            }
+            res
+        })
     }
 }
 
 /// A plugin's stdout on its way to the terminal: everything from the first
-/// line that starts a credential (`{`, or YAML's `apiVersion:` / `kind:`)
-/// on is dropped, so a token never lands in the scrollback.
+/// `{` (JSON), or the first line that starts YAML (`apiVersion:`, `kind:`,
+/// `status:`, `---`), on is dropped, so a token never lands in the
+/// scrollback.
 #[derive(Default)]
 struct StdoutFilter {
     /// The start of the current line, held until it shows whether it is a
@@ -348,7 +457,7 @@ struct StdoutFilter {
     started: bool,
 }
 
-const CREDENTIAL_STARTS: [&[u8]; 3] = [b"{", b"apiVersion:", b"kind:"];
+const CREDENTIAL_STARTS: [&[u8]; 5] = [b"{", b"apiVersion:", b"kind:", b"status:", b"---"];
 
 impl StdoutFilter {
     fn feed(&mut self, chunk: &[u8], out: &mut impl Write) {
@@ -356,8 +465,15 @@ impl StdoutFilter {
             (self.started, self.held) = (true, Some(Vec::new()));
         }
         for &b in chunk {
+            // JSON may start anywhere on a line.
+            if b == b'{' {
+                if let Some(held) = self.held.take().filter(|h| h.iter().any(|c| !c.is_ascii_whitespace())) {
+                    let _ = out.write_all(&held);
+                }
+                self.dropping = true;
+            }
             if self.dropping {
-                return;
+                break;
             }
             match &mut self.held {
                 Some(held) => {
@@ -438,11 +554,14 @@ struct BreakerState {
     opened: Instant,
     /// The request let through after the cooldown hasn't come back yet.
     probing: bool,
+    /// Counts openings: only a request admitted since the last one (the
+    /// probe) can close it, not one sent before it opened.
+    generation: u64,
 }
 
 impl Breaker {
     pub fn new(template: ExecFailure, command: Option<String>) -> Self {
-        let state = BreakerState { failure: None, opened: Instant::now(), probing: false };
+        let state = BreakerState { failure: None, opened: Instant::now(), probing: false, generation: 0 };
         Self { state: Arc::new(Mutex::new(state)), template, command, cooldown: COOLDOWN }
     }
 
@@ -472,45 +591,61 @@ impl Breaker {
 
     /// Whether a request may go on (`Some(true)`: as the probe), or the
     /// failure it fails with.
-    fn admit(&self) -> Result<ProbeGuard, ExecFailure> {
+    fn admit(&self) -> Result<Admitted, ExecFailure> {
         let mut state = self.state();
+        let generation = state.generation;
         match &state.failure {
-            None => Ok(ProbeGuard(None)),
+            None => Ok(Admitted { guard: ProbeGuard(None), generation }),
             Some(_) if !state.probing && state.opened.elapsed() >= self.cooldown => {
                 state.probing = true;
-                Ok(ProbeGuard(Some(self.clone())))
+                Ok(Admitted { guard: ProbeGuard(Some(self.clone())), generation })
             }
             Some(f) => Err(f.clone()),
         }
     }
 
+    /// The plugin failed: requests fail with `failure` from now on.
+    pub fn open(&self, failure: ExecFailure) {
+        Self::open_in(&mut self.state(), failure);
+    }
+
+    /// Logged once per opening.
+    fn open_in(state: &mut BreakerState, failure: ExecFailure) {
+        if state.failure.is_none() {
+            tracing::warn!(context = %failure.context, "credential plugin: {}; requests fail until a login", failure.message);
+            state.generation += 1;
+        } else {
+            tracing::debug!(context = %failure.context, "credential plugin still failing: {}", failure.message);
+        }
+        state.failure = Some(failure);
+        state.opened = Instant::now();
+    }
+
     /// A request came back: a plugin failure opens the breaker (logged
     /// once per opening) and is put into words; a response closes it, and
     /// so does any other error of the probe (it got past the plugin).
-    fn observe<T>(&self, res: Result<T, BoxError>, probe: bool) -> Result<T, BoxError> {
+    fn observe<T>(&self, res: Result<T, BoxError>, probe: bool, generation: u64) -> Result<T, BoxError> {
         let mut state = self.state();
         if probe {
             state.probing = false;
         }
+        // Sent since the last opening: it went through the plugin as it is now.
+        let current = generation == state.generation;
         match res {
             Ok(t) => {
-                state.failure = None;
+                if current {
+                    state.failure = None;
+                }
                 Ok(t)
             }
             Err(e) => match describe(&*e, self.command.as_deref()) {
                 Some((message, ran)) => {
                     let failure = ExecFailure { message, ran, ..self.template.clone() };
-                    if state.failure.is_none() {
-                        tracing::warn!(context = %failure.context, "credential plugin: {}; requests fail until a login", failure.message);
-                    } else {
-                        tracing::debug!(context = %failure.context, "credential plugin still failing: {}", failure.message);
-                    }
-                    state.failure = Some(failure.clone());
-                    state.opened = Instant::now();
+                    Self::open_in(&mut state, failure.clone());
                     Err(Box::new(failure))
                 }
                 None => {
-                    if probe {
+                    if probe && current {
                         state.failure = None;
                     }
                     Err(e)
@@ -518,6 +653,12 @@ impl Breaker {
             },
         }
     }
+}
+
+/// What `admit` lets through: its generation, and the probe's guard.
+struct Admitted {
+    guard: ProbeGuard,
+    generation: u64,
 }
 
 /// Clears a dropped probe, so the next request probes instead.
@@ -553,7 +694,7 @@ pub struct BreakerService<S> {
     inner: S,
     breaker: Breaker,
     /// `poll_ready`'s decision for the next `call`.
-    admitted: Option<Result<ProbeGuard, ExecFailure>>,
+    admitted: Option<Result<Admitted, ExecFailure>>,
 }
 
 impl<S, R> Service<R> for BreakerService<S>
@@ -576,8 +717,8 @@ where
     }
 
     fn call(&mut self, req: R) -> Self::Future {
-        let mut guard = match self.admitted.take().unwrap_or_else(|| self.breaker.admit()) {
-            Ok(guard) => guard,
+        let Admitted { mut guard, generation } = match self.admitted.take().unwrap_or_else(|| self.breaker.admit()) {
+            Ok(admitted) => admitted,
             Err(failure) => return Box::pin(futures::future::ready(Err(Box::new(failure) as BoxError))),
         };
         let probe = guard.0.is_some();
@@ -587,7 +728,7 @@ where
         Box::pin(async move {
             let res = fut.await.map_err(Into::into);
             guard.disarm();
-            breaker.observe(res, probe)
+            breaker.observe(res, probe, generation)
         })
     }
 }
@@ -862,13 +1003,201 @@ pub(crate) mod tests {
     fn a_token_is_due_a_minute_early_or_halfway_through_a_short_life() {
         let now = k8s_openapi::jiff::Timestamp::now();
         let at = |secs: i64| {
-            let t = k8s_openapi::jiff::Timestamp::from_second(now.as_second() + secs).unwrap();
-            refresh_at(Some(t)).unwrap().saturating_duration_since(Instant::now()).as_secs_f64()
+            let t = Timestamp::from_second(now.as_second() + secs).unwrap();
+            refresh_at(Some(t)).unwrap().as_second() - now.as_second()
         };
-        assert!((838.0..=841.0).contains(&at(900)), "15 min: due after 14");
-        assert!((18.0..=21.0).contains(&at(40)), "40 s: due after 20");
-        assert!(at(-5) < 0.5, "already expired: due now");
+        assert!((839..=841).contains(&at(900)), "15 min: due after 14");
+        assert!((19..=21).contains(&at(40)), "40 s: due after 20");
+        assert!(at(-5) <= -5, "already expired: due now");
         assert_eq!(refresh_at(None), None, "no expiry: never");
+    }
+
+    /// By the wall clock: a machine that slept past the expiry finds the
+    /// token due at once (an `Instant` would not have moved on).
+    #[test]
+    fn a_token_past_its_wall_clock_expiry_is_due() {
+        let at = |secs: i64| Timestamp::from_second(Timestamp::now().as_second() + secs).unwrap();
+        assert!(!Cached::new("t".into(), Some(at(900)), false).due());
+        // Fetched an hour ago, valid 15 min: the refresh time is long past.
+        let slept =
+            Cached { token: "t".into(), refresh_at: Some(at(-3600 + 840)), refused: false, after_refusal: false };
+        assert!(slept.due());
+        assert!(Cached::new("t".into(), Some(at(-10)), false).due());
+        assert!(!Cached::new("t".into(), None, false).due());
+    }
+
+    fn token_plugin(d: &Path, name: &str) -> PathBuf {
+        script(
+            d,
+            name,
+            &format!(
+                "echo run >> '{}/runs'; echo '{{\"status\":{{\"token\":\"t'$(wc -l < '{}/runs' | tr -d ' ')'\",\"expirationTimestamp\":\"2099-01-01T00:00:00Z\"}}}}'",
+                d.display(),
+                d.display()
+            ),
+        )
+    }
+
+    fn runs_in(d: &Path) -> usize {
+        std::fs::read_to_string(d.join("runs")).unwrap_or_default().lines().count()
+    }
+
+    /// The service below the auth: answers with `status`, and records the
+    /// Authorization header each request had.
+    fn answering(
+        status: u16,
+        seen: Arc<Mutex<Vec<String>>>,
+    ) -> tower::util::BoxService<http::Request<()>, http::Response<()>, BoxError> {
+        tower::util::BoxService::new(tower::service_fn(move |req: http::Request<()>| {
+            let auth = req.headers().get(http::header::AUTHORIZATION).map(|v| v.to_str().unwrap().to_owned());
+            seen.lock().unwrap().push(auth.unwrap_or_default());
+            async move { Ok::<_, BoxError>(http::Response::builder().status(status).body(()).unwrap()) }
+        }))
+    }
+
+    async fn send_req<S: Service<http::Request<()>, Error = BoxError>>(svc: &mut S) -> Result<S::Response, BoxError> {
+        std::future::poll_fn(|cx| svc.poll_ready(cx)).await?;
+        svc.call(http::Request::new(())).await
+    }
+
+    #[tokio::test]
+    async fn a_refused_token_is_fetched_anew_once_as_client_go_does() {
+        let d = dir("refused");
+        let plugin = token_plugin(&d, "aws");
+        let exec = exec_config(&plugin, None);
+        let Credential::Token { token, expires } = run_quiet(&exec).unwrap() else { panic!() };
+        let breaker = Breaker::new(template(), None);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let mut svc = ExecAuth::new(exec, token, expires, breaker).layer(answering(401, seen.clone()));
+        for _ in 0..4 {
+            send_req(&mut svc).await.unwrap();
+        }
+        // The first refusal fetches t2; t2 refused too: no loop.
+        assert_eq!(runs_in(&d), 2);
+        assert_eq!(*seen.lock().unwrap(), ["Bearer t1", "Bearer t2", "Bearer t2", "Bearer t2"]);
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_failed_refresh_opens_the_breaker_at_once_so_a_burst_runs_the_plugin_once() {
+        let d = dir("refresh-burst");
+        let plugin =
+            script(&d, "aws", &format!("echo run >> '{}/runs'; echo 'Token has expired' >&2; exit 1", d.display()));
+        let exec = exec_config(&plugin, None);
+        // A token already due: the first request refreshes, and fails.
+        let past = Timestamp::from_second(Timestamp::now().as_second() - 10).unwrap();
+        let breaker = Breaker::new(template(), Some("aws".into()));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let auth = ExecAuth::new(exec, "old".into(), Some(past), breaker.clone());
+        // As in the client: the breaker outside, behind one queue.
+        let svc = tower::buffer::Buffer::new(breaker.layer(auth.layer(answering(200, seen.clone()))), 64);
+        let results = futures::future::join_all((0..20).map(|_| {
+            let mut svc = svc.clone();
+            async move { send_req(&mut svc).await }
+        }))
+        .await;
+        assert!(results.iter().all(Result::is_err));
+        assert_eq!(runs_in(&d), 1, "the queued requests failed fast");
+        assert!(seen.lock().unwrap().is_empty());
+        assert_eq!(breaker.failure().map(|f| f.message), Some("aws: Token has expired".into()));
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[tokio::test]
+    async fn only_a_request_sent_since_the_breaker_opened_can_close_it() {
+        let breaker = Breaker::new(template(), None).with_cooldown(Duration::from_millis(10));
+        // An older request is slow; one sent after it fails on the plugin.
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let rx = Arc::new(tokio::sync::Mutex::new(Some(rx)));
+        let calls = Arc::new(Mutex::new(0));
+        let counted = calls.clone();
+        let inner = tower::service_fn(move |()| {
+            let n = {
+                let mut c = counted.lock().unwrap();
+                *c += 1;
+                *c
+            };
+            let rx = rx.clone();
+            async move {
+                match n {
+                    1 => {
+                        let rx = rx.lock().await.take().unwrap();
+                        let _ = rx.await;
+                        Ok(1u32)
+                    }
+                    2 => Err(auth_failure()),
+                    _ => Ok(3),
+                }
+            }
+        });
+        let mut svc = breaker.layer(inner);
+        std::future::poll_fn(|cx| svc.poll_ready(cx)).await.unwrap();
+        let old = svc.call(());
+        assert!(send(&mut svc).await.is_err());
+        assert!(breaker.failure().is_some());
+        // The old one answers now: it went through before the plugin failed.
+        tx.send(()).unwrap();
+        assert_eq!(old.await.unwrap(), 1);
+        assert!(breaker.failure().is_some(), "a request from before the opening closed it");
+        // The probe, sent since, does.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(send(&mut svc).await, Ok(3));
+        assert_eq!(breaker.failure(), None);
+    }
+
+    #[test]
+    fn a_certificate_with_its_key_wins_as_in_kube() {
+        let d = dir("precedence");
+        let run = |body: &str, name: &str| run_quiet(&exec_config(&script(&d, name, body), None));
+        let both = r#"echo '{"status":{"token":"t","clientCertificateData":"c","clientKeyData":"k"}}'"#;
+        assert_eq!(run(both, "both"), Ok(Credential::Certificate));
+        let no_key = r#"echo '{"status":{"token":"t","clientCertificateData":"c"}}'"#;
+        assert_eq!(run(no_key, "nokey"), Ok(Credential::Token { token: "t".into(), expires: None }));
+        let cert_only = r#"echo '{"status":{"clientCertificateData":"c"}}'"#;
+        assert!(run(cert_only, "certonly").unwrap_err().0.contains("printed no credential"));
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn a_missing_plugin_says_how_to_install_it() {
+        let mut exec = exec_config(Path::new("/nonexistent/k9srs/aws"), None);
+        exec.install_hint = Some("Install the AWS CLI: https://aws.amazon.com/cli/\n".into());
+        let (message, ran) = run_quiet(&exec).unwrap_err();
+        assert_eq!(message, "aws: command not found. Install the AWS CLI: https://aws.amazon.com/cli/");
+        assert!(!ran);
+    }
+
+    #[test]
+    fn a_quiet_run_that_hangs_is_stopped() {
+        let d = dir("hang");
+        let plugin = script(&d, "kubelogin", "sleep 30");
+        let start = Instant::now();
+        let (message, ran) = run_quiet_within(&exec_config(&plugin, None), Duration::from_millis(300)).unwrap_err();
+        assert!(start.elapsed() < Duration::from_secs(3), "{:?}", start.elapsed());
+        assert!(message.starts_with("kubelogin: no credential within"), "{message}");
+        assert!(ran, "a login may help");
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    /// A child the plugin leaves behind (a browser opener) holds its
+    /// stdout open: neither run waits for it.
+    #[test]
+    fn a_child_left_holding_stdout_doesnt_hang_a_run() {
+        let d = dir("leftover");
+        let body = r#"sleep 30 & echo '{"status":{"token":"t"}}'"#;
+        let plugin = script(&d, "kubelogin", body);
+        let start = Instant::now();
+        assert_eq!(run_quiet(&exec_config(&plugin, None)), Ok(Credential::Token { token: "t".into(), expires: None }));
+        run_interactive(&exec_config(&plugin, None)).unwrap();
+        assert!(start.elapsed() < Duration::from_secs(3), "{:?}", start.elapsed());
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn a_credentials_debug_never_shows_the_token() {
+        let c = Credential::Token { token: "s3cret".into(), expires: None };
+        let debug = format!("{c:?}");
+        assert!(!debug.contains("s3cret") && debug.contains("redacted"), "{debug}");
     }
 
     fn filtered(chunks: &[&str]) -> String {
@@ -900,6 +1229,10 @@ pub(crate) mod tests {
             ""
         );
         assert_eq!(filtered(&["ok\n", "kind: ExecCredential\n"]), "ok\n");
+        assert_eq!(filtered(&["ok\n", "status:\n  token: secret\n"]), "ok\n");
+        assert_eq!(filtered(&["ok\n---\n", "kind: ExecCredential\n"]), "ok\n");
+        // JSON anywhere on a line.
+        assert_eq!(filtered(&["done: {\"status\":{\"token\":\"secret\"}}\n"]), "done: ");
         assert_eq!(filtered(&[]), "");
     }
 

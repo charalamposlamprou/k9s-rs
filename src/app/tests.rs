@@ -5609,3 +5609,12 @@ fn a_cleared_failure_takes_the_l_hint_away_but_not_a_failed_switchs() {
     app.update(AppEvent::ExecLoginCleared);
     assert!(app.exec_login.is_some(), "a failed :ctx has no client to recover");
 }
+
+#[test]
+fn sigint_quits_as_q_does_even_from_a_prompt() {
+    let mut app = app();
+    type_str(&mut app, ":po");
+    assert!(app.prompt.is_some());
+    assert!(app.update(AppEvent::Interrupt).is_empty());
+    assert!(app.should_quit());
+}

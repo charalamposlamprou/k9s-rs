@@ -134,22 +134,20 @@ pub async fn exec_login(login: &super::Login, context: &str) -> Result<(), Strin
 /// [`exec_login`], writing to `out` and waiting with `wait_enter`.
 ///
 /// Ctrl-C while the plugin runs is for the plugin: the terminal sends
-/// SIGINT to k9s-rs too, which would otherwise die with the TUI's state
-/// unrestored. A handler is installed for the run (not SIG_IGN, which the
-/// plugin would inherit; a handler is reset to the default on exec), and
-/// the signal it catches is dropped. The plugin then fails, and the
-/// failure path below follows.
+/// SIGINT to k9s-rs too, but k9s-rs handles it from the TUI's start
+/// ([`super::forward_interrupts`]), and drops it during a takeover. A
+/// handler, not SIG_IGN, which the plugin would inherit: a handler is
+/// reset to the default on exec. The plugin then fails, and the failure
+/// path below follows.
 async fn exec_login_with(
     login: &super::Login,
     context: &str,
     out: &mut impl Write,
     wait_enter: impl FnOnce(),
 ) -> Result<(), String> {
-    let sigint = signal(SignalKind::interrupt()).map_err(|e| format!("holding ctrl-c for the plugin: {e}"))?;
     let _ = writeln!(out, "{}", login_banner(context));
     let _ = out.flush();
     let res = login(context.to_owned()).await;
-    drop(sigint);
     if let Err(e) = &res {
         let _ = write!(out, "{}", login_failed(e));
         let _ = out.flush();
@@ -419,6 +417,8 @@ mod tests {
     /// by ctrl-c does. The failure path (wait for enter) follows.
     #[tokio::test]
     async fn ctrl_c_during_a_login_reaches_only_the_plugin_and_the_failure_waits_for_enter() {
+        // Installed at the TUI's start.
+        let _sigint = signal(SignalKind::interrupt()).unwrap();
         let login = login_running("kill -INT $PPID; sleep 0.2; exit 130");
         let (mut out, mut waited) = (Vec::new(), false);
         let res = exec_login_with(&login, "eks", &mut out, || waited = true).await;

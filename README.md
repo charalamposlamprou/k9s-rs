@@ -83,9 +83,12 @@ kubelogin, gke-gcloud-auth-plugin) never gets the terminal while the TUI runs:
 k9s-rs runs it as if the kubeconfig said `interactiveMode: Never` (in memory;
 the file isn't changed), with its input closed and its output captured, on
 connect and when its token is due: once per connect, then a minute before
-the token expires (halfway through, for one that lives under two minutes),
-however many requests are made meanwhile. (A plugin that hands out a client
-certificate instead is left to kube's own exec support, quiet too.)
+the token expires by the clock (halfway through, for one that lives under two
+minutes; after a laptop's sleep, at once), or once when the server refuses it,
+however many requests are made meanwhile. A quiet run that takes over a minute
+is stopped.
+Plugins that hand out a client certificate (with its key) are left to kube's
+own exec support, quiet too.
 
 - At startup, before the TUI, a plugin that fails (an expired SSO session, say)
   runs once more with the terminal so you can log in, then k9s-rs connects

@@ -168,7 +168,7 @@ impl Prepared {
         match exec::run_quiet(&exec).map_err(failed)? {
             exec::Credential::Token { token, expires } => {
                 config.auth_info.exec = None;
-                let auth = exec::ExecAuth::new(exec, token, expires, breaker.template().clone());
+                let auth = exec::ExecAuth::new(exec, token, expires, breaker.clone());
                 Ok(ClientBuilder::try_from(config)?.with_layer(&auth).with_layer(breaker).build())
             }
             exec::Credential::Certificate => {

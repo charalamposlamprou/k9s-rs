@@ -264,6 +264,8 @@ pub enum AppEvent {
     /// The connected cluster's plugin works again (a request got through,
     /// e.g. after a login outside k9s-rs): `L` isn't needed any more.
     ExecLoginCleared,
+    /// SIGINT while the TUI is up (not during a takeover): quit, as `q`.
+    Interrupt,
     /// Back from running a credential plugin with the terminal (`L`).
     LoggedIn {
         context: String,
@@ -1287,6 +1289,10 @@ impl App {
                 }
                 self.flash_error(text);
                 self.exec_login = Some(ExecLogin { context, message, interactive, switch: switching });
+            }
+            AppEvent::Interrupt => {
+                self.quit = true;
+                return Vec::new();
             }
             AppEvent::ExecLoginCleared => {
                 if self.exec_login.as_ref().is_some_and(|l| !l.switch && l.context == self.info.context) {
