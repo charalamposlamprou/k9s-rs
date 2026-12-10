@@ -133,3 +133,8 @@ The data is all on the Application object:
    - Only the latest `operationState` counts.
    - With no operationState, LAST SYNC is `-`.
    - A Failed latest operation makes the row Error until a later operation succeeds.
+
+## Accepted deviations (recorded at M20 verification)
+
+1. **App-of-apps children.** Explain on an app-of-apps lists its child Applications (one list per namespace, 2 s), because Argo CD 2.x does not record a child's health in the parent. A healthy app without children still fetches nothing extra.
+2. **Deep-explain budget.** Each deep explain gets 5 s (its inner fetches keep 2 s each), and the total stays within the 20 s.

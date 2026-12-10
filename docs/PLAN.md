@@ -32,7 +32,7 @@ clean-room rewrite: no k9s code, config formats or visuals are copied.
 | 17 | Xray: a workload's object tree | not started | |
 | 18 | Pulses: a cluster summary dashboard | not started | |
 | 19 | Helm inspector | not started | |
-| 20 | Flux and Argo CD actions | not started | |
+| 20 | Argo CD and Argo Rollouts: tables, managed resources, explain, refresh/sync/terminate | done | |
 | 21 | Plugins, hotkeys, session timeline | not started | |
 | 22 | Parity fixes: missing times, recent restarts, kind-aware keys, events order, current namespace, logs notice, workload STATUS | done | |
 | 23 | Richer views: grouped explain, command list, describe colours, JSON logs | done | |
@@ -675,12 +675,21 @@ snapshots and a kind run pasted into its PR.
   refused, guardrails (actions `rollback`, `delete`). They shell out to `helm` if present;
   without it they say so and the inspector stays read-only.
 
-### M20: Flux and Argo CD
-- Recognised when their CRDs are served. Flux: Kustomizations, HelmReleases, sources;
-  Argo CD: Applications. Columns for ready/synced/health and the last message.
-- Actions: reconcile now (Flux annotation; Argo refresh), suspend/resume (Flux) and sync
-  (Argo, by patching the operation). All confirmed, read-only refused, guardrails (new
-  actions `reconcile`, `suspend`, `sync`).
+### M20: Argo CD and Argo Rollouts
+- Done. Recognised per kind, when `applications.argoproj.io` / `rollouts.argoproj.io` is served;
+  read from the Kubernetes objects only (no Argo CD API, no git). Flux is not part of M20.
+- Applications table (sync, health, revision, auto-sync, last sync, message); `enter` lists the
+  managed resources; Rollouts table with pods and logs.
+- Explain on Applications (failed sync and the rejected resource, comparison error, out-of-sync
+  resources, a degraded resource down to the pod, an app-of-apps' children) and on Rollouts
+  (paused step, aborted update with the failed analysis metric and its job's output).
+- Actions: `r` refresh, `R` hard refresh, `s` sync, `t` terminate. Confirmed, checked again at
+  the patch, read-only refused, guardrails (actions `refresh`, `sync`, `terminate`). Backed by
+  `Cluster::patch_merge`. `scale`, `restart`, `rollback` on a Rollout are refused for now.
+- Dev cluster: `scripts/dev-cluster.sh argo` (Argo CD v2.13.2, Argo Rollouts v1.7.2, healthy
+  and broken Applications and Rollouts). Spec: `docs/superpowers/specs/2026-12-10-argocd-design.md`.
+- Follow-up: Flux (Kustomizations, HelmReleases, sources; reconcile, suspend, resume), and
+  Rollout actions (promote, abort, retry).
 
 ### M21: Plugins, hotkeys, session timeline
 - **Plugins** in our own config schema (`[[plugin]]`: key, scopes (kinds), command, args with

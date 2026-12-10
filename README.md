@@ -22,6 +22,8 @@ Inspired by [k9s](https://github.com/derailed/k9s). This is an independent rewri
 - Background port-forwards (`shift-f`, `:pf`)
 - A config file: defaults, aliases, per-context read-only, guardrails, skins
 - CPU and MEM columns for pods and nodes when metrics-server is installed
+- Argo CD Applications and Argo Rollouts: sync and health at a glance, the resources an
+  app manages, an explain that says why it is broken, and refresh, sync and terminate
 - Snappy with thousands of pods: in a head-to-head with k9s and sofka it starts fastest,
   uses the least memory and filters fastest, and ties sofka on idle CPU
   ([benchmarks](docs/benchmarks/2026-12-08-k9s-rs-vs-k9s-vs-sofka.md))
@@ -268,6 +270,34 @@ and nodes get CPU, MEM, %CPU and %MEM (of allocatable). They refresh every 15 s 
 table on screen. `-` means no sample yet, for example a pod that just started. Without
 metrics the columns aren't shown at all, and a metrics-server installed later is picked up
 within a minute, with no restart. `C` and `M` (shift) sort by them.
+
+### Argo CD and Argo Rollouts
+
+When the cluster serves `applications.argoproj.io`, `:applications` (or `:app`) lists Argo CD
+Applications in whatever namespaces they live in (`-A` works; nothing is pinned to `argocd`).
+Everything is read from the Kubernetes objects: k9s-rs never calls Argo CD's API server or git.
+
+- **Table:** sync and health (colour-coded), revision, auto-sync (`on`, `on+prune+heal`,
+  `off`), the last sync's result and age, and its message. A latest sync that Failed makes
+  the row an error until a later one succeeds.
+- **`enter`** shows the resources the app manages (kind, namespace, name, sync, health,
+  message). From there `enter`, `d`, `y`, `X` and `l` work on the resource; on one that
+  doesn't exist yet they say so. `esc` goes back.
+- **`X` explain** says what is wrong, worst first: a failed sync with the resource Argo CD
+  rejected, a comparison error (bad repo or path), out-of-sync resources (and that auto-sync
+  is off), a degraded resource down to the pod's reason and last output, and, on an
+  app-of-apps, the child Applications that are unhealthy. Healthy apps cost no extra reads.
+  `k9s-rs explain applications/<name> -n <ns>` prints the same report.
+- **Keys:** `r` refresh, `R` hard refresh, `s` sync and `t` terminate the running sync (see
+  the key table). Each asks first, acts on the selected app only, and is refused by
+  `--readonly`, a read-only context or a guardrail (actions `refresh`, `sync`, `terminate`).
+  The explain view is read-only too in read-only mode: `r` there only refreshes the report.
+
+When `rollouts.argoproj.io` is served, `:rollouts` lists Argo Rollouts, and `enter` shows
+their pods and `l` their logs as for a Deployment. `X` explains a paused Rollout (the step
+and what it waits for), an aborted one with the failed analysis metric and its job's last
+output. `scale`, `restart` and `rollback` are refused on a Rollout for now
+(`Rollout actions come later`).
 
 ### Config file
 
