@@ -6,6 +6,7 @@
 #   scripts/dev-cluster.sh load N  N Pending pods across 50 namespaces (load-00…)
 #   scripts/dev-cluster.sh unload  remove them
 #   scripts/dev-cluster.sh faults  one broken thing per failure mode, in namespace faults
+#   scripts/dev-cluster.sh argo    Argo CD + Argo Rollouts, with healthy and broken apps (idempotent)
 #   scripts/dev-cluster.sh down    delete the cluster
 #   scripts/dev-cluster.sh env     print `export KUBECONFIG=…`
 #
@@ -462,13 +463,201 @@ YAML
   echo "dev-cluster: faults created in namespace faults (give them a minute to fail)"
 }
 
+ARGOCD_VERSION=v2.13.2
+ARGO_ROLLOUTS_VERSION=v1.7.2
+EXAMPLES=https://github.com/argoproj/argocd-example-apps.git
+
+# Argo CD and Argo Rollouts from their pinned release manifests, then one
+# Application per sync/health state and two Rollouts. The Applications pull
+# from the public argocd-example-apps repo, so this needs the internet.
+#
+#   ok-guestbook      Synced, Healthy
+#   degraded          Synced, Degraded     (Deployment with a bad image and a 15s progress deadline)
+#   sync-failed       OutOfSync, Missing   (last sync rejected: invalid imagePullPolicy)
+#   comparison-error  Unknown              (path no/such/path)
+#   out-of-sync       OutOfSync, Healthy   (synced by hand, then its Deployment scaled by hand)
+#   root-apps         Synced, Healthy      (app of apps: example.guestbook, example.kustomize-guestbook)
+#   rollouts/canary-paused   Paused
+#   rollouts/canary-aborted  Degraded (aborted: its AnalysisRun fails)
+argo() {
+  need kubectl
+  [ -f "$MARK" ] || { echo "dev-cluster: run 'up' first" >&2; exit 2; }
+  local k=(kubectl --context "$CTX")
+  for ns in argocd argo-rollouts rollouts; do
+    "${k[@]}" create namespace "$ns" --dry-run=client -o yaml | "${k[@]}" apply -f - >/dev/null
+  done
+  echo "dev-cluster: installing Argo CD ${ARGOCD_VERSION} and Argo Rollouts ${ARGO_ROLLOUTS_VERSION}…"
+  # Server-side: the ApplicationSet CRD is too big for a client-side apply.
+  "${k[@]}" -n argocd apply --server-side --force-conflicts \
+    -f "https://raw.githubusercontent.com/argoproj/argo-cd/$ARGOCD_VERSION/manifests/install.yaml" >/dev/null
+  "${k[@]}" -n argo-rollouts apply --server-side --force-conflicts \
+    -f "https://github.com/argoproj/argo-rollouts/releases/download/$ARGO_ROLLOUTS_VERSION/install.yaml" >/dev/null
+  "${k[@]}" -n argocd wait --for=condition=Available deployment --all --timeout=300s >/dev/null
+  "${k[@]}" -n argocd rollout status statefulset/argocd-application-controller --timeout=300s >/dev/null
+  "${k[@]}" -n argo-rollouts wait --for=condition=Available deployment --all --timeout=300s >/dev/null
+
+  echo "dev-cluster: creating Applications…"
+  "${k[@]}" apply -f - >/dev/null <<YAML
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata: {name: ok-guestbook, namespace: argocd}
+spec:
+  project: default
+  source: {repoURL: $EXAMPLES, targetRevision: HEAD, path: guestbook}
+  destination: {server: https://kubernetes.default.svc, namespace: ok-guestbook}
+  syncPolicy: {automated: {}, syncOptions: [CreateNamespace=true]}
+---
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata: {name: degraded, namespace: argocd}
+spec:
+  project: default
+  source:
+    repoURL: $EXAMPLES
+    targetRevision: HEAD
+    path: kustomize-guestbook
+    kustomize:
+      patches:
+      - target: {kind: Deployment, name: guestbook-ui}
+        patch: |-
+          - {op: replace, path: /spec/template/spec/containers/0/image, value: "nginx:does-not-exist-k9srs"}
+          - {op: add, path: /spec/progressDeadlineSeconds, value: 15}
+  destination: {server: https://kubernetes.default.svc, namespace: degraded}
+  syncPolicy: {automated: {}, syncOptions: [CreateNamespace=true]}
+---
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata: {name: sync-failed, namespace: argocd}
+spec:
+  project: default
+  source:
+    repoURL: $EXAMPLES
+    targetRevision: HEAD
+    path: helm-guestbook
+    helm:
+      parameters: [{name: image.pullPolicy, value: Bogus}]
+  destination: {server: https://kubernetes.default.svc, namespace: sync-failed}
+  syncPolicy: {automated: {}, syncOptions: [CreateNamespace=true]}
+---
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata: {name: comparison-error, namespace: argocd}
+spec:
+  project: default
+  source: {repoURL: $EXAMPLES, targetRevision: HEAD, path: no/such/path}
+  destination: {server: https://kubernetes.default.svc, namespace: comparison-error}
+  syncPolicy: {automated: {}, syncOptions: [CreateNamespace=true]}
+---
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata: {name: out-of-sync, namespace: argocd}
+spec:
+  project: default
+  source: {repoURL: $EXAMPLES, targetRevision: HEAD, path: guestbook}
+  destination: {server: https://kubernetes.default.svc, namespace: out-of-sync}
+  syncPolicy: {syncOptions: [CreateNamespace=true]}
+---
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata: {name: root-apps, namespace: argocd}
+spec:
+  project: default
+  source:
+    repoURL: $EXAMPLES
+    targetRevision: HEAD
+    path: apps
+    helm:
+      # The chart's own list has ~20 apps; a values list replaces it.
+      valuesObject:
+        config: {spec: {source: {targetRevision: HEAD}}}
+        applications:
+        - {name: guestbook, destination: {namespace: guestbook}}
+        - {name: kustomize-guestbook, destination: {namespace: kustomize-guestbook}}
+  destination: {server: https://kubernetes.default.svc, namespace: argocd}
+  syncPolicy: {automated: {}}
+YAML
+
+  # out-of-sync: sync once by hand, then drift a managed resource by hand.
+  if ! "${k[@]}" -n out-of-sync get deployment guestbook-ui >/dev/null 2>&1; then
+    for _ in $(seq 1 60); do
+      "${k[@]}" -n argocd get application out-of-sync >/dev/null 2>&1 \
+        && [ "$("${k[@]}" -n argocd get application out-of-sync -o jsonpath='{.status.sync.status}' 2>/dev/null)" != "" ] && break
+      sleep 2
+    done
+    "${k[@]}" -n argocd patch application out-of-sync --type merge -p '{"operation":{"sync":{"syncOptions":["CreateNamespace=true"]}}}' >/dev/null
+    "${k[@]}" -n out-of-sync wait --for=create deployment/guestbook-ui --timeout=120s >/dev/null
+    "${k[@]}" -n out-of-sync wait --for=condition=Available deployment/guestbook-ui --timeout=180s >/dev/null
+    sleep 5
+  fi
+  "${k[@]}" -n out-of-sync scale deployment guestbook-ui --replicas=3 >/dev/null
+
+  echo "dev-cluster: creating Rollouts…"
+  # A first revision goes straight to Healthy; the image bump is the update
+  # that pauses (canary-paused) or fails analysis (canary-aborted).
+  "${k[@]}" -n rollouts apply -f - >/dev/null <<'YAML'
+apiVersion: argoproj.io/v1alpha1
+kind: AnalysisTemplate
+metadata: {name: always-fail}
+spec:
+  metrics:
+  - name: always-fail
+    count: 1
+    interval: 5s
+    failureLimit: 0
+    provider:
+      job:
+        spec:
+          backoffLimit: 0
+          template:
+            spec:
+              restartPolicy: Never
+              containers: [{name: fail, image: busybox:1.36, command: [sh, -c, "echo 'check failed' >&2; exit 1"]}]
+YAML
+  local r
+  for r in canary-paused canary-aborted; do
+    "${k[@]}" -n rollouts get rollout "$r" >/dev/null 2>&1 && continue
+    local steps='- setWeight: 50
+      - pause: {}'
+    [ "$r" = canary-aborted ] && steps='- setWeight: 50
+      - analysis: {templates: [{templateName: always-fail}]}
+      - setWeight: 100'
+    "${k[@]}" -n rollouts apply -f - >/dev/null <<YAML
+apiVersion: argoproj.io/v1alpha1
+kind: Rollout
+metadata: {name: $r}
+spec:
+  replicas: 2
+  revisionHistoryLimit: 2
+  selector: {matchLabels: {app: $r}}
+  template:
+    metadata: {labels: {app: $r}}
+    spec:
+      containers: [{name: app, image: "nginx:1.27-alpine", ports: [{containerPort: 80}]}]
+  strategy:
+    canary:
+      steps:
+      $steps
+YAML
+    "${k[@]}" -n rollouts wait --for=jsonpath='{.status.phase}'=Healthy "rollout/$r" --timeout=180s >/dev/null
+    "${k[@]}" -n rollouts patch rollout "$r" --type json \
+      -p '[{"op":"replace","path":"/spec/template/spec/containers/0/image","value":"nginx:1.27.2-alpine"}]' >/dev/null
+  done
+
+  echo "dev-cluster: waiting for the apps to settle…"
+  sleep 45
+  "${k[@]}" -n argocd get applications
+  "${k[@]}" -n rollouts get rollouts -o wide
+  "${k[@]}" -n rollouts get rollouts -o custom-columns=NAME:.metadata.name,PHASE:.status.phase,MESSAGE:.status.message
+}
+
 case "${1:-}" in
   up) up ;;
   seed) seed ;;
   load) load "${2:-}" ;;
   unload) unload ;;
   faults) faults ;;
+  argo) argo ;;
   down) down ;;
   env) echo "export KUBECONFIG=$KUBECONFIG" ;;
-  *) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+  *) sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac

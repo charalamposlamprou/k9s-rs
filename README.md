@@ -451,6 +451,7 @@ cargo clippy --all-targets -- -D warnings
 # `up` also installs metrics-server v0.7.2
 scripts/dev-cluster.sh up && scripts/dev-cluster.sh seed
 scripts/dev-cluster.sh faults   # one broken object per failure mode, in namespace faults
+scripts/dev-cluster.sh argo     # Argo CD v2.13.2 + Argo Rollouts v1.7.2, with healthy and broken Applications and Rollouts (needs internet)
 cargo run -- --kubeconfig .dev/kubeconfig
 scripts/dev-cluster.sh down
 
