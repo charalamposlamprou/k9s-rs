@@ -375,7 +375,9 @@ fn group_pod_findings(found: Vec<(String, Finding)>) -> Vec<Finding> {
     }
     let mut out = Vec::new();
     for ((severity, title), mut v) in groups {
-        let max = if v[0].group == Group::Scheduling { MAX_PER_PLACEMENT_PROBLEM } else { MAX_PER_PROBLEM };
+        // A workload's pods share a template, so they can't be scheduled for
+        // the same reason; evictions happen per node, so they stay apart.
+        let max = if title == "can't be scheduled" { MAX_PER_PLACEMENT_PROBLEM } else { MAX_PER_PROBLEM };
         if v.len() > max {
             let n = v.len();
             let first = v.swap_remove(0);
