@@ -58,7 +58,7 @@ impl KindKeys {
 
 /// An Argo CD Application's change keys, in its table and its explain.
 const ARGO_APP_KEYS: [(&str, &str); 4] = [
-    ("r", "refresh: Argo CD compares the app with git again (asks first)"),
+    ("r", "refresh: Argo CD compares the app with git again (asks first); in explain, then the report"),
     ("R", "hard refresh: the same, generating the manifests again (asks first)"),
     ("s", "sync to the target revision, pruning as the sync policy says (asks first)"),
     ("t", "terminate: stop the running sync (asks first)"),
@@ -228,12 +228,11 @@ fn view_section(app: &App) -> Section {
                 ("w", "clip or wrap the details"),
                 ("F", "fullscreen: the view alone (esc or F again restores)"),
             ]);
-            // An Application's keys are its table's: `r` refreshes the app.
-            if e.target.kind.is("argoproj.io", "applications") {
+            // An Application's keys are its table's: `r` refreshes the app,
+            // then the report. Read-only, `r` is the report's alone.
+            if e.target.kind.is("argoproj.io", "applications") && !app.readonly {
                 keys.retain(|(k, _)| *k != "r");
-                if !app.readonly {
-                    keys.extend(ARGO_APP_KEYS);
-                }
+                keys.extend(ARGO_APP_KEYS);
             }
             "Explain".to_owned()
         }

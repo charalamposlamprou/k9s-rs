@@ -4880,6 +4880,11 @@ fn an_applications_table_and_explain_keys_are_in_help() {
         keys(&mut app, "X");
     }
     assert!(key_grid(&app).hints().any(|h| h.what == "sync" && h.write), "explain of an app offers sync");
+    assert!(!key_grid(&app).hints().any(|h| h.key == "r" && !h.write), "r is the app's refresh");
+    // Read-only, `r` is the report's again, hint and help.
+    app.readonly = true;
+    assert!(key_grid(&app).hints().any(|h| h.key == "r" && h.what == "refresh" && !h.write));
+    assert!(help::flat(&app).contains(&("r", "refresh the report")));
 }
 
 #[test]

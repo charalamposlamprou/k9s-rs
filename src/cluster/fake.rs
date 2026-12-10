@@ -99,6 +99,9 @@ pub struct FakeCluster {
     patches_merge: Mutex<Vec<MergePatch>>,
     /// Every merge patch is refused as a conflict (HTTP 409) with this.
     pub merge_conflict: Option<String>,
+    /// The next merge patches refused as conflicts, in order; each may
+    /// replace the object first, as the write that caused it would.
+    conflicts: Mutex<std::collections::VecDeque<Option<DynamicObject>>>,
     /// Every object created, in order.
     pub created: Mutex<Vec<DynamicObject>>,
     /// Every `set_readonly` call, in order.
@@ -154,6 +157,7 @@ impl FakeCluster {
             patches: Mutex::default(),
             patches_merge: Mutex::default(),
             merge_conflict: None,
+            conflicts: Mutex::default(),
             created: Mutex::default(),
             readonly_set: Mutex::default(),
             readonly: Mutex::default(),
@@ -171,6 +175,12 @@ impl FakeCluster {
             namespace: "default".into(),
             server: "https://127.0.0.1:6443/".into(),
         }
+    }
+
+    /// Refuses the next merge patch not yet refused as a conflict, after
+    /// putting `then` in the object's place, if given.
+    pub fn conflict_next(&self, then: Option<DynamicObject>) {
+        self.conflicts.lock().unwrap().push_back(then);
     }
 
     /// Every JSON merge patch sent, in order: kind plural, namespace, name
@@ -456,12 +466,27 @@ impl Cluster for FakeCluster {
             return Err(ClusterError::Conflict(m.clone()));
         }
         {
+            let next = self.conflicts.lock().unwrap().pop_front();
             let mut objects = self.objects.lock().unwrap();
             let found = objects
                 .get_mut(&kind.plural)
                 .into_iter()
                 .flatten()
                 .find(|o| o.metadata.name.as_deref() == Some(name) && o.metadata.namespace.as_deref() == namespace);
+            let modified = || ClusterError::Conflict("the object has been modified".into());
+            if let Some(then) = next {
+                if let (Some(obj), Some(then)) = (found, then) {
+                    *obj = then;
+                }
+                return Err(modified());
+            }
+            // A resourceVersion in the patch must be the object's, as on a server.
+            let wanted = patch.pointer("/metadata/resourceVersion").and_then(serde_json::Value::as_str);
+            if let (Some(obj), Some(rv)) = (found.as_ref(), wanted)
+                && obj.metadata.resource_version.as_deref() != Some(rv)
+            {
+                return Err(modified());
+            }
             if let Some(obj) = found {
                 let mut doc = serde_json::to_value(&*obj).expect("an object is JSON");
                 json_patch::merge(&mut doc, &patch);

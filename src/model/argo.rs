@@ -226,9 +226,10 @@ pub enum AppAction {
     Terminate,
 }
 
-/// Each source's `targetRevision`, in order; `HEAD` where none is given.
+/// Each source's `targetRevision`, in order; empty where none is given
+/// (Argo CD's default then: `HEAD` for git, the latest for a Helm chart).
 fn target_revisions(app: &DynamicObject) -> Vec<String> {
-    let rev = |s: &Value| s["targetRevision"].as_str().filter(|r| !r.is_empty()).unwrap_or("HEAD").to_owned();
+    let rev = |s: &Value| s["targetRevision"].as_str().unwrap_or_default().to_owned();
     match app.data.pointer("/spec/sources").and_then(Value::as_array) {
         Some(sources) if !sources.is_empty() => sources.iter().map(rev).collect(),
         _ => vec![rev(app.data.pointer("/spec/source").unwrap_or(&Value::Null))],
@@ -260,7 +261,7 @@ pub fn app_patch(action: AppAction, app: &DynamicObject) -> Value {
             let revisions = target_revisions(app);
             if multi_source(app) {
                 sync["revisions"] = json!(revisions);
-            } else {
+            } else if !revisions[0].is_empty() {
                 sync["revision"] = json!(revisions[0]);
             }
             let mut operation = json!({"initiatedBy": {"username": "k9s-rs"}, "sync": sync});
@@ -281,20 +282,38 @@ pub fn app_confirmation(action: AppAction, app: &DynamicObject) -> String {
         AppAction::HardRefresh => format!("Hard refresh {name}?"),
         AppAction::Sync => {
             let prune = if prunes(app) { "on" } else { "off" };
-            format!("Sync {name} to {}? prune: {prune}", target_revisions(app).join(", "))
+            let revisions: Vec<String> =
+                target_revisions(app).into_iter().map(|r| if r.is_empty() { "HEAD".to_owned() } else { r }).collect();
+            format!("Sync {name} to {}? prune: {prune}", revisions.join(", "))
         }
         AppAction::Terminate => format!("Stop the running sync of {name}?"),
     }
 }
 
-/// Why `action` can't be asked of `app` as it is now, if it can't.
+/// Why `action` can't be asked of `app` as it is now, if it can't. A
+/// terminate wants what `argocd app terminate-op` does: an `operation` set
+/// and an operation state whose phase hasn't completed.
 pub fn app_refusal(action: AppAction, app: &DynamicObject) -> Option<String> {
-    let running = app_summary(app).operation_running;
     match action {
-        AppAction::Sync if running => Some(already_running(app_name(app))),
-        AppAction::Terminate if !running => Some(format!("no operation is running on {}", app_name(app))),
+        AppAction::Sync if app_summary(app).operation_running => Some(already_running(app_name(app))),
+        AppAction::Terminate => {
+            let operation = app.data.get("operation").is_some_and(|o| !o.is_null());
+            let phase = app.data.pointer("/status/operationState/phase").and_then(Value::as_str).unwrap_or_default();
+            let ongoing = !phase.is_empty() && !matches!(phase, "Succeeded" | "Failed" | "Error");
+            (!(operation && ongoing)).then(|| no_operation(app_name(app)))
+        }
         _ => None,
     }
+}
+
+fn no_operation(name: &str) -> String {
+    format!("no operation is running on {name}")
+}
+
+/// A refusal of an app action, rather than a failure: flashed as a warning
+/// wherever it comes from.
+pub fn is_refusal(message: &str) -> bool {
+    message.starts_with("an operation is already running on ") || message.starts_with("no operation is running on ")
 }
 
 /// A sync refused because one is under way (Review Focus 3).

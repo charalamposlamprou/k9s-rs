@@ -364,6 +364,7 @@ fn sync_asks_for_the_target_revision_with_the_policys_prune_and_options() {
         "initiatedBy": {"username": "k9s-rs"},
         "sync": {"revision": "HEAD", "prune": false, "syncOptions": ["CreateNamespace=true"]}
     }});
+    assert_eq!(healthy().data["spec"]["source"]["targetRevision"], "HEAD", "as given");
     assert_eq!(app_patch(AppAction::Sync, &healthy()), expected);
     let pruned = app(
         json!({}),
@@ -379,9 +380,12 @@ fn sync_asks_for_the_target_revision_with_the_policys_prune_and_options() {
 }
 
 #[test]
-fn sync_with_no_target_revision_means_head() {
-    let a = app(json!({}), json!({"source": {"path": "x"}}));
-    assert_eq!(app_patch(AppAction::Sync, &a)["operation"]["sync"]["revision"], "HEAD");
+fn sync_with_no_target_revision_leaves_it_to_argo() {
+    // `HEAD` is wrong for a Helm chart source: Argo CD picks the default itself.
+    let a = app(json!({}), json!({"source": {"chart": "redis"}}));
+    let sync = &app_patch(AppAction::Sync, &a)["operation"]["sync"];
+    assert!(sync.get("revision").is_none(), "{sync}");
+    assert_eq!(app_confirmation(AppAction::Sync, &a), "Sync a to HEAD? prune: off", "the dialog says what it means");
 }
 
 #[test]
@@ -392,7 +396,7 @@ fn a_multi_source_sync_sends_revisions_in_source_order() {
         json!({"sources": [{"targetRevision": "main"}, {"chart": "redis"}, {"targetRevision": "18.1.0"}]}),
     );
     let sync = &app_patch(AppAction::Sync, &a)["operation"]["sync"];
-    assert_eq!(sync["revisions"], json!(["main", "HEAD", "18.1.0"]));
+    assert_eq!(sync["revisions"], json!(["main", "", "18.1.0"]), "an empty slot for a source with none");
     assert!(sync.get("revision").is_none(), "{sync}");
 }
 
@@ -404,10 +408,12 @@ fn terminate_marks_the_operation_terminating() {
     );
 }
 
-/// `healthy()` with an operation running.
+/// `healthy()` with an operation running: Argo CD keeps `operation` set
+/// until it completes.
 fn running() -> DynamicObject {
     let mut a = healthy();
     a.data["status"]["operationState"]["phase"] = json!("Running");
+    a.data["operation"] = json!({"sync": {"revision": "HEAD"}});
     a
 }
 
@@ -438,6 +444,14 @@ fn sync_while_running_and_terminate_while_idle_are_refused() {
     let mut queued = healthy();
     queued.data["operation"] = json!({"sync": {"revision": "HEAD"}});
     assert!(app_refusal(AppAction::Sync, &queued).is_some(), "an operation is queued");
+    // As `argocd app terminate-op`: an operation set and a phase not completed.
+    assert!(app_refusal(AppAction::Terminate, &queued).is_some(), "queued, its phase is Succeeded");
+    let mut done = running();
+    done.data["operation"] = Value::Null;
+    assert!(app_refusal(AppAction::Terminate, &done).is_some(), "no operation set");
+    let mut terminating = running();
+    terminating.data["status"]["operationState"]["phase"] = json!("Terminating");
+    assert_eq!(app_refusal(AppAction::Terminate, &terminating), None);
 }
 
 #[test]

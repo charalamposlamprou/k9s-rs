@@ -980,8 +980,9 @@ fn key_grid(app: &App) -> KeyGrid {
                 },
             );
             mv.extend([col(ALWAYS, [enter, command]), col(ALWAYS, [hint("esc", "back", ALWAYS)])]);
-            // An Application's `r` refreshes the app, as in its table.
-            let argo_app = e.target.kind.is("argoproj.io", "applications");
+            // An Application's `r` refreshes the app, as in its table
+            // (read-only, it is the report's).
+            let argo_app = e.target.kind.is("argoproj.io", "applications") && !app.readonly;
             let mut wrap = vec![h("w", if e.wrap { "clip" } else { "wrap" })];
             if !argo_app {
                 wrap.push(hint("r", "refresh", LOW));

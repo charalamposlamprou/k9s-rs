@@ -46,6 +46,8 @@ pub enum Pending {
         target: ObjectRef,
         action: crate::model::argo::AppAction,
         patch: serde_json::Value,
+        /// The explain view it was asked from, to look again after a refresh.
+        explain: Option<ViewId>,
     },
     /// Edit and shell ask only when a guardrail says so.
     Edit(ObjectRef),

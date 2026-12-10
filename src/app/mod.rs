@@ -302,6 +302,11 @@ pub enum AppEvent {
         action: argo::AppAction,
         app: Result<Box<kube::core::DynamicObject>, String>,
     },
+    /// Argo CD has done the refresh asked from the explain view `view` (or
+    /// stopped being waited for): it can look again.
+    AppRefreshed {
+        view: ViewId,
+    },
     /// Where a deployment could be rolled back to, or why it can't be.
     RollbackPlanned {
         context: String,
@@ -503,11 +508,15 @@ pub enum Effect {
         action: argo::AppAction,
     },
     /// Merge-patches an Argo CD Application with `patch`, which asks for
-    /// `action`; a sync's conflict says an operation is already running.
+    /// `action`. A sync or terminate is checked against the app as it is
+    /// right then, and pinned to the version checked. A refresh asked from
+    /// the explain view `explain` reports [`AppEvent::AppRefreshed`] once
+    /// Argo CD has it.
     AppAction {
         target: Box<ObjectRef>,
         action: argo::AppAction,
         patch: serde_json::Value,
+        explain: Option<ViewId>,
     },
     /// Lists the pods on a node and plans their eviction; the answer is
     /// [`AppEvent::DrainPlanned`].
@@ -1393,6 +1402,7 @@ impl App {
                     Err(e) => self.flash_error(e),
                 }
             }
+            AppEvent::AppRefreshed { view } => return self.explain_again(view),
             AppEvent::RollbackPlanned { context, target, plan } => {
                 if context != self.info.context {
                     return Vec::new();
@@ -1519,6 +1529,11 @@ impl App {
                         true
                     }
                     Ok(_) => false,
+                    // A refusal, wherever it was found: as the row's.
+                    Err(e) if argo::is_refusal(&e) => {
+                        self.flash_warn(e);
+                        true
+                    }
                     Err(e) => {
                         self.flash_error(e);
                         true
@@ -2091,7 +2106,13 @@ impl App {
         let mut lines = vec![argo::app_confirmation(action, app)];
         lines.extend(line.map(str::to_owned));
         let patch = argo::app_patch(action, app);
-        self.confirm(title, lines, title, typed, Pending::AppAction { target, action, patch });
+        // Asked from the app's explain, a refresh is looked at again there.
+        let refresh = matches!(action, argo::AppAction::Refresh | argo::AppAction::HardRefresh);
+        let explain = match self.views.last() {
+            Some(View::Explain(e)) if refresh && e.target == target => Some(e.id),
+            _ => None,
+        };
+        self.confirm(title, lines, title, typed, Pending::AppAction { target, action, patch, explain });
     }
 
     /// `typed`: what a guardrail wants typed before `yes` works.
@@ -2502,8 +2523,8 @@ impl App {
             Pending::Drain { node, pods_kind } => vec![Effect::Drain { node, pods_kind: Box::new(pods_kind) }],
             Pending::Scale(target, n) => vec![Effect::Scale(Box::new(target), n)],
             Pending::Restart(target) => vec![Effect::Restart(Box::new(target))],
-            Pending::AppAction { target, action, patch } => {
-                vec![Effect::AppAction { target: Box::new(target), action, patch }]
+            Pending::AppAction { target, action, patch, explain } => {
+                vec![Effect::AppAction { target: Box::new(target), action, patch, explain }]
             }
             Pending::Edit(target) => vec![Effect::Edit(Box::new(target))],
             Pending::Shell { namespace, pod, containers } => self.shell(namespace, pod, containers),

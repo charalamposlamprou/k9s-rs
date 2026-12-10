@@ -6013,14 +6013,19 @@ use crate::model::argo::AppAction;
 
 /// The dev cluster's `out-of-sync`, its latest operation `phase`.
 fn out_of_sync_app(phase: &str) -> kube::core::DynamicObject {
-    serde_json::from_value(serde_json::json!({
+    let mut obj: kube::core::DynamicObject = serde_json::from_value(serde_json::json!({
         "apiVersion": "argoproj.io/v1alpha1", "kind": "Application",
         "metadata": {"name": "out-of-sync", "namespace": "argocd", "uid": "out-of-sync"},
         "spec": {"source": {"repoURL": "https://example.com/r.git", "path": "guestbook", "targetRevision": "HEAD"}},
         "status": {"sync": {"status": "OutOfSync"}, "health": {"status": "Healthy"},
             "operationState": {"phase": phase, "startedAt": "2026-12-10T18:15:13Z"}}
     }))
-    .unwrap()
+    .unwrap();
+    // Argo CD keeps `operation` set while it runs.
+    if phase == "Running" {
+        obj.data["operation"] = serde_json::json!({"sync": {}});
+    }
+    obj
 }
 
 /// `:applications` listing `out-of-sync`, read-only or not.
@@ -6065,7 +6070,7 @@ fn r_big_r_s_and_t_on_an_application_ask_first_then_patch() {
         assert_eq!(planned(&mut app, k, obj), want);
         assert_eq!(confirm_line(&app), line);
         let effects = confirm_yes(&mut app);
-        let [Effect::AppAction { target, action, patch }] = &effects[..] else { panic!("{effects:?}") };
+        let [Effect::AppAction { target, action, patch, .. }] = &effects[..] else { panic!("{effects:?}") };
         assert_eq!((target.name.as_str(), *action), ("out-of-sync", want));
         assert_eq!(*patch, crate::model::argo::app_patch(want, obj));
     }
@@ -6174,8 +6179,51 @@ fn the_same_keys_work_from_an_applications_explain() {
     app.overlay = None;
     let mut ro = argo_apps("Succeeded", true);
     type_str(&mut ro, "X");
-    assert!(type_str(&mut ro, "t").is_empty());
-    assert_eq!(flashed(&ro), "read-only mode: changes are disabled");
+    let shift = AppEvent::Input(Event::Key(KeyEvent::new(KeyCode::Char('R'), KeyModifiers::SHIFT)));
+    for k in [key(KeyCode::Char('s')), key(KeyCode::Char('t')), shift] {
+        ro.flash = None;
+        assert!(ro.update(k).is_empty());
+        assert_eq!(flashed(&ro), "read-only mode: changes are disabled");
+    }
+    // Read-only, `r` is still the report's.
+    let effects = type_str(&mut ro, "r");
+    assert!(matches!(&effects[..], [Effect::Explain { .. }]), "{effects:?}");
+}
+
+#[test]
+fn a_refresh_confirmed_from_explain_looks_again_once_argo_has_it() {
+    let mut app = argo_apps("Succeeded", false);
+    type_str(&mut app, "X");
+    let Some(View::Explain(e)) = app.top() else { panic!() };
+    let id = e.id;
+    planned(&mut app, key(KeyCode::Char('r')), &out_of_sync_app("Succeeded"));
+    let effects = confirm_yes(&mut app);
+    let [Effect::AppAction { explain, .. }] = &effects[..] else { panic!("{effects:?}") };
+    assert_eq!(*explain, Some(id));
+    let effects = app.update(AppEvent::AppRefreshed { view: id });
+    assert!(matches!(&effects[..], [Effect::Explain { view, .. }] if *view == id), "{effects:?}");
+    // From the table, or a sync: nothing to look at again.
+    let mut app = argo_apps("Succeeded", false);
+    planned(&mut app, key(KeyCode::Char('r')), &out_of_sync_app("Succeeded"));
+    let effects = confirm_yes(&mut app);
+    assert!(matches!(&effects[..], [Effect::AppAction { explain: None, .. }]), "{effects:?}");
+    // The view gone: nothing.
+    assert!(app.update(AppEvent::AppRefreshed { view: id }).is_empty());
+}
+
+#[test]
+fn a_refusal_from_the_server_is_a_warning_like_the_rows() {
+    let mut app = argo_apps("Succeeded", false);
+    let context = app.info.context.clone();
+    for (text, level) in [
+        ("an operation is already running on out-of-sync", FlashLevel::Warn),
+        ("no operation is running on out-of-sync", FlashLevel::Warn),
+        ("connection refused", FlashLevel::Error),
+    ] {
+        app.update(AppEvent::Finished { id: 1, context: context.clone(), result: Err(text.into()) });
+        let flash = app.flash.as_ref().unwrap();
+        assert_eq!((flash.text.as_str(), flash.level), (text, level));
+    }
 }
 
 #[test]
