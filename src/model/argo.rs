@@ -53,8 +53,9 @@ pub fn app_summary(obj: &DynamicObject) -> AppSummary {
         .into_iter()
         .flatten()
         .find(|c| c["type"].as_str().is_some_and(|t| t.ends_with("Error")));
-    let message = match error_condition {
-        Some(c) => c["message"].as_str().unwrap_or_default(),
+    // A condition with no message says nothing: the failed operation may.
+    let message = match error_condition.and_then(|c| c["message"].as_str()).filter(|m| !m.is_empty()) {
+        Some(m) => m,
         None if op_failed => op.and_then(|o| o["message"].as_str()).unwrap_or_default(),
         None => "",
     };

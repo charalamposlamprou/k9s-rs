@@ -210,3 +210,15 @@ fn blue_green_has_no_step_or_weight() {
     let s = rollout_summary(&r);
     assert_eq!((s.strategy, s.step, s.weight, s.health_kind), ("BlueGreen", None, None, Health::Warn));
 }
+
+#[test]
+fn an_error_condition_without_a_message_gives_the_failed_operations() {
+    let a = app(
+        json!({"conditions": [{"type": "SyncError"}], "health": {"status": "Healthy"}, "sync": {"status": "Synced"},
+               "operationState": {"phase": "Failed", "message": "one or more objects failed to apply",
+                                  "finishedAt": "2026-12-10T18:20:26Z"}}),
+        json!({}),
+    );
+    let s = app_summary(&a);
+    assert_eq!((s.message.as_str(), s.health_kind), ("one or more objects failed to apply", Health::Error));
+}

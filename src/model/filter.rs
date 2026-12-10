@@ -5,6 +5,7 @@
 
 use regex::{Regex, RegexBuilder};
 
+use super::columns::{ColKind, Column, split_op};
 use super::row::Row;
 
 #[derive(Debug, Clone)]
@@ -53,9 +54,10 @@ impl Filter {
     }
 
     /// A fuzzy filter looks at the name alone; a regex at the namespace and
-    /// cells too. Either also sees a context's pill (its alias, its TAG
-    /// and the picker's chip for it).
-    pub fn matches(&self, row: &Row) -> bool {
+    /// cells too, as `columns` draw them: an operation by its phase, not
+    /// the time in the cell. Either also sees a context's pill (its alias,
+    /// its TAG and the picker's chip for it).
+    pub fn matches(&self, row: &Row, columns: &[Column]) -> bool {
         let pill = row.pill.as_ref().is_some_and(|p| {
             self.hit(&p.alias) || p.tag.as_deref().is_some_and(|t| self.hit(t)) || p.chip().is_some_and(|c| self.hit(c))
         });
@@ -65,7 +67,13 @@ impl Filter {
                 How::Regex(_) => {
                     self.hit(&row.name)
                         || self.hit(&row.namespace)
-                        || row.cells.iter().any(|c| !c.is_empty() && self.hit(c))
+                        || row.cells.iter().enumerate().any(|(i, c)| {
+                            let c = match columns.get(i).map(|c| c.kind) {
+                                Some(ColKind::Op) => split_op(c).map_or(c.as_str(), |(phase, _)| phase),
+                                _ => c,
+                            };
+                            !c.is_empty() && self.hit(c)
+                        })
                 }
             };
         hit != self.inverse
@@ -98,6 +106,12 @@ impl PartialEq for Filter {
 mod tests {
     use super::*;
 
+    impl Filter {
+        fn matches_row(&self, row: &Row) -> bool {
+            self.matches(row, &[])
+        }
+    }
+
     fn row(ns: &str, name: &str, status: &str) -> Row {
         Row { namespace: ns.into(), name: name.into(), cells: vec![status.into()].into(), ..Row::default() }
     }
@@ -105,26 +119,26 @@ mod tests {
     #[test]
     fn regex_case_insensitive_over_all_fields() {
         let f = Filter::new("web|API").unwrap();
-        assert!(f.matches(&row("shop", "web-1", "Running")));
-        assert!(f.matches(&row("shop", "api-2", "Running")));
-        assert!(!f.matches(&row("shop", "db-0", "Running")));
+        assert!(f.matches_row(&row("shop", "web-1", "Running")));
+        assert!(f.matches_row(&row("shop", "api-2", "Running")));
+        assert!(!f.matches_row(&row("shop", "db-0", "Running")));
         let f = Filter::new("crashloop").unwrap();
-        assert!(f.matches(&row("shop", "db-0", "CrashLoopBackOff")), "matches cells");
-        assert!(Filter::new("kube-").unwrap().matches(&row("kube-system", "x", "")), "matches namespace");
+        assert!(f.matches_row(&row("shop", "db-0", "CrashLoopBackOff")), "matches cells");
+        assert!(Filter::new("kube-").unwrap().matches_row(&row("kube-system", "x", "")), "matches namespace");
     }
 
     #[test]
     fn inverse() {
         let f = Filter::new("!Running").unwrap();
-        assert!(!f.matches(&row("a", "web", "Running")));
-        assert!(f.matches(&row("a", "web", "Pending")));
+        assert!(!f.matches_row(&row("a", "web", "Running")));
+        assert!(f.matches_row(&row("a", "web", "Pending")));
     }
 
     #[test]
     fn invalid_regex_is_a_substring() {
         let f = Filter::new("web(").unwrap();
-        assert!(f.matches(&row("a", "web(1)", "")));
-        assert!(!f.matches(&row("a", "web-1", "")));
+        assert!(f.matches_row(&row("a", "web(1)", "")));
+        assert!(!f.matches_row(&row("a", "web-1", "")));
     }
 
     #[test]
@@ -136,11 +150,22 @@ mod tests {
     #[test]
     fn fuzzy_matches_subsequences() {
         let f = Filter::new("-f wb1").unwrap();
-        assert!(f.matches(&row("shop", "web-1", "Running")));
-        assert!(!f.matches(&row("shop", "db-0", "Running")));
-        assert!(!f.matches(&row("shop", "x", "wb1")), "names only, not cells");
+        assert!(f.matches_row(&row("shop", "web-1", "Running")));
+        assert!(!f.matches_row(&row("shop", "db-0", "Running")));
+        assert!(!f.matches_row(&row("shop", "x", "wb1")), "names only, not cells");
         assert!(f.is_match("WEB-1 started"), "case-insensitive, for log lines");
         assert_eq!(f.raw, "-f wb1");
         assert!(Filter::new("-f ").is_none());
+    }
+
+    #[test]
+    fn an_operation_cell_matches_on_its_phase_not_its_time() {
+        use crate::model::columns::{ColKind, Column};
+        let cols = [Column::new("LAST SYNC", ColKind::Op)];
+        let r = row("argocd", "web", "Failed 1796926516");
+        assert!(Filter::new("fail").unwrap().matches(&r, &cols));
+        assert!(!Filter::new("1796").unwrap().matches(&r, &cols), "the time is drawn as an age");
+        assert!(Filter::new("!1796").unwrap().matches(&r, &cols));
+        assert!(Filter::new("1796").unwrap().matches(&r, &[]), "a text column matches whole");
     }
 }

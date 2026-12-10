@@ -455,7 +455,7 @@ impl TableModel {
         self.order.extend((0..rows.len() as u32).filter(|&i| {
             let r = &rows[i as usize];
             (!faults_only || matches!(r.health, Health::Warn | Health::Error))
-                && filter.as_ref().is_none_or(|f| f.matches(r))
+                && filter.as_ref().is_none_or(|f| f.matches(r, cols))
         }));
         self.order.sort_unstable_by(|&a, &b| {
             let (ia, ib) = (a as usize, b as usize);
