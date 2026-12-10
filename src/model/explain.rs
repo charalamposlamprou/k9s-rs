@@ -93,23 +93,35 @@ pub struct ExplainInput {
     pub pods: Vec<Pod>,
     pub children: Vec<DynamicObject>,
     pub events: Vec<Event>,
-    /// A pod target's claims (at most `MAX_CLAIMS`), each with its own events.
+    /// A pod target's, or a workload's unscheduled pods' claims (at most `MAX_CLAIMS`), each with its own events.
     pub claims: Vec<(PersistentVolumeClaim, Vec<Event>)>,
     /// The last lines of the runs [`last_runs`] asks for, by (pod, container),
     /// oldest first; a container missing here just has none shown.
     pub previous_tail: HashMap<(String, String), Vec<String>>,
-    /// The cluster's nodes, listed only for a pod target that can't be
+    /// The cluster's nodes, listed only for a pod target (or a workload with a pod) that can't be
     /// scheduled ([`wants_nodes`]); empty when not listed or the list failed.
     pub nodes: Vec<Node>,
     pub now: i64,
 }
 
 /// Whether [`explain`] would use the cluster's nodes: the target is a pod
-/// the scheduler couldn't place (PodScheduled False, Unschedulable, no node).
+/// the scheduler couldn't place, or a workload with such a pod.
 pub fn wants_nodes(input: &ExplainInput) -> bool {
     let t = &input.target;
-    let Some(pod) = t.types.as_ref().filter(|t| t.kind == "Pod").and_then(|_| typed::<Pod>(t)) else { return false };
-    pod.spec.as_ref().and_then(|s| s.node_name.as_deref()).is_none_or(str::is_empty) && unschedulable(&pod).is_some()
+    match t.types.as_ref().map_or("", |t| t.kind.as_str()) {
+        "Pod" => typed::<Pod>(t).is_some_and(|p| is_unplaced(&p)),
+        _ => input.pods.iter().any(is_unplaced),
+    }
+}
+
+/// `pod` is on no node and the scheduler said it can't place it (PodScheduled False, Unschedulable).
+fn is_unplaced(pod: &Pod) -> bool {
+    pod.spec.as_ref().and_then(|s| s.node_name.as_deref()).is_none_or(str::is_empty) && unschedulable(pod).is_some()
+}
+
+/// The pods of `input` that [`is_unplaced`].
+pub fn unplaced_pods(input: &ExplainInput) -> Vec<&Pod> {
+    input.pods.iter().filter(|p| is_unplaced(p)).collect()
 }
 
 /// The PodScheduled condition saying the scheduler couldn't place `pod`.
@@ -133,7 +145,7 @@ pub struct LastRun {
     pub previous: bool,
 }
 
-/// A pod target's claims looked up, at most.
+/// A pod target's (or a workload's unscheduled pods') claims looked up, at most.
 pub const MAX_CLAIMS: usize = 5;
 /// Runs whose last lines are fetched per explain, at most.
 pub const MAX_LAST_RUNS: usize = 3;
@@ -260,6 +272,7 @@ pub fn explain(input: &ExplainInput) -> Vec<Finding> {
             per_pod.extend(found.into_iter().map(|f| (f.title.strip_prefix(&label).unwrap_or(&f.title).to_owned(), f)));
         }
         out.extend(group_pod_findings(per_pod));
+        out.extend(workload_claims(&input.claims, input.now));
     }
     let pods: Vec<Pod> = match kind {
         "Pod" => typed::<Pod>(t).into_iter().collect(),
@@ -1160,6 +1173,23 @@ fn pvc(p: &PersistentVolumeClaim, t: &DynamicObject, events: &[Event], consumed:
         _ => {}
     }
     out.into_iter().map(|f| f.in_group(Group::Volumes)).collect()
+}
+
+/// Claims listed per workload explain, before `… and N more`.
+const MAX_WORKLOAD_CLAIMS: usize = 3;
+
+/// The unbound claims of a workload's pods: one finding per claim name (a
+/// StatefulSet has one per pod), at most `MAX_WORKLOAD_CLAIMS`, then `… and N more`.
+fn workload_claims(claims: &[(PersistentVolumeClaim, Vec<Event>)], now: i64) -> Vec<Finding> {
+    let mut seen = HashSet::new();
+    let mut all: Vec<Finding> =
+        unbound_claims(claims, now).into_iter().filter(|f| seen.insert(f.title.clone())).collect();
+    if all.len() > MAX_WORKLOAD_CLAIMS {
+        let more = all.len() - MAX_WORKLOAD_CLAIMS;
+        all.truncate(MAX_WORKLOAD_CLAIMS);
+        all.push(finding(Severity::Error, format!("… and {more} more"), "", Evidence::None).in_group(Group::Volumes));
+    }
+    all
 }
 
 /// A pod's claims that are not Bound, each with its own latest recent

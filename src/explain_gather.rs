@@ -18,7 +18,7 @@ use crate::app::views::is_error;
 use crate::app::{LogView, ObjectRef};
 use crate::cluster::{Cluster, LogOpts, LogTarget};
 use crate::model::columns::selector_string;
-use crate::model::explain::{ExplainInput, LastRun, MAX_CLAIMS, last_runs, wants_nodes};
+use crate::model::explain::{ExplainInput, LastRun, MAX_CLAIMS, last_runs, unplaced_pods, wants_nodes};
 use crate::model::registry::{Registry, ResourceKind};
 
 /// The kinds [`gather`] looks up besides the target's own, so an effect can
@@ -96,7 +96,6 @@ pub async fn gather(
         .filter_map(|o| o.metadata.uid.clone())
         .chain(pods.iter().filter_map(|p| p.metadata.uid.clone()))
         .collect();
-    let claim_names = if kind == "Pod" { claim_names(&obj) } else { Vec::new() };
     let mut input = ExplainInput {
         target: obj,
         pods,
@@ -109,6 +108,14 @@ pub async fn gather(
     };
     let runs = last_runs(&input);
     let unscheduled = wants_nodes(&input);
+    // A pod's own claims; a workload's are those of its pods that can't be scheduled.
+    let mut claim_names: Vec<String> = match kind.as_str() {
+        "Pod" => typed::<Pod>(&input.target).iter().flat_map(claim_names).collect(),
+        _ => unplaced_pods(&input).into_iter().flat_map(claim_names).collect(),
+    };
+    let mut seen = HashSet::new();
+    claim_names.retain(|n| seen.insert(n.clone()));
+    claim_names.truncate(MAX_CLAIMS);
     let ns = namespace.as_deref();
     let (events, claims, tails, nodes) = futures::join!(
         events_about(cluster, registry, ns, &uids),
@@ -132,12 +139,11 @@ pub async fn gather(
 }
 
 /// The claims a pod's volumes use, ephemeral ones (`<pod>-<volume>`) too; at most `MAX_CLAIMS`.
-fn claim_names(pod: &DynamicObject) -> Vec<String> {
-    let Some(pod) = typed::<Pod>(pod) else { return Vec::new() };
-    let name = pod.metadata.name.unwrap_or_default();
-    let volumes = pod.spec.and_then(|s| s.volumes).unwrap_or_default();
+fn claim_names(pod: &Pod) -> Vec<String> {
+    let name = pod.metadata.name.clone().unwrap_or_default();
+    let volumes = pod.spec.iter().flat_map(|s| s.volumes.iter().flatten());
     volumes
-        .into_iter()
+        .cloned()
         .filter_map(|v| match (v.persistent_volume_claim, v.ephemeral) {
             (Some(c), _) => Some(c.claim_name),
             (None, Some(_)) => Some(format!("{name}-{}", v.name)),
@@ -558,6 +564,65 @@ mod tests {
         let registry = Registry::builtin();
         let input = gather(&c, &registry, &target(&registry, "po", "web-1"), 0).await.unwrap();
         assert_eq!(input.claims.len(), MAX_CLAIMS);
+    }
+
+    fn deployment_of(name: &str) -> DynamicObject {
+        obj(json!({"apiVersion": "apps/v1", "kind": "Deployment",
+            "metadata": {"name": name, "namespace": "shop", "uid": "d1"},
+            "spec": {"selector": {"matchLabels": {"app": "web"}}}}))
+    }
+
+    #[tokio::test]
+    async fn gather_a_workload_lists_the_nodes_once_if_any_pod_cannot_be_scheduled() {
+        let c = FakeCluster::new();
+        c.insert("deployments", deployment_of("web"));
+        c.insert("pods", unscheduled("web-1"));
+        let mut second = unscheduled("web-2");
+        second.metadata.uid = Some("p2".into());
+        c.insert("pods", second);
+        c.insert("pods", pod("web-3", "p3", "web"));
+        c.insert("nodes", node("n1"));
+        c.insert("nodes", node("n2"));
+        let registry = Registry::builtin();
+        let input = gather(&c, &registry, &target(&registry, "deploy", "web"), 0).await.unwrap();
+        assert_eq!(node_names(&input), ["n1", "n2"]);
+        let c = FakeCluster::new();
+        c.insert("deployments", deployment_of("web"));
+        c.insert("pods", pod("web-3", "p3", "web"));
+        c.insert("nodes", node("n1"));
+        let input = gather(&c, &registry, &target(&registry, "deploy", "web"), 0).await.unwrap();
+        assert!(input.nodes.is_empty(), "no unscheduled pod, no nodes");
+    }
+
+    #[tokio::test]
+    async fn gather_a_workload_fetches_the_claims_of_its_unscheduled_pods_deduped_and_capped() {
+        let c = FakeCluster::new();
+        c.insert("statefulsets", {
+            let mut d = deployment_of("db");
+            d.types = Some(kube::core::TypeMeta { api_version: "apps/v1".into(), kind: "StatefulSet".into() });
+            d
+        });
+        for i in 0..4 {
+            let mut p = unscheduled(&format!("web-{i}"));
+            p.metadata.uid = Some(format!("p{i}"));
+            // Two claims each: one shared by every pod, one of its own.
+            p.data["spec"]["volumes"] = json!([
+                {"name": "shared", "persistentVolumeClaim": {"claimName": "shared"}},
+                {"name": "d", "persistentVolumeClaim": {"claimName": format!("data-{i}")}}]);
+            c.insert("pods", p);
+            c.insert("persistentvolumeclaims", claim(&format!("data-{i}"), &format!("c{i}")));
+        }
+        let mut ok = pod("web-ok", "pok", "web");
+        ok.data["spec"] = json!({"containers": [], "volumes": [
+            {"name": "d", "persistentVolumeClaim": {"claimName": "scheduled-only"}}]});
+        c.insert("pods", ok);
+        c.insert("persistentvolumeclaims", claim("shared", "cs"));
+        c.insert("persistentvolumeclaims", claim("scheduled-only", "cx"));
+        let registry = Registry::builtin();
+        let input = gather(&c, &registry, &target(&registry, "sts", "db"), 0).await.unwrap();
+        let names: Vec<_> = input.claims.iter().map(|(c, _)| c.metadata.name.clone().unwrap()).collect();
+        assert_eq!(names, ["shared", "data-0", "data-1", "data-2", "data-3"], "{names:?}");
+        assert!(names.len() <= MAX_CLAIMS);
     }
 
     fn crash_looping(name: &str, uid: &str) -> DynamicObject {

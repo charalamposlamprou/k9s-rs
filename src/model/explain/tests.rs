@@ -2260,3 +2260,79 @@ fn a_liveness_kill_keeps_everything_the_probe_finding_said() {
          container declares port 3000 (http)"
     );
 }
+
+// --- workloads whose pods can't be scheduled ----------------------------------
+
+fn pending_pod(name: &str, claim: Option<&str>) -> Pod {
+    let mut v = pod_json(
+        name,
+        json!({"phase": "Pending", "conditions": [{"type": "PodScheduled", "status": "False",
+            "reason": "Unschedulable", "message": "0/1 nodes are available"}]}),
+    );
+    v["spec"]["nodeSelector"] = json!({"disk": "nvme"});
+    v["spec"]["containers"][0]["resources"] = json!({"requests": {"cpu": "64"}});
+    if let Some(c) = claim {
+        v["spec"]["volumes"] = json!([{"name": "data", "persistentVolumeClaim": {"claimName": c}}]);
+    }
+    pod(v)
+}
+
+fn small_node() -> Node {
+    serde_json::from_value(json!({"metadata": {"name": "n1", "labels": {"disk": "ssd"}},
+        "status": {"allocatable": {"cpu": "4", "memory": "8Gi"}}}))
+    .unwrap()
+}
+
+#[test]
+fn a_workloads_unscheduled_pods_collapse_with_the_placement_lines_once() {
+    let mut i = input(deploy(json!({"replicas": 4})));
+    i.pods = (0..4).map(|n| pending_pod(&format!("web-{n}"), None)).collect();
+    i.nodes = vec![small_node()];
+    let f = found(&i);
+    let scheduling: Vec<_> = f.iter().filter(|f| f.title.contains("can't be scheduled")).collect();
+    assert_eq!(scheduling.len(), 1, "{f:?}");
+    assert_eq!(scheduling[0].title, "can't be scheduled (4 pods)");
+    let lines: Vec<&str> = scheduling[0].detail.lines().collect();
+    assert_eq!(lines[0], "0/1 nodes are available");
+    assert_eq!(lines.iter().filter(|l| l.starts_with("requests cpu 64")).count(), 1, "{lines:?}");
+    assert_eq!(lines.iter().filter(|l| l.starts_with("nodeSelector")).count(), 1, "{lines:?}");
+}
+
+#[test]
+fn a_workloads_scheduled_pod_gets_no_placement_lines() {
+    let mut i = input(deploy(json!({"replicas": 2})));
+    let mut running = pod_json("web-ok", json!({"phase": "Running"}));
+    running["spec"]["nodeName"] = json!("n1");
+    i.pods = vec![pod(running), pending_pod("web-1", None)];
+    i.nodes = vec![small_node()];
+    let f = found(&i);
+    let s: Vec<_> = f.iter().filter(|f| f.title.contains("can't be scheduled")).collect();
+    assert_eq!(s.len(), 1, "{f:?}");
+    assert_eq!(s[0].title, "web-1: can't be scheduled");
+    assert!(s[0].detail.contains("nodeSelector"), "{}", s[0].detail);
+}
+
+#[test]
+fn a_workloads_unscheduled_pods_without_nodes_keep_the_schedulers_text() {
+    let mut i = input(deploy(json!({"replicas": 3})));
+    i.pods = (0..3).map(|n| pending_pod(&format!("web-{n}"), None)).collect();
+    let f = found(&i);
+    let s = f.iter().find(|f| f.title.contains("can't be scheduled")).unwrap();
+    assert_eq!(s.detail, "0/1 nodes are available");
+}
+
+#[test]
+fn a_statefulsets_unbound_claims_are_deduped_and_capped_at_three() {
+    let mut i = input(deploy(json!({"replicas": 5})));
+    i.pods = (0..5).map(|n| pending_pod(&format!("db-{n}"), Some(&format!("data-db-{n}")))).collect();
+    i.claims = (0..5)
+        .map(|n| (claim(&format!("data-db-{n}"), "Pending"), vec![]))
+        .chain([(claim("data-db-0", "Pending"), vec![]), (claim("fine", "Bound"), vec![])])
+        .collect();
+    let f = found(&i);
+    let titles: Vec<&str> = f.iter().filter(|f| f.group == Group::Volumes).map(|f| f.title.as_str()).collect();
+    assert_eq!(
+        titles,
+        ["claim data-db-0 is Pending", "claim data-db-1 is Pending", "claim data-db-2 is Pending", "… and 2 more"]
+    );
+}
