@@ -3,6 +3,9 @@
 //! for its broken workloads what their own explain found. All of it from the
 //! Application object; when Argo CD gives no message, only what is known.
 
+use std::collections::HashMap;
+
+use k8s_openapi::api::core::v1::Pod;
 use kube::core::DynamicObject;
 use serde_json::Value;
 
@@ -300,6 +303,8 @@ pub fn rollout_findings(
     ro: &DynamicObject,
     analysis: &[DynamicObject],
     replicasets: &[DynamicObject],
+    job_pods: &[Pod],
+    tails: &HashMap<(String, String), Vec<String>>,
     now: i64,
 ) -> Vec<Finding> {
     let d = &ro.data;
@@ -318,14 +323,9 @@ pub fn rollout_findings(
         out.push(finding(Severity::Error, "update aborted", detail, this.clone()));
     }
 
-    // Only the current revision's runs: an older one's failure is history.
-    let current = text("/status/currentPodHash");
-    let of_current = |r: &&DynamicObject| {
-        let hash = r.metadata.labels.as_ref().and_then(|l| l.get("rollouts-pod-template-hash"));
-        current.is_empty() || hash.is_none_or(|h| h == current)
-    };
-    for run in analysis.iter().filter(of_current) {
-        out.extend(analysis_findings(run));
+    let current: Vec<&DynamicObject> = current_runs(ro, analysis).collect();
+    for run in &current {
+        out.extend(analysis_findings(run, job_pods, tails));
     }
 
     let mut buf = age::AgeBuf::default();
@@ -335,12 +335,16 @@ pub fn rollout_findings(
     for c in d.pointer("/status/pauseConditions").and_then(Value::as_array).into_iter().flatten() {
         let since = c["startTime"].as_str().and_then(|t| t.parse::<k8s_openapi::jiff::Timestamp>().ok());
         let since = since.map(|t| format!("paused {} ago", age::format(t.as_second(), now, &mut buf)));
+        let mut evidence = this.clone();
+        let mut more = Vec::new();
         let (title, until) = match c["reason"].as_str().unwrap_or_default() {
             "CanaryPauseStep" => {
                 let (index, total) = summary.step.unwrap_or_default();
                 let steps = d.pointer("/spec/strategy/canary/steps").and_then(Value::as_array);
                 let step = steps.and_then(|s| s.get(index as usize));
                 let duration = step.and_then(|s| s.pointer("/pause/duration")).and_then(|v| match v {
+                    // A bare number is seconds.
+                    Value::String(s) if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) => Some(format!("{s}s")),
                     Value::String(s) if !s.is_empty() => Some(s.clone()),
                     Value::Number(n) => Some(format!("{n}s")),
                     _ => None,
@@ -352,6 +356,23 @@ pub fn rollout_findings(
                 }
             }
             "BlueGreenPause" => ("paused before promotion".to_owned(), Some("until promoted")),
+            "InconclusiveAnalysisRun" | "AnalysisRunInconclusive" => {
+                // Which metric couldn't decide, and what it measured.
+                for run in current.iter().filter(|r| phase_of(r) == "Inconclusive") {
+                    if evidence == this {
+                        evidence = object_evidence("analysisruns", run);
+                    }
+                    let name = run.metadata.name.as_deref().unwrap_or("?");
+                    for m in metrics(run).filter(|m| m["phase"].as_str() == Some("Inconclusive")) {
+                        let mut line = format!("analysis {name}: metric {} Inconclusive", str_of(m, "name"));
+                        if let Some(said) = last_said(m) {
+                            line.push_str(&format!(" ({said})"));
+                        }
+                        more.push(line);
+                    }
+                }
+                ("paused: analysis inconclusive".to_owned(), None)
+            }
             "" => ("paused".to_owned(), None),
             reason => (format!("paused ({reason})"), None),
         };
@@ -360,7 +381,8 @@ pub fn rollout_findings(
             (Some(s), None) => s,
             (None, u) => u.unwrap_or_default().to_owned(),
         };
-        out.push(finding(Severity::Warn, title, with_sets(vec![first]), this.clone()));
+        let lines = std::iter::once(first).chain(more).collect();
+        out.push(finding(Severity::Warn, title, with_sets(lines), evidence));
     }
 
     // Degraded, with nothing above saying why: its message.
@@ -372,21 +394,81 @@ pub fn rollout_findings(
     out.into_iter().map(|f| f.in_group(Group::Rollout)).collect()
 }
 
+/// Failed jobs whose pods' last output a Rollout's explain fetches, at most.
+pub const MAX_FAILED_JOBS: usize = 2;
+
+/// The runs of `ro`'s current revision, by their pod template hash label:
+/// an older one's failure is history.
+fn current_runs<'a>(ro: &DynamicObject, analysis: &'a [DynamicObject]) -> impl Iterator<Item = &'a DynamicObject> {
+    let current = ro.data.pointer("/status/currentPodHash").and_then(Value::as_str).unwrap_or_default().to_owned();
+    analysis.iter().filter(move |r| {
+        let hash = r.metadata.labels.as_ref().and_then(|l| l.get("rollouts-pod-template-hash"));
+        current.is_empty() || hash.is_none_or(|h| *h == current)
+    })
+}
+
+fn phase_of(run: &DynamicObject) -> &str {
+    run.data.pointer("/status/phase").and_then(Value::as_str).unwrap_or_default()
+}
+
+fn metrics(run: &DynamicObject) -> impl Iterator<Item = &Value> {
+    run.data.pointer("/status/metricResults").and_then(Value::as_array).into_iter().flatten()
+}
+
+fn str_of(v: &Value, key: &str) -> String {
+    v[key].as_str().unwrap_or_default().trim().to_owned()
+}
+
+fn last_measurement(metric: &Value) -> &Value {
+    metric["measurements"].as_array().and_then(|ms| ms.last()).unwrap_or(&Value::Null)
+}
+
+/// A metric's last measurement's message, else its value.
+fn last_said(metric: &Value) -> Option<String> {
+    let last = last_measurement(metric);
+    [str_of(last, "message"), str_of(last, "value")].into_iter().find(|t| !t.is_empty())
+}
+
+fn is_failed(v: &Value) -> bool {
+    matches!(v["phase"].as_str(), Some("Failed" | "Error"))
+}
+
+/// The jobs (namespace, name) whose failed measurement ended a failed run
+/// of `ro`'s current revision, at most [`MAX_FAILED_JOBS`]: their pods'
+/// last output says why.
+pub fn failed_jobs(ro: &DynamicObject, analysis: &[DynamicObject]) -> Vec<(String, String)> {
+    let failed_runs = current_runs(ro, analysis).filter(|r| matches!(phase_of(r), "Failed" | "Error"));
+    failed_runs
+        .flat_map(|run| {
+            let ns = run.metadata.namespace.clone().unwrap_or_default();
+            metrics(run).filter(|m| is_failed(m)).filter_map(move |m| {
+                let meta = &last_measurement(m)["metadata"];
+                let job = meta["job-name"].as_str().filter(|j| !j.is_empty())?;
+                let job_ns = meta["job-namespace"].as_str().filter(|n| !n.is_empty()).unwrap_or(&ns);
+                Some((job_ns.to_owned(), job.to_owned()))
+            })
+        })
+        .take(MAX_FAILED_JOBS)
+        .collect()
+}
+
 /// A failed (or errored) AnalysisRun: one Error per failed metric, naming
-/// it, its phase and its last measurement's message or value; one for the
-/// run when no metric says. Its evidence is the run.
-fn analysis_findings(run: &DynamicObject) -> Vec<Finding> {
-    let d = &run.data;
-    let phase = d.pointer("/status/phase").and_then(Value::as_str).unwrap_or_default();
+/// it, its phase and its last measurement's message or value, and for a
+/// job metric the job and its pod's last output (from `job_pods` and
+/// `tails`); one for the run when no metric says. Its evidence is the run.
+fn analysis_findings(
+    run: &DynamicObject,
+    job_pods: &[Pod],
+    tails: &HashMap<(String, String), Vec<String>>,
+) -> Vec<Finding> {
+    let phase = phase_of(run);
     if !matches!(phase, "Failed" | "Error") {
         return Vec::new();
     }
     let name = run.metadata.name.as_deref().unwrap_or("?");
     let evidence = object_evidence("analysisruns", run);
-    let run_message = d.pointer("/status/message").and_then(Value::as_str).unwrap_or_default().trim();
-    let metrics = d.pointer("/status/metricResults").and_then(Value::as_array);
-    let failed: Vec<&Value> =
-        metrics.into_iter().flatten().filter(|m| matches!(m["phase"].as_str(), Some("Failed" | "Error"))).collect();
+    let run_message = str_of(&run.data["status"], "message");
+    let failed: Vec<&Value> = metrics(run).filter(|m| is_failed(m)).collect();
     if failed.is_empty() {
         let title = format!("analysis {name} {}", phase.to_lowercase());
         return vec![finding(Severity::Error, title, run_message, evidence)];
@@ -394,19 +476,34 @@ fn analysis_findings(run: &DynamicObject) -> Vec<Finding> {
     failed
         .into_iter()
         .map(|m| {
-            let s = |v: &Value, k: &str| v[k].as_str().unwrap_or_default().trim().to_owned();
-            let last = m["measurements"].as_array().and_then(|ms| ms.last()).unwrap_or(&Value::Null);
-            let said = [s(last, "message"), s(last, "value")].into_iter().find(|t| !t.is_empty());
-            let mut title = format!("analysis {name} failed: metric {} {}", s(m, "name"), s(m, "phase"));
-            if let Some(said) = said {
+            let mut title = format!("analysis {name} failed: metric {} {}", str_of(m, "name"), str_of(m, "phase"));
+            if let Some(said) = last_said(m) {
                 title.push_str(&format!(" ({said})"));
             }
-            let message = Some(s(m, "message")).filter(|t| !t.is_empty()).unwrap_or_else(|| run_message.to_owned());
-            let job =
-                last.pointer("/metadata/job-name").and_then(Value::as_str).map(|j| format!("measured by job {j}"));
-            let lines: Vec<String> = [message].into_iter().chain(job).filter(|l| !l.is_empty()).collect();
+            let message = Some(str_of(m, "message")).filter(|t| !t.is_empty()).unwrap_or_else(|| run_message.clone());
+            let mut lines = vec![message];
+            if let Some(job) = last_measurement(m).pointer("/metadata/job-name").and_then(Value::as_str) {
+                lines.push(format!("measured by job {job}"));
+                lines.extend(job_output(job, job_pods, tails).into_iter().map(|l| format!("last output: {l}")));
+            }
+            lines.retain(|l| !l.is_empty());
             finding(Severity::Error, title, lines.join("\n"), evidence.clone())
         })
+        .collect()
+}
+
+/// The last lines fetched of `job`'s pods' containers; none when its pods are gone.
+fn job_output<'a>(job: &str, job_pods: &[Pod], tails: &'a HashMap<(String, String), Vec<String>>) -> Vec<&'a String> {
+    let of_job = job_pods
+        .iter()
+        .filter(|p| p.metadata.labels.as_ref().and_then(|l| l.get("job-name")).is_some_and(|j| j == job));
+    of_job
+        .flat_map(|p| {
+            let pod = p.metadata.name.clone().unwrap_or_default();
+            let containers = p.spec.iter().flat_map(|s| s.init_containers.iter().flatten().chain(&s.containers));
+            containers.filter_map(move |c| tails.get(&(pod.clone(), c.name.clone()))).collect::<Vec<_>>()
+        })
+        .flatten()
         .collect()
 }
 

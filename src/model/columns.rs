@@ -430,15 +430,16 @@ pub fn selector_string(sel: &LabelSelector) -> Option<String> {
 fn selector(b: Builtin, obj: &DynamicObject) -> Option<String> {
     let spec = obj.data.get("spec")?;
     match b {
-        Builtin::Deployment
-        | Builtin::StatefulSet
-        | Builtin::DaemonSet
-        | Builtin::ReplicaSet
-        | Builtin::Job
-        | Builtin::Rollout => {
+        Builtin::Deployment | Builtin::StatefulSet | Builtin::DaemonSet | Builtin::ReplicaSet | Builtin::Job => {
             let sel: LabelSelector = serde_json::from_value(spec.get("selector")?.clone()).ok()?;
             selector_string(&sel)
         }
+        // One with a `workloadRef` has only the selector its status reports.
+        Builtin::Rollout => spec
+            .get("selector")
+            .and_then(|s| serde_json::from_value::<LabelSelector>(s.clone()).ok())
+            .and_then(|s| selector_string(&s))
+            .or_else(|| obj.data.pointer("/status/selector")?.as_str().filter(|s| !s.is_empty()).map(str::to_owned)),
         Builtin::Service => {
             let map: BTreeMap<String, String> = serde_json::from_value(spec.get("selector")?.clone()).ok()?;
             let parts: Vec<String> = map.iter().map(|(k, v)| format!("{k}={v}")).collect();

@@ -94,7 +94,8 @@ pub struct ExplainInput {
     pub target: DynamicObject,
     pub pods: Vec<Pod>,
     /// A CronJob's jobs, newest first; an Application's child apps; a
-    /// Rollout's ReplicaSets and its latest AnalysisRuns.
+    /// Rollout's ReplicaSets, its latest AnalysisRuns and the pods of their
+    /// failed jobs.
     pub children: Vec<DynamicObject>,
     pub events: Vec<Event>,
     /// A pod target's, or a workload's unscheduled pods' claims (at most `MAX_CLAIMS`), each with its own events.
@@ -181,7 +182,8 @@ pub fn last_runs(input: &ExplainInput) -> Vec<LastRun> {
     let target = input.target.types.as_ref().filter(|t| t.kind == "Pod").and_then(|_| typed::<Pod>(&input.target));
     let (mut crash, mut stopped, mut older) = (Vec::new(), Vec::new(), Vec::new());
     let mut older_pods = 0;
-    for pod in target.iter().chain(&input.pods) {
+    let job_pods = job_pods(input);
+    for pod in target.iter().chain(&input.pods).chain(&job_pods) {
         let restarted = restarts_failed(pod);
         let status = pod.status.as_ref();
         let init = status.and_then(|s| s.init_container_statuses.as_deref()).unwrap_or_default();
@@ -229,6 +231,13 @@ pub fn last_runs(input: &ExplainInput) -> Vec<LastRun> {
     crash.extend(older);
     crash.truncate(MAX_LAST_RUNS);
     crash
+}
+
+/// A Rollout's failed analysis jobs' pods, among its children: their
+/// output says why a job metric failed. Not the target's own pods.
+fn job_pods(input: &ExplainInput) -> Vec<Pod> {
+    let pods = input.children.iter().filter(|o| o.types.as_ref().is_some_and(|t| t.kind == "Pod"));
+    pods.filter_map(typed).collect()
 }
 
 /// The note a partial result adds (an extra fetch didn't come in time).
@@ -284,7 +293,8 @@ pub fn explain(input: &ExplainInput) -> Vec<Finding> {
                 let is = |o: &&DynamicObject| o.types.as_ref().is_some_and(|t| t.kind == kind);
                 input.children.iter().filter(is).cloned().collect()
             };
-            argo::rollout_findings(t, &of("AnalysisRun"), &of("ReplicaSet"), input.now)
+            let (runs, sets) = (of("AnalysisRun"), of("ReplicaSet"));
+            argo::rollout_findings(t, &runs, &sets, &job_pods(input), &input.previous_tail, input.now)
         }
         _ => Vec::new(),
     };

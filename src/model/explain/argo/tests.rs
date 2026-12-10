@@ -707,7 +707,7 @@ fn a_rollout_at_a_pause_step_is_a_warning_naming_the_step_and_its_replicasets() 
 fn a_pause_step_with_a_duration_says_it() {
     let mut r = canary_paused();
     r.data["spec"]["strategy"]["canary"]["steps"][1] = json!({"pause": {"duration": "30m"}});
-    let found = rollout_findings(&r, &[], &[], NOW);
+    let found = rollout_findings(&r, &[], &[], &[], &HashMap::new(), NOW);
     assert_eq!(titles(&found), ["paused at step 1/2 (pause step, 30m)"]);
     assert_eq!(found[0].detail, "paused 10m ago");
 }
@@ -718,7 +718,7 @@ fn a_rollout_paused_by_hand_says_so() {
     r.data["spec"]["paused"] = json!(true);
     r.data["status"]["pauseConditions"] = json!([]);
     r.data["status"]["message"] = json!("manually paused");
-    let found = rollout_findings(&r, &[], &[], NOW);
+    let found = rollout_findings(&r, &[], &[], &[], &HashMap::new(), NOW);
     assert_eq!(titles(&found), ["paused by user"]);
     assert_eq!(found[0].severity, Severity::Warn);
 }
@@ -777,10 +777,10 @@ fn a_failed_metric_shows_its_last_measurements_message_else_value() {
         "c7496c9dd",
         status(json!({"phase": "Failed", "message": "exit code 1"})),
     );
-    let found = rollout_findings(&r, &[ar], &[], NOW);
+    let found = rollout_findings(&r, &[ar], &[], &[], &HashMap::new(), NOW);
     find(&found, "analysis smoke-test failed: metric job-check Failed (exit code 1)");
     let ar = analysis_run("smoke-test", ABORTED_UID, "c7496c9dd", status(json!({"phase": "Failed", "value": "0.42"})));
-    let found = rollout_findings(&r, &[ar], &[], NOW);
+    let found = rollout_findings(&r, &[ar], &[], &[], &HashMap::new(), NOW);
     find(&found, "analysis smoke-test failed: metric job-check Failed (0.42)");
 }
 
@@ -788,7 +788,7 @@ fn a_failed_metric_shows_its_last_measurements_message_else_value() {
 fn an_analysis_run_of_an_older_revision_is_history() {
     let mut old = always_fail();
     old.metadata.labels.as_mut().unwrap().insert("rollouts-pod-template-hash".into(), "564c84b75b".into());
-    let found = rollout_findings(&canary_aborted(), &[old], &[], NOW);
+    let found = rollout_findings(&canary_aborted(), &[old], &[], &[], &HashMap::new(), NOW);
     assert!(!found.iter().any(|f| f.title.starts_with("analysis")), "{:?}", titles(&found));
 }
 
@@ -842,4 +842,113 @@ fn the_rollouts_own_abort_event_is_evidence_not_a_second_finding() {
     ];
     let found = explain(&i);
     assert!(!found.iter().any(|f| f.title.starts_with("RolloutAborted")), "{:?}", titles(&found));
+}
+
+const JOB: &str = "424c41c6-2709-47ed-85db-29cb58c28e6a.always-fail.1";
+const JOB_POD: &str = "424c41c6-2709-47ed-85db-29cb58c28e6a.always-fail.1-mcft4";
+
+/// The dev cluster's `always-fail` job pod: its check exited 1.
+fn always_fail_pod() -> DynamicObject {
+    obj(json!({"apiVersion": "v1", "kind": "Pod",
+        "metadata": {"name": JOB_POD, "namespace": "rollouts", "uid": "da49d1b5-7bf9-42a5-8800-cb8be2793c94",
+            "labels": {"batch.kubernetes.io/job-name": JOB, "job-name": JOB,
+                "controller-uid": "89a5c661-0bbd-4fbe-b707-61da054b8d01"}},
+        "spec": {"restartPolicy": "Never", "containers": [{"name": "fail", "image": "busybox:1.36",
+            "command": ["sh", "-c", "echo 'check failed' >&2; exit 1"]}]},
+        "status": {"phase": "Failed", "containerStatuses": [{"name": "fail", "ready": false, "restartCount": 0,
+            "started": false, "image": "docker.io/library/busybox:1.36", "imageID": "", "lastState": {},
+            "state": {"terminated": {"exitCode": 1, "reason": "Error",
+                "startedAt": ts(-604), "finishedAt": ts(-604)}}}]}}))
+}
+
+#[test]
+fn a_failed_job_metric_quotes_its_job_pods_last_output() {
+    let mut children = aborted_replicasets();
+    children.extend([always_fail(), always_fail_pod()]);
+    let mut i = rollout_input(canary_aborted(), children);
+    // The job pod's failed run is one of those whose last lines are fetched.
+    let runs = crate::model::explain::last_runs(&i);
+    assert!(runs.iter().any(|r| r.pod == JOB_POD && r.container == "fail" && !r.previous), "{runs:?}");
+    i.previous_tail.insert((JOB_POD.into(), "fail".into()), vec!["check failed".into()]);
+    let found = explain(&i);
+    let f = find(&found, "analysis canary-aborted-c7496c9dd-2-1 failed: metric always-fail Failed");
+    assert_eq!(f.detail, format!("{ANALYSIS_MESSAGE}\nmeasured by job {JOB}\nlast output: check failed"));
+    // The job pod is the analysis's, not one of the Rollout's own pods.
+    assert!(!found.iter().any(|f| f.title.starts_with(JOB_POD)), "{:?}", titles(&found));
+}
+
+#[test]
+fn the_failed_jobs_of_a_rollout_are_its_current_runs_failed_job_measurements_at_most_two() {
+    assert_eq!(failed_jobs(&canary_aborted(), &[always_fail()]), [("rollouts".to_owned(), JOB.to_owned())]);
+    let mut old = always_fail();
+    old.metadata.labels.as_mut().unwrap().insert("rollouts-pod-template-hash".into(), "564c84b75b".into());
+    assert!(failed_jobs(&canary_aborted(), &[old]).is_empty());
+    let mut three = always_fail();
+    let m = three.data["status"]["metricResults"][0].clone();
+    let mut metrics = vec![];
+    for n in 0..3 {
+        let mut m = m.clone();
+        m["measurements"][0]["metadata"]["job-name"] = json!(format!("job-{n}"));
+        metrics.push(m);
+    }
+    three.data["status"]["metricResults"] = json!(metrics);
+    assert_eq!(failed_jobs(&canary_aborted(), &[three]).len(), 2);
+}
+
+#[test]
+fn a_unitless_pause_duration_is_seconds() {
+    let mut r = canary_paused();
+    r.data["spec"]["strategy"]["canary"]["steps"][1] = json!({"pause": {"duration": "30"}});
+    assert_eq!(
+        titles(&rollout_findings(&r, &[], &[], &[], &HashMap::new(), NOW)),
+        ["paused at step 1/2 (pause step, 30s)"]
+    );
+}
+
+#[test]
+fn a_pause_for_an_inconclusive_analysis_names_the_metric() {
+    let mut r = canary_aborted();
+    r.data["status"]["abort"] = json!(false);
+    r.data["status"]["phase"] = json!("Paused");
+    r.data["status"]["pauseConditions"] = json!([{"reason": "InconclusiveAnalysisRun", "startTime": ts(-600)}]);
+    let ar = analysis_run(
+        "error-rate-run",
+        ABORTED_UID,
+        "c7496c9dd",
+        json!({"phase": "Inconclusive", "metricResults": [
+            {"name": "success", "phase": "Successful", "measurements": [{"phase": "Successful", "value": "1"}]},
+            {"name": "error-rate", "phase": "Inconclusive",
+             "measurements": [{"phase": "Inconclusive", "value": "0.07"}]}]}),
+    );
+    let found = rollout_findings(&r, &[ar], &[], &[], &HashMap::new(), NOW);
+    let f = find(&found, "paused: analysis inconclusive");
+    assert_eq!(f.severity, Severity::Warn);
+    assert_eq!(f.detail, "paused 10m ago\nanalysis error-rate-run: metric error-rate Inconclusive (0.07)");
+    assert!(
+        matches!(&f.evidence, Evidence::Object { kind, name, .. } if kind == "analysisruns" && name == "error-rate-run")
+    );
+}
+
+#[test]
+fn a_blue_green_paused_before_promotion_lists_its_preview_and_active_replicasets() {
+    let r = rollout(
+        "bg",
+        "uid-bg",
+        json!({"replicas": 2, "selector": {"matchLabels": {"app": "bg"}},
+            "strategy": {"blueGreen": {"activeService": "bg-active", "previewService": "bg-preview",
+                "autoPromotionEnabled": false}}}),
+        json!({"phase": "Paused", "availableReplicas": 2, "replicas": 4, "currentPodHash": "7d9f8c6b5",
+            "stableRS": "5c4b3a2f1", "message": "BlueGreenPause",
+            "pauseConditions": [{"reason": "BlueGreenPause", "startTime": ts(-600)}],
+            "blueGreen": {"activeSelector": "5c4b3a2f1", "previewSelector": "7d9f8c6b5"}}),
+    );
+    let sets = [replicaset("bg-5c4b3a2f1", "uid-bg", 2, 2), replicaset("bg-7d9f8c6b5", "uid-bg", 2, 2)];
+    let found = rollout_findings(&r, &[], &sets, &[], &HashMap::new(), NOW);
+    let f = find(&found, "paused before promotion");
+    assert_eq!(f.severity, Severity::Warn);
+    assert_eq!(
+        f.detail,
+        "paused 10m ago, until promoted\npreview bg-7d9f8c6b5: 2/2 ready\nactive bg-5c4b3a2f1: 2/2 ready"
+    );
+    assert_eq!(headline(&input(r)), "Rollout/bg is Paused");
 }

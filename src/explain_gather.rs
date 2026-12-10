@@ -18,7 +18,7 @@ use crate::app::views::is_error;
 use crate::app::{LogView, ObjectRef};
 use crate::cluster::{Cluster, LogOpts, LogTarget};
 use crate::model::columns::selector_string;
-use crate::model::explain::argo::{MAX_DEEP, child_apps, deep_candidates};
+use crate::model::explain::argo::{MAX_DEEP, child_apps, deep_candidates, failed_jobs};
 use crate::model::explain::{ExplainInput, LastRun, MAX_CLAIMS, explain, last_runs, unplaced_pods, wants_nodes};
 use crate::model::registry::{Registry, ResourceKind};
 
@@ -168,6 +168,7 @@ async fn gather_one(
     let pods_kind = registry.lookup("pods").ok_or("pods are not served")?;
 
     let mut children = Vec::new();
+    let mut timed_out = false;
     let pods = match kind.as_str() {
         "Deployment" | "StatefulSet" | "ReplicaSet" | "DaemonSet" | "Job" => {
             pods_of(cluster, pods_kind, namespace.as_deref(), &obj).await?
@@ -181,11 +182,14 @@ async fn gather_one(
             }
         }
         "Rollout" if target.kind.group == "argoproj.io" => {
-            let (pods, owned) = futures::join!(
+            let (pods, (owned, hung)) = futures::join!(
                 pods_of(cluster, pods_kind, namespace.as_deref(), &obj),
                 rollout_owned(cluster, registry, namespace.as_deref(), &obj),
             );
             children = owned;
+            let (job_pods, jobs_hung) = failed_job_pods(cluster, pods_kind, &obj, &children).await;
+            children.extend(job_pods);
+            timed_out = hung || jobs_hung;
             pods?
         }
         _ => Vec::new(),
@@ -205,7 +209,7 @@ async fn gather_one(
         previous_tail: HashMap::new(),
         nodes: Vec::new(),
         deep: Vec::new(),
-        timed_out: false,
+        timed_out,
         now,
     };
     let runs = last_runs(&input);
@@ -375,8 +379,9 @@ fn typed<K: DeserializeOwned>(obj: &DynamicObject) -> Option<K> {
     serde_json::to_value(obj).ok().and_then(|v| serde_json::from_value(v).ok())
 }
 
-/// The pods `owner`'s `spec.selector` picks. No selector, no pods: an empty
-/// one would match every pod in the namespace.
+/// The pods `owner`'s `spec.selector` picks, else its `status.selector` (a
+/// Rollout with a `workloadRef` has only that). No selector, no pods: an
+/// empty one would match every pod in the namespace.
 async fn pods_of(
     cluster: &dyn Cluster,
     pods: &ResourceKind,
@@ -387,7 +392,8 @@ async fn pods_of(
         .data
         .pointer("/spec/selector")
         .and_then(|v| serde_json::from_value::<LabelSelector>(v.clone()).ok())
-        .and_then(|s| selector_string(&s));
+        .and_then(|s| selector_string(&s))
+        .or_else(|| owner.data.pointer("/status/selector")?.as_str().filter(|s| !s.is_empty()).map(str::to_owned));
     let Some(selector) = selector else { return Ok(Vec::new()) };
     let listed =
         cluster.list(pods, namespace, Some(&selector), None).await.map_err(|e| format!("listing pods: {e}"))?;
@@ -421,49 +427,78 @@ const OWNED_TIMEOUT: Duration = Duration::from_secs(2);
 /// A Rollout's ReplicaSets, then its newest [`MAX_ANALYSIS_RUNS`]
 /// AnalysisRuns, found by owner reference. Those that can't be listed, or
 /// don't come in time, are left out: the Rollout's own status still says
-/// what is wrong.
+/// what is wrong. True when a list didn't come in time.
 async fn rollout_owned(
     cluster: &dyn Cluster,
     registry: &Registry,
     namespace: Option<&str>,
     rollout: &DynamicObject,
-) -> Vec<DynamicObject> {
-    let Some(uid) = rollout.metadata.uid.as_deref() else { return Vec::new() };
+) -> (Vec<DynamicObject>, bool) {
+    let Some(uid) = rollout.metadata.uid.as_deref() else { return (Vec::new(), false) };
     let owned = |kind: Option<&ResourceKind>| {
         let kind = kind.cloned();
         async move {
-            let Some(kind) = kind else { return Vec::new() };
+            let Some(kind) = kind else { return (Vec::new(), false) };
             let listed = tokio::time::timeout(OWNED_TIMEOUT, cluster.list(&kind, namespace, None, None)).await;
             let mut found: Vec<DynamicObject> = match listed {
                 Ok(Ok(list)) => list
                     .into_iter()
                     .filter(|o| o.metadata.owner_references.iter().flatten().any(|r| r.uid == uid))
                     // A list's items may come without their kind: explain tells them apart by it.
-                    .map(|mut o| {
-                        o.types.get_or_insert_with(|| kube::core::TypeMeta {
-                            api_version: kind.api_version(),
-                            kind: kind.kind.clone(),
-                        });
-                        o
-                    })
+                    .map(|o| with_kind(o, &kind))
                     .collect(),
                 Ok(Err(e)) => {
                     tracing::debug!("{} of a rollout: {e}", kind.plural);
                     Vec::new()
                 }
-                Err(_) => Vec::new(),
+                Err(_) => return (Vec::new(), true),
             };
             found.sort_by(|a, b| b.metadata.creation_timestamp.cmp(&a.metadata.creation_timestamp));
-            found
+            (found, false)
         }
     };
-    let (mut sets, mut runs) = futures::join!(
+    let ((mut sets, sets_hung), (mut runs, runs_hung)) = futures::join!(
         owned(registry.lookup_kind("apps", "ReplicaSet")),
         owned(registry.lookup_kind("argoproj.io", "AnalysisRun")),
     );
     runs.truncate(MAX_ANALYSIS_RUNS);
     sets.append(&mut runs);
-    sets
+    (sets, sets_hung || runs_hung)
+}
+
+/// A list's items may come without their kind: explain tells a Rollout's
+/// children apart by it.
+fn with_kind(mut o: DynamicObject, kind: &ResourceKind) -> DynamicObject {
+    o.types.get_or_insert_with(|| kube::core::TypeMeta { api_version: kind.api_version(), kind: kind.kind.clone() });
+    o
+}
+
+/// The pods of the jobs whose failed measurements ended `rollout`'s
+/// current analysis (see [`failed_jobs`]), by their `job-name` label, each
+/// list bounded. A job whose pods are gone has none; true when a list
+/// didn't come in time.
+async fn failed_job_pods(
+    cluster: &dyn Cluster,
+    pods: &ResourceKind,
+    rollout: &DynamicObject,
+    children: &[DynamicObject],
+) -> (Vec<DynamicObject>, bool) {
+    let runs: Vec<DynamicObject> =
+        children.iter().filter(|o| o.types.as_ref().is_some_and(|t| t.kind == "AnalysisRun")).cloned().collect();
+    let listed = join_all(failed_jobs(rollout, &runs).into_iter().map(|(ns, job)| async move {
+        let selector = format!("job-name={job}");
+        match tokio::time::timeout(OWNED_TIMEOUT, cluster.list(pods, Some(&ns), Some(&selector), None)).await {
+            Ok(Ok(list)) => Some(list.into_iter().map(|p| with_kind(p, pods)).collect()),
+            Ok(Err(e)) => {
+                tracing::debug!("pods of job {job}: {e}");
+                Some(Vec::new())
+            }
+            Err(_) => None,
+        }
+    }))
+    .await;
+    let hung = listed.iter().any(Option::is_none);
+    (listed.into_iter().flatten().flatten().collect(), hung)
 }
 
 /// With at most this many uids, one server-side `events_for` each is cheaper
@@ -1167,11 +1202,97 @@ mod tests {
                 "spec": {"selector": {"matchLabels": {"app": "web"}}}})),
         );
         c.insert("replicasets", owned_by(named("apps/v1", "ReplicaSet", "web-a", "2026-01-01T00:00:00Z"), "r1"));
+        let registry = with_rollouts();
+        // An error is just left out.
+        c.list_failing = vec!["analysisruns".into(), "replicasets".into()];
+        let input = gather(&c, &registry, &rollout_target("web"), 0).await.unwrap();
+        assert!(input.children.is_empty() && !input.timed_out);
+        // One that doesn't come in time is said.
         c.list_failing = vec!["analysisruns".into()];
         c.list_hanging = vec!["replicasets".into()];
+        let input = gather(&c, &registry, &rollout_target("web"), 0).await.unwrap();
+        assert!(input.children.is_empty() && input.timed_out);
+    }
+
+    /// A Rollout `web` (current revision `abc`) whose AnalysisRun's job metric failed in job `job-1`.
+    fn rollout_with_failed_job(c: &FakeCluster, spec: serde_json::Value) {
+        c.insert(
+            "rollouts",
+            obj(json!({"apiVersion": "argoproj.io/v1alpha1", "kind": "Rollout",
+                "metadata": {"name": "web", "namespace": "shop", "uid": "r1"},
+                "spec": spec,
+                "status": {"currentPodHash": "abc", "phase": "Degraded", "abort": true}})),
+        );
+        let mut run = owned_by(named("argoproj.io/v1alpha1", "AnalysisRun", "run", "2026-01-01T00:00:00Z"), "r1");
+        run.metadata.labels = Some([("rollouts-pod-template-hash".to_owned(), "abc".to_owned())].into());
+        run.data["status"] = json!({"phase": "Failed", "metricResults": [{"name": "check", "phase": "Failed",
+            "measurements": [{"phase": "Failed",
+                "metadata": {"job-name": "job-1", "job-namespace": "shop"}}]}]});
+        c.insert("analysisruns", run);
+    }
+
+    fn job_pod(name: &str, job: &str) -> DynamicObject {
+        obj(json!({"apiVersion": "v1", "kind": "Pod",
+            "metadata": {"name": name, "namespace": "shop", "uid": format!("uid-{name}"), "labels": {"job-name": job}},
+            "spec": {"restartPolicy": "Never", "containers": [{"name": "fail", "image": "busybox"}]},
+            "status": {"phase": "Failed", "containerStatuses": [{"name": "fail", "ready": false, "restartCount": 0,
+                "image": "busybox", "imageID": "",
+                "state": {"terminated": {"exitCode": 1, "reason": "Error"}}}]}}))
+    }
+
+    #[tokio::test]
+    async fn gather_a_rollout_fetches_its_failed_analysis_jobs_pod_and_last_output() {
+        let mut c = FakeCluster::new();
+        rollout_with_failed_job(&c, json!({"selector": {"matchLabels": {"app": "web"}}}));
+        c.insert("pods", job_pod("job-1-x", "job-1"));
+        c.insert("pods", job_pod("job-2-x", "job-2"));
+        c.log_lines.insert("shop/job-1-x/fail".into(), vec!["check failed".into()]);
+        let registry = ExplainKinds::from_registry(&with_rollouts()).registry();
+        let input = gather(&c, &registry, &rollout_target("web"), 0).await.unwrap();
+        let pods: Vec<_> = input
+            .children
+            .iter()
+            .filter(|o| o.types.as_ref().is_some_and(|t| t.kind == "Pod"))
+            .filter_map(|o| o.metadata.name.clone())
+            .collect();
+        assert_eq!(pods, ["job-1-x"], "only the failed job's");
+        assert!(input.pods.is_empty(), "not one of the Rollout's own pods");
+        assert_eq!(
+            input.previous_tail.get(&("job-1-x".to_owned(), "fail".to_owned())),
+            Some(&vec!["check failed".to_owned()])
+        );
+        assert!(!input.timed_out);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_jobs_pods_that_do_not_come_in_time_are_left_out_and_said() {
+        let mut c = FakeCluster::new();
+        // No selector: the Rollout's own pods aren't listed (a hang there would fail the report).
+        rollout_with_failed_job(&c, json!({}));
+        c.insert("pods", job_pod("job-1-x", "job-1"));
+        c.list_hanging = vec!["pods".into()];
         let registry = with_rollouts();
         let input = gather(&c, &registry, &rollout_target("web"), 0).await.unwrap();
-        assert!(input.children.is_empty());
+        assert!(input.children.iter().all(|o| o.types.as_ref().is_none_or(|t| t.kind != "Pod")));
+        assert!(input.timed_out);
+    }
+
+    #[tokio::test]
+    async fn gather_a_rollout_without_a_spec_selector_uses_its_status_selector() {
+        let c = FakeCluster::new();
+        c.insert(
+            "rollouts",
+            obj(json!({"apiVersion": "argoproj.io/v1alpha1", "kind": "Rollout",
+                "metadata": {"name": "web", "namespace": "shop", "uid": "r1"},
+                "spec": {"workloadRef": {"apiVersion": "apps/v1", "kind": "Deployment", "name": "web"}},
+                "status": {"selector": "app=web"}})),
+        );
+        c.insert("pods", pod("web-1", "p1", "web"));
+        c.insert("pods", pod("db-1", "p2", "db"));
+        let registry = with_rollouts();
+        let input = gather(&c, &registry, &rollout_target("web"), 0).await.unwrap();
+        let pods: Vec<_> = input.pods.iter().filter_map(|p| p.metadata.name.clone()).collect();
+        assert_eq!(pods, ["web-1"]);
     }
 
     #[test]

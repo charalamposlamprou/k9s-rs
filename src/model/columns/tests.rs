@@ -511,6 +511,21 @@ fn rollout() {
 }
 
 #[test]
+fn a_rollout_without_a_spec_selector_opens_its_pods_by_its_status_selector() {
+    let (_, r) = argo_row(
+        "Rollout",
+        "rollouts",
+        json!({
+            "apiVersion": "argoproj.io/v1alpha1", "kind": "Rollout",
+            "metadata": {"name": "web", "namespace": "rollouts"},
+            "spec": {"workloadRef": {"apiVersion": "apps/v1", "kind": "Deployment", "name": "web"}},
+            "status": {"selector": "app=web"}
+        }),
+    );
+    assert_eq!(r.selector.as_deref(), Some("app=web"));
+}
+
+#[test]
 fn rollout_health_and_blue_green() {
     let (_, r) = argo_row(
         "Rollout",
