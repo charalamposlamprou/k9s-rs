@@ -420,6 +420,44 @@ spec:
         image: busybox:1.36
         command: [sleep, "1000000"]
         readinessProbe: {exec: {command: ["false"]}, periodSeconds: 3}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: deploy-unschedulable}
+spec:
+  replicas: 3
+  selector: {matchLabels: {app: deploy-unschedulable}}
+  template:
+    metadata: {labels: {app: deploy-unschedulable}}
+    spec:
+      nodeSelector: {disk: nvme-k9srs}
+      containers:
+      - name: app
+        image: busybox:1.36
+        command: [sleep, "1000000"]
+        resources: {requests: {cpu: "64"}}
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata: {name: sts-pvc-pending}
+spec:
+  serviceName: sts-pvc-pending
+  replicas: 2
+  selector: {matchLabels: {app: sts-pvc-pending}}
+  template:
+    metadata: {labels: {app: sts-pvc-pending}}
+    spec:
+      containers:
+      - name: app
+        image: busybox:1.36
+        command: [sleep, "1000000"]
+        volumeMounts: [{name: data, mountPath: /data}]
+  volumeClaimTemplates:
+  - metadata: {name: data}
+    spec:
+      accessModes: [ReadWriteOnce]
+      storageClassName: no-such-class
+      resources: {requests: {storage: 1Gi}}
 YAML
   echo "dev-cluster: faults created in namespace faults (give them a minute to fail)"
 }
