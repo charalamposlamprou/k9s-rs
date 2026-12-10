@@ -7,9 +7,9 @@ use kube::core::DynamicObject;
 use serde_json::Value;
 
 use super::{Evidence, Finding, Group, Severity, finding, object_evidence};
-use crate::app::ObjectRef;
 use crate::model::age;
 use crate::model::argo::app_summary;
+use crate::model::registry::{ObjectRef, Registry};
 
 /// Deep explains per Application explain, at most.
 pub const MAX_DEEP: usize = 3;
@@ -19,6 +19,19 @@ pub const DEEP_KINDS: [&str; 5] = ["Deployment", "StatefulSet", "DaemonSet", "Ro
 const RUNNING_TOO_LONG: i64 = 300;
 /// OutOfSync resources listed, before `… and N more`.
 const MAX_OUT_OF_SYNC: usize = 10;
+
+/// The detail of an app that is not fine with no finding saying why.
+pub const NO_MESSAGE: &str = "Argo CD gives no message";
+
+/// How [`Evidence::Object`] names a resource's kind: by its plural, from the
+/// deep explain's target or the built-in kinds; a kind neither knows, by its
+/// lowercase name (the registry knows that too, as the singular).
+fn plural(group: &str, kind: &str, deep: Option<&ObjectRef>) -> String {
+    match deep {
+        Some(o) => o.kind.plural.clone(),
+        None => Registry::builtin().lookup_kind(group, kind).map_or_else(|| kind.to_lowercase(), |k| k.plural.clone()),
+    }
+}
 
 /// One of `status.resources`.
 struct Resource<'a> {
@@ -129,7 +142,11 @@ pub fn app_findings(app: &DynamicObject, deep: &[(ObjectRef, Vec<Finding>)], now
                     continue;
                 }
                 let s = |k: &str| r[k].as_str().unwrap_or_default();
-                lines.push(format!("{}: {}", label(s("kind"), s("namespace"), s("name")), s("message").trim()));
+                let what = label(s("kind"), s("namespace"), s("name"));
+                lines.push(match s("message").trim() {
+                    "" => what,
+                    m => format!("{what}: {m}"),
+                });
             }
             lines.retain(|l| !l.is_empty());
             out.push(finding(Severity::Error, "last sync failed", lines.join("\n"), this.clone()));
@@ -178,28 +195,40 @@ pub fn app_findings(app: &DynamicObject, deep: &[(ObjectRef, Vec<Finding>)], now
                 && o.namespace.as_deref().unwrap_or_default() == r.namespace
         });
         // What the object's own explain found first, indented under it.
-        if let Some(top) = explained.and_then(|(_, found)| found.iter().find(|f| f.counts())) {
+        let top = explained.and_then(|(_, found)| found.iter().find(|f| f.counts()));
+        if let Some(top) = top {
             lines.push(format!("  {}", top.title));
             lines.extend(top.detail.lines().map(str::trim_end).filter(|l| !l.is_empty()).map(|l| format!("    {l}")));
         }
-        let evidence = Evidence::Object {
-            kind: r.kind.to_lowercase(),
-            namespace: Some(r.namespace.to_owned()).filter(|n| !n.is_empty()),
-            name: r.name.to_owned(),
-            uid: None,
+        // The failing pod or container, when the deep explain found it; else the resource.
+        let evidence = match top {
+            Some(top) => top.evidence.clone(),
+            None => Evidence::Object {
+                kind: plural(r.group, r.kind, explained.map(|(o, _)| o)),
+                namespace: Some(r.namespace.to_owned()).filter(|n| !n.is_empty()),
+                name: r.name.to_owned(),
+                uid: None,
+            },
         };
         out.push(finding(severity, format!("{} {}", r.label(), r.health), lines.join("\n"), evidence));
     }
 
-    if out.is_empty()
-        && let Some((phase, at)) = summary.last_op
-    {
-        let mut buf = age::AgeBuf::default();
-        let mut title = format!("last sync {phase} {} ago", age::format(at, now, &mut buf));
-        if !summary.revision.is_empty() {
-            title.push_str(&format!(" at {}", summary.revision));
+    if out.is_empty() {
+        let fine =
+            matches!(summary.health.as_str(), "Healthy" | "Progressing" | "Suspended") && summary.sync != "Unknown";
+        if !fine {
+            // Not fine, and Argo CD says nothing about why: what is known, and no guess.
+            let severity = if summary.health == "Degraded" { Severity::Error } else { Severity::Warn };
+            let title = format!("Application is {} and {}", summary.sync, summary.health);
+            out.push(finding(severity, title, NO_MESSAGE, this));
+        } else if let Some((phase, at)) = summary.last_op {
+            let mut buf = age::AgeBuf::default();
+            let mut title = format!("last sync {phase} {} ago", age::format(at, now, &mut buf));
+            if !summary.revision.is_empty() {
+                title.push_str(&format!(" at {}", summary.revision));
+            }
+            return vec![finding(Severity::Info, title, "", this).in_group(Group::Healthy)];
         }
-        return vec![finding(Severity::Info, title, "", this).in_group(Group::Healthy)];
     }
     out.into_iter().map(|f| f.in_group(Group::Rollout)).collect()
 }

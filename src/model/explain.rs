@@ -13,7 +13,7 @@ use kube::core::DynamicObject;
 use serde::de::DeserializeOwned;
 
 use super::{age, columns, pod_status, quantity};
-use crate::app::ObjectRef;
+use crate::model::registry::ObjectRef;
 
 pub mod argo;
 mod placement;
@@ -229,6 +229,9 @@ pub fn last_runs(input: &ExplainInput) -> Vec<LastRun> {
     crash
 }
 
+/// The note a partial result adds (an extra fetch didn't come in time).
+const TIMED_OUT: &str = "some details timed out";
+
 /// Warning events older than this no longer say anything about now.
 const EVENT_WINDOW: i64 = 3600;
 /// `deletionTimestamp` already includes the grace period; this much longer means a hung finalizer or kubelet.
@@ -264,13 +267,19 @@ pub fn explain(input: &ExplainInput) -> Vec<Finding> {
             // OperationCompleted warning says, and an older one is history.
             consume(&mut consumed, t, &["OperationCompleted"]);
             let mut out = argo::app_findings(t, &input.deep, input.now);
-            out.extend(argo::child_findings(t, &input.children));
+            let children = argo::child_findings(t, &input.children);
+            // Its children say why an app of apps is not fine.
+            if !children.is_empty() {
+                out.retain(|f| f.detail != argo::NO_MESSAGE);
+            }
+            out.extend(children);
             out
         }
         _ => Vec::new(),
     };
+    // A note, not a finding: it stays beside what was found, or nothing.
     if input.timed_out {
-        out.push(finding(Severity::Info, "some details timed out", "", Evidence::None));
+        out.push(finding(Severity::Info, TIMED_OUT, "", Evidence::None).in_group(Group::Healthy));
     }
     // A workload's own pods; a pod target is already covered above.
     if kind != "Pod" {
@@ -299,7 +308,7 @@ pub fn explain(input: &ExplainInput) -> Vec<Finding> {
     out.extend(warning_events(&input.events, input.now, &consumed, &pods));
     // A healthy object's notes (an app's last sync) are only for when nothing is wrong.
     if out.iter().any(Finding::counts) {
-        out.retain(|f| f.group != Group::Healthy);
+        out.retain(|f| f.group != Group::Healthy || f.title == TIMED_OUT);
     }
     if out.iter().all(|f| f.group == Group::Healthy) {
         out.insert(0, finding(Severity::Info, "No problems found", "", Evidence::None).in_group(Group::Healthy));

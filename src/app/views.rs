@@ -10,6 +10,7 @@ use crate::feed::{PodCounts, WatchHealth};
 use crate::model::explain::Finding;
 use crate::model::filter::Filter;
 use crate::model::pod_status::LastTermination;
+pub use crate::model::registry::ObjectRef;
 use crate::model::registry::ResourceKind;
 use crate::model::table::TableModel;
 
@@ -98,24 +99,6 @@ impl TableView {
         match self.mode {
             TableMode::AppResources { .. } => true,
             _ => self.mode == TableMode::Resource && self.kind.namespaced && self.namespace.is_none(),
-        }
-    }
-}
-
-/// An object, as YAML and describe need it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ObjectRef {
-    pub kind: ResourceKind,
-    pub namespace: Option<String>,
-    pub name: String,
-}
-
-impl ObjectRef {
-    /// "secret shop/db", "node kind-control-plane".
-    pub fn label(&self) -> String {
-        match &self.namespace {
-            Some(ns) => format!("{} {ns}/{}", self.kind.singular, self.name),
-            None => format!("{} {}", self.kind.singular, self.name),
         }
     }
 }

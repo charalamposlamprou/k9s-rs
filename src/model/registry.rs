@@ -63,6 +63,24 @@ impl ResourceKind {
     }
 }
 
+/// An object, as YAML and describe need it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObjectRef {
+    pub kind: ResourceKind,
+    pub namespace: Option<String>,
+    pub name: String,
+}
+
+impl ObjectRef {
+    /// "secret shop/db", "node kind-control-plane".
+    pub fn label(&self) -> String {
+        match &self.namespace {
+            Some(ns) => format!("{} {ns}/{}", self.kind.singular, self.name),
+            None => format!("{} {}", self.kind.singular, self.name),
+        }
+    }
+}
+
 /// Our own short names, on top of what the API server advertises.
 /// (alias, plural.group)
 const ALIASES: &[(&str, &str)] = &[

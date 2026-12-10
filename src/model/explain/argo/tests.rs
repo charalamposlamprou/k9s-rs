@@ -272,7 +272,7 @@ fn an_unhealthy_resource_is_a_finding_with_its_health_message() {
     assert_eq!(
         f.evidence,
         Evidence::Object {
-            kind: "deployment".into(),
+            kind: "deployments".into(),
             namespace: Some("degraded".into()),
             name: "kustomize-guestbook-ui".into(),
             uid: None,
@@ -286,7 +286,7 @@ fn an_unhealthy_resource_is_a_finding_with_its_health_message() {
     a.data["status"]["resources"][0]["health"] = json!({"status": "Suspended"});
     a.data["status"]["resources"][1]["health"] = json!({"status": "Progressing"});
     let found = app_findings(&a, &[], NOW);
-    assert!(found.iter().all(|f| f.group == Group::Healthy), "{:?}", titles(&found));
+    assert_eq!(titles(&found), ["Application is Synced and Degraded"], "no resource is a problem");
 }
 
 fn deployments() -> ResourceKind {
@@ -456,4 +456,92 @@ fn an_app_of_apps_lists_a_drifted_child_app_among_its_out_of_sync_resources() {
     let a = root(&[("example.guestbook", "OutOfSync"), ("example.ok", "Synced")]);
     let found = app_findings(&a, &[], NOW);
     assert_eq!(find(&found, "1 resource OutOfSync").detail, "Application argocd/example.guestbook");
+}
+
+#[test]
+fn an_unhealthy_app_with_no_message_says_what_is_known_and_no_more() {
+    let a = app(
+        "quiet",
+        auto_spec("x"),
+        json!({"health": {"status": "Degraded"}, "operationState": succeeded(-300), "resources": [],
+            "sync": {"revision": SHA, "status": "Synced"}}),
+    );
+    let found = explain(&input(a));
+    assert_eq!(titles(&found), ["Application is Synced and Degraded"]);
+    assert_eq!((found[0].severity, found[0].group), (Severity::Error, Group::Rollout));
+    assert_eq!(found[0].detail, "Argo CD gives no message");
+    // Unknown sync, or Missing health: a warning.
+    let a = app("u", auto_spec("x"), json!({"health": {"status": "Healthy"}, "sync": {"status": "Unknown"}}));
+    let found = explain(&input(a));
+    assert_eq!(titles(&found), ["Application is Unknown and Healthy"]);
+    assert_eq!(found[0].severity, Severity::Warn);
+    let a = app("m", auto_spec("x"), json!({"health": {"status": "Missing"}, "sync": {"status": "Synced"}}));
+    assert_eq!(titles(&explain(&input(a))), ["Application is Synced and Missing"]);
+    // Progressing and Suspended are not problems.
+    let a = app("p", auto_spec("x"), json!({"health": {"status": "Progressing"}, "sync": {"status": "Synced"}}));
+    assert_eq!(titles(&explain(&input(a))), ["No problems found"]);
+}
+
+#[test]
+fn a_degraded_app_of_apps_is_explained_by_its_children_not_the_no_message_line() {
+    let mut a = root(&[("example.guestbook", "Synced")]);
+    a.data["status"]["health"]["status"] = json!("Degraded");
+    let mut sick = degraded();
+    sick.metadata.name = Some("example.guestbook".into());
+    let mut i = input(a);
+    i.children = vec![sick];
+    assert_eq!(titles(&explain(&i)), ["child app example.guestbook is Synced and Degraded"]);
+}
+
+#[test]
+fn some_details_timed_out_is_a_note_not_a_finding() {
+    let mut i = input(ok_guestbook());
+    i.timed_out = true;
+    let found = explain(&i);
+    assert_eq!(
+        titles(&found),
+        ["No problems found", "last sync Succeeded 5m ago at 8088f4c", "some details timed out"]
+    );
+    assert!(!found.iter().any(Finding::counts));
+    // Beside problems it stays, still not counted.
+    let mut i = input(degraded());
+    i.timed_out = true;
+    let found = explain(&i);
+    assert!(!find(&found, "some details timed out").counts());
+    assert_eq!(found.iter().filter(|f| f.counts()).count(), 1);
+}
+
+#[test]
+fn an_unhealthy_resources_evidence_is_its_deep_top_finding_else_the_resource_by_plural() {
+    let pod = Evidence::Container {
+        namespace: "degraded".into(),
+        pod: "web-1".into(),
+        container: "web".into(),
+        previous: false,
+        uid: Some("uid-web-1".into()),
+    };
+    let top = Finding { evidence: pod.clone(), ..f(Severity::Error, Group::Containers, "web-1: web: crash loop", "") };
+    let found = app_findings(&degraded(), &[(deep_ref("kustomize-guestbook-ui"), vec![top])], NOW);
+    assert_eq!(find(&found, "Deployment degraded/kustomize-guestbook-ui Degraded").evidence, pod);
+    let a = app(
+        "pods",
+        auto_spec("x"),
+        json!({"health": {"status": "Degraded"}, "resources": [{"version": "v1", "kind": "Pod", "name": "p",
+            "namespace": "shop", "status": "Synced", "health": {"status": "Degraded"}}],
+            "sync": {"revision": SHA, "status": "Synced"}}),
+    );
+    let found = app_findings(&a, &[], NOW);
+    assert_eq!(
+        find(&found, "Pod shop/p Degraded").evidence,
+        Evidence::Object { kind: "pods".into(), namespace: Some("shop".into()), name: "p".into(), uid: None }
+    );
+}
+
+#[test]
+fn a_failed_resource_without_a_message_has_no_dangling_colon() {
+    let mut a = sync_failed();
+    a.data["status"]["operationState"]["syncResult"]["resources"][1]["message"] = json!("");
+    let found = explain(&input(a));
+    let lines: Vec<&str> = find(&found, "last sync failed").detail.lines().collect();
+    assert_eq!(lines[1], "Deployment sync-failed/sync-failed-helm-guestbook");
 }
