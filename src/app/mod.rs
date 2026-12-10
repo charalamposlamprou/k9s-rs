@@ -1858,6 +1858,11 @@ impl App {
             k.group == "apps" && ["deployments", "statefulsets", "replicasets"].contains(&k.plural.as_str())
         };
         match action {
+            // Promote, abort and retry are what a Rollout wants; what is
+            // built for Deployments mustn't be applied to one by mistake.
+            Action::ShellOrScale | Action::Restart | Action::Rollback if kind.is("argoproj.io", "rollouts") => {
+                self.flash_warn("Rollout actions come later");
+            }
             Action::Delete | Action::Kill => {
                 let force = action == Action::Kill;
                 let verb = if force { "Kill" } else { "Delete" };

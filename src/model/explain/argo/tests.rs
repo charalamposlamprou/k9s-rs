@@ -545,3 +545,301 @@ fn a_failed_resource_without_a_message_has_no_dangling_colon() {
     let lines: Vec<&str> = find(&found, "last sync failed").detail.lines().collect();
     assert_eq!(lines[1], "Deployment sync-failed/sync-failed-helm-guestbook");
 }
+
+// ---- Argo Rollouts ---------------------------------------------------------
+
+const PAUSED_UID: &str = "941f3f73-8ade-4d93-ba1d-bec1aa5d612b";
+const ABORTED_UID: &str = "7526579d-333d-4bd6-a432-8bf103742c55";
+const ANALYSIS_MESSAGE: &str = "Metric \"always-fail\" assessed Failed due to failed (1) > failureLimit (0)";
+
+fn rollout(name: &str, uid: &str, spec: Value, status: Value) -> DynamicObject {
+    obj(json!({"apiVersion": "argoproj.io/v1alpha1", "kind": "Rollout",
+        "metadata": {"name": name, "namespace": "rollouts", "uid": uid},
+        "spec": spec, "status": status}))
+}
+
+fn canary_spec(app: &str, steps: Value) -> Value {
+    json!({"replicas": 2, "revisionHistoryLimit": 2, "selector": {"matchLabels": {"app": app}},
+        "strategy": {"canary": {"steps": steps}},
+        "template": {"metadata": {"labels": {"app": app}},
+            "spec": {"containers": [{"image": "nginx:1.27.2-alpine", "name": "app"}]}}})
+}
+
+/// The dev cluster's `canary-paused`: at its indefinite pause step, paused 10 minutes ago.
+fn canary_paused() -> DynamicObject {
+    rollout(
+        "canary-paused",
+        PAUSED_UID,
+        canary_spec("canary-paused", json!([{"setWeight": 50}, {"pause": {}}])),
+        json!({"HPAReplicas": 2, "availableReplicas": 2, "blueGreen": {}, "canary": {},
+            "conditions": [
+                {"message": "Rollout has minimum availability", "reason": "AvailableReason",
+                 "status": "True", "type": "Available"},
+                {"message": "Rollout is paused", "reason": "RolloutPaused", "status": "Unknown",
+                 "type": "Progressing"},
+                {"message": "Rollout is paused", "reason": "RolloutPaused", "status": "True", "type": "Paused"}],
+            "controllerPause": true, "currentPodHash": "86d6ff55b9", "currentStepHash": "757f5f97b",
+            "currentStepIndex": 1, "message": "CanaryPauseStep", "observedGeneration": "3",
+            "pauseConditions": [{"reason": "CanaryPauseStep", "startTime": ts(-600)}],
+            "phase": "Paused", "readyReplicas": 2, "replicas": 2, "selector": "app=canary-paused",
+            "stableRS": "78c8b78cf7", "updatedReplicas": 1}),
+    )
+}
+
+/// The dev cluster's `canary-aborted`: its analysis step failed and it aborted.
+fn canary_aborted() -> DynamicObject {
+    rollout(
+        "canary-aborted",
+        ABORTED_UID,
+        canary_spec(
+            "canary-aborted",
+            json!([{"setWeight": 50},
+                {"analysis": {"analysisRunMetadata": {}, "templates": [{"templateName": "always-fail"}]}},
+                {"setWeight": 100}]),
+        ),
+        json!({"HPAReplicas": 2, "abort": true, "abortedAt": ts(-600), "availableReplicas": 2, "blueGreen": {},
+            "canary": {"currentStepAnalysisRunStatus": {"message": ANALYSIS_MESSAGE,
+                "name": "canary-aborted-c7496c9dd-2-1", "status": "Failed"}},
+            "conditions": [
+                {"message": "Rollout has minimum availability", "reason": "AvailableReason",
+                 "status": "True", "type": "Available"},
+                {"message": format!("Rollout aborted update to revision 2: {ANALYSIS_MESSAGE}"),
+                 "reason": "RolloutAborted", "status": "False", "type": "Progressing"}],
+            "currentPodHash": "c7496c9dd", "currentStepHash": "5b8dcdf9df", "currentStepIndex": 0,
+            "message": format!("RolloutAborted: Rollout aborted update to revision 2: {ANALYSIS_MESSAGE}"),
+            "observedGeneration": "3", "phase": "Degraded", "readyReplicas": 2, "replicas": 2,
+            "selector": "app=canary-aborted", "stableRS": "564c84b75b"}),
+    )
+}
+
+fn analysis_run(name: &str, owner: &str, hash: &str, status: Value) -> DynamicObject {
+    obj(json!({"apiVersion": "argoproj.io/v1alpha1", "kind": "AnalysisRun",
+        "metadata": {"name": name, "namespace": "rollouts", "uid": format!("uid-{name}"),
+            "labels": {"rollout-type": "Step", "rollouts-pod-template-hash": hash, "step-index": "1"},
+            "ownerReferences": [{"apiVersion": "argoproj.io/v1alpha1", "kind": "Rollout", "controller": true,
+                "name": "canary-aborted", "uid": owner}]},
+        "spec": {"metrics": [{"count": 1, "failureLimit": 0, "interval": "5s", "name": "always-fail",
+            "provider": {"job": {"spec": {"backoffLimit": 0}}}}]},
+        "status": status}))
+}
+
+/// `canary-aborted`'s AnalysisRun: its job metric failed.
+fn always_fail() -> DynamicObject {
+    analysis_run(
+        "canary-aborted-c7496c9dd-2-1",
+        ABORTED_UID,
+        "c7496c9dd",
+        json!({"completedAt": ts(-600), "dryRunSummary": {}, "message": ANALYSIS_MESSAGE,
+            "metricResults": [{"count": 1, "failed": 1, "name": "always-fail", "phase": "Failed",
+                "measurements": [{"finishedAt": ts(-600), "phase": "Failed", "startedAt": ts(-608),
+                    "metadata": {"job-name": "424c41c6-2709-47ed-85db-29cb58c28e6a.always-fail.1",
+                        "job-namespace": "rollouts"}}]}],
+            "phase": "Failed", "runSummary": {"count": 1, "failed": 1}, "startedAt": ts(-608)}),
+    )
+}
+
+fn replicaset(name: &str, owner: &str, replicas: i64, ready: i64) -> DynamicObject {
+    obj(json!({"apiVersion": "apps/v1", "kind": "ReplicaSet",
+        "metadata": {"name": name, "namespace": "rollouts", "uid": format!("uid-{name}"),
+            "ownerReferences": [{"apiVersion": "argoproj.io/v1alpha1", "kind": "Rollout", "controller": true,
+                "name": "x", "uid": owner}]},
+        "spec": {"replicas": replicas},
+        "status": {"replicas": replicas, "readyReplicas": ready, "availableReplicas": ready}}))
+}
+
+fn paused_replicasets() -> Vec<DynamicObject> {
+    vec![
+        replicaset("canary-paused-78c8b78cf7", PAUSED_UID, 1, 1),
+        replicaset("canary-paused-86d6ff55b9", PAUSED_UID, 1, 1),
+    ]
+}
+
+fn aborted_replicasets() -> Vec<DynamicObject> {
+    vec![
+        replicaset("canary-aborted-564c84b75b", ABORTED_UID, 2, 2),
+        replicaset("canary-aborted-c7496c9dd", ABORTED_UID, 0, 0),
+    ]
+}
+
+/// What a Rollout's explain is given: its ReplicaSets and AnalysisRuns as children.
+fn rollout_input(target: DynamicObject, children: Vec<DynamicObject>) -> ExplainInput {
+    ExplainInput { children, ..input(target) }
+}
+
+fn rollout_evidence(name: &str, uid: &str) -> Evidence {
+    Evidence::Object {
+        kind: "rollouts".into(),
+        namespace: Some("rollouts".into()),
+        name: name.into(),
+        uid: Some(uid.into()),
+    }
+}
+
+#[test]
+fn a_rollouts_headline_says_its_phase_step_and_weight() {
+    assert_eq!(headline(&input(canary_paused())), "Rollout/canary-paused is Paused (step 1/2, weight 50)");
+    assert_eq!(headline(&input(canary_aborted())), "Rollout/canary-aborted is Degraded (step 0/3, weight 0)");
+    let steps: Vec<Value> =
+        (0..8).map(|i| if i == 2 { json!({"setWeight": 20}) } else { json!({"pause": {}}) }).collect();
+    let r =
+        rollout("web", "u", canary_spec("web", json!(steps)), json!({"phase": "Progressing", "currentStepIndex": 3}));
+    assert_eq!(headline(&input(r)), "Rollout/web is Progressing (step 3/8, weight 20)");
+    let bg = rollout("bg", "u", json!({"strategy": {"blueGreen": {}}}), json!({"phase": "Healthy"}));
+    assert_eq!(headline(&input(bg)), "Rollout/bg is Healthy");
+}
+
+#[test]
+fn a_rollout_at_a_pause_step_is_a_warning_naming_the_step_and_its_replicasets() {
+    let found = explain(&rollout_input(canary_paused(), paused_replicasets()));
+    let f = find(&found, "paused at step 1/2 (pause step)");
+    assert_eq!((f.severity, f.group), (Severity::Warn, Group::Rollout));
+    assert_eq!(
+        f.detail,
+        "paused 10m ago, until promoted\n\
+         canary canary-paused-86d6ff55b9: 1/1 ready\n\
+         stable canary-paused-78c8b78cf7: 1/1 ready"
+    );
+    assert_eq!(f.evidence, rollout_evidence("canary-paused", PAUSED_UID));
+    assert!(!found.iter().any(|f| f.title == "No problems found"));
+}
+
+#[test]
+fn a_pause_step_with_a_duration_says_it() {
+    let mut r = canary_paused();
+    r.data["spec"]["strategy"]["canary"]["steps"][1] = json!({"pause": {"duration": "30m"}});
+    let found = rollout_findings(&r, &[], &[], NOW);
+    assert_eq!(titles(&found), ["paused at step 1/2 (pause step, 30m)"]);
+    assert_eq!(found[0].detail, "paused 10m ago");
+}
+
+#[test]
+fn a_rollout_paused_by_hand_says_so() {
+    let mut r = canary_paused();
+    r.data["spec"]["paused"] = json!(true);
+    r.data["status"]["pauseConditions"] = json!([]);
+    r.data["status"]["message"] = json!("manually paused");
+    let found = rollout_findings(&r, &[], &[], NOW);
+    assert_eq!(titles(&found), ["paused by user"]);
+    assert_eq!(found[0].severity, Severity::Warn);
+}
+
+#[test]
+fn an_aborted_rollout_is_an_error_with_its_message() {
+    let found = explain(&rollout_input(canary_aborted(), aborted_replicasets()));
+    let f = find(&found, "update aborted");
+    assert_eq!((f.severity, f.group), (Severity::Error, Group::Rollout));
+    assert_eq!(
+        f.detail,
+        format!(
+            "RolloutAborted: Rollout aborted update to revision 2: {ANALYSIS_MESSAGE}\n\
+             canary canary-aborted-c7496c9dd: 0/0 ready\n\
+             stable canary-aborted-564c84b75b: 2/2 ready"
+        )
+    );
+    assert_eq!(f.evidence, rollout_evidence("canary-aborted", ABORTED_UID));
+    // Aborted says why it's Degraded: no second finding for that.
+    assert!(!found.iter().any(|f| f.title == "Degraded"), "{:?}", titles(&found));
+}
+
+#[test]
+fn a_failed_analysis_names_its_metric_and_points_at_the_analysis_run() {
+    let mut children = aborted_replicasets();
+    children.push(always_fail());
+    let found = explain(&rollout_input(canary_aborted(), children));
+    let f = find(&found, "analysis canary-aborted-c7496c9dd-2-1 failed: metric always-fail Failed");
+    assert_eq!((f.severity, f.group), (Severity::Error, Group::Rollout));
+    assert_eq!(
+        f.detail,
+        format!("{ANALYSIS_MESSAGE}\nmeasured by job 424c41c6-2709-47ed-85db-29cb58c28e6a.always-fail.1")
+    );
+    assert_eq!(
+        f.evidence,
+        Evidence::Object {
+            kind: "analysisruns".into(),
+            namespace: Some("rollouts".into()),
+            name: "canary-aborted-c7496c9dd-2-1".into(),
+            uid: Some("uid-canary-aborted-c7496c9dd-2-1".into()),
+        }
+    );
+}
+
+#[test]
+fn a_failed_metric_shows_its_last_measurements_message_else_value() {
+    let status = |last: Value| {
+        json!({"phase": "Failed", "message": "Metric \"job-check\" assessed Failed",
+            "metricResults": [{"name": "job-check", "phase": "Failed",
+                "measurements": [{"phase": "Successful", "value": "0"}, last]}]})
+    };
+    let r = canary_aborted();
+    let ar = analysis_run(
+        "smoke-test",
+        ABORTED_UID,
+        "c7496c9dd",
+        status(json!({"phase": "Failed", "message": "exit code 1"})),
+    );
+    let found = rollout_findings(&r, &[ar], &[], NOW);
+    find(&found, "analysis smoke-test failed: metric job-check Failed (exit code 1)");
+    let ar = analysis_run("smoke-test", ABORTED_UID, "c7496c9dd", status(json!({"phase": "Failed", "value": "0.42"})));
+    let found = rollout_findings(&r, &[ar], &[], NOW);
+    find(&found, "analysis smoke-test failed: metric job-check Failed (0.42)");
+}
+
+#[test]
+fn an_analysis_run_of_an_older_revision_is_history() {
+    let mut old = always_fail();
+    old.metadata.labels.as_mut().unwrap().insert("rollouts-pod-template-hash".into(), "564c84b75b".into());
+    let found = rollout_findings(&canary_aborted(), &[old], &[], NOW);
+    assert!(!found.iter().any(|f| f.title.starts_with("analysis")), "{:?}", titles(&found));
+}
+
+#[test]
+fn a_degraded_rollout_includes_its_pods_findings_as_a_deployment_does() {
+    let r = rollout(
+        "web",
+        "uid-web",
+        canary_spec("web", json!([{"setWeight": 50}])),
+        json!({"phase": "Degraded", "replicas": 2, "availableReplicas": 1, "currentPodHash": "abc",
+            "stableRS": "abc", "message": "ProgressDeadlineExceeded: ReplicaSet \"web-abc\" has timed out progressing."}),
+    );
+    let mut i = input(r);
+    i.pods = vec![
+        serde_json::from_value(json!({"metadata": {"name": "web-1", "namespace": "rollouts", "uid": "uid-web-1"},
+            "spec": {"containers": [{"name": "web", "image": "nginx:nope"}]},
+            "status": {"phase": "Pending", "containerStatuses": [{"name": "web", "ready": false,
+                "restartCount": 0, "image": "nginx:nope", "imageID": "",
+                "state": {"waiting": {"reason": "ImagePullBackOff", "message": "Back-off pulling image"}}}]}}))
+        .unwrap(),
+    ];
+    let found = explain(&i);
+    let f = find(&found, "Degraded");
+    assert_eq!(f.severity, Severity::Error);
+    assert_eq!(f.detail, "ProgressDeadlineExceeded: ReplicaSet \"web-abc\" has timed out progressing.");
+    find(&found, "1 of 2 replicas unavailable");
+    find(&found, "web-1: web: image can't be pulled");
+}
+
+#[test]
+fn a_healthy_rollout_has_no_problems() {
+    let r = rollout(
+        "web",
+        "uid-web",
+        canary_spec("web", json!([{"setWeight": 50}])),
+        json!({"phase": "Healthy", "replicas": 2, "availableReplicas": 2, "currentStepIndex": 1}),
+    );
+    assert_eq!(titles(&explain(&input(r))), ["No problems found"]);
+}
+
+#[test]
+fn the_rollouts_own_abort_event_is_evidence_not_a_second_finding() {
+    let mut i = rollout_input(canary_aborted(), aborted_replicasets());
+    i.events = vec![
+        serde_json::from_value(json!({"metadata": {"name": "e1", "namespace": "rollouts"},
+            "involvedObject": {"kind": "Rollout", "name": "canary-aborted", "namespace": "rollouts",
+                "uid": ABORTED_UID},
+            "type": "Warning", "reason": "RolloutAborted", "count": 1, "lastTimestamp": ts(-600),
+            "message": format!("Rollout aborted update to revision 2: {ANALYSIS_MESSAGE}")}))
+        .unwrap(),
+    ];
+    let found = explain(&i);
+    assert!(!found.iter().any(|f| f.title.starts_with("RolloutAborted")), "{:?}", titles(&found));
+}

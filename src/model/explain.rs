@@ -93,6 +93,8 @@ impl Finding {
 pub struct ExplainInput {
     pub target: DynamicObject,
     pub pods: Vec<Pod>,
+    /// A CronJob's jobs, newest first; an Application's child apps; a
+    /// Rollout's ReplicaSets and its latest AnalysisRuns.
     pub children: Vec<DynamicObject>,
     pub events: Vec<Event>,
     /// A pod target's, or a workload's unscheduled pods' claims (at most `MAX_CLAIMS`), each with its own events.
@@ -275,6 +277,15 @@ pub fn explain(input: &ExplainInput) -> Vec<Finding> {
             out.extend(children);
             out
         }
+        "Rollout" if is_argo(t) => {
+            // The findings say what these warnings say.
+            consume(&mut consumed, t, &["RolloutAborted", "AnalysisRunFailed"]);
+            let of = |kind: &str| -> Vec<DynamicObject> {
+                let is = |o: &&DynamicObject| o.types.as_ref().is_some_and(|t| t.kind == kind);
+                input.children.iter().filter(is).cloned().collect()
+            };
+            argo::rollout_findings(t, &of("AnalysisRun"), &of("ReplicaSet"), input.now)
+        }
         _ => Vec::new(),
     };
     // A note, not a finding: it stays beside what was found, or nothing.
@@ -379,6 +390,7 @@ pub fn headline(input: &ExplainInput) -> String {
         }),
         "PersistentVolumeClaim" => typed::<PersistentVolumeClaim>(t).and_then(|p| p.status?.phase),
         "Application" if is_argo(t) => Some(argo::headline(t)),
+        "Rollout" if is_argo(t) => Some(argo::rollout_headline(t)),
         _ => None,
     };
     match summary {

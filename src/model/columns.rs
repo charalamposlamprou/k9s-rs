@@ -430,7 +430,12 @@ pub fn selector_string(sel: &LabelSelector) -> Option<String> {
 fn selector(b: Builtin, obj: &DynamicObject) -> Option<String> {
     let spec = obj.data.get("spec")?;
     match b {
-        Builtin::Deployment | Builtin::StatefulSet | Builtin::DaemonSet | Builtin::ReplicaSet | Builtin::Job => {
+        Builtin::Deployment
+        | Builtin::StatefulSet
+        | Builtin::DaemonSet
+        | Builtin::ReplicaSet
+        | Builtin::Job
+        | Builtin::Rollout => {
             let sel: LabelSelector = serde_json::from_value(spec.get("selector")?.clone()).ok()?;
             selector_string(&sel)
         }

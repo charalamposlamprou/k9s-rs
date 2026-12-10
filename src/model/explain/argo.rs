@@ -8,7 +8,7 @@ use serde_json::Value;
 
 use super::{Evidence, Finding, Group, Severity, finding, object_evidence};
 use crate::model::age;
-use crate::model::argo::app_summary;
+use crate::model::argo::{app_summary, rollout_summary};
 use crate::model::registry::{ObjectRef, Registry};
 
 /// Deep explains per Application explain, at most.
@@ -285,6 +285,176 @@ pub fn headline(app: &DynamicObject) -> String {
     match s.revision.is_empty() {
         true => format!("{} and {}", s.sync, s.health),
         false => format!("{} and {} (revision {})", s.sync, s.health, s.revision),
+    }
+}
+
+// --- Argo Rollouts ---------------------------------------------------------
+
+/// What is wrong with an Argo Rollout, from its own status and what it owns:
+/// aborted (with why), a failed AnalysisRun of its current revision (which
+/// metric, and its last measurement), paused (by a step or by hand),
+/// Degraded with no other reason, and unavailable replicas. The paused and
+/// aborted ones list its canary and stable ReplicaSets. Its pods' findings
+/// are added by [`explain`](super::explain), as for a Deployment.
+pub fn rollout_findings(
+    ro: &DynamicObject,
+    analysis: &[DynamicObject],
+    replicasets: &[DynamicObject],
+    now: i64,
+) -> Vec<Finding> {
+    let d = &ro.data;
+    let summary = rollout_summary(ro);
+    let this = object_evidence("rollouts", ro);
+    let text = |ptr: &str| d.pointer(ptr).and_then(Value::as_str).unwrap_or_default();
+    let sets = replicaset_lines(ro, summary.strategy, replicasets);
+    let with_sets = |first: Vec<String>| {
+        first.into_iter().chain(sets.iter().cloned()).filter(|l| !l.is_empty()).collect::<Vec<_>>().join("\n")
+    };
+    let mut out = Vec::new();
+
+    let aborted = d.pointer("/status/abort").and_then(Value::as_bool).unwrap_or(false);
+    if aborted {
+        let detail = with_sets(vec![text("/status/message").trim().to_owned()]);
+        out.push(finding(Severity::Error, "update aborted", detail, this.clone()));
+    }
+
+    // Only the current revision's runs: an older one's failure is history.
+    let current = text("/status/currentPodHash");
+    let of_current = |r: &&DynamicObject| {
+        let hash = r.metadata.labels.as_ref().and_then(|l| l.get("rollouts-pod-template-hash"));
+        current.is_empty() || hash.is_none_or(|h| h == current)
+    };
+    for run in analysis.iter().filter(of_current) {
+        out.extend(analysis_findings(run));
+    }
+
+    let mut buf = age::AgeBuf::default();
+    if d.pointer("/spec/paused").and_then(Value::as_bool).unwrap_or(false) {
+        out.push(finding(Severity::Warn, "paused by user", with_sets(vec![]), this.clone()));
+    }
+    for c in d.pointer("/status/pauseConditions").and_then(Value::as_array).into_iter().flatten() {
+        let since = c["startTime"].as_str().and_then(|t| t.parse::<k8s_openapi::jiff::Timestamp>().ok());
+        let since = since.map(|t| format!("paused {} ago", age::format(t.as_second(), now, &mut buf)));
+        let (title, until) = match c["reason"].as_str().unwrap_or_default() {
+            "CanaryPauseStep" => {
+                let (index, total) = summary.step.unwrap_or_default();
+                let steps = d.pointer("/spec/strategy/canary/steps").and_then(Value::as_array);
+                let step = steps.and_then(|s| s.get(index as usize));
+                let duration = step.and_then(|s| s.pointer("/pause/duration")).and_then(|v| match v {
+                    Value::String(s) if !s.is_empty() => Some(s.clone()),
+                    Value::Number(n) => Some(format!("{n}s")),
+                    _ => None,
+                });
+                match duration {
+                    Some(dur) => (format!("paused at step {index}/{total} (pause step, {dur})"), None),
+                    // A pause step without a duration waits for a promote.
+                    None => (format!("paused at step {index}/{total} (pause step)"), Some("until promoted")),
+                }
+            }
+            "BlueGreenPause" => ("paused before promotion".to_owned(), Some("until promoted")),
+            "" => ("paused".to_owned(), None),
+            reason => (format!("paused ({reason})"), None),
+        };
+        let first = match (since, until) {
+            (Some(s), Some(u)) => format!("{s}, {u}"),
+            (Some(s), None) => s,
+            (None, u) => u.unwrap_or_default().to_owned(),
+        };
+        out.push(finding(Severity::Warn, title, with_sets(vec![first]), this.clone()));
+    }
+
+    // Degraded, with nothing above saying why: its message.
+    if summary.phase == "Degraded" && out.iter().all(|f| f.severity != Severity::Error) {
+        out.push(finding(Severity::Error, "Degraded", with_sets(vec![summary.message.clone()]), this.clone()));
+    }
+    let unavailable = (summary.desired - summary.available).max(0);
+    out.extend(super::unavailable(unavailable as i32, summary.desired as i32, &this));
+    out.into_iter().map(|f| f.in_group(Group::Rollout)).collect()
+}
+
+/// A failed (or errored) AnalysisRun: one Error per failed metric, naming
+/// it, its phase and its last measurement's message or value; one for the
+/// run when no metric says. Its evidence is the run.
+fn analysis_findings(run: &DynamicObject) -> Vec<Finding> {
+    let d = &run.data;
+    let phase = d.pointer("/status/phase").and_then(Value::as_str).unwrap_or_default();
+    if !matches!(phase, "Failed" | "Error") {
+        return Vec::new();
+    }
+    let name = run.metadata.name.as_deref().unwrap_or("?");
+    let evidence = object_evidence("analysisruns", run);
+    let run_message = d.pointer("/status/message").and_then(Value::as_str).unwrap_or_default().trim();
+    let metrics = d.pointer("/status/metricResults").and_then(Value::as_array);
+    let failed: Vec<&Value> =
+        metrics.into_iter().flatten().filter(|m| matches!(m["phase"].as_str(), Some("Failed" | "Error"))).collect();
+    if failed.is_empty() {
+        let title = format!("analysis {name} {}", phase.to_lowercase());
+        return vec![finding(Severity::Error, title, run_message, evidence)];
+    }
+    failed
+        .into_iter()
+        .map(|m| {
+            let s = |v: &Value, k: &str| v[k].as_str().unwrap_or_default().trim().to_owned();
+            let last = m["measurements"].as_array().and_then(|ms| ms.last()).unwrap_or(&Value::Null);
+            let said = [s(last, "message"), s(last, "value")].into_iter().find(|t| !t.is_empty());
+            let mut title = format!("analysis {name} failed: metric {} {}", s(m, "name"), s(m, "phase"));
+            if let Some(said) = said {
+                title.push_str(&format!(" ({said})"));
+            }
+            let message = Some(s(m, "message")).filter(|t| !t.is_empty()).unwrap_or_else(|| run_message.to_owned());
+            let job =
+                last.pointer("/metadata/job-name").and_then(Value::as_str).map(|j| format!("measured by job {j}"));
+            let lines: Vec<String> = [message].into_iter().chain(job).filter(|l| !l.is_empty()).collect();
+            finding(Severity::Error, title, lines.join("\n"), evidence.clone())
+        })
+        .collect()
+}
+
+/// `canary <rs>: 1/1 ready` for the current revision's ReplicaSet (when it
+/// isn't the stable one), then `stable <rs>: 2/2 ready`; a blue-green's are
+/// its preview and active ones.
+fn replicaset_lines(ro: &DynamicObject, strategy: &str, replicasets: &[DynamicObject]) -> Vec<String> {
+    let text = |ptr: &str| ro.data.pointer(ptr).and_then(Value::as_str).unwrap_or_default();
+    let (current, stable) = (text("/status/currentPodHash"), text("/status/stableRS"));
+    let (new_role, stable_role) = if strategy == "BlueGreen" { ("preview", "active") } else { ("canary", "stable") };
+    let by_hash = |hash: &str| replicasets.iter().find(|r| !hash.is_empty() && hash_of(r) == Some(hash));
+    let line = |role: &str, rs: &DynamicObject| {
+        let int = |ptr: &str| rs.data.pointer(ptr).and_then(Value::as_i64).unwrap_or(0);
+        let name = rs.metadata.name.as_deref().unwrap_or("?");
+        format!("{role} {name}: {}/{} ready", int("/status/readyReplicas"), int("/spec/replicas"))
+    };
+    let mut lines = Vec::new();
+    if current != stable
+        && let Some(rs) = by_hash(current)
+    {
+        lines.push(line(new_role, rs));
+    }
+    if let Some(rs) = by_hash(stable) {
+        lines.push(line(stable_role, rs));
+    }
+    lines
+}
+
+/// A ReplicaSet's pod template hash: its label, else the end of its name.
+fn hash_of(rs: &DynamicObject) -> Option<&str> {
+    let label = rs.metadata.labels.as_ref().and_then(|l| l.get("rollouts-pod-template-hash"));
+    label.map(String::as_str).or_else(|| rs.metadata.name.as_deref()?.rsplit('-').next())
+}
+
+/// `Paused (step 3/8, weight 20)`, after `Rollout/<name> is`.
+pub fn rollout_headline(ro: &DynamicObject) -> String {
+    let s = rollout_summary(ro);
+    let phase = if s.phase.is_empty() { "Unknown" } else { s.phase.as_str() };
+    let mut parts = Vec::new();
+    if let Some((index, total)) = s.step {
+        parts.push(format!("step {index}/{total}"));
+    }
+    if let Some(weight) = s.weight {
+        parts.push(format!("weight {weight}"));
+    }
+    match parts.is_empty() {
+        true => phase.to_owned(),
+        false => format!("{phase} ({})", parts.join(", ")),
     }
 }
 

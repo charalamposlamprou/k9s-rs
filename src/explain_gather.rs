@@ -34,6 +34,10 @@ pub struct ExplainKinds {
     /// The kinds an Application's deep explains fetch: Deployments,
     /// StatefulSets, DaemonSets, and Rollouts when the cluster serves them.
     pub workloads: Vec<ResourceKind>,
+    /// What a Rollout's explain fetches besides its pods: its ReplicaSets,
+    /// and its AnalysisRuns when the cluster serves them.
+    pub replicasets: ResourceKind,
+    pub analysis_runs: Option<ResourceKind>,
 }
 
 impl ExplainKinds {
@@ -52,6 +56,8 @@ impl ExplainKinds {
                 .map(find)
                 .chain(registry.lookup_kind("argoproj.io", "Rollout").cloned())
                 .collect(),
+            replicasets: find("replicasets"),
+            analysis_runs: registry.lookup_kind("argoproj.io", "AnalysisRun").cloned(),
         }
     }
 
@@ -60,6 +66,8 @@ impl ExplainKinds {
         let mut kinds =
             vec![self.pods.clone(), self.jobs.clone(), self.events.clone(), self.claims.clone(), self.nodes.clone()];
         kinds.extend(self.workloads.iter().cloned());
+        kinds.push(self.replicasets.clone());
+        kinds.extend(self.analysis_runs.clone());
         Registry::new(kinds)
     }
 }
@@ -171,6 +179,14 @@ async fn gather_one(
                 Some(newest) => pods_of(cluster, pods_kind, namespace.as_deref(), newest).await?,
                 None => Vec::new(),
             }
+        }
+        "Rollout" if target.kind.group == "argoproj.io" => {
+            let (pods, owned) = futures::join!(
+                pods_of(cluster, pods_kind, namespace.as_deref(), &obj),
+                rollout_owned(cluster, registry, namespace.as_deref(), &obj),
+            );
+            children = owned;
+            pods?
         }
         _ => Vec::new(),
     };
@@ -395,6 +411,59 @@ async fn owned_jobs(
         .collect();
     owned.sort_by(|a, b| b.metadata.creation_timestamp.cmp(&a.metadata.creation_timestamp));
     Ok(owned)
+}
+
+/// A Rollout's AnalysisRuns looked at, newest first, at most.
+const MAX_ANALYSIS_RUNS: usize = 3;
+/// A Rollout's ReplicaSets or AnalysisRuns that take longer are left out.
+const OWNED_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// A Rollout's ReplicaSets, then its newest [`MAX_ANALYSIS_RUNS`]
+/// AnalysisRuns, found by owner reference. Those that can't be listed, or
+/// don't come in time, are left out: the Rollout's own status still says
+/// what is wrong.
+async fn rollout_owned(
+    cluster: &dyn Cluster,
+    registry: &Registry,
+    namespace: Option<&str>,
+    rollout: &DynamicObject,
+) -> Vec<DynamicObject> {
+    let Some(uid) = rollout.metadata.uid.as_deref() else { return Vec::new() };
+    let owned = |kind: Option<&ResourceKind>| {
+        let kind = kind.cloned();
+        async move {
+            let Some(kind) = kind else { return Vec::new() };
+            let listed = tokio::time::timeout(OWNED_TIMEOUT, cluster.list(&kind, namespace, None, None)).await;
+            let mut found: Vec<DynamicObject> = match listed {
+                Ok(Ok(list)) => list
+                    .into_iter()
+                    .filter(|o| o.metadata.owner_references.iter().flatten().any(|r| r.uid == uid))
+                    // A list's items may come without their kind: explain tells them apart by it.
+                    .map(|mut o| {
+                        o.types.get_or_insert_with(|| kube::core::TypeMeta {
+                            api_version: kind.api_version(),
+                            kind: kind.kind.clone(),
+                        });
+                        o
+                    })
+                    .collect(),
+                Ok(Err(e)) => {
+                    tracing::debug!("{} of a rollout: {e}", kind.plural);
+                    Vec::new()
+                }
+                Err(_) => Vec::new(),
+            };
+            found.sort_by(|a, b| b.metadata.creation_timestamp.cmp(&a.metadata.creation_timestamp));
+            found
+        }
+    };
+    let (mut sets, mut runs) = futures::join!(
+        owned(registry.lookup_kind("apps", "ReplicaSet")),
+        owned(registry.lookup_kind("argoproj.io", "AnalysisRun")),
+    );
+    runs.truncate(MAX_ANALYSIS_RUNS);
+    sets.append(&mut runs);
+    sets
 }
 
 /// With at most this many uids, one server-side `events_for` each is cheaper
@@ -1022,6 +1091,89 @@ mod tests {
         assert!(input.children.is_empty() && input.timed_out);
     }
 
+    fn argo_kind(kind: &str, plural: &str) -> ResourceKind {
+        ResourceKind { kind: kind.into(), plural: plural.into(), singular: kind.to_lowercase(), ..argo_applications() }
+    }
+
+    /// The builtin kinds, and Argo's Rollouts and AnalysisRuns.
+    fn with_rollouts() -> Registry {
+        let mut all = Registry::builtin().kinds().to_vec();
+        all.extend([argo_kind("Rollout", "rollouts"), argo_kind("AnalysisRun", "analysisruns")]);
+        Registry::new(all)
+    }
+
+    fn owned_by(mut o: DynamicObject, uid: &str) -> DynamicObject {
+        o.metadata.owner_references = Some(vec![
+            serde_json::from_value(json!({"apiVersion": "argoproj.io/v1alpha1",
+            "kind": "Rollout", "name": "x", "uid": uid}))
+            .unwrap(),
+        ]);
+        o
+    }
+
+    fn named(api_version: &str, kind: &str, name: &str, at: &str) -> DynamicObject {
+        obj(json!({"apiVersion": api_version, "kind": kind,
+            "metadata": {"name": name, "namespace": "shop", "uid": format!("uid-{name}"), "creationTimestamp": at}}))
+    }
+
+    fn rollout_target(name: &str) -> ObjectRef {
+        ObjectRef { kind: argo_kind("Rollout", "rollouts"), namespace: Some("shop".into()), name: name.into() }
+    }
+
+    #[tokio::test]
+    async fn gather_a_rollout_collects_its_pods_replicasets_and_latest_three_analysis_runs() {
+        let c = FakeCluster::new();
+        c.insert(
+            "rollouts",
+            obj(json!({"apiVersion": "argoproj.io/v1alpha1", "kind": "Rollout",
+                "metadata": {"name": "web", "namespace": "shop", "uid": "r1"},
+                "spec": {"selector": {"matchLabels": {"app": "web"}}}})),
+        );
+        c.insert("pods", pod("web-1", "p1", "web"));
+        c.insert("pods", pod("db-1", "p2", "db"));
+        // A list's items come without their kind.
+        let mut web_a = owned_by(named("apps/v1", "ReplicaSet", "web-a", "2026-01-01T00:00:00Z"), "r1");
+        web_a.types = None;
+        c.insert("replicasets", web_a);
+        c.insert("replicasets", owned_by(named("apps/v1", "ReplicaSet", "other", "2026-01-01T00:00:00Z"), "zzz"));
+        for (i, day) in ["01", "02", "03", "04"].into_iter().enumerate() {
+            let at = format!("2026-01-{day}T00:00:00Z");
+            c.insert(
+                "analysisruns",
+                owned_by(named("argoproj.io/v1alpha1", "AnalysisRun", &format!("run-{i}"), &at), "r1"),
+            );
+        }
+        c.insert(
+            "analysisruns",
+            owned_by(named("argoproj.io/v1alpha1", "AnalysisRun", "not-ours", "2026-02-01T00:00:00Z"), "zzz"),
+        );
+        let registry = ExplainKinds::from_registry(&with_rollouts()).registry();
+        let input = gather(&c, &registry, &rollout_target("web"), 0).await.unwrap();
+        let pods: Vec<_> = input.pods.iter().filter_map(|p| p.metadata.name.clone()).collect();
+        assert_eq!(pods, ["web-1"]);
+        let children: Vec<_> = input.children.iter().filter_map(|o| o.metadata.name.clone()).collect();
+        assert_eq!(children, ["web-a", "run-3", "run-2", "run-1"], "its own, the newest three runs");
+        let kinds: Vec<_> = input.children.iter().map(|o| o.types.as_ref().map(|t| t.kind.as_str())).collect();
+        assert_eq!(kinds, [Some("ReplicaSet"), Some("AnalysisRun"), Some("AnalysisRun"), Some("AnalysisRun")]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_rollouts_replicasets_or_runs_that_fail_or_hang_are_left_out() {
+        let mut c = FakeCluster::new();
+        c.insert(
+            "rollouts",
+            obj(json!({"apiVersion": "argoproj.io/v1alpha1", "kind": "Rollout",
+                "metadata": {"name": "web", "namespace": "shop", "uid": "r1"},
+                "spec": {"selector": {"matchLabels": {"app": "web"}}}})),
+        );
+        c.insert("replicasets", owned_by(named("apps/v1", "ReplicaSet", "web-a", "2026-01-01T00:00:00Z"), "r1"));
+        c.list_failing = vec!["analysisruns".into()];
+        c.list_hanging = vec!["replicasets".into()];
+        let registry = with_rollouts();
+        let input = gather(&c, &registry, &rollout_target("web"), 0).await.unwrap();
+        assert!(input.children.is_empty());
+    }
+
     #[test]
     fn explain_kinds_carry_the_workloads_a_deep_explain_fetches() {
         let kinds = ExplainKinds::from_registry(&Registry::builtin());
@@ -1034,6 +1186,10 @@ mod tests {
         all.push(ResourceKind { kind: "Rollout".into(), plural: "rollouts".into(), ..argo_applications() });
         let registry = ExplainKinds::from_registry(&Registry::new(all)).registry();
         assert!(registry.lookup_kind("argoproj.io", "Rollout").is_some());
+        // What a Rollout's explain fetches besides its pods.
+        let registry = ExplainKinds::from_registry(&with_rollouts()).registry();
+        assert!(registry.lookup_kind("argoproj.io", "AnalysisRun").is_some());
+        assert!(registry.lookup_kind("apps", "ReplicaSet").is_some());
     }
 
     #[test]

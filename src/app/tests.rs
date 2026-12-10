@@ -5945,3 +5945,64 @@ fn events_in_an_apps_resources_point_to_the_objects_table() {
     assert!(type_str(&mut app, "E").is_empty());
     assert_eq!(flashed(&app), "events are in the object's own table");
 }
+
+// ---- Argo Rollouts as workloads ---------------------------------------------
+
+/// The dev cluster's `canary-paused`, trimmed to what its row reads.
+fn canary_paused_rollout() -> kube::core::DynamicObject {
+    serde_json::from_value(serde_json::json!({
+        "apiVersion": "argoproj.io/v1alpha1", "kind": "Rollout",
+        "metadata": {"name": "canary-paused", "namespace": "rollouts", "uid": "941f3f73-8ade-4d93-ba1d-bec1aa5d612b"},
+        "spec": {"replicas": 2, "selector": {"matchLabels": {"app": "canary-paused"}},
+            "strategy": {"canary": {"steps": [{"setWeight": 50}, {"pause": {}}]}}},
+        "status": {"availableReplicas": 2, "currentStepIndex": 1, "message": "CanaryPauseStep", "phase": "Paused",
+            "replicas": 2, "updatedReplicas": 1, "selector": "app=canary-paused"}
+    }))
+    .unwrap()
+}
+
+/// `:rollouts` in `rollouts`, listing `canary-paused`.
+fn rollouts_table(readonly: bool) -> App {
+    let mut app = App::new(FakeCluster::info(), "rollouts".into(), readonly);
+    app.start();
+    let mut kinds = Registry::builtin().kinds().to_vec();
+    kinds.push(argo_kind("Rollout", "rollouts"));
+    app.update(AppEvent::Discovered { kinds, fresh: true });
+    type_str(&mut app, ":rollouts\n");
+    let columns = top_table(&app).model.columns.clone();
+    set_rows(&mut app, vec![Arc::new(columns.project(&canary_paused_rollout()))]);
+    app
+}
+
+#[test]
+fn enter_on_a_rollout_opens_its_pods() {
+    let mut app = rollouts_table(false);
+    let effects = app.update(key(KeyCode::Enter));
+    let Effect::Watch { kind, params, .. } = &effects[0] else { panic!("{effects:?}") };
+    assert_eq!(kind.plural, "pods");
+    assert_eq!(params.label_selector.as_deref(), Some("app=canary-paused"));
+    assert_eq!(params.namespace.as_deref(), Some("rollouts"));
+    assert_eq!(top_table(&app).title(), "pods(rollouts) rollout/canary-paused");
+}
+
+#[test]
+fn scale_restart_and_rollback_on_a_rollout_are_refused_for_now() {
+    let mut app = rollouts_table(false);
+    for event in [|| key(KeyCode::Char('s')), || key(KeyCode::Char('r')), || ctrl('l')] {
+        app.flash = None;
+        assert!(app.update(event()).is_empty());
+        let flash = app.flash.as_ref().expect("a flash");
+        assert_eq!((flash.text.as_str(), flash.level), ("Rollout actions come later", FlashLevel::Warn));
+        assert!(app.overlay.is_none(), "nothing to confirm");
+    }
+}
+
+#[test]
+fn explain_on_a_rollout_works() {
+    let mut app = rollouts_table(false);
+    let effects = type_str(&mut app, "X");
+    assert!(
+        effects.iter().any(|e| matches!(e, Effect::Explain { target, .. } if target.kind.plural == "rollouts")),
+        "{effects:?}"
+    );
+}
