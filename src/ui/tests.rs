@@ -4707,3 +4707,106 @@ fn an_expired_login_is_marked_in_the_header_until_it_clears() {
     a.flash = None;
     assert!(!render(&mut a).lines().next().unwrap().contains("login"));
 }
+
+/// An app on the `argo` kinds, showing `:<name>` with `objects` projected by
+/// the kind's own columns.
+fn argo_table(name: &str, objects: &[serde_json::Value]) -> App {
+    let kind = |k: &str, plural: &str| crate::model::registry::ResourceKind {
+        group: "argoproj.io".into(),
+        version: "v1alpha1".into(),
+        kind: k.into(),
+        plural: plural.into(),
+        singular: k.to_lowercase(),
+        short_names: Vec::new(),
+        namespaced: true,
+        verbs: vec!["list".into(), "watch".into(), "get".into()],
+    };
+    let mut kinds = crate::model::registry::Registry::builtin().kinds().to_vec();
+    kinds.push(kind("Application", "applications"));
+    kinds.push(kind("Rollout", "rollouts"));
+    let mut app = app("all", false);
+    app.update(AppEvent::Discovered { kinds, fresh: true });
+    keys(&mut app, &format!(":{name}\n"));
+    let (id, cols) = match app.top() {
+        Some(View::Table(t)) => (t.id, t.model.columns.clone()),
+        _ => panic!(),
+    };
+    let rows = objects.iter().map(|o| Arc::new(cols.project(&serde_json::from_value(o.clone()).unwrap()))).collect();
+    app.update(AppEvent::Rows { view: id, rows, relist: true, at: std::time::Instant::now() });
+    app
+}
+
+fn argo_app(name: &str, sync: &str, health: &str, op: Option<(&str, &str)>, msg: Option<&str>) -> serde_json::Value {
+    let mut status = serde_json::json!({
+        "health": {"status": health},
+        "sync": {"status": sync, "revision": "8088f4c0d970abb09e250248cc97e35623447cb5"}
+    });
+    if let Some((phase, at)) = op {
+        status["operationState"] = serde_json::json!({"phase": phase, "finishedAt": at, "message": msg.unwrap_or("")});
+    }
+    serde_json::json!({
+        "apiVersion": "argoproj.io/v1alpha1", "kind": "Application",
+        "metadata": {"name": name, "namespace": "argocd", "uid": name},
+        "spec": {"syncPolicy": {"automated": {"prune": true}}},
+        "status": status
+    })
+}
+
+#[test]
+fn applications_table() {
+    let mut apps = vec![
+        argo_app("ok-guestbook", "Synced", "Healthy", Some(("Succeeded", "2025-12-31T23:30:00Z")), None),
+        argo_app("degraded", "Synced", "Degraded", Some(("Succeeded", "2025-12-31T00:00:00Z")), None),
+        argo_app("out-of-sync", "OutOfSync", "Healthy", None, None),
+        argo_app(
+            "sync-failed",
+            "OutOfSync",
+            "Missing",
+            Some(("Failed", "2025-12-31T23:59:00Z")),
+            Some("one or more objects failed to apply"),
+        ),
+    ];
+    // Synced and Healthy, but the latest operation failed.
+    apps.push(argo_app(
+        "retry-failed",
+        "Synced",
+        "Healthy",
+        Some(("Failed", "2025-12-31T22:00:00Z")),
+        Some("hook failed"),
+    ));
+    let mut app = argo_table("applications", &apps);
+    insta::assert_snapshot!(render_at(&mut app, 160, 20));
+}
+
+#[test]
+fn rollouts_table() {
+    let rollout = |name: &str, spec: serde_json::Value, status: serde_json::Value| {
+        serde_json::json!({"apiVersion": "argoproj.io/v1alpha1", "kind": "Rollout",
+            "metadata": {"name": name, "namespace": "rollouts", "uid": name}, "spec": spec, "status": status})
+    };
+    let steps = serde_json::json!({"replicas": 2, "strategy": {"canary": {"steps": [
+        {"setWeight": 50}, {"pause": {}}, {"setWeight": 100}]}}});
+    let mut app = argo_table(
+        "rollouts",
+        &[
+            rollout(
+                "canary-paused",
+                steps.clone(),
+                serde_json::json!({"availableReplicas": 2, "currentStepIndex": 1, "message": "CanaryPauseStep",
+                    "phase": "Paused", "replicas": 2, "updatedReplicas": 1}),
+            ),
+            rollout(
+                "canary-aborted",
+                steps,
+                serde_json::json!({"abort": true, "availableReplicas": 2, "currentStepIndex": 0, "phase": "Degraded",
+                    "replicas": 2, "message": "RolloutAborted: Metric \"always-fail\" assessed Failed"}),
+            ),
+            rollout(
+                "blue-green",
+                serde_json::json!({"replicas": 3, "strategy": {"blueGreen": {}}}),
+                serde_json::json!({"availableReplicas": 3, "phase": "Healthy", "replicas": 3, "updatedReplicas": 3}),
+            ),
+        ],
+    );
+    insta::assert_snapshot!(render_at(&mut app, 160, 20));
+}

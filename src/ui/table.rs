@@ -15,7 +15,7 @@ use super::theme;
 use crate::app::{TableMode, TableView};
 use crate::feed::WatchHealth;
 use crate::model::age::{self, AgeBuf};
-use crate::model::columns::ColKind;
+use crate::model::columns::{self, ColKind};
 use crate::model::ports::{ForwardInfo, ForwardState};
 use crate::model::quantity;
 use crate::model::row::{Health, Row};
@@ -102,6 +102,7 @@ pub fn draw(
     let mut age_buf = AgeBuf::default();
     let mut restart_buf = String::new();
     let mut metric_buf = String::new();
+    let mut op_buf = String::new();
     // The cell that flashes for a changed row: NAME, or with NAME hidden
     // (events) the first column in sight.
     let flash_col = if layout.get(name_col).is_some_and(|c| c.1 == 0) {
@@ -271,6 +272,18 @@ pub fn draw(
                     let creation = model.columns.columns[*c].is_creation();
                     row.time(*c, creation)
                         .map_or(if creation { "" } else { "<none>" }, |t| age::format(t, now, &mut age_buf))
+                }
+                Some(c) if *kind == ColKind::Op => {
+                    match columns::split_op(row.cells.get(*c).map_or("", String::as_str)) {
+                        Some((phase, t)) => {
+                            op_buf.clear();
+                            op_buf.push_str(phase);
+                            op_buf.push(' ');
+                            op_buf.push_str(age::format(t, now, &mut age_buf));
+                            &op_buf
+                        }
+                        None => "-",
+                    }
                 }
                 Some(_) if kind.is_metric() => {
                     metric_buf.clear();

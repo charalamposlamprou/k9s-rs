@@ -18,6 +18,7 @@ use k8s_openapi::jiff::Timestamp;
 use kube::core::DynamicObject;
 use serde::de::DeserializeOwned;
 
+use super::argo;
 use super::container_choice;
 use super::jsonpath::JsonPath;
 use super::pod_status;
@@ -42,6 +43,9 @@ pub enum ColKind {
     CpuPct,
     /// A node's memory use as a share of its allocatable memory.
     MemPct,
+    /// An Argo CD operation: the cell is `<phase> <unix seconds>` (empty:
+    /// none), drawn as `<phase> <age>` so the age keeps counting.
+    Op,
 }
 
 impl ColKind {
@@ -106,6 +110,10 @@ enum Builtin {
     Pvc,
     Pv,
     Event,
+    /// Argo CD's `argoproj.io` Application.
+    Application,
+    /// Argo Rollouts' `argoproj.io` Rollout.
+    Rollout,
     /// One row per container of a pod.
     Containers,
 }
@@ -127,7 +135,7 @@ pub struct ColumnSet {
     projector: Projector,
 }
 
-use ColKind::{Age, Cpu, CpuPct, Mem, MemPct, Number, Text};
+use ColKind::{Age, Cpu, CpuPct, Mem, MemPct, Number, Op, Text};
 
 fn cols(spec: &[(&str, ColKind)]) -> Vec<Column> {
     spec.iter().map(|(n, k)| Column { optional: OPTIONAL.contains(n), ..Column::new(n, *k) }).collect()
@@ -152,6 +160,8 @@ impl ColumnSet {
             ("", "persistentvolumeclaims") => Builtin::Pvc,
             ("", "persistentvolumes") => Builtin::Pv,
             ("", "events") => Builtin::Event,
+            ("argoproj.io", "applications") => Builtin::Application,
+            ("argoproj.io", "rollouts") => Builtin::Rollout,
             _ => return Self { columns: cols(&[("AGE", Age)]), projector: Projector::Generic },
         };
         let columns = cols(match builtin {
@@ -222,6 +232,25 @@ impl ColumnSet {
             Builtin::Event => {
                 &[("LAST SEEN", Age), ("TYPE", Text), ("REASON", Text), ("OBJECT", Text), ("MESSAGE", Text)]
             }
+            Builtin::Application => &[
+                ("SYNC", Text),
+                ("HEALTH", Text),
+                ("REVISION", Text),
+                ("AUTO-SYNC", Text),
+                ("LAST SYNC", Op),
+                ("MESSAGE", Text),
+            ],
+            Builtin::Rollout => &[
+                ("DESIRED", Number),
+                ("CURRENT", Number),
+                ("UP-TO-DATE", Number),
+                ("AVAILABLE", Number),
+                ("STRATEGY", Text),
+                ("STEP", Text),
+                ("WEIGHT", Text),
+                ("PHASE", Text),
+                ("MESSAGE", Text),
+            ],
             Builtin::Containers => unreachable!("built by ColumnSet::containers"),
         });
         Self { columns, projector: Projector::Builtin(builtin) }
@@ -487,6 +516,16 @@ fn time(t: Option<&Time>) -> String {
 
 fn typed<K: DeserializeOwned>(obj: &DynamicObject) -> Option<K> {
     serde_json::to_value(obj).ok().and_then(|v| serde_json::from_value(v).ok())
+}
+
+fn or_dash(s: String) -> String {
+    if s.is_empty() { "-".into() } else { s }
+}
+
+/// An [`ColKind::Op`] cell's phase and Unix time.
+pub fn split_op(cell: &str) -> Option<(&str, i64)> {
+    let (phase, at) = cell.rsplit_once(' ')?;
+    Some((phase, at.parse().ok()?))
 }
 
 fn or_none(s: String) -> String {
@@ -805,6 +844,26 @@ fn builtin_cells(b: Builtin, obj: &DynamicObject) -> (Vec<String>, Health) {
             (cells, health)
         }
         Builtin::Containers => (Vec::new(), Health::Ok),
+        Builtin::Application => {
+            let a = argo::app_summary(obj);
+            let last = a.last_op.map(|(phase, at)| format!("{phase} {at}")).unwrap_or_default();
+            (vec![a.sync, a.health, or_dash(a.revision), a.auto_sync.to_owned(), last, a.message], a.health_kind)
+        }
+        Builtin::Rollout => {
+            let r = argo::rollout_summary(obj);
+            let cells = vec![
+                r.desired.to_string(),
+                r.current.to_string(),
+                r.up_to_date.to_string(),
+                r.available.to_string(),
+                r.strategy.to_owned(),
+                r.step.map_or_else(|| "-".into(), |(i, n)| format!("{i}/{n}")),
+                r.weight.map_or_else(|| "-".into(), |w| format!("{w}%")),
+                r.phase,
+                r.message,
+            ];
+            (cells, r.health_kind)
+        }
         Builtin::Event => {
             let Some(ev) = typed::<Event>(obj) else { return (Vec::new(), Health::Ok) };
             let last = ev

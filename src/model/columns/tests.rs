@@ -1,5 +1,5 @@
 use super::*;
-use crate::model::registry::Registry;
+use crate::model::registry::{Registry, ResourceKind};
 use serde_json::json;
 
 fn object(value: serde_json::Value) -> DynamicObject {
@@ -406,4 +406,143 @@ fn daemonset_status() {
     assert_eq!(r.cells[3], "Progressing");
     let r = ds(base(0, 0, 0));
     assert_eq!((r.cells[3].as_str(), r.health), ("Scaled to 0", Health::Done));
+}
+
+fn argo_kind(kind: &str, plural: &str) -> ResourceKind {
+    ResourceKind {
+        group: "argoproj.io".into(),
+        version: "v1alpha1".into(),
+        kind: kind.into(),
+        plural: plural.into(),
+        singular: kind.to_lowercase(),
+        short_names: Vec::new(),
+        namespaced: true,
+        verbs: vec!["list".into(), "watch".into(), "get".into()],
+    }
+}
+
+fn argo_row(kind: &str, plural: &str, value: serde_json::Value) -> (ColumnSet, Row) {
+    let cols = ColumnSet::for_kind(&argo_kind(kind, plural));
+    let row = cols.project(&object(value));
+    assert_eq!(row.cells.len(), cols.columns.len(), "one cell per column");
+    (cols, row)
+}
+
+fn names(cols: &ColumnSet) -> Vec<&str> {
+    cols.columns.iter().map(|c| c.name.as_str()).collect()
+}
+
+#[test]
+fn application() {
+    let (cols, r) = argo_row(
+        "Application",
+        "applications",
+        json!({
+            "apiVersion": "argoproj.io/v1alpha1", "kind": "Application",
+            "metadata": {"name": "ok-guestbook", "namespace": "argocd", "uid": "u1"},
+            "spec": {"syncPolicy": {"automated": {"prune": true, "selfHeal": true}}},
+            "status": {
+                "health": {"status": "Healthy"},
+                "operationState": {"finishedAt": "2026-01-01T00:00:00Z", "phase": "Succeeded"},
+                "sync": {"revision": "8088f4c0d970abb09e250248cc97e35623447cb5", "status": "Synced"}
+            }
+        }),
+    );
+    assert_eq!(names(&cols), vec!["SYNC", "HEALTH", "REVISION", "AUTO-SYNC", "LAST SYNC", "MESSAGE"]);
+    assert_eq!(cols.columns[4].kind, ColKind::Op);
+    assert_eq!(cells(&r), vec!["Synced", "Healthy", "8088f4c", "on+prune+heal", "Succeeded 1767225600", ""]);
+    assert_eq!(r.health, Health::Ok);
+}
+
+#[test]
+fn an_application_without_an_operation_shows_dashes_and_the_error_message() {
+    let (_, r) = argo_row(
+        "Application",
+        "applications",
+        json!({
+            "apiVersion": "argoproj.io/v1alpha1", "kind": "Application",
+            "metadata": {"name": "ce", "namespace": "argocd"},
+            "status": {"conditions": [{"type": "ComparisonError", "message": "app path does not exist"}],
+                       "health": {"status": "Healthy"}, "sync": {"status": "Unknown"}}
+        }),
+    );
+    assert_eq!(cells(&r), vec!["Unknown", "Healthy", "-", "off", "", "app path does not exist"]);
+    assert_eq!(r.health, Health::Error);
+}
+
+#[test]
+fn a_synced_healthy_application_whose_latest_operation_failed_is_an_error_row() {
+    let (_, r) = argo_row(
+        "Application",
+        "applications",
+        json!({
+            "apiVersion": "argoproj.io/v1alpha1", "kind": "Application",
+            "metadata": {"name": "x", "namespace": "argocd"},
+            "status": {"health": {"status": "Healthy"}, "sync": {"status": "Synced", "revision": "main"},
+                       "operationState": {"phase": "Failed", "message": "hook failed",
+                                          "finishedAt": "2026-01-01T00:00:00Z"}}
+        }),
+    );
+    assert_eq!(r.health, Health::Error);
+    assert_eq!(r.cells[4], "Failed 1767225600");
+    assert_eq!(r.cells[5], "hook failed");
+}
+
+#[test]
+fn rollout() {
+    let (cols, r) = argo_row(
+        "Rollout",
+        "rollouts",
+        json!({
+            "apiVersion": "argoproj.io/v1alpha1", "kind": "Rollout",
+            "metadata": {"name": "canary-paused", "namespace": "rollouts"},
+            "spec": {"replicas": 2, "strategy": {"canary": {"steps": [
+                {"setWeight": 50}, {"pause": {}}, {"setWeight": 100}]}}},
+            "status": {"availableReplicas": 2, "currentStepIndex": 1, "message": "CanaryPauseStep",
+                       "phase": "Paused", "replicas": 2, "updatedReplicas": 1}
+        }),
+    );
+    assert_eq!(
+        names(&cols),
+        vec!["DESIRED", "CURRENT", "UP-TO-DATE", "AVAILABLE", "STRATEGY", "STEP", "WEIGHT", "PHASE", "MESSAGE"]
+    );
+    assert_eq!(cells(&r), vec!["2", "2", "1", "2", "Canary", "1/3", "50%", "Paused", "CanaryPauseStep"]);
+    assert_eq!(r.health, Health::Warn);
+}
+
+#[test]
+fn rollout_health_and_blue_green() {
+    let (_, r) = argo_row(
+        "Rollout",
+        "rollouts",
+        json!({
+            "apiVersion": "argoproj.io/v1alpha1", "kind": "Rollout",
+            "metadata": {"name": "bg", "namespace": "rollouts"},
+            "spec": {"strategy": {"blueGreen": {}}}, "status": {"phase": "Degraded"}
+        }),
+    );
+    assert_eq!(r.health, Health::Error);
+    assert_eq!((r.cells[4].as_str(), r.cells[5].as_str(), r.cells[6].as_str()), ("BlueGreen", "-", "-"));
+}
+
+#[test]
+fn without_the_argo_group_the_projection_is_generic() {
+    // Only `argoproj.io` applications and rollouts get these columns.
+    let mut other = argo_kind("Application", "applications");
+    other.group = "example.com".into();
+    assert!(ColumnSet::for_kind(&other).is_generic());
+    let mut rollouts = argo_kind("Rollout", "rollouts");
+    rollouts.group = "example.com".into();
+    assert!(ColumnSet::for_kind(&rollouts).is_generic());
+    // A kind of Argo's group that gets no columns stays generic too.
+    assert!(ColumnSet::for_kind(&argo_kind("AppProject", "appprojects")).is_generic());
+    // The builtin registry has no Argo kinds, so nothing changes for it.
+    assert!(Registry::builtin().lookup("applications").is_none());
+}
+
+#[test]
+fn split_op_parses_the_cell() {
+    assert_eq!(split_op("Failed 1767225600"), Some(("Failed", 1767225600)));
+    assert_eq!(split_op(""), None);
+    assert_eq!(split_op("Failed"), None);
 }

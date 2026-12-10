@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use super::columns::{ColKind, ColumnSet};
+use super::columns::{ColKind, ColumnSet, split_op};
 use super::filter::Filter;
 use super::row::{Health, Row, RowRef};
 use crate::cluster::Usage;
@@ -412,7 +412,12 @@ impl TableModel {
             w[1] = w[1].max(r.name.chars().count());
             for (i, c) in r.cells.iter().enumerate() {
                 if let Some(slot) = w.get_mut(i + 2) {
-                    *slot = (*slot).max(c.chars().count());
+                    // An operation is drawn as its phase and an age, not the time in the cell.
+                    let n = match (cols[i].kind, split_op(c)) {
+                        (ColKind::Op, Some((phase, _))) => phase.chars().count() + 1 + 5,
+                        _ => c.chars().count(),
+                    };
+                    *slot = (*slot).max(n);
                 }
             }
             // A restart's age is drawn after the count: room for it, fixed so
@@ -478,6 +483,13 @@ impl TableModel {
                             (None, None) => std::cmp::Ordering::Equal,
                         }
                     }
+                    Some(ColKind::Op) => match (op_time(&a.cells[i]), op_time(&b.cells[i])) {
+                        // Most recent first; no operation sorts last either way.
+                        (Some(x), Some(y)) => y.cmp(&x),
+                        (None, Some(_)) => return std::cmp::Ordering::Greater,
+                        (Some(_), None) => return std::cmp::Ordering::Less,
+                        (None, None) => std::cmp::Ordering::Equal,
+                    },
                     Some(ColKind::Number) => number(&a.cells[i]).cmp(&number(&b.cells[i])),
                     _ => a.cells.get(i).cmp(&b.cells.get(i)),
                 },
@@ -497,6 +509,10 @@ impl TableModel {
 /// What a row sorts by on NAME: a context's alias, else its name.
 fn sort_name(row: &Row) -> &str {
     row.pill.as_ref().map_or(&row.name, |p| &p.alias)
+}
+
+fn op_time(cell: &str) -> Option<i64> {
+    split_op(cell).map(|(_, t)| t)
 }
 
 /// The leading number of a cell ("12", "3 (5m ago)"); non-numbers sort first.

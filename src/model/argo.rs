@@ -1,0 +1,182 @@
+//! What Argo CD Applications and Argo Rollouts say about themselves, read from
+//! the objects' `status` and `spec`. Nothing here talks to Argo; it all comes
+//! from the Kubernetes objects.
+
+use k8s_openapi::jiff::Timestamp;
+use kube::core::DynamicObject;
+use serde_json::Value;
+
+use super::row::Health;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppSummary {
+    /// `status.sync.status`: Synced, OutOfSync, Unknown; `Unknown` if absent.
+    pub sync: String,
+    /// `status.health.status`: Healthy, Progressing, Degraded, Suspended,
+    /// Missing, Unknown; `Unknown` if absent.
+    pub health: String,
+    /// The first source's revision, 7 characters for a commit; `+N` after it
+    /// when the app has N more sources.
+    pub revision: String,
+    /// "off", "on", "on+prune", "on+heal" or "on+prune+heal".
+    pub auto_sync: &'static str,
+    /// The latest operation's phase and when it finished (when it started,
+    /// while it runs), Unix seconds.
+    pub last_op: Option<(String, i64)>,
+    /// An error condition's message, else a failed operation's, else empty.
+    pub message: String,
+    /// An operation is running or being terminated, or one is queued.
+    pub operation_running: bool,
+    pub health_kind: Health,
+}
+
+pub fn app_summary(obj: &DynamicObject) -> AppSummary {
+    let d = &obj.data;
+    let text = |ptr: &str| d.pointer(ptr).and_then(Value::as_str).unwrap_or_default();
+    let or_unknown = |s: &str| if s.is_empty() { "Unknown".to_owned() } else { s.to_owned() };
+    let sync = or_unknown(text("/status/sync/status"));
+    let health = or_unknown(text("/status/health/status"));
+
+    let op = d.pointer("/status/operationState");
+    let phase = op.and_then(|o| o["phase"].as_str()).unwrap_or_default();
+    let last_op = op.filter(|_| !phase.is_empty()).and_then(|o| {
+        let at = |k: &str| o[k].as_str().and_then(|s| s.parse::<Timestamp>().ok()).map(|t| t.as_second());
+        Some((phase.to_owned(), at("finishedAt").or_else(|| at("startedAt"))?))
+    });
+    let op_failed = matches!(phase, "Failed" | "Error");
+    let operation_running =
+        matches!(phase, "Running" | "Terminating") || d.get("operation").is_some_and(|o| !o.is_null());
+
+    let error_condition = d
+        .pointer("/status/conditions")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .find(|c| c["type"].as_str().is_some_and(|t| t.ends_with("Error")));
+    let message = match error_condition {
+        Some(c) => c["message"].as_str().unwrap_or_default(),
+        None if op_failed => op.and_then(|o| o["message"].as_str()).unwrap_or_default(),
+        None => "",
+    };
+    let message = message.replace('\n', " ");
+
+    let health_kind = if health == "Degraded" || op_failed || error_condition.is_some() {
+        Health::Error
+    } else if matches!(sync.as_str(), "OutOfSync") || matches!(health.as_str(), "Progressing" | "Missing") {
+        Health::Warn
+    } else if health == "Suspended" {
+        Health::Done
+    } else {
+        Health::Ok
+    };
+
+    AppSummary {
+        sync,
+        health,
+        revision: revision(d),
+        auto_sync: auto_sync(d),
+        last_op,
+        message,
+        operation_running,
+        health_kind,
+    }
+}
+
+/// The revision the app is synced to: the first source's, then `+N` for the
+/// other sources.
+fn revision(d: &Value) -> String {
+    let revisions = d.pointer("/status/sync/revisions").and_then(Value::as_array);
+    let first = revisions
+        .and_then(|r| r.first())
+        .and_then(Value::as_str)
+        .or_else(|| d.pointer("/status/sync/revision").and_then(Value::as_str))
+        .unwrap_or_default();
+    let sources = d.pointer("/spec/sources").and_then(Value::as_array).map_or(0, Vec::len);
+    let extra = sources.max(revisions.map_or(0, Vec::len)).saturating_sub(1);
+    let first = short_revision(first);
+    match (first.is_empty(), extra) {
+        (_, 0) => first.to_owned(),
+        (true, n) => format!("+{n}"),
+        (false, n) => format!("{first} +{n}"),
+    }
+}
+
+/// A commit's first 7 characters; a branch or tag as it is.
+pub fn short_revision(rev: &str) -> &str {
+    if rev.len() > 7 && rev.bytes().all(|b| b.is_ascii_hexdigit()) { &rev[..7] } else { rev }
+}
+
+fn auto_sync(d: &Value) -> &'static str {
+    let Some(auto) = d.pointer("/spec/syncPolicy/automated").filter(|a| !a.is_null()) else { return "off" };
+    let on = |k: &str| auto[k].as_bool().unwrap_or(false);
+    match (on("prune"), on("selfHeal")) {
+        (false, false) => "on",
+        (true, false) => "on+prune",
+        (false, true) => "on+heal",
+        (true, true) => "on+prune+heal",
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RolloutSummary {
+    pub desired: i64,
+    pub current: i64,
+    pub up_to_date: i64,
+    pub available: i64,
+    /// "Canary" or "BlueGreen"; "" if the spec has neither.
+    pub strategy: &'static str,
+    /// A canary's current step index and how many steps it has.
+    pub step: Option<(u32, u32)>,
+    /// A canary's share of traffic, percent: as the controller reports it,
+    /// else the weight the steps so far have set.
+    pub weight: Option<u32>,
+    pub phase: String,
+    pub message: String,
+    pub health_kind: Health,
+}
+
+pub fn rollout_summary(obj: &DynamicObject) -> RolloutSummary {
+    let d = &obj.data;
+    let int = |ptr: &str| d.pointer(ptr).and_then(Value::as_i64);
+    let strategy = match d.pointer("/spec/strategy") {
+        Some(s) if s.get("canary").is_some() => "Canary",
+        Some(s) if s.get("blueGreen").is_some() => "BlueGreen",
+        _ => "",
+    };
+    let steps = d.pointer("/spec/strategy/canary/steps").and_then(Value::as_array);
+    let index = int("/status/currentStepIndex").unwrap_or(0).max(0) as usize;
+    let (step, weight) = match (strategy, steps) {
+        ("Canary", Some(steps)) if !steps.is_empty() => {
+            let reported = int("/status/canary/weights/canary/weight");
+            let set_so_far = steps.iter().take(index).filter_map(|s| s["setWeight"].as_i64()).next_back().unwrap_or(0);
+            let weight = reported.unwrap_or(if index >= steps.len() { 100 } else { set_so_far });
+            (Some((index as u32, steps.len() as u32)), Some(weight.clamp(0, 100) as u32))
+        }
+        ("Canary", _) => (None, Some(int("/status/canary/weights/canary/weight").unwrap_or(0).clamp(0, 100) as u32)),
+        _ => (None, None),
+    };
+    let phase = d.pointer("/status/phase").and_then(Value::as_str).unwrap_or_default().to_owned();
+    let aborted = d.pointer("/status/abort").and_then(Value::as_bool).unwrap_or(false);
+    let health_kind = if aborted || phase == "Degraded" {
+        Health::Error
+    } else if matches!(phase.as_str(), "Progressing" | "Paused") {
+        Health::Warn
+    } else {
+        Health::Ok
+    };
+    RolloutSummary {
+        desired: int("/spec/replicas").unwrap_or(1),
+        current: int("/status/replicas").unwrap_or(0),
+        up_to_date: int("/status/updatedReplicas").unwrap_or(0),
+        available: int("/status/availableReplicas").unwrap_or(0),
+        strategy,
+        step,
+        weight,
+        phase,
+        message: d.pointer("/status/message").and_then(Value::as_str).unwrap_or_default().replace('\n', " "),
+        health_kind,
+    }
+}
+
+#[cfg(test)]
+mod tests;
