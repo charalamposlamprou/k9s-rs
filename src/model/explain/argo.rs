@@ -1,0 +1,263 @@
+//! Explain for Argo CD Applications: what the Application says about itself
+//! (conditions, the latest operation, its resources' sync and health), and
+//! for its broken workloads what their own explain found. All of it from the
+//! Application object; when Argo CD gives no message, only what is known.
+
+use kube::core::DynamicObject;
+use serde_json::Value;
+
+use super::{Evidence, Finding, Group, Severity, finding, object_evidence};
+use crate::app::ObjectRef;
+use crate::model::age;
+use crate::model::argo::app_summary;
+
+/// Deep explains per Application explain, at most.
+pub const MAX_DEEP: usize = 3;
+/// The kinds a deep explain goes into: their own explain knows them.
+pub const DEEP_KINDS: [&str; 5] = ["Deployment", "StatefulSet", "DaemonSet", "Rollout", "Pod"];
+/// An operation running longer than this is stuck, or waiting on something (seconds).
+const RUNNING_TOO_LONG: i64 = 300;
+/// OutOfSync resources listed, before `… and N more`.
+const MAX_OUT_OF_SYNC: usize = 10;
+
+/// One of `status.resources`.
+struct Resource<'a> {
+    group: &'a str,
+    kind: &'a str,
+    namespace: &'a str,
+    name: &'a str,
+    /// `status`: Synced, OutOfSync.
+    sync: &'a str,
+    /// `health.status`; empty for a kind Argo CD has no health check for.
+    health: &'a str,
+    health_message: &'a str,
+}
+
+impl Resource<'_> {
+    fn label(&self) -> String {
+        label(self.kind, self.namespace, self.name)
+    }
+
+    fn is_app(&self) -> bool {
+        self.group == "argoproj.io" && self.kind == "Application"
+    }
+
+    /// Its health is a problem: not Healthy, Progressing or Suspended.
+    fn unhealthy(&self) -> bool {
+        !matches!(self.health, "" | "Healthy" | "Progressing" | "Suspended")
+    }
+}
+
+/// `Deployment shop/web`, `Namespace shop`.
+fn label(kind: &str, namespace: &str, name: &str) -> String {
+    match namespace {
+        "" => format!("{kind} {name}"),
+        ns => format!("{kind} {ns}/{name}"),
+    }
+}
+
+fn resources(app: &DynamicObject) -> Vec<Resource<'_>> {
+    let list = app.data.pointer("/status/resources").and_then(Value::as_array);
+    list.into_iter()
+        .flatten()
+        .map(|r| {
+            let text = |ptr: &str| r.pointer(ptr).and_then(Value::as_str).unwrap_or_default();
+            Resource {
+                group: text("/group"),
+                kind: text("/kind"),
+                namespace: text("/namespace"),
+                name: text("/name"),
+                sync: text("/status"),
+                health: text("/health/status"),
+                health_message: text("/health/message"),
+            }
+        })
+        .collect()
+}
+
+/// The resources of `app` worth a deep explain, worst first: unhealthy
+/// ones of [`DEEP_KINDS`] that exist (a Missing one has nothing to explain),
+/// as `(group, kind, namespace, name)`; the caller takes [`MAX_DEEP`].
+pub fn deep_candidates(app: &DynamicObject) -> Vec<(String, String, String, String)> {
+    let mut found: Vec<Resource> = resources(app)
+        .into_iter()
+        .filter(|r| r.unhealthy() && r.health != "Missing" && DEEP_KINDS.contains(&r.kind))
+        .collect();
+    found.sort_by_key(|r| r.health != "Degraded");
+    found.into_iter().map(|r| (r.group.into(), r.kind.into(), r.namespace.into(), r.name.into())).collect()
+}
+
+/// The namespaces and names of the child Applications `app` manages (an app of apps).
+pub fn child_apps(app: &DynamicObject) -> Vec<(String, String)> {
+    resources(app).into_iter().filter(Resource::is_app).map(|r| (r.namespace.into(), r.name.into())).collect()
+}
+
+/// What is wrong with an Application, from its own status: error
+/// conditions, a failed or long-running latest operation, OutOfSync and
+/// unhealthy resources (with the top finding of their `deep` explain). With
+/// none of that, an info line saying when it last synced, in the Healthy group.
+pub fn app_findings(app: &DynamicObject, deep: &[(ObjectRef, Vec<Finding>)], now: i64) -> Vec<Finding> {
+    let d = &app.data;
+    let summary = app_summary(app);
+    let this = object_evidence("applications", app);
+    let mut out = Vec::new();
+
+    let op = d.pointer("/status/operationState");
+    let text = |key: &str| op.and_then(|o| o[key].as_str()).unwrap_or_default();
+    let failed_with =
+        Some(text("message").trim()).filter(|m| matches!(text("phase"), "Failed" | "Error") && !m.is_empty());
+
+    // Conditions are the app's, whatever source they come from: all of them.
+    for c in d.pointer("/status/conditions").and_then(Value::as_array).into_iter().flatten() {
+        let Some(kind) = c["type"].as_str().filter(|t| t.ends_with("Error")) else { continue };
+        let message = c["message"].as_str().unwrap_or_default().trim();
+        // A SyncError quoting the failed operation: `last sync failed` says it, with the resources.
+        if kind == "SyncError" && failed_with.is_some_and(|m| message.contains(m)) {
+            continue;
+        }
+        out.push(finding(Severity::Error, kind, message, this.clone()));
+    }
+
+    match text("phase") {
+        "Failed" | "Error" => {
+            let mut lines = vec![text("message").trim().to_owned()];
+            let results = op.and_then(|o| o.pointer("/syncResult/resources")).and_then(Value::as_array);
+            for r in results.into_iter().flatten() {
+                let failed = matches!(r["status"].as_str(), Some("SyncFailed"))
+                    || matches!(r["hookPhase"].as_str(), Some("Failed" | "Error"));
+                if !failed {
+                    continue;
+                }
+                let s = |k: &str| r[k].as_str().unwrap_or_default();
+                lines.push(format!("{}: {}", label(s("kind"), s("namespace"), s("name")), s("message").trim()));
+            }
+            lines.retain(|l| !l.is_empty());
+            out.push(finding(Severity::Error, "last sync failed", lines.join("\n"), this.clone()));
+        }
+        phase @ ("Running" | "Terminating") => {
+            let started = text("startedAt").parse::<k8s_openapi::jiff::Timestamp>().ok().map(|t| t.as_second());
+            if let Some(started) = started.filter(|s| now - s > RUNNING_TOO_LONG) {
+                let mut buf = age::AgeBuf::default();
+                let title = format!("sync running for {}", age::format(started, now, &mut buf));
+                let message = text("message").trim();
+                let detail = if message.is_empty() { phase.to_owned() } else { format!("{phase}: {message}") };
+                out.push(finding(Severity::Warn, title, detail, this.clone()));
+            }
+        }
+        _ => {}
+    }
+
+    let all = resources(app);
+    let out_of_sync: Vec<&Resource> = all.iter().filter(|r| r.sync == "OutOfSync").collect();
+    let app_out_of_sync = d.pointer("/status/sync/status").and_then(Value::as_str) == Some("OutOfSync");
+    if !out_of_sync.is_empty() || app_out_of_sync {
+        let title = match out_of_sync.len() {
+            0 => "OutOfSync".to_owned(),
+            1 => "1 resource OutOfSync".to_owned(),
+            n => format!("{n} resources OutOfSync"),
+        };
+        let mut lines: Vec<String> = out_of_sync.iter().take(MAX_OUT_OF_SYNC).map(|r| r.label()).collect();
+        if out_of_sync.len() > MAX_OUT_OF_SYNC {
+            lines.push(format!("… and {} more", out_of_sync.len() - MAX_OUT_OF_SYNC));
+        }
+        // Then nothing will bring it back by itself.
+        if summary.auto_sync == "off" {
+            lines.push("auto-sync is off".into());
+        }
+        out.push(finding(Severity::Warn, title, lines.join("\n"), this.clone()));
+    }
+
+    for r in all.iter().filter(|r| r.unhealthy() && !r.is_app()) {
+        let severity = if r.health == "Degraded" { Severity::Error } else { Severity::Warn };
+        let mut lines: Vec<String> =
+            Some(r.health_message.trim()).filter(|m| !m.is_empty()).map(Into::into).into_iter().collect();
+        let explained = deep.iter().find(|(o, _)| {
+            o.kind.group == r.group
+                && o.kind.kind == r.kind
+                && o.name == r.name
+                && o.namespace.as_deref().unwrap_or_default() == r.namespace
+        });
+        // What the object's own explain found first, indented under it.
+        if let Some(top) = explained.and_then(|(_, found)| found.iter().find(|f| f.counts())) {
+            lines.push(format!("  {}", top.title));
+            lines.extend(top.detail.lines().map(str::trim_end).filter(|l| !l.is_empty()).map(|l| format!("    {l}")));
+        }
+        let evidence = Evidence::Object {
+            kind: r.kind.to_lowercase(),
+            namespace: Some(r.namespace.to_owned()).filter(|n| !n.is_empty()),
+            name: r.name.to_owned(),
+            uid: None,
+        };
+        out.push(finding(severity, format!("{} {}", r.label(), r.health), lines.join("\n"), evidence));
+    }
+
+    if out.is_empty()
+        && let Some((phase, at)) = summary.last_op
+    {
+        let mut buf = age::AgeBuf::default();
+        let mut title = format!("last sync {phase} {} ago", age::format(at, now, &mut buf));
+        if !summary.revision.is_empty() {
+            title.push_str(&format!(" at {}", summary.revision));
+        }
+        return vec![finding(Severity::Info, title, "", this).in_group(Group::Healthy)];
+    }
+    out.into_iter().map(|f| f.in_group(Group::Rollout)).collect()
+}
+
+/// An app of apps' child Applications that are Degraded, OutOfSync or in
+/// error, by name, from the fetched `children`; one not fetched, from what
+/// its resource entry says. Never deeper: each child has its own explain.
+pub fn child_findings(app: &DynamicObject, children: &[DynamicObject]) -> Vec<Finding> {
+    let mut out = Vec::new();
+    for r in resources(app).into_iter().filter(Resource::is_app) {
+        let child = children.iter().find(|c| {
+            c.metadata.name.as_deref() == Some(r.name)
+                && c.metadata.namespace.as_deref().unwrap_or_default() == r.namespace
+        });
+        let (sync, health, message, severity) = match child {
+            Some(c) => {
+                let s = app_summary(c);
+                let error = s.health_kind == crate::model::row::Health::Error;
+                if !error && s.sync != "OutOfSync" {
+                    continue;
+                }
+                let severity = if error { Severity::Error } else { Severity::Warn };
+                (s.sync, Some(s.health), s.message, severity)
+            }
+            None => {
+                let degraded = r.health == "Degraded";
+                if !degraded && r.sync != "OutOfSync" {
+                    continue;
+                }
+                let health = Some(r.health.to_owned()).filter(|h| !h.is_empty());
+                let severity = if degraded { Severity::Error } else { Severity::Warn };
+                (r.sync.to_owned(), health, r.health_message.to_owned(), severity)
+            }
+        };
+        let state = match health {
+            Some(h) => format!("{sync} and {h}"),
+            None => sync,
+        };
+        let evidence = Evidence::Object {
+            kind: "applications".into(),
+            namespace: Some(r.namespace.to_owned()).filter(|n| !n.is_empty()),
+            name: r.name.to_owned(),
+            uid: child.and_then(|c| c.metadata.uid.clone()),
+        };
+        let title = format!("child app {} is {state}", r.name);
+        out.push(finding(severity, title, message, evidence).in_group(Group::Rollout));
+    }
+    out
+}
+
+/// `is Synced and Healthy (revision 8088f4c)`, after `Application/<name>`.
+pub fn headline(app: &DynamicObject) -> String {
+    let s = app_summary(app);
+    match s.revision.is_empty() {
+        true => format!("{} and {}", s.sync, s.health),
+        false => format!("{} and {} (revision {})", s.sync, s.health, s.revision),
+    }
+}
+
+#[cfg(test)]
+mod tests;

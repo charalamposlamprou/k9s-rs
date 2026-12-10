@@ -28,6 +28,8 @@ fn input(target: Value) -> ExplainInput {
         claims: vec![],
         previous_tail: HashMap::new(),
         nodes: vec![],
+        deep: vec![],
+        timed_out: false,
         now: NOW,
     }
 }

@@ -1,0 +1,459 @@
+use std::collections::HashMap;
+
+use serde_json::{Value, json};
+
+use super::*;
+use crate::model::explain::{Evidence, ExplainInput, Group, Severity, explain, headline};
+use crate::model::registry::{Registry, ResourceKind};
+
+const NOW: i64 = 1_800_000_000;
+const SHA: &str = "8088f4c0d970abb09e250248cc97e35623447cb5";
+
+fn ts(offset: i64) -> String {
+    k8s_openapi::jiff::Timestamp::from_second(NOW + offset).unwrap().to_string()
+}
+
+fn obj(v: Value) -> DynamicObject {
+    serde_json::from_value(v).unwrap()
+}
+
+fn app(name: &str, spec: Value, status: Value) -> DynamicObject {
+    obj(json!({"apiVersion": "argoproj.io/v1alpha1", "kind": "Application",
+        "metadata": {"name": name, "namespace": "argocd", "uid": format!("uid-{name}")},
+        "spec": spec, "status": status}))
+}
+
+fn source(path: &str) -> Value {
+    json!({"path": path, "repoURL": "https://github.com/argoproj/argocd-example-apps.git", "targetRevision": "HEAD"})
+}
+
+fn auto_spec(path: &str) -> Value {
+    json!({"source": source(path), "syncPolicy": {"automated": {}, "syncOptions": ["CreateNamespace=true"]}})
+}
+
+fn succeeded(finished: i64) -> Value {
+    json!({"phase": "Succeeded", "message": "successfully synced (all tasks run)",
+        "startedAt": ts(finished - 3), "finishedAt": ts(finished),
+        "syncResult": {"revision": SHA, "resources": []}})
+}
+
+/// The dev cluster's `ok-guestbook`, synced 5 minutes ago.
+fn ok_guestbook() -> DynamicObject {
+    app(
+        "ok-guestbook",
+        auto_spec("guestbook"),
+        json!({"health": {"status": "Healthy"}, "operationState": succeeded(-300),
+            "resources": [
+                {"health": {"status": "Healthy"}, "kind": "Service", "name": "guestbook-ui",
+                 "namespace": "ok-guestbook", "status": "Synced", "version": "v1"},
+                {"group": "apps", "health": {"status": "Healthy"}, "kind": "Deployment", "name": "guestbook-ui",
+                 "namespace": "ok-guestbook", "status": "Synced", "version": "v1"}],
+            "sync": {"revision": SHA, "status": "Synced"}}),
+    )
+}
+
+/// The dev cluster's `degraded`: its Deployment's image doesn't exist.
+fn degraded() -> DynamicObject {
+    app(
+        "degraded",
+        auto_spec("kustomize-guestbook"),
+        json!({"health": {"status": "Degraded"}, "operationState": succeeded(-300),
+            "resources": [
+                {"health": {"status": "Healthy"}, "kind": "Service", "name": "kustomize-guestbook-ui",
+                 "namespace": "degraded", "status": "Synced", "version": "v1"},
+                {"group": "apps", "health": {"status": "Degraded",
+                    "message": "Deployment \"kustomize-guestbook-ui\" exceeded its progress deadline"},
+                 "kind": "Deployment", "name": "kustomize-guestbook-ui", "namespace": "degraded",
+                 "status": "Synced", "version": "v1"}],
+            "sync": {"revision": SHA, "status": "Synced"}}),
+    )
+}
+
+const INVALID: &str = "Deployment.apps \"sync-failed-helm-guestbook\" is invalid: \
+    spec.template.spec.containers[0].imagePullPolicy: Unsupported value: \"Bogus\": \
+    supported values: \"Always\", \"IfNotPresent\", \"Never\"";
+
+/// The dev cluster's `sync-failed`: the API server rejects its Deployment.
+fn sync_failed() -> DynamicObject {
+    let op_message = format!("one or more objects failed to apply, reason: {INVALID} (retried 5 times).");
+    app(
+        "sync-failed",
+        auto_spec("helm-guestbook"),
+        json!({
+            "conditions": [{"lastTransitionTime": ts(-60), "type": "SyncError",
+                "message": format!("Failed sync attempt to {SHA}: {op_message}")}],
+            "health": {"status": "Missing"},
+            "operationState": {"phase": "Failed", "message": op_message, "retryCount": 5,
+                "startedAt": ts(-360), "finishedAt": ts(-60),
+                "syncResult": {"revision": SHA, "resources": [
+                    {"group": "", "hookPhase": "Running", "kind": "Service",
+                     "message": "service/sync-failed-helm-guestbook unchanged", "name": "sync-failed-helm-guestbook",
+                     "namespace": "sync-failed", "status": "Synced", "syncPhase": "Sync", "version": "v1"},
+                    {"group": "apps", "hookPhase": "Failed", "kind": "Deployment", "message": INVALID,
+                     "name": "sync-failed-helm-guestbook", "namespace": "sync-failed", "status": "SyncFailed",
+                     "syncPhase": "Sync", "version": "v1"}]}},
+            "resources": [
+                {"health": {"status": "Healthy"}, "kind": "Service", "name": "sync-failed-helm-guestbook",
+                 "namespace": "sync-failed", "status": "Synced", "version": "v1"},
+                {"group": "apps", "health": {"status": "Missing"}, "kind": "Deployment",
+                 "name": "sync-failed-helm-guestbook", "namespace": "sync-failed", "status": "OutOfSync",
+                 "version": "v1"}],
+            "sync": {"revision": SHA, "status": "OutOfSync"}}),
+    )
+}
+
+const NO_PATH: &str = "Failed to load target state: failed to generate manifest for source 1 of 1: rpc error: \
+    code = Unknown desc = Manifest generation error (cached): no/such/path: app path does not exist";
+
+/// The dev cluster's `comparison-error`: its path doesn't exist.
+fn comparison_error() -> DynamicObject {
+    app(
+        "comparison-error",
+        auto_spec("no/such/path"),
+        json!({"conditions": [{"lastTransitionTime": ts(-60), "message": NO_PATH, "type": "ComparisonError"}],
+            "health": {"status": "Healthy"}, "sync": {"status": "Unknown"}}),
+    )
+}
+
+/// The dev cluster's `out-of-sync`: auto-sync off, its Deployment scaled by hand.
+fn out_of_sync() -> DynamicObject {
+    app(
+        "out-of-sync",
+        json!({"source": source("guestbook"), "syncPolicy": {"syncOptions": ["CreateNamespace=true"]}}),
+        json!({"health": {"status": "Healthy"}, "operationState": succeeded(-600),
+            "resources": [
+                {"health": {"status": "Healthy"}, "kind": "Service", "name": "guestbook-ui",
+                 "namespace": "out-of-sync", "status": "Synced", "version": "v1"},
+                {"group": "apps", "health": {"status": "Healthy"}, "kind": "Deployment", "name": "guestbook-ui",
+                 "namespace": "out-of-sync", "status": "OutOfSync", "version": "v1"}],
+            "sync": {"revision": SHA, "status": "OutOfSync"}}),
+    )
+}
+
+fn input(target: DynamicObject) -> ExplainInput {
+    ExplainInput {
+        target,
+        pods: vec![],
+        children: vec![],
+        events: vec![],
+        claims: vec![],
+        previous_tail: HashMap::new(),
+        nodes: vec![],
+        deep: vec![],
+        timed_out: false,
+        now: NOW,
+    }
+}
+
+fn titles(found: &[Finding]) -> Vec<&str> {
+    found.iter().map(|f| f.title.as_str()).collect()
+}
+
+fn find<'a>(found: &'a [Finding], title: &str) -> &'a Finding {
+    found.iter().find(|f| f.title == title).unwrap_or_else(|| panic!("no {title:?} in {:?}", titles(found)))
+}
+
+#[test]
+fn the_headline_says_sync_health_and_revision() {
+    assert_eq!(headline(&input(degraded())), "Application/degraded is Synced and Degraded (revision 8088f4c)");
+    assert_eq!(headline(&input(ok_guestbook())), "Application/ok-guestbook is Synced and Healthy (revision 8088f4c)");
+    // No revision known: none shown.
+    assert_eq!(headline(&input(comparison_error())), "Application/comparison-error is Unknown and Healthy");
+}
+
+#[test]
+fn an_error_condition_is_an_error_with_its_message() {
+    let found = explain(&input(comparison_error()));
+    let f = find(&found, "ComparisonError");
+    assert_eq!((f.severity, f.group), (Severity::Error, Group::Rollout));
+    assert_eq!(f.detail, NO_PATH);
+    assert_eq!(
+        f.evidence,
+        Evidence::Object {
+            kind: "applications".into(),
+            namespace: Some("argocd".into()),
+            name: "comparison-error".into(),
+            uid: Some("uid-comparison-error".into()),
+        }
+    );
+    assert!(!found.iter().any(|f| f.title == "No problems found"));
+}
+
+#[test]
+fn invalid_spec_is_an_error_and_a_warning_condition_is_not() {
+    let a = app(
+        "a",
+        auto_spec("x"),
+        json!({"conditions": [
+            {"type": "InvalidSpecError", "message": "application destination can't have both name and server"},
+            {"type": "SharedResourceWarning", "message": "shared"}],
+            "health": {"status": "Healthy"}, "sync": {"status": "Unknown"}}),
+    );
+    let found = app_findings(&a, &[], NOW);
+    assert_eq!(titles(&found), ["InvalidSpecError"]);
+    assert_eq!(found[0].detail, "application destination can't have both name and server");
+}
+
+#[test]
+fn a_failed_latest_operation_says_why_and_names_each_failed_resource() {
+    let found = explain(&input(sync_failed()));
+    let f = find(&found, "last sync failed");
+    assert_eq!((f.severity, f.group), (Severity::Error, Group::Rollout));
+    let lines: Vec<&str> = f.detail.lines().collect();
+    assert_eq!(
+        lines,
+        [
+            format!("one or more objects failed to apply, reason: {INVALID} (retried 5 times)."),
+            format!("Deployment sync-failed/sync-failed-helm-guestbook: {INVALID}"),
+        ],
+        "the Service that synced is not listed"
+    );
+}
+
+#[test]
+fn a_failed_operation_of_a_synced_healthy_app_still_says_why() {
+    // Review Focus 1: synced and healthy since, but the latest operation failed.
+    let mut a = ok_guestbook();
+    a.data["status"]["operationState"] =
+        json!({"phase": "Error", "message": "ComparisonError: rpc error", "startedAt": ts(-90), "finishedAt": ts(-60)});
+    let found = explain(&input(a));
+    assert_eq!(find(&found, "last sync failed").detail, "ComparisonError: rpc error");
+}
+
+fn running(started: i64) -> DynamicObject {
+    let mut a = ok_guestbook();
+    a.data["status"]["operationState"] = json!({"phase": "Running", "message": "waiting for healthy state of apps/Deployment/web", "startedAt": ts(started)});
+    a
+}
+
+#[test]
+fn an_operation_running_over_five_minutes_is_a_warning() {
+    let found = explain(&input(running(-720)));
+    let f = find(&found, "sync running for 12m");
+    assert_eq!((f.severity, f.group), (Severity::Warn, Group::Rollout));
+    assert_eq!(f.detail, "Running: waiting for healthy state of apps/Deployment/web");
+    let found = explain(&input(running(-120)));
+    assert!(!found.iter().any(|f| f.title.starts_with("sync running")), "{:?}", titles(&found));
+}
+
+#[test]
+fn out_of_sync_resources_are_listed_and_auto_sync_off_is_said() {
+    let found = explain(&input(out_of_sync()));
+    let f = find(&found, "1 resource OutOfSync");
+    assert_eq!((f.severity, f.group), (Severity::Warn, Group::Rollout));
+    assert_eq!(f.detail, "Deployment out-of-sync/guestbook-ui\nauto-sync is off");
+}
+
+#[test]
+fn more_than_ten_out_of_sync_resources_end_in_and_n_more() {
+    let resources: Vec<Value> = (0..12)
+        .map(|i| json!({"kind": "ConfigMap", "name": format!("cm-{i:02}"), "namespace": "x", "status": "OutOfSync"}))
+        .collect();
+    let a = app(
+        "big",
+        auto_spec("x"),
+        json!({"health": {"status": "Healthy"}, "resources": resources, "sync": {"revision": SHA, "status": "OutOfSync"}}),
+    );
+    let found = app_findings(&a, &[], NOW);
+    let f = find(&found, "12 resources OutOfSync");
+    let lines: Vec<&str> = f.detail.lines().collect();
+    assert_eq!(lines.len(), 11, "{lines:?}");
+    assert_eq!(lines[0], "ConfigMap x/cm-00");
+    assert_eq!(lines[9], "ConfigMap x/cm-09");
+    assert_eq!(lines[10], "… and 2 more", "auto-sync is on: not said");
+}
+
+#[test]
+fn an_unhealthy_resource_is_a_finding_with_its_health_message() {
+    let found = explain(&input(degraded()));
+    let f = find(&found, "Deployment degraded/kustomize-guestbook-ui Degraded");
+    assert_eq!((f.severity, f.group), (Severity::Error, Group::Rollout));
+    assert_eq!(f.detail, "Deployment \"kustomize-guestbook-ui\" exceeded its progress deadline");
+    assert_eq!(
+        f.evidence,
+        Evidence::Object {
+            kind: "deployment".into(),
+            namespace: Some("degraded".into()),
+            name: "kustomize-guestbook-ui".into(),
+            uid: None,
+        }
+    );
+    // A Missing one is a warning; Healthy, Progressing and Suspended ones are fine.
+    let found = explain(&input(sync_failed()));
+    let f = find(&found, "Deployment sync-failed/sync-failed-helm-guestbook Missing");
+    assert_eq!(f.severity, Severity::Warn);
+    let mut a = degraded();
+    a.data["status"]["resources"][0]["health"] = json!({"status": "Suspended"});
+    a.data["status"]["resources"][1]["health"] = json!({"status": "Progressing"});
+    let found = app_findings(&a, &[], NOW);
+    assert!(found.iter().all(|f| f.group == Group::Healthy), "{:?}", titles(&found));
+}
+
+fn deployments() -> ResourceKind {
+    Registry::builtin().lookup("deployments").unwrap().clone()
+}
+
+fn deep_ref(name: &str) -> ObjectRef {
+    ObjectRef { kind: deployments(), namespace: Some("degraded".into()), name: name.into() }
+}
+
+fn f(severity: Severity, group: Group, title: &str, detail: &str) -> Finding {
+    Finding { severity, title: title.into(), detail: detail.into(), evidence: Evidence::None, group, restart: false }
+}
+
+#[test]
+fn a_deep_explain_adds_its_top_finding_indented() {
+    let deep = vec![(
+        deep_ref("kustomize-guestbook-ui"),
+        vec![
+            f(Severity::Info, Group::Healthy, "No problems found", ""),
+            f(
+                Severity::Error,
+                Group::Containers,
+                "kustomize-guestbook-ui-58b45f7d66-r89qf: guestbook-ui: image can't be pulled",
+                "Back-off pulling image \"nginx:does-not-exist-k9srs\"\nnot found",
+            ),
+            f(Severity::Error, Group::Rollout, "rollout stuck", "timed out progressing"),
+        ],
+    )];
+    let found = app_findings(&degraded(), &deep, NOW);
+    let f = find(&found, "Deployment degraded/kustomize-guestbook-ui Degraded");
+    assert_eq!(
+        f.detail,
+        "Deployment \"kustomize-guestbook-ui\" exceeded its progress deadline\n\
+         \x20 kustomize-guestbook-ui-58b45f7d66-r89qf: guestbook-ui: image can't be pulled\n\
+         \x20   Back-off pulling image \"nginx:does-not-exist-k9srs\"\n\
+         \x20   not found"
+    );
+    // Another object's deep explain is not this one's.
+    let found = app_findings(&degraded(), &[(deep_ref("other"), deep[0].1.clone())], NOW);
+    let f = find(&found, "Deployment degraded/kustomize-guestbook-ui Degraded");
+    assert_eq!(f.detail.lines().count(), 1);
+}
+
+fn root(children: &[(&str, &str)]) -> DynamicObject {
+    let resources: Vec<Value> = children
+        .iter()
+        .map(|(name, sync)| {
+            json!({"group": "argoproj.io", "kind": "Application", "name": name, "namespace": "argocd",
+                "status": sync, "version": "v1alpha1"})
+        })
+        .collect();
+    app(
+        "root-apps",
+        auto_spec("apps"),
+        json!({"health": {"status": "Healthy"}, "operationState": succeeded(-300), "resources": resources,
+            "sync": {"revision": SHA, "status": "Synced"}}),
+    )
+}
+
+#[test]
+fn an_app_of_apps_lists_degraded_and_out_of_sync_children_by_name() {
+    let a = root(&[("example.guestbook", "Synced"), ("example.ok", "Synced"), ("example.drift", "Synced")]);
+    let mut sick = degraded();
+    sick.metadata.name = Some("example.guestbook".into());
+    let mut drift = out_of_sync();
+    drift.metadata.name = Some("example.drift".into());
+    let mut ok = ok_guestbook();
+    ok.metadata.name = Some("example.ok".into());
+    let mut i = input(a);
+    i.children = vec![sick, ok, drift];
+    let found = explain(&i);
+    let sick = find(&found, "child app example.guestbook is Synced and Degraded");
+    assert_eq!((sick.severity, sick.group), (Severity::Error, Group::Rollout));
+    assert_eq!(
+        sick.evidence,
+        Evidence::Object {
+            kind: "applications".into(),
+            namespace: Some("argocd".into()),
+            name: "example.guestbook".into(),
+            uid: Some("uid-degraded".into()),
+        }
+    );
+    let drift = find(&found, "child app example.drift is OutOfSync and Healthy");
+    assert_eq!(drift.severity, Severity::Warn);
+    assert!(!found.iter().any(|f| f.title.contains("example.ok")), "{:?}", titles(&found));
+    assert!(!found.iter().any(|f| f.title == "No problems found" || f.title.starts_with("last sync")));
+}
+
+#[test]
+fn a_child_app_not_fetched_falls_back_to_its_resource_entry() {
+    let a = root(&[("example.a", "OutOfSync"), ("example.b", "Synced")]);
+    let found = child_findings(&a, &[]);
+    assert_eq!(titles(&found), ["child app example.a is OutOfSync"]);
+    assert_eq!(found[0].severity, Severity::Warn);
+}
+
+#[test]
+fn a_healthy_app_says_no_problems_and_when_it_last_synced() {
+    let found = explain(&input(ok_guestbook()));
+    assert_eq!(titles(&found), ["No problems found", "last sync Succeeded 5m ago at 8088f4c"]);
+    assert!(found.iter().all(|f| f.severity == Severity::Info && f.group == Group::Healthy));
+    // Never synced: nothing to say about it.
+    let mut a = ok_guestbook();
+    a.data["status"].as_object_mut().unwrap().remove("operationState");
+    assert_eq!(titles(&explain(&input(a))), ["No problems found"]);
+}
+
+#[test]
+fn a_multi_source_app_lists_every_sources_condition() {
+    let a = app(
+        "multi",
+        json!({"sources": [source("a"), source("b")]}),
+        json!({"conditions": [
+            {"type": "ComparisonError", "message": "failed to generate manifest for source 1 of 2: a: app path does not exist"},
+            {"type": "ComparisonError", "message": "failed to generate manifest for source 2 of 2: b: app path does not exist"}],
+            "health": {"status": "Healthy"},
+            "sync": {"revisions": [SHA, "1111111222222"], "status": "Unknown"}}),
+    );
+    let found = explain(&input(a.clone()));
+    let details: Vec<&str> = found.iter().filter(|f| f.title == "ComparisonError").map(|f| f.detail.as_str()).collect();
+    assert_eq!(details.len(), 2, "{details:?}");
+    assert!(details[0].contains("source 1 of 2") && details[1].contains("source 2 of 2"));
+    assert_eq!(headline(&input(a)), "Application/multi is Unknown and Healthy (revision 8088f4c +1)");
+}
+
+#[test]
+fn a_partial_result_says_some_details_timed_out() {
+    let mut i = input(degraded());
+    i.timed_out = true;
+    let found = explain(&i);
+    let f = find(&found, "some details timed out");
+    assert_eq!(f.severity, Severity::Info);
+}
+
+#[test]
+fn the_apps_own_warning_events_are_evidence_not_a_second_finding() {
+    let mut i = input(sync_failed());
+    i.events = vec![
+        serde_json::from_value(json!({"metadata": {"name": "e1", "namespace": "argocd"},
+            "involvedObject": {"kind": "Application", "name": "sync-failed", "namespace": "argocd",
+                "uid": "uid-sync-failed"},
+            "type": "Warning", "reason": "OperationCompleted", "count": 1, "lastTimestamp": ts(-60),
+            "message": format!("Sync operation to {SHA} failed: one or more objects failed to apply")}))
+        .unwrap(),
+    ];
+    let found = explain(&i);
+    assert!(!found.iter().any(|f| f.title.starts_with("OperationCompleted")), "{:?}", titles(&found));
+    let ev: Vec<&Finding> = found.iter().filter(|f| f.group == Group::Evidence).collect();
+    assert_eq!(ev.len(), 1);
+    assert!(ev[0].title.ends_with("  OperationCompleted"), "{}", ev[0].title);
+}
+
+#[test]
+fn a_sync_error_repeating_the_failed_operation_is_left_to_that_finding() {
+    let found = explain(&input(sync_failed()));
+    assert!(!found.iter().any(|f| f.title == "SyncError"), "{:?}", titles(&found));
+    // One that says something else still counts.
+    let mut a = sync_failed();
+    a.data["status"]["conditions"][0]["message"] = json!("error setting up sync: permission denied");
+    let found = explain(&input(a));
+    assert_eq!(find(&found, "SyncError").detail, "error setting up sync: permission denied");
+}
+
+#[test]
+fn an_app_of_apps_lists_a_drifted_child_app_among_its_out_of_sync_resources() {
+    let a = root(&[("example.guestbook", "OutOfSync"), ("example.ok", "Synced")]);
+    let found = app_findings(&a, &[], NOW);
+    assert_eq!(find(&found, "1 resource OutOfSync").detail, "Application argocd/example.guestbook");
+}

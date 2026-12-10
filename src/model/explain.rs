@@ -13,7 +13,9 @@ use kube::core::DynamicObject;
 use serde::de::DeserializeOwned;
 
 use super::{age, columns, pod_status, quantity};
+use crate::app::ObjectRef;
 
+pub mod argo;
 mod placement;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -101,6 +103,11 @@ pub struct ExplainInput {
     /// The cluster's nodes, listed only for a pod target (or a workload with a pod) that can't be
     /// scheduled ([`wants_nodes`]); empty when not listed or the list failed.
     pub nodes: Vec<Node>,
+    /// An Application target's deep explains: up to [`argo::MAX_DEEP`] of its
+    /// unhealthy workloads and pods, each with what [`explain`] found for it.
+    pub deep: Vec<(ObjectRef, Vec<Finding>)>,
+    /// An extra fetch (a deep explain, an app's child apps) didn't come in time.
+    pub timed_out: bool,
     pub now: i64,
 }
 
@@ -252,8 +259,19 @@ pub fn explain(input: &ExplainInput) -> Vec<Finding> {
             typed::<PersistentVolumeClaim>(t).map(|p| pvc(&p, t, &input.events, &mut consumed)).unwrap_or_default()
         }
         "Node" => typed::<Node>(t).map(|n| node(&n, t)).unwrap_or_default(),
+        "Application" if is_argo(t) => {
+            // Only the latest operationState counts: its finding says what an
+            // OperationCompleted warning says, and an older one is history.
+            consume(&mut consumed, t, &["OperationCompleted"]);
+            let mut out = argo::app_findings(t, &input.deep, input.now);
+            out.extend(argo::child_findings(t, &input.children));
+            out
+        }
         _ => Vec::new(),
     };
+    if input.timed_out {
+        out.push(finding(Severity::Info, "some details timed out", "", Evidence::None));
+    }
     // A workload's own pods; a pod target is already covered above.
     if kind != "Pod" {
         let mut per_pod = Vec::new();
@@ -279,8 +297,12 @@ pub fn explain(input: &ExplainInput) -> Vec<Finding> {
         _ => input.pods.clone(),
     };
     out.extend(warning_events(&input.events, input.now, &consumed, &pods));
-    if out.is_empty() {
-        out.push(finding(Severity::Info, "No problems found", "", Evidence::None).in_group(Group::Healthy));
+    // A healthy object's notes (an app's last sync) are only for when nothing is wrong.
+    if out.iter().any(Finding::counts) {
+        out.retain(|f| f.group != Group::Healthy);
+    }
+    if out.iter().all(|f| f.group == Group::Healthy) {
+        out.insert(0, finding(Severity::Info, "No problems found", "", Evidence::None).in_group(Group::Healthy));
     }
     // Grouped, worst first within a group. Stable: rule order survives within a severity.
     out.sort_by_key(|f| (f.group, f.severity));
@@ -347,6 +369,7 @@ pub fn headline(input: &ExplainInput) -> String {
             }
         }),
         "PersistentVolumeClaim" => typed::<PersistentVolumeClaim>(t).and_then(|p| p.status?.phase),
+        "Application" if is_argo(t) => Some(argo::headline(t)),
         _ => None,
     };
     match summary {
@@ -403,6 +426,11 @@ fn consume(consumed: &mut Consumed, obj: &DynamicObject, reasons: &[&'static str
             consumed.insert((uid.clone(), *r));
         }
     }
+}
+
+/// An Argo CD Application, not another group's kind of that name.
+fn is_argo(obj: &DynamicObject) -> bool {
+    obj.types.as_ref().is_some_and(|t| t.api_version.starts_with("argoproj.io/"))
 }
 
 fn typed<K: DeserializeOwned>(obj: &DynamicObject) -> Option<K> {
