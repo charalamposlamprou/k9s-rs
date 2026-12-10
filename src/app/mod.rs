@@ -1162,7 +1162,11 @@ impl App {
             }
             AppEvent::Rows { view, rows, relist, at } => {
                 let mut first = false;
-                let children = self.child_apps();
+                // Only an app's resources need the child apps' health.
+                let managed = self.views.iter().any(
+                    |v| matches!(v, View::Table(t) if t.id == view && matches!(t.mode, TableMode::AppResources { .. })),
+                );
+                let children = if managed { self.child_apps() } else { argo::ChildApps::new() };
                 let mut apps_changed = false;
                 if let Some(t) = self.table_by_id(view) {
                     first = !t.model.loaded();
@@ -3598,8 +3602,6 @@ impl App {
     }
 }
 
-/// `rows` with their PODS cell showing `counts`: `…` while they load, `?`
-/// when the pods can't be listed.
 /// Whether `enter` on `row` of a `kind` table goes one level down, rather
 /// than to its YAML.
 fn drills_down(kind: &ResourceKind, row: &Row) -> bool {
@@ -3611,6 +3613,8 @@ fn drills_down(kind: &ResourceKind, row: &Row) -> bool {
         || row.selector.is_some()
 }
 
+/// `rows` with their PODS cell showing `counts`: `…` while they load, `?`
+/// when the pods can't be listed.
 fn with_pod_counts(model: &TableModel, rows: Vec<RowRef>, counts: &PodCounts) -> Vec<RowRef> {
     let Some(col) = model.column("PODS") else { return rows };
     rows.into_iter()
