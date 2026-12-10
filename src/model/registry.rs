@@ -91,6 +91,10 @@ pub struct Registry {
     user: BTreeMap<String, String>,
     /// Whether the cluster serves the metrics.k8s.io API (metrics-server).
     metrics: bool,
+    /// Whether the cluster serves `applications.argoproj.io` (Argo CD).
+    applications: bool,
+    /// Whether the cluster serves `rollouts.argoproj.io` (Argo Rollouts).
+    rollouts: bool,
 }
 
 impl Registry {
@@ -134,6 +138,9 @@ impl Registry {
     pub fn new(mut kinds: Vec<ResourceKind>) -> Self {
         // Metrics kinds can't be watched, so ask before they're dropped.
         let metrics = kinds.iter().any(|k| k.group == "metrics.k8s.io");
+        let served = |group: &str, plural: &str| kinds.iter().any(|k| k.group == group && k.plural == plural);
+        let applications = served("argoproj.io", "applications");
+        let rollouts = served("argoproj.io", "rollouts");
         kinds.retain(|k| k.can("list") && k.can("watch"));
         let rank = |g: &str| GROUP_RANK.iter().position(|r| *r == g).unwrap_or(GROUP_RANK.len());
         kinds.sort_by(|a, b| rank(&a.group).cmp(&rank(&b.group)).then_with(|| a.full_name().cmp(&b.full_name())));
@@ -156,7 +163,7 @@ impl Registry {
                 names.entry(alias.to_string()).or_insert(i);
             }
         }
-        Self { kinds, names, user: BTreeMap::new(), metrics }
+        Self { kinds, names, user: BTreeMap::new(), metrics, applications, rollouts }
     }
 
     /// Adds the config's aliases (`name = "resource [args]"`). One that
@@ -212,6 +219,16 @@ impl Registry {
     /// Whether discovery found the metrics.k8s.io group.
     pub fn has_metrics(&self) -> bool {
         self.metrics
+    }
+
+    /// Whether discovery found Argo CD's `applications.argoproj.io`.
+    pub fn has_applications(&self) -> bool {
+        self.applications
+    }
+
+    /// Whether discovery found Argo Rollouts' `rollouts.argoproj.io`.
+    pub fn has_rollouts(&self) -> bool {
+        self.rollouts
     }
 
     pub fn kinds(&self) -> &[ResourceKind] {
@@ -272,6 +289,26 @@ mod tests {
         let mut kinds = Registry::builtin().kinds().to_vec();
         kinds.push(pm);
         assert!(Registry::new(kinds).has_metrics());
+    }
+
+    #[test]
+    fn argo_flags_follow_each_kind() {
+        let r = Registry::builtin();
+        assert!(!r.has_applications() && !r.has_rollouts());
+        // Discovery decides before kinds that can't be watched are dropped.
+        let mut app = crd("argoproj.io", "Application", "applications", &["app"]);
+        app.verbs = vec!["get".into()];
+        let mut kinds = r.kinds().to_vec();
+        kinds.push(app);
+        let r = Registry::new(kinds.clone());
+        assert!(r.has_applications() && !r.has_rollouts());
+        kinds.push(crd("argoproj.io", "Rollout", "rollouts", &["ro"]));
+        let r = Registry::new(kinds);
+        assert!(r.has_applications() && r.has_rollouts());
+        // Another group's `applications` doesn't count.
+        let mut kinds = Registry::builtin().kinds().to_vec();
+        kinds.push(crd("example.com", "Application", "applications", &[]));
+        assert!(!Registry::new(kinds).has_applications());
     }
 
     #[test]
