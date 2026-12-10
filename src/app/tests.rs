@@ -5876,3 +5876,72 @@ fn enter_on_a_child_application_opens_its_resources() {
     assert_eq!(crumbs, ["applications(argocd)", "root-apps", "example.guestbook"]);
     assert_eq!(top_table(&app).model.row(0).unwrap().name, "guestbook-ui");
 }
+
+#[test]
+fn a_child_applications_health_comes_from_the_applications_table() {
+    // root-apps doesn't record its children's health: the applications table has it.
+    let root = argo_application("root-apps", root_apps_resources());
+    let mut degraded = argo_application("example.guestbook", serde_json::json!([]));
+    degraded.data["status"]["health"] = serde_json::json!({"status": "Degraded", "message": "1 pod crash-looping"});
+    let mut app = applications(&[root.clone(), degraded.clone()]);
+    type_str(&mut app, "j");
+    assert_eq!(top_table(&app).model.selected().unwrap().name, "root-apps");
+    resources_of(&mut app, &root);
+    let first = |app: &App| top_table(app).model.row(0).unwrap().clone();
+    let row = first(&app);
+    assert_eq!(
+        (row.name.as_str(), row.cells[2].as_str(), row.health),
+        ("example.guestbook", "Degraded", Health::Error)
+    );
+    // Live: the applications table below gets the child healthy again…
+    let apps = app.views[0].id();
+    let columns = match &app.views[0] {
+        View::Table(t) => t.model.columns.clone(),
+        _ => panic!(),
+    };
+    let mut healthy = degraded.clone();
+    healthy.data["status"]["health"] = serde_json::json!({"status": "Healthy"});
+    let rows = [&root, &healthy].iter().map(|a| Arc::new(columns.project(a))).collect();
+    app.update(AppEvent::Rows { view: apps, rows, relist: false, at: Instant::now() });
+    let healthy_child =
+        (0..2).map(|i| top_table(&app).model.row(i).unwrap().clone()).find(|r| r.name == "example.guestbook");
+    assert_eq!(healthy_child.unwrap().cells[2], "Healthy");
+    assert_eq!(first(&app).name, "example.guestbook", "by name, nothing wrong");
+    // …and then without it: no health known.
+    let rows = vec![Arc::new(columns.project(&root))];
+    app.update(AppEvent::Rows { view: apps, rows, relist: true, at: Instant::now() });
+    assert_eq!(first(&app).cells[2], "-");
+}
+
+#[test]
+fn enter_on_a_kind_without_a_drill_down_opens_the_fetched_objects_yaml() {
+    let a = argo_application(
+        "cfg",
+        serde_json::json!([
+            {"kind":"ConfigMap","name":"a-settings","namespace":"n","status":"Synced","version":"v1"},
+            {"kind":"ConfigMap","name":"b-other","namespace":"n","status":"Synced","version":"v1"}
+        ]),
+    );
+    let mut app = applications(std::slice::from_ref(&a));
+    resources_of(&mut app, &a);
+    let effects = app.update(key(KeyCode::Enter));
+    let Effect::FetchManaged { view, target, .. } = &effects[0] else { panic!("{effects:?}") };
+    let (view, target) = (*view, target.clone());
+    type_str(&mut app, "j");
+    let row = Row { name: "a-settings".into(), namespace: "n".into(), ..Row::default() };
+    let effects =
+        app.update(AppEvent::ManagedFetched { view, target, then: ManagedAction::Enter, row: Ok(Box::new(row)) });
+    let Effect::Fetch { target, what: TextKind::Yaml { reveal: false }, .. } = &effects[0] else {
+        panic!("{effects:?}")
+    };
+    assert_eq!(target.name, "a-settings", "the fetched object, not the row under the cursor now");
+}
+
+#[test]
+fn events_in_an_apps_resources_point_to_the_objects_table() {
+    let a = argo_application("degraded", sync_failed_resources());
+    let mut app = applications(std::slice::from_ref(&a));
+    resources_of(&mut app, &a);
+    assert!(type_str(&mut app, "E").is_empty());
+    assert_eq!(flashed(&app), "events are in the object's own table");
+}

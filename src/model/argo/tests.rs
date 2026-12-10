@@ -324,3 +324,22 @@ fn a_missing_resource_is_missing() {
     let rows = managed_rows(&a, &registry());
     assert_eq!(rows.iter().map(|r| is_missing(r)).collect::<Vec<_>>(), [true, false]);
 }
+
+#[test]
+fn rank_puts_problems_first_then_kind_and_name() {
+    let row = |kind: &str, name: &str, sync: &str, health: &str, h: Health| Row {
+        name: name.into(),
+        cells: vec![kind.into(), sync.into(), health.into(), String::new()].into(),
+        health: h,
+        ..Row::default()
+    };
+    let mut rows = vec![
+        row("Service", "a", "Synced", "Healthy", Health::Ok),
+        row("Application", "z", "Synced", "Degraded", Health::Error),
+        row("Application", "b", "Synced", "Healthy", Health::Ok),
+        row("Application", "c", "Synced", "Healthy", Health::Error),
+    ];
+    rank(&mut rows);
+    let names: Vec<&str> = rows.iter().map(|r| r.name.as_str()).collect();
+    assert_eq!(names, ["c", "z", "b", "a"], "an Error row (a failed sync) is a problem too");
+}

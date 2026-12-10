@@ -65,6 +65,9 @@ pub struct TableView {
     pub col_offset: usize,
     /// Columns scrolled out of sight on the (left, right), as last drawn.
     pub hidden_cols: (bool, bool),
+    /// An app's resources as its watch gave them, before the child apps'
+    /// health is laid over them; empty on any other table.
+    pub managed: Vec<crate::model::row::RowRef>,
 }
 
 impl TableView {

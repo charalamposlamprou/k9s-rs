@@ -122,21 +122,22 @@ fn auto_sync(d: &Value) -> &'static str {
 /// The cells of an app's managed resources, after NAMESPACE and NAME
 /// (KIND is drawn before them).
 pub const MANAGED_COLUMNS: [&str; 4] = ["KIND", "SYNC", "HEALTH", "MESSAGE"];
+const SYNC_CELL: usize = 1;
 const HEALTH_CELL: usize = 2;
+const MESSAGE_CELL: usize = 3;
 
 /// An app's managed resources, one row each from `status.resources`, with
 /// the kind the cluster serves for it. Problems first (Degraded or Missing,
 /// or OutOfSync), then by kind and name. The key is `group/kind/ns/name`.
 pub fn managed_rows(app: &DynamicObject, registry: &Registry) -> Vec<RowRef> {
     let resources = app.data.pointer("/status/resources").and_then(Value::as_array);
-    let mut rows: Vec<(bool, Row)> = resources
+    let mut rows: Vec<Row> = resources
         .into_iter()
         .flatten()
         .map(|r| {
             let text = |ptr: &str| r.pointer(ptr).and_then(Value::as_str).unwrap_or_default();
             let (group, kind, namespace, name) = (text("/group"), text("/kind"), text("/namespace"), text("/name"));
             let (sync, health) = (text("/status"), text("/health/status"));
-            let problem = matches!(health, "Degraded" | "Missing") || sync == "OutOfSync";
             let row_health = match health {
                 "Degraded" => Health::Error,
                 "Missing" | "Progressing" => Health::Warn,
@@ -145,7 +146,7 @@ pub fn managed_rows(app: &DynamicObject, registry: &Registry) -> Vec<RowRef> {
                 _ => Health::Ok,
             };
             let dash = |s: &str| if s.is_empty() { "-".to_owned() } else { s.to_owned() };
-            let row = Row {
+            Row {
                 key: format!("{group}/{kind}/{namespace}/{name}"),
                 namespace: namespace.to_owned(),
                 name: name.to_owned(),
@@ -154,17 +155,56 @@ pub fn managed_rows(app: &DynamicObject, registry: &Registry) -> Vec<RowRef> {
                 health: row_health,
                 kind: registry.lookup_kind(group, kind).cloned().map(Box::new),
                 ..Row::default()
-            };
-            (problem, row)
+            }
         })
         .collect();
-    rows.sort_by(|(pa, a), (pb, b)| {
-        pb.cmp(pa)
+    rank(&mut rows);
+    rows.into_iter().map(RowRef::new).collect()
+}
+
+/// An app's resources in their order: problems first (Degraded or
+/// Missing, OutOfSync, or an Error row such as a child app whose sync
+/// failed), then by kind and name.
+pub fn rank(rows: &mut [Row]) {
+    let problem = |r: &Row| {
+        matches!(r.cells.get(HEALTH_CELL).map(String::as_str), Some("Degraded" | "Missing"))
+            || r.cells.get(SYNC_CELL).is_some_and(|s| s == "OutOfSync")
+            || r.health == Health::Error
+    };
+    rows.sort_by(|a, b| {
+        problem(b)
+            .cmp(&problem(a))
             .then_with(|| a.cells[0].cmp(&b.cells[0]))
             .then_with(|| a.name.cmp(&b.name))
             .then_with(|| a.namespace.cmp(&b.namespace))
     });
-    rows.into_iter().map(|(_, r)| RowRef::new(r)).collect()
+}
+
+/// What the applications table knows of a child app: its HEALTH cell,
+/// row health and MESSAGE, by (namespace, name).
+pub type ChildApps = std::collections::HashMap<(String, String), (String, Health, String)>;
+
+/// An app's resources with each child Application's health laid over
+/// from `children` (`status.resources` has none for them), ranked again.
+pub fn with_children(rows: &[RowRef], children: &ChildApps) -> Vec<RowRef> {
+    let child = |r: &Row| r.key.starts_with("argoproj.io/Application/");
+    if !rows.iter().any(|r| child(r)) {
+        return rows.to_vec();
+    }
+    let mut rows: Vec<Row> = rows.iter().map(|r| Row::clone(r)).collect();
+    for r in rows.iter_mut().filter(|r| child(r)) {
+        if let Some((health, kind, message)) = children.get(&(r.namespace.clone(), r.name.clone())) {
+            let mut cells = r.cells.to_vec();
+            cells[HEALTH_CELL] = health.clone();
+            if cells[MESSAGE_CELL].is_empty() {
+                cells[MESSAGE_CELL] = message.clone();
+            }
+            r.cells = cells.into();
+            r.health = *kind;
+        }
+    }
+    rank(&mut rows);
+    rows.into_iter().map(RowRef::new).collect()
 }
 
 /// A managed resource Argo CD hasn't created (yet).

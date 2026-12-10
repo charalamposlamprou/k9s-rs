@@ -41,8 +41,12 @@ impl App {
             TableMode::Containers { pod } => {
                 (row.key.split('/').next().unwrap_or_default().to_string(), format!("pod/{pod}"))
             }
-            // A resource's events are in its own table, by its uid.
-            TableMode::Contexts | TableMode::Forwards | TableMode::AppResources { .. } => return Vec::new(),
+            // A resource's events are found by its uid, which its own table has.
+            TableMode::AppResources { .. } => {
+                self.flash_info("events are in the object's own table");
+                return Vec::new();
+            }
+            TableMode::Contexts | TableMode::Forwards => return Vec::new(),
         };
         if uid.is_empty() || uid.contains('/') {
             self.flash_error("no uid for this object");

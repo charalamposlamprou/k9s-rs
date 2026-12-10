@@ -1162,11 +1162,18 @@ impl App {
             }
             AppEvent::Rows { view, rows, relist, at } => {
                 let mut first = false;
+                let children = self.child_apps();
+                let mut apps_changed = false;
                 if let Some(t) = self.table_by_id(view) {
                     first = !t.model.loaded();
-                    let rows = match &t.pod_counts {
-                        Some(counts) => with_pod_counts(&t.model, rows, counts),
-                        None => rows,
+                    apps_changed = t.mode == TableMode::Resource && t.kind.is("argoproj.io", "applications");
+                    let rows = match (&t.pod_counts, &t.mode) {
+                        (Some(counts), _) => with_pod_counts(&t.model, rows, counts),
+                        (None, TableMode::AppResources { .. }) => {
+                            t.managed = rows;
+                            argo::with_children(&t.managed, &children)
+                        }
+                        (None, _) => rows,
                     };
                     if relist {
                         t.model.set_rows(rows);
@@ -1178,6 +1185,9 @@ impl App {
                 }
                 if first {
                     self.poll_usage_loaded(view);
+                }
+                if apps_changed {
+                    self.overlay_child_apps();
                 }
             }
             AppEvent::Columns { view, columns } => {
@@ -1452,6 +1462,11 @@ impl App {
                     Ok(row) => {
                         let row: RowRef = Arc::new(*row);
                         return match then {
+                            // Nothing to drill into: the fetched object's YAML, as its
+                            // own table would (not the row under the cursor by now).
+                            ManagedAction::Enter if !drills_down(&target.kind, &row) => {
+                                self.push_text(*target, TextKind::Yaml { reveal: false })
+                            }
                             ManagedAction::Enter => self.enter_on(target.kind, TableMode::Resource, row),
                             ManagedAction::Logs => self.logs_on(&target.kind, TableMode::Resource, row, false),
                             ManagedAction::PreviousLogs => self.logs_on(&target.kind, TableMode::Resource, row, true),
@@ -2596,6 +2611,7 @@ impl App {
             opened: self.clock,
             col_offset: 0,
             hidden_cols: (false, false),
+            managed: Vec::new(),
         }));
         Vec::new()
     }
@@ -3021,6 +3037,7 @@ impl App {
             opened: self.clock,
             col_offset: 0,
             hidden_cols: (false, false),
+            managed: Vec::new(),
         }));
         effect
     }
@@ -3157,6 +3174,37 @@ impl App {
                 vec![self.push_table(pods, ns, row.selector.clone(), Some(parent))]
             }
             TableMode::Resource => self.open_text(TextKind::Yaml { reveal: false }),
+        }
+    }
+
+    /// What the applications tables on the stack say of each app, for the
+    /// child apps among an app's resources (the nearest table wins).
+    fn child_apps(&self) -> argo::ChildApps {
+        let mut children = argo::ChildApps::new();
+        for v in &self.views {
+            let View::Table(t) = v else { continue };
+            if t.mode != TableMode::Resource || !t.kind.is("argoproj.io", "applications") {
+                continue;
+            }
+            let (Some(h), Some(m)) = (t.model.column("HEALTH"), t.model.column("MESSAGE")) else { continue };
+            for r in t.model.rows() {
+                let cell = |i: usize| r.cells.get(i).cloned().unwrap_or_default();
+                children.insert((r.namespace.clone(), r.name.clone()), (cell(h), r.health, cell(m)));
+            }
+        }
+        children
+    }
+
+    /// Lays the applications tables' news over every app's resources open.
+    fn overlay_child_apps(&mut self) {
+        let children = self.child_apps();
+        for v in &mut self.views {
+            if let View::Table(t) = v
+                && let TableMode::AppResources { .. } = t.mode
+                && t.model.loaded()
+            {
+                t.model.set_rows(argo::with_children(&t.managed, &children));
+            }
         }
     }
 
@@ -3454,6 +3502,7 @@ impl App {
             opened: self.clock,
             col_offset: 0,
             hidden_cols: (false, false),
+            managed: Vec::new(),
         }));
         Vec::new()
     }
@@ -3551,6 +3600,17 @@ impl App {
 
 /// `rows` with their PODS cell showing `counts`: `…` while they load, `?`
 /// when the pods can't be listed.
+/// Whether `enter` on `row` of a `kind` table goes one level down, rather
+/// than to its YAML.
+fn drills_down(kind: &ResourceKind, row: &Row) -> bool {
+    kind.is("", "pods")
+        || kind.is("", "nodes")
+        || kind.is("", "namespaces")
+        || kind.is("apiextensions.k8s.io", "customresourcedefinitions")
+        || kind.is("argoproj.io", "applications")
+        || row.selector.is_some()
+}
+
 fn with_pod_counts(model: &TableModel, rows: Vec<RowRef>, counts: &PodCounts) -> Vec<RowRef> {
     let Some(col) = model.column("PODS") else { return rows };
     rows.into_iter()
