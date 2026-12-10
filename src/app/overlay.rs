@@ -41,6 +41,12 @@ pub enum Pending {
     },
     Scale(ObjectRef, i32),
     Restart(ObjectRef),
+    /// A refresh, sync or terminate of an Argo CD Application: `patch`.
+    AppAction {
+        target: ObjectRef,
+        action: crate::model::argo::AppAction,
+        patch: serde_json::Value,
+    },
     /// Edit and shell ask only when a guardrail says so.
     Edit(ObjectRef),
     /// A shell in `pod`: the one container, else a pick of `containers`.

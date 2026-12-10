@@ -6006,3 +6006,192 @@ fn explain_on_a_rollout_works() {
         "{effects:?}"
     );
 }
+
+// ---- refresh, sync and terminate on an Application ---------------------------
+
+use crate::model::argo::AppAction;
+
+/// The dev cluster's `out-of-sync`, its latest operation `phase`.
+fn out_of_sync_app(phase: &str) -> kube::core::DynamicObject {
+    serde_json::from_value(serde_json::json!({
+        "apiVersion": "argoproj.io/v1alpha1", "kind": "Application",
+        "metadata": {"name": "out-of-sync", "namespace": "argocd", "uid": "out-of-sync"},
+        "spec": {"source": {"repoURL": "https://example.com/r.git", "path": "guestbook", "targetRevision": "HEAD"}},
+        "status": {"sync": {"status": "OutOfSync"}, "health": {"status": "Healthy"},
+            "operationState": {"phase": phase, "startedAt": "2026-12-10T18:15:13Z"}}
+    }))
+    .unwrap()
+}
+
+/// `:applications` listing `out-of-sync`, read-only or not.
+fn argo_apps(phase: &str, readonly: bool) -> App {
+    let mut app = applications(&[out_of_sync_app(phase)]);
+    app.readonly = readonly;
+    app
+}
+
+/// `k` on the selected app: the plan it asks for, answered with `obj`.
+fn planned(app: &mut App, k: AppEvent, obj: &kube::core::DynamicObject) -> AppAction {
+    let effects = app.update(k);
+    let [Effect::PlanAppAction { target, action }] = &effects[..] else { panic!("{effects:?}") };
+    assert_eq!((target.kind.plural.as_str(), target.namespace.as_deref()), ("applications", Some("argocd")));
+    assert_eq!(target.name, "out-of-sync");
+    let (target, action) = ((**target).clone(), *action);
+    app.update(AppEvent::AppActionPlanned {
+        context: app.info.context.clone(),
+        target,
+        action,
+        app: Ok(Box::new(obj.clone())),
+    });
+    action
+}
+
+fn confirm_line(app: &App) -> String {
+    let Some(Overlay::Confirm(c)) = &app.overlay else { panic!("expected a confirmation, got {:?}", app.overlay) };
+    c.lines[0].clone()
+}
+
+#[test]
+fn r_big_r_s_and_t_on_an_application_ask_first_then_patch() {
+    let shift = |c: char| AppEvent::Input(Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::SHIFT)));
+    let idle = out_of_sync_app("Succeeded");
+    let cases = [
+        (key(KeyCode::Char('r')), AppAction::Refresh, "Refresh out-of-sync?", &idle),
+        (shift('R'), AppAction::HardRefresh, "Hard refresh out-of-sync?", &idle),
+        (key(KeyCode::Char('s')), AppAction::Sync, "Sync out-of-sync to HEAD? prune: off", &idle),
+    ];
+    for (k, want, line, obj) in cases {
+        let mut app = argo_apps("Succeeded", false);
+        assert_eq!(planned(&mut app, k, obj), want);
+        assert_eq!(confirm_line(&app), line);
+        let effects = confirm_yes(&mut app);
+        let [Effect::AppAction { target, action, patch }] = &effects[..] else { panic!("{effects:?}") };
+        assert_eq!((target.name.as_str(), *action), ("out-of-sync", want));
+        assert_eq!(*patch, crate::model::argo::app_patch(want, obj));
+    }
+    // Terminate wants a running operation; the watched row is idle, the fetched one decides.
+    let mut app = argo_apps("Running", false);
+    let running = out_of_sync_app("Running");
+    assert_eq!(planned(&mut app, key(KeyCode::Char('t')), &running), AppAction::Terminate);
+    assert_eq!(confirm_line(&app), "Stop the running sync of out-of-sync?");
+    let effects = confirm_yes(&mut app);
+    let [Effect::AppAction { patch, .. }] = &effects[..] else { panic!("{effects:?}") };
+    assert_eq!(*patch, serde_json::json!({"status": {"operationState": {"phase": "Terminating"}}}));
+}
+
+#[test]
+fn sync_while_an_operation_runs_is_refused_before_any_patch() {
+    // Review Focus 3: the watched row says Running, so nothing is even fetched.
+    let mut app = argo_apps("Running", false);
+    assert!(type_str(&mut app, "s").is_empty());
+    assert!(app.overlay.is_none());
+    let flash = app.flash.as_ref().expect("a flash");
+    assert_eq!(
+        (flash.text.as_str(), flash.level),
+        ("an operation is already running on out-of-sync", FlashLevel::Warn)
+    );
+    // The row is stale, the fetched object isn't: refused there too.
+    let mut app = argo_apps("Succeeded", false);
+    app.flash = None;
+    planned(&mut app, key(KeyCode::Char('s')), &out_of_sync_app("Running"));
+    assert!(app.overlay.is_none(), "{:?}", app.overlay);
+    assert_eq!(flashed(&app), "an operation is already running on out-of-sync");
+}
+
+#[test]
+fn terminate_with_nothing_running_says_so() {
+    let mut app = argo_apps("Succeeded", false);
+    planned(&mut app, key(KeyCode::Char('t')), &out_of_sync_app("Succeeded"));
+    assert!(app.overlay.is_none());
+    assert_eq!(flashed(&app), "no operation is running on out-of-sync");
+}
+
+#[test]
+fn a_failed_fetch_is_flashed_and_a_plan_from_another_context_dropped() {
+    let mut app = argo_apps("Succeeded", false);
+    let effects = type_str(&mut app, "r");
+    let [Effect::PlanAppAction { target, action }] = &effects[..] else { panic!("{effects:?}") };
+    let (target, action) = ((**target).clone(), *action);
+    let obj = Ok(Box::new(out_of_sync_app("Succeeded")));
+    app.update(AppEvent::AppActionPlanned { context: "old".into(), target: target.clone(), action, app: obj });
+    assert!(app.overlay.is_none(), "a plan from before a switch");
+    app.update(AppEvent::AppActionPlanned {
+        context: app.info.context.clone(),
+        target,
+        action,
+        app: Err("gone".into()),
+    });
+    assert!(app.overlay.is_none());
+    assert_eq!(flashed(&app), "gone");
+}
+
+#[test]
+fn read_only_refuses_every_app_action() {
+    let shift = |c: char| AppEvent::Input(Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::SHIFT)));
+    for k in [key(KeyCode::Char('r')), shift('R'), key(KeyCode::Char('s')), key(KeyCode::Char('t'))] {
+        let mut app = argo_apps("Running", true);
+        assert!(app.update(k).is_empty());
+        assert!(app.overlay.is_none());
+        assert_eq!(flashed(&app), "read-only mode: changes are disabled");
+    }
+}
+
+#[test]
+fn guardrails_match_refresh_sync_and_terminate() {
+    let shift = |c: char| AppEvent::Input(Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::SHIFT)));
+    let cases = [
+        (key(KeyCode::Char('r')), GuardAction::Refresh),
+        (shift('R'), GuardAction::Refresh),
+        (key(KeyCode::Char('s')), GuardAction::Sync),
+        (key(KeyCode::Char('t')), GuardAction::Terminate),
+    ];
+    for (k, action) in cases {
+        let mut app = argo_apps("Succeeded", false);
+        app.info.context = "prod".into();
+        app.settings.guardrails = guarded("prod", GuardRule::Deny, |g| g.actions = vec![action]).settings.guardrails;
+        assert!(app.update(k).is_empty(), "{action:?}");
+        assert!(app.overlay.is_none());
+        assert_eq!(flashed(&app), "blocked by guardrail: never delete in prod", "{action:?}");
+    }
+    // Another action's rule doesn't stop a sync; a type-name rule asks for the name.
+    let mut app = argo_apps("Succeeded", false);
+    app.info.context = "prod".into();
+    app.settings.guardrails =
+        guarded("prod", GuardRule::TypeName, |g| g.actions = vec![GuardAction::Sync]).settings.guardrails;
+    planned(&mut app, key(KeyCode::Char('s')), &out_of_sync_app("Succeeded"));
+    assert_eq!(typed(&app).0.as_deref(), Some("out-of-sync"));
+}
+
+#[test]
+fn the_same_keys_work_from_an_applications_explain() {
+    let mut app = argo_apps("Succeeded", false);
+    type_str(&mut app, "X");
+    assert!(matches!(app.top(), Some(View::Explain(_))));
+    assert_eq!(planned(&mut app, key(KeyCode::Char('s')), &out_of_sync_app("Succeeded")), AppAction::Sync);
+    assert_eq!(confirm_line(&app), "Sync out-of-sync to HEAD? prune: off");
+    app.overlay = None;
+    assert_eq!(planned(&mut app, key(KeyCode::Char('r')), &out_of_sync_app("Succeeded")), AppAction::Refresh);
+    app.overlay = None;
+    let mut ro = argo_apps("Succeeded", true);
+    type_str(&mut ro, "X");
+    assert!(type_str(&mut ro, "t").is_empty());
+    assert_eq!(flashed(&ro), "read-only mode: changes are disabled");
+}
+
+#[test]
+fn r_in_another_kinds_explain_still_refreshes_the_report() {
+    let mut app = rollouts_table(false);
+    type_str(&mut app, "X");
+    let effects = type_str(&mut app, "r");
+    assert!(matches!(&effects[..], [Effect::Explain { .. }]), "{effects:?}");
+    assert!(type_str(&mut app, "s").is_empty());
+    assert!(app.overlay.is_none());
+}
+
+#[test]
+fn a_hard_refresh_key_elsewhere_does_nothing() {
+    let mut app = rollouts_table(false);
+    let shift = AppEvent::Input(Event::Key(KeyEvent::new(KeyCode::Char('R'), KeyModifiers::SHIFT)));
+    assert!(app.update(shift).is_empty());
+    assert!(app.overlay.is_none());
+}

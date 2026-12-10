@@ -777,6 +777,10 @@ fn change_cols(kk: help::KindKeys) -> Vec<Col> {
     if kk.trigger {
         extras.push(vec![write("t", "trigger", MEDIUM)]);
     }
+    if kk.argo_app {
+        extras.push(vec![write("s", "sync", MEDIUM), write("r", "refresh", MEDIUM)]);
+        extras.push(vec![write("t", "terminate", MEDIUM)]);
+    }
     let mut workload = Vec::new();
     if kk.rollback {
         workload.push(write("^l", "rollback", MEDIUM));
@@ -976,11 +980,23 @@ fn key_grid(app: &App) -> KeyGrid {
                 },
             );
             mv.extend([col(ALWAYS, [enter, command]), col(ALWAYS, [hint("esc", "back", ALWAYS)])]);
+            // An Application's `r` refreshes the app, as in its table.
+            let argo_app = e.target.kind.is("argoproj.io", "applications");
+            let mut wrap = vec![h("w", if e.wrap { "clip" } else { "wrap" })];
+            if !argo_app {
+                wrap.push(hint("r", "refresh", LOW));
+            }
             look.extend([
                 col(ALWAYS, [h("l", "logs"), hint("E", "events", LOW)]),
-                col(HIGH, [h("w", if e.wrap { "clip" } else { "wrap" }), hint("r", "refresh", LOW)]),
+                col(HIGH, wrap),
                 col(LOWEST, [hint("F", "fullscreen", LOWEST)]),
             ]);
+            if argo_app {
+                change.extend([
+                    col(ALWAYS, [write("s", "sync", MEDIUM), write("r", "refresh", MEDIUM)]),
+                    col(MEDIUM, [write("t", "terminate", MEDIUM)]),
+                ]);
+            }
         }
         None => mv.push(col(ALWAYS, [command])),
     }

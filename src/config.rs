@@ -81,6 +81,11 @@ pub enum GuardAction {
     Drain,
     Trigger,
     Rollback,
+    /// An Argo CD Application: refresh or hard refresh.
+    Refresh,
+    Sync,
+    /// An Argo CD Application's running operation.
+    Terminate,
 }
 
 impl GuardAction {
@@ -96,6 +101,9 @@ impl GuardAction {
             "drain" => GuardAction::Drain,
             "trigger" => GuardAction::Trigger,
             "rollback" => GuardAction::Rollback,
+            "refresh" => GuardAction::Refresh,
+            "sync" => GuardAction::Sync,
+            "terminate" => GuardAction::Terminate,
             _ => return None,
         })
     }
@@ -400,7 +408,8 @@ pub const TEMPLATE: &str = r##"# k9s-rs config. Every setting below is commented
 # default_namespace = "payments"
 
 # Stop or slow down changes. Empty or left out means any; entries are globs.
-# Actions: delete kill edit shell scale restart cordon drain trigger rollback.
+# Actions: delete kill edit shell scale restart cordon drain trigger rollback
+# refresh sync terminate.
 # Use deny = true to refuse, or (instead) confirm = "type-name" to ask for
 # the object's name.
 # [[guardrail]]
@@ -920,6 +929,13 @@ confirm = "type-name"
         assert!(w[0].contains("colour"));
         assert!(w.iter().any(|m| m.contains("context 1") && m.contains("foo")));
         assert!(w.iter().any(|m| m.contains("guardrail 1") && m.contains("bar")));
+    }
+
+    #[test]
+    fn argo_actions_are_guardrail_actions() {
+        let (config, _) =
+            parse("[[guardrail]]\ndeny = true\nactions = [\"refresh\", \"sync\", \"terminate\"]\n").unwrap();
+        assert_eq!(config.guardrails[0].actions, [GuardAction::Refresh, GuardAction::Sync, GuardAction::Terminate]);
     }
 
     #[test]

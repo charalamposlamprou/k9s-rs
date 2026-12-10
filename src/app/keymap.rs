@@ -50,13 +50,16 @@ pub enum Action {
     /// Show only rows that need attention.
     Faults,
     Edit,
-    /// Shell into a pod or container, or scale a workload.
+    /// Shell into a pod or container, scale a workload, or sync an Argo CD
+    /// Application.
     ShellOrScale,
-    /// Restart a workload, or drain a node.
+    /// Restart a workload, drain a node, or refresh an Argo CD Application.
     Restart,
+    /// `R`: hard refresh an Argo CD Application.
+    HardRefresh,
     /// Cordon or uncordon a node.
     Cordon,
-    /// Run a cronjob now.
+    /// Run a cronjob now, or terminate an Argo CD Application's operation.
     Trigger,
     /// Roll a deployment back to its previous revision.
     Rollback,
@@ -182,6 +185,7 @@ pub fn table(key: KeyEvent) -> Option<Action> {
         KeyCode::Char('e') => Action::Edit,
         KeyCode::Char('s') => Action::ShellOrScale,
         KeyCode::Char('r') => Action::Restart,
+        KeyCode::Char('R') => Action::HardRefresh,
         KeyCode::Char('u') => Action::Cordon,
         KeyCode::Char('t') => Action::Trigger,
         KeyCode::Char('X') => Action::Explain,
@@ -260,6 +264,10 @@ pub fn explain(key: KeyEvent) -> Option<Action> {
         KeyCode::Char('l') => Action::Logs,
         KeyCode::Char('E') => Action::Events,
         KeyCode::Char('r') => Action::Refresh,
+        // An Argo CD Application's: as in its table.
+        KeyCode::Char('R') => Action::HardRefresh,
+        KeyCode::Char('s') => Action::ShellOrScale,
+        KeyCode::Char('t') => Action::Trigger,
         KeyCode::Char('w') => Action::Wrap,
         KeyCode::Char('F') => Action::Fullscreen,
         _ => return None,
@@ -371,6 +379,7 @@ mod tests {
         assert_eq!(table(c('e')), Some(Action::Edit));
         assert_eq!(table(c('s')), Some(Action::ShellOrScale));
         assert_eq!(table(c('r')), Some(Action::Restart));
+        assert_eq!(table(shift('R')), Some(Action::HardRefresh));
         assert_eq!(logs(ctrl('d')), None, "no delete from logs");
     }
 
@@ -400,6 +409,9 @@ mod tests {
         assert_eq!(explain(c('l')), Some(Action::Logs));
         assert_eq!(explain(shift('E')), Some(Action::Events));
         assert_eq!(explain(c('r')), Some(Action::Refresh));
+        assert_eq!(explain(shift('R')), Some(Action::HardRefresh));
+        assert_eq!(explain(c('s')), Some(Action::ShellOrScale));
+        assert_eq!(explain(c('t')), Some(Action::Trigger));
         assert_eq!(explain(c('w')), Some(Action::Wrap));
         assert_eq!(explain(c('j')), Some(Action::Down));
         assert_eq!(explain(c('q')), Some(Action::Quit));

@@ -294,6 +294,14 @@ pub enum AppEvent {
         node: String,
         plan: Result<DrainPlan, String>,
     },
+    /// An Argo CD Application as it is now, fetched for `action`, or why
+    /// it couldn't be.
+    AppActionPlanned {
+        context: String,
+        target: ObjectRef,
+        action: argo::AppAction,
+        app: Result<Box<kube::core::DynamicObject>, String>,
+    },
     /// Where a deployment could be rolled back to, or why it can't be.
     RollbackPlanned {
         context: String,
@@ -487,6 +495,19 @@ pub enum Effect {
     Cordon {
         node: String,
         on: bool,
+    },
+    /// Gets an Argo CD Application, to confirm `action` on it as it is
+    /// now; the answer is [`AppEvent::AppActionPlanned`].
+    PlanAppAction {
+        target: Box<ObjectRef>,
+        action: argo::AppAction,
+    },
+    /// Merge-patches an Argo CD Application with `patch`, which asks for
+    /// `action`; a sync's conflict says an operation is already running.
+    AppAction {
+        target: Box<ObjectRef>,
+        action: argo::AppAction,
+        patch: serde_json::Value,
     },
     /// Lists the pods on a node and plans their eviction; the answer is
     /// [`AppEvent::DrainPlanned`].
@@ -1362,6 +1383,16 @@ impl App {
             }
             AppEvent::ConfigDiscarded(e) => self.flash_warn(format!("config edit discarded: {e}")),
             AppEvent::CopyFallback(_) | AppEvent::Connected(_) => {}
+            AppEvent::AppActionPlanned { context, target, action, app } => {
+                if context != self.info.context {
+                    return Vec::new();
+                }
+                match app {
+                    Ok(_) if self.busy() => self.flash_info(format!("{} fetched; press the key again", target.name)),
+                    Ok(app) => self.confirm_app_action(target, action, &app),
+                    Err(e) => self.flash_error(e),
+                }
+            }
             AppEvent::RollbackPlanned { context, target, plan } => {
                 if context != self.info.context {
                     return Vec::new();
@@ -1707,6 +1738,7 @@ impl App {
                 | Action::Edit
                 | Action::ShellOrScale
                 | Action::Restart
+                | Action::HardRefresh
                 | Action::Cordon
                 | Action::Trigger
                 | Action::Rollback
@@ -1822,11 +1854,14 @@ impl App {
             Action::Mark => model.into_iter().for_each(TableModel::toggle_mark),
             Action::MarkRange => model.into_iter().for_each(TableModel::mark_range),
             Action::ClearMarks => model.into_iter().for_each(TableModel::clear_marks),
+            // An Argo CD Application's alone.
+            Action::HardRefresh if !self.top_table().is_some_and(|t| t.kind.is("argoproj.io", "applications")) => {}
             Action::Delete
             | Action::Kill
             | Action::Edit
             | Action::ShellOrScale
             | Action::Restart
+            | Action::HardRefresh
             | Action::Cordon
             | Action::Trigger
             | Action::Rollback => {
@@ -1862,6 +1897,20 @@ impl App {
             // built for Deployments mustn't be applied to one by mistake.
             Action::ShellOrScale | Action::Restart | Action::Rollback if kind.is("argoproj.io", "rollouts") => {
                 self.flash_warn("Rollout actions come later");
+            }
+            Action::Restart | Action::HardRefresh | Action::ShellOrScale | Action::Trigger
+                if kind.is("argoproj.io", "applications") =>
+            {
+                let Some(action) = app_action(action) else { return Vec::new() };
+                // The watched row first: a sync under way needs no fetch to refuse one.
+                let last = t.model.column("LAST SYNC").and_then(|c| row.cells.get(c));
+                if action == argo::AppAction::Sync
+                    && last.is_some_and(|l| l.starts_with("Running") || l.starts_with("Terminating"))
+                {
+                    self.flash_warn(argo::already_running(&target.name));
+                    return Vec::new();
+                }
+                return self.plan_app_action(target, action);
             }
             Action::Delete | Action::Kill => {
                 let force = action == Action::Kill;
@@ -2014,6 +2063,35 @@ impl App {
             _ => {}
         }
         Vec::new()
+    }
+
+    /// Fetches the Application to confirm `action` on it as it is now,
+    /// unless a guardrail denies it. Read-only is refused before this.
+    pub(super) fn plan_app_action(&mut self, target: ObjectRef, action: argo::AppAction) -> Vec<Effect> {
+        if self.guard_one(guard_action(action), &target).is_none() {
+            return Vec::new();
+        }
+        vec![Effect::PlanAppAction { target: Box::new(target), action }]
+    }
+
+    /// The fetched Application: refused if it can't be done as it is now
+    /// (a sync while one runs), else confirmed.
+    fn confirm_app_action(&mut self, target: ObjectRef, action: argo::AppAction, app: &kube::core::DynamicObject) {
+        if let Some(why) = argo::app_refusal(action, app) {
+            self.flash_warn(why);
+            return;
+        }
+        let Some(typed) = self.guard_one(guard_action(action), &target) else { return };
+        let (title, line) = match action {
+            argo::AppAction::Refresh => ("Refresh", None),
+            argo::AppAction::HardRefresh => ("Hard refresh", Some("The manifests are generated again, not cached.")),
+            argo::AppAction::Sync => ("Sync", None),
+            argo::AppAction::Terminate => ("Terminate", None),
+        };
+        let mut lines = vec![argo::app_confirmation(action, app)];
+        lines.extend(line.map(str::to_owned));
+        let patch = argo::app_patch(action, app);
+        self.confirm(title, lines, title, typed, Pending::AppAction { target, action, patch });
     }
 
     /// `typed`: what a guardrail wants typed before `yes` works.
@@ -2424,6 +2502,9 @@ impl App {
             Pending::Drain { node, pods_kind } => vec![Effect::Drain { node, pods_kind: Box::new(pods_kind) }],
             Pending::Scale(target, n) => vec![Effect::Scale(Box::new(target), n)],
             Pending::Restart(target) => vec![Effect::Restart(Box::new(target))],
+            Pending::AppAction { target, action, patch } => {
+                vec![Effect::AppAction { target: Box::new(target), action, patch }]
+            }
             Pending::Edit(target) => vec![Effect::Edit(Box::new(target))],
             Pending::Shell { namespace, pod, containers } => self.shell(namespace, pod, containers),
             Pending::Reveal { view } => {
@@ -3637,6 +3718,26 @@ fn with_pod_counts(model: &TableModel, rows: Vec<RowRef>, counts: &PodCounts) ->
             Arc::new(row)
         })
         .collect()
+}
+
+/// What a key asks of an Argo CD Application: `r`, `R`, `s` and `t`.
+fn app_action(action: Action) -> Option<argo::AppAction> {
+    Some(match action {
+        Action::Restart | Action::Refresh => argo::AppAction::Refresh,
+        Action::HardRefresh => argo::AppAction::HardRefresh,
+        Action::ShellOrScale => argo::AppAction::Sync,
+        Action::Trigger => argo::AppAction::Terminate,
+        _ => return None,
+    })
+}
+
+/// The guardrail action an Application's action is matched as.
+fn guard_action(action: argo::AppAction) -> GuardAction {
+    match action {
+        argo::AppAction::Refresh | argo::AppAction::HardRefresh => GuardAction::Refresh,
+        argo::AppAction::Sync => GuardAction::Sync,
+        argo::AppAction::Terminate => GuardAction::Terminate,
+    }
 }
 
 /// The namespace a guardrail sees `target` in: a Namespace is in itself, so

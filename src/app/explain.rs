@@ -83,6 +83,17 @@ impl App {
 
     pub(super) fn explain_action(&mut self, action: Action) -> Vec<Effect> {
         let Some(View::Explain(e)) = self.views.last_mut() else { return Vec::new() };
+        // An Argo CD Application's `r`, `R`, `s` and `t`, as in its table.
+        if e.target.kind.is("argoproj.io", "applications")
+            && let Some(app_action) = super::app_action(action)
+        {
+            let target = e.target.clone();
+            if self.readonly {
+                self.flash_warn("read-only mode: changes are disabled");
+                return Vec::new();
+            }
+            return self.plan_app_action(target, app_action);
+        }
         let page = e.page();
         match action {
             Action::Back => return self.back(),

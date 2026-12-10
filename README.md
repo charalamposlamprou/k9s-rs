@@ -192,6 +192,7 @@ doesn't fit, it is a single line. `?` lists every key.
 | `r` | restart a deployment, statefulset, daemonset (asks first); on a node, drain it: cordon, then evict every pod except DaemonSet and static pods, and delete finished (Succeeded or Failed) pods as `kubectl drain` does. The dialog lists the first five pods to evict, how many finished pods it removes, what is skipped, and which pods lose emptyDir data or have no controller. Evictions a disruption budget refuses are retried for 60 s; the message says how many are still blocked. After its eviction is accepted, the drain waits for each pod to terminate (or be replaced under the same name by a new pod), up to 5 minutes from the start; it then says how many pods are gone (and how many of those were finished), and how many are still terminating, which counts as a failure. Pods that arrive after the dialog opened are evicted too |
 | `t` | on a cronjob: run it now, as a Job named `<cronjob>-manual-<time>` with the cronjob's template and owner (asks first) |
 | `ctrl-l` | on a deployment: roll back to the ReplicaSet with the highest earlier revision, replacing the pod template; the dialog names the revision and its images (asks first); a paused deployment is refused, and so is a rollback if another rollout lands while the dialog is open |
+| `r` / `R` / `s` / `t` | on an Argo CD Application, in its table or its explain (where `r` then refreshes the app, not the report): `r` refresh (Argo CD compares it with git again: the `argocd.argoproj.io/refresh: normal` annotation), `R` hard refresh (`hard`: the manifests are generated again), `s` sync to each source's `targetRevision` (a multi-source app's in source order), pruning only if the automated sync policy prunes, with its sync options and retry, as the Sync button does, and `t` terminate the running sync. Each asks first (`Sync out-of-sync to HEAD? prune: off`); a sync while an operation runs is refused (`an operation is already running on <app>`), as is a terminate with none running. The row updates as Argo CD acts; a message says what was requested |
 | `u` | on a node: cordon it (mark it unschedulable), or uncordon it if it is cordoned (asks first) |
 | `ctrl-e` | compact: hide the header and the key grid in every view (the breadcrumb and messages stay); again to show them |
 | `?` | help, opened on the current view's keys (titled by what you are looking at: Pods, Nodes, YAML, Logs…), then Global, Tables, Documents, Logs and `:` commands. `/` searches the keys and descriptions (`enter` keeps the search, `esc` clears it, then closes); `]` / `[` jump to the next / previous section |
@@ -400,7 +401,7 @@ any dialog opens:
 contexts = ["*prod*"]         # globs; omitted = any
 namespaces = ["*"]            # a node or other cluster-scoped object matches only "*" or omitted
 resources = ["deployments"]   # any name of the kind (deploy, dp, Deployment, deployments.apps); case is ignored
-actions = ["delete", "kill"]  # delete kill edit shell scale restart cordon drain trigger rollback
+actions = ["delete", "kill"]  # delete kill edit shell scale restart cordon drain trigger rollback refresh sync terminate
 deny = true                   # or: confirm = "type-name"
 reason = "never delete in prod"
 ```
@@ -410,7 +411,8 @@ Every matching rule applies and a deny wins: the action is refused with
 nothing. A rule for `delete` covers `kill` too (a kill is a delete with a
 grace period of 0); one for `kill` covers only kill. Likewise a rule for
 `cordon` covers `drain`, which cordons first; one for `drain` covers only
-drain. A drain is checked against the node, not the pods it evicts: their
+drain. On an Argo CD Application, `refresh` covers a hard refresh too, and
+`sync` and `terminate` are their own. A drain is checked against the node, not the pods it evicts: their
 namespaces' `delete` rules don't apply (an eviction still respects
 PodDisruptionBudgets). Deleting a namespace is matched by its own name, so
 `namespaces = ["payments"]` protects deleting `payments` as well as what is in

@@ -97,6 +97,8 @@ pub struct FakeCluster {
     pub patches: Mutex<Vec<serde_json::Value>>,
     /// Every JSON merge patch sent, in order.
     patches_merge: Mutex<Vec<MergePatch>>,
+    /// Every merge patch is refused as a conflict (HTTP 409) with this.
+    pub merge_conflict: Option<String>,
     /// Every object created, in order.
     pub created: Mutex<Vec<DynamicObject>>,
     /// Every `set_readonly` call, in order.
@@ -151,6 +153,7 @@ impl FakeCluster {
             delete_not_found: Vec::new(),
             patches: Mutex::default(),
             patches_merge: Mutex::default(),
+            merge_conflict: None,
             created: Mutex::default(),
             readonly_set: Mutex::default(),
             readonly: Mutex::default(),
@@ -449,6 +452,9 @@ impl Cluster for FakeCluster {
         patch: serde_json::Value,
     ) -> Result<(), ClusterError> {
         self.writable()?;
+        if let Some(m) = &self.merge_conflict {
+            return Err(ClusterError::Conflict(m.clone()));
+        }
         {
             let mut objects = self.objects.lock().unwrap();
             let found = objects

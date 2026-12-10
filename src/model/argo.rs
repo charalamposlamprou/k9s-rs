@@ -4,7 +4,7 @@
 
 use k8s_openapi::jiff::Timestamp;
 use kube::core::DynamicObject;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use super::registry::Registry;
 use super::row::{Health, Row, RowRef};
@@ -210,6 +210,106 @@ pub fn with_children(rows: &[RowRef], children: &ChildApps) -> Vec<RowRef> {
 /// A managed resource Argo CD hasn't created (yet).
 pub fn is_missing(row: &Row) -> bool {
     row.cells.get(HEALTH_CELL).is_some_and(|h| h == "Missing")
+}
+
+/// What can be asked of an Application: each is a patch to it, which Argo
+/// CD's controller acts on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppAction {
+    /// Compare with git again (`argocd.argoproj.io/refresh: normal`).
+    Refresh,
+    /// The same, with the manifests generated again (`hard`).
+    HardRefresh,
+    /// Sync to each source's target revision, as the UI's Sync button does.
+    Sync,
+    /// Stop the running operation, as `argocd app terminate-op` does.
+    Terminate,
+}
+
+/// Each source's `targetRevision`, in order; `HEAD` where none is given.
+fn target_revisions(app: &DynamicObject) -> Vec<String> {
+    let rev = |s: &Value| s["targetRevision"].as_str().filter(|r| !r.is_empty()).unwrap_or("HEAD").to_owned();
+    match app.data.pointer("/spec/sources").and_then(Value::as_array) {
+        Some(sources) if !sources.is_empty() => sources.iter().map(rev).collect(),
+        _ => vec![rev(app.data.pointer("/spec/source").unwrap_or(&Value::Null))],
+    }
+}
+
+fn multi_source(app: &DynamicObject) -> bool {
+    app.data.pointer("/spec/sources").and_then(Value::as_array).is_some_and(|s| !s.is_empty())
+}
+
+/// Whether a sync prunes: as the automated sync policy says, else not.
+fn prunes(app: &DynamicObject) -> bool {
+    app.data.pointer("/spec/syncPolicy/automated/prune").and_then(Value::as_bool).unwrap_or(false)
+}
+
+fn app_name(app: &DynamicObject) -> &str {
+    app.metadata.name.as_deref().unwrap_or_default()
+}
+
+/// The JSON merge patch that asks for `action` on `app`.
+pub fn app_patch(action: AppAction, app: &DynamicObject) -> Value {
+    let refresh = |how: &str| json!({"metadata": {"annotations": {"argocd.argoproj.io/refresh": how}}});
+    match action {
+        AppAction::Refresh => refresh("normal"),
+        AppAction::HardRefresh => refresh("hard"),
+        AppAction::Sync => {
+            let options = app.data.pointer("/spec/syncPolicy/syncOptions").cloned().unwrap_or_else(|| json!([]));
+            let mut sync = json!({"prune": prunes(app), "syncOptions": options});
+            let revisions = target_revisions(app);
+            if multi_source(app) {
+                sync["revisions"] = json!(revisions);
+            } else {
+                sync["revision"] = json!(revisions[0]);
+            }
+            let mut operation = json!({"initiatedBy": {"username": "k9s-rs"}, "sync": sync});
+            if let Some(retry) = app.data.pointer("/spec/syncPolicy/retry").filter(|r| !r.is_null()) {
+                operation["retry"] = retry.clone();
+            }
+            json!({ "operation": operation })
+        }
+        AppAction::Terminate => json!({"status": {"operationState": {"phase": "Terminating"}}}),
+    }
+}
+
+/// The confirmation's question: the app and what will happen.
+pub fn app_confirmation(action: AppAction, app: &DynamicObject) -> String {
+    let name = app_name(app);
+    match action {
+        AppAction::Refresh => format!("Refresh {name}?"),
+        AppAction::HardRefresh => format!("Hard refresh {name}?"),
+        AppAction::Sync => {
+            let prune = if prunes(app) { "on" } else { "off" };
+            format!("Sync {name} to {}? prune: {prune}", target_revisions(app).join(", "))
+        }
+        AppAction::Terminate => format!("Stop the running sync of {name}?"),
+    }
+}
+
+/// Why `action` can't be asked of `app` as it is now, if it can't.
+pub fn app_refusal(action: AppAction, app: &DynamicObject) -> Option<String> {
+    let running = app_summary(app).operation_running;
+    match action {
+        AppAction::Sync if running => Some(already_running(app_name(app))),
+        AppAction::Terminate if !running => Some(format!("no operation is running on {}", app_name(app))),
+        _ => None,
+    }
+}
+
+/// A sync refused because one is under way (Review Focus 3).
+pub fn already_running(name: &str) -> String {
+    format!("an operation is already running on {name}")
+}
+
+/// What the flash says once the patch went through.
+pub fn app_requested(action: AppAction, name: &str) -> String {
+    match action {
+        AppAction::Refresh => format!("refresh of {name} requested"),
+        AppAction::HardRefresh => format!("hard refresh of {name} requested"),
+        AppAction::Sync => format!("sync of {name} requested"),
+        AppAction::Terminate => format!("stop of {name}'s sync requested"),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

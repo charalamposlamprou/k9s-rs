@@ -343,3 +343,107 @@ fn rank_puts_problems_first_then_kind_and_name() {
     let names: Vec<&str> = rows.iter().map(|r| r.name.as_str()).collect();
     assert_eq!(names, ["c", "z", "b", "a"], "an Error row (a failed sync) is a problem too");
 }
+
+// ---- refresh, sync and terminate ---------------------------------------------
+
+#[test]
+fn refresh_patches_the_annotation() {
+    assert_eq!(
+        app_patch(AppAction::Refresh, &healthy()),
+        json!({"metadata": {"annotations": {"argocd.argoproj.io/refresh": "normal"}}})
+    );
+    assert_eq!(
+        app_patch(AppAction::HardRefresh, &healthy()),
+        json!({"metadata": {"annotations": {"argocd.argoproj.io/refresh": "hard"}}})
+    );
+}
+
+#[test]
+fn sync_asks_for_the_target_revision_with_the_policys_prune_and_options() {
+    let expected = json!({"operation": {
+        "initiatedBy": {"username": "k9s-rs"},
+        "sync": {"revision": "HEAD", "prune": false, "syncOptions": ["CreateNamespace=true"]}
+    }});
+    assert_eq!(app_patch(AppAction::Sync, &healthy()), expected);
+    let pruned = app(
+        json!({}),
+        json!({"source": {"targetRevision": "v1.2.0"},
+               "syncPolicy": {"automated": {"prune": true}, "retry": {"limit": 5, "backoff": {"duration": "5s"}}}}),
+    );
+    let expected = json!({"operation": {
+        "initiatedBy": {"username": "k9s-rs"},
+        "sync": {"revision": "v1.2.0", "prune": true, "syncOptions": []},
+        "retry": {"limit": 5, "backoff": {"duration": "5s"}}
+    }});
+    assert_eq!(app_patch(AppAction::Sync, &pruned), expected, "retry is kept");
+}
+
+#[test]
+fn sync_with_no_target_revision_means_head() {
+    let a = app(json!({}), json!({"source": {"path": "x"}}));
+    assert_eq!(app_patch(AppAction::Sync, &a)["operation"]["sync"]["revision"], "HEAD");
+}
+
+#[test]
+fn a_multi_source_sync_sends_revisions_in_source_order() {
+    // Review Focus 4.
+    let a = app(
+        json!({}),
+        json!({"sources": [{"targetRevision": "main"}, {"chart": "redis"}, {"targetRevision": "18.1.0"}]}),
+    );
+    let sync = &app_patch(AppAction::Sync, &a)["operation"]["sync"];
+    assert_eq!(sync["revisions"], json!(["main", "HEAD", "18.1.0"]));
+    assert!(sync.get("revision").is_none(), "{sync}");
+}
+
+#[test]
+fn terminate_marks_the_operation_terminating() {
+    assert_eq!(
+        app_patch(AppAction::Terminate, &healthy()),
+        json!({"status": {"operationState": {"phase": "Terminating"}}})
+    );
+}
+
+/// `healthy()` with an operation running.
+fn running() -> DynamicObject {
+    let mut a = healthy();
+    a.data["status"]["operationState"]["phase"] = json!("Running");
+    a
+}
+
+#[test]
+fn each_action_is_confirmed_naming_the_app_and_what_happens() {
+    assert_eq!(app_confirmation(AppAction::Refresh, &healthy()), "Refresh a?");
+    assert_eq!(app_confirmation(AppAction::HardRefresh, &healthy()), "Hard refresh a?");
+    assert_eq!(app_confirmation(AppAction::Sync, &healthy()), "Sync a to HEAD? prune: off");
+    assert_eq!(app_confirmation(AppAction::Terminate, &running()), "Stop the running sync of a?");
+    let multi = app(
+        json!({}),
+        json!({"sources": [{"targetRevision": "main"}, {"targetRevision": "18.1.0"}],
+               "syncPolicy": {"automated": {"prune": true}}}),
+    );
+    assert_eq!(app_confirmation(AppAction::Sync, &multi), "Sync a to main, 18.1.0? prune: on");
+}
+
+#[test]
+fn sync_while_running_and_terminate_while_idle_are_refused() {
+    // Review Focus 3: refused before any patch.
+    assert_eq!(app_refusal(AppAction::Sync, &running()).as_deref(), Some("an operation is already running on a"));
+    assert_eq!(app_refusal(AppAction::Sync, &healthy()), None);
+    assert_eq!(app_refusal(AppAction::Terminate, &healthy()).as_deref(), Some("no operation is running on a"));
+    assert_eq!(app_refusal(AppAction::Terminate, &running()), None);
+    for refresh in [AppAction::Refresh, AppAction::HardRefresh] {
+        assert_eq!(app_refusal(refresh, &running()), None, "a refresh is fine while a sync runs");
+    }
+    let mut queued = healthy();
+    queued.data["operation"] = json!({"sync": {"revision": "HEAD"}});
+    assert!(app_refusal(AppAction::Sync, &queued).is_some(), "an operation is queued");
+}
+
+#[test]
+fn a_flash_says_what_was_requested() {
+    assert_eq!(app_requested(AppAction::Refresh, "a"), "refresh of a requested");
+    assert_eq!(app_requested(AppAction::HardRefresh, "a"), "hard refresh of a requested");
+    assert_eq!(app_requested(AppAction::Sync, "a"), "sync of a requested");
+    assert_eq!(app_requested(AppAction::Terminate, "a"), "stop of a's sync requested");
+}

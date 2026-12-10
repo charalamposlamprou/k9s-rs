@@ -4835,3 +4835,57 @@ fn an_applications_resources() {
     app.update(AppEvent::Rows { view: id, rows, relist: true, at: std::time::Instant::now() });
     insta::assert_snapshot!(render_at(&mut app, 160, 20));
 }
+
+#[test]
+fn an_applications_change_keys_are_refresh_sync_and_terminate_in_red() {
+    let apps = [argo_app("out-of-sync", "OutOfSync", "Healthy", None, None)];
+    let app = argo_table("applications", &apps);
+    let change: Vec<(String, String, bool)> = key_grid(&app).groups[2]
+        .iter()
+        .flat_map(|c| &c.cells)
+        .map(|h| (h.key.clone(), h.what.clone(), h.write))
+        .collect();
+    for (k, what) in [("r", "refresh"), ("s", "sync"), ("t", "terminate")] {
+        assert!(change.contains(&(k.into(), what.into(), true)), "<{k}> {what}: {change:?}");
+    }
+    let help = help::flat(&app);
+    for (k, word) in [("r", "refresh"), ("R", "hard refresh"), ("s", "sync"), ("t", "stop")] {
+        assert!(help.iter().any(|(hk, d)| *hk == k && d.contains(word)), "<{k}> {word}: {help:?}");
+    }
+    let mut ro = argo_table("applications", &apps);
+    ro.readonly = true;
+    let hints: Vec<String> = key_grid(&ro).hints().map(|h| h.what.clone()).collect();
+    for what in ["refresh", "sync", "terminate"] {
+        assert!(!hints.iter().any(|h| h == what), "read-only: {hints:?}");
+    }
+    assert!(!help::flat(&ro).iter().any(|(_, d)| d.contains("sync")), "read-only help");
+}
+
+#[test]
+fn an_applications_table_and_explain_keys_are_in_help() {
+    // As every_key_in_the_grid_is_in_help_with_its_meaning, for Argo's keys.
+    let apps = [argo_app("out-of-sync", "OutOfSync", "Healthy", None, None)];
+    let mut app = argo_table("applications", &apps);
+    for view in ["table", "explain"] {
+        let help = help::flat(&app);
+        for h in key_grid(&app).hints().filter(|h| ["refresh", "sync", "terminate"].contains(&h.what.as_str())) {
+            let word = if h.what == "terminate" { "stop" } else { h.what.as_str() };
+            assert!(
+                help.iter().any(|(k, d)| *k == h.key && d.contains(word)),
+                "{view}: <{}> {}: {help:?}",
+                h.key,
+                h.what
+            );
+        }
+        keys(&mut app, "X");
+    }
+    assert!(key_grid(&app).hints().any(|h| h.what == "sync" && h.write), "explain of an app offers sync");
+}
+
+#[test]
+fn an_applications_table_read_only() {
+    let apps = [argo_app("out-of-sync", "OutOfSync", "Healthy", None, None)];
+    let mut ro = argo_table("applications", &apps);
+    ro.readonly = true;
+    insta::assert_snapshot!(render_at(&mut ro, 160, 8));
+}
