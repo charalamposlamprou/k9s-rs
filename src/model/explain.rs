@@ -358,8 +358,11 @@ pub fn headline(input: &ExplainInput) -> String {
 /// More pods than this with the same problem collapse into one finding.
 const MAX_PER_PROBLEM: usize = 3;
 
+/// Scheduling findings (pods of one workload share a template) collapse from this many pods.
+const MAX_PER_PLACEMENT_PROBLEM: usize = 1;
+
 /// Findings of many pods, `(title without the pod prefix, finding)`: a problem
-/// shared by more than `MAX_PER_PROBLEM` pods becomes one `<title> (<n> pods)`
+/// shared by more than `MAX_PER_PROBLEM` pods (2 or more in the Scheduling group) becomes one `<title> (<n> pods)`
 /// finding pointing at the first pod; the rest stay as they are, in order.
 fn group_pod_findings(found: Vec<(String, Finding)>) -> Vec<Finding> {
     let mut groups: Vec<((Severity, String), Vec<Finding>)> = Vec::new();
@@ -372,7 +375,8 @@ fn group_pod_findings(found: Vec<(String, Finding)>) -> Vec<Finding> {
     }
     let mut out = Vec::new();
     for ((severity, title), mut v) in groups {
-        if v.len() > MAX_PER_PROBLEM {
+        let max = if v[0].group == Group::Scheduling { MAX_PER_PLACEMENT_PROBLEM } else { MAX_PER_PROBLEM };
+        if v.len() > max {
             let n = v.len();
             let first = v.swap_remove(0);
             out.push(Finding {

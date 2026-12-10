@@ -751,9 +751,9 @@ fn many_pods_with_the_same_problem_collapse_into_one_finding() {
     assert_eq!(f[0].detail, "0/3 nodes are available.");
     assert_eq!(f[0].evidence, pod_evidence("web-0"));
 
-    // Three or fewer stay individual.
+    // Scheduling findings collapse from two pods up (see the placement tests).
     i.pods = (0..3).map(unschedulable).collect();
-    assert_eq!(explain(&i).len(), 3);
+    assert_eq!(explain(&i).len(), 1);
 }
 
 #[test]
@@ -2335,4 +2335,32 @@ fn a_statefulsets_unbound_claims_are_deduped_and_capped_at_three() {
         titles,
         ["claim data-db-0 is Pending", "claim data-db-1 is Pending", "claim data-db-2 is Pending", "… and 2 more"]
     );
+}
+
+#[test]
+fn two_or_three_unscheduled_pods_collapse_but_three_crash_loops_stay_separate() {
+    for n in [2, 3] {
+        let mut i = input(deploy(json!({"replicas": n})));
+        i.pods = (0..n).map(|k| pending_pod(&format!("web-{k}"), None)).collect();
+        i.nodes = vec![small_node()];
+        let f = found(&i);
+        let s: Vec<_> = f.iter().filter(|f| f.title.contains("can't be scheduled")).collect();
+        assert_eq!(s.len(), 1, "{n} pods: {f:?}");
+        assert_eq!(s[0].title, format!("can't be scheduled ({n} pods)"));
+        assert_eq!(s[0].detail.matches("nodeSelector").count(), 1, "{}", s[0].detail);
+        assert_eq!(s[0].evidence, pod_evidence("web-0"));
+    }
+    let mut i = input(deploy(json!({"replicas": 3})));
+    i.pods = (0..3)
+        .map(|k| {
+            pod(pod_json(
+                &format!("web-{k}"),
+                json!({"phase": "Running", "containerStatuses": [{"name": "web", "ready": false, "restartCount": 5,
+                    "image": "x", "imageID": "", "state": {"waiting": {"reason": "CrashLoopBackOff"}},
+                    "lastState": {"terminated": {"exitCode": 1, "reason": "Error"}}}]}),
+            ))
+        })
+        .collect();
+    let f = found(&i);
+    assert_eq!(f.iter().filter(|f| f.title.contains("crash")).count(), 3, "{f:?}");
 }
