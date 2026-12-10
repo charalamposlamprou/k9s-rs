@@ -952,6 +952,20 @@ impl Executor {
                     let _ = tx.send(AppEvent::ServiceResolved { context, service: *service, port, pod });
                 });
             }
+            Effect::FetchManaged { view, target, then } => {
+                tokio::spawn(async move {
+                    let row = tokio::time::timeout(REQUEST_TIMEOUT, async {
+                        let obj = cluster
+                            .get(&target.kind, target.namespace.as_deref(), &target.name)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        Ok(Box::new(ColumnSet::for_kind(&target.kind).project(&obj)))
+                    })
+                    .await
+                    .unwrap_or_else(|_| Err("timed out".into()));
+                    let _ = tx.send(AppEvent::ManagedFetched { view, target, then, row });
+                });
+            }
             Effect::Unwatch(view) => {
                 if let Some(h) = self.tasks.remove(&view) {
                     h.abort();
@@ -2534,6 +2548,29 @@ mod tests {
     fn object(kind: &str, name: &str) -> ObjectRef {
         let kind = crate::model::registry::Registry::builtin().lookup(kind).unwrap().clone();
         ObjectRef { kind, namespace: Some("shop".into()), name: name.into() }
+    }
+
+    #[tokio::test]
+    async fn fetch_managed_projects_the_object_as_its_own_table_does() {
+        let cluster = FakeCluster::new();
+        put(&cluster, "services", web_service());
+        let (mut exec, mut rx) = executor(Arc::new(cluster));
+        let then = crate::app::ManagedAction::Enter;
+        exec.run(Effect::FetchManaged { view: 7, target: Box::new(object("svc", "web")), then });
+        match rx.recv().await {
+            Some(AppEvent::ManagedFetched {
+                view: 7,
+                target,
+                then: crate::app::ManagedAction::Enter,
+                row: Ok(row),
+            }) => {
+                assert_eq!(target.name, "web");
+                assert_eq!((row.name.as_str(), row.selector.as_deref()), ("web", Some("app=web")));
+            }
+            other => panic!("{other:?}"),
+        }
+        exec.run(Effect::FetchManaged { view: 7, target: Box::new(object("svc", "gone")), then });
+        assert!(matches!(rx.recv().await, Some(AppEvent::ManagedFetched { row: Err(_), .. })));
     }
 
     #[tokio::test]

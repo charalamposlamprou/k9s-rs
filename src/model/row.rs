@@ -47,6 +47,9 @@ pub struct Row {
     pub pill: Option<crate::model::identity::Pill>,
     /// For a context in the `:ctx` picker: the one in use.
     pub current: bool,
+    /// For a resource an Argo CD Application manages: its kind, as the
+    /// cluster serves it; `None` if the cluster doesn't (yet).
+    pub kind: Option<Box<crate::model::registry::ResourceKind>>,
 }
 
 /// An `ownerReferences` entry with `controller: true`.

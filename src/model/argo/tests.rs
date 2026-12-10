@@ -1,4 +1,6 @@
 use super::*;
+use crate::model::registry::Registry;
+use crate::model::row::RowRef;
 use serde_json::json;
 
 fn object(value: Value) -> DynamicObject {
@@ -221,4 +223,104 @@ fn an_error_condition_without_a_message_gives_the_failed_operations() {
     );
     let s = app_summary(&a);
     assert_eq!((s.message.as_str(), s.health_kind), ("one or more objects failed to apply", Health::Error));
+}
+
+/// The builtin kinds plus Argo CD's Application.
+fn registry() -> Registry {
+    let mut kinds = Registry::builtin().kinds().to_vec();
+    kinds.push(crate::model::registry::ResourceKind {
+        group: "argoproj.io".into(),
+        version: "v1alpha1".into(),
+        kind: "Application".into(),
+        plural: "applications".into(),
+        singular: "application".into(),
+        short_names: Vec::new(),
+        namespaced: true,
+        verbs: vec!["get".into(), "list".into(), "watch".into()],
+    });
+    Registry::new(kinds)
+}
+
+fn with_resources(resources: Value) -> DynamicObject {
+    app(json!({"resources": resources, "sync": {"status": "OutOfSync"}}), json!({}))
+}
+
+/// Row by row: (kind cell, namespace, name, sync, health, message).
+fn cells(rows: &[RowRef]) -> Vec<(String, String, String, String, String, String)> {
+    rows.iter()
+        .map(|r| {
+            let c = |i: usize| r.cells[i].clone();
+            (c(0), r.namespace.clone(), r.name.clone(), c(1), c(2), c(3))
+        })
+        .collect()
+}
+
+#[test]
+fn managed_rows_list_problems_first_then_by_kind_and_name() {
+    // The dev cluster's `sync-failed` and `degraded` resources, verbatim, in one app.
+    let a = with_resources(json!([
+        {"health":{"status":"Healthy"},"kind":"Service","name":"sync-failed-helm-guestbook","namespace":"sync-failed","status":"Synced","version":"v1"},
+        {"group":"apps","health":{"status":"Missing"},"kind":"Deployment","name":"sync-failed-helm-guestbook","namespace":"sync-failed","status":"OutOfSync","version":"v1"},
+        {"health":{"status":"Healthy"},"kind":"Service","name":"kustomize-guestbook-ui","namespace":"degraded","status":"Synced","version":"v1"},
+        {"group":"apps","health":{"message":"Deployment \"kustomize-guestbook-ui\" exceeded its progress deadline","status":"Degraded"},"kind":"Deployment","name":"kustomize-guestbook-ui","namespace":"degraded","status":"Synced","version":"v1"},
+        {"group":"apps","health":{"status":"Healthy"},"kind":"Deployment","name":"guestbook-ui","namespace":"out-of-sync","status":"OutOfSync","version":"v1"},
+        {"kind":"ConfigMap","name":"settings","namespace":"degraded","status":"Synced","version":"v1"}
+    ]));
+    let rows = managed_rows(&a, &registry());
+    let s = |x: &str| x.to_owned();
+    assert_eq!(
+        cells(&rows),
+        [
+            (s("Deployment"), s("out-of-sync"), s("guestbook-ui"), s("OutOfSync"), s("Healthy"), s("")),
+            (
+                s("Deployment"),
+                s("degraded"),
+                s("kustomize-guestbook-ui"),
+                s("Synced"),
+                s("Degraded"),
+                s("Deployment \"kustomize-guestbook-ui\" exceeded its progress deadline")
+            ),
+            (s("Deployment"), s("sync-failed"), s("sync-failed-helm-guestbook"), s("OutOfSync"), s("Missing"), s("")),
+            (s("ConfigMap"), s("degraded"), s("settings"), s("Synced"), s("-"), s("")),
+            (s("Service"), s("degraded"), s("kustomize-guestbook-ui"), s("Synced"), s("Healthy"), s("")),
+            (s("Service"), s("sync-failed"), s("sync-failed-helm-guestbook"), s("Synced"), s("Healthy"), s("")),
+        ]
+    );
+    let health: Vec<Health> = rows.iter().map(|r| r.health).collect();
+    assert_eq!(health, [Health::Warn, Health::Error, Health::Warn, Health::Ok, Health::Ok, Health::Ok]);
+}
+
+#[test]
+fn managed_rows_carry_their_key_and_resolved_kind() {
+    // The dev cluster's `root-apps`: its resources are Applications, which have no health.
+    let a = with_resources(json!([
+        {"group":"argoproj.io","kind":"Application","name":"example.guestbook","namespace":"argocd","status":"Synced","version":"v1alpha1"},
+        {"group":"example.com","kind":"Widget","name":"w","namespace":"argocd","status":"OutOfSync","version":"v1"},
+        {"group":"rbac.authorization.k8s.io","kind":"ClusterRole","name":"reader","status":"Synced","version":"v1"}
+    ]));
+    let rows = managed_rows(&a, &registry());
+    let keys: Vec<&str> = rows.iter().map(|r| r.key.as_str()).collect();
+    assert_eq!(
+        keys,
+        [
+            "example.com/Widget/argocd/w",
+            "argoproj.io/Application/argocd/example.guestbook",
+            "rbac.authorization.k8s.io/ClusterRole//reader"
+        ]
+    );
+    let kinds: Vec<Option<&str>> = rows.iter().map(|r| r.kind.as_deref().map(|k| k.plural.as_str())).collect();
+    assert_eq!(kinds, [None, Some("applications"), None], "Widget and ClusterRole aren't served");
+    assert_eq!(rows[1].cells[2], "-", "no health");
+    assert_eq!(rows[2].namespace, "", "cluster-scoped");
+    assert!(managed_rows(&app(json!({}), json!({})), &registry()).is_empty(), "no status yet");
+}
+
+#[test]
+fn a_missing_resource_is_missing() {
+    let a = with_resources(json!([
+        {"group":"apps","health":{"status":"Missing"},"kind":"Deployment","name":"d","namespace":"n","status":"OutOfSync","version":"v1"},
+        {"group":"apps","health":{"status":"Healthy"},"kind":"Deployment","name":"e","namespace":"n","status":"Synced","version":"v1"}
+    ]));
+    let rows = managed_rows(&a, &registry());
+    assert_eq!(rows.iter().map(|r| is_missing(r)).collect::<Vec<_>>(), [true, false]);
 }

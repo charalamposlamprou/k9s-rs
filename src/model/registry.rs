@@ -83,7 +83,7 @@ const ALIASES: &[(&str, &str)] = &[
 /// Groups whose names win when two kinds share a short name or plural.
 const GROUP_RANK: &[&str] = &["", "apps", "batch", "networking.k8s.io", "rbac.authorization.k8s.io", "storage.k8s.io"];
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Registry {
     kinds: Vec<ResourceKind>,
     names: BTreeMap<String, usize>,

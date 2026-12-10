@@ -19,6 +19,10 @@ impl App {
         let target = match &t.mode {
             TableMode::Resource => ObjectRef { kind: t.kind.clone(), namespace, name: row.name.clone() },
             TableMode::Containers { pod } => ObjectRef { kind: t.kind.clone(), namespace, name: pod.clone() },
+            TableMode::AppResources { .. } => match self.managed_target() {
+                Some((target, _)) => target,
+                None => return Vec::new(),
+            },
             TableMode::Contexts | TableMode::Forwards => return Vec::new(),
         };
         let id = self.next_id();
@@ -37,7 +41,8 @@ impl App {
             TableMode::Containers { pod } => {
                 (row.key.split('/').next().unwrap_or_default().to_string(), format!("pod/{pod}"))
             }
-            TableMode::Contexts | TableMode::Forwards => return Vec::new(),
+            // A resource's events are in its own table, by its uid.
+            TableMode::Contexts | TableMode::Forwards | TableMode::AppResources { .. } => return Vec::new(),
         };
         if uid.is_empty() || uid.contains('/') {
             self.flash_error("no uid for this object");

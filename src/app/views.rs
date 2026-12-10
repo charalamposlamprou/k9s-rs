@@ -32,6 +32,9 @@ pub enum TableMode {
     Contexts,
     /// The running port-forwards (`:pf`).
     Forwards,
+    /// The resources an Argo CD Application manages, from its watched
+    /// `status.resources`; each row acts on its own object.
+    AppResources { app: ObjectRef },
 }
 
 pub struct TableView {
@@ -73,10 +76,12 @@ impl TableView {
         }
     }
 
-    /// "pods(shop)", "pods(all)", "nodes", "containers(shop/web-1)".
+    /// "pods(shop)", "pods(all)", "nodes", "containers(shop/web-1)", and
+    /// an app's resources by the app's name, after `applications(argocd)`.
     pub fn base_title(&self) -> String {
         match (&self.mode, &self.namespace, self.kind.namespaced) {
             (TableMode::Contexts, ..) => "contexts".to_owned(),
+            (TableMode::AppResources { app }, ..) => app.name.clone(),
             (TableMode::Forwards, ..) => "portforwards".to_owned(),
             (TableMode::Containers { pod }, ns, _) => format!("containers({}/{pod})", ns.as_deref().unwrap_or("")),
             (_, _, false) => self.kind.plural.clone(),
@@ -85,8 +90,12 @@ impl TableView {
         }
     }
 
+    /// An app's resources may be in any namespace, or none.
     pub fn shows_namespace(&self) -> bool {
-        self.mode == TableMode::Resource && self.kind.namespaced && self.namespace.is_none()
+        match self.mode {
+            TableMode::AppResources { .. } => true,
+            _ => self.mode == TableMode::Resource && self.kind.namespaced && self.namespace.is_none(),
+        }
     }
 }
 

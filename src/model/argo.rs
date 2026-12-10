@@ -6,7 +6,8 @@ use k8s_openapi::jiff::Timestamp;
 use kube::core::DynamicObject;
 use serde_json::Value;
 
-use super::row::Health;
+use super::registry::Registry;
+use super::row::{Health, Row, RowRef};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppSummary {
@@ -116,6 +117,59 @@ fn auto_sync(d: &Value) -> &'static str {
         (false, true) => "on+heal",
         (true, true) => "on+prune+heal",
     }
+}
+
+/// The cells of an app's managed resources, after NAMESPACE and NAME
+/// (KIND is drawn before them).
+pub const MANAGED_COLUMNS: [&str; 4] = ["KIND", "SYNC", "HEALTH", "MESSAGE"];
+const HEALTH_CELL: usize = 2;
+
+/// An app's managed resources, one row each from `status.resources`, with
+/// the kind the cluster serves for it. Problems first (Degraded or Missing,
+/// or OutOfSync), then by kind and name. The key is `group/kind/ns/name`.
+pub fn managed_rows(app: &DynamicObject, registry: &Registry) -> Vec<RowRef> {
+    let resources = app.data.pointer("/status/resources").and_then(Value::as_array);
+    let mut rows: Vec<(bool, Row)> = resources
+        .into_iter()
+        .flatten()
+        .map(|r| {
+            let text = |ptr: &str| r.pointer(ptr).and_then(Value::as_str).unwrap_or_default();
+            let (group, kind, namespace, name) = (text("/group"), text("/kind"), text("/namespace"), text("/name"));
+            let (sync, health) = (text("/status"), text("/health/status"));
+            let problem = matches!(health, "Degraded" | "Missing") || sync == "OutOfSync";
+            let row_health = match health {
+                "Degraded" => Health::Error,
+                "Missing" | "Progressing" => Health::Warn,
+                _ if sync == "OutOfSync" => Health::Warn,
+                "Suspended" => Health::Done,
+                _ => Health::Ok,
+            };
+            let dash = |s: &str| if s.is_empty() { "-".to_owned() } else { s.to_owned() };
+            let row = Row {
+                key: format!("{group}/{kind}/{namespace}/{name}"),
+                namespace: namespace.to_owned(),
+                name: name.to_owned(),
+                cells: vec![kind.to_owned(), dash(sync), dash(health), text("/health/message").replace('\n', " ")]
+                    .into(),
+                health: row_health,
+                kind: registry.lookup_kind(group, kind).cloned().map(Box::new),
+                ..Row::default()
+            };
+            (problem, row)
+        })
+        .collect();
+    rows.sort_by(|(pa, a), (pb, b)| {
+        pb.cmp(pa)
+            .then_with(|| a.cells[0].cmp(&b.cells[0]))
+            .then_with(|| a.name.cmp(&b.name))
+            .then_with(|| a.namespace.cmp(&b.namespace))
+    });
+    rows.into_iter().map(|(_, r)| RowRef::new(r)).collect()
+}
+
+/// A managed resource Argo CD hasn't created (yet).
+pub fn is_missing(row: &Row) -> bool {
+    row.cells.get(HEALTH_CELL).is_some_and(|h| h == "Missing")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

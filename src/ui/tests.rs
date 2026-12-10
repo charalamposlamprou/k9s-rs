@@ -4810,3 +4810,28 @@ fn rollouts_table() {
     );
     insta::assert_snapshot!(render_at(&mut app, 160, 20));
 }
+
+#[test]
+fn an_applications_resources() {
+    // The dev cluster's `degraded`, `sync-failed` and `out-of-sync` resources, in one app.
+    let resources = serde_json::json!([
+        {"health":{"status":"Healthy"},"kind":"Service","name":"sync-failed-helm-guestbook","namespace":"sync-failed","status":"Synced","version":"v1"},
+        {"group":"apps","health":{"status":"Missing"},"kind":"Deployment","name":"sync-failed-helm-guestbook","namespace":"sync-failed","status":"OutOfSync","version":"v1"},
+        {"health":{"status":"Healthy"},"kind":"Service","name":"kustomize-guestbook-ui","namespace":"degraded","status":"Synced","version":"v1"},
+        {"group":"apps","health":{"message":"Deployment \"kustomize-guestbook-ui\" exceeded its progress deadline","status":"Degraded"},"kind":"Deployment","name":"kustomize-guestbook-ui","namespace":"degraded","status":"Synced","version":"v1"},
+        {"group":"apps","health":{"status":"Healthy"},"kind":"Deployment","name":"guestbook-ui","namespace":"out-of-sync","status":"OutOfSync","version":"v1"},
+        {"group":"argoproj.io","kind":"Application","name":"example.guestbook","namespace":"argocd","status":"Synced","version":"v1alpha1"},
+        {"group":"rbac.authorization.k8s.io","kind":"ClusterRole","name":"guestbook-reader","status":"Synced","version":"v1"}
+    ]);
+    let mut obj = argo_app("broken", "OutOfSync", "Degraded", None, None);
+    obj["status"]["resources"] = resources;
+    let mut app = argo_table("applications", std::slice::from_ref(&obj));
+    keys(&mut app, "\n");
+    let (id, cols) = match app.top() {
+        Some(View::Table(t)) => (t.id, t.model.columns.clone()),
+        _ => panic!(),
+    };
+    let rows = cols.rows(&serde_json::from_value(obj).unwrap()).into_iter().map(Arc::new).collect();
+    app.update(AppEvent::Rows { view: id, rows, relist: true, at: std::time::Instant::now() });
+    insta::assert_snapshot!(render_at(&mut app, 160, 20));
+}

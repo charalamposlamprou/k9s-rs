@@ -18,6 +18,8 @@ pub enum SortKey {
     Name,
     /// Index into the column set.
     Column(usize),
+    /// As the rows came: an app's resources, problems first.
+    Given,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -468,6 +470,7 @@ impl TableModel {
                     (Some(_), None) => return std::cmp::Ordering::Less,
                     (None, None) => std::cmp::Ordering::Equal,
                 },
+                SortKey::Given => ia.cmp(&ib),
                 SortKey::Namespace => a.namespace.cmp(&b.namespace),
                 // A context sorts by its alias, the name the picker shows.
                 SortKey::Name => sort_name(a).cmp(sort_name(b)),

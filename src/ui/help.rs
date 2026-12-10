@@ -76,6 +76,17 @@ fn view_section(app: &App) -> Section {
                 keys.push(("^d", "stop the selected port-forward (nothing in the cluster changes)"));
                 "Port-forwards (:pf)".to_owned()
             }
+            TableMode::AppResources { app } => {
+                keys.extend([
+                    ("enter", "open the resource as its own table does; a child app: its resources"),
+                    ("y", "YAML"),
+                    ("d", "describe"),
+                    ("X", "explain: what is wrong with the object, worst first"),
+                    ("l p", "logs, previous logs (of a pod)"),
+                    ("c", "copy the selected name to the clipboard"),
+                ]);
+                format!("Resources of {}", app.name)
+            }
             TableMode::Containers { .. } => {
                 keys.extend([
                     ("enter", "logs of the container"),
@@ -94,6 +105,8 @@ fn view_section(app: &App) -> Section {
                 let k = KindKeys::of(&t.kind);
                 keys.push(if k.drain {
                     ("enter", "pods on the node, in every namespace")
+                } else if t.kind.is("argoproj.io", "applications") {
+                    ("enter", "the resources the app manages")
                 } else {
                     ("enter", "open: pods of a workload, namespace or node, containers of a pod, logs of a container")
                 });

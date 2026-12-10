@@ -851,6 +851,7 @@ fn key_grid(app: &App) -> KeyGrid {
                 TableMode::Contexts => Some("switch"),
                 TableMode::Forwards => None,
                 TableMode::Containers { .. } => Some("logs"),
+                TableMode::AppResources { .. } => Some("open"),
                 TableMode::Resource => Some(if t.kind.is("", "nodes") { "pods" } else { "open" }),
             };
             // `esc` beside `/`: with `^z`, they outrank the version.
@@ -887,6 +888,13 @@ fn key_grid(app: &App) -> KeyGrid {
                 TableMode::Contexts => {}
                 // Nothing in the cluster changes: read-only keeps it.
                 TableMode::Forwards => change.push(col(ALWAYS, [h("^d", "stop")])),
+                // Each row is its own object, of any kind: the keys that
+                // look at it. Changes are made from its own table.
+                TableMode::AppResources { .. } => look.extend([
+                    col(ALWAYS, [h("X", "explain"), h("l", "logs")]),
+                    col(HIGH, [hint("y", "yaml", HIGH), hint("d", "desc", HIGH)]),
+                    col(LOW, [hint("c", "copy", LOW)]),
+                ]),
                 TableMode::Containers { .. } => {
                     let (slot, width) = look_slot(true, restarted, true).expect("explain is on");
                     g.slot = width;

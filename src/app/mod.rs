@@ -22,6 +22,7 @@ use crate::config::{Config, GuardAction, Settings, Skin};
 use crate::explain_gather::ExplainKinds;
 use crate::feed::{PodCounts, WatchHealth};
 use crate::model::age;
+use crate::model::argo;
 use crate::model::columns::{ColKind, ColumnSet};
 use crate::model::container_choice;
 use crate::model::drain::{DrainPlan, count};
@@ -34,7 +35,7 @@ use crate::model::ports::{ForwardInfo, ForwardState, ForwardTarget, default_loca
 use crate::model::registry::{Registry, ResourceKind};
 use crate::model::rollout::RollbackTarget;
 use crate::model::row::{Health, Row, RowRef};
-use crate::model::table::{SortKey, TableModel};
+use crate::model::table::{Sort, SortKey, TableModel};
 use crate::state::Remembered;
 use command::{Command, NsArg};
 use keymap::Action;
@@ -141,6 +142,15 @@ pub enum LogEvent {
         error: Option<String>,
         how: String,
     },
+}
+
+/// What a key on an app's managed resource does once the object is
+/// fetched: what it does in the object's own table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManagedAction {
+    Enter,
+    Logs,
+    PreviousLogs,
 }
 
 /// Everything the UI loop reacts to.
@@ -334,6 +344,14 @@ pub enum AppEvent {
         target: ObjectRef,
         choices: Result<Vec<ForwardChoice>, String>,
     },
+    /// The answer to [`Effect::FetchManaged`]: the object as a row of its
+    /// own kind's table, or why not.
+    ManagedFetched {
+        view: ViewId,
+        target: Box<ObjectRef>,
+        then: ManagedAction,
+        row: Result<Box<Row>, String>,
+    },
     /// The pod (and its port) a service's `port` reaches.
     ServiceResolved {
         context: String,
@@ -515,6 +533,14 @@ pub enum Effect {
         kind: ForwardTarget,
     },
     StopForward(u64),
+    /// Gets a resource an app manages, from the app's resources table
+    /// `view`, and projects it as its own kind's table would, for `then`;
+    /// the answer is [`AppEvent::ManagedFetched`].
+    FetchManaged {
+        view: ViewId,
+        target: Box<ObjectRef>,
+        then: ManagedAction,
+    },
     /// Gets a pod or service and lists the ports it offers; the answer is
     /// [`AppEvent::ForwardPlanned`].
     PlanForward(Box<ObjectRef>),
@@ -945,6 +971,7 @@ impl App {
                     TableMode::Containers { .. } => 1,
                     TableMode::Contexts => 2,
                     TableMode::Forwards => 3,
+                    TableMode::AppResources { .. } => 4,
                 };
                 let mut h = std::collections::hash_map::DefaultHasher::new();
                 t.kind.plural.hash(&mut h);
@@ -1415,6 +1442,24 @@ impl App {
                     Err(e) => self.flash_error(e),
                 }
             }
+            AppEvent::ManagedFetched { view, target, then, row } => {
+                // Only while the app's resources it was asked from are on
+                // top, and nothing else is being asked.
+                if self.top().map(View::id) != Some(view) || self.busy() {
+                    return Vec::new();
+                }
+                match row {
+                    Ok(row) => {
+                        let row: RowRef = Arc::new(*row);
+                        return match then {
+                            ManagedAction::Enter => self.enter_on(target.kind, TableMode::Resource, row),
+                            ManagedAction::Logs => self.logs_on(&target.kind, TableMode::Resource, row, false),
+                            ManagedAction::PreviousLogs => self.logs_on(&target.kind, TableMode::Resource, row, true),
+                        };
+                    }
+                    Err(e) => self.flash_error(format!("{}/{}: {e}", target.kind.kind, target.name)),
+                }
+            }
             AppEvent::Progress { id, text } => self.start_action(id, text),
             AppEvent::Finished { id, context, result } => {
                 self.finish_action(id);
@@ -1787,7 +1832,8 @@ impl App {
         let target = match &mode {
             TableMode::Resource => ObjectRef { kind: kind.clone(), namespace: ns.clone(), name: row.name.clone() },
             TableMode::Containers { pod } => ObjectRef { kind: kind.clone(), namespace: ns.clone(), name: pod.clone() },
-            TableMode::Contexts | TableMode::Forwards => return Vec::new(),
+            // Changes are made from the object's own table.
+            TableMode::Contexts | TableMode::Forwards | TableMode::AppResources { .. } => return Vec::new(),
         };
         let workload = |k: &ResourceKind| {
             k.group == "apps" && ["deployments", "statefulsets", "replicasets"].contains(&k.plural.as_str())
@@ -3031,7 +3077,7 @@ impl App {
                 self.flash_info("select the pod to jump to its owner");
                 return Vec::new();
             }
-            TableMode::Contexts | TableMode::Forwards => return Vec::new(),
+            TableMode::Contexts | TableMode::Forwards | TableMode::AppResources { .. } => return Vec::new(),
         }
         let Some(owner) = &row.owner else {
             self.flash_info("no owner");
@@ -3054,9 +3100,21 @@ impl App {
     fn enter(&mut self) -> Vec<Effect> {
         let Some((t, row)) = self.selected() else { return Vec::new() };
         let (kind, mode) = (t.kind.clone(), t.mode.clone());
+        if let TableMode::AppResources { .. } = mode {
+            return self.managed(ManagedAction::Enter);
+        }
+        self.enter_on(kind, mode, row)
+    }
+
+    /// `enter` on `row`, a row of a `kind` table in `mode`.
+    fn enter_on(&mut self, kind: ResourceKind, mode: TableMode, row: RowRef) -> Vec<Effect> {
         match mode {
             TableMode::Contexts => self.switch_context(&row.name),
-            TableMode::Forwards => Vec::new(),
+            TableMode::Forwards | TableMode::AppResources { .. } => Vec::new(),
+            TableMode::Resource if kind.is("argoproj.io", "applications") => {
+                let ns = (!row.namespace.is_empty()).then(|| row.namespace.clone());
+                self.open_app_resources(ObjectRef { kind, namespace: ns, name: row.name.clone() })
+            }
             TableMode::Containers { pod } => self.open_logs(
                 LogTarget { namespace: row.namespace.clone(), pod, container: Some(row.name.clone()) },
                 false,
@@ -3102,6 +3160,55 @@ impl App {
         }
     }
 
+    /// The resources `app` manages, from its watched status.
+    fn open_app_resources(&mut self, app: ObjectRef) -> Vec<Effect> {
+        let params = WatchParams {
+            namespace: app.namespace.clone(),
+            label_selector: None,
+            field_selector: Some(format!("metadata.name={}", app.name)),
+        };
+        let columns = Arc::new(ColumnSet::app_resources(Arc::new(self.registry.clone())));
+        let kind = app.kind.clone();
+        let effect = self.push_watched(kind, TableMode::AppResources { app }, params, columns, None, None);
+        if let Some(t) = self.top_table() {
+            t.model.set_sort(Sort { key: SortKey::Given, desc: false });
+        }
+        vec![effect]
+    }
+
+    /// The selected resource of an app's resources, with the kind the
+    /// cluster serves it as; says why not, if it isn't there or isn't known.
+    pub(super) fn managed_target(&mut self) -> Option<(ObjectRef, RowRef)> {
+        let (_, row) = self.selected()?;
+        let kind_name = row.cells.first().cloned().unwrap_or_default();
+        if argo::is_missing(&row) {
+            self.flash_warn(format!("{kind_name}/{} doesn't exist yet", row.name));
+            return None;
+        }
+        let Some(kind) = row.kind.as_deref().cloned() else {
+            self.flash_warn(format!("unknown kind {kind_name}"));
+            return None;
+        };
+        let namespace = (!row.namespace.is_empty()).then(|| row.namespace.clone());
+        Some((ObjectRef { kind, namespace, name: row.name.clone() }, row))
+    }
+
+    /// `enter` or `l`/`p` on an app's resource: what they do in the
+    /// object's own table. A child app opens its resources at once; anything
+    /// else is fetched first, for what its own row knows (a selector, the
+    /// containers).
+    fn managed(&mut self, then: ManagedAction) -> Vec<Effect> {
+        let Some((target, row)) = self.managed_target() else { return Vec::new() };
+        let view = self.top().map_or(0, View::id);
+        match then {
+            ManagedAction::Enter if target.kind.is("argoproj.io", "applications") => self.open_app_resources(target),
+            ManagedAction::Enter => vec![Effect::FetchManaged { view, target: Box::new(target), then }],
+            // Only a pod's logs need its row; anything else says so at once.
+            _ if target.kind.is("", "pods") => vec![Effect::FetchManaged { view, target: Box::new(target), then }],
+            _ => self.logs_on(&target.kind, TableMode::Resource, row, then == ManagedAction::PreviousLogs),
+        }
+    }
+
     fn open_containers(&mut self, pod: &Row) -> Vec<Effect> {
         self.open_containers_of(&pod.namespace, &pod.name)
     }
@@ -3130,6 +3237,10 @@ impl App {
             TableMode::Containers { pod } => {
                 ObjectRef { kind: t.kind.clone(), namespace: Some(row.namespace.clone()), name: pod.clone() }
             }
+            TableMode::AppResources { .. } => match self.managed_target() {
+                Some((target, _)) => target,
+                None => return Vec::new(),
+            },
             TableMode::Contexts | TableMode::Forwards => return Vec::new(),
         };
         self.push_text(target, what)
@@ -3162,7 +3273,16 @@ impl App {
 
     fn logs_for_selection(&mut self, previous: bool) -> Vec<Effect> {
         let Some((t, row)) = self.selected() else { return Vec::new() };
-        match t.mode.clone() {
+        let (kind, mode) = (t.kind.clone(), t.mode.clone());
+        if let TableMode::AppResources { .. } = mode {
+            return self.managed(if previous { ManagedAction::PreviousLogs } else { ManagedAction::Logs });
+        }
+        self.logs_on(&kind, mode, row, previous)
+    }
+
+    /// `l` (`p`: `previous`) on `row`, a row of a `kind` table in `mode`.
+    fn logs_on(&mut self, kind: &ResourceKind, mode: TableMode, row: RowRef, previous: bool) -> Vec<Effect> {
+        match mode {
             TableMode::Containers { pod } => {
                 if previous && row.container_info.first().is_some_and(|c| c.restarts == 0) {
                     self.flash_warn(format!("container {} in {pod} has not restarted — nothing to show", row.name));
@@ -3173,7 +3293,7 @@ impl App {
                     previous,
                 )
             }
-            TableMode::Resource if t.kind.is("", "pods") => {
+            TableMode::Resource if kind.is("", "pods") => {
                 let row = Row::clone(&row);
                 if row.container_info.is_empty() {
                     // Nothing known of the containers but their names.
