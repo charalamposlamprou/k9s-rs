@@ -199,6 +199,14 @@ pub enum AppEvent {
         view: ViewId,
         counts: PodCounts,
     },
+    /// The Rollouts in `namespace` of an app's resources view, as read by
+    /// [`Effect::WatchRollouts`], for their canary step: they replace that
+    /// namespace's.
+    Rollouts {
+        view: ViewId,
+        namespace: String,
+        rollouts: argo::Rollouts,
+    },
     /// The answer to [`Effect::PollUsage`]: the use of every pod or node,
     /// or why it couldn't be had. Only the newest poll's answer counts
     /// (`generation`), and only while its view is still open.
@@ -414,7 +422,18 @@ pub enum Effect {
         /// and stops with the view's watch.
         count_pods: Option<Box<ResourceKind>>,
     },
-    /// Stops whatever runs for the view: a watch, a log stream or a usage poll.
+    /// An app's resources view: reads the Rollouts in `namespaces` (those
+    /// of its Rollout rows), one watch per namespace, as
+    /// [`AppEvent::Rollouts`]; a namespace no longer listed stops, one
+    /// still listed runs on, and none stops all. `kind` is needed only to
+    /// start one. They stop with the view too, on [`Effect::Unwatch`].
+    WatchRollouts {
+        view: ViewId,
+        kind: Option<Box<ResourceKind>>,
+        namespaces: std::collections::BTreeSet<String>,
+    },
+    /// Stops whatever runs for the view: a watch, a log stream, a usage poll
+    /// or its Rollouts watch.
     Unwatch(ViewId),
     /// Fetches the CPU and memory use of the pods (in `namespace`) or nodes
     /// a table shows; the answer is [`AppEvent::Usage`] with `generation`.
@@ -1197,7 +1216,9 @@ impl App {
                     |v| matches!(v, View::Table(t) if t.id == view && matches!(t.mode, TableMode::AppResources { .. })),
                 );
                 let children = if managed { self.child_apps() } else { argo::ChildApps::new() };
+                let rollouts_kind = if managed { self.rollouts_kind() } else { None };
                 let mut apps_changed = false;
+                let mut effects = Vec::new();
                 if let Some(t) = self.table_by_id(view) {
                     first = !t.model.loaded();
                     apps_changed = t.mode == TableMode::Resource && t.kind.is("argoproj.io", "applications");
@@ -1205,7 +1226,8 @@ impl App {
                         (Some(counts), _) => with_pod_counts(&t.model, rows, counts),
                         (None, TableMode::AppResources { .. }) => {
                             t.managed = rows;
-                            argo::with_children(&t.managed, &children)
+                            effects.extend(t.watch_rollouts(rollouts_kind));
+                            t.managed_rows(&children)
                         }
                         (None, _) => rows,
                     };
@@ -1223,6 +1245,7 @@ impl App {
                 if apps_changed {
                     self.overlay_child_apps();
                 }
+                return effects;
             }
             AppEvent::Columns { view, columns } => {
                 if let Some(t) = self.table_by_id(view) {
@@ -1251,6 +1274,27 @@ impl App {
                     }
                     t.pod_counts = Some(counts);
                     self.dirty = true;
+                }
+            }
+            AppEvent::Rollouts { view, namespace, rollouts } => {
+                let managed = self.views.iter().any(
+                    |v| matches!(v, View::Table(t) if t.id == view && matches!(t.mode, TableMode::AppResources { .. })),
+                );
+                if managed {
+                    let children = self.child_apps();
+                    if let Some(t) = self.table_by_id(view) {
+                        // Only what is still watched: a namespace dropped since may
+                        // answer late. All of its Rollouts, for one joining the app.
+                        t.rollouts.retain(|(ns, _), _| *ns != namespace);
+                        if t.rollout_namespaces.contains(&namespace) {
+                            t.rollouts.extend(rollouts);
+                        }
+                        if t.model.loaded() {
+                            let rows = t.managed_rows(&children);
+                            t.model.set_rows(rows);
+                        }
+                        self.dirty = true;
+                    }
                 }
             }
             AppEvent::Usage { view, generation, rows } => {
@@ -2726,6 +2770,8 @@ impl App {
             col_offset: 0,
             hidden_cols: (false, false),
             managed: Vec::new(),
+            rollout_namespaces: Default::default(),
+            rollouts: Default::default(),
         }));
         Vec::new()
     }
@@ -3152,6 +3198,8 @@ impl App {
             col_offset: 0,
             hidden_cols: (false, false),
             managed: Vec::new(),
+            rollout_namespaces: Default::default(),
+            rollouts: Default::default(),
         }));
         effect
     }
@@ -3320,9 +3368,18 @@ impl App {
                 && let TableMode::AppResources { .. } = t.mode
                 && t.model.loaded()
             {
-                t.model.set_rows(argo::with_children(&t.managed, &children));
+                let rows = t.managed_rows(&children);
+                t.model.set_rows(rows);
             }
         }
+    }
+
+    /// The kind to read an app's Rollouts as, if the cluster serves them.
+    fn rollouts_kind(&self) -> Option<ResourceKind> {
+        if !self.registry.has_rollouts() {
+            return None;
+        }
+        self.registry.lookup_kind("argoproj.io", "Rollout").cloned()
     }
 
     /// The resources `app` manages, from its watched status.
@@ -3625,6 +3682,8 @@ impl App {
             col_offset: 0,
             hidden_cols: (false, false),
             managed: Vec::new(),
+            rollout_namespaces: Default::default(),
+            rollouts: Default::default(),
         }));
         Vec::new()
     }

@@ -285,7 +285,9 @@ Everything is read from the Kubernetes objects: k9s-rs never calls Argo CD's API
   doesn't exist yet they say so. Changes (`s`, `e`, `ctrl-d`, …) are made from the object's
   own table. An app deployed to another cluster (`spec.destination` other than
   `in-cluster`) still lists its resources, but they aren't opened or explained here: they
-  say which cluster they're in. `esc` goes back.
+  say which cluster they're in. `esc` goes back. A Rollout among them shows its progress,
+  live, before Argo CD's message (`canary step 1/3 · 50% · CanaryPauseStep`), read from the
+  Rollouts in its namespace while the view is open.
 - **`X` explain** says what is wrong, worst first: a failed sync with the resource Argo CD
   rejected, a comparison error (bad repo or path), out-of-sync resources (and that auto-sync
   is off), a degraded resource down to the pod's reason and last output, and, on an

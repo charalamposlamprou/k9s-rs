@@ -555,16 +555,21 @@ fn hash_of(rs: &DynamicObject) -> Option<&str> {
     label.map(String::as_str).or_else(|| rs.metadata.name.as_deref()?.rsplit('-').next())
 }
 
-/// `Paused (step 3/8, weight 20)`, after `Rollout/<name> is`.
+/// `Paused (canary, step 3/8, weight 20%)`, after `Rollout/<name> is`.
 pub fn rollout_headline(ro: &DynamicObject) -> String {
     let s = rollout_summary(ro);
     let phase = if s.phase.is_empty() { "Unknown" } else { s.phase.as_str() };
     let mut parts = Vec::new();
+    match s.strategy {
+        "Canary" => parts.push("canary".to_owned()),
+        "BlueGreen" => parts.push("blueGreen".to_owned()),
+        _ => {}
+    }
     if let Some((index, total)) = s.step {
         parts.push(format!("step {index}/{total}"));
     }
     if let Some(weight) = s.weight {
-        parts.push(format!("weight {weight}"));
+        parts.push(format!("weight {weight}%"));
     }
     match parts.is_empty() {
         true => phase.to_owned(),

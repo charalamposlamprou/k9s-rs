@@ -18,6 +18,7 @@ use tokio::time::Instant;
 use crate::app::{AppEvent, ViewId};
 use crate::cluster::{LIST_PAGE, WatchEvent};
 use crate::model::age;
+use crate::model::argo::{RolloutSummary, Rollouts, rollout_summary};
 use crate::model::columns::ColumnSet;
 use crate::model::row::RowRef;
 
@@ -305,6 +306,113 @@ pub async fn count_pods(view: ViewId, mut events: BoxStream<'static, WatchEvent>
             _ = tokio::time::sleep_until(flush_at), if deadline.is_some() => {
                 deadline = None;
                 if !send(&on) {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// How long a failing Rollouts watch keeps what it read: about twice the
+/// watcher's longest wait between retries. Past it, the progress shown
+/// might be stale, so it goes, and the watch starts over.
+pub const ROLLOUTS_GRACE: Duration = Duration::from_secs(10);
+
+/// Reads the Rollouts in `namespace` for an app's resources view, from
+/// the streams `watch` opens, sending [`AppEvent::Rollouts`] for `view`:
+/// once listed, then at most once per [`DEBOUNCE`]. Only their summaries
+/// are kept. Never a stale step: a refused watch drops what it read at
+/// once, a failing one after [`ROLLOUTS_GRACE`] without delivering, and
+/// the rows keep Argo CD's message. Either way the watch is opened again
+/// once the grace is up (no sooner, so a refusal costs one list per grace),
+/// so it lists afresh: a watcher that resumed would never resend a Rollout
+/// that hasn't changed. Runs until the UI goes away.
+pub async fn read_rollouts<W>(view: ViewId, namespace: String, watch: W, tx: UnboundedSender<AppEvent>)
+where
+    W: Fn() -> BoxStream<'static, WatchEvent>,
+{
+    // By object (uid): where it is, and what was read of it.
+    type Read = HashMap<String, ((String, String), RolloutSummary)>;
+    let mut events = watch();
+    let mut read = Read::new();
+    let mut relist: Option<Read> = None;
+    let mut ready = false;
+    let mut deadline: Option<Instant> = None;
+    // While failing or refused: when what was read goes and the watch
+    // starts over. Only delivering clears it; a (re)list starting doesn't,
+    // as it may fail again.
+    let mut grace: Option<Instant> = None;
+    let entry = |obj: &DynamicObject| {
+        let m = &obj.metadata;
+        let at = (m.namespace.clone().unwrap_or_default(), m.name.clone().unwrap_or_default());
+        (key(obj), (at, rollout_summary(obj)))
+    };
+    let send = |read: &Read| {
+        let rollouts: Rollouts = read.values().cloned().collect();
+        tx.send(AppEvent::Rollouts { view, namespace: namespace.clone(), rollouts }).is_ok()
+    };
+    // Drops what was read; whether the UI is still there.
+    let drop_read = |read: &mut Read, deadline: &mut Option<Instant>| {
+        let pending = deadline.take().is_some();
+        let had = !read.is_empty();
+        read.clear();
+        !(had || pending) || send(read)
+    };
+
+    loop {
+        let flush_at = deadline.unwrap_or_else(Instant::now);
+        let expire_at = grace.unwrap_or_else(Instant::now);
+        tokio::select! {
+            biased;
+            event = events.next() => {
+                let Some(event) = event else { break };
+                match event {
+                    WatchEvent::Init => relist = Some(Read::new()),
+                    WatchEvent::InitApply(obj) => {
+                        let (k, v) = entry(&obj);
+                        relist.get_or_insert_with(Read::new).insert(k, v);
+                    }
+                    WatchEvent::InitDone => {
+                        read = relist.take().unwrap_or_default();
+                        (ready, deadline, grace) = (true, None, None);
+                        if !send(&read) {
+                            break;
+                        }
+                    }
+                    WatchEvent::Apply(obj) => {
+                        grace = None;
+                        let (k, v) = entry(&obj);
+                        if read.insert(k, v.clone()) != Some(v) {
+                            changed(&mut deadline, ready);
+                        }
+                    }
+                    WatchEvent::Delete(obj) => {
+                        grace = None;
+                        if read.remove(&key(&obj)).is_some() {
+                            changed(&mut deadline, ready);
+                        }
+                    }
+                    WatchEvent::Error(_) => {
+                        grace.get_or_insert_with(|| Instant::now() + ROLLOUTS_GRACE);
+                    }
+                    WatchEvent::Forbidden(_) => {
+                        grace.get_or_insert_with(|| Instant::now() + ROLLOUTS_GRACE);
+                        if !drop_read(&mut read, &mut deadline) {
+                            break;
+                        }
+                    }
+                }
+            }
+            _ = tokio::time::sleep_until(expire_at), if grace.is_some() => {
+                grace = None;
+                if !drop_read(&mut read, &mut deadline) {
+                    break;
+                }
+                (events, relist) = (watch(), None);
+            }
+            _ = tokio::time::sleep_until(flush_at), if deadline.is_some() => {
+                deadline = None;
+                if !send(&read) {
                     break;
                 }
             }
