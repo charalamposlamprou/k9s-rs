@@ -244,6 +244,9 @@ pub fn rollout_progress(s: &RolloutSummary) -> Option<String> {
 /// An app's resources with each Rollout's progress put before Argo CD's
 /// message. Health is Argo's, so the ranking stands.
 pub fn with_rollouts(rows: &[RowRef], rollouts: &Rollouts) -> Vec<RowRef> {
+    if rollouts.is_empty() {
+        return rows.to_vec();
+    }
     rows.iter()
         .map(|r| {
             let progress = r
@@ -270,11 +273,6 @@ pub fn rollout_namespaces(rows: &[RowRef]) -> std::collections::BTreeSet<String>
         .filter(|r| r.key.starts_with(ROLLOUT_KEY) && !r.namespace.is_empty())
         .map(|r| r.namespace.clone())
         .collect()
-}
-
-/// The app's Rollouts, by (namespace, name): the ones worth keeping.
-pub fn rollout_keys(rows: &[RowRef]) -> std::collections::HashSet<(String, String)> {
-    rows.iter().filter(|r| r.key.starts_with(ROLLOUT_KEY)).map(|r| (r.namespace.clone(), r.name.clone())).collect()
 }
 
 const ROLLOUT_KEY: &str = "argoproj.io/Rollout/";

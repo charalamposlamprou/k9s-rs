@@ -1216,7 +1216,7 @@ impl App {
                     |v| matches!(v, View::Table(t) if t.id == view && matches!(t.mode, TableMode::AppResources { .. })),
                 );
                 let children = if managed { self.child_apps() } else { argo::ChildApps::new() };
-                let rollouts_kind = self.rollouts_kind();
+                let rollouts_kind = if managed { self.rollouts_kind() } else { None };
                 let mut apps_changed = false;
                 let mut effects = Vec::new();
                 if let Some(t) = self.table_by_id(view) {
@@ -1283,12 +1283,11 @@ impl App {
                 if managed {
                     let children = self.child_apps();
                     if let Some(t) = self.table_by_id(view) {
-                        // Only what is still watched (a namespace dropped since may
-                        // answer late), and only the app's own Rollouts.
+                        // Only what is still watched: a namespace dropped since may
+                        // answer late. All of its Rollouts, for one joining the app.
                         t.rollouts.retain(|(ns, _), _| *ns != namespace);
                         if t.rollout_namespaces.contains(&namespace) {
-                            let own = argo::rollout_keys(&t.managed);
-                            t.rollouts.extend(rollouts.into_iter().filter(|(k, _)| own.contains(k)));
+                            t.rollouts.extend(rollouts);
                         }
                         if t.model.loaded() {
                             let rows = t.managed_rows(&children);

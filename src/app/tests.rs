@@ -6233,6 +6233,20 @@ fn a_namespace_still_watched_keeps_its_progress_when_another_comes_or_goes() {
 }
 
 #[test]
+fn a_rollout_joining_the_app_in_a_watched_namespace_shows_its_step_at_once() {
+    let shop = shop_app(&[("shop", "microservice-a")]);
+    let mut app = applications_with_rollouts(std::slice::from_ref(&shop));
+    resources_of(&mut app, &shop);
+    let view = top_table(&app).id;
+    // Read before the app manages it.
+    app.update(rollouts_read(view, &[("shop", "microservice-a", 1), ("shop", "microservice-b", 2)]));
+    let grown = shop_app(&[("shop", "microservice-a"), ("shop", "microservice-b")]);
+    let effects = watched_effects(&mut app, &grown, false);
+    assert_eq!(rollouts_watched(&effects, view), None, "shop is watched already");
+    assert_eq!(message_of(&app, "microservice-b"), "canary step 2/3 · 50% · CanaryPauseStep");
+}
+
+#[test]
 fn rollouts_no_longer_served_stop_the_watch() {
     let shop = shop_app(&[("shop", "microservice-a")]);
     let mut app = applications_with_rollouts(std::slice::from_ref(&shop));

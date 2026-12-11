@@ -988,8 +988,9 @@ impl Executor {
                         continue;
                     }
                     let params = WatchParams { namespace: Some(ns.clone()), ..WatchParams::default() };
-                    let events = cluster.watch(kind, &params);
-                    running.insert(ns.clone(), tokio::spawn(feed::read_rollouts(view, ns, events, tx.clone())));
+                    let (cluster, kind) = (cluster.clone(), kind.clone());
+                    let watch = move || cluster.watch(&kind, &params);
+                    running.insert(ns.clone(), tokio::spawn(feed::read_rollouts(view, ns, watch, tx.clone())));
                 }
                 if !running.is_empty() {
                     self.rollouts.insert(view, running);
@@ -2275,7 +2276,8 @@ mod tests {
 
     /// The next Rollouts snapshot: its namespace, and (name, step) sorted.
     async fn next_rollouts(rx: &mut mpsc::UnboundedReceiver<AppEvent>) -> (String, Vec<(String, u32)>) {
-        match rx.recv().await.expect("an event") {
+        let event = tokio::time::timeout(crate::feed::ROLLOUTS_GRACE * 3, rx.recv()).await;
+        match event.expect("a snapshot in time").expect("an event") {
             AppEvent::Rollouts { view: 9, namespace, rollouts } => {
                 let mut read: Vec<_> = rollouts
                     .into_iter()
@@ -2361,23 +2363,28 @@ mod tests {
         tokio::time::sleep(ROLLOUTS_GRACE * 2).await;
         assert!(rx.try_recv().is_err(), "delivering again: nothing dropped");
 
-        // Failing past the grace: dropped, so no stale step.
-        cluster.push("rollouts", WatchEvent::Error("connection reset".into()));
-        tokio::time::sleep(ROLLOUTS_GRACE / 2).await;
-        assert!(rx.try_recv().is_err());
+        // Failing past the grace, though each retry starts a list: dropped,
+        // so no stale step.
+        for _ in 0..4 {
+            cluster.push("rollouts", WatchEvent::Error("connection reset".into()));
+            cluster.push("rollouts", WatchEvent::Init);
+            tokio::time::sleep(ROLLOUTS_GRACE / 4 - Duration::from_millis(100)).await;
+            assert!(rx.try_recv().is_err(), "kept within the grace");
+        }
         assert_eq!(next_rollouts(&mut rx).await, read("shop", &[]));
+        // The watch starts over and lists: the unchanged Rollout comes back.
+        assert_eq!(next_rollouts(&mut rx).await, read("shop", &[("microservice-a", 1)]));
 
-        // Delivering again, then refused: dropped at once.
-        cluster.push("rollouts", WatchEvent::Apply(rollout_in("shop", "microservice-a", 2)));
-        assert_eq!(next_rollouts(&mut rx).await, read("shop", &[("microservice-a", 2)]));
+        // Refused: dropped at once, even a change not yet sent; read again after the grace.
+        cluster.push("rollouts", WatchEvent::Delete(rollout_in("shop", "microservice-a", 1)));
         let before = tokio::time::Instant::now();
         cluster.push("rollouts", WatchEvent::Forbidden("rollouts.argoproj.io is forbidden".into()));
         assert_eq!(next_rollouts(&mut rx).await, read("shop", &[]));
         assert!(before.elapsed() < crate::feed::DEBOUNCE, "at once");
-        // Refused again with nothing read: nothing to say.
-        cluster.push("rollouts", WatchEvent::Forbidden("rollouts.argoproj.io is forbidden".into()));
-        tokio::time::sleep(ROLLOUTS_GRACE * 2).await;
-        assert!(rx.try_recv().is_err(), "a refused watch says nothing more");
+        tokio::time::sleep(ROLLOUTS_GRACE / 2).await;
+        assert!(rx.try_recv().is_err(), "no retry before the grace is up");
+        assert_eq!(next_rollouts(&mut rx).await, read("shop", &[("microservice-a", 1)]));
+        assert!(before.elapsed() >= ROLLOUTS_GRACE);
     }
 
     #[tokio::test]
