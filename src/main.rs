@@ -146,10 +146,13 @@ fn main() -> Result<()> {
     app.newer_release = update.cached.clone();
     // After an upgrade, once: the notice never blocks a key, nor hides a
     // config warning.
-    if let Some(note) = k9s_rs::model::changelog::on_start(state_path.as_deref(), &state, env!("CARGO_PKG_VERSION")) {
+    // The version seen is recorded in the background, after the first
+    // requests: the write's fsync is slow on macOS.
+    let seen = k9s_rs::model::changelog::on_start(state_path.as_deref(), &state, env!("CARGO_PKG_VERSION"));
+    if let Some(note) = seen.notice {
         app.flash_upgrade_notice(note);
     }
-    let memory = tui::Memory { path: state_path, state, update: update.due(now) };
+    let memory = tui::Memory { path: state_path, state, update: update.due(now), record_version: seen.record };
     let login = tui::kube_login(args.kubeconfig.clone());
     let res = tui::run(&rt, cluster, connector, login, app, memory, dark_background, shared);
     // Don't wait on a hung API request on the way out.
