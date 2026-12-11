@@ -509,6 +509,12 @@ pub fn rollout_pause_conditions(ro: &DynamicObject) -> Vec<&Value> {
     ro.data.pointer("/status/pauseConditions").and_then(Value::as_array).into_iter().flatten().collect()
 }
 
+/// A Rollout's ReplicaSet's pod template hash: its label, else the end of its name.
+pub fn rollout_rs_hash(rs: &DynamicObject) -> Option<&str> {
+    let label = rs.metadata.labels.as_ref().and_then(|l| l.get("rollouts-pod-template-hash"));
+    label.map(String::as_str).or_else(|| rs.metadata.name.as_deref()?.rsplit('-').next())
+}
+
 /// `status.abort`: its update was aborted, until retried.
 pub fn rollout_aborted(ro: &DynamicObject) -> bool {
     ro.data.pointer("/status/abort").and_then(Value::as_bool).unwrap_or(false)

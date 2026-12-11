@@ -141,6 +141,7 @@ fn input(target: DynamicObject) -> ExplainInput {
         nodes: vec![],
         deep: vec![],
         rollouts: vec![],
+        revisions: vec![],
         timed_out: false,
         now: NOW,
     }
@@ -784,6 +785,31 @@ fn an_aborted_rollout_is_an_error_with_its_message() {
     assert_eq!(f.evidence, rollout_evidence("canary-aborted", ABORTED_UID));
     // Aborted says why it's Degraded: no second finding for that.
     assert!(!found.iter().any(|f| f.title == "Degraded"), "{:?}", titles(&found));
+}
+
+/// The ReplicaSets the explain was given, with their revisions and images, as the cluster has them.
+fn with_revision(mut rs: DynamicObject, revision: &str, at: i64, image: &str) -> DynamicObject {
+    rs.metadata.annotations = Some([("rollout.argoproj.io/revision".to_owned(), revision.to_owned())].into());
+    rs.metadata.creation_timestamp = serde_json::from_value(json!(ts(at))).unwrap();
+    rs.data["spec"]["template"] = json!({"spec": {"containers": [{"name": "app", "image": image}]}});
+    rs
+}
+
+#[test]
+fn an_aborted_rollout_names_its_last_change_from_the_replicasets_it_lists() {
+    let [stable, canary] = <[DynamicObject; 2]>::try_from(aborted_replicasets()).unwrap();
+    let children = vec![
+        with_revision(stable, "1", -3600, "nginx:1.27-alpine"),
+        with_revision(canary, "2", -615, "nginx:1.27.2-alpine"),
+    ];
+    let found = explain(&rollout_input(canary_aborted(), children));
+    let f =
+        find(&found, "last change: revision 2 (nginx:1.27.2-alpine), 10m ago; before: revision 1 (nginx:1.27-alpine)");
+    assert_eq!((f.severity, f.group, f.counts()), (Severity::Info, Group::Rollout, false));
+    assert_eq!(f.evidence, rollout_evidence("canary-aborted", ABORTED_UID));
+    // Without revisions on its ReplicaSets, none.
+    let found = explain(&rollout_input(canary_aborted(), aborted_replicasets()));
+    assert!(!titles(&found).iter().any(|t| t.starts_with("last change")), "{:?}", titles(&found));
 }
 
 #[test]

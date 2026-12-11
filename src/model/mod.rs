@@ -14,6 +14,7 @@ pub mod pod_status;
 pub mod ports;
 pub mod quantity;
 pub mod registry;
+pub mod revisions;
 pub mod rollout;
 pub mod row;
 pub mod table;
