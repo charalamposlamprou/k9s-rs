@@ -706,15 +706,15 @@ fn rollout_evidence(name: &str, uid: &str) -> Evidence {
 
 #[test]
 fn a_rollouts_headline_says_its_phase_step_and_weight() {
-    assert_eq!(headline(&input(canary_paused())), "Rollout/canary-paused is Paused (step 1/2, weight 50)");
-    assert_eq!(headline(&input(canary_aborted())), "Rollout/canary-aborted is Degraded (step 0/3, weight 0)");
+    assert_eq!(headline(&input(canary_paused())), "Rollout/canary-paused is Paused (canary, step 1/2, weight 50%)");
+    assert_eq!(headline(&input(canary_aborted())), "Rollout/canary-aborted is Degraded (canary, step 0/3, weight 0%)");
     let steps: Vec<Value> =
         (0..8).map(|i| if i == 2 { json!({"setWeight": 20}) } else { json!({"pause": {}}) }).collect();
     let r =
         rollout("web", "u", canary_spec("web", json!(steps)), json!({"phase": "Progressing", "currentStepIndex": 3}));
-    assert_eq!(headline(&input(r)), "Rollout/web is Progressing (step 3/8, weight 20)");
+    assert_eq!(headline(&input(r)), "Rollout/web is Progressing (canary, step 3/8, weight 20%)");
     let bg = rollout("bg", "u", json!({"strategy": {"blueGreen": {}}}), json!({"phase": "Healthy"}));
-    assert_eq!(headline(&input(bg)), "Rollout/bg is Healthy");
+    assert_eq!(headline(&input(bg)), "Rollout/bg is Healthy (blueGreen)");
 }
 
 #[test]
@@ -979,5 +979,5 @@ fn a_blue_green_paused_before_promotion_lists_its_preview_and_active_replicasets
         f.detail,
         "paused 10m ago, until promoted\npreview bg-7d9f8c6b5: 2/2 ready\nactive bg-5c4b3a2f1: 2/2 ready"
     );
-    assert_eq!(headline(&input(r)), "Rollout/bg is Paused");
+    assert_eq!(headline(&input(r)), "Rollout/bg is Paused (blueGreen)");
 }

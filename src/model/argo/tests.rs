@@ -461,3 +461,83 @@ fn a_flash_says_what_was_requested() {
     assert_eq!(app_requested(AppAction::Sync, "a"), "sync of a requested");
     assert_eq!(app_requested(AppAction::Terminate, "a"), "stop of a's sync requested");
 }
+
+// ---- a Rollout's progress, laid over its managed row --------------------------
+
+fn summary(spec: Value, status: Value) -> RolloutSummary {
+    rollout_summary(&rollout(spec, status))
+}
+
+fn canary(index: u32, weight: Option<u32>) -> RolloutSummary {
+    RolloutSummary { strategy: "Canary", step: Some((index, 3)), weight, ..summary(json!({}), json!({})) }
+}
+
+#[test]
+fn a_canarys_progress_names_its_step_and_weight() {
+    assert_eq!(rollout_progress(&canary(1, Some(50))).as_deref(), Some("canary step 1/3 · 50%"));
+    assert_eq!(rollout_progress(&canary(1, None)).as_deref(), Some("canary step 1/3"));
+    assert_eq!(rollout_progress(&canary(3, Some(100))).as_deref(), Some("canary step 3/3 · 100%"));
+}
+
+#[test]
+fn a_blue_green_rollouts_progress_is_its_strategy() {
+    let s = summary(json!({"strategy": {"blueGreen": {}}}), json!({"phase": "Healthy"}));
+    assert_eq!(rollout_progress(&s).as_deref(), Some("blueGreen"));
+    assert_eq!(rollout_progress(&summary(json!({}), json!({}))), None, "no strategy, nothing to say");
+}
+
+fn managed(kind_key: &str, ns: &str, name: &str, message: &str) -> RowRef {
+    RowRef::new(Row {
+        key: format!("{kind_key}/{ns}/{name}"),
+        namespace: ns.into(),
+        name: name.into(),
+        cells: vec![kind_key.rsplit('/').next().unwrap().into(), "Synced".into(), "Suspended".into(), message.into()]
+            .into(),
+        health: Health::Warn,
+        ..Row::default()
+    })
+}
+
+fn rollouts(of: &[(&str, &str)]) -> Rollouts {
+    of.iter().map(|(ns, n)| ((ns.to_string(), n.to_string()), canary(1, Some(50)))).collect()
+}
+
+#[test]
+fn a_rollout_row_gets_its_progress_before_argos_message() {
+    let rows = vec![
+        managed("argoproj.io/Rollout", "rollouts", "a", "CanaryPauseStep"),
+        managed("argoproj.io/Rollout", "rollouts", "b", ""),
+    ];
+    let out = with_rollouts(&rows, &rollouts(&[("rollouts", "a"), ("rollouts", "b")]));
+    assert_eq!(out[0].cells[MESSAGE_CELL], "canary step 1/3 · 50% · CanaryPauseStep");
+    assert_eq!(out[1].cells[MESSAGE_CELL], "canary step 1/3 · 50%");
+    assert_eq!(rows[0].cells[MESSAGE_CELL], "CanaryPauseStep", "the input rows are untouched");
+    assert_eq!((out[0].health, out[0].cells[HEALTH_CELL].as_str()), (Health::Warn, "Suspended"));
+}
+
+#[test]
+fn only_the_apps_own_rollouts_are_overlaid() {
+    let rows = vec![
+        managed("argoproj.io/Rollout", "rollouts", "a", "m"),
+        managed("argoproj.io/Rollout", "rollouts", "other", "m"),
+        managed("apps/Deployment", "rollouts", "a", "m"),
+    ];
+    let out = with_rollouts(&rows, &rollouts(&[("elsewhere", "a"), ("rollouts", "a")]));
+    assert_eq!(out[0].cells[MESSAGE_CELL], "canary step 1/3 · 50% · m");
+    assert_eq!(out[1].cells[MESSAGE_CELL], "m", "not read: unchanged");
+    assert_eq!(out[2].cells[MESSAGE_CELL], "m", "a Deployment of the same name is not a Rollout");
+    let other_ns = with_rollouts(&rows[..1], &rollouts(&[("elsewhere", "a")]));
+    assert_eq!(other_ns[0].cells[MESSAGE_CELL], "m");
+}
+
+#[test]
+fn rollout_namespaces_are_those_of_the_rollout_rows() {
+    let rows = vec![
+        managed("argoproj.io/Rollout", "b", "x", ""),
+        managed("argoproj.io/Rollout", "a", "y", ""),
+        managed("argoproj.io/Rollout", "a", "z", ""),
+        managed("apps/Deployment", "c", "x", ""),
+    ];
+    assert_eq!(rollout_namespaces(&rows).into_iter().collect::<Vec<_>>(), ["a", "b"]);
+    assert!(rollout_namespaces(&rows[3..]).is_empty());
+}

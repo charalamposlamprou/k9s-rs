@@ -224,6 +224,52 @@ pub fn with_children(rows: &[RowRef], children: &ChildApps) -> Vec<RowRef> {
     rows.into_iter().map(RowRef::new).collect()
 }
 
+/// Each Rollout read from the cluster, by (namespace, name).
+pub type Rollouts = std::collections::HashMap<(String, String), RolloutSummary>;
+
+/// Where a Rollout has got to, for the MESSAGE of its row:
+/// `canary step 1/3 · 50%`, `blueGreen`; none for a spec with neither.
+pub fn rollout_progress(s: &RolloutSummary) -> Option<String> {
+    match (s.strategy, s.step) {
+        ("Canary", Some((index, total))) => Some(match s.weight {
+            Some(w) => format!("canary step {index}/{total} · {w}%"),
+            None => format!("canary step {index}/{total}"),
+        }),
+        ("Canary", None) => Some(s.weight.map_or("canary".to_owned(), |w| format!("canary · {w}%"))),
+        ("BlueGreen", _) => Some("blueGreen".to_owned()),
+        _ => None,
+    }
+}
+
+/// An app's resources with each Rollout's progress put before Argo CD's
+/// message. Health is Argo's, so the ranking stands.
+pub fn with_rollouts(rows: &[RowRef], rollouts: &Rollouts) -> Vec<RowRef> {
+    rows.iter()
+        .map(|r| {
+            let progress = r
+                .key
+                .starts_with(ROLLOUT_KEY)
+                .then(|| rollouts.get(&(r.namespace.clone(), r.name.clone())))
+                .flatten()
+                .and_then(rollout_progress);
+            let Some(progress) = progress else { return r.clone() };
+            let mut row = Row::clone(r);
+            let mut cells = row.cells.to_vec();
+            let message = &mut cells[MESSAGE_CELL];
+            *message = if message.is_empty() { progress } else { format!("{progress} · {message}") };
+            row.cells = cells.into();
+            RowRef::new(row)
+        })
+        .collect()
+}
+
+/// The namespaces holding the app's Rollouts, which is where to read them.
+pub fn rollout_namespaces(rows: &[RowRef]) -> std::collections::BTreeSet<String> {
+    rows.iter().filter(|r| r.key.starts_with(ROLLOUT_KEY)).map(|r| r.namespace.clone()).collect()
+}
+
+const ROLLOUT_KEY: &str = "argoproj.io/Rollout/";
+
 /// A managed resource Argo CD hasn't created (yet).
 pub fn is_missing(row: &Row) -> bool {
     row.cells.get(HEALTH_CELL).is_some_and(|h| h == "Missing")
