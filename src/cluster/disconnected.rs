@@ -120,6 +120,16 @@ impl Cluster for Disconnected {
         none()
     }
 
+    async fn patch_status_merge(
+        &self,
+        _: &ResourceKind,
+        _: Option<&str>,
+        _: &str,
+        _: serde_json::Value,
+    ) -> Result<(), ClusterError> {
+        none()
+    }
+
     async fn cordon(&self, _: &str, _: bool) -> Result<(), ClusterError> {
         none()
     }
@@ -158,6 +168,7 @@ mod tests {
         assert!(c.usage(UsageKind::Nodes, None, None).await.is_err());
         let pods = crate::model::registry::Registry::builtin().lookup("po").unwrap().clone();
         assert!(c.list(&pods, None, None, None).await.is_err());
+        assert!(c.patch_status_merge(&pods, Some("shop"), "x", serde_json::json!({})).await.is_err());
         let w =
             c.watch(&crate::model::registry::Registry::builtin().lookup("po").unwrap().clone(), &Default::default());
         let mut w = w;

@@ -252,6 +252,18 @@ pub trait Cluster: Send + Sync + 'static {
         patch: serde_json::Value,
     ) -> Result<(), ClusterError>;
 
+    /// Applies a JSON merge patch to an object's `status` subresource. The
+    /// patch is the whole body (`{"status": {...}}`, optionally pinning
+    /// `metadata.resourceVersion`); `namespace` is `None` for a
+    /// cluster-scoped kind. An HTTP 409 is [`ClusterError::Conflict`].
+    async fn patch_status_merge(
+        &self,
+        kind: &ResourceKind,
+        namespace: Option<&str>,
+        name: &str,
+        patch: serde_json::Value,
+    ) -> Result<(), ClusterError>;
+
     /// Marks a node unschedulable (`on`) or schedulable again.
     async fn cordon(&self, node: &str, on: bool) -> Result<(), ClusterError>;
 

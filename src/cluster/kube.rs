@@ -542,6 +542,21 @@ impl Cluster for KubeCluster {
         }
     }
 
+    async fn patch_status_merge(
+        &self,
+        kind: &ResourceKind,
+        namespace: Option<&str>,
+        name: &str,
+        patch: serde_json::Value,
+    ) -> Result<(), ClusterError> {
+        self.writable()?;
+        match self.dynamic_api(kind, namespace).patch_status(name, &PatchParams::default(), &Patch::Merge(&patch)).await
+        {
+            Ok(_) => Ok(()),
+            Err(e) => Err(conflict(&e).unwrap_or_else(|| e.into())),
+        }
+    }
+
     async fn cordon(&self, node: &str, on: bool) -> Result<(), ClusterError> {
         self.writable()?;
         let api: Api<Node> = Api::all(self.client.clone());
@@ -1383,6 +1398,10 @@ users:
         assert!(matches!(c.delete(&cm, Some("shop"), "x", true).await, Err(ClusterError::ReadOnly)));
         assert!(matches!(c.scale(&cm, "shop", "x", 1).await, Err(ClusterError::ReadOnly)));
         assert!(matches!(c.restart(&cm, "shop", "x").await, Err(ClusterError::ReadOnly)));
+        assert!(matches!(
+            c.patch_status_merge(&cm, Some("shop"), "x", serde_json::json!({})).await,
+            Err(ClusterError::ReadOnly)
+        ));
         assert!(matches!(
             c.create(&cm, DynamicObject::new("x", &cm.api_resource())).await,
             Err(ClusterError::ReadOnly)
