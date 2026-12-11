@@ -841,3 +841,38 @@ fn full_promote_abort_and_retry_patch_the_status() {
         [("status", json!({"status": {"abort": false}}))]
     );
 }
+
+#[test]
+fn a_rollout_flash_says_what_was_requested_or_half_done() {
+    assert_eq!(rollout_requested(Promote, "canary-demo"), "promote of canary-demo requested");
+    assert_eq!(rollout_requested(PromoteFull, "canary-demo"), "full promote of canary-demo requested");
+    assert_eq!(rollout_requested(Abort, "canary-demo"), "abort of canary-demo requested");
+    assert_eq!(rollout_requested(Retry, "canary-demo"), "retry of canary-demo requested");
+    assert_eq!(
+        rollout_partial(Promote, "canary-demo", "boom"),
+        "canary-demo resumed, but its pause step wasn't cleared: boom"
+    );
+    assert_eq!(
+        rollout_partial(PromoteFull, "canary-demo", "boom"),
+        "canary-demo resumed, but its full promote wasn't requested: boom"
+    );
+}
+
+#[test]
+fn a_rollouts_refusals_and_forbidden_answers_are_warnings() {
+    for refusal in [
+        rollout_refusal(Promote, &canary_demo_healthy()).unwrap(),
+        rollout_refusal(Retry, &canary_demo()).unwrap(),
+        rollout_refusal(Abort, &canary_demo_aborted()).unwrap(),
+        rollout_refusal(PromoteFull, &canary_demo_aborted()).unwrap(),
+        rollout_refusal(PromoteFull, &canary_demo_healthy()).unwrap(),
+        changed_since_confirmed("canary-demo"),
+        kept_changing("canary-demo"),
+        "rollouts.argoproj.io \"canary-demo\" is forbidden: User \"dev\" cannot patch resource \"rollouts/status\""
+            .to_owned(),
+    ] {
+        assert!(is_refusal(&refusal), "{refusal}");
+    }
+    assert!(!is_refusal("ApiError: pods \"web\" is forbidden: User \"dev\" cannot delete"), "not a Rollout's");
+    assert!(!is_refusal("connection refused"));
+}

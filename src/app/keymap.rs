@@ -38,7 +38,12 @@ pub enum Action {
     Yaml,
     Describe,
     Logs,
+    /// Previous logs; on an Argo Rollout, promote it.
     PreviousLogs,
+    /// `ctrl-p`: fully promote an Argo Rollout.
+    PromoteFull,
+    /// `a`: abort an Argo Rollout's update.
+    Abort,
     Delete,
     /// Delete with a grace period of 0.
     Kill,
@@ -53,7 +58,8 @@ pub enum Action {
     /// Shell into a pod or container, scale a workload, or sync an Argo CD
     /// Application.
     ShellOrScale,
-    /// Restart a workload, drain a node, or refresh an Argo CD Application.
+    /// Restart a workload, drain a node, refresh an Argo CD Application, or
+    /// retry an Argo Rollout.
     Restart,
     /// `R`: hard refresh an Argo CD Application.
     HardRefresh,
@@ -165,6 +171,9 @@ pub fn table(key: KeyEvent) -> Option<Action> {
     if key.modifiers == KeyModifiers::CONTROL && key.code == KeyCode::Char('z') {
         return Some(Action::Faults);
     }
+    if key.modifiers == KeyModifiers::CONTROL && key.code == KeyCode::Char('p') {
+        return Some(Action::PromoteFull);
+    }
     match (key.code, key.modifiers) {
         (KeyCode::Right, KeyModifiers::NONE) => return Some(Action::ColumnsRight),
         (KeyCode::Left, KeyModifiers::NONE) => return Some(Action::ColumnsLeft),
@@ -188,6 +197,7 @@ pub fn table(key: KeyEvent) -> Option<Action> {
         KeyCode::Char('R') => Action::HardRefresh,
         KeyCode::Char('u') => Action::Cordon,
         KeyCode::Char('t') => Action::Trigger,
+        KeyCode::Char('a') => Action::Abort,
         KeyCode::Char('X') => Action::Explain,
         KeyCode::Char('J') => Action::JumpToOwner,
         KeyCode::Char('c') => Action::Copy,
@@ -256,6 +266,10 @@ pub fn explain(key: KeyEvent) -> Option<Action> {
     if let Some(a) = common(key) {
         return Some(a);
     }
+    // An Argo Rollout's: as in its table.
+    if key.modifiers == KeyModifiers::CONTROL && key.code == KeyCode::Char('p') {
+        return Some(Action::PromoteFull);
+    }
     if !plain(&key) {
         return None;
     }
@@ -268,6 +282,9 @@ pub fn explain(key: KeyEvent) -> Option<Action> {
         KeyCode::Char('R') => Action::HardRefresh,
         KeyCode::Char('s') => Action::ShellOrScale,
         KeyCode::Char('t') => Action::Trigger,
+        // An Argo Rollout's promote and abort; `r` (above) retries it.
+        KeyCode::Char('p') => Action::PreviousLogs,
+        KeyCode::Char('a') => Action::Abort,
         KeyCode::Char('w') => Action::Wrap,
         KeyCode::Char('F') => Action::Fullscreen,
         _ => return None,
@@ -417,6 +434,19 @@ mod tests {
         assert_eq!(explain(c('q')), Some(Action::Quit));
         assert_eq!(explain(c('y')), None);
         assert_eq!(explain(ctrl('d')), None, "nothing to delete here");
+    }
+
+    #[test]
+    fn rollout_keys() {
+        for map in [table, explain] {
+            assert_eq!(map(c('p')), Some(Action::PreviousLogs), "promote on a Rollout");
+            assert_eq!(map(ctrl('p')), Some(Action::PromoteFull));
+            assert_eq!(map(c('a')), Some(Action::Abort));
+        }
+        assert_eq!(table(c('r')), Some(Action::Restart));
+        assert_eq!(explain(c('r')), Some(Action::Refresh));
+        assert_eq!(text(ctrl('p')), None);
+        assert_eq!(logs(c('a')), None);
     }
 
     #[test]

@@ -101,6 +101,9 @@ pub struct FakeCluster {
     patches_status: Mutex<Vec<MergePatch>>,
     /// Every merge patch is refused as a conflict (HTTP 409) with this.
     pub merge_conflict: Option<String>,
+    /// Every status merge patch is refused as Forbidden (HTTP 403) with
+    /// this message.
+    pub status_forbidden: Option<String>,
     /// The next merge patches refused as conflicts, in order; each may
     /// replace the object first, as the write that caused it would.
     conflicts: Mutex<std::collections::VecDeque<Option<DynamicObject>>>,
@@ -160,6 +163,7 @@ impl FakeCluster {
             patches_merge: Mutex::default(),
             patches_status: Mutex::default(),
             merge_conflict: None,
+            status_forbidden: None,
             conflicts: Mutex::default(),
             created: Mutex::default(),
             readonly_set: Mutex::default(),
@@ -243,6 +247,10 @@ impl FakeCluster {
                 json_patch::merge(&mut doc, patch);
             }
             *obj = serde_json::from_value(doc).expect("a merged object is still an object");
+            // A write moves the version on, as on a server.
+            if let Some(rv) = obj.metadata.resource_version.as_deref().and_then(|rv| rv.parse::<u64>().ok()) {
+                obj.metadata.resource_version = Some((rv + 1).to_string());
+            }
         }
         Ok(())
     }
@@ -539,6 +547,10 @@ impl Cluster for FakeCluster {
         patch: serde_json::Value,
     ) -> Result<(), ClusterError> {
         self.writable()?;
+        if let Some(message) = &self.status_forbidden {
+            let status = ::kube::core::Status::failure(message, "Forbidden").with_code(403);
+            return Err(ClusterError::Kube(::kube::Error::Api(status.boxed())));
+        }
         self.merge_into(kind, namespace, name, &patch, true)?;
         self.patches_status.lock().unwrap().push((
             kind.plural.clone(),

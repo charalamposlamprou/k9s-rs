@@ -781,6 +781,9 @@ fn change_cols(kk: help::KindKeys) -> Vec<Col> {
         extras.push(vec![write("s", "sync", MEDIUM), write("r", "refresh", MEDIUM)]);
         extras.push(vec![write("t", "terminate", MEDIUM)]);
     }
+    if kk.rollout {
+        extras.extend(rollout_hints());
+    }
     let mut workload = Vec::new();
     if kk.rollback {
         workload.push(write("^l", "rollback", MEDIUM));
@@ -804,6 +807,15 @@ fn change_cols(kk: help::KindKeys) -> Vec<Col> {
         cols.push(col(LOW, [write("^k", "kill", LOW)]));
     }
     cols
+}
+
+/// An Argo Rollout's change keys, two to a column: the first column shows
+/// first.
+fn rollout_hints() -> [Vec<Hint>; 2] {
+    [
+        vec![write("p", "promote", MEDIUM), write("^p", "full promote", MEDIUM)],
+        vec![write("a", "abort", MEDIUM), write("r", "retry", MEDIUM)],
+    ]
 }
 
 fn key_grid(app: &App) -> KeyGrid {
@@ -893,12 +905,19 @@ fn key_grid(app: &App) -> KeyGrid {
                 // Nothing in the cluster changes: read-only keeps it.
                 TableMode::Forwards => change.push(col(ALWAYS, [h("^d", "stop")])),
                 // Each row is its own object, of any kind: the keys that
-                // look at it. Changes are made from its own table.
-                TableMode::AppResources { .. } => look.extend([
-                    col(ALWAYS, [h("X", "explain"), h("l", "logs")]),
-                    col(HIGH, [hint("y", "yaml", HIGH), hint("d", "desc", HIGH)]),
-                    col(LOW, [hint("c", "copy", LOW)]),
-                ]),
+                // look at it. Changes are made from its own table, but for
+                // a Rollout's: the change group follows the row.
+                TableMode::AppResources { .. } => {
+                    look.extend([
+                        col(ALWAYS, [h("X", "explain"), h("l", "logs")]),
+                        col(HIGH, [hint("y", "yaml", HIGH), hint("d", "desc", HIGH)]),
+                        col(LOW, [hint("c", "copy", LOW)]),
+                    ]);
+                    if t.model.selected().is_some_and(|r| help::local_rollout(r)) {
+                        let [first, second] = rollout_hints();
+                        change.extend([col(ALWAYS, first), col(MEDIUM, second)]);
+                    }
+                }
                 TableMode::Containers { .. } => {
                     let (slot, width) = look_slot(true, restarted, true).expect("explain is on");
                     g.slot = width;
@@ -983,8 +1002,10 @@ fn key_grid(app: &App) -> KeyGrid {
             // An Application's `r` refreshes the app, as in its table
             // (read-only, it is the report's).
             let argo_app = e.target.kind.is("argoproj.io", "applications") && !app.readonly;
+            // A Rollout's, as in its table: `r` retries it.
+            let rollout = e.target.kind.is("argoproj.io", "rollouts") && !app.readonly;
             let mut wrap = vec![h("w", if e.wrap { "clip" } else { "wrap" })];
-            if !argo_app {
+            if !argo_app && !rollout {
                 wrap.push(hint("r", "refresh", LOW));
             }
             look.extend([
@@ -997,6 +1018,10 @@ fn key_grid(app: &App) -> KeyGrid {
                     col(ALWAYS, [write("s", "sync", MEDIUM), write("r", "refresh", MEDIUM)]),
                     col(MEDIUM, [write("t", "terminate", MEDIUM)]),
                 ]);
+            }
+            if rollout {
+                let [first, second] = rollout_hints();
+                change.extend([col(ALWAYS, first), col(MEDIUM, second)]);
             }
         }
         None => mv.push(col(ALWAYS, [command])),

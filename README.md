@@ -23,7 +23,8 @@ Inspired by [k9s](https://github.com/derailed/k9s). This is an independent rewri
 - A config file: defaults, aliases, per-context read-only, guardrails, skins
 - CPU and MEM columns for pods and nodes when metrics-server is installed
 - Argo CD Applications and Argo Rollouts: sync and health at a glance, the resources an
-  app manages, an explain that says why it is broken, and refresh, sync and terminate
+  app manages, an explain that says why it is broken, refresh, sync and terminate, and
+  promote, full promote, abort and retry on a Rollout
 - Snappy with thousands of pods: in a head-to-head with k9s and sofka it starts fastest,
   uses the least memory and filters fastest, and ties sofka on idle CPU
   ([benchmarks](docs/benchmarks/2026-12-08-k9s-rs-vs-k9s-vs-sofka.md))
@@ -195,6 +196,7 @@ doesn't fit, it is a single line. `?` lists every key.
 | `t` | on a cronjob: run it now, as a Job named `<cronjob>-manual-<time>` with the cronjob's template and owner (asks first) |
 | `ctrl-l` | on a deployment: roll back to the ReplicaSet with the highest earlier revision, replacing the pod template; the dialog names the revision and its images (asks first); a paused deployment is refused, and so is a rollback if another rollout lands while the dialog is open |
 | `r` / `R` / `s` / `t` | on an Argo CD Application, in its table or its explain: `r` refresh (Argo CD compares it with git again: the `argocd.argoproj.io/refresh: normal` annotation), `R` hard refresh (`hard`: the manifests are generated again), `s` sync to each source's `targetRevision` (a multi-source app's in source order; one with none is left to Argo CD's default, shown as `HEAD`), pruning only if the automated sync policy prunes, with its sync options and retry, as the Sync button does, and `t` terminate the running sync. Each asks first (`Sync out-of-sync to HEAD? prune: off`) and acts on the selected app only, not on marked rows. A sync while an operation runs is refused (`an operation is already running on <app>`), as is a terminate with none running; both are checked again right before the change, which is made only to the version checked. In an app's explain, `r` refreshes the app, then gathers the report again once Argo CD is done (read-only, `r` refreshes the report alone). The row updates as Argo CD acts; a message says what was requested |
+| `p` / `ctrl-p` / `a` / `r` | on an Argo Rollout, in its table, its explain or its row among an app's resources: `p` promote (go on past the current pause: a canary's pause step, blue-green's wait, or a pause by hand), `ctrl-p` full promote (skip the remaining steps: all traffic to the new version), `a` abort (traffic back to the stable version), `r` retry an aborted update. Each asks first, naming the Rollout and what happens (`Promote canary-demo past step 1/8 (20%)?`), and is refused when it doesn't apply (`canary-demo isn't paused`, `… has no update to abort`, `… is aborted; retry it first`). Right before each change the Rollout is read again and the change made only to the version read; if it moved on meanwhile nothing is sent, and if the controller keeps rewriting it, three attempts are made in all. A Rollout paused by hand and at a step is resumed, then its pause cleared. On a pod `p` stays previous logs |
 | `u` | on a node: cordon it (mark it unschedulable), or uncordon it if it is cordoned (asks first) |
 | `ctrl-e` | compact: hide the header and the key grid in every view (the breadcrumb and messages stay); again to show them |
 | `?` | help, opened on the current view's keys (titled by what you are looking at: Pods, Nodes, YAML, Logs…), then Global, Tables, Documents, Logs and `:` commands. `/` searches the keys and descriptions (`enter` keeps the search, `esc` clears it, then closes); `]` / `[` jump to the next / previous section |
@@ -283,7 +285,8 @@ Everything is read from the Kubernetes objects: k9s-rs never calls Argo CD's API
 - **`enter`** shows the resources the app manages (kind, namespace, name, sync, health,
   message). From there `enter`, `d`, `y`, `X` and `l` work on the resource; on one that
   doesn't exist yet they say so. Changes (`s`, `e`, `ctrl-d`, …) are made from the object's
-  own table. An app deployed to another cluster (`spec.destination` other than
+  own table, except a Rollout's promote, full promote, abort and retry (`p`, `ctrl-p`, `a`,
+  `r`), which work on its row. An app deployed to another cluster (`spec.destination` other than
   `in-cluster`) still lists its resources, but they aren't opened or explained here: they
   say which cluster they're in. `esc` goes back. A Rollout among them shows its progress,
   live, before Argo CD's message (`canary step 1/3 · 50% · CanaryPauseStep`), read from the
@@ -305,8 +308,11 @@ Everything is read from the Kubernetes objects: k9s-rs never calls Argo CD's API
 When `rollouts.argoproj.io` is served, `:rollouts` lists Argo Rollouts, and `enter` shows
 their pods (logs from there), as for a Deployment. `X` explains a paused Rollout (the step
 and what it waits for), an aborted one with the failed analysis metric and its job's last
-output. `scale`, `restart` and `rollback` are refused on a Rollout for now
-(`Rollout actions come later`).
+output. `p` promotes it, `ctrl-p` fully promotes it, `a` aborts its update and `r` retries an
+aborted one (see the key table), there, in its explain and on its row in an app's resources;
+each is refused by `--readonly`, a read-only context or a guardrail (actions `promote`, which
+covers a full promote, `abort`, `retry`), and a Forbidden answer is shown as the server gives
+it. Scale and rollback aren't Rollout actions (`scale isn't available for Rollouts`).
 
 ### Config file
 
@@ -440,7 +446,7 @@ any dialog opens:
 contexts = ["*prod*"]         # globs; omitted = any
 namespaces = ["*"]            # a node or other cluster-scoped object matches only "*" or omitted
 resources = ["deployments"]   # any name of the kind (deploy, dp, Deployment, deployments.apps); case is ignored
-actions = ["delete", "kill"]  # delete kill edit shell scale restart cordon drain trigger rollback refresh sync terminate
+actions = ["delete", "kill"]  # delete kill edit shell scale restart cordon drain trigger rollback refresh sync terminate promote abort retry
 deny = true                   # or: confirm = "type-name"
 reason = "never delete in prod"
 ```
@@ -451,7 +457,8 @@ nothing. A rule for `delete` covers `kill` too (a kill is a delete with a
 grace period of 0); one for `kill` covers only kill. Likewise a rule for
 `cordon` covers `drain`, which cordons first; one for `drain` covers only
 drain. On an Argo CD Application, `refresh` covers a hard refresh too, and
-`sync` and `terminate` are their own. A drain is checked against the node, not the pods it evicts: their
+`sync` and `terminate` are their own. On an Argo Rollout, `promote` covers
+a full promote too, and `abort` and `retry` are their own. A drain is checked against the node, not the pods it evicts: their
 namespaces' `delete` rules don't apply (an eviction still respects
 PodDisruptionBudgets). Deleting a namespace is matched by its own name, so
 `namespaces = ["payments"]` protects deleting `payments` as well as what is in

@@ -106,6 +106,19 @@ impl App {
             }
             return self.plan_app_action(target, app_action);
         }
+        // An Argo Rollout's `p`, `ctrl-p`, `a` and `r`, as in its table;
+        // read-only, `r` is still the report's.
+        if e.target.kind.is("argoproj.io", "rollouts")
+            && let Some(rollout_action) = super::rollout_action(action)
+            && !(self.readonly && action == Action::Refresh)
+        {
+            let target = e.target.clone();
+            if self.readonly {
+                self.flash_warn("read-only mode: changes are disabled");
+                return Vec::new();
+            }
+            return self.plan_rollout_action(target, rollout_action);
+        }
         let page = e.page();
         match action {
             Action::Back => return self.back(),

@@ -277,6 +277,12 @@ pub fn rollout_namespaces(rows: &[RowRef]) -> std::collections::BTreeSet<String>
 
 const ROLLOUT_KEY: &str = "argoproj.io/Rollout/";
 
+/// A managed resource that is an Argo Rollout, by its key
+/// (`group/kind/ns/name`): known whether or not the cluster serves Rollouts.
+pub fn is_rollout_row(row: &Row) -> bool {
+    row.key.starts_with("argoproj.io/Rollout/")
+}
+
 /// A managed resource Argo CD hasn't created (yet).
 pub fn is_missing(row: &Row) -> bool {
     row.cells.get(HEALTH_CELL).is_some_and(|h| h == "Missing")
@@ -380,25 +386,36 @@ fn no_operation(name: &str) -> String {
     format!("no operation is running on {name}")
 }
 
-/// A refusal of an app action, rather than a failure: flashed as a warning
-/// wherever it comes from.
+/// A refusal of an app or Rollout action, rather than a failure: flashed as
+/// a warning wherever it comes from.
 pub fn is_refusal(message: &str) -> bool {
     message.starts_with("an operation is already running on ")
         || message.starts_with("no operation is running on ")
         || message.ends_with(KEPT_CHANGING)
         || message.ends_with(CHANGED_SINCE_CONFIRMED)
+        || ROLLOUT_REFUSALS.iter().any(|r| message.ends_with(r))
+        || is_rollout_forbidden(message)
+}
+
+/// The server's own answer to a Rollout patch it forbids (`rollouts.argoproj.io
+/// "x" is forbidden: User …`): the user's rights, not a failure.
+fn is_rollout_forbidden(message: &str) -> bool {
+    message.starts_with("rollouts.argoproj.io ") && message.contains(" is forbidden: ")
 }
 
 const KEPT_CHANGING: &str = " kept changing; try again";
 const CHANGED_SINCE_CONFIRMED: &str = " changed since you confirmed; try again";
 
-/// A sync or terminate whose pinned patch conflicted again after its one retry.
+/// A sync or terminate whose pinned patch conflicted again after its one
+/// retry; a Rollout's after its third attempt.
 pub fn kept_changing(name: &str) -> String {
     format!("{name}{KEPT_CHANGING}")
 }
 
 /// A sync or terminate whose app would now be asked something else than
-/// what was confirmed (a target revision bumped while the dialog was open).
+/// what was confirmed (a target revision bumped while the dialog was open);
+/// a Rollout action whose question would now be another (paused again at a
+/// later step).
 pub fn changed_since_confirmed(name: &str) -> String {
     format!("{name}{CHANGED_SINCE_CONFIRMED}")
 }
@@ -561,6 +578,16 @@ impl RolloutAction {
     }
 }
 
+/// What `rollout_refusal` says after the Rollout's name.
+const ROLLOUT_REFUSALS: [&str; 6] = [
+    " is aborted; retry it first",
+    " isn't paused",
+    " has no update to promote",
+    " is already aborted",
+    " has no update to abort",
+    " isn't aborted",
+];
+
 /// Why `action` can't be asked of `ro` as it is now, if it can't. An
 /// aborted Rollout is only retried: promoting the version just aborted is
 /// the wrong default (the plugin would). A Rollout paused by hand with no
@@ -568,16 +595,18 @@ impl RolloutAction {
 pub fn rollout_refusal(action: RolloutAction, ro: &DynamicObject) -> Option<String> {
     let name = rollout_name(ro);
     let aborted = rollout_aborted(ro);
+    let [aborted_first, not_paused, nothing_to_promote, already_aborted, nothing_to_abort, not_aborted] =
+        ROLLOUT_REFUSALS;
     let refusal = match action {
-        RolloutAction::Promote | RolloutAction::PromoteFull if aborted => "is aborted; retry it first",
-        RolloutAction::Promote if !rollout_paused(ro) => "isn't paused",
-        RolloutAction::PromoteFull if !rollout_updating(ro) => "has no update to promote",
-        RolloutAction::Abort if aborted => "is already aborted",
-        RolloutAction::Abort if !rollout_updating(ro) => "has no update to abort",
-        RolloutAction::Retry if !aborted => "isn't aborted",
+        RolloutAction::Promote | RolloutAction::PromoteFull if aborted => aborted_first,
+        RolloutAction::Promote if !rollout_paused(ro) => not_paused,
+        RolloutAction::PromoteFull if !rollout_updating(ro) => nothing_to_promote,
+        RolloutAction::Abort if aborted => already_aborted,
+        RolloutAction::Abort if !rollout_updating(ro) => nothing_to_abort,
+        RolloutAction::Retry if !aborted => not_aborted,
         _ => return None,
     };
-    Some(format!("{name} {refusal}"))
+    Some(format!("{name}{refusal}"))
 }
 
 /// The confirmation's question: the Rollout and what will happen. Steps are
@@ -615,6 +644,21 @@ pub fn rollout_confirm(action: RolloutAction, ro: &DynamicObject) -> String {
     }
 }
 
+/// What the flash says once the action's last patch went through.
+pub fn rollout_requested(action: RolloutAction, name: &str) -> String {
+    format!("{} of {name} requested", action.verb())
+}
+
+/// A promote or full promote that resumed the Rollout (its `spec.paused`)
+/// but whose status patch then failed for `reason`: what was done, and what
+/// wasn't.
+pub fn rollout_partial(action: RolloutAction, name: &str, reason: &str) -> String {
+    match action {
+        RolloutAction::PromoteFull => format!("{name} resumed, but its full promote wasn't requested: {reason}"),
+        _ => format!("{name} resumed, but its pause step wasn't cleared: {reason}"),
+    }
+}
+
 /// A JSON merge patch to a Rollout, whole body (`{"spec": …}` or
 /// `{"status": …}`), not yet pinned to a `resourceVersion`.
 #[derive(Debug, Clone, PartialEq)]
@@ -625,8 +669,8 @@ pub enum RolloutPatch {
     Status(Value),
 }
 
-/// The patches that ask for `action` on `ro`, in the order to send them, as
-/// the plugin sends them. A promote or full promote first unpauses the spec
+/// The patches that ask for `action` on `ro`, in the order to send them. A
+/// promote or full promote first unpauses the spec
 /// if paused by hand. Then a promote clears the pause conditions if any
 /// (past an inconclusive analysis, it also moves to the next step and lifts
 /// the controller's pause); a full promote asks for `promoteFull`.
