@@ -84,6 +84,21 @@ pub fn app_summary(obj: &DynamicObject) -> AppSummary {
     }
 }
 
+/// The cluster an app deploys to, when it isn't the one Argo CD runs in
+/// (the one its Application is in): `spec.destination`'s name, else its
+/// server. Every source of a multi-source app shares that destination.
+pub fn remote_cluster(app: &DynamicObject) -> Option<String> {
+    let text = |ptr: &str| app.data.pointer(ptr).and_then(Value::as_str).unwrap_or_default();
+    let (name, server) = (text("/spec/destination/name"), text("/spec/destination/server"));
+    if !name.is_empty() && name != "in-cluster" {
+        Some(name.to_owned())
+    } else if !server.is_empty() && server != "https://kubernetes.default.svc" {
+        Some(server.to_owned())
+    } else {
+        None
+    }
+}
+
 /// The revision the app is synced to: the first source's, then `+N` for the
 /// other sources.
 fn revision(d: &Value) -> String {
@@ -130,6 +145,7 @@ const MESSAGE_CELL: usize = 3;
 /// the kind the cluster serves for it. Problems first (Degraded or Missing,
 /// or OutOfSync), then by kind and name. The key is `group/kind/ns/name`.
 pub fn managed_rows(app: &DynamicObject, registry: &Registry) -> Vec<RowRef> {
+    let cluster = remote_cluster(app);
     let resources = app.data.pointer("/status/resources").and_then(Value::as_array);
     let mut rows: Vec<Row> = resources
         .into_iter()
@@ -154,6 +170,7 @@ pub fn managed_rows(app: &DynamicObject, registry: &Registry) -> Vec<RowRef> {
                     .into(),
                 health: row_health,
                 kind: registry.lookup_kind(group, kind).cloned().map(Box::new),
+                cluster: cluster.clone(),
                 ..Row::default()
             }
         })

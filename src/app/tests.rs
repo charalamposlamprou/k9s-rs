@@ -5858,6 +5858,54 @@ fn a_missing_or_unknown_resource_says_so_and_does_nothing_else() {
 }
 
 #[test]
+fn an_apps_resources_on_another_cluster_are_listed_and_say_where_they_are() {
+    let mut remote = argo_application(
+        "remote",
+        serde_json::json!([{"group":"apps","health":{"status":"Healthy"},"kind":"Deployment","name":"web","namespace":"shop","status":"Synced","version":"v1"}]),
+    );
+    remote.data["spec"]["destination"] =
+        serde_json::json!({"server": "https://prod.example.com:6443", "namespace": "shop"});
+    let mut app = applications(std::slice::from_ref(&remote));
+    resources_of(&mut app, &remote);
+    assert_eq!(top_table(&app).model.row(0).unwrap().name, "web", "listed: status.resources is right");
+    for k in ["y", "d", "X", "l", "\n"] {
+        app.flash = None;
+        assert!(type_str(&mut app, k).is_empty(), "{k}");
+        assert_eq!(flashed(&app), "Deployment/web is in cluster https://prod.example.com:6443, not this one", "{k}");
+        assert_eq!(app.views.len(), 2, "{k}");
+    }
+    // The local cluster, by name or by server: opened here.
+    for destination in
+        [serde_json::json!({"name": "in-cluster"}), serde_json::json!({"server": "https://kubernetes.default.svc"})]
+    {
+        let mut local = remote.clone();
+        local.data["spec"]["destination"] = destination;
+        let mut app = applications(std::slice::from_ref(&local));
+        resources_of(&mut app, &local);
+        assert!(matches!(type_str(&mut app, "y")[..], [Effect::Fetch { .. }]));
+    }
+}
+
+#[test]
+fn changes_in_an_apps_resources_are_made_from_the_objects_own_table() {
+    let degraded = argo_application(
+        "degraded",
+        serde_json::json!([{"group":"apps","health":{"status":"Healthy"},"kind":"Deployment","name":"web","namespace":"degraded","status":"Synced","version":"v1"}]),
+    );
+    let mut app = applications(std::slice::from_ref(&degraded));
+    resources_of(&mut app, &degraded);
+    let keys = || {
+        ['s', 'r', 'R', 't', 'e'].map(|c| key(KeyCode::Char(c))).into_iter().chain([ctrl('d'), ctrl('k'), ctrl('l')])
+    };
+    for (i, k) in keys().enumerate() {
+        app.flash = None;
+        assert!(app.update(k).is_empty(), "key {i}");
+        assert_eq!(flashed(&app), "changes are made from the object's own table", "key {i}");
+        assert!(app.overlay.is_none(), "key {i}");
+    }
+}
+
+#[test]
 fn enter_on_a_child_application_opens_its_resources() {
     // Review Focus 2: the app-of-apps.
     let root = argo_application("root-apps", root_apps_resources());

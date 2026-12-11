@@ -401,6 +401,7 @@ impl ColumnSet {
             pill: None,
             current: false,
             kind: None,
+            cluster: None,
         }
     }
 }

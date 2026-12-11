@@ -11,7 +11,7 @@ use serde_json::Value;
 
 use super::{Evidence, Finding, Group, Severity, finding, object_evidence};
 use crate::model::age;
-use crate::model::argo::{app_summary, rollout_summary};
+use crate::model::argo::{app_summary, remote_cluster, rollout_summary};
 use crate::model::registry::{ObjectRef, Registry};
 
 /// Deep explains per Application explain, at most.
@@ -22,6 +22,9 @@ pub const DEEP_KINDS: [&str; 5] = ["Deployment", "StatefulSet", "DaemonSet", "Ro
 const RUNNING_TOO_LONG: i64 = 300;
 /// OutOfSync resources listed, before `… and N more`.
 const MAX_OUT_OF_SYNC: usize = 10;
+
+/// How the note on an app on another cluster starts.
+pub const IN_CLUSTER: &str = "resources are in cluster ";
 
 /// The detail of an app that is not fine with no finding saying why.
 pub const NO_MESSAGE: &str = "Argo CD gives no message";
@@ -94,7 +97,11 @@ fn resources(app: &DynamicObject) -> Vec<Resource<'_>> {
 /// The resources of `app` worth a deep explain, worst first: unhealthy
 /// ones of [`DEEP_KINDS`] that exist (a Missing one has nothing to explain),
 /// as `(group, kind, namespace, name)`; the caller takes [`MAX_DEEP`].
+/// None for an app on another cluster: they aren't in this one.
 pub fn deep_candidates(app: &DynamicObject) -> Vec<(String, String, String, String)> {
+    if remote_cluster(app).is_some() {
+        return Vec::new();
+    }
     let mut found: Vec<Resource> = resources(app)
         .into_iter()
         .filter(|r| r.unhealthy() && r.health != "Missing" && DEEP_KINDS.contains(&r.kind))
@@ -112,7 +119,17 @@ pub fn child_apps(app: &DynamicObject) -> Vec<(String, String)> {
 /// conditions, a failed or long-running latest operation, OutOfSync and
 /// unhealthy resources (with the top finding of their `deep` explain). With
 /// none of that, an info line saying when it last synced, in the Healthy group.
+/// An app on another cluster says so in a note, whatever else is found.
 pub fn app_findings(app: &DynamicObject, deep: &[(ObjectRef, Vec<Finding>)], now: i64) -> Vec<Finding> {
+    let mut out = own_findings(app, deep, now);
+    if let Some(cluster) = remote_cluster(app) {
+        let title = format!("{IN_CLUSTER}{cluster}, so they aren't explained here");
+        out.push(finding(Severity::Info, title, "", Evidence::None).in_group(Group::Healthy));
+    }
+    out
+}
+
+fn own_findings(app: &DynamicObject, deep: &[(ObjectRef, Vec<Finding>)], now: i64) -> Vec<Finding> {
     let d = &app.data;
     let summary = app_summary(app);
     let this = object_evidence("applications", app);

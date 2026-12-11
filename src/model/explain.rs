@@ -327,9 +327,10 @@ pub fn explain(input: &ExplainInput) -> Vec<Finding> {
         _ => input.pods.clone(),
     };
     out.extend(warning_events(&input.events, input.now, &consumed, &pods));
-    // A healthy object's notes (an app's last sync) are only for when nothing is wrong.
+    // A healthy object's notes (an app's last sync) are only for when nothing is wrong;
+    // a timeout's and an app's other cluster, always.
     if out.iter().any(Finding::counts) {
-        out.retain(|f| f.group != Group::Healthy || f.title == TIMED_OUT);
+        out.retain(|f| f.group != Group::Healthy || f.title == TIMED_OUT || f.title.starts_with(argo::IN_CLUSTER));
     }
     if out.iter().all(|f| f.group == Group::Healthy) {
         out.insert(0, finding(Severity::Info, "No problems found", "", Evidence::None).in_group(Group::Healthy));

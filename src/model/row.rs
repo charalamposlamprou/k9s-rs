@@ -50,6 +50,9 @@ pub struct Row {
     /// For a resource an Argo CD Application manages: its kind, as the
     /// cluster serves it; `None` if the cluster doesn't (yet).
     pub kind: Option<Box<crate::model::registry::ResourceKind>>,
+    /// For a resource an Argo CD Application manages: the other cluster
+    /// it's in, when that isn't this one.
+    pub cluster: Option<String>,
 }
 
 /// An `ownerReferences` entry with `controller: true`.

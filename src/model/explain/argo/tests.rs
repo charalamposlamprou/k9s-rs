@@ -396,6 +396,35 @@ fn a_healthy_app_says_no_problems_and_when_it_last_synced() {
 }
 
 #[test]
+fn an_app_on_another_cluster_is_explained_from_its_status_and_says_where_its_resources_are() {
+    let mut a = degraded();
+    a.data["spec"]["destination"] = json!({"name": "prod", "namespace": "degraded"});
+    assert!(deep_candidates(&a).is_empty(), "not looked up in this cluster");
+    let found = explain(&input(a.clone()));
+    let remote = find(&found, "resources are in cluster prod, so they aren't explained here");
+    assert_eq!((remote.severity, remote.group), (Severity::Info, Group::Healthy));
+    // What its status says still counts.
+    find(&found, "Deployment degraded/kustomize-guestbook-ui Degraded");
+    // A healthy one, by server: beside its last sync.
+    let mut ok = ok_guestbook();
+    ok.data["spec"]["destination"] = json!({"server": "https://prod.example.com:6443"});
+    assert_eq!(
+        titles(&explain(&input(ok))),
+        [
+            "No problems found",
+            "last sync Succeeded 5m ago at 8088f4c",
+            "resources are in cluster https://prod.example.com:6443, so they aren't explained here"
+        ]
+    );
+    // This cluster, by name or server: looked up here.
+    for local in [json!({"name": "in-cluster"}), json!({"server": "https://kubernetes.default.svc"})] {
+        a.data["spec"]["destination"] = local;
+        assert_eq!(deep_candidates(&a).len(), 1);
+        assert!(!titles(&explain(&input(a.clone()))).iter().any(|t| t.starts_with("resources are in cluster")));
+    }
+}
+
+#[test]
 fn a_multi_source_app_lists_every_sources_condition() {
     let a = app(
         "multi",

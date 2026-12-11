@@ -1901,8 +1901,11 @@ impl App {
         let target = match &mode {
             TableMode::Resource => ObjectRef { kind: kind.clone(), namespace: ns.clone(), name: row.name.clone() },
             TableMode::Containers { pod } => ObjectRef { kind: kind.clone(), namespace: ns.clone(), name: pod.clone() },
-            // Changes are made from the object's own table.
-            TableMode::Contexts | TableMode::Forwards | TableMode::AppResources { .. } => return Vec::new(),
+            TableMode::AppResources { .. } => {
+                self.flash_info("changes are made from the object's own table");
+                return Vec::new();
+            }
+            TableMode::Contexts | TableMode::Forwards => return Vec::new(),
         };
         let workload = |k: &ResourceKind| {
             k.group == "apps" && ["deployments", "statefulsets", "replicasets"].contains(&k.plural.as_str())
@@ -3339,10 +3342,15 @@ impl App {
     }
 
     /// The selected resource of an app's resources, with the kind the
-    /// cluster serves it as; says why not, if it isn't there or isn't known.
+    /// cluster serves it as; says why not, if it's in another cluster, isn't
+    /// there or isn't known.
     pub(super) fn managed_target(&mut self) -> Option<(ObjectRef, RowRef)> {
         let (_, row) = self.selected()?;
         let kind_name = row.cells.first().cloned().unwrap_or_default();
+        if let Some(cluster) = &row.cluster {
+            self.flash_warn(format!("{kind_name}/{} is in cluster {cluster}, not this one", row.name));
+            return None;
+        }
         if argo::is_missing(&row) {
             self.flash_warn(format!("{kind_name}/{} doesn't exist yet", row.name));
             return None;
