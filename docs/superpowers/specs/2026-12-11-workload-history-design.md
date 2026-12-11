@@ -102,8 +102,7 @@ Helm releases are included for clusters that use `helm install` (the user's work
    DESCRIPTION. Gzip is detected by its magic bytes, as Helm does; the Secret's API base64 is
    one layer, Helm's own base64 the second (ConfigMaps: only Helm's).
 10. **Uninstalled releases** (kept with `--keep-history`) are hidden from `:helm`, like
-    `helm list`; their records still show in a history view if opened from elsewhere — no, there
-    is no other entry point, so they are simply not shown.
+    `helm list`.
 11. **Key:** the existing `h` action becomes a general "history" action dispatched by kind. In an
     Argo CD app's resources view: on a child app row → that app's history; on a workload row →
     that workload's history; otherwise the app's own.
