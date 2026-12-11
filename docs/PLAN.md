@@ -294,9 +294,12 @@ with the current view's keys.
   | open StatefulSets | 22 ms | 19 ms | 19 ms | 20 ms | 395 ms | 44 ms |
 
   M24's startup gain measured alone (M23 and M24 builds alternated, 12 trials each, same
-  session): 137 → 120 ms. The 2026-12-08 features cost nothing measurable. The 2026-12-11 run's startup shift was traced to v0.39.0 writing the last-seen version to `state.toml` (with a full flush) before the first request: about 6 ms per start, paid on every benchmark launch and once per upgrade for users; the rest was session noise (see the benchmark's follow-up). Fixed in v0.39.1.
-  (v0.39.0) shows startup back up to 132 ms (+18 ms vs 12-08; not yet bisected), now level
-  with sofka; everything else is unchanged.
+  session): 137 → 120 ms. The 2026-12-08 features cost nothing measurable. The 2026-12-11 run
+  (v0.39.0) showed startup at 132 ms (+18 ms vs 12-08), level with sofka; everything else was
+  unchanged. The shift was traced to v0.39.0 writing the last-seen version to `state.toml` (with a
+  full flush) before the first request: about 6 ms per start, paid on every benchmark launch and
+  once per upgrade for users; the rest was session noise (see the benchmark's follow-up). Fixed in
+  v0.39.1.
 
 ## 5. Engineering
 
