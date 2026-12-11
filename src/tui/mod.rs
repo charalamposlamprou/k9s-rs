@@ -1627,13 +1627,13 @@ async fn plan_rollback(
     rollback_target(&deployment, &sets)
 }
 
-/// What a copy's message ends with: " (no web link for bitbucket.org)", or nothing.
 /// Copied text as a message shows it: several lines (a revision's images)
 /// on one, comma-separated.
 fn one_line(text: &str) -> String {
     text.trim_end().replace('\n', ", ")
 }
 
+/// What a copy's message ends with: " (no web link for bitbucket.org)", or nothing.
 fn noted(note: Option<&str>) -> String {
     note.map(|n| format!(" ({n})")).unwrap_or_default()
 }

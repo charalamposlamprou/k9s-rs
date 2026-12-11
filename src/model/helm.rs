@@ -217,11 +217,13 @@ fn record_key(obj: &DynamicObject) -> String {
 
 /// Helm's records as a watch delivers them (Secrets and ConfigMaps, each
 /// listed on its own), kept as what the rows need and never as the records.
-/// A record is decoded only when it is shown and has changed since it was
-/// last decoded (by its resourceVersion): in a release list, only the
-/// latest record of each release (a relist's at its end, when the latest is
-/// known); in a release's history, every record.
-#[derive(Debug, Default)]
+/// A record is decoded only when it is (or may soon be) shown and has
+/// changed since it was last decoded (by its resourceVersion): in a release
+/// list, only the latest two records of each release (a relist's at its
+/// end, when they are known), the one before the latest so that it shows
+/// at once when the latest is deleted by hand (the usual fix for a stuck
+/// `pending-upgrade`); in a release's history, every record.
+#[derive(Default)]
 pub struct Releases {
     /// A release's history: every record is shown, so decoded.
     all: bool,
@@ -236,6 +238,23 @@ pub struct Releases {
     /// How many records were decoded.
     decoded: u64,
 }
+
+/// The records awaiting decoding hold release values: never printed.
+impl std::fmt::Debug for Releases {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let pending = self.pending.iter().map(HashMap::len).sum::<usize>();
+        f.debug_struct("Releases")
+            .field("all", &self.all)
+            .field("records", &self.records)
+            .field("relisting", &self.relisting)
+            .field("pending", &format_args!("<{pending} records redacted>"))
+            .field("decoded", &self.decoded)
+            .finish()
+    }
+}
+
+/// How many of each release's newest records a release list decodes.
+const DECODED_PER_RELEASE: usize = 2;
 
 fn source(secrets: bool) -> usize {
     usize::from(!secrets)
@@ -260,8 +279,8 @@ impl Releases {
         let i = source(secrets);
         let Some(mut listed) = self.relisting[i].take() else { return };
         for (key, obj) in std::mem::take(&mut self.pending[i]) {
-            let latest = listed.get(&key).is_some_and(|r| self.is_latest(r, &listed, secrets));
-            if latest && let Some(r) = listed.get_mut(&key) {
+            let newest = listed.get(&key).is_some_and(|r| self.among_newest(r, &listed, secrets, false));
+            if newest && let Some(r) = listed.get_mut(&key) {
                 self.decoded += 1;
                 (r.info, r.decoded) = (decode_record(&obj), true);
             }
@@ -278,11 +297,12 @@ impl Releases {
         self.records.retain(|_, r| r.secret != secrets);
     }
 
-    /// Whether `r` is the latest record of its release: among `listed` (a
-    /// relist of its kind), else what is kept, and the other kind's.
-    fn is_latest(&self, r: &Kept, listed: &HashMap<String, Kept>, secrets: bool) -> bool {
-        let others = self.records.values().filter(|o| o.secret != secrets);
-        !listed.values().chain(others).any(|o| r.superseded_by(o))
+    /// Whether `r` is among the newest [`DECODED_PER_RELEASE`] records of
+    /// its release: among `listed` (a relist of its kind) and what is kept
+    /// of the other kind, and with `own_kept` what is kept of its own.
+    fn among_newest(&self, r: &Kept, listed: &HashMap<String, Kept>, secrets: bool, own_kept: bool) -> bool {
+        let kept = self.records.values().filter(|o| own_kept || o.secret != secrets);
+        listed.values().chain(kept).filter(|o| r.superseded_by(o)).count() < DECODED_PER_RELEASE
     }
 
     /// A record arrived or changed.
@@ -297,34 +317,30 @@ impl Releases {
         }
         match self.relisting[i].take() {
             Some(mut listed) => {
-                let defer = !record.decoded && !self.all && self.is_latest(&record, &listed, secrets);
+                let defer = !record.decoded && !self.all && self.among_newest(&record, &listed, secrets, false);
                 if !record.decoded && self.all {
                     self.decode(&mut record, obj);
                 }
+                listed.insert(key.clone(), record);
                 if defer {
-                    // Only the latest so far waits for decoding.
-                    let pending = &mut self.pending[i];
-                    pending.retain(|k, _| listed.get(k).is_none_or(|o| !o.superseded_by(&record)));
-                    pending.insert(key.clone(), obj.clone());
+                    // Only the newest so far wait for decoding.
+                    self.pending[i].insert(key, obj.clone());
+                    let newest: Vec<String> = self.pending[i]
+                        .keys()
+                        .filter(|k| listed.get(*k).is_some_and(|o| self.among_newest(o, &listed, secrets, false)))
+                        .cloned()
+                        .collect();
+                    self.pending[i].retain(|k, _| newest.contains(k));
                 }
-                listed.insert(key, record);
                 self.relisting[i] = Some(listed);
             }
             None => {
-                let listed = HashMap::new();
-                if !record.decoded
-                    && (self.all || (self.is_latest(&record, &listed, secrets) && self.latest_kept(&record)))
-                {
+                if !record.decoded && (self.all || self.among_newest(&record, &HashMap::new(), secrets, true)) {
                     self.decode(&mut record, obj);
                 }
                 self.records.insert(key, record);
             }
         }
-    }
-
-    /// Whether no record kept of `r`'s kind supersedes it.
-    fn latest_kept(&self, r: &Kept) -> bool {
-        !self.records.values().filter(|o| o.secret == r.secret).any(|o| r.superseded_by(o))
     }
 
     fn decode(&mut self, record: &mut Kept, obj: &DynamicObject) {

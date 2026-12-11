@@ -382,7 +382,7 @@ fn row(ns: &str, name: &str, revision: &str, chart: &str) -> (String, String, St
 }
 
 #[test]
-fn a_relisted_release_list_decodes_only_the_latest_record_of_each_release() {
+fn a_relisted_release_list_decodes_only_the_latest_two_records_of_each_release() {
     let mut store = Releases::new(false);
     store.relist(true);
     // The order a list gives them: by name, so v1 before v2 before v3.
@@ -392,7 +392,7 @@ fn a_relisted_release_list_decodes_only_the_latest_record_of_each_release() {
     store.apply(&stored(secret("shop", "api", 1, "0.1.0", "deployed"), "a1", "1"));
     assert_eq!(store.decoded(), 0, "nothing decoded before the list is in");
     store.relisted(true);
-    assert_eq!(store.decoded(), 2, "web's v3 and api's v1 only");
+    assert_eq!(store.decoded(), 3, "web's v3 and v2, and api's v1 only");
     assert_eq!(listed(&store), [row("shop", "api", "1", "web-0.1.0"), row("shop", "web", "3", "web-1.3.0")]);
 }
 
@@ -424,12 +424,13 @@ fn a_new_revision_arriving_live_is_decoded_and_older_ones_are_not() {
     store.apply(&stored(secret("shop", "web", 3, "1.3.0", "pending-upgrade"), "w3", "2"));
     assert_eq!(store.decoded(), 2);
     assert_eq!(listed(&store), [row("shop", "web", "3", "web-1.3.0")]);
-    // Helm marks the one before superseded: not the latest, not decoded.
+    // Helm marks the one before superseded: the second newest, decoded too.
     store.apply(&stored(secret("shop", "web", 2, "1.2.0", "superseded"), "w2", "3"));
-    assert_eq!(store.decoded(), 2);
+    assert_eq!(store.decoded(), 3);
+    // Deleted by hand (a stuck pending-upgrade): the one before shows in full at once.
     store.delete(&stored(secret("shop", "web", 3, "1.3.0", "pending-upgrade"), "w3", "2"));
-    let rows = store.rows();
-    assert_eq!(rows[0].cells[0], "2", "the latest left");
+    assert_eq!(listed(&store), [row("shop", "web", "2", "web-1.2.0")]);
+    assert_eq!(store.rows()[0].cells[4], DEPLOYED_AT.to_string());
 }
 
 #[test]
@@ -461,4 +462,34 @@ fn a_release_history_store_decodes_every_record_once() {
     let revisions: Vec<String> = store.history_rows("shop", "web").iter().map(|r| r.cells[3].clone()).collect();
     assert_eq!(revisions, ["web-1.3.0", "web-1.2.0", "web-1.1.0"]);
     assert!(!format!("{:?}", store.history_rows("shop", "web")).contains(SECRET));
+}
+
+#[test]
+fn a_hand_deleted_latest_record_after_a_list_shows_the_one_before_in_full() {
+    let mut store = Releases::new(false);
+    store.relist(true);
+    for v in 1..=4 {
+        store.apply(&stored(secret("shop", "web", v, &format!("1.{v}.0"), "superseded"), &format!("w{v}"), "1"));
+    }
+    store.relisted(true);
+    assert_eq!(store.decoded(), 2, "v4 and v3");
+    store.delete(&stored(secret("shop", "web", 4, "1.4.0", "pending-upgrade"), "w4", "1"));
+    assert_eq!(listed(&store), [row("shop", "web", "3", "web-1.3.0")]);
+}
+
+#[test]
+fn the_store_never_prints_a_record_waiting_to_be_decoded() {
+    let mut store = Releases::new(false);
+    store.relist(true);
+    store.relist(false);
+    store.apply(&stored(secret("shop", "web", 1, "1.0.0", "deployed"), "w1", "1"));
+    store.apply(&stored(configmap("shop", "api", 1, "1.0.0", "deployed"), "c1", "1"));
+    let raw = STANDARD.decode(secret("shop", "web", 1, "1.0.0", "deployed").data["data"]["release"].as_str().unwrap());
+    let shown = format!("{store:?}");
+    assert!(shown.contains("<2 records redacted>"), "{shown}");
+    assert!(!shown.contains(SECRET), "{shown}");
+    assert!(!shown.contains(&String::from_utf8(raw.unwrap()).unwrap()), "no encoded record either");
+    store.relisted(true);
+    store.relisted(false);
+    assert!(!format!("{store:?}").contains(SECRET));
 }
