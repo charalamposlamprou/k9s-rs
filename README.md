@@ -596,10 +596,14 @@ the updated formula to `Formula/` in this repo.
 
 Each PR description needs a `## What's new` section (the PR template has one):
 a few `- ` bullets saying what a user gets, in plain words. The `What's new`
-check blocks the PR without it, and on merge `tag-on-merge.yml` copies the
-bullets into `CHANGELOG.md` under `## vX.Y.Z — <PR title>` in the release
-commit, so the notes ship in the binary.
-`release:skip` PRs are exempt. If a PR merges anyway without a usable section, the release uses one bullet with the PR title.
+check fails without it (it only blocks the merge if branch protection makes it
+a required check), and on merge `tag-on-merge.yml` copies the bullets into
+`CHANGELOG.md` under `## vX.Y.Z — <PR title>` in the release commit, so the
+notes ship in the binary. PRs that don't release are exempt: `release:skip`
+PRs and docs-only PRs (only `*.md` / `docs/` changes). If a PR merges anyway
+without a usable section, the release uses one bullet with the PR title.
+A failed `tag-on-merge.yml` run can simply be re-run: it resumes the release
+its PR already committed instead of cutting another.
 
 ## Built with
 
