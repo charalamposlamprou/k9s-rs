@@ -212,3 +212,46 @@ fn the_last_deploy_line_names_it_and_the_revision_before() {
     let a = app(json!([entry(0, A, 3000), entry(1, A, 720)]));
     assert_eq!(last_deploy_line(&a, NOW).as_deref(), Some("last deploy 12m ago at 75e500a"));
 }
+
+#[test]
+fn only_a_full_commit_or_digest_is_shortened() {
+    assert_eq!(short_revision(A), "75e500a");
+    let sha256 = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
+    assert_eq!(short_revision(sha256), "9f86d08");
+    for tag in ["20260101", "12345678", "deadbeef01", "v1.4.0", "HEAD", ""] {
+        assert_eq!(short_revision(tag), tag);
+    }
+    let e = json!({"id": 1, "revision": "20260101", "source": {"path": "app", "repoURL": REPO}});
+    assert_eq!(cells(&history_rows(&app(json!([e])))[0])[1], "20260101");
+}
+
+#[test]
+fn a_row_is_named_by_its_revision_and_keyed_by_id_else_its_place() {
+    let rows = history_rows(&app(json!([entry(3, A, 60)])));
+    assert_eq!((rows[0].key.as_str(), rows[0].name.as_str()), ("3", "75e500a"));
+    // No ids: their place in `status.history`, newest (last) first.
+    let a = app(json!([{"revision": B, "source": {"path": "p"}}, {"revision": A, "source": {"path": "p"}}]));
+    let rows = history_rows(&a);
+    assert_eq!(
+        rows.iter().map(|r| (r.key.as_str(), r.name.as_str())).collect::<Vec<_>>(),
+        [("1", "75e500a"), ("0", "3b2c1d0")]
+    );
+}
+
+#[test]
+fn credentials_never_show_in_a_link_a_message_or_the_source() {
+    let plain = |why: &str| Link::Plain { text: A.into(), why: why.into() };
+    assert_eq!(
+        commit_link(&deploy(A, "https://bot:to/ken@github.com/o/r")),
+        url(&format!("https://github.com/o/r/commit/{A}"))
+    );
+    assert_eq!(
+        commit_link(&deploy(A, "https://bot:s3cret@bitbucket.org/o/r.git")),
+        plain("no web link for bitbucket.org")
+    );
+    assert_eq!(commit_link(&deploy(A, "https://bot:s3cret@")), plain("no web link for this repo URL"));
+    assert_eq!(commit_link(&deploy(A, "bot:s3cret@")), plain("no web link for this repo URL"));
+    // A source with no path or chart shows its repo URL, without who it logs in as.
+    let e = json!({"id": 1, "revision": A, "source": {"repoURL": "https://bot:s3cret@git.example/o/r.git"}});
+    assert_eq!(cells(&history_rows(&app(json!([e])))[0])[4], "https://git.example/o/r.git");
+}

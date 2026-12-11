@@ -45,12 +45,13 @@ pub enum Link {
 /// The app's deploys, newest first (by `id`; Argo CD stores them oldest first).
 pub fn app_history(app: &DynamicObject) -> Vec<Deploy> {
     let entries = app.data.pointer("/status/history").and_then(Value::as_array);
-    let mut out: Vec<Deploy> = entries.into_iter().flatten().map(deploy).collect();
+    let mut out: Vec<Deploy> = entries.into_iter().flatten().enumerate().map(|(i, e)| deploy(e, i)).collect();
     out.sort_by_key(|d| std::cmp::Reverse(d.id));
     out
 }
 
-fn deploy(e: &Value) -> Deploy {
+/// Entry `e`, at `index` in `status.history` (its id, when it has none).
+fn deploy(e: &Value, index: usize) -> Deploy {
     let text = |v: &Value| v.as_str().unwrap_or_default().to_owned();
     let at = |k: &str| e[k].as_str().and_then(|s| s.parse::<Timestamp>().ok()).map(|t| t.as_second());
     let revisions = e["revisions"].as_array().filter(|r| !r.is_empty());
@@ -65,14 +66,15 @@ fn deploy(e: &Value) -> Deploy {
     let chart = first["chart"].as_str().filter(|c| !c.is_empty());
     let what = chart
         .or_else(|| first["path"].as_str().filter(|p| !p.is_empty()))
-        .or_else(|| first["repoURL"].as_str().filter(|r| !r.is_empty()))
-        .unwrap_or("-");
+        .map(str::to_owned)
+        .or_else(|| first["repoURL"].as_str().filter(|r| !r.is_empty()).map(without_userinfo))
+        .unwrap_or_else(|| "-".to_owned());
     let source = match first["targetRevision"].as_str().filter(|t| !t.is_empty()) {
         Some(t) => format!("{what} @ {t}"),
-        None => what.to_owned(),
+        None => what,
     };
     Deploy {
-        id: e["id"].as_i64().unwrap_or_default(),
+        id: e["id"].as_i64().unwrap_or(index as i64),
         revision,
         extra_sources,
         deployed_at: at("deployedAt"),
@@ -96,7 +98,7 @@ fn revision_cell(d: &Deploy) -> String {
 }
 
 /// The app's deploys as rows, newest first, cells as [`HISTORY_COLUMNS`];
-/// the key is the entry's `id`.
+/// the key is the entry's `id` (else its place), the name its REVISION cell.
 pub fn history_rows(app: &DynamicObject) -> Vec<RowRef> {
     app_history(app)
         .into_iter()
@@ -109,6 +111,7 @@ pub fn history_rows(app: &DynamicObject) -> Vec<RowRef> {
             let revision = revision_cell(&d);
             RowRef::new(Row {
                 key: d.id.to_string(),
+                name: revision.clone(),
                 cells: vec![deployed, revision, d.by, took, d.source].into(),
                 ..Row::default()
             })
@@ -122,6 +125,20 @@ pub fn history_rows(app: &DynamicObject) -> Vec<RowRef> {
 pub fn previous_change(history: &[Deploy], i: usize) -> Option<usize> {
     let rev = &history.get(i)?.revision;
     (i + 1..history.len()).find(|&j| history[j].revision != *rev)
+}
+
+/// What follows a URL's userinfo (`user:token@`): up to the last `@`, so a
+/// token with a `/` in it never reads as the host or path.
+fn after_userinfo(rest: &str) -> &str {
+    rest.rsplit_once('@').map_or(rest, |(_, r)| r)
+}
+
+/// A repo URL without who it logs in as, to show.
+fn without_userinfo(url: &str) -> String {
+    match url.split_once("://") {
+        Some((scheme, rest)) => format!("{scheme}://{}", after_userinfo(rest)),
+        None => after_userinfo(url).to_owned(),
+    }
 }
 
 /// A recognised repo: its web address (`https://host/org/repo`) and whether
@@ -138,8 +155,7 @@ struct Repo {
 fn repo(url: &str) -> Result<Repo, String> {
     let url = url.trim();
     let (web, host, path) = if let Some((scheme, rest)) = url.split_once("://") {
-        let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
-        let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+        let (host, path) = after_userinfo(rest).split_once('/').unwrap_or((after_userinfo(rest), ""));
         match scheme.to_ascii_lowercase().as_str() {
             "http" => ("http", host, path),
             "https" => ("https", host, path),
@@ -158,7 +174,7 @@ fn repo(url: &str) -> Result<Repo, String> {
     let path = path.strip_suffix(".git").unwrap_or(path);
     let (github, gitlab) = (name.contains("github"), name.contains("gitlab"));
     if !(github || gitlab) || name.is_empty() || path.split('/').filter(|s| !s.is_empty()).count() < 2 {
-        return Err(if name.is_empty() { url.to_owned() } else { name });
+        return Err(if name.is_empty() { "this repo URL".to_owned() } else { name });
     }
     Ok(Repo { web: format!("{web}://{host}/{path}"), gitlab })
 }
