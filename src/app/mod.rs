@@ -775,6 +775,11 @@ pub struct App {
     /// A newer release than this one, such as `v0.14.0`: the key grid's
     /// version and `:config` say so.
     pub newer_release: Option<String>,
+    /// The running version, such as `0.38.0`: `:whatsnew` marks it.
+    pub version: &'static str,
+    /// The changelog `:whatsnew` shows: the one compiled in (tests use a
+    /// fixed one, so a release's new entry doesn't change them).
+    pub changelog: &'static str,
     /// A `:ctx` switch is on its way: its connector read the config when it
     /// started.
     switch_pending: bool,
@@ -871,6 +876,8 @@ impl App {
             config_exists: false,
             kept_edit: None,
             newer_release: None,
+            version: env!("CARGO_PKG_VERSION"),
+            changelog: crate::model::changelog::CHANGELOG,
             switch_pending: false,
             reloaded_mid_switch: false,
             exec_login: None,
@@ -1679,6 +1686,14 @@ impl App {
     fn flash_at(&mut self, level: FlashLevel, text: impl Into<String>) {
         self.flash = Some(Flash { text: text.into(), level, origin: None, until: Instant::now() + FLASH_FOR });
         self.dirty = true;
+    }
+
+    /// The notice after an upgrade, unless something more urgent (a config
+    /// warning) is already showing: that one isn't hidden.
+    pub fn flash_upgrade_notice(&mut self, text: impl Into<String>) {
+        if self.flash.is_none() {
+            self.flash_info(text);
+        }
     }
 
     pub fn flash_info(&mut self, text: impl Into<String>) {
@@ -2496,7 +2511,7 @@ impl App {
             }
             Action::Refresh if t.what == TextKind::Drift => return vec![self.refetch()],
             // What it shows isn't an object to edit.
-            Action::Edit if t.what == TextKind::Drift => {}
+            Action::Edit if matches!(t.what, TextKind::Drift | TextKind::WhatsNew) => {}
             // The file, not the cluster: read-only mode doesn't apply.
             Action::Edit if t.what == TextKind::Config => match &self.config_path {
                 Some(path) => return vec![Effect::EditConfig { path: path.clone() }],
@@ -3252,6 +3267,7 @@ impl App {
             Ok(Some(Command::Context(None))) => (self.open_contexts(), false),
             Ok(Some(Command::Forwards)) => (self.open_forwards(), false),
             Ok(Some(Command::Config)) => (self.open_config(), false),
+            Ok(Some(Command::WhatsNew)) => (self.open_whats_new(), false),
             Ok(Some(Command::Skin(name))) => (self.set_skin(name.as_deref()), false),
             Ok(Some(Command::Helm { .. })) if self.server_version == ServerVersion::NoContext => {
                 self.flash_error("pick a context first");

@@ -1,0 +1,38 @@
+name: What's new
+
+# Every merged PR cuts a release, and tag-on-merge.yml copies the PR's
+# `## What's new` section into CHANGELOG.md. This fails early if the section
+# is missing or has no bullets (a merge without one still releases, with the
+# PR title as the note). PRs that won't release are exempt: `release:skip`,
+# and docs-only PRs, which tag-on-merge.yml ignores with the same paths.
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened, labeled, unlabeled]
+    branches: [main]
+    paths-ignore: ['**.md', 'docs/**']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: whats-new-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: PR has a What's new section
+    if: ${{ !contains(github.event.pull_request.labels.*.name, 'release:skip') }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check the PR description
+        env:
+          # Untrusted PR text: only ever passed through the environment.
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          set -euo pipefail
+          if ! printf '%s\n' "$PR_BODY" | scripts/release-notes.sh extract; then
+            echo "::error::Add a '## What's new' section with one or more '- ' bullets (what a user gets, in plain words) to the PR description. Add the release:skip label if this PR should not release."
+            exit 1
+          fi

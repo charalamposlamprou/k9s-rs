@@ -19,6 +19,8 @@ pub enum Command {
     Forwards,
     /// `:config`: the settings in effect and where each comes from.
     Config,
+    /// `:whatsnew` (or `:changelog`): the notes of each release.
+    WhatsNew,
     /// `:skin [name]`
     Skin(Option<String>),
     /// `:helm [namespace|all|-A] [/filter]`: the Helm releases.
@@ -38,8 +40,21 @@ pub enum Command {
 }
 
 /// Words `:` completes besides resource names.
-pub const KEYWORDS: &[&str] =
-    &["ctx", "context", "contexts", "q", "quit", "explain", "diff", "pf", "skin", "config", "helm"];
+pub const KEYWORDS: &[&str] = &[
+    "ctx",
+    "context",
+    "contexts",
+    "q",
+    "quit",
+    "explain",
+    "diff",
+    "pf",
+    "skin",
+    "config",
+    "helm",
+    "whatsnew",
+    "changelog",
+];
 
 /// Whether `word` is one of the commands above (not a resource name).
 pub fn is_command_word(word: &str) -> bool {
@@ -59,6 +74,8 @@ pub fn is_command_word(word: &str) -> bool {
             | "skin"
             | "config"
             | "helm"
+            | "whatsnew"
+            | "changelog"
     )
 }
 
@@ -195,6 +212,10 @@ pub fn parse(input: &str) -> Result<Option<Command>, String> {
             unexpected(rest)?;
             Command::Config
         }
+        "whatsnew" | "changelog" => {
+            unexpected(rest)?;
+            Command::WhatsNew
+        }
         "pf" | "portforward" | "portforwards" => {
             unexpected(rest)?;
             Command::Forwards
@@ -300,6 +321,11 @@ mod tests {
         assert_eq!(parse(" EXPLAIN "), Ok(Some(Command::Explain)));
         assert_eq!(parse("diff"), Ok(Some(Command::Diff)));
         assert!(KEYWORDS.contains(&"diff") && is_command_word("DIFF"));
+        assert_eq!(parse("whatsnew"), Ok(Some(Command::WhatsNew)));
+        assert_eq!(parse("Changelog"), Ok(Some(Command::WhatsNew)));
+        assert!(parse("whatsnew x").is_err());
+        assert!(KEYWORDS.contains(&"whatsnew") && KEYWORDS.contains(&"changelog"));
+        assert!(is_command_word("whatsnew") && is_command_word("changelog"));
         assert_eq!(parse("config"), Ok(Some(Command::Config)));
         assert!(parse("config x").is_err());
         assert_eq!(parse("pf"), Ok(Some(Command::Forwards)));

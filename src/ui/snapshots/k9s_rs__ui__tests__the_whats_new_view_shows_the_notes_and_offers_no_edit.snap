@@ -1,0 +1,28 @@
+---
+source: src/ui/tests.rs
+expression: screen
+---
+" dev   shop                                                                                       ○ connecting"
+"╭ what's new ────────────────────────────────────────────────────────────────────────────────────────────────╮"
+"│v0.38.0 — See what changed outside git (current)                                                            │"
+"│  - `:whatsnew` shows the notes of each release                                                             │"
+"│  - After an upgrade, a notice says so once                                                                 │"
+"│                                                                                                            │"
+"│v0.37.0 — Faster lists                                                                                      │"
+"│  - Big lists scroll without a stall                                                                        │"
+"│  - Sorting keeps the selection                                                                             │"
+"│                                                                                                            │"
+"│v0.36.0 — Port-forwards                                                                                     │"
+"│  - `shift-f` forwards a port                                                                               │"
+"│                                                                                                            │"
+"│Earlier versions: https://github.com/charalamposlamprou/k9s-rs/releases                                     │"
+"│                                                                                                            │"
+"│                                                                                                            │"
+"│                                                                                                            │"
+"│                                                                                                            │"
+"│                                                                                                            │"
+"│                                                                                                            │"
+"╰────────────────────────────────────────────────────────────────────────────────────────────────────────────╯"
+" pods(shop) › what's new                                                                                      "
+" <:> command  </> search │ <w> wrap       │ <?> all keys                                                      "
+" <esc> back              │ <F> fullscreen │ <q> quit                                                 v10.10.10"

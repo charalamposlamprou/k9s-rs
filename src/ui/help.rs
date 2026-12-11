@@ -258,6 +258,8 @@ fn view_section(app: &App) -> Section {
                 keys.push(("e", "edit the config file; applied when saved, never saved broken"));
             } else if t.what == TextKind::Drift {
                 keys.push(("r", "compare again: the app and the object fetched again"));
+            } else if t.what == TextKind::WhatsNew {
+                // Release notes: nothing to edit.
             } else if !app.readonly {
                 keys.push(("e", "edit"));
             }
@@ -266,6 +268,7 @@ fn view_section(app: &App) -> Section {
                 TextKind::Describe => "Describe".to_owned(),
                 TextKind::Yaml { .. } => "YAML".to_owned(),
                 TextKind::Config => "Config".to_owned(),
+                TextKind::WhatsNew => "What's new".to_owned(),
                 TextKind::Drift => "Drift".to_owned(),
             }
         }
@@ -393,6 +396,7 @@ pub fn sections(app: &App) -> Vec<Section> {
                 (":diff", "an Argo CD app's resource's drift, as D does"),
                 (":skin", "a color skin; :skin name sets it"),
                 (":config", "the settings in effect, and where each comes from"),
+                (":whatsnew", "what changed in each version (also :changelog)"),
                 (":helm", "Helm releases (ns, or all with -A); enter or h: a release's revisions"),
                 (":q", "quit"),
             ],

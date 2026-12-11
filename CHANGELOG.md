@@ -1,0 +1,54 @@
+# Changelog
+
+## v0.38.0 — See what changed outside git
+- Press `D` (or type `:diff`) on a resource of an Argo CD app to see, field by field, how the live object differs from what Argo CD last applied.
+- The diff says who last applied the object, respects the app's ignored differences, and never shows Secret values, only which keys changed.
+- Explain on an OutOfSync app now notes which resources drifted and which fields changed.
+- Needs no Argo CD login and works in read-only mode.
+
+## v0.37.0 — Config help stays current
+- The commented help in a new config file now lists every guardrail action, including `promote`, `abort` and `retry`.
+- The `[[context]]` help explains how names are matched and that the first matching section wins.
+- When you edit the config with `e`, an old, unedited help block is replaced by the current one; everything else in the file is left as it was.
+
+## v0.36.0 — No more context badges
+- The `PROD` / `STAGING` badges guessed from context names and the per-environment colors are gone; the context label is one neutral color.
+- The `:ctx` picker lists context names in one aligned column.
+- Old `badge` and `badge_color` settings are ignored, and `:config` tells you that you can remove them.
+
+## v0.35.0 — History for workloads and Helm releases
+- Press `h` on a Rollout, Deployment, StatefulSet or DaemonSet to see its revisions, newest first, with images, pods and state; `c` copies a revision's images.
+- Explain on an unhealthy workload now says what changed last, and when a rollback happened.
+- New `:helm` lists Helm releases; `enter` or `h` opens a release's history, including the error of a failed upgrade.
+- Helm values, manifests and notes are never kept or shown.
+
+## v0.34.0 — Deploy history of an Argo CD app
+- Press `h` on an Argo CD app to see what was deployed and when, newest first, with the deploy Argo CD reports as synced marked.
+- `c` copies a compare link against the previous different revision (GitHub or GitLab); `C` copies the commit link.
+- Explain on an unhealthy app now mentions the last deploy and the one before it.
+- The REVISION column no longer shortens tags that merely look like hex.
+
+## v0.33.0 — Promote, abort and retry Argo Rollouts
+- Promote past a pause with `p`, promote fully with `ctrl-p`, abort with `a`, and retry an aborted update with `r`, from the Rollouts table, a Rollout's explain, or its row in an Argo CD app.
+- Each action asks first, naming the Rollout and what will happen.
+- Refused in read-only mode and by guardrails, and with a reason when the action doesn't apply.
+- `s` and `ctrl-l` on a Rollout now say scale and rollback aren't available for Rollouts.
+
+## v0.32.0 — Smarter Argo CD app explain
+- Explain on an Argo CD app now says where its Rollouts are, for example a canary paused at step 1/8 until promoted.
+- It says when auto-sync without self-heal is why drift stays.
+- The same output is available from `k9s-rs explain`.
+
+## v0.31.0 — Follow a canary live
+- An Argo CD app's resources view shows each Rollout's progress, such as `canary step 1/8 · 20%`, and updates as the canary advances.
+- Explain on a Rollout names its strategy and current step.
+- Nothing extra is watched for apps without Rollouts.
+
+## v0.30.0 — Argo CD and Argo Rollouts
+- New Applications view with sync, health, revision, auto-sync, last sync and message; failing apps show in red.
+- `enter` opens an app's resources, problems first; explain follows a broken app down to the cause.
+- Refresh, hard refresh, sync and terminate an app, with a confirmation, read-only mode and guardrails honored.
+- Argo Rollouts are listed with strategy, step, weight and phase, with explain for paused, aborted or failed rollouts.
+- Built from Kubernetes objects alone: no Argo CD login, and nothing changes if Argo isn't installed.
+
+Earlier versions: https://github.com/charalamposlamprou/k9s-rs/releases

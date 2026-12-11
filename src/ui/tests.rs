@@ -656,9 +656,9 @@ fn help_scrolls_when_the_screen_is_too_short() {
     keys(&mut app, "j".repeat(40).as_str());
     let end = render_at(&mut app, 120, 24);
     assert!(end.contains("a color skin") && end.contains("quit") && !end.contains("open: pods of"), "{end}");
-    // The Logs section grew a line and Commands two (:diff), so three more
-    // steps up than it once took.
-    keys(&mut app, "kkkk");
+    // The Logs section grew a line and Commands three (:diff, :whatsnew), so
+    // four more steps up than it once took.
+    keys(&mut app, "kkkkk");
     let up = render_at(&mut app, 120, 24);
     assert!(up.contains("sort by name"), "k scrolls back up: {up}");
 }
@@ -3163,6 +3163,26 @@ fn the_config_view_lists_each_setting_with_its_source() {
     app.config_exists = true;
     keys(&mut app, ":config\n");
     insta::assert_snapshot!(render_at(&mut app, 100, 24));
+}
+
+#[test]
+fn help_lists_the_whatsnew_command() {
+    let app = app("shop", false);
+    assert!(crate::ui::help::flat(&app).iter().any(|(k, _)| *k == ":whatsnew"));
+}
+
+#[test]
+fn the_whats_new_view_shows_the_notes_and_offers_no_edit() {
+    let mut app = app("shop", false);
+    app.changelog = crate::model::changelog::TEST_CHANGELOG;
+    app.version = "0.38.0";
+    keys(&mut app, ":whatsnew\n");
+    let screen = render_at(&mut app, 110, 24);
+    assert!(screen.contains("what's new"), "{screen}");
+    assert!(screen.contains("v0.38.0 — See what changed outside git (current)"), "{screen}");
+    let hints = grid(&render_at(&mut app, 160, 24));
+    assert!(!hints.contains("<e>"), "{hints}");
+    insta::assert_snapshot!(screen);
 }
 
 #[test]

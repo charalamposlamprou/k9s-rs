@@ -166,6 +166,8 @@ pub enum TextKind {
     Describe,
     /// `:config`: built in the app, never fetched.
     Config,
+    /// `:whatsnew`: the changelog compiled in, never fetched.
+    WhatsNew,
     /// `D`: an Argo CD app's resource against what was last applied to it.
     Drift,
 }
@@ -222,6 +224,7 @@ impl TextView {
             TextKind::Yaml { reveal: true } => "yaml, decoded",
             TextKind::Describe => "describe",
             TextKind::Config => return "config".into(),
+            TextKind::WhatsNew => return "what's new".into(),
             TextKind::Drift => {
                 let t = &self.target;
                 return match &t.namespace {
