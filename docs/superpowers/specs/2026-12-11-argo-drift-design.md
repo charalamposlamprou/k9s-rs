@@ -29,7 +29,7 @@ because Argo CD's (client-side) apply leaves the applied manifest on each object
    - The view is a normal document view (`/` search, `w` wrap, `esc` back); it is fetched once
      when opened, `r` refreshes it.
 2. **Explain summary:** in an app's explain, under the OutOfSync finding, each listed
-   OutOfSync resource with drift gets `<name>: 2 fields changed outside git (image, replicas)`
+   OutOfSync resource with drift gets `<name>: 2 fields changed outside git (replicas, image)`
    (field names = last path segment, at most 3 then `+N`); without a record:
    `<name>: no record of what Argo CD applied`. `D` on such a line (an explain finding whose
    evidence is that resource) opens the same drift view.

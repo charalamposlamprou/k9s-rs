@@ -331,7 +331,7 @@ Everything is read from the Kubernetes objects: k9s-rs never calls Argo CD's API
   says there's nothing to compare; a resource that doesn't exist yet, that Argo CD would
   prune, or whose record someone else's `kubectl apply` wrote says so. `r` compares again,
   `/` searches, `esc` goes back. In an OutOfSync app's explain, up to 5 OutOfSync resources
-  get a note each (`guestbook-ui: 2 fields changed outside git (image, replicas)`); `D` on it
+  get a note each (`guestbook-ui: 2 fields changed outside git (replicas, image)`); `D` on it
   opens the same view. Git changes not yet synced aren't shown here: `h` has the compare link.
 - **`X` explain** says what is wrong, worst first: a failed sync with the resource Argo CD
   rejected, a comparison error (bad repo or path), out-of-sync resources (and that auto-sync

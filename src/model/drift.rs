@@ -530,7 +530,7 @@ fn entry_lines(entry: &DriftEntry) -> Vec<String> {
 }
 
 /// Explain's line for an OutOfSync resource: `canary-demo: 2 fields changed
-/// outside git (image, replicas)`, or that there's no record; nothing when
+/// outside git (replicas, image)` (fields in path order), or that there's no record; nothing when
 /// there's no drift to tell.
 pub fn summary(report: &DriftReport) -> Option<String> {
     let name = &report.name;
