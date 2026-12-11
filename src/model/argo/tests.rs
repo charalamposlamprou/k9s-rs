@@ -731,11 +731,20 @@ fn a_rollout_with_no_update_refuses_all_four() {
 }
 
 #[test]
-fn a_rollout_paused_by_hand_with_no_update_can_still_be_resumed_and_fully_promoted() {
-    // Paused counts as an update in progress, as the plugin sees it.
+fn a_rollout_paused_by_hand_with_no_update_can_be_resumed_but_not_fully_promoted_or_aborted() {
+    // As the plugin: an update is a pod hash that isn't the stable one; a pause isn't one.
     let r = paused_by_hand(canary_demo_healthy());
     assert_eq!(rollout_refusal(Promote, &r), None);
-    assert_eq!(rollout_refusal(PromoteFull, &r), None);
+    assert_eq!(rollout_refusal(PromoteFull, &r).as_deref(), Some("canary-demo has no update to promote"));
+    assert_eq!(rollout_refusal(Abort, &r).as_deref(), Some("canary-demo has no update to abort"));
+}
+
+#[test]
+fn a_rollout_without_a_name_is_this_rollout() {
+    let mut r = canary_demo_healthy();
+    r.metadata.name = None;
+    assert_eq!(rollout_refusal(Retry, &r).as_deref(), Some("this Rollout isn't aborted"));
+    assert_eq!(rollout_confirm(Abort, &r), "Abort this Rollout? traffic goes back to the stable version");
 }
 
 #[test]
@@ -787,6 +796,36 @@ fn promote_paused_both_ways_unpauses_the_spec_then_clears_the_step() {
     assert_eq!(
         bodies(rollout_patches(Promote, &both)),
         [("spec", json!({"spec": {"paused": false}})), ("status", json!({"status": {"pauseConditions": null}}))]
+    );
+}
+
+/// `canary-demo` paused at step 1 because its analysis was inconclusive.
+fn inconclusive(reason: &str) -> DynamicObject {
+    let mut r = canary_demo();
+    r.data["status"]["pauseConditions"] = json!([{"reason": reason, "startTime": "2026-12-11T09:00:00Z"}]);
+    r
+}
+
+#[test]
+fn promoting_past_an_inconclusive_analysis_skips_it() {
+    for reason in ["InconclusiveAnalysisRun", "AnalysisRunInconclusive"] {
+        let r = inconclusive(reason);
+        assert_eq!(
+            rollout_confirm(Promote, &r),
+            "Promote canary-demo past step 1/8 (20%) (skips the inconclusive analysis)?"
+        );
+        assert_eq!(
+            bodies(rollout_patches(Promote, &r)),
+            [("status", json!({"status": {"pauseConditions": null, "controllerPause": false, "currentStepIndex": 2}}))]
+        );
+    }
+}
+
+#[test]
+fn full_promote_paused_by_hand_unpauses_the_spec_first() {
+    assert_eq!(
+        bodies(rollout_patches(PromoteFull, &paused_by_hand(canary_demo()))),
+        [("spec", json!({"spec": {"paused": false}})), ("status", json!({"status": {"promoteFull": true}}))]
     );
 }
 

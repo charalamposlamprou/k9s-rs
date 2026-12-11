@@ -236,7 +236,8 @@ impl FakeCluster {
         if let Some(obj) = found {
             let mut doc = serde_json::to_value(&*obj).expect("an object is JSON");
             if status_only {
-                let status = patch.get("status").cloned().unwrap_or_default();
+                // No `status` in the patch changes none of it (a null would delete it).
+                let status = patch.get("status").cloned().unwrap_or_else(|| serde_json::json!({}));
                 json_patch::merge(&mut doc, &serde_json::json!({ "status": status }));
             } else {
                 json_patch::merge(&mut doc, patch);
@@ -789,6 +790,20 @@ mod tests {
         let r = fake.patch_status_merge(&cm, Some("shop"), "x", serde_json::json!({})).await;
         assert!(matches!(r, Err(ClusterError::ReadOnly)));
         assert!(fake.patches_status().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_status_patch_without_a_status_keeps_the_stored_one() {
+        let fake = FakeCluster::new();
+        let cm = Registry::builtin().lookup("cm").unwrap().clone();
+        let mut obj = DynamicObject::new("x", &cm.api_resource());
+        obj.metadata.namespace = Some("shop".into());
+        obj.data = serde_json::json!({ "status": { "keep": true } });
+        fake.insert("configmaps", obj);
+        let patch = serde_json::json!({ "metadata": { "labels": { "a": "b" } } });
+        fake.patch_status_merge(&cm, Some("shop"), "x", patch).await.unwrap();
+        let got = fake.get(&cm, Some("shop"), "x").await.unwrap();
+        assert_eq!(got.data["status"], serde_json::json!({ "keep": true }));
     }
 
     #[tokio::test]

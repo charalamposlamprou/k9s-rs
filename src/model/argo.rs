@@ -498,11 +498,30 @@ fn rollout_paused(ro: &DynamicObject) -> bool {
     rollout_paused_by_hand(ro) || !rollout_pause_conditions(ro).is_empty()
 }
 
-/// An update is under way: the pods it makes aren't the stable ones yet, or
-/// it is paused (as the kubectl plugin sees it).
+/// An update is under way: the pods it makes aren't the stable ones yet (as
+/// the kubectl plugin sees it; a pause alone isn't an update).
 fn rollout_updating(ro: &DynamicObject) -> bool {
     let text = |ptr: &str| ro.data.pointer(ptr).and_then(Value::as_str).unwrap_or_default();
-    text("/status/currentPodHash") != text("/status/stableRS") || rollout_paused(ro)
+    text("/status/currentPodHash") != text("/status/stableRS")
+}
+
+/// A pause condition for an analysis that couldn't decide.
+pub fn is_inconclusive_pause(condition: &Value) -> bool {
+    matches!(condition["reason"].as_str(), Some("InconclusiveAnalysisRun" | "AnalysisRunInconclusive"))
+}
+
+/// The canary step a Rollout paused on an inconclusive analysis is at, which
+/// a promote skips (as the plugin does): none for one without a step to go
+/// past.
+fn inconclusive_step(ro: &DynamicObject) -> Option<u32> {
+    let s = rollout_summary(ro);
+    let (index, total) = s.step.filter(|_| s.strategy == "Canary")?;
+    (index < total && rollout_pause_conditions(ro).into_iter().any(is_inconclusive_pause)).then_some(index)
+}
+
+/// The Rollout's name, for the texts.
+fn rollout_name(ro: &DynamicObject) -> &str {
+    ro.metadata.name.as_deref().unwrap_or("this Rollout")
 }
 
 /// What can be asked of an Argo Rollout: each is a patch to it (mostly to
@@ -544,9 +563,10 @@ impl RolloutAction {
 
 /// Why `action` can't be asked of `ro` as it is now, if it can't. An
 /// aborted Rollout is only retried: promoting the version just aborted is
-/// the wrong default (the plugin would).
+/// the wrong default (the plugin would). A Rollout paused by hand with no
+/// update can be resumed, but has nothing to fully promote or abort.
 pub fn rollout_refusal(action: RolloutAction, ro: &DynamicObject) -> Option<String> {
-    let name = ro.metadata.name.as_deref().unwrap_or_default();
+    let name = rollout_name(ro);
     let aborted = rollout_aborted(ro);
     let refusal = match action {
         RolloutAction::Promote | RolloutAction::PromoteFull if aborted => "is aborted; retry it first",
@@ -565,8 +585,9 @@ pub fn rollout_refusal(action: RolloutAction, ro: &DynamicObject) -> Option<Stri
 /// of a full promote are those from the current one (not yet done) to the
 /// last: at `step 1/8`, 7.
 pub fn rollout_confirm(action: RolloutAction, ro: &DynamicObject) -> String {
-    let name = ro.metadata.name.as_deref().unwrap_or_default();
+    let name = rollout_name(ro);
     let s = rollout_summary(ro);
+    let skips = if inconclusive_step(ro).is_some() { " (skips the inconclusive analysis)" } else { "" };
     // A canary's step still to finish, and how many steps from it on.
     let at_step = s.step.filter(|&(index, total)| s.strategy == "Canary" && index < total);
     match action {
@@ -577,8 +598,8 @@ pub fn rollout_confirm(action: RolloutAction, ro: &DynamicObject) -> String {
             format!("Promote {name}: switch traffic to the new version?")
         }
         RolloutAction::Promote => match (at_step, s.weight) {
-            (Some((index, total)), Some(w)) => format!("Promote {name} past step {index}/{total} ({w}%)?"),
-            (Some((index, total)), None) => format!("Promote {name} past step {index}/{total}?"),
+            (Some((index, total)), Some(w)) => format!("Promote {name} past step {index}/{total} ({w}%){skips}?"),
+            (Some((index, total)), None) => format!("Promote {name} past step {index}/{total}{skips}?"),
             (None, _) => format!("Promote {name}?"),
         },
         RolloutAction::PromoteFull => match at_step {
@@ -604,23 +625,24 @@ pub enum RolloutPatch {
     Status(Value),
 }
 
-/// The patches that ask for `action` on `ro`, in the order to send them. A
-/// promote unpauses the spec if paused by hand, then clears the pause
-/// conditions if any: both when paused both ways.
+/// The patches that ask for `action` on `ro`, in the order to send them, as
+/// the plugin sends them. A promote or full promote first unpauses the spec
+/// if paused by hand. Then a promote clears the pause conditions if any
+/// (past an inconclusive analysis, it also moves to the next step and lifts
+/// the controller's pause); a full promote asks for `promoteFull`.
 pub fn rollout_patches(action: RolloutAction, ro: &DynamicObject) -> Vec<RolloutPatch> {
     let status = |s: Value| RolloutPatch::Status(json!({ "status": s }));
+    let unpause = rollout_paused_by_hand(ro).then(|| RolloutPatch::Spec(json!({"spec": {"paused": false}})));
     match action {
         RolloutAction::Promote => {
-            let mut out = Vec::new();
-            if rollout_paused_by_hand(ro) {
-                out.push(RolloutPatch::Spec(json!({"spec": {"paused": false}})));
-            }
-            if !rollout_pause_conditions(ro).is_empty() {
-                out.push(status(json!({"pauseConditions": null})));
-            }
-            out
+            let clear = match inconclusive_step(ro) {
+                Some(i) => Some(json!({"pauseConditions": null, "controllerPause": false, "currentStepIndex": i + 1})),
+                None if !rollout_pause_conditions(ro).is_empty() => Some(json!({"pauseConditions": null})),
+                None => None,
+            };
+            unpause.into_iter().chain(clear.map(status)).collect()
         }
-        RolloutAction::PromoteFull => vec![status(json!({"promoteFull": true}))],
+        RolloutAction::PromoteFull => unpause.into_iter().chain([status(json!({"promoteFull": true}))]).collect(),
         RolloutAction::Abort => vec![status(json!({"abort": true}))],
         RolloutAction::Retry => vec![status(json!({"abort": false}))],
     }

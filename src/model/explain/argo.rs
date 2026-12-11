@@ -12,8 +12,8 @@ use serde_json::Value;
 use super::{Evidence, Finding, Group, Severity, finding, object_evidence};
 use crate::model::age;
 use crate::model::argo::{
-    RolloutSummary, app_summary, remote_cluster, rollout_aborted, rollout_pause_conditions, rollout_paused_by_hand,
-    rollout_summary,
+    RolloutSummary, app_summary, is_inconclusive_pause, remote_cluster, rollout_aborted, rollout_pause_conditions,
+    rollout_paused_by_hand, rollout_summary,
 };
 use crate::model::registry::{ObjectRef, Registry};
 
@@ -159,9 +159,7 @@ fn rollout_place_finding(r: &Resource, ro: &DynamicObject, now: i64) -> Finding 
     if by_hand || !conditions.is_empty() {
         let at_step = conditions.iter().all(|c| c["reason"].as_str() == Some("CanaryPauseStep"));
         let timed = s.step.filter(|_| !by_hand && at_step).and_then(|(index, _)| pause_duration(ro, index));
-        let inconclusive = conditions
-            .iter()
-            .any(|c| matches!(c["reason"].as_str(), Some("InconclusiveAnalysisRun" | "AnalysisRunInconclusive")));
+        let inconclusive = conditions.iter().any(|c| is_inconclusive_pause(c));
         let until = match timed {
             Some(dur) => format!("resumes by itself after {dur}"),
             None if inconclusive => "analysis inconclusive".to_owned(),
