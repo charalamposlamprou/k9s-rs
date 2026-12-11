@@ -167,8 +167,9 @@ fn login_failed(err: &str) -> String {
 /// What editing the config file came to.
 #[derive(Debug, PartialEq)]
 pub enum ConfigEdit {
-    /// It parsed and the file now holds it: the config and its warnings.
-    Saved(Config, Vec<String>),
+    /// It parsed and the file now holds it: the config, its warnings, and
+    /// whether the help on top was brought up to date.
+    Saved(Config, Vec<String>, bool),
     /// Nothing changed: nothing was written.
     Unchanged,
     /// The user saved a broken file, then gave up (saved it again with no
@@ -182,7 +183,10 @@ const CONFIG_ERROR: &str = "# error: ";
 /// (atomically) only by text that parses; a broken one reopens with the
 /// error on top until it parses, is put back as it was, or is saved again
 /// unchanged (given up). A missing file starts from [`TEMPLATE`]; its
-/// directory is made only when the result is saved.
+/// directory is made only when the result is saved. A file that starts
+/// with an earlier version's help is shown with the current help instead
+/// ([`config::refresh_help`]); saved, that is what the file gets, and quit
+/// without saving, the file is left as it was.
 pub async fn edit_config(path: &Path) -> Result<ConfigEdit, String> {
     edit_config_with(&editor(), path)
 }
@@ -243,17 +247,28 @@ fn config_loop(
     keep_copy: &mut bool,
 ) -> Result<ConfigEdit, String> {
     let (program, args) = editor.split_first().ok_or("no editor set")?;
-    let mut content = original.to_owned();
+    let refreshed = config::refresh_help(original);
+    let help_updated = refreshed.is_some();
+    let mut content = refreshed.unwrap_or_else(|| original.to_owned());
     // What the user last tried, and why it failed.
     let mut last: Option<(String, String)> = None;
     loop {
         write_private(copy, &content).map_err(|e| format!("writing {}: {e}", copy.display()))?;
+        // The first round of a refreshed file: the copy's time, put in the
+        // past so that any save moves it (`None` if it couldn't be).
+        let refresh_shown = help_updated && last.is_none();
+        let stamp = if refresh_shown { backdate(copy) } else { None };
         let status =
             Command::new(program).args(args).arg(copy).status().map_err(|e| format!("starting {program}: {e}"))?;
         if !status.success() {
             return Err(format!("{program} exited with {status}; the config was not changed"));
         }
         let edited = fs::read_to_string(copy).map_err(|e| format!("reading {}: {e}", copy.display()))?;
+        // Only the help was changed, by us, and the editor quit without
+        // saving: as if nothing had been shown.
+        if refresh_shown && edited == content && (stamp.is_none() || modified(copy) == stamp) {
+            return Ok(ConfigEdit::Unchanged);
+        }
         let body = strip_config_errors(&edited);
         if body.trim_end() == original.trim_end() {
             return Ok(ConfigEdit::Unchanged);
@@ -268,7 +283,9 @@ fn config_loop(
                 if let Err(e) = config::save(path, &body) {
                     return Err(keep_failed_edit(path, copy, &body, e, keep_copy));
                 }
-                return Ok(ConfigEdit::Saved(config, warnings));
+                let crlf = TEMPLATE.replace('\n', "\r\n");
+                let kept_help = help_updated && (body.starts_with(TEMPLATE) || body.starts_with(&crlf));
+                return Ok(ConfigEdit::Saved(config, warnings, kept_help));
             }
             Err(err) => {
                 let header: String = err.lines().map(|l| format!("{CONFIG_ERROR}{l}\n")).collect();
@@ -277,6 +294,19 @@ fn config_loop(
             }
         }
     }
+}
+
+/// Sets the file's modified time a few seconds back (more than a coarse
+/// clock's tick), so a save, even of the same text, shows as a new time.
+/// The time as the file now has it, or `None` if it couldn't be set.
+fn backdate(path: &Path) -> Option<std::time::SystemTime> {
+    let past = std::time::SystemTime::now().checked_sub(std::time::Duration::from_secs(10))?;
+    fs::File::options().write(true).open(path).and_then(|f| f.set_modified(past)).ok()?;
+    modified(path)
+}
+
+fn modified(path: &Path) -> Option<std::time::SystemTime> {
+    fs::metadata(path).and_then(|m| m.modified()).ok()
 }
 
 /// The text without the `# error:` lines put on top of it.
@@ -514,9 +544,10 @@ mod tests {
 
     /// A config dir and a fake editor. Round `n` of the editor copies what
     /// it was shown to `saw<n>`, then writes `<n>` over the file if that
-    /// fixture exists (else saves it as it was), and exits with the code
-    /// in `exit` if there is one. No environment variable: the editor is
-    /// passed in, so tests can run in parallel.
+    /// fixture exists, else saves it unchanged if `touch<n>` exists (else
+    /// quits without saving), and exits with the code in `exit` if there
+    /// is one. No environment variable: the editor is passed in, so tests
+    /// can run in parallel.
     struct Fake {
         dir: PathBuf,
         editor: Vec<String>,
@@ -532,6 +563,7 @@ mod tests {
                 &script,
                 "#!/bin/sh\nd=$(dirname \"$0\")\nn=$(( $(cat \"$d/n\" 2>/dev/null || echo 0) + 1 ))\necho $n > \"$d/n\"\n\
                  cp \"$1\" \"$d/saw$n\"\n[ -f \"$d/$n\" ] && cat \"$d/$n\" > \"$1\"\n\
+                 [ -f \"$d/touch$n\" ] && touch \"$1\"\n\
                  [ -f \"$d/exit\" ] && exit $(cat \"$d/exit\")\nexit 0\n",
             )
             .unwrap();
@@ -542,6 +574,12 @@ mod tests {
         /// What round `n` saves.
         fn round(&self, n: usize, text: &str) -> &Self {
             fs::write(self.dir.join("ed").join(n.to_string()), text).unwrap();
+            self
+        }
+
+        /// Round `n` saves the file as it was shown.
+        fn save_unchanged(&self, n: usize) -> &Self {
+            fs::write(self.dir.join("ed").join(format!("touch{n}")), "").unwrap();
             self
         }
 
@@ -581,7 +619,7 @@ mod tests {
         let path = fake.dir.join("config.toml");
         fs::write(&path, "skin = \"dark\"\n").unwrap();
         fake.round(1, "skin = \"light\"\nnope = 1\n");
-        let Ok(ConfigEdit::Saved(config, warnings)) = fake.edit(&path) else { panic!() };
+        let Ok(ConfigEdit::Saved(config, warnings, false)) = fake.edit(&path) else { panic!() };
         assert_eq!(config.skin, Some(crate::config::Skin::Light));
         assert_eq!(warnings, ["config: unknown key \"nope\" ignored"]);
         assert_eq!(fs::read_to_string(&path).unwrap(), "skin = \"light\"\nnope = 1\n");
@@ -632,7 +670,7 @@ mod tests {
         fs::write(&path, "skin = \"dark\"\n").unwrap();
         // Round 2 keeps the old error lines: they are dropped before parsing.
         fake.round(1, "skin = \n").round(2, "# error: old\nreadonly = true\n");
-        let Ok(ConfigEdit::Saved(config, _)) = fake.edit(&path) else { panic!() };
+        let Ok(ConfigEdit::Saved(config, _, false)) = fake.edit(&path) else { panic!() };
         assert_eq!(config.readonly, Some(true));
         let second = fake.saw(2);
         assert!(second.starts_with("# error: TOML parse error at line 1"), "{second}");
@@ -665,10 +703,90 @@ mod tests {
         assert!(matches!(fake.edit(&path), Ok(ConfigEdit::Discarded(_))));
         assert!(!path.parent().unwrap().exists(), "no dir for a discarded edit");
         fake.round(4, "readonly = true\n");
-        let Ok(ConfigEdit::Saved(config, _)) = fake.edit(&path) else { panic!() };
+        let Ok(ConfigEdit::Saved(config, _, false)) = fake.edit(&path) else { panic!() };
         assert_eq!(config.readonly, Some(true));
         assert_eq!(fs::read_to_string(&path).unwrap(), "readonly = true\n");
         assert_eq!(fake.left_in(&fake.dir), ["k9s-rs"]);
+    }
+
+    /// A config written by v0.35: its help, then the user's own section.
+    fn v035_config() -> String {
+        format!("{}[[context]]\nmatch = \"*local*\"\nbadge_color = \"red\"\n", crate::config::PAST_HELP[2])
+    }
+
+    #[test]
+    fn old_help_is_refreshed_in_the_editor_and_saved_with_the_rest_untouched() {
+        let fake = Fake::new("refresh-save");
+        let path = fake.dir.join("config.toml");
+        let old = v035_config();
+        fs::write(&path, &old).unwrap();
+        let refreshed = crate::config::refresh_help(&old).unwrap();
+        fake.save_unchanged(1);
+        let Ok(ConfigEdit::Saved(config, _, true)) = fake.edit(&path) else { panic!() };
+        assert_eq!(fake.saw(1), refreshed, "the editor shows the new help");
+        assert_eq!(fs::read_to_string(&path).unwrap(), refreshed);
+        assert!(refreshed.starts_with(crate::config::TEMPLATE));
+        assert!(refreshed.ends_with("\n[[context]]\nmatch = \"*local*\"\nbadge_color = \"red\"\n"));
+        assert_eq!(config.contexts[0].pattern, "*local*");
+        assert_eq!(fake.left_in(&fake.dir), ["config.toml"]);
+    }
+
+    #[test]
+    fn old_help_with_a_change_of_the_users_own_is_saved_refreshed() {
+        let fake = Fake::new("refresh-change");
+        let path = fake.dir.join("config.toml");
+        fs::write(&path, v035_config()).unwrap();
+        let changed = format!("{}readonly = true\n", crate::config::TEMPLATE);
+        fake.round(1, &changed);
+        let Ok(ConfigEdit::Saved(config, _, true)) = fake.edit(&path) else { panic!() };
+        assert_eq!(config.readonly, Some(true));
+        assert_eq!(fs::read_to_string(&path).unwrap(), changed);
+    }
+
+    #[test]
+    fn old_help_shown_but_not_saved_leaves_the_file_as_it_was() {
+        let fake = Fake::new("refresh-quit");
+        let path = fake.dir.join("config.toml");
+        let old = v035_config();
+        fs::write(&path, &old).unwrap();
+        let before = fs::metadata(&path).unwrap().modified().unwrap();
+        assert_eq!(fake.edit(&path), Ok(ConfigEdit::Unchanged));
+        assert!(fake.saw(1).starts_with(crate::config::TEMPLATE));
+        assert_eq!(fs::read(&path).unwrap(), old.as_bytes());
+        assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), before);
+        assert_eq!(fake.left_in(&fake.dir), ["config.toml"]);
+    }
+
+    #[test]
+    fn edited_or_current_help_is_shown_as_it_is() {
+        for (name, help) in [
+            ("refresh-current", crate::config::TEMPLATE.to_owned()),
+            ("refresh-edited", crate::config::PAST_HELP[2].replacen("# Colours", "# My colours", 1)),
+        ] {
+            let fake = Fake::new(name);
+            let path = fake.dir.join("config.toml");
+            let text = format!("{help}skin = \"dark\"\n");
+            fs::write(&path, &text).unwrap();
+            fake.save_unchanged(1);
+            assert_eq!(fake.edit(&path), Ok(ConfigEdit::Unchanged));
+            assert_eq!(fake.saw(1), text);
+            let changed = format!("{help}skin = \"light\"\n");
+            fake.round(2, &changed);
+            let Ok(ConfigEdit::Saved(_, _, false)) = fake.edit(&path) else { panic!("{name}") };
+            assert_eq!(fs::read_to_string(&path).unwrap(), changed);
+        }
+    }
+
+    #[test]
+    fn old_help_with_a_broken_edit_reopens_and_giving_up_writes_nothing() {
+        let fake = Fake::new("refresh-broken");
+        let path = fake.dir.join("config.toml");
+        let old = v035_config();
+        fs::write(&path, &old).unwrap();
+        fake.round(1, &format!("{}skin = \"pink\"\n", crate::config::TEMPLATE));
+        assert!(matches!(fake.edit(&path), Ok(ConfigEdit::Discarded(_))));
+        assert_eq!(fake.rounds(), 2);
+        assert_eq!(fs::read(&path).unwrap(), old.as_bytes());
     }
 
     #[test]

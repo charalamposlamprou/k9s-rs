@@ -9,6 +9,9 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
+mod past_help;
+pub use past_help::PAST_HELP;
+
 const TOP_KEYS: &[&str] =
     &["default_namespace", "default_view", "readonly", "skin", "update_check", "aliases", "context", "guardrail"];
 const CONTEXT_KEYS: &[&str] = &["match", "readonly", "skin", "default_namespace", "alias"];
@@ -47,52 +50,57 @@ impl Skin {
     }
 }
 
-/// What a guardrail can apply to. Not `Action`: that is the app keymap's.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GuardAction {
-    Delete,
-    Kill,
-    Edit,
-    Shell,
-    Scale,
-    Restart,
-    Cordon,
-    Drain,
-    Trigger,
-    Rollback,
+/// Declares [`GuardAction`] from one list of variants and their names in the
+/// config, so [`GuardAction::ALL`] (and the template's list, tested against
+/// it) can't miss one.
+macro_rules! guard_actions {
+    ($($(#[$doc:meta])* $variant:ident = $name:literal,)*) => {
+        /// What a guardrail can apply to. Not `Action`: that is the app keymap's.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum GuardAction {
+            $($(#[$doc])* $variant,)*
+        }
+
+        impl GuardAction {
+            /// Every action, in the order the template lists them.
+            pub const ALL: &[GuardAction] = &[$(GuardAction::$variant),*];
+
+            /// Its name in the config.
+            pub fn name(self) -> &'static str {
+                match self {
+                    $(GuardAction::$variant => $name,)*
+                }
+            }
+        }
+    };
+}
+
+guard_actions! {
+    Delete = "delete",
+    Kill = "kill",
+    Edit = "edit",
+    Shell = "shell",
+    Scale = "scale",
+    Restart = "restart",
+    Cordon = "cordon",
+    Drain = "drain",
+    Trigger = "trigger",
+    Rollback = "rollback",
     /// An Argo CD Application: refresh or hard refresh.
-    Refresh,
-    Sync,
+    Refresh = "refresh",
+    Sync = "sync",
     /// An Argo CD Application's running operation.
-    Terminate,
+    Terminate = "terminate",
     /// An Argo Rollout: promote or full promote.
-    Promote,
-    Abort,
+    Promote = "promote",
+    Abort = "abort",
     /// An aborted Rollout's update, started again.
-    Retry,
+    Retry = "retry",
 }
 
 impl GuardAction {
     pub fn parse(name: &str) -> Option<GuardAction> {
-        Some(match name {
-            "delete" => GuardAction::Delete,
-            "kill" => GuardAction::Kill,
-            "edit" => GuardAction::Edit,
-            "shell" => GuardAction::Shell,
-            "scale" => GuardAction::Scale,
-            "restart" => GuardAction::Restart,
-            "cordon" => GuardAction::Cordon,
-            "drain" => GuardAction::Drain,
-            "trigger" => GuardAction::Trigger,
-            "rollback" => GuardAction::Rollback,
-            "refresh" => GuardAction::Refresh,
-            "sync" => GuardAction::Sync,
-            "terminate" => GuardAction::Terminate,
-            "promote" => GuardAction::Promote,
-            "abort" => GuardAction::Abort,
-            "retry" => GuardAction::Retry,
-            _ => return None,
-        })
+        GuardAction::ALL.iter().copied().find(|a| a.name() == name)
     }
 }
 
@@ -352,7 +360,8 @@ pub fn load(explicit: Option<&Path>) -> Result<(Config, Vec<String>), String> {
 }
 
 /// What `e` in `:config` opens when there is no file yet: every setting,
-/// commented out, so as saved it is an empty config.
+/// commented out, so as saved it is an empty config. Changing it? Add the
+/// old text to [`PAST_HELP`], so files that start with it are refreshed.
 pub const TEMPLATE: &str = r##"# k9s-rs config. Every setting below is commented out: remove the "# " in
 # front of one to turn it on. Saved from k9s-rs (e in :config), it applies at
 # once; a file that doesn't parse is never saved.
@@ -377,8 +386,14 @@ pub const TEMPLATE: &str = r##"# k9s-rs config. Every setting below is commented
 # dp = "deployments"
 # web = "pods shop app=web"
 
-# Per context, matched by glob on its name. For each key, the first
-# matching section that sets it wins.
+# Per context, matched on its name: `*` is any text, `?` one character; the
+# pattern must match the whole name, and case matters. For each key, the
+# first matching section that sets it wins, so put exceptions first: here
+# preprod contexts stay writable, other prod ones are read-only.
+# [[context]]
+# match = "*preprod*"
+# readonly = false
+#
 # [[context]]
 # match = "*prod*"
 # alias = "payments-eu"
@@ -386,9 +401,10 @@ pub const TEMPLATE: &str = r##"# k9s-rs config. Every setting below is commented
 # skin = "light"
 # default_namespace = "payments"
 
-# Stop or slow down changes. Empty or left out means any; entries are globs.
+# Stop or slow down changes. Empty or left out means any; entries are globs
+# (as above).
 # Actions: delete kill edit shell scale restart cordon drain trigger rollback
-# refresh sync terminate.
+# refresh sync terminate promote abort retry.
 # Use deny = true to refuse, or (instead) confirm = "type-name" to ask for
 # the object's name.
 # [[guardrail]]
@@ -399,6 +415,21 @@ pub const TEMPLATE: &str = r##"# k9s-rs config. Every setting below is commented
 # deny = true
 # reason = "never delete in prod"
 "##;
+
+/// `text` with its help brought up to date: when it starts with a help
+/// block an earlier k9s-rs wrote ([`PAST_HELP`]), exactly, that block is
+/// replaced by [`TEMPLATE`] and the rest is kept byte for byte. CRLF line
+/// ends (all of the block's) are kept too. `None` when there's nothing to
+/// update: no old block, or one the user has edited.
+pub fn refresh_help(text: &str) -> Option<String> {
+    PAST_HELP.iter().find_map(|old| {
+        if let Some(rest) = text.strip_prefix(old) {
+            return Some(format!("{TEMPLATE}{rest}"));
+        }
+        let rest = text.strip_prefix(&old.replace('\n', "\r\n"))?;
+        Some(format!("{}{rest}", TEMPLATE.replace('\n', "\r\n")))
+    })
+}
 
 /// Writes the config file atomically: a temp file in the same directory,
 /// then a rename, so the file is either the old text or the new. Creates
@@ -1051,13 +1082,75 @@ readonly = false
         assert!(c.skin.is_some() && c.readonly.is_some() && c.update_check.is_some());
         assert!(c.default_namespace.is_some() && c.default_view.is_some());
         assert!(!c.aliases.is_empty());
-        let ctx = &c.contexts[0];
+        let ctx = c.contexts.last().unwrap();
         assert!(!ctx.pattern.is_empty());
         assert!(ctx.alias.is_some());
         assert!(ctx.readonly.is_some() && ctx.skin.is_some() && ctx.default_namespace.is_some());
         let g = &c.guardrails[0];
         assert!(!g.contexts.is_empty() && !g.namespaces.is_empty() && !g.resources.is_empty());
         assert!(!g.actions.is_empty() && g.reason.is_some());
+    }
+
+    #[test]
+    fn the_template_lists_every_guardrail_action() {
+        let from = TEMPLATE.find("# Actions: ").expect("an Actions line") + "# Actions: ".len();
+        let end = from + TEMPLATE[from..].find('.').expect("the list ends with a full stop");
+        let listed: Vec<&str> = TEMPLATE[from..end].split_whitespace().filter(|w| *w != "#").collect();
+        let every: Vec<&str> = GuardAction::ALL.iter().map(|a| a.name()).collect();
+        assert_eq!(listed, every);
+        for a in GuardAction::ALL {
+            assert_eq!(GuardAction::parse(a.name()), Some(*a));
+        }
+    }
+
+    #[test]
+    fn the_template_explains_context_matching_with_the_exception_first() {
+        for words in ["`*` is any text", "`?` one character", "whole name", "case matters", "first matching section"] {
+            assert!(TEMPLATE.contains(words), "{words:?} in {TEMPLATE}");
+        }
+        let (c, _) = parse(&uncommented(TEMPLATE)).unwrap();
+        let patterns: Vec<_> = c.contexts.iter().map(|s| (s.pattern.as_str(), s.readonly)).collect();
+        assert_eq!(patterns, [("*preprod*", Some(false)), ("*prod*", Some(true))]);
+        assert!(!TEMPLATE.contains("badge"), "{TEMPLATE}");
+    }
+
+    const MINE: &str = "[[context]]\nmatch = \"*local*\"\nbadge_color = \"red\"\n";
+
+    #[test]
+    fn every_past_help_block_is_replaced_and_the_rest_kept() {
+        assert_eq!(PAST_HELP.len(), 4);
+        for old in PAST_HELP {
+            assert_eq!(refresh_help(&format!("{old}{MINE}")), Some(format!("{TEMPLATE}{MINE}")));
+            assert_eq!(refresh_help(old), Some(TEMPLATE.to_owned()));
+        }
+        // The rest is kept byte for byte, odd bytes and all.
+        let rest = "\n\n# my own note\r\nskin = \"dark\"   \n\t\n";
+        assert_eq!(refresh_help(&format!("{}{rest}", PAST_HELP[0])), Some(format!("{TEMPLATE}{rest}")));
+    }
+
+    #[test]
+    fn a_crlf_past_help_block_is_replaced_with_crlf_help() {
+        let crlf = |s: &str| s.replace('\n', "\r\n");
+        let text = format!("{}{}", crlf(PAST_HELP[2]), crlf(MINE));
+        assert_eq!(refresh_help(&text), Some(format!("{}{}", crlf(TEMPLATE), crlf(MINE))));
+    }
+
+    #[test]
+    fn an_edited_or_current_help_block_is_left_alone() {
+        assert_eq!(refresh_help(&format!("{TEMPLATE}{MINE}")), None);
+        assert_eq!(refresh_help(TEMPLATE), None);
+        assert!(!PAST_HELP.contains(&TEMPLATE));
+        for old in PAST_HELP {
+            let edited = old.replacen("# Colours", "# Colors", 1);
+            assert_ne!(edited, old);
+            assert_eq!(refresh_help(&format!("{edited}{MINE}")), None);
+            // Cut short, or not at the very start.
+            assert_eq!(refresh_help(&old[..old.len() - 2]), None);
+            assert_eq!(refresh_help(&format!("\n{old}")), None);
+            assert_eq!(refresh_help(&format!("{MINE}{old}")), None);
+        }
+        assert_eq!(refresh_help(""), None);
+        assert_eq!(refresh_help(MINE), None);
     }
 
     #[test]
