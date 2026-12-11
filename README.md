@@ -290,8 +290,10 @@ Everything is read from the Kubernetes objects: k9s-rs never calls Argo CD's API
   Rollouts in its namespace while the view is open.
 - **`X` explain** says what is wrong, worst first: a failed sync with the resource Argo CD
   rejected, a comparison error (bad repo or path), out-of-sync resources (and that auto-sync
-  is off), a degraded resource down to the pod's reason and last output, and, on an
-  app-of-apps, the child Applications that are unhealthy. Healthy apps cost no extra reads
+  is off, or on without self-heal so changes made outside git stay), a degraded resource
+  down to the pod's reason and last output, a paused Rollout's step, weight and what it
+  waits for (`paused at step 1/8 (20%), until promoted`; one still progressing is a note),
+  and, on an app-of-apps, the child Applications that are unhealthy. Healthy apps cost no extra reads
   (an app of apps lists its children once). An app on another cluster is explained from its
   own status, without looking its resources up.
   `k9s-rs explain applications/<name> -n <ns>` prints the same report.

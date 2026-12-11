@@ -18,7 +18,7 @@ use crate::app::views::is_error;
 use crate::app::{LogView, ObjectRef};
 use crate::cluster::{Cluster, LogOpts, LogTarget};
 use crate::model::columns::selector_string;
-use crate::model::explain::argo::{MAX_DEEP, child_apps, deep_candidates, failed_jobs};
+use crate::model::explain::argo::{MAX_DEEP, child_apps, deep_candidates, failed_jobs, rollout_candidates};
 use crate::model::explain::{ExplainInput, LastRun, MAX_CLAIMS, explain, last_runs, unplaced_pods, wants_nodes};
 use crate::model::registry::{Registry, ResourceKind};
 
@@ -80,8 +80,9 @@ impl ExplainKinds {
 /// fetched at the same time, each claim and run in parallel.
 ///
 /// An Argo CD Application's also has its child apps (an app of apps) and
-/// up to [`MAX_DEEP`] deep explains of its broken workloads and pods (see
-/// [`app_extras`]); a healthy app needs neither, so nothing more is fetched.
+/// up to [`MAX_DEEP`] deep explains of its broken workloads and pods, and
+/// up to as many of its paused or progressing Rollouts (see [`app_extras`]);
+/// a healthy app needs none of that, so nothing more is fetched.
 pub async fn gather(
     cluster: &dyn Cluster,
     registry: &Registry,
@@ -100,9 +101,11 @@ pub async fn gather(
 const DEEP_TIMEOUT: Duration = Duration::from_secs(5);
 /// An app of apps' child apps that take longer are left out.
 const CHILDREN_TIMEOUT: Duration = Duration::from_secs(2);
+/// An app's paused or progressing Rollout that takes longer is left out.
+const ROLLOUT_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Fills an Application's child apps (one list per namespace they live in)
-/// and its deep explains, all at the same time. What fails is left out;
+/// Fills an Application's child apps (one list per namespace they live in),
+/// its deep explains and its paused or progressing Rollouts, all at the same time. What fails is left out;
 /// what doesn't come in time too, and `timed_out` says so.
 async fn app_extras(cluster: &dyn Cluster, registry: &Registry, target: &ObjectRef, input: &mut ExplainInput) {
     let app = &input.target;
@@ -141,8 +144,27 @@ async fn app_extras(cluster: &dyn Cluster, registry: &Registry, target: &ObjectR
             Err(_) => None,
         }
     }));
-    let (children, deep) = futures::join!(children, deep);
-    input.timed_out = children.iter().any(Option::is_none) || deep.iter().any(Option::is_none);
+    let rollout_kind = registry.lookup_kind("argoproj.io", "Rollout");
+    let wanted_rollouts = rollout_kind.map(|_| rollout_candidates(app)).unwrap_or_default();
+    let rollouts = join_all(wanted_rollouts.into_iter().take(MAX_DEEP).filter_map(|(ns, name)| {
+        let kind = rollout_kind?;
+        Some(async move {
+            let ns = (kind.namespaced && !ns.is_empty()).then_some(ns);
+            match tokio::time::timeout(ROLLOUT_TIMEOUT, cluster.get(kind, ns.as_deref(), &name)).await {
+                Ok(Ok(found)) => Some(Some(found)),
+                Ok(Err(e)) => {
+                    tracing::debug!("rollout {name}: {e}");
+                    Some(None)
+                }
+                Err(_) => None,
+            }
+        })
+    }));
+    let (children, deep, rollouts) = futures::join!(children, deep, rollouts);
+    input.timed_out = children.iter().any(Option::is_none)
+        || deep.iter().any(Option::is_none)
+        || rollouts.iter().any(Option::is_none);
+    input.rollouts = rollouts.into_iter().flatten().flatten().collect();
     input.children = children
         .into_iter()
         .flatten()
@@ -209,6 +231,7 @@ async fn gather_one(
         previous_tail: HashMap::new(),
         nodes: Vec::new(),
         deep: Vec::new(),
+        rollouts: Vec::new(),
         timed_out,
         now,
     };
@@ -1293,6 +1316,54 @@ mod tests {
         let input = gather(&c, &registry, &rollout_target("web"), 0).await.unwrap();
         let pods: Vec<_> = input.pods.iter().filter_map(|p| p.metadata.name.clone()).collect();
         assert_eq!(pods, ["web-1"]);
+    }
+
+    /// An app managing the Rollout `shop/web`, with that health.
+    fn app_with_rollout(health: &str) -> DynamicObject {
+        application(
+            "canary",
+            json!([{"group": "argoproj.io", "version": "v1alpha1", "kind": "Rollout", "namespace": "shop",
+                "name": "web", "status": "OutOfSync", "health": {"status": health}}]),
+        )
+    }
+
+    fn paused_rollout() -> DynamicObject {
+        obj(json!({"apiVersion": "argoproj.io/v1alpha1", "kind": "Rollout",
+            "metadata": {"name": "web", "namespace": "shop", "uid": "r1"},
+            "spec": {"strategy": {"canary": {"steps": [{"setWeight": 20}, {"pause": {}}]}}},
+            "status": {"phase": "Paused", "currentStepIndex": 1,
+                "pauseConditions": [{"reason": "CanaryPauseStep", "startTime": "2026-01-01T00:00:00Z"}]}}))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn gather_an_app_reads_its_paused_rollout() {
+        let mut c = FakeCluster::new();
+        c.insert("applications", app_with_rollout("Suspended"));
+        c.insert("rollouts", paused_rollout());
+        let registry = with_rollouts();
+        let input = gather(&c, &registry, &app_target("canary"), 0).await.unwrap();
+        let names: Vec<_> = input.rollouts.iter().filter_map(|r| r.metadata.name.clone()).collect();
+        assert_eq!(names, ["web"]);
+        assert!(input.deep.is_empty() && !input.timed_out);
+        // One that can't be read is left out; one that doesn't come in time, said.
+        c.get_gone = vec!["web".into()];
+        let input = gather(&c, &registry, &app_target("canary"), 0).await.unwrap();
+        assert!(input.rollouts.is_empty() && !input.timed_out);
+        c.get_gone = vec![];
+        c.get_hanging = vec!["web".into()];
+        let input = gather(&c, &registry, &app_target("canary"), 0).await.unwrap();
+        assert!(input.rollouts.is_empty() && input.timed_out);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn gather_a_healthy_apps_rollout_is_not_read() {
+        let mut c = FakeCluster::new();
+        c.insert("applications", app_with_rollout("Healthy"));
+        c.insert("rollouts", paused_rollout());
+        // Asked for, it would never come.
+        c.get_hanging = vec!["web".into()];
+        let input = gather(&c, &with_rollouts(), &app_target("canary"), 0).await.unwrap();
+        assert!(input.rollouts.is_empty() && !input.timed_out);
     }
 
     #[test]

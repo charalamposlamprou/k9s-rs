@@ -11,7 +11,7 @@ use serde_json::Value;
 
 use super::{Evidence, Finding, Group, Severity, finding, object_evidence};
 use crate::model::age;
-use crate::model::argo::{app_summary, remote_cluster, rollout_summary};
+use crate::model::argo::{RolloutSummary, app_summary, remote_cluster, rollout_summary};
 use crate::model::registry::{ObjectRef, Registry};
 
 /// Deep explains per Application explain, at most.
@@ -59,6 +59,12 @@ impl Resource<'_> {
 
     fn is_app(&self) -> bool {
         self.group == "argoproj.io" && self.kind == "Application"
+    }
+
+    /// A Rollout Argo CD says is Suspended (paused) or Progressing: where it
+    /// is in its update is read from it.
+    fn is_rollout_under_way(&self) -> bool {
+        self.group == "argoproj.io" && self.kind == "Rollout" && matches!(self.health, "Suspended" | "Progressing")
     }
 
     /// Its health is a problem: not Healthy, Progressing or Suspended.
@@ -110,6 +116,88 @@ pub fn deep_candidates(app: &DynamicObject) -> Vec<(String, String, String, Stri
     found.into_iter().map(|r| (r.group.into(), r.kind.into(), r.namespace.into(), r.name.into())).collect()
 }
 
+/// The Rollouts of `app` Argo CD says are Suspended (paused) or
+/// Progressing, as `(namespace, name)`: where each is in its update is read
+/// from it. None for an app on another cluster; the caller takes [`MAX_DEEP`].
+pub fn rollout_candidates(app: &DynamicObject) -> Vec<(String, String)> {
+    if remote_cluster(app).is_some() {
+        return Vec::new();
+    }
+    resources(app)
+        .into_iter()
+        .filter(Resource::is_rollout_under_way)
+        .map(|r| (r.namespace.into(), r.name.into()))
+        .collect()
+}
+
+/// The line of an app's OutOfSync finding when Argo CD won't undo drift.
+const NO_SELF_HEAL: &str = "auto-sync is on without self-heal: changes made outside git stay until the next git change";
+
+/// ` at step 1/8 (20%)` or ` (blueGreen)`, after `paused`.
+fn paused_place(s: &RolloutSummary) -> String {
+    match (s.strategy, s.step, s.weight) {
+        ("Canary", Some((index, total)), Some(w)) => format!(" at step {index}/{total} ({w}%)"),
+        ("Canary", Some((index, total)), None) => format!(" at step {index}/{total}"),
+        ("Canary", None, Some(w)) => format!(" at {w}%"),
+        ("BlueGreen", _, _) => " (blueGreen)".to_owned(),
+        _ => String::new(),
+    }
+}
+
+/// An app's Rollout `r`, read as `ro`: paused (a warning: it waits for a
+/// promote, resumes by itself after a timed pause step, or waits on an
+/// inconclusive analysis), else where its
+/// update is (a note).
+fn rollout_place_finding(r: &Resource, ro: &DynamicObject, now: i64) -> Finding {
+    let d = &ro.data;
+    let s = rollout_summary(ro);
+    let evidence = object_evidence("rollouts", ro);
+    let by_hand = d.pointer("/spec/paused").and_then(Value::as_bool).unwrap_or(false);
+    let conditions: Vec<&Value> =
+        d.pointer("/status/pauseConditions").and_then(Value::as_array).into_iter().flatten().collect();
+    if by_hand || !conditions.is_empty() {
+        let at_step = conditions.iter().all(|c| c["reason"].as_str() == Some("CanaryPauseStep"));
+        let timed = s.step.filter(|_| !by_hand && at_step).and_then(|(index, _)| pause_duration(ro, index));
+        let inconclusive = conditions
+            .iter()
+            .any(|c| matches!(c["reason"].as_str(), Some("InconclusiveAnalysisRun" | "AnalysisRunInconclusive")));
+        let until = match timed {
+            Some(dur) => format!("resumes by itself after {dur}"),
+            None if inconclusive => "analysis inconclusive".to_owned(),
+            None => "until promoted".to_owned(),
+        };
+        let since = conditions
+            .iter()
+            .filter_map(|c| c["startTime"].as_str()?.parse::<k8s_openapi::jiff::Timestamp>().ok())
+            .map(|t| t.as_second())
+            .min();
+        let mut buf = age::AgeBuf::default();
+        let detail = since.map(|t| format!("paused {} ago", age::format(t, now, &mut buf))).unwrap_or_default();
+        let title = format!("{} paused{}, {until}", r.label(), paused_place(&s));
+        return finding(Severity::Warn, title, detail, evidence);
+    }
+    let place = match (s.strategy, s.step, s.weight) {
+        ("Canary", Some((index, total)), Some(w)) => format!("at canary step {index}/{total} ({w}%)"),
+        ("Canary", Some((index, total)), None) => format!("at canary step {index}/{total}"),
+        ("Canary", None, Some(w)) => format!("at canary weight {w}%"),
+        ("BlueGreen", _, _) => "progressing (blueGreen)".to_owned(),
+        _ => "progressing".to_owned(),
+    };
+    Finding { note: true, ..finding(Severity::Info, format!("{} {place}", r.label()), "", evidence) }
+}
+
+/// The duration of a canary's pause step `index`, when it has one (`30m`; a bare number is seconds).
+fn pause_duration(ro: &DynamicObject, index: u32) -> Option<String> {
+    let steps = ro.data.pointer("/spec/strategy/canary/steps").and_then(Value::as_array);
+    let step = steps.and_then(|s| s.get(index as usize));
+    step.and_then(|s| s.pointer("/pause/duration")).and_then(|v| match v {
+        Value::String(s) if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) => Some(format!("{s}s")),
+        Value::String(s) if !s.is_empty() => Some(s.clone()),
+        Value::Number(n) => Some(format!("{n}s")),
+        _ => None,
+    })
+}
+
 /// The namespaces and names of the child Applications `app` manages (an app of apps).
 pub fn child_apps(app: &DynamicObject) -> Vec<(String, String)> {
     resources(app).into_iter().filter(Resource::is_app).map(|r| (r.namespace.into(), r.name.into())).collect()
@@ -117,11 +205,17 @@ pub fn child_apps(app: &DynamicObject) -> Vec<(String, String)> {
 
 /// What is wrong with an Application, from its own status: error
 /// conditions, a failed or long-running latest operation, OutOfSync and
-/// unhealthy resources (with the top finding of their `deep` explain). With
+/// unhealthy resources (with the top finding of their `deep` explain), and
+/// where its paused or progressing `rollouts` are in their update. With
 /// none of that, an info line saying when it last synced, in the Healthy group.
 /// An app on another cluster says so in a note, whatever else is found.
-pub fn app_findings(app: &DynamicObject, deep: &[(ObjectRef, Vec<Finding>)], now: i64) -> Vec<Finding> {
-    let mut out = own_findings(app, deep, now);
+pub fn app_findings(
+    app: &DynamicObject,
+    deep: &[(ObjectRef, Vec<Finding>)],
+    rollouts: &[DynamicObject],
+    now: i64,
+) -> Vec<Finding> {
+    let mut out = own_findings(app, deep, rollouts, now);
     if let Some(cluster) = remote_cluster(app) {
         let title = format!("{IN_CLUSTER}{cluster}, so they aren't explained here");
         out.push(finding(Severity::Info, title, "", Evidence::None).in_group(Group::Healthy));
@@ -129,7 +223,12 @@ pub fn app_findings(app: &DynamicObject, deep: &[(ObjectRef, Vec<Finding>)], now
     out
 }
 
-fn own_findings(app: &DynamicObject, deep: &[(ObjectRef, Vec<Finding>)], now: i64) -> Vec<Finding> {
+fn own_findings(
+    app: &DynamicObject,
+    deep: &[(ObjectRef, Vec<Finding>)],
+    rollouts: &[DynamicObject],
+    now: i64,
+) -> Vec<Finding> {
     let d = &app.data;
     let summary = app_summary(app);
     let this = object_evidence("applications", app);
@@ -198,8 +297,14 @@ fn own_findings(app: &DynamicObject, deep: &[(ObjectRef, Vec<Finding>)], now: i6
             lines.push(format!("… and {} more", out_of_sync.len() - MAX_OUT_OF_SYNC));
         }
         // Then nothing will bring it back by itself.
-        if summary.auto_sync == "off" {
-            lines.push("auto-sync is off".into());
+        match summary.auto_sync {
+            "off" => lines.push("auto-sync is off".into()),
+            // Argo CD syncs only when git changes: drift made by hand stays. Not
+            // while a sync runs, or after one failed: that is what keeps it OutOfSync.
+            "on" | "on+prune" if !matches!(text("phase"), "Running" | "Terminating" | "Failed" | "Error") => {
+                lines.push(NO_SELF_HEAL.into())
+            }
+            _ => {}
         }
         out.push(finding(Severity::Warn, title, lines.join("\n"), this.clone()));
     }
@@ -233,7 +338,26 @@ fn own_findings(app: &DynamicObject, deep: &[(ObjectRef, Vec<Finding>)], now: i6
         out.push(finding(severity, format!("{} {}", r.label(), r.health), lines.join("\n"), evidence));
     }
 
-    if out.is_empty() {
+    // Where its paused or progressing Rollouts are; a broken one is above, with its own explain.
+    let progress: Vec<Finding> = if remote_cluster(app).is_some() {
+        Vec::new()
+    } else {
+        all.iter()
+            .filter(|r| r.is_rollout_under_way())
+            .filter_map(|r| {
+                let ro = rollouts.iter().find(|o| {
+                    o.metadata.name.as_deref() == Some(r.name)
+                        && o.metadata.namespace.as_deref().unwrap_or_default() == r.namespace
+                })?;
+                Some(rollout_place_finding(r, ro, now))
+            })
+            .collect()
+    };
+    out.extend(progress);
+
+    // Nothing wrong (a progressing Rollout is a note): what is known, or when it last synced.
+    if !out.iter().any(Finding::counts) {
+        let notes = std::mem::take(&mut out);
         let fine =
             matches!(summary.health.as_str(), "Healthy" | "Progressing" | "Suspended") && summary.sync != "Unknown";
         if !fine {
@@ -247,8 +371,12 @@ fn own_findings(app: &DynamicObject, deep: &[(ObjectRef, Vec<Finding>)], now: i6
             if !summary.revision.is_empty() {
                 title.push_str(&format!(" at {}", summary.revision));
             }
-            return vec![finding(Severity::Info, title, "", this).in_group(Group::Healthy)];
+            let notes = notes.into_iter().map(|f| f.in_group(Group::Rollout));
+            return std::iter::once(finding(Severity::Info, title, "", this).in_group(Group::Healthy))
+                .chain(notes)
+                .collect();
         }
+        out.extend(notes);
     }
     out.into_iter().map(|f| f.in_group(Group::Rollout)).collect()
 }
@@ -357,16 +485,7 @@ pub fn rollout_findings(
         let (title, until) = match c["reason"].as_str().unwrap_or_default() {
             "CanaryPauseStep" => {
                 let (index, total) = summary.step.unwrap_or_default();
-                let steps = d.pointer("/spec/strategy/canary/steps").and_then(Value::as_array);
-                let step = steps.and_then(|s| s.get(index as usize));
-                let duration = step.and_then(|s| s.pointer("/pause/duration")).and_then(|v| match v {
-                    // A bare number is seconds.
-                    Value::String(s) if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) => Some(format!("{s}s")),
-                    Value::String(s) if !s.is_empty() => Some(s.clone()),
-                    Value::Number(n) => Some(format!("{n}s")),
-                    _ => None,
-                });
-                match duration {
+                match pause_duration(ro, index) {
                     Some(dur) => (format!("paused at step {index}/{total} (pause step, {dur})"), None),
                     // A pause step without a duration waits for a promote.
                     None => (format!("paused at step {index}/{total} (pause step)"), Some("until promoted")),

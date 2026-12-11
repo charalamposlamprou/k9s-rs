@@ -939,6 +939,7 @@ fn findings() -> Vec<crate::model::explain::Finding> {
         evidence: Evidence::None,
         group: crate::model::explain::Group::Containers,
         restart: false,
+        note: false,
     };
     vec![
         f(
@@ -974,6 +975,7 @@ fn badimage_findings() -> Vec<crate::model::explain::Finding> {
         evidence: events.clone(),
         group: Group::Evidence,
         restart: false,
+        note: false,
     };
     vec![
         Finding {
@@ -983,6 +985,7 @@ fn badimage_findings() -> Vec<crate::model::explain::Finding> {
             evidence: Evidence::None,
             group: Group::Containers,
             restart: false,
+            note: false,
         },
         evidence("08:00:12  BackOff", "Back-off pulling image \"nginx:nope\""),
         evidence("07:59:58  Failed", "Error: ImagePullBackOff"),
@@ -1015,6 +1018,7 @@ fn explain_view_of_a_recently_restarted_pod_counts_it_and_enter_opens_previous_l
         },
         group: Group::Containers,
         restart: true,
+        note: false,
     };
     let mut app = explain_app_of("dex-0", "Pod/dex-0 is Running (1/1 ready)", vec![restart]);
     let screen = render_at(&mut app, 70, 12);
@@ -1039,6 +1043,7 @@ fn explain_view_of_an_older_restart_is_info_without_a_finding_count() {
         },
         group: Group::Containers,
         restart: true,
+        note: false,
     };
     let mut app = explain_app_of("dex-0", "Pod/dex-0 is Running (1/1 ready)", vec![restart]);
     let screen = render_at(&mut app, 70, 12);
@@ -1057,6 +1062,7 @@ fn explain_view_of_a_pod_that_overcame_a_warning_shows_it_as_evidence() {
         evidence: Evidence::None,
         group: Group::Healthy,
         restart: false,
+        note: false,
     };
     let past = Finding {
         severity: Severity::Info,
@@ -1069,6 +1075,7 @@ fn explain_view_of_a_pod_that_overcame_a_warning_shows_it_as_evidence() {
         },
         group: Group::Evidence,
         restart: false,
+        note: false,
     };
     let mut app = explain_app_of(
         "argocd-application-controller-0",
@@ -1092,6 +1099,7 @@ fn explain_view_of_a_healthy_object_has_no_empty_headings() {
         evidence: Evidence::None,
         group: Group::Healthy,
         restart: false,
+        note: false,
     };
     let mut app = explain_app_of("web-ok", "Deployment/web is Ready (3/3)", vec![ok]);
     let screen = render_at(&mut app, 70, 10);
@@ -1127,7 +1135,7 @@ fn finding_in(
         }
         _ => Evidence::None,
     };
-    Finding { severity, title: title.into(), detail: detail.into(), evidence, group, restart: false }
+    Finding { severity, title: title.into(), detail: detail.into(), evidence, group, restart: false, note: false }
 }
 
 #[test]

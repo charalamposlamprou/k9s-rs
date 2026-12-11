@@ -29,6 +29,7 @@ fn input(target: Value) -> ExplainInput {
         previous_tail: HashMap::new(),
         nodes: vec![],
         deep: vec![],
+        rollouts: vec![],
         timed_out: false,
         now: NOW,
     }
@@ -100,6 +101,7 @@ fn healthy_pod_has_one_info_finding() {
             evidence: Evidence::None,
             group: Group::Healthy,
             restart: false,
+            note: false,
         }]
     );
 }
