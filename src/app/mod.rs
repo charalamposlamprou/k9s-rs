@@ -199,10 +199,12 @@ pub enum AppEvent {
         view: ViewId,
         counts: PodCounts,
     },
-    /// An app's resources view's Rollouts, as read by
-    /// [`Effect::WatchRollouts`], for their canary step.
+    /// The Rollouts in `namespace` of an app's resources view, as read by
+    /// [`Effect::WatchRollouts`], for their canary step: they replace that
+    /// namespace's.
     Rollouts {
         view: ViewId,
+        namespace: String,
         rollouts: argo::Rollouts,
     },
     /// The answer to [`Effect::PollUsage`]: the use of every pod or node,
@@ -420,12 +422,14 @@ pub enum Effect {
         /// and stops with the view's watch.
         count_pods: Option<Box<ResourceKind>>,
     },
-    /// An app's resources view: (re)reads the Rollouts in `namespaces`
-    /// (those of its Rollout rows), as [`AppEvent::Rollouts`]; none stops
-    /// it. It stops with the view too, on [`Effect::Unwatch`].
+    /// An app's resources view: reads the Rollouts in `namespaces` (those
+    /// of its Rollout rows), one watch per namespace, as
+    /// [`AppEvent::Rollouts`]; a namespace no longer listed stops, one
+    /// still listed runs on, and none stops all. `kind` is needed only to
+    /// start one. They stop with the view too, on [`Effect::Unwatch`].
     WatchRollouts {
         view: ViewId,
-        kind: Box<ResourceKind>,
+        kind: Option<Box<ResourceKind>>,
         namespaces: std::collections::BTreeSet<String>,
     },
     /// Stops whatever runs for the view: a watch, a log stream, a usage poll
@@ -1272,16 +1276,20 @@ impl App {
                     self.dirty = true;
                 }
             }
-            AppEvent::Rollouts { view, rollouts } => {
+            AppEvent::Rollouts { view, namespace, rollouts } => {
                 let managed = self.views.iter().any(
                     |v| matches!(v, View::Table(t) if t.id == view && matches!(t.mode, TableMode::AppResources { .. })),
                 );
                 if managed {
                     let children = self.child_apps();
                     if let Some(t) = self.table_by_id(view) {
-                        // Only what is still watched: a namespace dropped since may answer late.
-                        t.rollouts = rollouts;
-                        t.rollouts.retain(|(ns, _), _| t.rollout_namespaces.contains(ns));
+                        // Only what is still watched (a namespace dropped since may
+                        // answer late), and only the app's own Rollouts.
+                        t.rollouts.retain(|(ns, _), _| *ns != namespace);
+                        if t.rollout_namespaces.contains(&namespace) {
+                            let own = argo::rollout_keys(&t.managed);
+                            t.rollouts.extend(rollouts.into_iter().filter(|(k, _)| own.contains(k)));
+                        }
                         if t.model.loaded() {
                             let rows = t.managed_rows(&children);
                             t.model.set_rows(rows);

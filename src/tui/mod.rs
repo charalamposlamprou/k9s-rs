@@ -569,8 +569,9 @@ struct Executor {
     tx: UnboundedSender<AppEvent>,
     /// What runs for each view: a watch or a log stream.
     tasks: HashMap<ViewId, JoinHandle<()>>,
-    /// The Rollouts watch of each app's resources view that has one.
-    rollouts: HashMap<ViewId, JoinHandle<()>>,
+    /// The Rollouts watches of each app's resources view that has them,
+    /// by namespace.
+    rollouts: HashMap<ViewId, HashMap<String, JoinHandle<()>>>,
     /// The usage poll in flight for each view.
     polls: HashMap<ViewId, JoinHandle<()>>,
     /// Whether this cluster's failed usage poll was logged: once per context.
@@ -972,26 +973,33 @@ impl Executor {
             }
             Effect::WatchRollouts { view, kind, namespaces } => {
                 tracing::debug!(view, ?namespaces, "watch rollouts");
-                if let Some(h) = self.rollouts.remove(&view) {
-                    h.abort();
+                // Only the namespaces that changed: the others run on, rows and all.
+                let mut running = self.rollouts.remove(&view).unwrap_or_default();
+                running.retain(|ns, h| {
+                    let keep = namespaces.contains(ns);
+                    if !keep {
+                        h.abort();
+                    }
+                    keep
+                });
+                for ns in namespaces {
+                    let Some(kind) = kind.as_deref() else { break };
+                    if running.contains_key(&ns) {
+                        continue;
+                    }
+                    let params = WatchParams { namespace: Some(ns.clone()), ..WatchParams::default() };
+                    let events = cluster.watch(kind, &params);
+                    running.insert(ns.clone(), tokio::spawn(feed::read_rollouts(view, ns, events, tx.clone())));
                 }
-                if !namespaces.is_empty() {
-                    let watches = namespaces
-                        .into_iter()
-                        .map(|ns| {
-                            let params = WatchParams { namespace: Some(ns.clone()), ..WatchParams::default() };
-                            let events = cluster.watch(&kind, &params);
-                            (ns, events)
-                        })
-                        .collect();
-                    self.rollouts.insert(view, tokio::spawn(feed::read_rollouts(view, watches, tx)));
+                if !running.is_empty() {
+                    self.rollouts.insert(view, running);
                 }
             }
             Effect::Unwatch(view) => {
                 if let Some(h) = self.tasks.remove(&view) {
                     h.abort();
                 }
-                if let Some(h) = self.rollouts.remove(&view) {
+                for (_, h) in self.rollouts.remove(&view).into_iter().flatten() {
                     h.abort();
                 }
                 if let Some(h) = self.polls.remove(&view) {
@@ -1273,7 +1281,9 @@ impl Executor {
     }
 
     fn stop_all(&mut self) {
-        for (_, h) in self.tasks.drain().chain(self.rollouts.drain()).chain(self.polls.drain()) {
+        let rollouts = self.rollouts.drain().flat_map(|(_, by_ns)| by_ns.into_values());
+        let others = self.tasks.drain().chain(self.polls.drain()).map(|(_, h)| h);
+        for h in others.chain(rollouts) {
             h.abort();
         }
         if let Some(h) = self.version.take() {
@@ -2258,26 +2268,36 @@ mod tests {
         (rollouts.group, rollouts.kind, rollouts.plural) = ("argoproj.io".into(), "Rollout".into(), "rollouts".into());
         Effect::WatchRollouts {
             view: 9,
-            kind: Box::new(rollouts),
+            kind: (!namespaces.is_empty()).then(|| Box::new(rollouts)),
             namespaces: namespaces.iter().map(|n| n.to_string()).collect(),
         }
     }
 
-    /// The next Rollouts snapshot, as (namespace, name, step) sorted.
-    async fn next_rollouts(rx: &mut mpsc::UnboundedReceiver<AppEvent>) -> Vec<(String, String, u32)> {
+    /// The next Rollouts snapshot: its namespace, and (name, step) sorted.
+    async fn next_rollouts(rx: &mut mpsc::UnboundedReceiver<AppEvent>) -> (String, Vec<(String, u32)>) {
         match rx.recv().await.expect("an event") {
-            AppEvent::Rollouts { view: 9, rollouts } => {
-                let mut read: Vec<_> =
-                    rollouts.into_iter().map(|((ns, n), s)| (ns, n, s.step.map_or(0, |(i, _)| i))).collect();
+            AppEvent::Rollouts { view: 9, namespace, rollouts } => {
+                let mut read: Vec<_> = rollouts
+                    .into_iter()
+                    .map(|((ns, n), s)| {
+                        assert_eq!(ns, namespace, "a namespace's watch reads only it");
+                        (n, s.step.map_or(0, |(i, _)| i))
+                    })
+                    .collect();
                 read.sort();
-                read
+                (namespace, read)
             }
             other => panic!("unexpected {other:?}"),
         }
     }
 
-    fn read(of: &[(&str, &str, u32)]) -> Vec<(String, String, u32)> {
-        of.iter().map(|(ns, n, i)| (ns.to_string(), n.to_string(), *i)).collect()
+    fn read(ns: &str, of: &[(&str, u32)]) -> (String, Vec<(String, u32)>) {
+        (ns.to_owned(), of.iter().map(|(n, i)| (n.to_string(), *i)).collect())
+    }
+
+    async fn quiet(rx: &mut mpsc::UnboundedReceiver<AppEvent>, why: &str) {
+        tokio::time::sleep(crate::feed::DEBOUNCE * 3).await;
+        assert!(rx.try_recv().is_err(), "{why}");
     }
 
     #[tokio::test(start_paused = true)]
@@ -2288,41 +2308,76 @@ mod tests {
         let cluster = Arc::new(cluster);
         let (mut exec, mut rx) = executor(cluster.clone());
         exec.run(watch_rollouts(&["shop"]));
-        assert_eq!(next_rollouts(&mut rx).await, read(&[("shop", "microservice-a", 1)]));
+        assert_eq!(next_rollouts(&mut rx).await, read("shop", &[("microservice-a", 1)]));
         // Promoted: the next step arrives.
         cluster.push("rollouts", WatchEvent::Apply(rollout_in("shop", "microservice-a", 2)));
-        assert_eq!(next_rollouts(&mut rx).await, read(&[("shop", "microservice-a", 2)]));
+        assert_eq!(next_rollouts(&mut rx).await, read("shop", &[("microservice-a", 2)]));
 
-        // A second namespace: both read.
+        // A second namespace: read on its own; `shop`'s watch runs on, not listed again.
         cluster.insert("rollouts", rollout_in("pay", "checkout", 0));
         exec.run(watch_rollouts(&["pay", "shop"]));
-        let mut both = next_rollouts(&mut rx).await;
-        if both.len() < 2 {
-            both = next_rollouts(&mut rx).await;
-        }
-        assert_eq!(both, read(&[("pay", "checkout", 0), ("shop", "microservice-a", 1)]));
-
-        // Refused or failing: nothing is sent, nothing flashes.
-        cluster.push("rollouts", WatchEvent::Forbidden("rollouts.argoproj.io is forbidden".into()));
-        cluster.push("rollouts", WatchEvent::Error("connection reset".into()));
-        tokio::time::sleep(crate::feed::DEBOUNCE * 3).await;
-        assert!(rx.try_recv().is_err(), "a refused watch says nothing");
+        assert_eq!(next_rollouts(&mut rx).await, read("pay", &[("checkout", 0)]));
+        quiet(&mut rx, "shop is not read again").await;
+        cluster.push("rollouts", WatchEvent::Apply(rollout_in("shop", "microservice-a", 3)));
+        assert_eq!(next_rollouts(&mut rx).await, read("shop", &[("microservice-a", 3)]));
+        // `pay` dropped: only it stops.
+        exec.run(watch_rollouts(&["shop"]));
+        assert_eq!(exec.rollouts[&9].keys().collect::<Vec<_>>(), ["shop"]);
 
         // No namespaces left: the watch stops.
         exec.run(watch_rollouts(&[]));
         assert!(exec.rollouts.is_empty());
         cluster.push("rollouts", WatchEvent::Apply(rollout_in("shop", "microservice-a", 3)));
-        tokio::time::sleep(crate::feed::DEBOUNCE * 3).await;
-        assert!(rx.try_recv().is_err(), "nothing read once stopped");
+        quiet(&mut rx, "nothing read once stopped").await;
 
         // Leaving the view stops it too.
-        exec.run(watch_rollouts(&["shop"]));
+        exec.run(watch_rollouts(&["shop", "pay"]));
+        next_rollouts(&mut rx).await;
         next_rollouts(&mut rx).await;
         exec.run(Effect::Unwatch(9));
         assert!(exec.rollouts.is_empty());
         cluster.push("rollouts", WatchEvent::Apply(rollout_in("shop", "microservice-a", 3)));
-        tokio::time::sleep(crate::feed::DEBOUNCE * 3).await;
-        assert!(rx.try_recv().is_err(), "nothing read after the view is gone");
+        quiet(&mut rx, "nothing read after the view is gone").await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_rollouts_watch_that_cant_read_drops_what_it_read() {
+        use crate::feed::ROLLOUTS_GRACE;
+        let cluster = FakeCluster::new();
+        cluster.insert("rollouts", rollout_in("shop", "microservice-a", 1));
+        let cluster = Arc::new(cluster);
+        let (mut exec, mut rx) = executor(cluster.clone());
+        exec.run(watch_rollouts(&["shop"]));
+        assert_eq!(next_rollouts(&mut rx).await, read("shop", &[("microservice-a", 1)]));
+
+        // Failing, then listing again within the grace: nothing dropped.
+        cluster.push("rollouts", WatchEvent::Error("connection reset".into()));
+        tokio::time::sleep(ROLLOUTS_GRACE / 2).await;
+        assert!(rx.try_recv().is_err(), "kept while the watcher retries");
+        cluster.push("rollouts", WatchEvent::Init);
+        cluster.push("rollouts", WatchEvent::InitApply(rollout_in("shop", "microservice-a", 2)));
+        cluster.push("rollouts", WatchEvent::InitDone);
+        assert_eq!(next_rollouts(&mut rx).await, read("shop", &[("microservice-a", 2)]));
+        tokio::time::sleep(ROLLOUTS_GRACE * 2).await;
+        assert!(rx.try_recv().is_err(), "delivering again: nothing dropped");
+
+        // Failing past the grace: dropped, so no stale step.
+        cluster.push("rollouts", WatchEvent::Error("connection reset".into()));
+        tokio::time::sleep(ROLLOUTS_GRACE / 2).await;
+        assert!(rx.try_recv().is_err());
+        assert_eq!(next_rollouts(&mut rx).await, read("shop", &[]));
+
+        // Delivering again, then refused: dropped at once.
+        cluster.push("rollouts", WatchEvent::Apply(rollout_in("shop", "microservice-a", 2)));
+        assert_eq!(next_rollouts(&mut rx).await, read("shop", &[("microservice-a", 2)]));
+        let before = tokio::time::Instant::now();
+        cluster.push("rollouts", WatchEvent::Forbidden("rollouts.argoproj.io is forbidden".into()));
+        assert_eq!(next_rollouts(&mut rx).await, read("shop", &[]));
+        assert!(before.elapsed() < crate::feed::DEBOUNCE, "at once");
+        // Refused again with nothing read: nothing to say.
+        cluster.push("rollouts", WatchEvent::Forbidden("rollouts.argoproj.io is forbidden".into()));
+        tokio::time::sleep(ROLLOUTS_GRACE * 2).await;
+        assert!(rx.try_recv().is_err(), "a refused watch says nothing more");
     }
 
     #[tokio::test]

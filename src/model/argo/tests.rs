@@ -539,6 +539,7 @@ fn rollout_namespaces_are_those_of_the_rollout_rows() {
         managed("apps/Deployment", "c", "x", ""),
     ];
     assert_eq!(rollout_namespaces(&rows).into_iter().collect::<Vec<_>>(), ["a", "b"]);
+    assert!(rollout_namespaces(&[managed("argoproj.io/Rollout", "", "x", "")]).is_empty(), "nowhere to look");
     assert!(rollout_namespaces(&rows[3..]).is_empty());
 }
 

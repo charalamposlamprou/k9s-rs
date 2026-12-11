@@ -313,67 +313,92 @@ pub async fn count_pods(view: ViewId, mut events: BoxStream<'static, WatchEvent>
     }
 }
 
-/// Reads the Rollouts of an app's resources, one watch per namespace,
-/// sending [`AppEvent::Rollouts`] for `view`: as each namespace is listed,
-/// then at most once per [`DEBOUNCE`]. Only their summaries are kept. A
-/// refused or failing watch sends nothing (the watcher retries): the rows
-/// keep Argo CD's message, or what was last read. Runs until the streams
-/// end or the UI goes away.
+/// How long a failing Rollouts watch keeps what it read: about twice the
+/// watcher's longest wait between retries. Past it, the progress shown
+/// might be stale, so it goes.
+pub const ROLLOUTS_GRACE: Duration = Duration::from_secs(10);
+
+/// Reads the Rollouts in `namespace` for an app's resources view, sending
+/// [`AppEvent::Rollouts`] for `view`: once listed, then at most once per
+/// [`DEBOUNCE`]. Only their summaries are kept. Never a stale step: a
+/// refused watch drops what it read at once, a failing one after
+/// [`ROLLOUTS_GRACE`] without delivering, and the rows keep Argo CD's
+/// message (the watcher retries meanwhile). Runs until the stream ends or
+/// the UI goes away.
 pub async fn read_rollouts(
     view: ViewId,
-    watches: Vec<(String, BoxStream<'static, WatchEvent>)>,
+    namespace: String,
+    mut events: BoxStream<'static, WatchEvent>,
     tx: UnboundedSender<AppEvent>,
 ) {
+    // By object (uid): where it is, and what was read of it.
     type Read = HashMap<String, ((String, String), RolloutSummary)>;
-    let mut events = futures::stream::select_all(
-        watches.into_iter().map(|(ns, events)| events.map(move |e| (ns.clone(), e)).boxed()),
-    );
-    // By namespace, then object (uid).
-    let mut read: HashMap<String, Read> = HashMap::new();
-    let mut relist: HashMap<String, Read> = HashMap::new();
+    let mut read = Read::new();
+    let mut relist: Option<Read> = None;
     let mut ready = false;
     let mut deadline: Option<Instant> = None;
+    // While failing: when what was read goes.
+    let mut grace: Option<Instant> = None;
     let entry = |obj: &DynamicObject| {
         let m = &obj.metadata;
         let at = (m.namespace.clone().unwrap_or_default(), m.name.clone().unwrap_or_default());
         (key(obj), (at, rollout_summary(obj)))
     };
-    let send = |read: &HashMap<String, Read>| {
-        let rollouts: Rollouts = read.values().flat_map(|r| r.values().cloned()).collect();
-        tx.send(AppEvent::Rollouts { view, rollouts }).is_ok()
+    let send = |read: &Read| {
+        let rollouts: Rollouts = read.values().cloned().collect();
+        tx.send(AppEvent::Rollouts { view, namespace: namespace.clone(), rollouts }).is_ok()
     };
 
     loop {
         let flush_at = deadline.unwrap_or_else(Instant::now);
+        let expire_at = grace.unwrap_or_else(Instant::now);
         tokio::select! {
             biased;
             event = events.next() => {
-                let Some((ns, event)) = event else { break };
+                let Some(event) = event else { break };
                 match event {
-                    WatchEvent::Init => _ = relist.insert(ns, Read::new()),
+                    WatchEvent::Init => (relist, grace) = (Some(HashMap::new()), None),
                     WatchEvent::InitApply(obj) => {
                         let (k, v) = entry(&obj);
-                        relist.entry(ns).or_default().insert(k, v);
+                        relist.get_or_insert_with(HashMap::new).insert(k, v);
                     }
                     WatchEvent::InitDone => {
-                        read.insert(ns.clone(), relist.remove(&ns).unwrap_or_default());
-                        (ready, deadline) = (true, None);
+                        read = relist.take().unwrap_or_default();
+                        (ready, deadline, grace) = (true, None, None);
                         if !send(&read) {
                             break;
                         }
                     }
                     WatchEvent::Apply(obj) => {
+                        grace = None;
                         let (k, v) = entry(&obj);
-                        if read.entry(ns).or_default().insert(k, v.clone()) != Some(v) {
+                        if read.insert(k, v.clone()) != Some(v) {
                             changed(&mut deadline, ready);
                         }
                     }
                     WatchEvent::Delete(obj) => {
-                        if read.get_mut(&ns).and_then(|r| r.remove(&key(&obj))).is_some() {
+                        grace = None;
+                        if read.remove(&key(&obj)).is_some() {
                             changed(&mut deadline, ready);
                         }
                     }
-                    WatchEvent::Error(_) | WatchEvent::Forbidden(_) => {}
+                    WatchEvent::Error(_) => {
+                        if grace.is_none() && ready {
+                            grace = Some(Instant::now() + ROLLOUTS_GRACE);
+                        }
+                    }
+                    WatchEvent::Forbidden(_) => {
+                        (grace, deadline) = (None, None);
+                        if !std::mem::take(&mut read).is_empty() && !send(&read) {
+                            break;
+                        }
+                    }
+                }
+            }
+            _ = tokio::time::sleep_until(expire_at), if grace.is_some() => {
+                (grace, deadline) = (None, None);
+                if !std::mem::take(&mut read).is_empty() && !send(&read) {
+                    break;
                 }
             }
             _ = tokio::time::sleep_until(flush_at), if deadline.is_some() => {

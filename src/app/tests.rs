@@ -6097,7 +6097,10 @@ fn watched_effects(app: &mut App, obj: &kube::core::DynamicObject, relist: bool)
 fn rollouts_watched(effects: &[Effect], view: ViewId) -> Option<Vec<String>> {
     effects.iter().find_map(|e| match e {
         Effect::WatchRollouts { view: v, kind, namespaces } if *v == view => {
-            assert_eq!((kind.group.as_str(), kind.plural.as_str()), ("argoproj.io", "rollouts"));
+            match kind {
+                Some(kind) => assert_eq!((kind.group.as_str(), kind.plural.as_str()), ("argoproj.io", "rollouts")),
+                None => assert!(namespaces.is_empty(), "a kind to start them with"),
+            }
             Some(namespaces.iter().cloned().collect())
         }
         _ => None,
@@ -6116,9 +6119,16 @@ fn at_step(index: u32) -> argo::RolloutSummary {
     argo::rollout_summary(&obj)
 }
 
+/// What the watch of `namespace` read.
+fn read_in(view: ViewId, namespace: &str, of: &[(&str, u32)]) -> AppEvent {
+    let rollouts = of.iter().map(|(n, i)| ((namespace.to_string(), n.to_string()), at_step(*i))).collect();
+    AppEvent::Rollouts { view, namespace: namespace.into(), rollouts }
+}
+
+/// What the watch of `shop` read.
 fn rollouts_read(view: ViewId, of: &[(&str, &str, u32)]) -> AppEvent {
-    let rollouts = of.iter().map(|(ns, n, i)| ((ns.to_string(), n.to_string()), at_step(*i))).collect();
-    AppEvent::Rollouts { view, rollouts }
+    assert!(of.iter().all(|(ns, ..)| *ns == "shop"));
+    read_in(view, "shop", &of.iter().map(|(_, n, i)| (*n, *i)).collect::<Vec<_>>())
 }
 
 /// The MESSAGE of `name`'s row in the table on top.
@@ -6200,6 +6210,40 @@ fn the_watched_namespaces_follow_the_apps_rollouts() {
     let effects = watched_effects(&mut app, &shop_app(&[]), true);
     assert_eq!(rollouts_watched(&effects, view), Some(Vec::new()));
     assert!(top_table(&app).rollouts.is_empty(), "nothing kept of what was read");
+}
+
+#[test]
+fn a_namespace_still_watched_keeps_its_progress_when_another_comes_or_goes() {
+    let shop = shop_app(&[("shop", "microservice-a")]);
+    let mut app = applications_with_rollouts(std::slice::from_ref(&shop));
+    resources_of(&mut app, &shop);
+    let view = top_table(&app).id;
+    app.update(rollouts_read(view, &[("shop", "microservice-a", 1)]));
+    let grown = shop_app(&[("shop", "microservice-a"), ("pay", "checkout")]);
+    watched(&mut app, &grown, false);
+    assert_eq!(message_of(&app, "microservice-a"), "canary step 1/3 · 50% · CanaryPauseStep");
+    app.update(read_in(view, "pay", &[("checkout", 2)]));
+    assert_eq!(message_of(&app, "checkout"), "canary step 2/3 · 50% · CanaryPauseStep");
+    assert_eq!(message_of(&app, "microservice-a"), "canary step 1/3 · 50% · CanaryPauseStep", "pay's read is pay's");
+    watched(&mut app, &shop, false);
+    assert_eq!(message_of(&app, "microservice-a"), "canary step 1/3 · 50% · CanaryPauseStep");
+    // A watch that can't read any more (refused, or failing too long) clears its namespace.
+    app.update(read_in(view, "shop", &[]));
+    assert_eq!(message_of(&app, "microservice-a"), "CanaryPauseStep", "never a stale step");
+}
+
+#[test]
+fn rollouts_no_longer_served_stop_the_watch() {
+    let shop = shop_app(&[("shop", "microservice-a")]);
+    let mut app = applications_with_rollouts(std::slice::from_ref(&shop));
+    resources_of(&mut app, &shop);
+    let view = top_table(&app).id;
+    let mut kinds = Registry::builtin().kinds().to_vec();
+    kinds.push(argo_kind("Application", "applications"));
+    app.update(AppEvent::Discovered { kinds, fresh: true });
+    assert_eq!(top_table(&app).id, view, "the view stays");
+    let effects = watched_effects(&mut app, &shop, false);
+    assert_eq!(rollouts_watched(&effects, view), Some(Vec::new()));
 }
 
 #[test]

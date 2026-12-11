@@ -95,7 +95,8 @@ impl TableView {
         }
         self.rollouts.retain(|(ns, _), _| namespaces.contains(ns));
         self.rollout_namespaces.clone_from(&namespaces);
-        Some(Effect::WatchRollouts { view: self.id, kind: Box::new(kind?), namespaces })
+        let kind = kind.filter(|_| !namespaces.is_empty()).map(Box::new);
+        Some(Effect::WatchRollouts { view: self.id, kind, namespaces })
     }
 
     /// "pods(shop) deployment/web", for crumbs.

@@ -263,9 +263,18 @@ pub fn with_rollouts(rows: &[RowRef], rollouts: &Rollouts) -> Vec<RowRef> {
         .collect()
 }
 
-/// The namespaces holding the app's Rollouts, which is where to read them.
+/// The namespaces holding the app's Rollouts, which is where to read them
+/// (one without a namespace is nowhere to look).
 pub fn rollout_namespaces(rows: &[RowRef]) -> std::collections::BTreeSet<String> {
-    rows.iter().filter(|r| r.key.starts_with(ROLLOUT_KEY)).map(|r| r.namespace.clone()).collect()
+    rows.iter()
+        .filter(|r| r.key.starts_with(ROLLOUT_KEY) && !r.namespace.is_empty())
+        .map(|r| r.namespace.clone())
+        .collect()
+}
+
+/// The app's Rollouts, by (namespace, name): the ones worth keeping.
+pub fn rollout_keys(rows: &[RowRef]) -> std::collections::HashSet<(String, String)> {
+    rows.iter().filter(|r| r.key.starts_with(ROLLOUT_KEY)).map(|r| (r.namespace.clone(), r.name.clone())).collect()
 }
 
 const ROLLOUT_KEY: &str = "argoproj.io/Rollout/";
