@@ -280,18 +280,19 @@ with the current view's keys.
 - Head-to-head against k9s and sofka on the same kind cluster (~1530 pods, 10 trials, the
   method from sofka's published benchmark). Run it with
   `uv run --with pyte --with psutil scripts/bench-tui.py`. Latest:
-  [docs/benchmarks/2026-12-11-k9s-rs-vs-k9s-vs-sofka.md](benchmarks/2026-12-11-k9s-rs-vs-k9s-vs-sofka.md)
-  (v0.39.0); earlier: [2026-12-08](benchmarks/2026-12-08-k9s-rs-vs-k9s-vs-sofka.md) (v0.21.0),
+  [docs/benchmarks/2026-12-11b-k9s-rs-vs-k9s-vs-sofka.md](benchmarks/2026-12-11b-k9s-rs-vs-k9s-vs-sofka.md)
+  (v0.39.1); earlier: [2026-12-11](benchmarks/2026-12-11-k9s-rs-vs-k9s-vs-sofka.md) (v0.39.0),
+  [2026-12-08](benchmarks/2026-12-08-k9s-rs-vs-k9s-vs-sofka.md) (v0.21.0),
   [2026-12-07](benchmarks/2026-12-07-k9s-rs-vs-k9s-vs-sofka.md) (M24),
   [2026-12-06](benchmarks/2026-12-06-k9s-rs-vs-k9s-vs-sofka.md) (v0.14.1).
 
-  | Median | k9s-rs 12-06 | k9s-rs 12-07 | k9s-rs 12-08 | k9s-rs 12-11 | k9s 12-11 | sofka 12-11 |
-  |---|---:|---:|---:|---:|---:|---:|
-  | startup to ready | 134 ms | 118 ms | 114 ms | 132 ms | 797 ms | 136 ms |
-  | RSS after ready | 45.9 MiB | 45.0 MiB | 45.5 MiB | 46.1 MiB | 157.7 MiB | 63.6 MiB |
-  | idle CPU | 0.2% | 0.2% | 0.2% | 0.2% | 5.2% | 0.2% |
-  | filter apply / clear | 16 / 10 ms | 16 / 9 ms | 16 / 10 ms | 16 / 10 ms | 118 / 68 ms | 30 / 29 ms |
-  | open StatefulSets | 22 ms | 19 ms | 19 ms | 20 ms | 395 ms | 44 ms |
+  | Median | k9s-rs 12-06 | k9s-rs 12-07 | k9s-rs 12-08 | k9s-rs 12-11 | k9s-rs 12-11b | k9s 12-11b | sofka 12-11b |
+  |---|---:|---:|---:|---:|---:|---:|---:|
+  | startup to ready | 134 ms | 118 ms | 114 ms | 132 ms | 119 ms | 802 ms | 124 ms |
+  | RSS after ready | 45.9 MiB | 45.0 MiB | 45.5 MiB | 46.1 MiB | 46.4 MiB | 159.7 MiB | 63.5 MiB |
+  | idle CPU | 0.2% | 0.2% | 0.2% | 0.2% | 0.2% | 5.1% | 0.2% |
+  | filter apply / clear | 16 / 10 ms | 16 / 9 ms | 16 / 10 ms | 16 / 10 ms | 15 / 10 ms | 117 / 67 ms | 29 / 27 ms |
+  | open StatefulSets | 22 ms | 19 ms | 19 ms | 20 ms | 19 ms | 393 ms | 42 ms |
 
   M24's startup gain measured alone (M23 and M24 builds alternated, 12 trials each, same
   session): 137 → 120 ms. The 2026-12-08 features cost nothing measurable. The 2026-12-11 run
@@ -299,7 +300,9 @@ with the current view's keys.
   unchanged. The shift was traced to v0.39.0 writing the last-seen version to `state.toml` (with a
   full flush) before the first request: about 6 ms per start, paid on every benchmark launch and
   once per upgrade for users; the rest was session noise (see the benchmark's follow-up). Fixed in
-  v0.39.1.
+  v0.39.1. The second 2026-12-11 run (v0.39.1) measured 119 ms, but sofka also dropped 12 ms
+  between the sessions; a controlled interleaved run of the two releases (15 trials each) gave
+  98.8 → 91.0 ms median.
 
 ## 5. Engineering
 
