@@ -31,7 +31,7 @@ Inspired by [k9s](https://github.com/derailed/k9s). This is an independent rewri
   and without ever showing their values)
 - Snappy with thousands of pods: in a head-to-head with k9s and sofka it starts fastest,
   uses the least memory and filters fastest, and ties sofka on idle CPU
-  ([benchmarks](docs/benchmarks/2026-12-08-k9s-rs-vs-k9s-vs-sofka.md))
+  ([benchmarks](docs/benchmarks/2026-12-11-k9s-rs-vs-k9s-vs-sofka.md))
 - Safe by default: every destructive action asks first, `--readonly` disables them all,
   and Secrets are never shown decoded unless you ask
 
