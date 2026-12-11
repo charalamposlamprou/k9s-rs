@@ -599,7 +599,7 @@ a few `- ` bullets saying what a user gets, in plain words. The `What's new`
 check blocks the PR without it, and on merge `tag-on-merge.yml` copies the
 bullets into `CHANGELOG.md` under `## vX.Y.Z — <PR title>` in the release
 commit, so the notes ship in the binary.
-`release:skip` PRs are exempt.
+`release:skip` PRs are exempt. If a PR merges anyway without a usable section, the release uses one bullet with the PR title.
 
 ## Built with
 

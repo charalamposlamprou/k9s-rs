@@ -2,14 +2,13 @@ name: What's new
 
 # Every merged PR cuts a release, and tag-on-merge.yml copies the PR's
 # `## What's new` section into CHANGELOG.md. This fails early if the section
-# is missing or has no bullets. PRs that won't release (`release:skip`) are
+# is missing or has no bullets (a merge without one still releases, with the
+# PR title as the note). PRs that won't release (`release:skip`) are
 # exempt.
 on:
   pull_request:
     types: [opened, edited, synchronize, reopened, labeled, unlabeled]
     branches: [main]
-    # README and docs changes don't release (see tag-on-merge.yml).
-    paths-ignore: ['**.md', 'docs/**']
 
 permissions:
   contents: read

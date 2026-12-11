@@ -20,8 +20,21 @@ check empty "<none>" "$(ex '## What'"'"'s new\n\n## Testing\n- a\n')"
 check only-comment "<none>" "$(ex '## What'"'"'s new\n<!-- add bullets -->\n')"
 check empty-body "<none>" "$(ex '')"
 
-# insert, with hostile title/notes
+check nested-continuation $'- One two three\n- Two' "$(ex '## What'"'"'s new\n- One\n  two\n    three\n  - nested\n    - deeper\n* Two\n')"
+check fenced $'- One\n- Two' "$(ex '## What'"'"'s new\n- One\n```\n- fake\n## Testing\n```\n- Two\n')"
+check fenced-in-bullet $'- One\n- Two' "$(ex '## What'"'"'s new\n- One\n  ```sh\n  - fake\n  ```\n- Two\n')"
+check prose-dropped $'- One' "$(ex '## What'"'"'s new\nSome prose\n- One\n\nmore prose\n')"
+
+# notes: extract, or fall back to the PR title
+nt() { printf "$1" | $n notes "$2" 2>"$d/warn" || echo "<fail>"; }
 d=$(mktemp -d); trap 'rm -rf "$d"' EXIT
+check notes-ok $'- One' "$(nt '## What'"'"'s new\n- One\n' 'Title')"
+check notes-ok-nowarn "0" "$(wc -c < "$d/warn" | tr -d ' ')"
+check notes-missing $'- My PR title' "$(nt '## Summary\nx\n' $'My PR title\r')"
+check notes-warning "1" "$(grep -c '^::warning::' "$d/warn")"
+check notes-empty-body $'- T' "$(nt '' T)"
+
+# insert, with hostile title/notes
 printf '# Changelog\n\n## v1.0.0 — Old\n- old\n\nEarlier versions: https://x\n' > "$d/C.md"
 printf -- '- a $(touch %s/pwned) `x` \\n &\n- b\n' "$d" | $n insert "$d/C.md" v1.1.0 'Ti"tle $(id) & \1'$'\r'
 check insert $'# Changelog\n\n## v1.1.0 — Ti"tle $(id) & \\1\n- a $(touch '"$d"$'/pwned) `x` \\n &\n- b\n\n## v1.0.0 — Old\n- old\n\nEarlier versions: https://x' "$(cat "$d/C.md")"

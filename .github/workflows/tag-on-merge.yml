@@ -102,10 +102,9 @@ jobs:
           PR_TITLE: ${{ github.event.pull_request.title }}
         run: |
           set -euo pipefail
-          if ! notes="$(printf '%s\n' "$PR_BODY" | scripts/release-notes.sh extract)"; then
-            echo "::error::The PR description has no '## What's new' section with bullets, so there are no release notes for ${TAG}."
-            exit 1
-          fi
+          # Falls back to one bullet with the PR title (and a warning) when the
+          # description has no usable section, so a merge never breaks the release.
+          notes="$(printf '%s\n' "$PR_BODY" | scripts/release-notes.sh notes "$PR_TITLE")"
           printf '%s\n' "$notes" | scripts/release-notes.sh insert CHANGELOG.md "$TAG" "$PR_TITLE"
           git diff -- CHANGELOG.md
 
