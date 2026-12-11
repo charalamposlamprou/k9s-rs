@@ -80,8 +80,11 @@ impl App {
         match warnings.split_first() {
             None if help_updated => self.flash_info("config saved; its help comments were updated"),
             None => self.flash_info("config reloaded"),
-            Some((first, [])) => self.flash_warn(first.clone()),
-            Some((first, rest)) => self.flash_warn(format!("{first} (+{} more)", rest.len())),
+            Some((first, rest)) => {
+                let more = if rest.is_empty() { String::new() } else { format!(" (+{} more)", rest.len()) };
+                let help = if help_updated { " (help comments updated)" } else { "" };
+                self.flash_warn(format!("{first}{more}{help}"));
+            }
         }
         effects
     }

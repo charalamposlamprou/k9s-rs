@@ -1116,9 +1116,40 @@ readonly = false
 
     const MINE: &str = "[[context]]\nmatch = \"*local*\"\nbadge_color = \"red\"\n";
 
+    /// FNV-1a, 64-bit: a hash that is the same on every build, for pins.
+    fn fnv1a(text: &str) -> u64 {
+        text.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3))
+    }
+
+    /// (length, FNV-1a) of each [`PAST_HELP`] entry, in order.
+    const PAST_HELP_PINS: [(usize, u64); 4] = [
+        (1363, 0x2616_5b3a_cc59_96f7),
+        (1509, 0x3a97_de7d_79d0_3a68),
+        (1534, 0x6173_438c_4510_c9f6),
+        (1495, 0x18fb_06ca_fd08_856a),
+    ];
+    /// (length, FNV-1a) of [`TEMPLATE`].
+    const TEMPLATE_PIN: (usize, u64) = (1767, 0xd4d8_1355_2587_7d5f);
+
+    #[test]
+    fn the_template_and_every_past_help_block_are_pinned() {
+        const HOW: &str = "append the old TEMPLATE text (`git show HEAD:src/config.rs`) to PAST_HELP, \
+                           pin it in PAST_HELP_PINS, then re-pin TEMPLATE_PIN";
+        let pin = |text: &str| (text.len(), fnv1a(text));
+        assert_eq!(PAST_HELP.len(), PAST_HELP_PINS.len(), "PAST_HELP and PAST_HELP_PINS differ in length: {HOW}");
+        for (i, (old, want)) in PAST_HELP.iter().zip(PAST_HELP_PINS).enumerate() {
+            assert_eq!(
+                pin(old),
+                want,
+                "PAST_HELP[{i}] changed: a past help block must stay as k9s-rs wrote it, byte for byte \
+                 (or, if it was just appended, pin it: {HOW})"
+            );
+        }
+        assert_eq!(pin(TEMPLATE), TEMPLATE_PIN, "TEMPLATE changed: {HOW}");
+    }
+
     #[test]
     fn every_past_help_block_is_replaced_and_the_rest_kept() {
-        assert_eq!(PAST_HELP.len(), 4);
         for old in PAST_HELP {
             assert_eq!(refresh_help(&format!("{old}{MINE}")), Some(format!("{TEMPLATE}{MINE}")));
             assert_eq!(refresh_help(old), Some(TEMPLATE.to_owned()));

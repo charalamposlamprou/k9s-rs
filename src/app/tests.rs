@@ -4038,11 +4038,21 @@ fn a_save_that_updated_the_help_says_so() {
     app.update(AppEvent::ConfigReloaded { config, warnings: Vec::new(), help_updated: true });
     let flash = app.flash.as_ref().unwrap();
     assert_eq!((flash.text.as_str(), flash.level), ("config saved; its help comments were updated", FlashLevel::Info));
-    // A warning still comes first.
+    // A warning still comes first, and the update is added to it.
     let config = crate::config::parse("nope = 1\n").unwrap().0;
     let warnings = vec!["config: unknown key \"nope\" ignored".to_string()];
     app.update(AppEvent::ConfigReloaded { config, warnings, help_updated: true });
-    assert_eq!(app.flash.as_ref().unwrap().text, "config: unknown key \"nope\" ignored");
+    let flash = app.flash.as_ref().unwrap();
+    assert_eq!(flash.text, "config: unknown key \"nope\" ignored (help comments updated)");
+    assert_eq!(flash.level, FlashLevel::Warn);
+    let config = crate::config::parse("nope = 1\nnah = 2\n").unwrap().0;
+    let warnings =
+        vec!["config: unknown key \"nope\" ignored".to_string(), "config: unknown key \"nah\" ignored".into()];
+    app.update(AppEvent::ConfigReloaded { config, warnings, help_updated: true });
+    assert_eq!(
+        app.flash.as_ref().unwrap().text,
+        "config: unknown key \"nope\" ignored (+1 more) (help comments updated)"
+    );
 }
 
 fn switches(effects: &[Effect]) -> Vec<&str> {

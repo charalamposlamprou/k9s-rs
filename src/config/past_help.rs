@@ -97,7 +97,8 @@ pub const PAST_HELP: [&str; 4] = [
 # deny = true
 # reason = "never delete in prod"
 "##,
-    // v0.30 to v0.35: adds the Argo CD guardrail actions.
+    // v0.30 to v0.35: adds the Argo CD guardrail actions (introduced in a70dd94,
+    // squashed into ff002e3).
     r##"# k9s-rs config. Every setting below is commented out: remove the "# " in
 # front of one to turn it on. Saved from k9s-rs (e in :config), it applies at
 # once; a file that doesn't parse is never saved.
@@ -146,7 +147,8 @@ pub const PAST_HELP: [&str; 4] = [
 # deny = true
 # reason = "never delete in prod"
 "##,
-    // v0.36: drops the context badges.
+    // v0.36: drops the context badges (introduced in 307acf2, squashed into
+    // cbf0d27).
     r##"# k9s-rs config. Every setting below is commented out: remove the "# " in
 # front of one to turn it on. Saved from k9s-rs (e in :config), it applies at
 # once; a file that doesn't parse is never saved.

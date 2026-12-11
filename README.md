@@ -381,7 +381,9 @@ effect with where each comes from. `e` there opens the file in
 example of every key, and its directory is made when you save). A file that
 still starts with the help comments an older k9s-rs wrote, unedited, opens with
 the current help in their place and the rest as it was, and saving it flashes
-`config saved; its help comments were updated`. The editor
+`config saved; its help comments were updated` (quitting without writing,
+say `:x` on an unmodified buffer, leaves the file and its old help as they
+were). The editor
 works on a copy: the real file is replaced, atomically, only by text that
 parses, so a broken edit is never saved. One that doesn't parse reopens with
 the error at the top (`# error: …`, naming the line); fix it, or save it
