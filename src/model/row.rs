@@ -45,7 +45,8 @@ pub struct Row {
     pub owner: Option<OwnerRef>,
     /// For a context in the `:ctx` picker: its TAG, alias and colour.
     pub pill: Option<crate::model::identity::Pill>,
-    /// For a context in the `:ctx` picker: the one in use.
+    /// For a context in the `:ctx` picker: the one in use; for a deploy in
+    /// an app's history: the one the app is synced to.
     pub current: bool,
     /// For a resource an Argo CD Application manages: its kind, as the
     /// cluster serves it; `None` if the cluster doesn't (yet).

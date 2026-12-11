@@ -3561,14 +3561,27 @@ impl App {
         vec![effect]
     }
 
-    /// `h` in a table: the history of the selected Application, or of the
-    /// app whose resources these are; elsewhere nothing.
+    /// `h` in a table: the history of the selected Application; among an
+    /// app's resources, of the selected child app in this cluster, else of
+    /// the app itself; elsewhere nothing.
     fn history_for_selection(&mut self) -> Vec<Effect> {
         let Some(t) = self.top_table() else { return Vec::new() };
         match &t.mode {
             TableMode::AppResources { app } => {
                 let app = app.clone();
-                self.open_app_history(app, false)
+                let child = self.selected().map(|(_, r)| r).filter(|r| {
+                    r.cluster.is_none()
+                        && !argo::is_missing(r)
+                        && r.kind.as_deref().is_some_and(|k| k.is("argoproj.io", "applications"))
+                });
+                match child {
+                    Some(r) => {
+                        let kind = r.kind.as_deref().cloned().expect("an Application");
+                        let namespace = (!r.namespace.is_empty()).then(|| r.namespace.clone());
+                        self.open_app_history(ObjectRef { kind, namespace, name: r.name.clone() }, true)
+                    }
+                    None => self.open_app_history(app, false),
+                }
             }
             TableMode::Resource if t.kind.is("argoproj.io", "applications") => {
                 let kind = t.kind.clone();

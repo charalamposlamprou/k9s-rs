@@ -108,16 +108,26 @@ fn revision_cell(d: &Deploy) -> String {
 
 /// The app's deploys as rows, newest first, cells as [`HISTORY_COLUMNS`];
 /// the key is the entry's `id` (else its place), the name its REVISION cell,
-/// with the links `c` and `C` copy.
+/// with the links `c` and `C` copy. The newest is `current` when it is the
+/// revision the app is synced to (a multi-source app's first); otherwise
+/// none is: no guessing.
 pub fn history_rows(app: &DynamicObject) -> Vec<RowRef> {
     let history = app_history(app);
+    let synced = app
+        .data
+        .pointer("/status/sync/revisions/0")
+        .or_else(|| app.data.pointer("/status/sync/revision"))
+        .and_then(Value::as_str)
+        .filter(|r| !r.is_empty());
     let links: Vec<DeployLinks> = (0..history.len())
         .map(|i| DeployLinks { compare: compare_link(&history, i), commit: commit_link(&history[i]) })
         .collect();
     history
         .into_iter()
         .zip(links)
-        .map(|(d, links)| {
+        .enumerate()
+        .map(|(i, (d, links))| {
+            let current = i == 0 && synced == Some(d.revision.as_str());
             let took = match (d.started_at, d.deployed_at) {
                 (Some(start), Some(end)) => age::format(start, end.max(start), &mut age::AgeBuf::default()).to_owned(),
                 _ => "-".to_owned(),
@@ -129,6 +139,7 @@ pub fn history_rows(app: &DynamicObject) -> Vec<RowRef> {
                 name: revision.clone(),
                 cells: vec![deployed, revision, d.by, took, d.source].into(),
                 deploy_links: Some(Box::new(links)),
+                current,
                 ..Row::default()
             })
         })

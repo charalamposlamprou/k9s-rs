@@ -5098,3 +5098,19 @@ fn h_history_is_offered_on_applications_only_and_c_big_c_in_the_history() {
     keys(&mut pods, ":rollouts\n");
     assert_eq!(grid_hint(&pods, "h"), None);
 }
+
+#[test]
+fn the_current_deploy_is_marked_only_when_it_is_the_synced_revision() {
+    // microservice_a's sync.revision (argo_app's) is 8088f4c, none of its deploys.
+    let mut obj = microservice_a();
+    let lead = |app: &mut App| render_at(app, 120, 8).lines().nth(3).unwrap().chars().take(4).collect::<String>();
+    let mut app = argo_table("applications", std::slice::from_ref(&obj));
+    keys(&mut app, "h");
+    watched(&mut app, &obj);
+    assert!(!lead(&mut app).contains('●'), "{}", render_at(&mut app, 120, 8));
+    obj["status"]["sync"]["revision"] = serde_json::json!("75e500a45dccde4f55b79a64e222e0eda9cf155e");
+    watched(&mut app, &obj);
+    assert!(lead(&mut app).contains('●'), "{}", render_at(&mut app, 120, 8));
+    let second = render_at(&mut app, 120, 8).lines().nth(4).unwrap().chars().take(4).collect::<String>();
+    assert!(!second.contains('●'), "only the newest");
+}

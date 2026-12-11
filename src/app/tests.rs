@@ -7122,3 +7122,38 @@ fn a_deploy_is_not_an_object_so_object_keys_only_say_so() {
         }
     }
 }
+
+#[test]
+fn h_on_a_child_app_among_an_apps_resources_opens_the_childs_history() {
+    let mut root = argo_application(
+        "root-app",
+        serde_json::json!([
+            {"health":{"status":"Healthy"},"kind":"Service","name":"web","namespace":"shop","status":"Synced","version":"v1"},
+            {"group":"argoproj.io","kind":"Application","name":"microservice-a","namespace":"argocd","status":"Synced","version":"v1alpha1"}
+        ]),
+    );
+    root.data["status"]["history"] = serde_json::json!([history_entry(0, REV_A, GITHUB_REPO)]);
+    let mut app = applications(std::slice::from_ref(&root));
+    resources_of(&mut app, &root);
+    // On the child app: its history.
+    let at = (0..top_table(&app).model.len())
+        .position(|i| top_table(&app).model.row(i).unwrap().name == "microservice-a")
+        .unwrap();
+    for _ in 0..at {
+        type_str(&mut app, "j");
+    }
+    let effects = type_str(&mut app, "h");
+    let [Effect::Watch { params, .. }] = &effects[..] else { panic!("{effects:?}") };
+    assert_eq!(params.field_selector.as_deref(), Some("metadata.name=microservice-a"));
+    assert!(matches!(&top_table(&app).mode, TableMode::AppHistory { app } if app.name == "microservice-a"));
+    assert_eq!(crumbs(&app), ["applications(argocd)", "root-app", "microservice-a › history"]);
+    // On any other row: the app's own.
+    app.update(key(KeyCode::Esc));
+    type_str(&mut app, if at == 0 { "G" } else { "g" });
+    assert_eq!(top_table(&app).model.selected().unwrap().name, "web");
+    let effects = type_str(&mut app, "h");
+    let [Effect::Watch { params, .. }] = &effects[..] else { panic!("{effects:?}") };
+    assert_eq!(params.field_selector.as_deref(), Some("metadata.name=root-app"));
+    assert_eq!(crumbs(&app), ["applications(argocd)", "root-app", "history"]);
+    assert!(app.flash.is_none(), "no warning about the row");
+}

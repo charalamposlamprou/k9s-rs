@@ -268,3 +268,15 @@ fn each_row_carries_what_c_and_big_c_copy() {
     let web = REPO.strip_suffix(".git").unwrap();
     assert_eq!(rows[0].deploy_links.as_ref().unwrap().compare, url(&format!("{web}/compare/{C}...{B}")));
 }
+
+#[test]
+fn the_newest_deploy_is_current_only_when_it_is_the_synced_revision() {
+    let mut a = app(json!([entry(0, B, 3600), entry(1, A, 60)]));
+    let current = |a: &DynamicObject| history_rows(a).iter().map(|r| r.current).collect::<Vec<_>>();
+    assert_eq!(current(&a), [false, false], "no sync revision: nothing marked");
+    a.data["status"]["sync"] = json!({"status": "Synced", "revision": A});
+    assert_eq!(current(&a), [true, false]);
+    // Synced to the older one (or anything else): no guessing.
+    a.data["status"]["sync"]["revision"] = json!(B);
+    assert_eq!(current(&a), [false, false]);
+}

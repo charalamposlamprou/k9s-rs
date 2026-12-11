@@ -117,7 +117,7 @@ fn view_section(app: &App) -> Section {
                     ("X", "explain: what is wrong with the object, worst first"),
                     ("l p", "logs, previous logs (of a pod)"),
                     ("c", "copy the selected name to the clipboard"),
-                    ("h", HISTORY),
+                    ("h", "history of the selected app, else this app: what was deployed and when, newest first"),
                 ]);
                 // A Rollout's row takes its keys.
                 if !app.readonly && t.model.selected().is_some_and(|r| local_rollout(r)) {

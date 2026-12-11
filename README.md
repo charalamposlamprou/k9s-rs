@@ -184,7 +184,7 @@ doesn't fit, it is a single line. `?` lists every key.
 | `E` | events of the selected object (a container row: of its pod), newest first, without the event's generated NAME (OBJECT says what each is about). Not on an events table |
 | `J` | jump to the controller that owns the selected object (pod to replicaset, replicaset to deployment), filtered to it; `esc` comes back. Not on namespaces, nodes or events |
 | `c` | copy the selected name to the clipboard (`pbcopy`, `wl-copy`, `xclip` or `xsel`; else the terminal's OSC 52, and the name is in the message either way). In an app's history: the deploy's compare link |
-| `h` | on an Argo CD Application, in its table, its resources or its explain: its deploy history, newest first, live. There `c` copies the compare link (what changed since the previous different revision) and `C` the commit link; nothing else acts on a deploy. Works with `--readonly` |
+| `h` | on an Argo CD Application, in its table, its resources (the selected child app's, else the app's) or its explain: its deploy history, newest first, live; `●` marks the newest deploy when it is the revision the app is synced to. There `c` copies the compare link (what changed since the previous different revision) and `C` the commit link; nothing else acts on a deploy. Works with `--readonly` |
 | `F` (shift) | in YAML, describe, logs, explain and events: fullscreen, the view alone with no header, breadcrumb or key grid; `esc` or `F` again restores it. In other tables: port-forward the selected pod or service: pick one of its TCP ports (skipped when there is one; a pod declaring none asks for the port), then the local port (pre-filled with the same number, or the number + 8000 below 1024). A service forwards to a ready pod behind it |
 | `:config` | the settings in effect for the current context and where each comes from (`--readonly`, a `[[context]]` section by number and match, the top level of the file, a guess from the context name, or the default), the config file's path (or `not created yet`), and the aliases and guardrails. A document view: `/` searches, `w` wraps, `F` is fullscreen; `e` edits the file (see [Config file](#config-file)) |
 | `:pf` | the port-forwards: target, local address, remote port, open connections, state (`listening` or `error: …`). Outside it, the header counts them (`⇄ 2`) and pod and service rows with one are marked ` ⇄` (` ⇄!` when it fails). `ctrl-d` stops the selected one (no confirmation: nothing in the cluster changes); `esc` goes back |
@@ -293,12 +293,15 @@ Everything is read from the Kubernetes objects: k9s-rs never calls Argo CD's API
   say which cluster they're in. `esc` goes back. A Rollout among them shows its progress,
   live, before Argo CD's message (`canary step 1/3 · 50% · CanaryPauseStep`), read from the
   Rollouts in its namespace while the view is open.
-- **`h` history** (in the table, an app's resources or its explain) lists what Argo CD
+- **`h` history** (in the table, an app's resources, where a child app's row opens that
+  child's, or its explain) lists what Argo CD
   deployed, newest first, from the app's `status.history` (the last 10 successful syncs by
   default; failed ones aren't recorded): DEPLOYED (when the sync finished, not when the
   workloads became healthy), REVISION (a commit's first 7, a tag or chart version as is; a
   multi-source app's first source, then `+N`), BY (`automated` or the user), TOOK, and SOURCE
-  (`<path or chart> @ <targetRevision>`). It follows the app: a new deploy appears on top.
+  (`<path or chart> @ <targetRevision>`). `●` marks the newest deploy when it is the
+  revision the app is synced to (`status.sync.revision`); otherwise nothing is marked. It
+  follows the app: a new deploy appears on top.
   `c` copies the compare link between the selected deploy and the previous one with a
   different revision (re-syncs of the same revision are skipped), when both are in the same
   repo; else, and on the oldest, the commit link. `C` copies the commit link. Links are made
