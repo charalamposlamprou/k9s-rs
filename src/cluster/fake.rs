@@ -104,6 +104,11 @@ pub struct FakeCluster {
     /// Every status merge patch is refused as Forbidden (HTTP 403) with
     /// this message.
     pub status_forbidden: Option<String>,
+    /// Every status merge patch hangs (a server that doesn't answer).
+    pub status_hanging: bool,
+    /// What the object becomes right after the next merge patch that goes
+    /// through, as another write landing then would make it.
+    after_next: Mutex<Option<DynamicObject>>,
     /// The next merge patches refused as conflicts, in order; each may
     /// replace the object first, as the write that caused it would.
     conflicts: Mutex<std::collections::VecDeque<Option<DynamicObject>>>,
@@ -164,6 +169,8 @@ impl FakeCluster {
             patches_status: Mutex::default(),
             merge_conflict: None,
             status_forbidden: None,
+            status_hanging: false,
+            after_next: Mutex::default(),
             conflicts: Mutex::default(),
             created: Mutex::default(),
             readonly_set: Mutex::default(),
@@ -188,6 +195,12 @@ impl FakeCluster {
     /// putting `then` in the object's place, if given.
     pub fn conflict_next(&self, then: Option<DynamicObject>) {
         self.conflicts.lock().unwrap().push_back(then);
+    }
+
+    /// After the next merge patch that goes through, puts `then` in the
+    /// object's place.
+    pub fn after_next_patch(&self, then: DynamicObject) {
+        *self.after_next.lock().unwrap() = Some(then);
     }
 
     /// Every JSON merge patch sent, in order: kind plural, namespace, name
@@ -250,6 +263,9 @@ impl FakeCluster {
             // A write moves the version on, as on a server.
             if let Some(rv) = obj.metadata.resource_version.as_deref().and_then(|rv| rv.parse::<u64>().ok()) {
                 obj.metadata.resource_version = Some((rv + 1).to_string());
+            }
+            if let Some(then) = self.after_next.lock().unwrap().take() {
+                *obj = then;
             }
         }
         Ok(())
@@ -547,6 +563,9 @@ impl Cluster for FakeCluster {
         patch: serde_json::Value,
     ) -> Result<(), ClusterError> {
         self.writable()?;
+        if self.status_hanging {
+            std::future::pending::<()>().await;
+        }
         if let Some(message) = &self.status_forbidden {
             let status = ::kube::core::Status::failure(message, "Forbidden").with_code(403);
             return Err(ClusterError::Kube(::kube::Error::Api(status.boxed())));

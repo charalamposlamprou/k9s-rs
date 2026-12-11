@@ -1187,9 +1187,8 @@ impl Executor {
             Effect::RolloutAction { target, action, confirmed, explain } => {
                 let doing = format!("asking to {} {}…", action.verb(), target.name);
                 self.action(Status::new(doing), async move {
-                    let work = rollout_action(&*cluster, &target, action, &confirmed);
-                    let done =
-                        tokio::time::timeout(REQUEST_TIMEOUT, work).await.unwrap_or_else(|_| Err("timed out".into()));
+                    // Each request times out on its own: one after a resume says so.
+                    let done = rollout_action(&*cluster, &target, action, &confirmed).await;
                     // Asked from its explain: look again once the controller has had a moment.
                     if let (Ok(_), Some(view)) = (&done, explain) {
                         tokio::spawn(async move {
@@ -1463,24 +1462,42 @@ const ROLLOUT_ATTEMPTS: usize = 3;
 /// each patch the Rollout is read again: the action refused if it no longer
 /// applies, or if the question would now be another (it moved on to a later
 /// pause meanwhile); the patches worked out from what was read, and the one
-/// sent pinned to its `resourceVersion`. A conflict does all that again, up
-/// to [`ROLLOUT_ATTEMPTS`] in all; never unpinned. A promote of a Rollout
-/// paused by hand first resumes it (its spec), then, read again, clears its
-/// pause (its status); if that fails, the message says what was done. A
-/// Forbidden answer is the server's message. Times out with the caller.
+/// sent pinned to its `resourceVersion` (a read without one is refused:
+/// never unpinned). A conflict does all that again, up to
+/// [`ROLLOUT_ATTEMPTS`] in all. A promote of a Rollout paused by hand first
+/// resumes it (its spec), then, read again, clears its pause (its status)
+/// only if its step and pause reasons are still those seen before the
+/// resume; whatever fails then, the message says what was done. A Forbidden
+/// answer is the server's message. Each request times out after
+/// [`REQUEST_TIMEOUT`].
 async fn rollout_action(
     cluster: &dyn Cluster,
     target: &ObjectRef,
     action: RolloutAction,
     confirmed: &str,
 ) -> Result<String, String> {
+    rollout_action_within(cluster, target, action, confirmed, REQUEST_TIMEOUT).await
+}
+
+/// [`rollout_action`], each request given `limit`.
+async fn rollout_action_within(
+    cluster: &dyn Cluster,
+    target: &ObjectRef,
+    action: RolloutAction,
+    confirmed: &str,
+    limit: Duration,
+) -> Result<String, String> {
     let (kind, ns, name) = (&target.kind, target.namespace.as_deref(), target.name.as_str());
     // Once resumed, what fails is told as half done.
     let mut resumed = false;
     let mut attempts = 0;
+    // The step and pause reasons the resume was decided on.
+    let mut seen = None;
     let failed = |resumed: bool, why: String| if resumed { argo::rollout_partial(action, name, &why) } else { why };
+    let timed_out = |_| ClusterError::Other("timed out".into());
     loop {
-        let ro = cluster.get(kind, ns, name).await.map_err(|e| failed(resumed, e.to_string()))?;
+        let read = tokio::time::timeout(limit, cluster.get(kind, ns, name)).await.map_err(timed_out);
+        let ro = read.and_then(|r| r).map_err(|e| failed(resumed, e.to_string()))?;
         let mut patches = argo::rollout_patches(action, &ro);
         if resumed {
             // The spec was resumed: what is left is the status.
@@ -1495,22 +1512,33 @@ async fn rollout_action(
         if !resumed && argo::rollout_confirm(action, &ro) != confirmed {
             return Err(argo::changed_since_confirmed(name));
         }
+        // After the resume, the pause cleared must be the one confirmed.
+        let pause = pause_seen(&ro);
+        if resumed && seen.as_ref() != Some(&pause) {
+            return Err(failed(resumed, argo::changed_since_confirmed(name)));
+        }
+        let Some(rv) = ro.metadata.resource_version.clone() else {
+            return Err(failed(resumed, format!("{name} was read without a resourceVersion; nothing sent")));
+        };
         let more = patches.len() > 1;
         let Some(patch) = patches.into_iter().next() else { return Ok(argo::rollout_requested(action, name)) };
         let pin = |mut body: serde_json::Value| {
-            if let Some(rv) = &ro.metadata.resource_version {
-                body["metadata"]["resourceVersion"] = serde_json::Value::String(rv.clone());
-            }
+            body["metadata"]["resourceVersion"] = serde_json::Value::String(rv.clone());
             body
         };
         let (spec, sent) = match patch {
-            RolloutPatch::Spec(body) => (true, cluster.patch_merge(kind, ns, name, pin(body)).await),
-            RolloutPatch::Status(body) => (false, cluster.patch_status_merge(kind, ns, name, pin(body)).await),
+            RolloutPatch::Spec(body) => {
+                (true, tokio::time::timeout(limit, cluster.patch_merge(kind, ns, name, pin(body))).await)
+            }
+            RolloutPatch::Status(body) => {
+                (false, tokio::time::timeout(limit, cluster.patch_status_merge(kind, ns, name, pin(body))).await)
+            }
         };
-        match sent {
+        match sent.map_err(timed_out).and_then(|r| r) {
             Ok(()) if spec && more => {
                 resumed = true;
                 attempts = 0;
+                seen = Some(pause);
             }
             Ok(()) => return Ok(argo::rollout_requested(action, name)),
             Err(ClusterError::Conflict(_)) => {
@@ -1522,6 +1550,16 @@ async fn rollout_action(
             Err(e) => return Err(failed(resumed, server_message(e))),
         }
     }
+}
+
+/// A Rollout's step and the reasons it is paused for: what a promote clears.
+fn pause_seen(ro: &kube::core::DynamicObject) -> (Option<i64>, Vec<String>) {
+    let step = ro.data.pointer("/status/currentStepIndex").and_then(serde_json::Value::as_i64);
+    let reasons = argo::rollout_pause_conditions(ro)
+        .into_iter()
+        .map(|c| c["reason"].as_str().unwrap_or_default().to_owned())
+        .collect();
+    (step, reasons)
 }
 
 /// What the server said, for a refusal of its own (Forbidden): its message
@@ -3794,6 +3832,65 @@ mod tests {
             assert_eq!(cluster.patches_merge().len(), 1, "resumed");
             assert!(cluster.patches_status().is_empty());
         }
+    }
+
+    #[tokio::test]
+    async fn a_timeout_after_the_resume_says_what_was_done() {
+        let mut cluster = FakeCluster::new();
+        cluster.status_hanging = true;
+        cluster.insert("rollouts", paused_by_hand(canary_demo("1")));
+        let asked = argo::rollout_confirm(RolloutAction::Promote, &paused_by_hand(canary_demo("1")));
+        let limit = Duration::from_millis(50);
+        let got = rollout_action_within(&cluster, &rollout_target(), RolloutAction::Promote, &asked, limit).await;
+        assert_eq!(got, Err("canary-demo resumed, but its pause step wasn't cleared: timed out".into()));
+        assert_eq!(cluster.patches_merge().len(), 1, "resumed");
+        // Before any change: just timed out.
+        let mut cluster = FakeCluster::new();
+        cluster.status_hanging = true;
+        cluster.insert("rollouts", canary_demo("1"));
+        let abort = argo::rollout_confirm(RolloutAction::Abort, &canary_demo("1"));
+        let got = rollout_action_within(&cluster, &rollout_target(), RolloutAction::Abort, &abort, limit).await;
+        assert_eq!(got, Err("timed out".into()));
+    }
+
+    #[tokio::test]
+    async fn a_pause_that_changed_after_the_resume_is_not_cleared() {
+        // Moved on to another step between the resume and the status patch.
+        let cluster = FakeCluster::new();
+        cluster.insert("rollouts", paused_by_hand(canary_demo("1")));
+        let mut later = canary_demo("9");
+        later.data["status"]["currentStepIndex"] = serde_json::json!(3);
+        cluster.after_next_patch(later);
+        let asked = argo::rollout_confirm(RolloutAction::Promote, &paused_by_hand(canary_demo("1")));
+        let got = rollout_action(&cluster, &rollout_target(), RolloutAction::Promote, &asked).await;
+        assert_eq!(
+            got,
+            Err("canary-demo resumed, but its pause step wasn't cleared: canary-demo changed since you confirmed; try again"
+                .into())
+        );
+        assert_eq!(cluster.patches_merge().len(), 1);
+        assert!(cluster.patches_status().is_empty());
+        // Paused for another reason now.
+        let cluster = FakeCluster::new();
+        cluster.insert("rollouts", paused_by_hand(canary_demo("1")));
+        let mut other = canary_demo("9");
+        other.data["status"]["pauseConditions"] =
+            serde_json::json!([{"reason": "InconclusiveAnalysisRun", "startTime": "2026-12-11T09:01:00Z"}]);
+        cluster.after_next_patch(other);
+        let got = rollout_action(&cluster, &rollout_target(), RolloutAction::Promote, &asked).await;
+        assert!(got.unwrap_err().ends_with("changed since you confirmed; try again"));
+        assert!(cluster.patches_status().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_rollout_read_without_a_resource_version_is_never_patched() {
+        let cluster = FakeCluster::new();
+        let mut unversioned = canary_demo("1");
+        unversioned.metadata.resource_version = None;
+        cluster.insert("rollouts", unversioned);
+        let got = rollout_action(&cluster, &rollout_target(), RolloutAction::Abort, &asked(RolloutAction::Abort)).await;
+        assert_eq!(got, Err("canary-demo was read without a resourceVersion; nothing sent".into()));
+        assert!(cluster.patches_status().is_empty() && cluster.patches_merge().is_empty());
     }
 
     const FORBIDDEN: &str = "rollouts.argoproj.io \"canary-demo\" is forbidden: User \"dev\" cannot patch resource \"rollouts/status\" in API group \"argoproj.io\" in the namespace \"default\"";

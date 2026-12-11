@@ -1478,7 +1478,7 @@ impl App {
                 }
                 match rollout {
                     Ok(_) if self.busy() => self.flash_info(format!("{} fetched; press the key again", target.name)),
-                    Ok(ro) => self.confirm_rollout_action(target, action, &ro),
+                    Ok(ro) => return self.confirm_rollout_action(target, action, &ro),
                     Err(e) => self.flash_error(e),
                 }
             }
@@ -2248,18 +2248,27 @@ impl App {
     }
 
     /// The fetched Rollout: refused if the action doesn't apply to it as it
-    /// is now, else confirmed with the question its state asks.
+    /// is now, else confirmed with the question its state asks. In its
+    /// explain, `r` is also the report's refresh key: a retry refused there
+    /// (nothing aborted) gathers the report again.
     fn confirm_rollout_action(
         &mut self,
         target: ObjectRef,
         action: argo::RolloutAction,
         ro: &kube::core::DynamicObject,
-    ) {
+    ) -> Vec<Effect> {
+        let explain = match self.views.last() {
+            Some(View::Explain(e)) if e.target == target => Some(e.id),
+            _ => None,
+        };
         if let Some(why) = argo::rollout_refusal(action, ro) {
             self.flash_warn(why);
-            return;
+            return match explain {
+                Some(view) if action == argo::RolloutAction::Retry => self.explain_again(view),
+                _ => Vec::new(),
+            };
         }
-        let Some(typed) = self.guard_one(rollout_guard(action), &target) else { return };
+        let Some(typed) = self.guard_one(rollout_guard(action), &target) else { return Vec::new() };
         let title = match action {
             argo::RolloutAction::Promote => "Promote",
             argo::RolloutAction::PromoteFull => "Full promote",
@@ -2268,12 +2277,9 @@ impl App {
         };
         let confirmed = argo::rollout_confirm(action, ro);
         // Asked from its explain: looked at again there afterwards.
-        let explain = match self.views.last() {
-            Some(View::Explain(e)) if e.target == target => Some(e.id),
-            _ => None,
-        };
         let lines = vec![confirmed.clone()];
         self.confirm(title, lines, title, typed, Pending::RolloutAction { target, action, confirmed, explain });
+        Vec::new()
     }
 
     /// `typed`: what a guardrail wants typed before `yes` works.

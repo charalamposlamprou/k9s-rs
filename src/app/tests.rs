@@ -6900,3 +6900,34 @@ fn a_refusal_or_forbidden_answer_from_a_rollouts_patch_is_a_warning() {
         assert_eq!((flash.text.as_str(), flash.level), (text, level));
     }
 }
+
+#[test]
+fn r_in_a_rollouts_explain_refused_as_not_aborted_still_refreshes_the_report() {
+    let mut app = canary_table(false);
+    type_str(&mut app, "X");
+    let Some(View::Explain(e)) = app.top() else { panic!() };
+    let id = e.id;
+    let effects = app.update(key(KeyCode::Char('r')));
+    let [Effect::PlanRolloutAction { target, action }] = &effects[..] else { panic!("{effects:?}") };
+    let (target, action) = ((**target).clone(), *action);
+    let context = app.info.context.clone();
+    let rollout = Ok(Box::new(canary_demo()));
+    let effects = app.update(AppEvent::RolloutActionPlanned { context, target, action, rollout });
+    assert!(matches!(&effects[..], [Effect::Explain { view, .. }] if *view == id), "{effects:?}");
+    assert_eq!(flashed(&app), "canary-demo isn't aborted");
+    assert!(app.overlay.is_none());
+    // Another refusal there, or the same one from the table, gathers nothing.
+    let effects = app.update(p_key());
+    let [Effect::PlanRolloutAction { target, action }] = &effects[..] else { panic!("{effects:?}") };
+    let (target, action) = ((**target).clone(), *action);
+    let context = app.info.context.clone();
+    let rollout = Ok(Box::new(canary_demo_healthy()));
+    assert!(app.update(AppEvent::RolloutActionPlanned { context, target, action, rollout }).is_empty());
+    let mut app = canary_table(false);
+    let effects = app.update(key(KeyCode::Char('r')));
+    let [Effect::PlanRolloutAction { target, action }] = &effects[..] else { panic!("{effects:?}") };
+    let (target, action) = ((**target).clone(), *action);
+    let context = app.info.context.clone();
+    let rollout = Ok(Box::new(canary_demo()));
+    assert!(app.update(AppEvent::RolloutActionPlanned { context, target, action, rollout }).is_empty());
+}
