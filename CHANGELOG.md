@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.39.0 — What's new, inside k9s-rs
+- Type `:whatsnew` (or `:changelog`) to see what changed in each version, newest first, right inside k9s-rs — no internet needed.
+- After an upgrade, the first start shows one line: `updated to vX.Y.Z — :whatsnew shows what changed`.
+- Every release from now on writes its notes automatically, and the same notes appear on the GitHub release page and in CHANGELOG.md.
+
 ## v0.38.0 — See what changed outside git
 - Press `D` (or type `:diff`) on a resource of an Argo CD app to see, field by field, how the live object differs from what Argo CD last applied.
 - The diff says who last applied the object, respects the app's ignored differences, and never shows Secret values, only which keys changed.
