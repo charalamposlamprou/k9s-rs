@@ -140,6 +140,7 @@ fn input(target: DynamicObject) -> ExplainInput {
         previous_tail: HashMap::new(),
         nodes: vec![],
         deep: vec![],
+        rollouts: vec![],
         timed_out: false,
         now: NOW,
     }
@@ -189,7 +190,7 @@ fn invalid_spec_is_an_error_and_a_warning_condition_is_not() {
             {"type": "SharedResourceWarning", "message": "shared"}],
             "health": {"status": "Healthy"}, "sync": {"status": "Unknown"}}),
     );
-    let found = app_findings(&a, &[], NOW);
+    let found = app_findings(&a, &[], &[], NOW);
     assert_eq!(titles(&found), ["InvalidSpecError"]);
     assert_eq!(found[0].detail, "application destination can't have both name and server");
 }
@@ -254,13 +255,14 @@ fn more_than_ten_out_of_sync_resources_end_in_and_n_more() {
         auto_spec("x"),
         json!({"health": {"status": "Healthy"}, "resources": resources, "sync": {"revision": SHA, "status": "OutOfSync"}}),
     );
-    let found = app_findings(&a, &[], NOW);
+    let found = app_findings(&a, &[], &[], NOW);
     let f = find(&found, "12 resources OutOfSync");
     let lines: Vec<&str> = f.detail.lines().collect();
-    assert_eq!(lines.len(), 11, "{lines:?}");
+    assert_eq!(lines.len(), 12, "{lines:?}");
     assert_eq!(lines[0], "ConfigMap x/cm-00");
     assert_eq!(lines[9], "ConfigMap x/cm-09");
-    assert_eq!(lines[10], "… and 2 more", "auto-sync is on: not said");
+    assert_eq!(lines[10], "… and 2 more");
+    assert!(lines[11].starts_with("auto-sync is on without self-heal"), "{lines:?}");
 }
 
 #[test]
@@ -285,7 +287,7 @@ fn an_unhealthy_resource_is_a_finding_with_its_health_message() {
     let mut a = degraded();
     a.data["status"]["resources"][0]["health"] = json!({"status": "Suspended"});
     a.data["status"]["resources"][1]["health"] = json!({"status": "Progressing"});
-    let found = app_findings(&a, &[], NOW);
+    let found = app_findings(&a, &[], &[], NOW);
     assert_eq!(titles(&found), ["Application is Synced and Degraded"], "no resource is a problem");
 }
 
@@ -298,7 +300,15 @@ fn deep_ref(name: &str) -> ObjectRef {
 }
 
 fn f(severity: Severity, group: Group, title: &str, detail: &str) -> Finding {
-    Finding { severity, title: title.into(), detail: detail.into(), evidence: Evidence::None, group, restart: false }
+    Finding {
+        severity,
+        title: title.into(),
+        detail: detail.into(),
+        evidence: Evidence::None,
+        group,
+        restart: false,
+        note: false,
+    }
 }
 
 #[test]
@@ -316,7 +326,7 @@ fn a_deep_explain_adds_its_top_finding_indented() {
             f(Severity::Error, Group::Rollout, "rollout stuck", "timed out progressing"),
         ],
     )];
-    let found = app_findings(&degraded(), &deep, NOW);
+    let found = app_findings(&degraded(), &deep, &[], NOW);
     let f = find(&found, "Deployment degraded/kustomize-guestbook-ui Degraded");
     assert_eq!(
         f.detail,
@@ -326,7 +336,7 @@ fn a_deep_explain_adds_its_top_finding_indented() {
          \x20   not found"
     );
     // Another object's deep explain is not this one's.
-    let found = app_findings(&degraded(), &[(deep_ref("other"), deep[0].1.clone())], NOW);
+    let found = app_findings(&degraded(), &[(deep_ref("other"), deep[0].1.clone())], &[], NOW);
     let f = find(&found, "Deployment degraded/kustomize-guestbook-ui Degraded");
     assert_eq!(f.detail.lines().count(), 1);
 }
@@ -483,8 +493,9 @@ fn a_sync_error_repeating_the_failed_operation_is_left_to_that_finding() {
 #[test]
 fn an_app_of_apps_lists_a_drifted_child_app_among_its_out_of_sync_resources() {
     let a = root(&[("example.guestbook", "OutOfSync"), ("example.ok", "Synced")]);
-    let found = app_findings(&a, &[], NOW);
-    assert_eq!(find(&found, "1 resource OutOfSync").detail, "Application argocd/example.guestbook");
+    let found = app_findings(&a, &[], &[], NOW);
+    let detail = &find(&found, "1 resource OutOfSync").detail;
+    assert_eq!(detail.lines().next(), Some("Application argocd/example.guestbook"));
 }
 
 #[test]
@@ -550,7 +561,7 @@ fn an_unhealthy_resources_evidence_is_its_deep_top_finding_else_the_resource_by_
         uid: Some("uid-web-1".into()),
     };
     let top = Finding { evidence: pod.clone(), ..f(Severity::Error, Group::Containers, "web-1: web: crash loop", "") };
-    let found = app_findings(&degraded(), &[(deep_ref("kustomize-guestbook-ui"), vec![top])], NOW);
+    let found = app_findings(&degraded(), &[(deep_ref("kustomize-guestbook-ui"), vec![top])], &[], NOW);
     assert_eq!(find(&found, "Deployment degraded/kustomize-guestbook-ui Degraded").evidence, pod);
     let a = app(
         "pods",
@@ -559,7 +570,7 @@ fn an_unhealthy_resources_evidence_is_its_deep_top_finding_else_the_resource_by_
             "namespace": "shop", "status": "Synced", "health": {"status": "Degraded"}}],
             "sync": {"revision": SHA, "status": "Synced"}}),
     );
-    let found = app_findings(&a, &[], NOW);
+    let found = app_findings(&a, &[], &[], NOW);
     assert_eq!(
         find(&found, "Pod shop/p Degraded").evidence,
         Evidence::Object { kind: "pods".into(), namespace: Some("shop".into()), name: "p".into(), uid: None }
@@ -980,4 +991,190 @@ fn a_blue_green_paused_before_promotion_lists_its_preview_and_active_replicasets
         "paused 10m ago, until promoted\npreview bg-7d9f8c6b5: 2/2 ready\nactive bg-5c4b3a2f1: 2/2 ready"
     );
     assert_eq!(headline(&input(r)), "Rollout/bg is Paused (blueGreen)");
+}
+
+// ---- An app's Rollouts ------------------------------------------------------
+
+/// An app managing the Rollout `rollouts/<name>`, OutOfSync, with that health, and `sync_policy`.
+fn app_with_rollout(name: &str, health: &str, sync_policy: Value) -> DynamicObject {
+    app(
+        "canary-demo",
+        json!({"source": source("canary"), "syncPolicy": sync_policy}),
+        json!({"health": {"status": "Progressing"}, "operationState": succeeded(-300),
+            "resources": [{"group": "argoproj.io", "health": {"status": health}, "kind": "Rollout",
+                "name": name, "namespace": "rollouts", "status": "OutOfSync", "version": "v1alpha1"}],
+            "sync": {"revision": SHA, "status": "OutOfSync"}}),
+    )
+}
+
+fn paused_app() -> DynamicObject {
+    app_with_rollout("canary-paused", "Suspended", json!({"automated": {}}))
+}
+
+#[test]
+fn an_apps_paused_canary_says_its_step_weight_and_since_when() {
+    let found = app_findings(&paused_app(), &[], &[canary_paused()], NOW);
+    let f = find(&found, "Rollout rollouts/canary-paused paused at step 1/2 (50%), until promoted");
+    assert_eq!((f.severity, f.group), (Severity::Warn, Group::Rollout));
+    assert_eq!(f.detail, "paused 10m ago");
+    assert_eq!(f.evidence, rollout_evidence("canary-paused", PAUSED_UID));
+    assert!(f.counts());
+    // After the OutOfSync one.
+    assert_eq!(
+        titles(&found),
+        ["1 resource OutOfSync", "Rollout rollouts/canary-paused paused at step 1/2 (50%), until promoted"]
+    );
+    // Through explain, the same.
+    let mut i = input(paused_app());
+    i.rollouts = vec![canary_paused()];
+    let found = explain(&i);
+    assert!(found.iter().any(|f| f.title.starts_with("Rollout rollouts/canary-paused paused")), "{found:?}");
+}
+
+#[test]
+fn an_apps_canary_at_a_timed_pause_step_resumes_by_itself() {
+    let mut r = canary_paused();
+    r.data["spec"]["strategy"]["canary"]["steps"][1] = json!({"pause": {"duration": "30m"}});
+    let found = app_findings(&paused_app(), &[], &[r], NOW);
+    find(&found, "Rollout rollouts/canary-paused paused at step 1/2 (50%), resumes by itself after 30m");
+}
+
+#[test]
+fn an_apps_rollout_paused_by_hand_waits_too() {
+    let mut r = canary_paused();
+    r.data["spec"]["paused"] = json!(true);
+    r.data["status"]["pauseConditions"] = json!([]);
+    let found = app_findings(&paused_app(), &[], &[r], NOW);
+    let f = find(&found, "Rollout rollouts/canary-paused paused at step 1/2 (50%), until promoted");
+    assert_eq!(f.detail, "", "no pause condition says since when");
+}
+
+#[test]
+fn a_rollouts_place_leaves_out_a_weight_not_known() {
+    let s = |strategy: &'static str, step: Option<(u32, u32)>, weight: Option<u32>| RolloutSummary {
+        desired: 1,
+        current: 1,
+        up_to_date: 1,
+        available: 1,
+        strategy,
+        step,
+        weight,
+        phase: "Paused".into(),
+        message: String::new(),
+        health_kind: crate::model::row::Health::Warn,
+    };
+    assert_eq!(paused_place(&s("Canary", Some((1, 8)), Some(20))), " at step 1/8 (20%)");
+    assert_eq!(paused_place(&s("Canary", Some((1, 8)), None)), " at step 1/8");
+    assert_eq!(paused_place(&s("BlueGreen", None, None)), " (blueGreen)");
+}
+
+#[test]
+fn an_apps_paused_blue_green_waits_to_be_promoted() {
+    let r = rollout(
+        "bg",
+        "uid-bg",
+        json!({"replicas": 2, "strategy": {"blueGreen": {"activeService": "bg-active"}}}),
+        json!({"phase": "Paused", "pauseConditions": [{"reason": "BlueGreenPause", "startTime": ts(-120)}]}),
+    );
+    let a = app_with_rollout("bg", "Suspended", json!({}));
+    let found = app_findings(&a, &[], &[r], NOW);
+    let f = find(&found, "Rollout rollouts/bg paused (blueGreen), until promoted");
+    assert_eq!((f.severity, f.detail.as_str()), (Severity::Warn, "paused 2m ago"));
+}
+
+#[test]
+fn an_apps_progressing_canary_is_a_note_that_does_not_count() {
+    let steps: Vec<Value> =
+        (0..8).map(|i| if i == 0 { json!({"setWeight": 20}) } else { json!({"pause": {}}) }).collect();
+    let r = rollout(
+        "web",
+        "uid-web",
+        canary_spec("web", json!(steps)),
+        json!({"phase": "Progressing", "currentStepIndex": 1}),
+    );
+    let mut a = app_with_rollout("web", "Progressing", json!({"automated": {"selfHeal": true}}));
+    a.data["status"]["resources"][0]["status"] = json!("Synced");
+    a.data["status"]["sync"]["status"] = json!("Synced");
+    let found = app_findings(&a, &[], std::slice::from_ref(&r), NOW);
+    let f = find(&found, "Rollout rollouts/web at canary step 1/8 (20%)");
+    assert_eq!((f.severity, f.group), (Severity::Info, Group::Rollout));
+    assert_eq!(
+        f.evidence,
+        Evidence::Object {
+            kind: "rollouts".into(),
+            namespace: Some("rollouts".into()),
+            name: "web".into(),
+            uid: Some("uid-web".into()),
+        }
+    );
+    assert!(!f.counts());
+    let mut i = input(a);
+    i.rollouts = vec![r];
+    let found = explain(&i);
+    assert!(!found.iter().any(Finding::counts), "{:?}", titles(&found));
+    assert!(found.iter().any(|f| f.title == "Rollout rollouts/web at canary step 1/8 (20%)"), "{:?}", titles(&found));
+}
+
+#[test]
+fn an_apps_degraded_rollout_keeps_its_deep_finding_only() {
+    let a = app_with_rollout("canary-aborted", "Degraded", json!({}));
+    let kind = ResourceKind {
+        group: "argoproj.io".into(),
+        version: "v1alpha1".into(),
+        kind: "Rollout".into(),
+        plural: "rollouts".into(),
+        singular: "rollout".into(),
+        short_names: vec![],
+        namespaced: true,
+        verbs: vec![],
+    };
+    let deep = vec![(
+        ObjectRef { kind, namespace: Some("rollouts".into()), name: "canary-aborted".into() },
+        vec![f(Severity::Error, Group::Rollout, "update aborted", "")],
+    )];
+    let found = app_findings(&a, &deep, &[canary_aborted()], NOW);
+    assert_eq!(titles(&found), ["1 resource OutOfSync", "Rollout rollouts/canary-aborted Degraded"]);
+}
+
+#[test]
+fn an_apps_rollouts_are_only_read_where_they_are_paused_or_progressing_here() {
+    let mut a = app_with_rollout("canary-paused", "Suspended", json!({}));
+    a.data["status"]["resources"].as_array_mut().unwrap().extend([
+        json!({"group": "argoproj.io", "health": {"status": "Progressing"}, "kind": "Rollout", "name": "web",
+            "namespace": "rollouts", "status": "Synced"}),
+        json!({"group": "argoproj.io", "health": {"status": "Healthy"}, "kind": "Rollout", "name": "fine",
+            "namespace": "rollouts", "status": "Synced"}),
+        json!({"group": "argoproj.io", "health": {"status": "Degraded"}, "kind": "Rollout", "name": "broken",
+            "namespace": "rollouts", "status": "Synced"}),
+        json!({"group": "apps", "health": {"status": "Progressing"}, "kind": "Deployment", "name": "d",
+            "namespace": "rollouts", "status": "Synced"}),
+    ]);
+    assert_eq!(
+        rollout_candidates(&a),
+        [("rollouts".to_owned(), "canary-paused".to_owned()), ("rollouts".to_owned(), "web".to_owned())]
+    );
+    a.data["spec"]["destination"] = json!({"server": "https://prod.example.com"});
+    assert!(rollout_candidates(&a).is_empty(), "another cluster's");
+    let found = app_findings(&a, &[], &[canary_paused()], NOW);
+    assert!(
+        !found.iter().any(|f| f.title.starts_with("Rollout rollouts/canary-paused paused")),
+        "{:?}",
+        titles(&found)
+    );
+}
+
+#[test]
+fn an_out_of_sync_app_with_auto_sync_but_no_self_heal_says_drift_stays() {
+    const NO_HEAL: &str = "auto-sync is on without self-heal: changes made outside git stay until the next git change";
+    let detail = |policy: Value| {
+        let found = app_findings(&app_with_rollout("canary-paused", "Healthy", policy), &[], &[], NOW);
+        find(&found, "1 resource OutOfSync").detail.clone()
+    };
+    assert_eq!(detail(json!({"automated": {}})), format!("Rollout rollouts/canary-paused\n{NO_HEAL}"));
+    assert_eq!(
+        detail(json!({"automated": {"prune": true, "selfHeal": false}})),
+        format!("Rollout rollouts/canary-paused\n{NO_HEAL}")
+    );
+    assert_eq!(detail(json!({"automated": {"selfHeal": true}})), "Rollout rollouts/canary-paused");
+    assert_eq!(detail(json!({})), "Rollout rollouts/canary-paused\nauto-sync is off");
 }

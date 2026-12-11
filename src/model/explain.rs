@@ -72,6 +72,9 @@ pub struct Finding {
     /// is in the previous run's logs, so enter opens them. (A crash loop, an
     /// error, still describes.)
     pub restart: bool,
+    /// Only for information, wherever it is: not counted (a Rollout of an
+    /// app that is progressing as it should).
+    pub note: bool,
 }
 
 impl Finding {
@@ -81,7 +84,9 @@ impl Finding {
 
     /// Whether the title counts it: an older restart is only for information.
     pub fn counts(&self) -> bool {
-        !matches!(self.group, Group::Evidence | Group::Healthy) && (!self.restart || self.severity != Severity::Info)
+        !matches!(self.group, Group::Evidence | Group::Healthy)
+            && !self.note
+            && (!self.restart || self.severity != Severity::Info)
     }
 
     fn in_group(mut self, group: Group) -> Self {
@@ -109,6 +114,9 @@ pub struct ExplainInput {
     /// An Application target's deep explains: up to [`argo::MAX_DEEP`] of its
     /// unhealthy workloads and pods, each with what [`explain`] found for it.
     pub deep: Vec<(ObjectRef, Vec<Finding>)>,
+    /// An Application target's Rollouts that Argo CD says are Suspended or
+    /// Progressing (at most [`argo::MAX_DEEP`]): where each is in its update.
+    pub rollouts: Vec<DynamicObject>,
     /// An extra fetch (a deep explain, an app's child apps) didn't come in time.
     pub timed_out: bool,
     pub now: i64,
@@ -277,7 +285,7 @@ pub fn explain(input: &ExplainInput) -> Vec<Finding> {
             // Only the latest operationState counts: its finding says what an
             // OperationCompleted warning says, and an older one is history.
             consume(&mut consumed, t, &["OperationCompleted"]);
-            let mut out = argo::app_findings(t, &input.deep, input.now);
+            let mut out = argo::app_findings(t, &input.deep, &input.rollouts, input.now);
             let children = argo::child_findings(t, &input.children);
             // Its children say why an app of apps is not fine.
             if !children.is_empty() {
@@ -438,6 +446,7 @@ fn group_pod_findings(found: Vec<(String, Finding)>) -> Vec<Finding> {
             let first = v.swap_remove(0);
             out.push(Finding {
                 restart: first.restart,
+                note: first.note,
                 ..finding(severity, format!("{title} ({n} pods)"), first.detail, first.evidence).in_group(first.group)
             });
         } else {
@@ -470,7 +479,15 @@ fn typed<K: DeserializeOwned>(obj: &DynamicObject) -> Option<K> {
 }
 
 fn finding(severity: Severity, title: impl Into<String>, detail: impl Into<String>, evidence: Evidence) -> Finding {
-    Finding { severity, title: title.into(), detail: detail.into(), evidence, group: Group::Other, restart: false }
+    Finding {
+        severity,
+        title: title.into(),
+        detail: detail.into(),
+        evidence,
+        group: Group::Other,
+        restart: false,
+        note: false,
+    }
 }
 
 /// Evidence pointing at the explained object itself, with a plural resource name.

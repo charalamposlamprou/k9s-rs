@@ -1153,7 +1153,15 @@ fn finding(severity: Severity, title: &str, evidence: Evidence) -> Finding {
 }
 
 fn grouped(group: Group, severity: Severity, title: &str, evidence: Evidence) -> Finding {
-    Finding { severity, title: title.into(), detail: format!("{title} detail"), evidence, group, restart: false }
+    Finding {
+        severity,
+        title: title.into(),
+        detail: format!("{title} detail"),
+        evidence,
+        group,
+        restart: false,
+        note: false,
+    }
 }
 
 fn crash_container(previous: bool) -> Evidence {
