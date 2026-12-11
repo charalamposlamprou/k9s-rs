@@ -255,3 +255,16 @@ fn credentials_never_show_in_a_link_a_message_or_the_source() {
     let e = json!({"id": 1, "revision": A, "source": {"repoURL": "https://bot:s3cret@git.example/o/r.git"}});
     assert_eq!(cells(&history_rows(&app(json!([e])))[0])[4], "https://git.example/o/r.git");
 }
+
+#[test]
+fn each_row_carries_what_c_and_big_c_copy() {
+    let a = app(json!([entry(0, C, 7200), entry(1, B, 3600), entry(2, B, 60)]));
+    let (history, rows) = (app_history(&a), history_rows(&a));
+    for (i, row) in rows.iter().enumerate() {
+        let links = row.deploy_links.as_deref().expect("links");
+        assert_eq!(links.compare, compare_link(&history, i), "{i}");
+        assert_eq!(links.commit, commit_link(&history[i]), "{i}");
+    }
+    let web = REPO.strip_suffix(".git").unwrap();
+    assert_eq!(rows[0].deploy_links.as_ref().unwrap().compare, url(&format!("{web}/compare/{C}...{B}")));
+}

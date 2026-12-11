@@ -42,6 +42,15 @@ pub enum Link {
     Plain { text: String, why: String },
 }
 
+/// What `c` and `C` copy on a deploy's row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeployLinks {
+    /// What changed: [`compare_link`].
+    pub compare: Link,
+    /// What it deployed: [`commit_link`].
+    pub commit: Link,
+}
+
 /// The app's deploys, newest first (by `id`; Argo CD stores them oldest first).
 pub fn app_history(app: &DynamicObject) -> Vec<Deploy> {
     let entries = app.data.pointer("/status/history").and_then(Value::as_array);
@@ -98,11 +107,17 @@ fn revision_cell(d: &Deploy) -> String {
 }
 
 /// The app's deploys as rows, newest first, cells as [`HISTORY_COLUMNS`];
-/// the key is the entry's `id` (else its place), the name its REVISION cell.
+/// the key is the entry's `id` (else its place), the name its REVISION cell,
+/// with the links `c` and `C` copy.
 pub fn history_rows(app: &DynamicObject) -> Vec<RowRef> {
-    app_history(app)
+    let history = app_history(app);
+    let links: Vec<DeployLinks> = (0..history.len())
+        .map(|i| DeployLinks { compare: compare_link(&history, i), commit: commit_link(&history[i]) })
+        .collect();
+    history
         .into_iter()
-        .map(|d| {
+        .zip(links)
+        .map(|(d, links)| {
             let took = match (d.started_at, d.deployed_at) {
                 (Some(start), Some(end)) => age::format(start, end.max(start), &mut age::AgeBuf::default()).to_owned(),
                 _ => "-".to_owned(),
@@ -113,6 +128,7 @@ pub fn history_rows(app: &DynamicObject) -> Vec<RowRef> {
                 key: d.id.to_string(),
                 name: revision.clone(),
                 cells: vec![deployed, revision, d.by, took, d.source].into(),
+                deploy_links: Some(Box::new(links)),
                 ..Row::default()
             })
         })

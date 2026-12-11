@@ -53,6 +53,8 @@ pub struct Row {
     /// For a resource an Argo CD Application manages: the other cluster
     /// it's in, when that isn't this one.
     pub cluster: Option<String>,
+    /// For a deploy in an app's history: what `c` and `C` copy.
+    pub deploy_links: Option<Box<crate::model::argo::history::DeployLinks>>,
 }
 
 /// An `ownerReferences` entry with `controller: true`.

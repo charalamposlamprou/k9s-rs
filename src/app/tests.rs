@@ -1936,8 +1936,8 @@ fn j_on_a_container_row_asks_for_the_pod() {
 fn c_copies_the_selected_name() {
     let mut app = app_with_row(owned_pod(None));
     let effects = type_str(&mut app, "c");
-    assert!(matches!(&effects[..], [Effect::Copy(n)] if n == "web-5d-x1"), "{effects:?}");
-    assert!(!Effect::Copy(String::new()).takes_terminal());
+    assert!(matches!(&effects[..], [Effect::Copy { text, note: None }] if text == "web-5d-x1"), "{effects:?}");
+    assert!(!Effect::Copy { text: String::new(), note: None }.takes_terminal());
     app.update(AppEvent::Done(Ok("copied web-5d-x1".into())));
     assert_eq!(app.flash.as_ref().unwrap().text, "copied web-5d-x1");
 }
@@ -6930,4 +6930,195 @@ fn r_in_a_rollouts_explain_refused_as_not_aborted_still_refreshes_the_report() {
     let context = app.info.context.clone();
     let rollout = Ok(Box::new(canary_demo()));
     assert!(app.update(AppEvent::RolloutActionPlanned { context, target, action, rollout }).is_empty());
+}
+
+// ---- an Argo CD Application's deploy history ----------------------------------
+
+const REV_A: &str = "75e500a45dccde4f55b79a64e222e0eda9cf155e";
+const REV_B: &str = "3b2c1d0e9f8a7b6c5d4e3f2a1b0c9d8e7f6a5b4c";
+const REV_C: &str = "1111111222222233333334444444555555566666";
+const GITHUB_REPO: &str = "https://github.com/acme/gitops.git";
+
+/// A `status.history` entry as Argo CD records it, from `repo`.
+fn history_entry(id: i64, revision: &str, repo: &str) -> serde_json::Value {
+    serde_json::json!({"id": id, "revision": revision,
+        "deployStartedAt": "2026-12-10T10:00:00Z", "deployedAt": "2026-12-10T10:00:13Z",
+        "initiatedBy": {"automated": true},
+        "source": {"repoURL": repo, "path": "guestbook", "targetRevision": "HEAD"}})
+}
+
+/// `out-of-sync`, with `history` (oldest first, as Argo CD stores it).
+fn app_with_history(history: serde_json::Value) -> kube::core::DynamicObject {
+    let mut obj = out_of_sync_app("Succeeded");
+    obj.data["status"]["history"] = history;
+    obj
+}
+
+/// `:applications` listing `obj`, read-only or not.
+fn apps_with(obj: &kube::core::DynamicObject, readonly: bool) -> App {
+    let mut app = applications(std::slice::from_ref(obj));
+    app.readonly = readonly;
+    app
+}
+
+/// `h`, its rows arriving from `obj`.
+fn history_of(app: &mut App, obj: &kube::core::DynamicObject) -> Vec<Effect> {
+    let effects = type_str(app, "h");
+    if matches!(top_table(app).mode, TableMode::AppHistory { .. }) {
+        watched(app, obj, true);
+    }
+    effects
+}
+
+fn crumbs(app: &App) -> Vec<String> {
+    app.views.iter().map(View::title).collect()
+}
+
+/// The revisions the history view lists, top to bottom.
+fn revisions(app: &App) -> Vec<String> {
+    let t = top_table(app);
+    let c = t.model.column("REVISION").unwrap();
+    (0..t.model.len()).map(|i| t.model.row(i).unwrap().cells[c].clone()).collect()
+}
+
+fn three_deploys() -> kube::core::DynamicObject {
+    app_with_history(serde_json::json!([
+        history_entry(0, REV_C, GITHUB_REPO),
+        history_entry(1, REV_B, GITHUB_REPO),
+        history_entry(2, REV_A, GITHUB_REPO)
+    ]))
+}
+
+#[test]
+fn h_on_an_application_opens_its_history_and_esc_returns() {
+    let obj = three_deploys();
+    let mut app = apps_with(&obj, false);
+    let effects = history_of(&mut app, &obj);
+    let [Effect::Watch { kind, params, .. }] = &effects[..] else { panic!("{effects:?}") };
+    assert_eq!(kind.plural, "applications");
+    assert_eq!(params.namespace.as_deref(), Some("argocd"));
+    assert_eq!(params.field_selector.as_deref(), Some("metadata.name=out-of-sync"));
+    assert!(matches!(&top_table(&app).mode, TableMode::AppHistory { app } if app.name == "out-of-sync"));
+    assert_eq!(crumbs(&app), ["applications(argocd)", "out-of-sync › history"]);
+    assert_eq!(revisions(&app), ["75e500a", "3b2c1d0", "1111111"], "newest first");
+    let id = top_table(&app).id;
+    let effects = app.update(key(KeyCode::Esc));
+    assert!(matches!(effects[..], [Effect::Unwatch(v)] if v == id), "{effects:?}");
+    assert_eq!(top_table(&app).mode, TableMode::Resource);
+}
+
+#[test]
+fn h_in_an_apps_resources_and_its_explain_opens_the_apps_history() {
+    let obj = three_deploys();
+    let mut app = apps_with(&obj, false);
+    resources_of(&mut app, &obj);
+    history_of(&mut app, &obj);
+    assert!(matches!(&top_table(&app).mode, TableMode::AppHistory { app } if app.name == "out-of-sync"));
+    assert_eq!(crumbs(&app), ["applications(argocd)", "out-of-sync", "history"]);
+    assert_eq!(revisions(&app).len(), 3);
+    let mut app = apps_with(&obj, false);
+    type_str(&mut app, "X");
+    let effects = type_str(&mut app, "h");
+    assert!(matches!(&effects[..], [Effect::Watch { .. }]), "{effects:?}");
+    assert!(matches!(&top_table(&app).mode, TableMode::AppHistory { app } if app.name == "out-of-sync"));
+    assert_eq!(crumbs(&app), ["applications(argocd)", "explain application/out-of-sync", "history"]);
+}
+
+#[test]
+fn h_elsewhere_does_nothing() {
+    let mut app = app_with_row(owned_pod(None));
+    assert!(type_str(&mut app, "h").is_empty());
+    assert_eq!(app.views.len(), 1);
+    type_str(&mut app, "X");
+    assert!(type_str(&mut app, "h").is_empty(), "a pod's explain");
+    assert_eq!(app.views.len(), 2);
+    // In the history itself, and on an app's resource row: nothing more.
+    let obj = three_deploys();
+    let mut app = apps_with(&obj, false);
+    history_of(&mut app, &obj);
+    assert!(type_str(&mut app, "h").is_empty());
+    assert_eq!(app.views.len(), 2);
+}
+
+#[test]
+fn a_new_deploy_appears_on_top_and_the_cursor_stays_on_its_row() {
+    let obj = three_deploys();
+    let mut app = apps_with(&obj, false);
+    history_of(&mut app, &obj);
+    type_str(&mut app, "j");
+    assert_eq!(top_table(&app).model.selected().unwrap().key, "1");
+    let mut next = obj.clone();
+    next.data["status"]["history"].as_array_mut().unwrap().push(history_entry(3, REV_C, GITHUB_REPO));
+    watched(&mut app, &next, false);
+    assert_eq!(revisions(&app), ["1111111", "75e500a", "3b2c1d0", "1111111"]);
+    assert_eq!(top_table(&app).model.selected().unwrap().key, "1", "the cursor stays on 3b2c1d0");
+}
+
+/// The text `c` or `C` copies on the selected deploy, and the note it is copied with.
+fn copied(app: &mut App, k: &str) -> (String, Option<String>) {
+    let effects = type_str(app, k);
+    let [Effect::Copy { text, note }] = &effects[..] else { panic!("{k}: {effects:?}") };
+    (text.clone(), note.clone())
+}
+
+#[test]
+fn c_copies_the_compare_link_and_big_c_the_commit_link() {
+    // A re-sync of the same revision at the top: compared from the one before it.
+    let obj = app_with_history(serde_json::json!([
+        history_entry(0, REV_C, "git@gitlab.com:acme/infra.git"),
+        history_entry(1, REV_B, GITHUB_REPO),
+        history_entry(2, REV_A, GITHUB_REPO),
+        history_entry(3, REV_A, GITHUB_REPO)
+    ]));
+    for readonly in [false, true] {
+        let mut app = apps_with(&obj, readonly);
+        history_of(&mut app, &obj);
+        let gh = "https://github.com/acme/gitops";
+        assert_eq!(copied(&mut app, "c"), (format!("{gh}/compare/{REV_B}...{REV_A}"), None), "ro: {readonly}");
+        assert_eq!(copied(&mut app, "C"), (format!("{gh}/commit/{REV_A}"), None));
+        // Another repo before it: no cross-repo compare, the commit link.
+        type_str(&mut app, "jj");
+        assert_eq!(copied(&mut app, "c"), (format!("{gh}/commit/{REV_B}"), None));
+        // The oldest: its commit link, on GitLab.
+        type_str(&mut app, "j");
+        let gl = format!("https://gitlab.com/acme/infra/-/commit/{REV_C}");
+        assert_eq!(copied(&mut app, "c"), (gl.clone(), None));
+        assert_eq!(copied(&mut app, "C"), (gl, None));
+    }
+}
+
+#[test]
+fn without_a_web_link_c_copies_the_revision_and_says_why() {
+    let mut chart = history_entry(0, "15.3.2", "https://charts.bitnami.com/bitnami");
+    chart["source"] = serde_json::json!({"repoURL": "https://charts.bitnami.com/bitnami", "chart": "redis",
+        "targetRevision": "15.3.2"});
+    let obj = app_with_history(serde_json::json!([chart, history_entry(1, REV_A, "https://bitbucket.org/acme/r.git")]));
+    let mut app = apps_with(&obj, false);
+    history_of(&mut app, &obj);
+    let why = Some("no web link for bitbucket.org".to_owned());
+    assert_eq!(copied(&mut app, "c"), (REV_A.to_owned(), why.clone()));
+    assert_eq!(copied(&mut app, "C"), (REV_A.to_owned(), why));
+    type_str(&mut app, "j");
+    assert_eq!(copied(&mut app, "C"), ("15.3.2".to_owned(), Some("no web link for a Helm chart".to_owned())));
+}
+
+#[test]
+fn a_deploy_is_not_an_object_so_object_keys_only_say_so() {
+    let obj = three_deploys();
+    for readonly in [false, true] {
+        let mut app = apps_with(&obj, readonly);
+        history_of(&mut app, &obj);
+        for k in ["y", "d", "X", "E", "l", "p", "e", "s", "r", "R", "t", "J", "F", "\n"] {
+            app.flash = None;
+            assert!(type_str(&mut app, k).is_empty(), "{k}");
+            assert_eq!(app.views.len(), 2, "{k}");
+            assert!(app.overlay.is_none(), "{k}");
+            assert_eq!(flashed(&app), "a deploy isn't an object: c and C copy its links", "{k}");
+        }
+        for k in [ctrl('d'), ctrl('k')] {
+            app.flash = None;
+            assert!(app.update(k).is_empty());
+            assert!(app.overlay.is_none());
+        }
+    }
 }
