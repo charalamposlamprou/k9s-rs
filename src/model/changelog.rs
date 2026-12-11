@@ -115,26 +115,34 @@ pub fn notice(last: Option<&str>, current: &str) -> Option<String> {
     (current > last).then(|| format!("updated to {current} — :whatsnew shows what changed"))
 }
 
-/// At startup: the upgrade notice, if any; and `current` recorded as the
-/// version seen, in `state.toml` at `path` (a failed save is only logged).
-/// A missing or broken state file is a first start: no notice, and the
-/// file is written. A good state file without a version was written by a
-/// release from before the notice: that is an upgrade too.
-pub fn on_start(path: Option<&Path>, state: &State, current: &str) -> Option<String> {
-    let note = match state.last_version.as_deref() {
+/// What startup decides about the version: the notice to show, and the
+/// version to record in `state.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Start {
+    /// The upgrade notice, if any.
+    pub notice: Option<String>,
+    /// `current`, when the state file doesn't have it yet. The write is
+    /// left to the caller, so it can run off the startup path (in the
+    /// background, after the first requests are out).
+    pub record: Option<String>,
+}
+
+/// At startup: the upgrade notice, if any; and whether `current` must be
+/// recorded as the version seen. Nothing is written here; at most the
+/// state file at `path` is read. A missing or broken state file is a first
+/// start: no notice, and the version is to be recorded. A good state file
+/// without a version was written by a release from before the notice: that
+/// is an upgrade too.
+pub fn on_start(path: Option<&Path>, state: &State, current: &str) -> Start {
+    let notice = match state.last_version.as_deref() {
         Some(last) => notice(Some(last), current),
         None if path.is_some_and(state_file_is_good) => {
             Version::parse(current).map(|v| format!("updated to {v} — :whatsnew shows what changed"))
         }
         None => None,
     };
-    if state.last_version.as_deref() != Some(current)
-        && let Some(path) = path
-        && let Err(e) = crate::state::save_version(path, current)
-    {
-        tracing::warn!("remembering the version: {e}");
-    }
-    note
+    let record = (state.last_version.as_deref() != Some(current)).then(|| current.to_owned());
+    Start { notice, record }
 }
 
 /// Whether `path` holds a state file that parses.
@@ -259,23 +267,43 @@ mod tests {
         d
     }
 
+    /// `on_start`, then the write the caller makes in the background.
+    fn start_and_record(path: Option<&Path>, state: &State, current: &str) -> Option<String> {
+        let start = on_start(path, state, current);
+        if let (Some(path), Some(version)) = (path, &start.record) {
+            crate::state::save_version(path, version).unwrap();
+        }
+        start.notice
+    }
+
+    #[test]
+    fn on_start_decides_without_writing_the_state_file() {
+        let path = dir("nowrite").join("state.toml");
+        let state = crate::state::load_state(&path);
+        let start = on_start(Some(&path), &state, "0.38.0");
+        assert!(!path.exists(), "the version write belongs off the startup path");
+        assert_eq!(start, Start { notice: None, record: Some("0.38.0".into()) });
+        let seen = State { last_version: Some("0.38.0".into()), ..State::default() };
+        assert_eq!(on_start(Some(&path), &seen, "0.38.0"), Start::default());
+    }
+
     #[test]
     fn on_start_shows_an_upgrade_once() {
         let path = dir("once").join("state.toml");
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, "last_version = \"0.37.0\"\n").unwrap();
         let state = crate::state::load_state(&path);
-        assert!(on_start(Some(&path), &state, "0.38.0").is_some());
+        assert!(start_and_record(Some(&path), &state, "0.38.0").is_some());
         let state = crate::state::load_state(&path);
         assert_eq!(state.last_version.as_deref(), Some("0.38.0"));
-        assert_eq!(on_start(Some(&path), &state, "0.38.0"), None);
+        assert_eq!(start_and_record(Some(&path), &state, "0.38.0"), None);
     }
 
     #[test]
     fn on_start_is_quiet_on_a_first_start_and_records_the_version() {
         let path = dir("first").join("state.toml");
         let state = crate::state::load_state(&path);
-        assert_eq!(on_start(Some(&path), &state, "0.38.0"), None);
+        assert_eq!(start_and_record(Some(&path), &state, "0.38.0"), None);
         assert_eq!(crate::state::load_state(&path).last_version.as_deref(), Some("0.38.0"));
     }
 
@@ -285,7 +313,7 @@ mod tests {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, "last_version = \"0.39.0\"\n").unwrap();
         let state = crate::state::load_state(&path);
-        assert_eq!(on_start(Some(&path), &state, "0.38.0"), None);
+        assert_eq!(start_and_record(Some(&path), &state, "0.38.0"), None);
         assert_eq!(crate::state::load_state(&path).last_version.as_deref(), Some("0.38.0"));
     }
 
@@ -295,7 +323,7 @@ mod tests {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, "this is [not toml").unwrap();
         let state = crate::state::load_state(&path);
-        assert_eq!(on_start(Some(&path), &state, "0.38.0"), None);
+        assert_eq!(start_and_record(Some(&path), &state, "0.38.0"), None);
         assert_eq!(crate::state::load_state(&path).last_version.as_deref(), Some("0.38.0"));
     }
 
@@ -305,7 +333,7 @@ mod tests {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, "last_version = \"0.37.0\"\n[contexts.prod]\nfavorites = [\"a\"]\n").unwrap();
         let state = crate::state::load_state(&path);
-        on_start(Some(&path), &state, "0.38.0");
+        start_and_record(Some(&path), &state, "0.38.0");
         assert_eq!(crate::state::load_state(&path).contexts["prod"].favorites, vec!["a".to_string()]);
     }
 
@@ -316,13 +344,13 @@ mod tests {
         std::fs::write(&path, "[contexts.prod]\nfavorites = [\"a\"]\n").unwrap();
         let state = crate::state::load_state(&path);
         assert_eq!(
-            on_start(Some(&path), &state, "0.38.0").as_deref(),
+            start_and_record(Some(&path), &state, "0.38.0").as_deref(),
             Some("updated to v0.38.0 — :whatsnew shows what changed")
         );
         let state = crate::state::load_state(&path);
         assert_eq!(state.last_version.as_deref(), Some("0.38.0"));
         assert_eq!(state.contexts["prod"].favorites, vec!["a".to_string()]);
-        assert_eq!(on_start(Some(&path), &state, "0.38.0"), None);
+        assert_eq!(start_and_record(Some(&path), &state, "0.38.0"), None);
     }
 
     #[test]
@@ -331,14 +359,14 @@ mod tests {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, "").unwrap();
         let state = crate::state::load_state(&path);
-        assert!(on_start(Some(&path), &state, "0.38.0").is_some());
-        assert_eq!(on_start(None, &State::default(), "0.38.0"), None);
-        assert_eq!(on_start(Some(&path), &State::default(), "dev"), None);
+        assert!(start_and_record(Some(&path), &state, "0.38.0").is_some());
+        assert_eq!(start_and_record(None, &State::default(), "0.38.0"), None);
+        assert_eq!(start_and_record(Some(&path), &State::default(), "dev"), None);
     }
 
     #[test]
     fn on_start_without_a_state_directory_still_gives_the_notice() {
         let state = State { last_version: Some("0.37.0".into()), ..State::default() };
-        assert!(on_start(None, &state, "0.38.0").is_some());
+        assert!(start_and_record(None, &state, "0.38.0").is_some());
     }
 }

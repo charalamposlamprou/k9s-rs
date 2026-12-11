@@ -49,7 +49,7 @@ use crate::model::ports::{ForwardInfo, ForwardState, pod_ports, resolve_service,
 use crate::model::registry::ResourceKind;
 use crate::model::rollout::{RollbackTarget, job_from_cronjob, rollback_target};
 use crate::render;
-use crate::state::{LockTimes, Remembered, State, save_state_with};
+use crate::state::{LockTimes, Remembered, State, save_state_with, save_version_with};
 use crate::{feed, ui};
 use k8s_openapi::api::core::v1::{Pod, Service};
 use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
@@ -104,6 +104,9 @@ pub struct Memory {
     pub state: State,
     /// The release check to make in the background, if one is due.
     pub update: Option<crate::update::Due>,
+    /// The version to record as the one seen, in the background once the
+    /// first requests are out: startup doesn't wait for the write.
+    pub record_version: Option<String>,
 }
 /// Don't hold a CRD's table back for long waiting on its columns.
 const CRD_TIMEOUT: Duration = Duration::from_secs(3);
@@ -317,9 +320,7 @@ async fn event_loop(
     // first frame is on screen.
     let panic_after_draw = std::env::var_os("K9SRS_TEST_PANIC").is_some();
 
-    for effect in app.start() {
-        exec.run(effect);
-    }
+    begin(&mut exec, app.start());
     let mut res = Ok(());
     loop {
         if app.take_dirty() {
@@ -401,6 +402,16 @@ async fn event_loop(
     // The last namespace change should make it to disk.
     exec.saver.flush().await;
     res
+}
+
+/// Issues the startup effects (the first requests), and only then queues
+/// the version write: on macOS its fsync takes milliseconds, and nothing
+/// on screen needs it.
+fn begin(exec: &mut Executor, effects: Vec<Effect>) {
+    for effect in effects {
+        exec.run(effect);
+    }
+    exec.saver.record_version();
 }
 
 /// A credential plugin failed: the app offers `L`.
@@ -659,6 +670,29 @@ impl Saver {
         ));
     }
 
+    /// Writes the version to record, if any, into the state file in the
+    /// background, keeping the rest (under the same lock and merge as the
+    /// namespaces). A failure is only logged.
+    fn record_version(&mut self) {
+        let Some(version) = self.memory.record_version.take() else { return };
+        self.memory.state.last_version = Some(version.clone());
+        let Some(path) = self.memory.path.clone() else { return };
+        let (lock, written) = (self.lock, self.written.clone());
+        let give_up = std::time::Instant::now() + lock.wait;
+        self.pending.retain(|(_, h)| !h.is_finished());
+        self.pending.push((
+            "the version".to_owned(),
+            tokio::task::spawn_blocking(move || {
+                // One write at a time in this copy, as the namespaces'.
+                let _turn = written.lock().expect("not poisoned");
+                let lock = LockTimes { wait: give_up.saturating_duration_since(std::time::Instant::now()), ..lock };
+                if let Err(e) = save_version_with(&path, &version, lock) {
+                    tracing::warn!("remembering the version: {e}");
+                }
+            }),
+        ));
+    }
+
     /// Waits for every write, for at most the bound in all; the contexts
     /// still unsaved then are logged.
     async fn flush(&mut self) {
@@ -673,7 +707,7 @@ impl Saver {
                 pending.iter().filter(|(_, h)| !h.is_finished()).map(|(c, _)| c.as_str()).collect();
             unsaved.sort_unstable();
             unsaved.dedup();
-            tracing::warn!("quitting before saving the namespaces of: {}", unsaved.join(", "));
+            tracing::warn!("quitting before saving: {}", unsaved.join(", "));
         }
     }
 }
@@ -2834,6 +2868,7 @@ mod tests {
             path: Some(std::env::temp_dir().join("k9s-rs-unused-state.toml")),
             state: State::default(),
             update: None,
+            record_version: None,
         };
         let login: Login = Arc::new(|_| Box::pin(async { Err("no".to_owned()) }));
         let exec = Executor {
@@ -3393,7 +3428,7 @@ mod tests {
 
     /// A saver for `path` that gives up on a held lock quickly.
     fn test_saver(path: Option<PathBuf>, state: State) -> Saver {
-        let mut saver = Saver::new(Memory { path, state, update: None });
+        let mut saver = Saver::new(Memory { path, state, update: None, record_version: None });
         saver.lock = LockTimes { wait: Duration::from_millis(50), ..LockTimes::default() };
         saver
     }
@@ -3486,6 +3521,72 @@ mod tests {
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn startup_issues_the_first_requests_without_waiting_for_the_version_write() {
+        let path = temp_state("begin");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        // Another copy holds the lock: a write made in line would wait.
+        std::fs::File::create(crate::state::lock_path(&path)).unwrap();
+        let (mut exec, _rx) = executor(Arc::new(FakeCluster::new()));
+        exec.saver = test_saver(Some(path.clone()), State::default());
+        exec.saver.lock = LockTimes { wait: Duration::from_secs(3), ..LockTimes::default() };
+        exec.saver.memory.record_version = Some("0.40.0".into());
+        let start = crate::app::StartView::default();
+        let mut app = App::connected(FakeCluster::info(), Settings::default(), Remembered::default(), start);
+        let effects = app.start();
+        assert!(effects.iter().any(|e| matches!(e, Effect::Watch { .. })), "{effects:?}");
+        let begun = std::time::Instant::now();
+        begin(&mut exec, effects);
+        assert!(begun.elapsed() < Duration::from_millis(500), "{:?}", begun.elapsed());
+        assert!(!exec.tasks.is_empty(), "the first watch is out");
+        assert_eq!(exec.saver.pending.len(), 1, "the version write is queued");
+        assert!(!path.exists());
+        // Only once.
+        exec.saver.record_version();
+        assert_eq!(exec.saver.pending.len(), 1);
+        // The other copy finishes: the write lands, and quitting waits for it.
+        std::fs::remove_file(crate::state::lock_path(&path)).unwrap();
+        exec.saver.flush().await;
+        assert_eq!(crate::state::load_state(&path).last_version.as_deref(), Some("0.40.0"));
+        exec.stop_all();
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn the_version_and_namespace_saves_both_survive() {
+        let path = temp_state("version-and-namespaces");
+        let (mut exec, _rx) = executor(Arc::new(FakeCluster::new()));
+        exec.saver = test_saver(Some(path.clone()), State::default());
+        exec.saver.memory.record_version = Some("0.40.0".into());
+        // Another copy saved its context meanwhile.
+        let theirs = Remembered { favorites: vec!["payments".into()], namespace: Some("payments".into()) };
+        crate::state::save_state(&path, "prod", &theirs).unwrap();
+        exec.run(save("kind-dev", &["shop"], "shop"));
+        exec.saver.record_version();
+        exec.run(save("kind-dev", &["shop", "infra"], "infra"));
+        exec.saver.flush().await;
+        let state = crate::state::load_state(&path);
+        assert_eq!(state.last_version.as_deref(), Some("0.40.0"));
+        assert_eq!(state.contexts["prod"], theirs);
+        assert_eq!(state.contexts["kind-dev"].namespace.as_deref(), Some("infra"));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_failed_version_write_is_only_logged() {
+        let path = temp_state("version-unwritable");
+        let dir = path.parent().unwrap().to_owned();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("file"), "").unwrap();
+        let (mut exec, _rx) = executor(Arc::new(FakeCluster::new()));
+        exec.saver = test_saver(Some(dir.join("file").join("state.toml")), State::default());
+        exec.saver.memory.record_version = Some("0.40.0".into());
+        exec.saver.record_version();
+        exec.saver.flush().await;
+        assert_eq!(exec.saver.memory.state.last_version.as_deref(), Some("0.40.0"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[tokio::test]
     async fn an_unwritable_state_file_is_only_logged() {
         let path = temp_state("unwritable");
@@ -3512,7 +3613,7 @@ mod tests {
         });
         let mut state = State::default();
         state.contexts.insert("prod".into(), Remembered { favorites: vec!["payments".into()], namespace: None });
-        exec.saver = Saver::new(Memory { path: Some(temp_state("switch")), state, update: None });
+        exec.saver = Saver::new(Memory { path: Some(temp_state("switch")), state, update: None, record_version: None });
         exec.run(Effect::SwitchContext("prod".into()));
         match rx.recv().await {
             Some(AppEvent::Connected(c)) => {

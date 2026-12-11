@@ -118,9 +118,13 @@ pub fn save_state_with(path: &Path, context: &str, entry: &Remembered, lock: Loc
 /// Records `version` as the one that last ran, keeping the rest of the
 /// state file, under the same lock and atomic write as [`save_state`].
 pub fn save_version(path: &Path, version: &str) -> Result<(), String> {
+    save_version_with(path, version, LockTimes::default())
+}
+
+/// [`save_version`], with the lock's timings.
+pub fn save_version_with(path: &Path, version: &str, lock: LockTimes) -> Result<(), String> {
     let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
     std::fs::create_dir_all(dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
-    let lock = LockTimes::default();
     let _lock = Lock::take(&lock_path(path), lock.stale, lock.wait)?;
     let mut state = current(path)?;
     state.last_version = Some(version.to_owned());
