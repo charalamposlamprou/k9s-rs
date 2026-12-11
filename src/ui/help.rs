@@ -32,6 +32,9 @@ pub struct KindKeys {
     pub owner: bool,
     /// `E` events and `X` explain are about an object; an event is neither.
     pub explain: bool,
+    /// An Argo CD Application: `r` refresh, `R` hard refresh, `s` sync,
+    /// `t` terminate.
+    pub argo_app: bool,
 }
 
 impl KindKeys {
@@ -48,9 +51,18 @@ impl KindKeys {
             kill: k.is("", "pods"),
             owner: !(k.is("", "namespaces") || k.is("", "nodes") || k.is("", "events")),
             explain: !k.is("", "events"),
+            argo_app: k.is("argoproj.io", "applications"),
         }
     }
 }
+
+/// An Argo CD Application's change keys, in its table and its explain.
+const ARGO_APP_KEYS: [(&str, &str); 4] = [
+    ("r", "refresh: Argo CD compares the app with git again (asks first); in explain, then the report"),
+    ("R", "hard refresh: the same, generating the manifests again (asks first)"),
+    ("s", "sync to the target revision, pruning as the sync policy says (asks first)"),
+    ("t", "terminate: stop the running sync (asks first)"),
+];
 
 /// "Pods", "CronJobs", "Ingresses", "NetworkPolicies".
 fn plural_title(kind: &str) -> String {
@@ -76,6 +88,17 @@ fn view_section(app: &App) -> Section {
                 keys.push(("^d", "stop the selected port-forward (nothing in the cluster changes)"));
                 "Port-forwards (:pf)".to_owned()
             }
+            TableMode::AppResources { app } => {
+                keys.extend([
+                    ("enter", "open the resource as its own table does; a child app: its resources"),
+                    ("y", "YAML"),
+                    ("d", "describe"),
+                    ("X", "explain: what is wrong with the object, worst first"),
+                    ("l p", "logs, previous logs (of a pod)"),
+                    ("c", "copy the selected name to the clipboard"),
+                ]);
+                format!("Resources of {}", app.name)
+            }
             TableMode::Containers { .. } => {
                 keys.extend([
                     ("enter", "logs of the container"),
@@ -94,6 +117,8 @@ fn view_section(app: &App) -> Section {
                 let k = KindKeys::of(&t.kind);
                 keys.push(if k.drain {
                     ("enter", "pods on the node, in every namespace")
+                } else if t.kind.is("argoproj.io", "applications") {
+                    ("enter", "the resources the app manages")
                 } else {
                     ("enter", "open: pods of a workload, namespace or node, containers of a pod, logs of a container")
                 });
@@ -148,6 +173,9 @@ fn view_section(app: &App) -> Section {
                     if k.restart {
                         keys.push(("r", "restart (asks first)"));
                     }
+                    if k.argo_app {
+                        keys.extend(ARGO_APP_KEYS);
+                    }
                 }
                 plural_title(&t.kind.kind)
             }
@@ -191,7 +219,7 @@ fn view_section(app: &App) -> Section {
             ]);
             "Logs".to_owned()
         }
-        Some(View::Explain(_)) => {
+        Some(View::Explain(e)) => {
             keys.extend([
                 ("enter", "describe the object a finding points at (a restart: its previous logs; a recent-evidence row: its events)"),
                 ("l", "logs (the previous ones for a crash loop)"),
@@ -200,6 +228,12 @@ fn view_section(app: &App) -> Section {
                 ("w", "clip or wrap the details"),
                 ("F", "fullscreen: the view alone (esc or F again restores)"),
             ]);
+            // An Application's keys are its table's: `r` refreshes the app,
+            // then the report. Read-only, `r` is the report's alone.
+            if e.target.kind.is("argoproj.io", "applications") && !app.readonly {
+                keys.retain(|(k, _)| *k != "r");
+                keys.extend(ARGO_APP_KEYS);
+            }
             "Explain".to_owned()
         }
         None => "Resources".to_owned(),

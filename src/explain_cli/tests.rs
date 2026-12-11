@@ -201,3 +201,80 @@ async fn all_skips_a_pod_deleted_after_the_list() {
     assert!(outcome.errors.is_empty(), "{outcome:?}");
     assert!(!text.contains("vanishing"), "{text}");
 }
+
+/// The dev cluster's `degraded` app, its Deployment and the pod whose image doesn't exist.
+fn degraded_app_cluster() -> FakeCluster {
+    let mut c = FakeCluster::new();
+    c.kinds.push(crate::model::registry::ResourceKind {
+        group: "argoproj.io".into(),
+        version: "v1alpha1".into(),
+        kind: "Application".into(),
+        plural: "applications".into(),
+        singular: "application".into(),
+        short_names: vec!["app".into()],
+        namespaced: true,
+        verbs: vec!["get".into(), "list".into(), "watch".into()],
+    });
+    c.insert(
+        "applications",
+        obj(json!({"apiVersion": "argoproj.io/v1alpha1", "kind": "Application",
+            "metadata": {"name": "degraded", "namespace": "argocd", "uid": "uid-degraded"},
+            "spec": {"source": {"path": "kustomize-guestbook", "targetRevision": "HEAD",
+                "repoURL": "https://github.com/argoproj/argocd-example-apps.git"},
+                "syncPolicy": {"automated": {}}},
+            "status": {"health": {"status": "Degraded"},
+                "operationState": {"phase": "Succeeded", "message": "successfully synced (all tasks run)",
+                    "startedAt": "2026-12-10T18:15:13Z", "finishedAt": "2026-12-10T18:15:16Z"},
+                "resources": [
+                    {"health": {"status": "Healthy"}, "kind": "Service", "name": "kustomize-guestbook-ui",
+                     "namespace": "degraded", "status": "Synced", "version": "v1"},
+                    {"group": "apps", "health": {"status": "Degraded",
+                        "message": "Deployment \"kustomize-guestbook-ui\" exceeded its progress deadline"},
+                     "kind": "Deployment", "name": "kustomize-guestbook-ui", "namespace": "degraded",
+                     "status": "Synced", "version": "v1"}],
+                "sync": {"revision": "8088f4c0d970abb09e250248cc97e35623447cb5", "status": "Synced"}}})),
+    );
+    c.insert(
+        "deployments",
+        obj(json!({"apiVersion": "apps/v1", "kind": "Deployment",
+            "metadata": {"name": "kustomize-guestbook-ui", "namespace": "degraded", "uid": "uid-deploy"},
+            "spec": {"replicas": 1, "selector": {"matchLabels": {"app": "guestbook-ui"}}},
+            "status": {"replicas": 1, "unavailableReplicas": 1, "updatedReplicas": 1, "conditions": [
+                {"type": "Progressing", "status": "False", "reason": "ProgressDeadlineExceeded",
+                 "message": "ReplicaSet \"kustomize-guestbook-ui-58b45f7d66\" has timed out progressing."}]}})),
+    );
+    c.insert(
+        "pods",
+        obj(json!({"apiVersion": "v1", "kind": "Pod",
+            "metadata": {"name": "kustomize-guestbook-ui-58b45f7d66-r89qf", "namespace": "degraded",
+                "uid": "uid-pod", "labels": {"app": "guestbook-ui"}},
+            "spec": {"containers": [{"name": "guestbook-ui", "image": "nginx:does-not-exist-k9srs"}]},
+            "status": {"phase": "Pending", "containerStatuses": [{"name": "guestbook-ui", "ready": false,
+                "restartCount": 0, "image": "nginx:does-not-exist-k9srs", "imageID": "",
+                "state": {"waiting": {"reason": "ImagePullBackOff",
+                    "message": "Back-off pulling image \"nginx:does-not-exist-k9srs\": not found"}}}]}})),
+    );
+    c
+}
+
+#[tokio::test]
+async fn explain_an_application_follows_it_down_to_the_failing_pod() {
+    let c = degraded_app_cluster();
+    let req = Request { target: Some("application/degraded".into()), all: false, namespace: "argocd".into() };
+    let mut out = Vec::new();
+    let outcome = run(&c, &req, None, false, 1_800_000_000, &mut out).await;
+    let text = String::from_utf8(out).unwrap();
+    assert_eq!(outcome.exit_code(), 1, "{outcome:?} {text}");
+    assert_eq!(
+        text,
+        "explain application/degraded · 1 finding\n\
+         \n\
+         Application/degraded is Synced and Degraded (revision 8088f4c)\n\
+         \n\
+         Owner / rollout\n\
+         ✗ Deployment degraded/kustomize-guestbook-ui Degraded\n\
+         \x20 Deployment \"kustomize-guestbook-ui\" exceeded its progress deadline\n\
+         \x20   kustomize-guestbook-ui-58b45f7d66-r89qf: guestbook-ui: image can't be pulled\n\
+         \x20     Back-off pulling image \"nginx:does-not-exist-k9srs\": not found\n"
+    );
+}

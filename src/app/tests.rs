@@ -5618,3 +5618,676 @@ fn sigint_quits_as_q_does_even_from_a_prompt() {
     assert!(app.update(AppEvent::Interrupt).is_empty());
     assert!(app.should_quit());
 }
+
+// ---- an Argo CD Application's managed resources ------------------------------
+
+fn argo_kind(kind: &str, plural: &str) -> ResourceKind {
+    ResourceKind {
+        group: "argoproj.io".into(),
+        version: "v1alpha1".into(),
+        kind: kind.into(),
+        plural: plural.into(),
+        singular: kind.to_lowercase(),
+        short_names: Vec::new(),
+        namespaced: true,
+        verbs: vec!["get".into(), "list".into(), "watch".into()],
+    }
+}
+
+/// An Application named `name` in `argocd`, managing `resources`.
+fn argo_application(name: &str, resources: serde_json::Value) -> kube::core::DynamicObject {
+    serde_json::from_value(serde_json::json!({
+        "apiVersion": "argoproj.io/v1alpha1", "kind": "Application",
+        "metadata": {"name": name, "namespace": "argocd", "uid": name},
+        "spec": {}, "status": {"resources": resources, "sync": {"status": "Synced"}, "health": {"status": "Healthy"}}
+    }))
+    .unwrap()
+}
+
+/// The dev cluster's `root-apps` resources: two child Applications.
+fn root_apps_resources() -> serde_json::Value {
+    serde_json::json!([
+        {"group":"argoproj.io","kind":"Application","name":"example.guestbook","namespace":"argocd","status":"Synced","version":"v1alpha1"},
+        {"group":"argoproj.io","kind":"Application","name":"example.kustomize-guestbook","namespace":"argocd","status":"Synced","version":"v1alpha1"}
+    ])
+}
+
+/// The dev cluster's `sync-failed` resources, plus one of a kind the cluster doesn't serve.
+fn sync_failed_resources() -> serde_json::Value {
+    serde_json::json!([
+        {"health":{"status":"Healthy"},"kind":"Service","name":"sync-failed-helm-guestbook","namespace":"sync-failed","status":"Synced","version":"v1"},
+        {"group":"apps","health":{"status":"Missing"},"kind":"Deployment","name":"sync-failed-helm-guestbook","namespace":"sync-failed","status":"OutOfSync","version":"v1"},
+        {"group":"example.com","health":{"status":"Healthy"},"kind":"Widget","name":"w","namespace":"sync-failed","status":"Synced","version":"v1"}
+    ])
+}
+
+/// `:applications` in `argocd`, listing `apps`.
+fn applications(apps: &[kube::core::DynamicObject]) -> App {
+    let mut app = App::new(FakeCluster::info(), "argocd".into(), false);
+    app.start();
+    let mut kinds = Registry::builtin().kinds().to_vec();
+    kinds.push(argo_kind("Application", "applications"));
+    app.update(AppEvent::Discovered { kinds, fresh: true });
+    type_str(&mut app, ":applications\n");
+    let columns = top_table(&app).model.columns.clone();
+    set_rows(&mut app, apps.iter().map(|a| Arc::new(columns.project(a))).collect());
+    app
+}
+
+/// The rows the view on top makes of `obj`, as its watch would.
+fn watched(app: &mut App, obj: &kube::core::DynamicObject, relist: bool) {
+    let t = top_table(app);
+    let (id, rows) = (t.id, t.model.columns.rows(obj).into_iter().map(Arc::new).collect());
+    app.update(AppEvent::Rows { view: id, rows, relist, at: Instant::now() });
+}
+
+/// `enter` on the selected Application, its resources arriving from `obj`.
+fn resources_of(app: &mut App, obj: &kube::core::DynamicObject) -> Vec<Effect> {
+    let effects = app.update(key(KeyCode::Enter));
+    watched(app, obj, true);
+    effects
+}
+
+fn flashed(app: &App) -> String {
+    app.flash.as_ref().map(|f| f.text.clone()).unwrap_or_default()
+}
+
+#[test]
+fn enter_on_an_application_lists_its_resources_and_esc_returns() {
+    let sync_failed = argo_application("sync-failed", sync_failed_resources());
+    let mut app = applications(std::slice::from_ref(&sync_failed));
+    let effects = resources_of(&mut app, &sync_failed);
+    let Effect::Watch { kind, params, .. } = &effects[0] else { panic!("{effects:?}") };
+    assert_eq!(kind.plural, "applications");
+    assert_eq!(params.namespace.as_deref(), Some("argocd"));
+    assert_eq!(params.field_selector.as_deref(), Some("metadata.name=sync-failed"));
+    let t = top_table(&app);
+    assert!(matches!(&t.mode, TableMode::AppResources { app } if app.name == "sync-failed"));
+    let crumbs: Vec<String> = app.views.iter().map(View::title).collect();
+    assert_eq!(crumbs, ["applications(argocd)", "sync-failed"]);
+    // Problems first.
+    let names: Vec<String> = (0..t.model.len()).map(|i| t.model.row(i).unwrap().cells[0].clone()).collect();
+    assert_eq!(names, ["Deployment", "Service", "Widget"]);
+    let child = t.id;
+    let effects = app.update(key(KeyCode::Esc));
+    assert!(matches!(effects[..], [Effect::Unwatch(id)] if id == child));
+    assert_eq!(top_table(&app).mode, TableMode::Resource);
+}
+
+#[test]
+fn the_resources_follow_the_watched_application() {
+    let v1 = argo_application("sync-failed", sync_failed_resources());
+    let mut app = applications(std::slice::from_ref(&v1));
+    resources_of(&mut app, &v1);
+    assert_eq!(top_table(&app).model.row(0).unwrap().cells[2], "Missing");
+    // The next sync created the Deployment.
+    let mut v2 = v1.clone();
+    v2.data["status"]["resources"][1]["health"] = serde_json::json!({"status": "Healthy"});
+    v2.data["status"]["resources"][1]["status"] = serde_json::json!("Synced");
+    watched(&mut app, &v2, false);
+    let t = top_table(&app);
+    let deployment = (0..t.model.len()).map(|i| t.model.row(i).unwrap()).find(|r| r.cells[0] == "Deployment");
+    assert_eq!(deployment.unwrap().cells[1..3], ["Synced".to_owned(), "Healthy".to_owned()]);
+    assert_eq!(t.model.row(0).unwrap().cells[0], "Deployment", "by kind once nothing is wrong");
+}
+
+#[test]
+fn keys_on_a_managed_resource_act_on_the_real_object() {
+    let degraded = argo_application(
+        "degraded",
+        serde_json::json!([
+            {"group":"apps","health":{"message":"Deployment \"kustomize-guestbook-ui\" exceeded its progress deadline","status":"Degraded"},"kind":"Deployment","name":"kustomize-guestbook-ui","namespace":"degraded","status":"Synced","version":"v1"},
+            {"health":{"status":"Healthy"},"kind":"Pod","name":"bare","namespace":"degraded","status":"Synced","version":"v1"}
+        ]),
+    );
+    let mut app = applications(std::slice::from_ref(&degraded));
+    resources_of(&mut app, &degraded);
+    let resources = top_table(&app).id;
+    let deployment = |t: &ObjectRef| {
+        assert_eq!(
+            (t.kind.plural.as_str(), t.namespace.as_deref(), t.name.as_str()),
+            ("deployments", Some("degraded"), "kustomize-guestbook-ui")
+        );
+    };
+    // y and d: the Deployment's YAML and describe.
+    let effects = type_str(&mut app, "y");
+    let Effect::Fetch { target, what: TextKind::Yaml { .. }, .. } = &effects[0] else { panic!("{effects:?}") };
+    deployment(target);
+    app.update(key(KeyCode::Esc));
+    let effects = type_str(&mut app, "d");
+    let Effect::Fetch { target, what: TextKind::Describe, .. } = &effects[0] else { panic!("{effects:?}") };
+    deployment(target);
+    app.update(key(KeyCode::Esc));
+    // X: its explain.
+    let effects = type_str(&mut app, "X");
+    let Effect::Explain { target, .. } = &effects[0] else { panic!("{effects:?}") };
+    deployment(target);
+    app.update(key(KeyCode::Esc));
+    // l: the existing path for a deployment says what it says there.
+    assert!(type_str(&mut app, "l").is_empty());
+    assert_eq!(flashed(&app), "logs are for pods and containers");
+    // enter: the Deployment is fetched, then opened as in its own table: its pods.
+    let effects = app.update(key(KeyCode::Enter));
+    let Effect::FetchManaged { view, target, then } = &effects[0] else { panic!("{effects:?}") };
+    deployment(target);
+    assert_eq!((*view, *then), (resources, ManagedAction::Enter));
+    let row = Row {
+        name: "kustomize-guestbook-ui".into(),
+        namespace: "degraded".into(),
+        selector: Some("app=kustomize-guestbook-ui".into()),
+        ..Row::default()
+    };
+    let effects = app.update(AppEvent::ManagedFetched {
+        view: resources,
+        target: target.clone(),
+        then: ManagedAction::Enter,
+        row: Ok(Box::new(row)),
+    });
+    let Effect::Watch { kind, params, .. } = &effects[0] else { panic!("{effects:?}") };
+    assert_eq!(kind.plural, "pods");
+    assert_eq!(params.label_selector.as_deref(), Some("app=kustomize-guestbook-ui"));
+    assert_eq!(top_table(&app).title(), "pods(degraded) deployment/kustomize-guestbook-ui");
+    app.update(key(KeyCode::Esc));
+    // l on a pod: fetched, then its containers' logs.
+    type_str(&mut app, "j");
+    let effects = type_str(&mut app, "l");
+    let Effect::FetchManaged { target, then, .. } = &effects[0] else { panic!("{effects:?}") };
+    assert_eq!((target.kind.plural.as_str(), target.name.as_str()), ("pods", "bare"));
+    assert_eq!(*then, ManagedAction::Logs);
+    let pod = Row {
+        name: "bare".into(),
+        namespace: "degraded".into(),
+        containers: vec!["app".into()].into(),
+        ..Row::default()
+    };
+    let effects = app.update(AppEvent::ManagedFetched {
+        view: resources,
+        target: target.clone(),
+        then: ManagedAction::Logs,
+        row: Ok(Box::new(pod)),
+    });
+    let Effect::Logs { target, .. } = &effects[0] else { panic!("{effects:?}") };
+    assert_eq!((target.pod.as_str(), target.container.as_deref()), ("bare", Some("app")));
+}
+
+#[test]
+fn a_fetched_object_is_dropped_once_its_view_is_gone_and_a_failure_flashes() {
+    let degraded = argo_application(
+        "degraded",
+        serde_json::json!([{"group":"apps","health":{"status":"Healthy"},"kind":"Deployment","name":"web","namespace":"degraded","status":"Synced","version":"v1"}]),
+    );
+    let mut app = applications(std::slice::from_ref(&degraded));
+    resources_of(&mut app, &degraded);
+    let effects = app.update(key(KeyCode::Enter));
+    let Effect::FetchManaged { view, target, .. } = &effects[0] else { panic!("{effects:?}") };
+    let (view, target) = (*view, target.clone());
+    let failed = AppEvent::ManagedFetched {
+        view,
+        target: target.clone(),
+        then: ManagedAction::Enter,
+        row: Err("deployments.apps \"web\" not found".into()),
+    };
+    assert!(app.update(failed).is_empty());
+    assert_eq!(flashed(&app), "Deployment/web: deployments.apps \"web\" not found");
+    app.update(key(KeyCode::Esc));
+    let late = AppEvent::ManagedFetched { view, target, then: ManagedAction::Enter, row: Ok(Box::default()) };
+    assert!(app.update(late).is_empty(), "esc'd away from it");
+    assert_eq!(app.views.len(), 1);
+}
+
+#[test]
+fn a_missing_or_unknown_resource_says_so_and_does_nothing_else() {
+    let sync_failed = argo_application("sync-failed", sync_failed_resources());
+    let mut app = applications(std::slice::from_ref(&sync_failed));
+    resources_of(&mut app, &sync_failed);
+    // First row: the Missing Deployment.
+    for k in ["y", "d", "X", "l", "\n"] {
+        app.flash = None;
+        assert!(type_str(&mut app, k).is_empty(), "{k}");
+        assert_eq!(flashed(&app), "Deployment/sync-failed-helm-guestbook doesn't exist yet", "{k}");
+        assert_eq!(app.views.len(), 2, "{k}");
+    }
+    // Last row: a Widget the cluster doesn't serve.
+    type_str(&mut app, "G");
+    for k in ["y", "d", "X", "l", "\n"] {
+        app.flash = None;
+        assert!(type_str(&mut app, k).is_empty(), "{k}");
+        assert_eq!(flashed(&app), "unknown kind Widget", "{k}");
+        assert_eq!(app.views.len(), 2, "{k}");
+    }
+}
+
+#[test]
+fn an_apps_resources_on_another_cluster_are_listed_and_say_where_they_are() {
+    let mut remote = argo_application(
+        "remote",
+        serde_json::json!([{"group":"apps","health":{"status":"Healthy"},"kind":"Deployment","name":"web","namespace":"shop","status":"Synced","version":"v1"}]),
+    );
+    remote.data["spec"]["destination"] =
+        serde_json::json!({"server": "https://prod.example.com:6443", "namespace": "shop"});
+    let mut app = applications(std::slice::from_ref(&remote));
+    resources_of(&mut app, &remote);
+    assert_eq!(top_table(&app).model.row(0).unwrap().name, "web", "listed: status.resources is right");
+    for k in ["y", "d", "X", "l", "\n"] {
+        app.flash = None;
+        assert!(type_str(&mut app, k).is_empty(), "{k}");
+        assert_eq!(flashed(&app), "Deployment/web is in cluster https://prod.example.com:6443, not this one", "{k}");
+        assert_eq!(app.views.len(), 2, "{k}");
+    }
+    // The local cluster, by name or by server: opened here.
+    for destination in
+        [serde_json::json!({"name": "in-cluster"}), serde_json::json!({"server": "https://kubernetes.default.svc"})]
+    {
+        let mut local = remote.clone();
+        local.data["spec"]["destination"] = destination;
+        let mut app = applications(std::slice::from_ref(&local));
+        resources_of(&mut app, &local);
+        assert!(matches!(type_str(&mut app, "y")[..], [Effect::Fetch { .. }]));
+    }
+}
+
+#[test]
+fn changes_in_an_apps_resources_are_made_from_the_objects_own_table() {
+    let degraded = argo_application(
+        "degraded",
+        serde_json::json!([{"group":"apps","health":{"status":"Healthy"},"kind":"Deployment","name":"web","namespace":"degraded","status":"Synced","version":"v1"}]),
+    );
+    let mut app = applications(std::slice::from_ref(&degraded));
+    resources_of(&mut app, &degraded);
+    let keys = || {
+        ['s', 'r', 'R', 't', 'e'].map(|c| key(KeyCode::Char(c))).into_iter().chain([ctrl('d'), ctrl('k'), ctrl('l')])
+    };
+    for (i, k) in keys().enumerate() {
+        app.flash = None;
+        assert!(app.update(k).is_empty(), "key {i}");
+        assert_eq!(flashed(&app), "changes are made from the object's own table", "key {i}");
+        assert!(app.overlay.is_none(), "key {i}");
+    }
+}
+
+#[test]
+fn enter_on_a_child_application_opens_its_resources() {
+    // Review Focus 2: the app-of-apps.
+    let root = argo_application("root-apps", root_apps_resources());
+    let mut app = applications(std::slice::from_ref(&root));
+    resources_of(&mut app, &root);
+    let effects = app.update(key(KeyCode::Enter));
+    let Effect::Watch { kind, params, .. } = &effects[0] else { panic!("{effects:?}") };
+    assert_eq!(kind.plural, "applications");
+    assert_eq!(params.field_selector.as_deref(), Some("metadata.name=example.guestbook"));
+    let child = argo_application(
+        "example.guestbook",
+        serde_json::json!([{"group":"apps","health":{"status":"Healthy"},"kind":"Deployment","name":"guestbook-ui","namespace":"guestbook","status":"Synced","version":"v1"}]),
+    );
+    watched(&mut app, &child, true);
+    let crumbs: Vec<String> = app.views.iter().map(View::title).collect();
+    assert_eq!(crumbs, ["applications(argocd)", "root-apps", "example.guestbook"]);
+    assert_eq!(top_table(&app).model.row(0).unwrap().name, "guestbook-ui");
+}
+
+#[test]
+fn a_child_applications_health_comes_from_the_applications_table() {
+    // root-apps doesn't record its children's health: the applications table has it.
+    let root = argo_application("root-apps", root_apps_resources());
+    let mut degraded = argo_application("example.guestbook", serde_json::json!([]));
+    degraded.data["status"]["health"] = serde_json::json!({"status": "Degraded", "message": "1 pod crash-looping"});
+    let mut app = applications(&[root.clone(), degraded.clone()]);
+    type_str(&mut app, "j");
+    assert_eq!(top_table(&app).model.selected().unwrap().name, "root-apps");
+    resources_of(&mut app, &root);
+    let first = |app: &App| top_table(app).model.row(0).unwrap().clone();
+    let row = first(&app);
+    assert_eq!(
+        (row.name.as_str(), row.cells[2].as_str(), row.health),
+        ("example.guestbook", "Degraded", Health::Error)
+    );
+    // Live: the applications table below gets the child healthy again…
+    let apps = app.views[0].id();
+    let columns = match &app.views[0] {
+        View::Table(t) => t.model.columns.clone(),
+        _ => panic!(),
+    };
+    let mut healthy = degraded.clone();
+    healthy.data["status"]["health"] = serde_json::json!({"status": "Healthy"});
+    let rows = [&root, &healthy].iter().map(|a| Arc::new(columns.project(a))).collect();
+    app.update(AppEvent::Rows { view: apps, rows, relist: false, at: Instant::now() });
+    let healthy_child =
+        (0..2).map(|i| top_table(&app).model.row(i).unwrap().clone()).find(|r| r.name == "example.guestbook");
+    assert_eq!(healthy_child.unwrap().cells[2], "Healthy");
+    assert_eq!(first(&app).name, "example.guestbook", "by name, nothing wrong");
+    // …and then without it: no health known.
+    let rows = vec![Arc::new(columns.project(&root))];
+    app.update(AppEvent::Rows { view: apps, rows, relist: true, at: Instant::now() });
+    assert_eq!(first(&app).cells[2], "-");
+}
+
+#[test]
+fn enter_on_a_kind_without_a_drill_down_opens_the_fetched_objects_yaml() {
+    let a = argo_application(
+        "cfg",
+        serde_json::json!([
+            {"kind":"ConfigMap","name":"a-settings","namespace":"n","status":"Synced","version":"v1"},
+            {"kind":"ConfigMap","name":"b-other","namespace":"n","status":"Synced","version":"v1"}
+        ]),
+    );
+    let mut app = applications(std::slice::from_ref(&a));
+    resources_of(&mut app, &a);
+    let effects = app.update(key(KeyCode::Enter));
+    let Effect::FetchManaged { view, target, .. } = &effects[0] else { panic!("{effects:?}") };
+    let (view, target) = (*view, target.clone());
+    type_str(&mut app, "j");
+    let row = Row { name: "a-settings".into(), namespace: "n".into(), ..Row::default() };
+    let effects =
+        app.update(AppEvent::ManagedFetched { view, target, then: ManagedAction::Enter, row: Ok(Box::new(row)) });
+    let Effect::Fetch { target, what: TextKind::Yaml { reveal: false }, .. } = &effects[0] else {
+        panic!("{effects:?}")
+    };
+    assert_eq!(target.name, "a-settings", "the fetched object, not the row under the cursor now");
+}
+
+#[test]
+fn events_in_an_apps_resources_point_to_the_objects_table() {
+    let a = argo_application("degraded", sync_failed_resources());
+    let mut app = applications(std::slice::from_ref(&a));
+    resources_of(&mut app, &a);
+    assert!(type_str(&mut app, "E").is_empty());
+    assert_eq!(flashed(&app), "events are in the object's own table");
+}
+
+// ---- Argo Rollouts as workloads ---------------------------------------------
+
+/// The dev cluster's `canary-paused`, trimmed to what its row reads.
+fn canary_paused_rollout() -> kube::core::DynamicObject {
+    serde_json::from_value(serde_json::json!({
+        "apiVersion": "argoproj.io/v1alpha1", "kind": "Rollout",
+        "metadata": {"name": "canary-paused", "namespace": "rollouts", "uid": "941f3f73-8ade-4d93-ba1d-bec1aa5d612b"},
+        "spec": {"replicas": 2, "selector": {"matchLabels": {"app": "canary-paused"}},
+            "strategy": {"canary": {"steps": [{"setWeight": 50}, {"pause": {}}]}}},
+        "status": {"availableReplicas": 2, "currentStepIndex": 1, "message": "CanaryPauseStep", "phase": "Paused",
+            "replicas": 2, "updatedReplicas": 1, "selector": "app=canary-paused"}
+    }))
+    .unwrap()
+}
+
+/// `:rollouts` in `rollouts`, listing `canary-paused`.
+fn rollouts_table(readonly: bool) -> App {
+    let mut app = App::new(FakeCluster::info(), "rollouts".into(), readonly);
+    app.start();
+    let mut kinds = Registry::builtin().kinds().to_vec();
+    kinds.push(argo_kind("Rollout", "rollouts"));
+    app.update(AppEvent::Discovered { kinds, fresh: true });
+    type_str(&mut app, ":rollouts\n");
+    let columns = top_table(&app).model.columns.clone();
+    set_rows(&mut app, vec![Arc::new(columns.project(&canary_paused_rollout()))]);
+    app
+}
+
+#[test]
+fn enter_on_a_rollout_opens_its_pods() {
+    let mut app = rollouts_table(false);
+    let effects = app.update(key(KeyCode::Enter));
+    let Effect::Watch { kind, params, .. } = &effects[0] else { panic!("{effects:?}") };
+    assert_eq!(kind.plural, "pods");
+    assert_eq!(params.label_selector.as_deref(), Some("app=canary-paused"));
+    assert_eq!(params.namespace.as_deref(), Some("rollouts"));
+    assert_eq!(top_table(&app).title(), "pods(rollouts) rollout/canary-paused");
+}
+
+#[test]
+fn scale_restart_and_rollback_on_a_rollout_are_refused_for_now() {
+    let mut app = rollouts_table(false);
+    for event in [|| key(KeyCode::Char('s')), || key(KeyCode::Char('r')), || ctrl('l')] {
+        app.flash = None;
+        assert!(app.update(event()).is_empty());
+        let flash = app.flash.as_ref().expect("a flash");
+        assert_eq!((flash.text.as_str(), flash.level), ("Rollout actions come later", FlashLevel::Warn));
+        assert!(app.overlay.is_none(), "nothing to confirm");
+    }
+}
+
+#[test]
+fn explain_on_a_rollout_works() {
+    let mut app = rollouts_table(false);
+    let effects = type_str(&mut app, "X");
+    assert!(
+        effects.iter().any(|e| matches!(e, Effect::Explain { target, .. } if target.kind.plural == "rollouts")),
+        "{effects:?}"
+    );
+}
+
+// ---- refresh, sync and terminate on an Application ---------------------------
+
+use crate::model::argo::AppAction;
+
+/// The dev cluster's `out-of-sync`, its latest operation `phase`.
+fn out_of_sync_app(phase: &str) -> kube::core::DynamicObject {
+    let mut obj: kube::core::DynamicObject = serde_json::from_value(serde_json::json!({
+        "apiVersion": "argoproj.io/v1alpha1", "kind": "Application",
+        "metadata": {"name": "out-of-sync", "namespace": "argocd", "uid": "out-of-sync"},
+        "spec": {"source": {"repoURL": "https://example.com/r.git", "path": "guestbook", "targetRevision": "HEAD"}},
+        "status": {"sync": {"status": "OutOfSync"}, "health": {"status": "Healthy"},
+            "operationState": {"phase": phase, "startedAt": "2026-12-10T18:15:13Z"}}
+    }))
+    .unwrap();
+    // Argo CD keeps `operation` set while it runs.
+    if phase == "Running" {
+        obj.data["operation"] = serde_json::json!({"sync": {}});
+    }
+    obj
+}
+
+/// `:applications` listing `out-of-sync`, read-only or not.
+fn argo_apps(phase: &str, readonly: bool) -> App {
+    let mut app = applications(&[out_of_sync_app(phase)]);
+    app.readonly = readonly;
+    app
+}
+
+/// `k` on the selected app: the plan it asks for, answered with `obj`.
+fn planned(app: &mut App, k: AppEvent, obj: &kube::core::DynamicObject) -> AppAction {
+    let effects = app.update(k);
+    let [Effect::PlanAppAction { target, action }] = &effects[..] else { panic!("{effects:?}") };
+    assert_eq!((target.kind.plural.as_str(), target.namespace.as_deref()), ("applications", Some("argocd")));
+    assert_eq!(target.name, "out-of-sync");
+    let (target, action) = ((**target).clone(), *action);
+    app.update(AppEvent::AppActionPlanned {
+        context: app.info.context.clone(),
+        target,
+        action,
+        app: Ok(Box::new(obj.clone())),
+    });
+    action
+}
+
+fn confirm_line(app: &App) -> String {
+    let Some(Overlay::Confirm(c)) = &app.overlay else { panic!("expected a confirmation, got {:?}", app.overlay) };
+    c.lines[0].clone()
+}
+
+#[test]
+fn r_big_r_s_and_t_on_an_application_ask_first_then_patch() {
+    let shift = |c: char| AppEvent::Input(Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::SHIFT)));
+    let idle = out_of_sync_app("Succeeded");
+    let cases = [
+        (key(KeyCode::Char('r')), AppAction::Refresh, "Refresh out-of-sync?", &idle),
+        (shift('R'), AppAction::HardRefresh, "Hard refresh out-of-sync?", &idle),
+        (key(KeyCode::Char('s')), AppAction::Sync, "Sync out-of-sync to HEAD? prune: off", &idle),
+    ];
+    for (k, want, line, obj) in cases {
+        let mut app = argo_apps("Succeeded", false);
+        assert_eq!(planned(&mut app, k, obj), want);
+        assert_eq!(confirm_line(&app), line);
+        let effects = confirm_yes(&mut app);
+        let [Effect::AppAction { target, action, patch, .. }] = &effects[..] else { panic!("{effects:?}") };
+        assert_eq!((target.name.as_str(), *action), ("out-of-sync", want));
+        assert_eq!(*patch, crate::model::argo::app_patch(want, obj));
+    }
+    // Terminate wants a running operation; the watched row is idle, the fetched one decides.
+    let mut app = argo_apps("Running", false);
+    let running = out_of_sync_app("Running");
+    assert_eq!(planned(&mut app, key(KeyCode::Char('t')), &running), AppAction::Terminate);
+    assert_eq!(confirm_line(&app), "Stop the running sync of out-of-sync?");
+    let effects = confirm_yes(&mut app);
+    let [Effect::AppAction { patch, .. }] = &effects[..] else { panic!("{effects:?}") };
+    assert_eq!(*patch, serde_json::json!({"status": {"operationState": {"phase": "Terminating"}}}));
+}
+
+#[test]
+fn sync_while_an_operation_runs_is_refused_before_any_patch() {
+    // Review Focus 3: the watched row says Running, so nothing is even fetched.
+    let mut app = argo_apps("Running", false);
+    assert!(type_str(&mut app, "s").is_empty());
+    assert!(app.overlay.is_none());
+    let flash = app.flash.as_ref().expect("a flash");
+    assert_eq!(
+        (flash.text.as_str(), flash.level),
+        ("an operation is already running on out-of-sync", FlashLevel::Warn)
+    );
+    // The row is stale, the fetched object isn't: refused there too.
+    let mut app = argo_apps("Succeeded", false);
+    app.flash = None;
+    planned(&mut app, key(KeyCode::Char('s')), &out_of_sync_app("Running"));
+    assert!(app.overlay.is_none(), "{:?}", app.overlay);
+    assert_eq!(flashed(&app), "an operation is already running on out-of-sync");
+}
+
+#[test]
+fn terminate_with_nothing_running_says_so() {
+    let mut app = argo_apps("Succeeded", false);
+    planned(&mut app, key(KeyCode::Char('t')), &out_of_sync_app("Succeeded"));
+    assert!(app.overlay.is_none());
+    assert_eq!(flashed(&app), "no operation is running on out-of-sync");
+}
+
+#[test]
+fn a_failed_fetch_is_flashed_and_a_plan_from_another_context_dropped() {
+    let mut app = argo_apps("Succeeded", false);
+    let effects = type_str(&mut app, "r");
+    let [Effect::PlanAppAction { target, action }] = &effects[..] else { panic!("{effects:?}") };
+    let (target, action) = ((**target).clone(), *action);
+    let obj = Ok(Box::new(out_of_sync_app("Succeeded")));
+    app.update(AppEvent::AppActionPlanned { context: "old".into(), target: target.clone(), action, app: obj });
+    assert!(app.overlay.is_none(), "a plan from before a switch");
+    app.update(AppEvent::AppActionPlanned {
+        context: app.info.context.clone(),
+        target,
+        action,
+        app: Err("gone".into()),
+    });
+    assert!(app.overlay.is_none());
+    assert_eq!(flashed(&app), "gone");
+}
+
+#[test]
+fn read_only_refuses_every_app_action() {
+    let shift = |c: char| AppEvent::Input(Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::SHIFT)));
+    for k in [key(KeyCode::Char('r')), shift('R'), key(KeyCode::Char('s')), key(KeyCode::Char('t'))] {
+        let mut app = argo_apps("Running", true);
+        assert!(app.update(k).is_empty());
+        assert!(app.overlay.is_none());
+        assert_eq!(flashed(&app), "read-only mode: changes are disabled");
+    }
+}
+
+#[test]
+fn guardrails_match_refresh_sync_and_terminate() {
+    let shift = |c: char| AppEvent::Input(Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::SHIFT)));
+    let cases = [
+        (key(KeyCode::Char('r')), GuardAction::Refresh),
+        (shift('R'), GuardAction::Refresh),
+        (key(KeyCode::Char('s')), GuardAction::Sync),
+        (key(KeyCode::Char('t')), GuardAction::Terminate),
+    ];
+    for (k, action) in cases {
+        let mut app = argo_apps("Succeeded", false);
+        app.info.context = "prod".into();
+        app.settings.guardrails = guarded("prod", GuardRule::Deny, |g| g.actions = vec![action]).settings.guardrails;
+        assert!(app.update(k).is_empty(), "{action:?}");
+        assert!(app.overlay.is_none());
+        assert_eq!(flashed(&app), "blocked by guardrail: never delete in prod", "{action:?}");
+    }
+    // Another action's rule doesn't stop a sync; a type-name rule asks for the name.
+    let mut app = argo_apps("Succeeded", false);
+    app.info.context = "prod".into();
+    app.settings.guardrails =
+        guarded("prod", GuardRule::TypeName, |g| g.actions = vec![GuardAction::Sync]).settings.guardrails;
+    planned(&mut app, key(KeyCode::Char('s')), &out_of_sync_app("Succeeded"));
+    assert_eq!(typed(&app).0.as_deref(), Some("out-of-sync"));
+}
+
+#[test]
+fn the_same_keys_work_from_an_applications_explain() {
+    let mut app = argo_apps("Succeeded", false);
+    type_str(&mut app, "X");
+    assert!(matches!(app.top(), Some(View::Explain(_))));
+    assert_eq!(planned(&mut app, key(KeyCode::Char('s')), &out_of_sync_app("Succeeded")), AppAction::Sync);
+    assert_eq!(confirm_line(&app), "Sync out-of-sync to HEAD? prune: off");
+    app.overlay = None;
+    assert_eq!(planned(&mut app, key(KeyCode::Char('r')), &out_of_sync_app("Succeeded")), AppAction::Refresh);
+    app.overlay = None;
+    let mut ro = argo_apps("Succeeded", true);
+    type_str(&mut ro, "X");
+    let shift = AppEvent::Input(Event::Key(KeyEvent::new(KeyCode::Char('R'), KeyModifiers::SHIFT)));
+    for k in [key(KeyCode::Char('s')), key(KeyCode::Char('t')), shift] {
+        ro.flash = None;
+        assert!(ro.update(k).is_empty());
+        assert_eq!(flashed(&ro), "read-only mode: changes are disabled");
+    }
+    // Read-only, `r` is still the report's.
+    let effects = type_str(&mut ro, "r");
+    assert!(matches!(&effects[..], [Effect::Explain { .. }]), "{effects:?}");
+}
+
+#[test]
+fn a_refresh_confirmed_from_explain_looks_again_once_argo_has_it() {
+    let mut app = argo_apps("Succeeded", false);
+    type_str(&mut app, "X");
+    let Some(View::Explain(e)) = app.top() else { panic!() };
+    let id = e.id;
+    planned(&mut app, key(KeyCode::Char('r')), &out_of_sync_app("Succeeded"));
+    let effects = confirm_yes(&mut app);
+    let [Effect::AppAction { explain, .. }] = &effects[..] else { panic!("{effects:?}") };
+    assert_eq!(*explain, Some(id));
+    let effects = app.update(AppEvent::AppRefreshed { view: id });
+    assert!(matches!(&effects[..], [Effect::Explain { view, .. }] if *view == id), "{effects:?}");
+    // From the table, or a sync: nothing to look at again.
+    let mut app = argo_apps("Succeeded", false);
+    planned(&mut app, key(KeyCode::Char('r')), &out_of_sync_app("Succeeded"));
+    let effects = confirm_yes(&mut app);
+    assert!(matches!(&effects[..], [Effect::AppAction { explain: None, .. }]), "{effects:?}");
+    // The view gone: nothing.
+    assert!(app.update(AppEvent::AppRefreshed { view: id }).is_empty());
+}
+
+#[test]
+fn a_refusal_from_the_server_is_a_warning_like_the_rows() {
+    let mut app = argo_apps("Succeeded", false);
+    let context = app.info.context.clone();
+    for (text, level) in [
+        ("an operation is already running on out-of-sync", FlashLevel::Warn),
+        ("no operation is running on out-of-sync", FlashLevel::Warn),
+        ("connection refused", FlashLevel::Error),
+    ] {
+        app.update(AppEvent::Finished { id: 1, context: context.clone(), result: Err(text.into()) });
+        let flash = app.flash.as_ref().unwrap();
+        assert_eq!((flash.text.as_str(), flash.level), (text, level));
+    }
+}
+
+#[test]
+fn r_in_another_kinds_explain_still_refreshes_the_report() {
+    let mut app = rollouts_table(false);
+    type_str(&mut app, "X");
+    let effects = type_str(&mut app, "r");
+    assert!(matches!(&effects[..], [Effect::Explain { .. }]), "{effects:?}");
+    assert!(type_str(&mut app, "s").is_empty());
+    assert!(app.overlay.is_none());
+}
+
+#[test]
+fn a_hard_refresh_key_elsewhere_does_nothing() {
+    let mut app = rollouts_table(false);
+    let shift = AppEvent::Input(Event::Key(KeyEvent::new(KeyCode::Char('R'), KeyModifiers::SHIFT)));
+    assert!(app.update(shift).is_empty());
+    assert!(app.overlay.is_none());
+}

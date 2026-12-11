@@ -22,6 +22,8 @@ Inspired by [k9s](https://github.com/derailed/k9s). This is an independent rewri
 - Background port-forwards (`shift-f`, `:pf`)
 - A config file: defaults, aliases, per-context read-only, guardrails, skins
 - CPU and MEM columns for pods and nodes when metrics-server is installed
+- Argo CD Applications and Argo Rollouts: sync and health at a glance, the resources an
+  app manages, an explain that says why it is broken, and refresh, sync and terminate
 - Snappy with thousands of pods: in a head-to-head with k9s and sofka it starts fastest,
   uses the least memory and filters fastest, and ties sofka on idle CPU
   ([benchmarks](docs/benchmarks/2026-12-08-k9s-rs-vs-k9s-vs-sofka.md))
@@ -192,6 +194,7 @@ doesn't fit, it is a single line. `?` lists every key.
 | `r` | restart a deployment, statefulset, daemonset (asks first); on a node, drain it: cordon, then evict every pod except DaemonSet and static pods, and delete finished (Succeeded or Failed) pods as `kubectl drain` does. The dialog lists the first five pods to evict, how many finished pods it removes, what is skipped, and which pods lose emptyDir data or have no controller. Evictions a disruption budget refuses are retried for 60 s; the message says how many are still blocked. After its eviction is accepted, the drain waits for each pod to terminate (or be replaced under the same name by a new pod), up to 5 minutes from the start; it then says how many pods are gone (and how many of those were finished), and how many are still terminating, which counts as a failure. Pods that arrive after the dialog opened are evicted too |
 | `t` | on a cronjob: run it now, as a Job named `<cronjob>-manual-<time>` with the cronjob's template and owner (asks first) |
 | `ctrl-l` | on a deployment: roll back to the ReplicaSet with the highest earlier revision, replacing the pod template; the dialog names the revision and its images (asks first); a paused deployment is refused, and so is a rollback if another rollout lands while the dialog is open |
+| `r` / `R` / `s` / `t` | on an Argo CD Application, in its table or its explain: `r` refresh (Argo CD compares it with git again: the `argocd.argoproj.io/refresh: normal` annotation), `R` hard refresh (`hard`: the manifests are generated again), `s` sync to each source's `targetRevision` (a multi-source app's in source order; one with none is left to Argo CD's default, shown as `HEAD`), pruning only if the automated sync policy prunes, with its sync options and retry, as the Sync button does, and `t` terminate the running sync. Each asks first (`Sync out-of-sync to HEAD? prune: off`) and acts on the selected app only, not on marked rows. A sync while an operation runs is refused (`an operation is already running on <app>`), as is a terminate with none running; both are checked again right before the change, which is made only to the version checked. In an app's explain, `r` refreshes the app, then gathers the report again once Argo CD is done (read-only, `r` refreshes the report alone). The row updates as Argo CD acts; a message says what was requested |
 | `u` | on a node: cordon it (mark it unschedulable), or uncordon it if it is cordoned (asks first) |
 | `ctrl-e` | compact: hide the header and the key grid in every view (the breadcrumb and messages stay); again to show them |
 | `?` | help, opened on the current view's keys (titled by what you are looking at: Pods, Nodes, YAML, Logs…), then Global, Tables, Documents, Logs and `:` commands. `/` searches the keys and descriptions (`enter` keeps the search, `esc` clears it, then closes); `]` / `[` jump to the next / previous section |
@@ -267,6 +270,39 @@ and nodes get CPU, MEM, %CPU and %MEM (of allocatable). They refresh every 15 s 
 table on screen. `-` means no sample yet, for example a pod that just started. Without
 metrics the columns aren't shown at all, and a metrics-server installed later is picked up
 within a minute, with no restart. `C` and `M` (shift) sort by them.
+
+### Argo CD and Argo Rollouts
+
+When the cluster serves `applications.argoproj.io`, `:applications` (or `:app`) lists Argo CD
+Applications in whatever namespaces they live in (`-A` works; nothing is pinned to `argocd`).
+Everything is read from the Kubernetes objects: k9s-rs never calls Argo CD's API server or git.
+
+- **Table:** sync and health (colour-coded), revision, auto-sync (`on`, `on+prune+heal`,
+  `off`), the last sync's result and age, and its message. A latest sync that Failed makes
+  the row an error until a later one succeeds.
+- **`enter`** shows the resources the app manages (kind, namespace, name, sync, health,
+  message). From there `enter`, `d`, `y`, `X` and `l` work on the resource; on one that
+  doesn't exist yet they say so. Changes (`s`, `e`, `ctrl-d`, …) are made from the object's
+  own table. An app deployed to another cluster (`spec.destination` other than
+  `in-cluster`) still lists its resources, but they aren't opened or explained here: they
+  say which cluster they're in. `esc` goes back.
+- **`X` explain** says what is wrong, worst first: a failed sync with the resource Argo CD
+  rejected, a comparison error (bad repo or path), out-of-sync resources (and that auto-sync
+  is off), a degraded resource down to the pod's reason and last output, and, on an
+  app-of-apps, the child Applications that are unhealthy. Healthy apps cost no extra reads
+  (an app of apps lists its children once). An app on another cluster is explained from its
+  own status, without looking its resources up.
+  `k9s-rs explain applications/<name> -n <ns>` prints the same report.
+- **Keys:** `r` refresh, `R` hard refresh, `s` sync and `t` terminate the running sync (see
+  the key table). Each asks first, acts on the selected app only, and is refused by
+  `--readonly`, a read-only context or a guardrail (actions `refresh`, `sync`, `terminate`).
+  The explain view is read-only too in read-only mode: `r` there only refreshes the report.
+
+When `rollouts.argoproj.io` is served, `:rollouts` lists Argo Rollouts, and `enter` shows
+their pods (logs from there), as for a Deployment. `X` explains a paused Rollout (the step
+and what it waits for), an aborted one with the failed analysis metric and its job's last
+output. `scale`, `restart` and `rollback` are refused on a Rollout for now
+(`Rollout actions come later`).
 
 ### Config file
 
@@ -400,7 +436,7 @@ any dialog opens:
 contexts = ["*prod*"]         # globs; omitted = any
 namespaces = ["*"]            # a node or other cluster-scoped object matches only "*" or omitted
 resources = ["deployments"]   # any name of the kind (deploy, dp, Deployment, deployments.apps); case is ignored
-actions = ["delete", "kill"]  # delete kill edit shell scale restart cordon drain trigger rollback
+actions = ["delete", "kill"]  # delete kill edit shell scale restart cordon drain trigger rollback refresh sync terminate
 deny = true                   # or: confirm = "type-name"
 reason = "never delete in prod"
 ```
@@ -410,7 +446,8 @@ Every matching rule applies and a deny wins: the action is refused with
 nothing. A rule for `delete` covers `kill` too (a kill is a delete with a
 grace period of 0); one for `kill` covers only kill. Likewise a rule for
 `cordon` covers `drain`, which cordons first; one for `drain` covers only
-drain. A drain is checked against the node, not the pods it evicts: their
+drain. On an Argo CD Application, `refresh` covers a hard refresh too, and
+`sync` and `terminate` are their own. A drain is checked against the node, not the pods it evicts: their
 namespaces' `delete` rules don't apply (an eviction still respects
 PodDisruptionBudgets). Deleting a namespace is matched by its own name, so
 `namespaces = ["payments"]` protects deleting `payments` as well as what is in
@@ -451,6 +488,7 @@ cargo clippy --all-targets -- -D warnings
 # `up` also installs metrics-server v0.7.2
 scripts/dev-cluster.sh up && scripts/dev-cluster.sh seed
 scripts/dev-cluster.sh faults   # one broken object per failure mode, in namespace faults
+scripts/dev-cluster.sh argo     # Argo CD v2.13.2 + Argo Rollouts v1.7.2, with healthy and broken Applications and Rollouts (needs internet)
 cargo run -- --kubeconfig .dev/kubeconfig
 scripts/dev-cluster.sh down
 

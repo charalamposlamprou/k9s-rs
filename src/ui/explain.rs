@@ -124,12 +124,17 @@ fn detail_lines(f: &Finding, width: usize, wrapped: bool) -> Vec<String> {
 }
 
 /// `text` broken into lines of at most `width` characters: at spaces where
-/// it can be, inside a word where it can't. Newlines stay.
+/// it can be, inside a word where it can't. Newlines stay, and a line's
+/// indent starts each line it is broken into.
 pub(crate) fn wrap(text: &str, width: usize) -> Vec<String> {
-    let width = width.max(1);
     let mut out = Vec::new();
     for para in text.lines() {
-        let mut line = String::new();
+        let indent = match para.trim().is_empty() {
+            true => "",
+            false => &para[..para.len() - para.trim_start_matches(' ').len()],
+        };
+        let width = width.saturating_sub(indent.len()).max(1);
+        let mut line = indent.to_owned();
         let mut len = 0;
         for word in para.split_whitespace() {
             let word_len = word.chars().count();
@@ -140,14 +145,14 @@ pub(crate) fn wrap(text: &str, width: usize) -> Vec<String> {
                 continue;
             }
             if len > 0 {
-                out.push(std::mem::take(&mut line));
+                out.push(std::mem::replace(&mut line, indent.to_owned()));
             }
             let mut rest: Vec<char> = word.chars().collect();
             while rest.len() > width {
-                out.push(rest.drain(..width).collect());
+                out.push(format!("{indent}{}", rest.drain(..width).collect::<String>()));
             }
             len = rest.len();
-            line = rest.into_iter().collect();
+            line.extend(rest);
         }
         out.push(line);
     }
@@ -164,5 +169,14 @@ mod tests {
         assert_eq!(wrap("abcdefghij kl", 4), ["abcd", "efgh", "ij", "kl"]);
         assert_eq!(wrap("one\n\ntwo", 10), ["one", "", "two"]);
         assert_eq!(wrap("", 10), Vec::<String>::new());
+    }
+
+    #[test]
+    fn wrap_keeps_a_lines_indent_on_each_of_its_lines() {
+        // An app's deep explain is indented under the resource's health message.
+        assert_eq!(
+            wrap("top\n  title here\n    aaa bbb ccc", 9),
+            ["top", "  title", "  here", "    aaa", "    bbb", "    ccc"]
+        );
     }
 }

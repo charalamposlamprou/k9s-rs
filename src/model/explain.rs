@@ -13,7 +13,9 @@ use kube::core::DynamicObject;
 use serde::de::DeserializeOwned;
 
 use super::{age, columns, pod_status, quantity};
+use crate::model::registry::ObjectRef;
 
+pub mod argo;
 mod placement;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -91,6 +93,9 @@ impl Finding {
 pub struct ExplainInput {
     pub target: DynamicObject,
     pub pods: Vec<Pod>,
+    /// A CronJob's jobs, newest first; an Application's child apps; a
+    /// Rollout's ReplicaSets, its latest AnalysisRuns and the pods of their
+    /// failed jobs.
     pub children: Vec<DynamicObject>,
     pub events: Vec<Event>,
     /// A pod target's, or a workload's unscheduled pods' claims (at most `MAX_CLAIMS`), each with its own events.
@@ -101,6 +106,11 @@ pub struct ExplainInput {
     /// The cluster's nodes, listed only for a pod target (or a workload with a pod) that can't be
     /// scheduled ([`wants_nodes`]); empty when not listed or the list failed.
     pub nodes: Vec<Node>,
+    /// An Application target's deep explains: up to [`argo::MAX_DEEP`] of its
+    /// unhealthy workloads and pods, each with what [`explain`] found for it.
+    pub deep: Vec<(ObjectRef, Vec<Finding>)>,
+    /// An extra fetch (a deep explain, an app's child apps) didn't come in time.
+    pub timed_out: bool,
     pub now: i64,
 }
 
@@ -172,7 +182,8 @@ pub fn last_runs(input: &ExplainInput) -> Vec<LastRun> {
     let target = input.target.types.as_ref().filter(|t| t.kind == "Pod").and_then(|_| typed::<Pod>(&input.target));
     let (mut crash, mut stopped, mut older) = (Vec::new(), Vec::new(), Vec::new());
     let mut older_pods = 0;
-    for pod in target.iter().chain(&input.pods) {
+    let job_pods = job_pods(input);
+    for pod in target.iter().chain(&input.pods).chain(&job_pods) {
         let restarted = restarts_failed(pod);
         let status = pod.status.as_ref();
         let init = status.and_then(|s| s.init_container_statuses.as_deref()).unwrap_or_default();
@@ -222,6 +233,16 @@ pub fn last_runs(input: &ExplainInput) -> Vec<LastRun> {
     crash
 }
 
+/// A Rollout's failed analysis jobs' pods, among its children: their
+/// output says why a job metric failed. Not the target's own pods.
+fn job_pods(input: &ExplainInput) -> Vec<Pod> {
+    let pods = input.children.iter().filter(|o| o.types.as_ref().is_some_and(|t| t.kind == "Pod"));
+    pods.filter_map(typed).collect()
+}
+
+/// The note a partial result adds (an extra fetch didn't come in time).
+const TIMED_OUT: &str = "some details timed out";
+
 /// Warning events older than this no longer say anything about now.
 const EVENT_WINDOW: i64 = 3600;
 /// `deletionTimestamp` already includes the grace period; this much longer means a hung finalizer or kubelet.
@@ -252,8 +273,35 @@ pub fn explain(input: &ExplainInput) -> Vec<Finding> {
             typed::<PersistentVolumeClaim>(t).map(|p| pvc(&p, t, &input.events, &mut consumed)).unwrap_or_default()
         }
         "Node" => typed::<Node>(t).map(|n| node(&n, t)).unwrap_or_default(),
+        "Application" if is_argo(t) => {
+            // Only the latest operationState counts: its finding says what an
+            // OperationCompleted warning says, and an older one is history.
+            consume(&mut consumed, t, &["OperationCompleted"]);
+            let mut out = argo::app_findings(t, &input.deep, input.now);
+            let children = argo::child_findings(t, &input.children);
+            // Its children say why an app of apps is not fine.
+            if !children.is_empty() {
+                out.retain(|f| f.detail != argo::NO_MESSAGE);
+            }
+            out.extend(children);
+            out
+        }
+        "Rollout" if is_argo(t) => {
+            // The findings say what these warnings say.
+            consume(&mut consumed, t, &["RolloutAborted", "AnalysisRunFailed"]);
+            let of = |kind: &str| -> Vec<DynamicObject> {
+                let is = |o: &&DynamicObject| o.types.as_ref().is_some_and(|t| t.kind == kind);
+                input.children.iter().filter(is).cloned().collect()
+            };
+            let (runs, sets) = (of("AnalysisRun"), of("ReplicaSet"));
+            argo::rollout_findings(t, &runs, &sets, &job_pods(input), &input.previous_tail, input.now)
+        }
         _ => Vec::new(),
     };
+    // A note, not a finding: it stays beside what was found, or nothing.
+    if input.timed_out {
+        out.push(finding(Severity::Info, TIMED_OUT, "", Evidence::None).in_group(Group::Healthy));
+    }
     // A workload's own pods; a pod target is already covered above.
     if kind != "Pod" {
         let mut per_pod = Vec::new();
@@ -279,8 +327,13 @@ pub fn explain(input: &ExplainInput) -> Vec<Finding> {
         _ => input.pods.clone(),
     };
     out.extend(warning_events(&input.events, input.now, &consumed, &pods));
-    if out.is_empty() {
-        out.push(finding(Severity::Info, "No problems found", "", Evidence::None).in_group(Group::Healthy));
+    // A healthy object's notes (an app's last sync) are only for when nothing is wrong;
+    // a timeout's and an app's other cluster, always.
+    if out.iter().any(Finding::counts) {
+        out.retain(|f| f.group != Group::Healthy || f.title == TIMED_OUT || f.title.starts_with(argo::IN_CLUSTER));
+    }
+    if out.iter().all(|f| f.group == Group::Healthy) {
+        out.insert(0, finding(Severity::Info, "No problems found", "", Evidence::None).in_group(Group::Healthy));
     }
     // Grouped, worst first within a group. Stable: rule order survives within a severity.
     out.sort_by_key(|f| (f.group, f.severity));
@@ -347,6 +400,8 @@ pub fn headline(input: &ExplainInput) -> String {
             }
         }),
         "PersistentVolumeClaim" => typed::<PersistentVolumeClaim>(t).and_then(|p| p.status?.phase),
+        "Application" if is_argo(t) => Some(argo::headline(t)),
+        "Rollout" if is_argo(t) => Some(argo::rollout_headline(t)),
         _ => None,
     };
     match summary {
@@ -403,6 +458,11 @@ fn consume(consumed: &mut Consumed, obj: &DynamicObject, reasons: &[&'static str
             consumed.insert((uid.clone(), *r));
         }
     }
+}
+
+/// An Argo CD Application, not another group's kind of that name.
+fn is_argo(obj: &DynamicObject) -> bool {
+    obj.types.as_ref().is_some_and(|t| t.api_version.starts_with("argoproj.io/"))
 }
 
 fn typed<K: DeserializeOwned>(obj: &DynamicObject) -> Option<K> {

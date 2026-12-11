@@ -18,6 +18,7 @@ use k8s_openapi::jiff::Timestamp;
 use kube::core::DynamicObject;
 use serde::de::DeserializeOwned;
 
+use super::argo;
 use super::container_choice;
 use super::jsonpath::JsonPath;
 use super::pod_status;
@@ -42,6 +43,9 @@ pub enum ColKind {
     CpuPct,
     /// A node's memory use as a share of its allocatable memory.
     MemPct,
+    /// An Argo CD operation: the cell is `<phase> <unix seconds>` (empty:
+    /// none), drawn as `<phase> <age>` so the age keeps counting.
+    Op,
 }
 
 impl ColKind {
@@ -106,6 +110,10 @@ enum Builtin {
     Pvc,
     Pv,
     Event,
+    /// Argo CD's `argoproj.io` Application.
+    Application,
+    /// Argo Rollouts' `argoproj.io` Rollout.
+    Rollout,
     /// One row per container of a pod.
     Containers,
 }
@@ -118,6 +126,9 @@ enum Projector {
     Builtin(Builtin),
     /// One path per column; `None` for the creation-time AGE column.
     Printer(Vec<Option<JsonPath>>),
+    /// An Argo CD Application's managed resources, their kinds resolved
+    /// with the registry.
+    AppResources(std::sync::Arc<super::registry::Registry>),
 }
 
 /// The columns after NAMESPACE and NAME, which every table has.
@@ -127,7 +138,7 @@ pub struct ColumnSet {
     projector: Projector,
 }
 
-use ColKind::{Age, Cpu, CpuPct, Mem, MemPct, Number, Text};
+use ColKind::{Age, Cpu, CpuPct, Mem, MemPct, Number, Op, Text};
 
 fn cols(spec: &[(&str, ColKind)]) -> Vec<Column> {
     spec.iter().map(|(n, k)| Column { optional: OPTIONAL.contains(n), ..Column::new(n, *k) }).collect()
@@ -152,6 +163,8 @@ impl ColumnSet {
             ("", "persistentvolumeclaims") => Builtin::Pvc,
             ("", "persistentvolumes") => Builtin::Pv,
             ("", "events") => Builtin::Event,
+            ("argoproj.io", "applications") => Builtin::Application,
+            ("argoproj.io", "rollouts") => Builtin::Rollout,
             _ => return Self { columns: cols(&[("AGE", Age)]), projector: Projector::Generic },
         };
         let columns = cols(match builtin {
@@ -222,6 +235,25 @@ impl ColumnSet {
             Builtin::Event => {
                 &[("LAST SEEN", Age), ("TYPE", Text), ("REASON", Text), ("OBJECT", Text), ("MESSAGE", Text)]
             }
+            Builtin::Application => &[
+                ("SYNC", Text),
+                ("HEALTH", Text),
+                ("REVISION", Text),
+                ("AUTO-SYNC", Text),
+                ("LAST SYNC", Op),
+                ("MESSAGE", Text),
+            ],
+            Builtin::Rollout => &[
+                ("DESIRED", Number),
+                ("CURRENT", Number),
+                ("UP-TO-DATE", Number),
+                ("AVAILABLE", Number),
+                ("STRATEGY", Text),
+                ("STEP", Text),
+                ("WEIGHT", Text),
+                ("PHASE", Text),
+                ("MESSAGE", Text),
+            ],
             Builtin::Containers => unreachable!("built by ColumnSet::containers"),
         });
         Self { columns, projector: Projector::Builtin(builtin) }
@@ -240,6 +272,11 @@ impl ColumnSet {
             ]),
             projector: Projector::Builtin(Builtin::Containers),
         }
+    }
+
+    /// An Argo CD Application's managed resources, a row each.
+    pub fn app_resources(registry: std::sync::Arc<super::registry::Registry>) -> Self {
+        Self { columns: cols(&argo::MANAGED_COLUMNS.map(|n| (n, Text))), projector: Projector::AppResources(registry) }
     }
 
     /// Columns for rows the app makes itself.
@@ -288,10 +325,14 @@ impl ColumnSet {
         self.projector == Projector::Generic
     }
 
-    /// The rows for one object: one, except for containers.
+    /// The rows for one object: one, except for containers and an app's
+    /// resources.
     pub fn rows(&self, obj: &DynamicObject) -> Vec<Row> {
         match self.projector {
             Projector::Builtin(Builtin::Containers) => container_rows(obj),
+            Projector::AppResources(ref registry) => {
+                argo::managed_rows(obj, registry).into_iter().map(std::sync::Arc::unwrap_or_clone).collect()
+            }
             Projector::None => Vec::new(),
             _ => vec![self.project(obj)],
         }
@@ -305,7 +346,7 @@ impl ColumnSet {
         let created = meta.creation_timestamp.as_ref().map(|t| t.0.as_second());
         let labels = meta.labels.iter().flatten().map(|(k, v)| (k.clone(), v.clone())).collect();
         let (mut cells, health) = match &self.projector {
-            Projector::Generic | Projector::None => (Vec::new(), Health::Ok),
+            Projector::Generic | Projector::None | Projector::AppResources(_) => (Vec::new(), Health::Ok),
             Projector::Builtin(b) => builtin_cells(*b, obj),
             Projector::Printer(paths) => {
                 let value = serde_json::to_value(obj).unwrap_or_default();
@@ -359,6 +400,8 @@ impl ColumnSet {
             owner,
             pill: None,
             current: false,
+            kind: None,
+            cluster: None,
         }
     }
 }
@@ -392,6 +435,12 @@ fn selector(b: Builtin, obj: &DynamicObject) -> Option<String> {
             let sel: LabelSelector = serde_json::from_value(spec.get("selector")?.clone()).ok()?;
             selector_string(&sel)
         }
+        // One with a `workloadRef` has only the selector its status reports.
+        Builtin::Rollout => spec
+            .get("selector")
+            .and_then(|s| serde_json::from_value::<LabelSelector>(s.clone()).ok())
+            .and_then(|s| selector_string(&s))
+            .or_else(|| obj.data.pointer("/status/selector")?.as_str().filter(|s| !s.is_empty()).map(str::to_owned)),
         Builtin::Service => {
             let map: BTreeMap<String, String> = serde_json::from_value(spec.get("selector")?.clone()).ok()?;
             let parts: Vec<String> = map.iter().map(|(k, v)| format!("{k}={v}")).collect();
@@ -487,6 +536,16 @@ fn time(t: Option<&Time>) -> String {
 
 fn typed<K: DeserializeOwned>(obj: &DynamicObject) -> Option<K> {
     serde_json::to_value(obj).ok().and_then(|v| serde_json::from_value(v).ok())
+}
+
+fn or_dash(s: String) -> String {
+    if s.is_empty() { "-".into() } else { s }
+}
+
+/// An [`ColKind::Op`] cell's phase and Unix time.
+pub fn split_op(cell: &str) -> Option<(&str, i64)> {
+    let (phase, at) = cell.rsplit_once(' ')?;
+    Some((phase, at.parse().ok()?))
 }
 
 fn or_none(s: String) -> String {
@@ -805,6 +864,26 @@ fn builtin_cells(b: Builtin, obj: &DynamicObject) -> (Vec<String>, Health) {
             (cells, health)
         }
         Builtin::Containers => (Vec::new(), Health::Ok),
+        Builtin::Application => {
+            let a = argo::app_summary(obj);
+            let last = a.last_op.map(|(phase, at)| format!("{phase} {at}")).unwrap_or_default();
+            (vec![a.sync, a.health, or_dash(a.revision), a.auto_sync.to_owned(), last, a.message], a.health_kind)
+        }
+        Builtin::Rollout => {
+            let r = argo::rollout_summary(obj);
+            let cells = vec![
+                r.desired.to_string(),
+                r.current.to_string(),
+                r.up_to_date.to_string(),
+                r.available.to_string(),
+                r.strategy.to_owned(),
+                r.step.map_or_else(|| "-".into(), |(i, n)| format!("{i}/{n}")),
+                r.weight.map_or_else(|| "-".into(), |w| format!("{w}%")),
+                r.phase,
+                r.message,
+            ];
+            (cells, r.health_kind)
+        }
         Builtin::Event => {
             let Some(ev) = typed::<Event>(obj) else { return (Vec::new(), Health::Ok) };
             let last = ev

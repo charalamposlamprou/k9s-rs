@@ -122,9 +122,12 @@ pub async fn run(
 ) -> Outcome {
     let mut outcome = Outcome::default();
     let builtin = Registry::builtin();
+    // The cluster's kinds, once a target needed them (a CRD's, such as an Application).
+    let mut discovered = None;
     let targets = match (&req.target, req.all) {
         (Some(t), _) => match resolve(cluster, &builtin, t).await {
-            Ok((kind, name)) => {
+            Ok((kind, name, kinds)) => {
+                discovered = kinds;
                 let namespace = kind.namespaced.then(|| req.namespace.clone());
                 vec![ObjectRef { kind, namespace, name }]
             }
@@ -141,7 +144,8 @@ pub async fn run(
             }
         },
     };
-    let registry = ExplainKinds::from_registry(&builtin).registry();
+    // A deep explain may need a CRD's kind too (an Application's Rollouts).
+    let registry = ExplainKinds::from_registry(discovered.as_ref().unwrap_or(&builtin)).registry();
     let mut reports = futures::stream::iter(targets)
         .map(|target| {
             let registry = &registry;
@@ -189,12 +193,21 @@ pub async fn run(
     outcome
 }
 
-/// The target's kind from the built-in kinds, else from the cluster's (a CRD's).
-async fn resolve(cluster: &dyn Cluster, builtin: &Registry, target: &str) -> Result<(ResourceKind, String), String> {
+/// The target's kind from the built-in kinds, else from the cluster's (a
+/// CRD's), with the cluster's kinds when it asked for them.
+async fn resolve(
+    cluster: &dyn Cluster,
+    builtin: &Registry,
+    target: &str,
+) -> Result<(ResourceKind, String, Option<Registry>), String> {
     match parse_target(builtin, target) {
-        Ok(t) => Ok(t),
+        Ok((kind, name)) => Ok((kind, name, None)),
         Err(e) if e.starts_with("unknown kind") => match cluster.discover().await {
-            Ok(kinds) => parse_target(&Registry::new(kinds), target),
+            Ok(kinds) => {
+                let registry = Registry::new(kinds);
+                let (kind, name) = parse_target(&registry, target)?;
+                Ok((kind, name, Some(registry)))
+            }
             Err(_) => Err(e),
         },
         Err(e) => Err(e),

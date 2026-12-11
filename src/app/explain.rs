@@ -19,6 +19,10 @@ impl App {
         let target = match &t.mode {
             TableMode::Resource => ObjectRef { kind: t.kind.clone(), namespace, name: row.name.clone() },
             TableMode::Containers { pod } => ObjectRef { kind: t.kind.clone(), namespace, name: pod.clone() },
+            TableMode::AppResources { .. } => match self.managed_target() {
+                Some((target, _)) => target,
+                None => return Vec::new(),
+            },
             TableMode::Contexts | TableMode::Forwards => return Vec::new(),
         };
         let id = self.next_id();
@@ -36,6 +40,11 @@ impl App {
             TableMode::Resource => (row.key.clone(), format!("{}/{}", t.kind.singular, row.name)),
             TableMode::Containers { pod } => {
                 (row.key.split('/').next().unwrap_or_default().to_string(), format!("pod/{pod}"))
+            }
+            // A resource's events are found by its uid, which its own table has.
+            TableMode::AppResources { .. } => {
+                self.flash_info("events are in the object's own table");
+                return Vec::new();
             }
             TableMode::Contexts | TableMode::Forwards => return Vec::new(),
         };
@@ -72,8 +81,31 @@ impl App {
         self.dirty = true;
     }
 
+    /// Gathers the explain view `view` again, if it's still open; the old
+    /// findings stay until the new report arrives.
+    pub(super) fn explain_again(&mut self, view: ViewId) -> Vec<Effect> {
+        let Some(View::Explain(e)) = self.views.iter_mut().find(|v| v.id() == view) else { return Vec::new() };
+        e.loading = true;
+        let target = e.target.clone();
+        self.dirty = true;
+        vec![self.explain_effect(view, target)]
+    }
+
     pub(super) fn explain_action(&mut self, action: Action) -> Vec<Effect> {
         let Some(View::Explain(e)) = self.views.last_mut() else { return Vec::new() };
+        // An Argo CD Application's `r`, `R`, `s` and `t`, as in its table;
+        // read-only, `r` is still the report's.
+        if e.target.kind.is("argoproj.io", "applications")
+            && let Some(app_action) = super::app_action(action)
+            && !(self.readonly && action == Action::Refresh)
+        {
+            let target = e.target.clone();
+            if self.readonly {
+                self.flash_warn("read-only mode: changes are disabled");
+                return Vec::new();
+            }
+            return self.plan_app_action(target, app_action);
+        }
         let page = e.page();
         match action {
             Action::Back => return self.back(),
@@ -85,10 +117,8 @@ impl App {
             Action::Bottom => e.move_by(isize::MAX / 2),
             Action::Wrap => e.wrap = !e.wrap,
             Action::Refresh => {
-                // The old findings stay until the new report arrives.
-                e.loading = true;
-                let (id, target) = (e.id, e.target.clone());
-                return vec![self.explain_effect(id, target)];
+                let id = e.id;
+                return self.explain_again(id);
             }
             Action::Enter | Action::Logs | Action::Events => {
                 let Some((evidence, recent, previous)) = e

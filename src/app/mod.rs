@@ -22,6 +22,7 @@ use crate::config::{Config, GuardAction, Settings, Skin};
 use crate::explain_gather::ExplainKinds;
 use crate::feed::{PodCounts, WatchHealth};
 use crate::model::age;
+use crate::model::argo;
 use crate::model::columns::{ColKind, ColumnSet};
 use crate::model::container_choice;
 use crate::model::drain::{DrainPlan, count};
@@ -34,7 +35,7 @@ use crate::model::ports::{ForwardInfo, ForwardState, ForwardTarget, default_loca
 use crate::model::registry::{Registry, ResourceKind};
 use crate::model::rollout::RollbackTarget;
 use crate::model::row::{Health, Row, RowRef};
-use crate::model::table::{SortKey, TableModel};
+use crate::model::table::{Sort, SortKey, TableModel};
 use crate::state::Remembered;
 use command::{Command, NsArg};
 use keymap::Action;
@@ -141,6 +142,15 @@ pub enum LogEvent {
         error: Option<String>,
         how: String,
     },
+}
+
+/// What a key on an app's managed resource does once the object is
+/// fetched: what it does in the object's own table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManagedAction {
+    Enter,
+    Logs,
+    PreviousLogs,
 }
 
 /// Everything the UI loop reacts to.
@@ -284,6 +294,19 @@ pub enum AppEvent {
         node: String,
         plan: Result<DrainPlan, String>,
     },
+    /// An Argo CD Application as it is now, fetched for `action`, or why
+    /// it couldn't be.
+    AppActionPlanned {
+        context: String,
+        target: ObjectRef,
+        action: argo::AppAction,
+        app: Result<Box<kube::core::DynamicObject>, String>,
+    },
+    /// Argo CD has done the refresh asked from the explain view `view` (or
+    /// stopped being waited for): it can look again.
+    AppRefreshed {
+        view: ViewId,
+    },
     /// Where a deployment could be rolled back to, or why it can't be.
     RollbackPlanned {
         context: String,
@@ -333,6 +356,14 @@ pub enum AppEvent {
         context: String,
         target: ObjectRef,
         choices: Result<Vec<ForwardChoice>, String>,
+    },
+    /// The answer to [`Effect::FetchManaged`]: the object as a row of its
+    /// own kind's table, or why not.
+    ManagedFetched {
+        view: ViewId,
+        target: Box<ObjectRef>,
+        then: ManagedAction,
+        row: Result<Box<Row>, String>,
     },
     /// The pod (and its port) a service's `port` reaches.
     ServiceResolved {
@@ -470,6 +501,23 @@ pub enum Effect {
         node: String,
         on: bool,
     },
+    /// Gets an Argo CD Application, to confirm `action` on it as it is
+    /// now; the answer is [`AppEvent::AppActionPlanned`].
+    PlanAppAction {
+        target: Box<ObjectRef>,
+        action: argo::AppAction,
+    },
+    /// Merge-patches an Argo CD Application with `patch`, which asks for
+    /// `action`. A sync or terminate is checked against the app as it is
+    /// right then, and pinned to the version checked. A refresh asked from
+    /// the explain view `explain` reports [`AppEvent::AppRefreshed`] once
+    /// Argo CD has it.
+    AppAction {
+        target: Box<ObjectRef>,
+        action: argo::AppAction,
+        patch: serde_json::Value,
+        explain: Option<ViewId>,
+    },
     /// Lists the pods on a node and plans their eviction; the answer is
     /// [`AppEvent::DrainPlanned`].
     PlanDrain {
@@ -515,6 +563,14 @@ pub enum Effect {
         kind: ForwardTarget,
     },
     StopForward(u64),
+    /// Gets a resource an app manages, from the app's resources table
+    /// `view`, and projects it as its own kind's table would, for `then`;
+    /// the answer is [`AppEvent::ManagedFetched`].
+    FetchManaged {
+        view: ViewId,
+        target: Box<ObjectRef>,
+        then: ManagedAction,
+    },
     /// Gets a pod or service and lists the ports it offers; the answer is
     /// [`AppEvent::ForwardPlanned`].
     PlanForward(Box<ObjectRef>),
@@ -945,6 +1001,7 @@ impl App {
                     TableMode::Containers { .. } => 1,
                     TableMode::Contexts => 2,
                     TableMode::Forwards => 3,
+                    TableMode::AppResources { .. } => 4,
                 };
                 let mut h = std::collections::hash_map::DefaultHasher::new();
                 t.kind.plural.hash(&mut h);
@@ -1135,11 +1192,22 @@ impl App {
             }
             AppEvent::Rows { view, rows, relist, at } => {
                 let mut first = false;
+                // Only an app's resources need the child apps' health.
+                let managed = self.views.iter().any(
+                    |v| matches!(v, View::Table(t) if t.id == view && matches!(t.mode, TableMode::AppResources { .. })),
+                );
+                let children = if managed { self.child_apps() } else { argo::ChildApps::new() };
+                let mut apps_changed = false;
                 if let Some(t) = self.table_by_id(view) {
                     first = !t.model.loaded();
-                    let rows = match &t.pod_counts {
-                        Some(counts) => with_pod_counts(&t.model, rows, counts),
-                        None => rows,
+                    apps_changed = t.mode == TableMode::Resource && t.kind.is("argoproj.io", "applications");
+                    let rows = match (&t.pod_counts, &t.mode) {
+                        (Some(counts), _) => with_pod_counts(&t.model, rows, counts),
+                        (None, TableMode::AppResources { .. }) => {
+                            t.managed = rows;
+                            argo::with_children(&t.managed, &children)
+                        }
+                        (None, _) => rows,
                     };
                     if relist {
                         t.model.set_rows(rows);
@@ -1151,6 +1219,9 @@ impl App {
                 }
                 if first {
                     self.poll_usage_loaded(view);
+                }
+                if apps_changed {
+                    self.overlay_child_apps();
                 }
             }
             AppEvent::Columns { view, columns } => {
@@ -1321,6 +1392,17 @@ impl App {
             }
             AppEvent::ConfigDiscarded(e) => self.flash_warn(format!("config edit discarded: {e}")),
             AppEvent::CopyFallback(_) | AppEvent::Connected(_) => {}
+            AppEvent::AppActionPlanned { context, target, action, app } => {
+                if context != self.info.context {
+                    return Vec::new();
+                }
+                match app {
+                    Ok(_) if self.busy() => self.flash_info(format!("{} fetched; press the key again", target.name)),
+                    Ok(app) => self.confirm_app_action(target, action, &app),
+                    Err(e) => self.flash_error(e),
+                }
+            }
+            AppEvent::AppRefreshed { view } => return self.explain_again(view),
             AppEvent::RollbackPlanned { context, target, plan } => {
                 if context != self.info.context {
                     return Vec::new();
@@ -1415,6 +1497,29 @@ impl App {
                     Err(e) => self.flash_error(e),
                 }
             }
+            AppEvent::ManagedFetched { view, target, then, row } => {
+                // Only while the app's resources it was asked from are on
+                // top, and nothing else is being asked.
+                if self.top().map(View::id) != Some(view) || self.busy() {
+                    return Vec::new();
+                }
+                match row {
+                    Ok(row) => {
+                        let row: RowRef = Arc::new(*row);
+                        return match then {
+                            // Nothing to drill into: the fetched object's YAML, as its
+                            // own table would (not the row under the cursor by now).
+                            ManagedAction::Enter if !drills_down(&target.kind, &row) => {
+                                self.push_text(*target, TextKind::Yaml { reveal: false })
+                            }
+                            ManagedAction::Enter => self.enter_on(target.kind, TableMode::Resource, row),
+                            ManagedAction::Logs => self.logs_on(&target.kind, TableMode::Resource, row, false),
+                            ManagedAction::PreviousLogs => self.logs_on(&target.kind, TableMode::Resource, row, true),
+                        };
+                    }
+                    Err(e) => self.flash_error(format!("{}/{}: {e}", target.kind.kind, target.name)),
+                }
+            }
             AppEvent::Progress { id, text } => self.start_action(id, text),
             AppEvent::Finished { id, context, result } => {
                 self.finish_action(id);
@@ -1424,6 +1529,11 @@ impl App {
                         true
                     }
                     Ok(_) => false,
+                    // A refusal, wherever it was found: as the row's.
+                    Err(e) if argo::is_refusal(&e) => {
+                        self.flash_warn(e);
+                        true
+                    }
                     Err(e) => {
                         self.flash_error(e);
                         true
@@ -1643,6 +1753,7 @@ impl App {
                 | Action::Edit
                 | Action::ShellOrScale
                 | Action::Restart
+                | Action::HardRefresh
                 | Action::Cordon
                 | Action::Trigger
                 | Action::Rollback
@@ -1758,11 +1869,14 @@ impl App {
             Action::Mark => model.into_iter().for_each(TableModel::toggle_mark),
             Action::MarkRange => model.into_iter().for_each(TableModel::mark_range),
             Action::ClearMarks => model.into_iter().for_each(TableModel::clear_marks),
+            // An Argo CD Application's alone.
+            Action::HardRefresh if !self.top_table().is_some_and(|t| t.kind.is("argoproj.io", "applications")) => {}
             Action::Delete
             | Action::Kill
             | Action::Edit
             | Action::ShellOrScale
             | Action::Restart
+            | Action::HardRefresh
             | Action::Cordon
             | Action::Trigger
             | Action::Rollback => {
@@ -1787,12 +1901,35 @@ impl App {
         let target = match &mode {
             TableMode::Resource => ObjectRef { kind: kind.clone(), namespace: ns.clone(), name: row.name.clone() },
             TableMode::Containers { pod } => ObjectRef { kind: kind.clone(), namespace: ns.clone(), name: pod.clone() },
+            TableMode::AppResources { .. } => {
+                self.flash_info("changes are made from the object's own table");
+                return Vec::new();
+            }
             TableMode::Contexts | TableMode::Forwards => return Vec::new(),
         };
         let workload = |k: &ResourceKind| {
             k.group == "apps" && ["deployments", "statefulsets", "replicasets"].contains(&k.plural.as_str())
         };
         match action {
+            // Promote, abort and retry are what a Rollout wants; what is
+            // built for Deployments mustn't be applied to one by mistake.
+            Action::ShellOrScale | Action::Restart | Action::Rollback if kind.is("argoproj.io", "rollouts") => {
+                self.flash_warn("Rollout actions come later");
+            }
+            Action::Restart | Action::HardRefresh | Action::ShellOrScale | Action::Trigger
+                if kind.is("argoproj.io", "applications") =>
+            {
+                let Some(action) = app_action(action) else { return Vec::new() };
+                // The watched row first: a sync under way needs no fetch to refuse one.
+                let last = t.model.column("LAST SYNC").and_then(|c| row.cells.get(c));
+                if action == argo::AppAction::Sync
+                    && last.is_some_and(|l| l.starts_with("Running") || l.starts_with("Terminating"))
+                {
+                    self.flash_warn(argo::already_running(&target.name));
+                    return Vec::new();
+                }
+                return self.plan_app_action(target, action);
+            }
             Action::Delete | Action::Kill => {
                 let force = action == Action::Kill;
                 let verb = if force { "Kill" } else { "Delete" };
@@ -1944,6 +2081,41 @@ impl App {
             _ => {}
         }
         Vec::new()
+    }
+
+    /// Fetches the Application to confirm `action` on it as it is now,
+    /// unless a guardrail denies it. Read-only is refused before this.
+    pub(super) fn plan_app_action(&mut self, target: ObjectRef, action: argo::AppAction) -> Vec<Effect> {
+        if self.guard_one(guard_action(action), &target).is_none() {
+            return Vec::new();
+        }
+        vec![Effect::PlanAppAction { target: Box::new(target), action }]
+    }
+
+    /// The fetched Application: refused if it can't be done as it is now
+    /// (a sync while one runs), else confirmed.
+    fn confirm_app_action(&mut self, target: ObjectRef, action: argo::AppAction, app: &kube::core::DynamicObject) {
+        if let Some(why) = argo::app_refusal(action, app) {
+            self.flash_warn(why);
+            return;
+        }
+        let Some(typed) = self.guard_one(guard_action(action), &target) else { return };
+        let (title, line) = match action {
+            argo::AppAction::Refresh => ("Refresh", None),
+            argo::AppAction::HardRefresh => ("Hard refresh", Some("The manifests are generated again, not cached.")),
+            argo::AppAction::Sync => ("Sync", None),
+            argo::AppAction::Terminate => ("Terminate", None),
+        };
+        let mut lines = vec![argo::app_confirmation(action, app)];
+        lines.extend(line.map(str::to_owned));
+        let patch = argo::app_patch(action, app);
+        // Asked from the app's explain, a refresh is looked at again there.
+        let refresh = matches!(action, argo::AppAction::Refresh | argo::AppAction::HardRefresh);
+        let explain = match self.views.last() {
+            Some(View::Explain(e)) if refresh && e.target == target => Some(e.id),
+            _ => None,
+        };
+        self.confirm(title, lines, title, typed, Pending::AppAction { target, action, patch, explain });
     }
 
     /// `typed`: what a guardrail wants typed before `yes` works.
@@ -2354,6 +2526,9 @@ impl App {
             Pending::Drain { node, pods_kind } => vec![Effect::Drain { node, pods_kind: Box::new(pods_kind) }],
             Pending::Scale(target, n) => vec![Effect::Scale(Box::new(target), n)],
             Pending::Restart(target) => vec![Effect::Restart(Box::new(target))],
+            Pending::AppAction { target, action, patch, explain } => {
+                vec![Effect::AppAction { target: Box::new(target), action, patch, explain }]
+            }
             Pending::Edit(target) => vec![Effect::Edit(Box::new(target))],
             Pending::Shell { namespace, pod, containers } => self.shell(namespace, pod, containers),
             Pending::Reveal { view } => {
@@ -2550,6 +2725,7 @@ impl App {
             opened: self.clock,
             col_offset: 0,
             hidden_cols: (false, false),
+            managed: Vec::new(),
         }));
         Vec::new()
     }
@@ -2975,6 +3151,7 @@ impl App {
             opened: self.clock,
             col_offset: 0,
             hidden_cols: (false, false),
+            managed: Vec::new(),
         }));
         effect
     }
@@ -3031,7 +3208,7 @@ impl App {
                 self.flash_info("select the pod to jump to its owner");
                 return Vec::new();
             }
-            TableMode::Contexts | TableMode::Forwards => return Vec::new(),
+            TableMode::Contexts | TableMode::Forwards | TableMode::AppResources { .. } => return Vec::new(),
         }
         let Some(owner) = &row.owner else {
             self.flash_info("no owner");
@@ -3054,9 +3231,21 @@ impl App {
     fn enter(&mut self) -> Vec<Effect> {
         let Some((t, row)) = self.selected() else { return Vec::new() };
         let (kind, mode) = (t.kind.clone(), t.mode.clone());
+        if let TableMode::AppResources { .. } = mode {
+            return self.managed(ManagedAction::Enter);
+        }
+        self.enter_on(kind, mode, row)
+    }
+
+    /// `enter` on `row`, a row of a `kind` table in `mode`.
+    fn enter_on(&mut self, kind: ResourceKind, mode: TableMode, row: RowRef) -> Vec<Effect> {
         match mode {
             TableMode::Contexts => self.switch_context(&row.name),
-            TableMode::Forwards => Vec::new(),
+            TableMode::Forwards | TableMode::AppResources { .. } => Vec::new(),
+            TableMode::Resource if kind.is("argoproj.io", "applications") => {
+                let ns = (!row.namespace.is_empty()).then(|| row.namespace.clone());
+                self.open_app_resources(ObjectRef { kind, namespace: ns, name: row.name.clone() })
+            }
             TableMode::Containers { pod } => self.open_logs(
                 LogTarget { namespace: row.namespace.clone(), pod, container: Some(row.name.clone()) },
                 false,
@@ -3102,6 +3291,94 @@ impl App {
         }
     }
 
+    /// What the applications tables on the stack say of each app, for the
+    /// child apps among an app's resources (the nearest table wins).
+    fn child_apps(&self) -> argo::ChildApps {
+        let mut children = argo::ChildApps::new();
+        for v in &self.views {
+            let View::Table(t) = v else { continue };
+            if t.mode != TableMode::Resource || !t.kind.is("argoproj.io", "applications") {
+                continue;
+            }
+            let (Some(h), Some(m)) = (t.model.column("HEALTH"), t.model.column("MESSAGE")) else { continue };
+            for r in t.model.rows() {
+                let cell = |i: usize| r.cells.get(i).cloned().unwrap_or_default();
+                children.insert((r.namespace.clone(), r.name.clone()), (cell(h), r.health, cell(m)));
+            }
+        }
+        children
+    }
+
+    /// Lays the applications tables' news over every app's resources open.
+    fn overlay_child_apps(&mut self) {
+        if !self.views.iter().any(|v| matches!(v, View::Table(t) if matches!(t.mode, TableMode::AppResources { .. }))) {
+            return;
+        }
+        let children = self.child_apps();
+        for v in &mut self.views {
+            if let View::Table(t) = v
+                && let TableMode::AppResources { .. } = t.mode
+                && t.model.loaded()
+            {
+                t.model.set_rows(argo::with_children(&t.managed, &children));
+            }
+        }
+    }
+
+    /// The resources `app` manages, from its watched status.
+    fn open_app_resources(&mut self, app: ObjectRef) -> Vec<Effect> {
+        let params = WatchParams {
+            namespace: app.namespace.clone(),
+            label_selector: None,
+            field_selector: Some(format!("metadata.name={}", app.name)),
+        };
+        let columns = Arc::new(ColumnSet::app_resources(Arc::new(self.registry.clone())));
+        let kind = app.kind.clone();
+        let effect = self.push_watched(kind, TableMode::AppResources { app }, params, columns, None, None);
+        if let Some(t) = self.top_table() {
+            t.model.set_sort(Sort { key: SortKey::Given, desc: false });
+        }
+        vec![effect]
+    }
+
+    /// The selected resource of an app's resources, with the kind the
+    /// cluster serves it as; says why not, if it's in another cluster, isn't
+    /// there or isn't known.
+    pub(super) fn managed_target(&mut self) -> Option<(ObjectRef, RowRef)> {
+        let (_, row) = self.selected()?;
+        let kind_name = row.cells.first().cloned().unwrap_or_default();
+        if let Some(cluster) = &row.cluster {
+            self.flash_warn(format!("{kind_name}/{} is in cluster {cluster}, not this one", row.name));
+            return None;
+        }
+        if argo::is_missing(&row) {
+            self.flash_warn(format!("{kind_name}/{} doesn't exist yet", row.name));
+            return None;
+        }
+        let Some(kind) = row.kind.as_deref().cloned() else {
+            self.flash_warn(format!("unknown kind {kind_name}"));
+            return None;
+        };
+        let namespace = (!row.namespace.is_empty()).then(|| row.namespace.clone());
+        Some((ObjectRef { kind, namespace, name: row.name.clone() }, row))
+    }
+
+    /// `enter` or `l`/`p` on an app's resource: what they do in the
+    /// object's own table. A child app opens its resources at once; anything
+    /// else is fetched first, for what its own row knows (a selector, the
+    /// containers).
+    fn managed(&mut self, then: ManagedAction) -> Vec<Effect> {
+        let Some((target, row)) = self.managed_target() else { return Vec::new() };
+        let view = self.top().map_or(0, View::id);
+        match then {
+            ManagedAction::Enter if target.kind.is("argoproj.io", "applications") => self.open_app_resources(target),
+            ManagedAction::Enter => vec![Effect::FetchManaged { view, target: Box::new(target), then }],
+            // Only a pod's logs need its row; anything else says so at once.
+            _ if target.kind.is("", "pods") => vec![Effect::FetchManaged { view, target: Box::new(target), then }],
+            _ => self.logs_on(&target.kind, TableMode::Resource, row, then == ManagedAction::PreviousLogs),
+        }
+    }
+
     fn open_containers(&mut self, pod: &Row) -> Vec<Effect> {
         self.open_containers_of(&pod.namespace, &pod.name)
     }
@@ -3130,6 +3407,10 @@ impl App {
             TableMode::Containers { pod } => {
                 ObjectRef { kind: t.kind.clone(), namespace: Some(row.namespace.clone()), name: pod.clone() }
             }
+            TableMode::AppResources { .. } => match self.managed_target() {
+                Some((target, _)) => target,
+                None => return Vec::new(),
+            },
             TableMode::Contexts | TableMode::Forwards => return Vec::new(),
         };
         self.push_text(target, what)
@@ -3162,7 +3443,16 @@ impl App {
 
     fn logs_for_selection(&mut self, previous: bool) -> Vec<Effect> {
         let Some((t, row)) = self.selected() else { return Vec::new() };
-        match t.mode.clone() {
+        let (kind, mode) = (t.kind.clone(), t.mode.clone());
+        if let TableMode::AppResources { .. } = mode {
+            return self.managed(if previous { ManagedAction::PreviousLogs } else { ManagedAction::Logs });
+        }
+        self.logs_on(&kind, mode, row, previous)
+    }
+
+    /// `l` (`p`: `previous`) on `row`, a row of a `kind` table in `mode`.
+    fn logs_on(&mut self, kind: &ResourceKind, mode: TableMode, row: RowRef, previous: bool) -> Vec<Effect> {
+        match mode {
             TableMode::Containers { pod } => {
                 if previous && row.container_info.first().is_some_and(|c| c.restarts == 0) {
                     self.flash_warn(format!("container {} in {pod} has not restarted — nothing to show", row.name));
@@ -3173,7 +3463,7 @@ impl App {
                     previous,
                 )
             }
-            TableMode::Resource if t.kind.is("", "pods") => {
+            TableMode::Resource if kind.is("", "pods") => {
                 let row = Row::clone(&row);
                 if row.container_info.is_empty() {
                     // Nothing known of the containers but their names.
@@ -3334,6 +3624,7 @@ impl App {
             opened: self.clock,
             col_offset: 0,
             hidden_cols: (false, false),
+            managed: Vec::new(),
         }));
         Vec::new()
     }
@@ -3429,6 +3720,17 @@ impl App {
     }
 }
 
+/// Whether `enter` on `row` of a `kind` table goes one level down, rather
+/// than to its YAML.
+fn drills_down(kind: &ResourceKind, row: &Row) -> bool {
+    kind.is("", "pods")
+        || kind.is("", "nodes")
+        || kind.is("", "namespaces")
+        || kind.is("apiextensions.k8s.io", "customresourcedefinitions")
+        || kind.is("argoproj.io", "applications")
+        || row.selector.is_some()
+}
+
 /// `rows` with their PODS cell showing `counts`: `…` while they load, `?`
 /// when the pods can't be listed.
 fn with_pod_counts(model: &TableModel, rows: Vec<RowRef>, counts: &PodCounts) -> Vec<RowRef> {
@@ -3448,6 +3750,26 @@ fn with_pod_counts(model: &TableModel, rows: Vec<RowRef>, counts: &PodCounts) ->
             Arc::new(row)
         })
         .collect()
+}
+
+/// What a key asks of an Argo CD Application: `r`, `R`, `s` and `t`.
+fn app_action(action: Action) -> Option<argo::AppAction> {
+    Some(match action {
+        Action::Restart | Action::Refresh => argo::AppAction::Refresh,
+        Action::HardRefresh => argo::AppAction::HardRefresh,
+        Action::ShellOrScale => argo::AppAction::Sync,
+        Action::Trigger => argo::AppAction::Terminate,
+        _ => return None,
+    })
+}
+
+/// The guardrail action an Application's action is matched as.
+fn guard_action(action: argo::AppAction) -> GuardAction {
+    match action {
+        argo::AppAction::Refresh | argo::AppAction::HardRefresh => GuardAction::Refresh,
+        argo::AppAction::Sync => GuardAction::Sync,
+        argo::AppAction::Terminate => GuardAction::Terminate,
+    }
 }
 
 /// The namespace a guardrail sees `target` in: a Namespace is in itself, so

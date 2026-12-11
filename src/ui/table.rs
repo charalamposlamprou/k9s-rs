@@ -15,7 +15,7 @@ use super::theme;
 use crate::app::{TableMode, TableView};
 use crate::feed::WatchHealth;
 use crate::model::age::{self, AgeBuf};
-use crate::model::columns::ColKind;
+use crate::model::columns::{self, ColKind};
 use crate::model::ports::{ForwardInfo, ForwardState};
 use crate::model::quantity;
 use crate::model::row::{Health, Row};
@@ -80,7 +80,6 @@ pub fn draw(
     let body = Rect { x: inner.x + gutter + lead, width: inner.width.saturating_sub(gutter + lead), ..inner };
 
     let show_ns = view.shows_namespace();
-    let name_col = usize::from(show_ns);
     let sort = model.sort();
     let forward_mark = forward_marks(view, forwards);
     // NAME is as wide as a marked name with its mark, so the mark never
@@ -98,10 +97,13 @@ pub fn draw(
     };
     view.col_offset = col_offset;
     view.hidden_cols = hidden;
+    // NAME's place: after NAMESPACE, and after an app's resources' KIND.
+    let name_col = layout.iter().position(|c| c.3 == SortKey::Name).unwrap_or(0);
 
     let mut age_buf = AgeBuf::default();
     let mut restart_buf = String::new();
     let mut metric_buf = String::new();
+    let mut op_buf = String::new();
     // The cell that flashes for a changed row: NAME, or with NAME hidden
     // (events) the first column in sight.
     let flash_col = if layout.get(name_col).is_some_and(|c| c.1 == 0) {
@@ -256,7 +258,7 @@ pub fn draw(
         let name_style =
             if clock.is_some_and(|c| model.recent(&row.key, c)) { style.patch(theme::changed()) } else { style };
         let mut x = body.x;
-        for (i, (name, w, kind, _, cell, _)) in layout.iter().enumerate() {
+        for (i, (name, w, kind, key, cell, _)) in layout.iter().enumerate() {
             if *w == 0 {
                 continue;
             }
@@ -265,12 +267,24 @@ pub fn draw(
                 break;
             }
             let text: &str = match cell {
-                None if show_ns && i == 0 => &row.namespace,
+                None if *key == SortKey::Namespace => &row.namespace,
                 None => &row.name,
                 Some(c) if *kind == ColKind::Age => {
                     let creation = model.columns.columns[*c].is_creation();
                     row.time(*c, creation)
                         .map_or(if creation { "" } else { "<none>" }, |t| age::format(t, now, &mut age_buf))
+                }
+                Some(c) if *kind == ColKind::Op => {
+                    match columns::split_op(row.cells.get(*c).map_or("", String::as_str)) {
+                        Some((phase, t)) => {
+                            op_buf.clear();
+                            op_buf.push_str(phase);
+                            op_buf.push(' ');
+                            op_buf.push_str(age::format(t, now, &mut age_buf));
+                            &op_buf
+                        }
+                        None => "-",
+                    }
                 }
                 Some(_) if kind.is_metric() => {
                     metric_buf.clear();
@@ -365,6 +379,12 @@ fn fit_columns<'a>(
     let cols = &model.columns.columns;
     let widths = model.widths();
     let mut layout: Vec<Col> = Vec::with_capacity(cols.len() + 2);
+    let col = |i: usize, c: &'a columns::Column| {
+        (c.name.as_str(), widths[i + 2] as u16, c.kind, SortKey::Column(i), Some(i), c.optional)
+    };
+    // An app's resources are of any kind: KIND leads, pinned with NAME.
+    let lead = usize::from(matches!(mode, TableMode::AppResources { .. }) && !cols.is_empty());
+    layout.extend(cols[..lead].iter().enumerate().map(|(i, c)| col(i, c)));
     if show_ns {
         layout.push(("NAMESPACE", widths[0] as u16, ColKind::Text, SortKey::Namespace, None, false));
     }
@@ -373,16 +393,14 @@ fn fit_columns<'a>(
     // +2: room for the sort arrow; an empty table measures no wider than NAME.
     let name_w = if hide_name { 0 } else { widths[1].max(marked_name).max(name.len() + 2) };
     layout.push((name, name_w as u16, ColKind::Text, SortKey::Name, None, false));
-    for (i, c) in cols.iter().enumerate() {
-        layout.push((c.name.as_str(), widths[i + 2] as u16, c.kind, SortKey::Column(i), Some(i), c.optional));
-    }
+    layout.extend(cols.iter().enumerate().skip(lead).map(|(i, c)| col(i, c)));
     // Too wide? Shrink the widest of NAME (not below NAME_FLOOR) and the
     // text columns (not below their header). If that is not enough, hide
     // optional columns from the right first: they count as hidden on the
     // right, and `→` (an offset past 0) reaches them by scrolling. If even
     // that is not enough, NAME (and NAMESPACE) stay while every other
     // column, at its full width, scrolls sideways from `col_offset`.
-    let name_col = usize::from(show_ns);
+    let name_col = lead + usize::from(show_ns);
     let squeeze = |layout: &mut Vec<Col>, fit: bool| -> u16 {
         let mut overflow =
             layout.iter().filter(|c| c.1 > 0).map(|c| c.1 + GAP).sum::<u16>().saturating_sub(width + GAP);
@@ -576,6 +594,7 @@ fn forward_marks<'f>(
 fn plural(view: &TableView) -> &str {
     match view.mode {
         TableMode::Containers { .. } => "containers",
+        TableMode::AppResources { .. } => "resources",
         TableMode::Contexts => "contexts",
         TableMode::Forwards | TableMode::Resource => &view.kind.plural,
     }

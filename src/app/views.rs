@@ -10,6 +10,7 @@ use crate::feed::{PodCounts, WatchHealth};
 use crate::model::explain::Finding;
 use crate::model::filter::Filter;
 use crate::model::pod_status::LastTermination;
+pub use crate::model::registry::ObjectRef;
 use crate::model::registry::ResourceKind;
 use crate::model::table::TableModel;
 
@@ -32,6 +33,9 @@ pub enum TableMode {
     Contexts,
     /// The running port-forwards (`:pf`).
     Forwards,
+    /// The resources an Argo CD Application manages, from its watched
+    /// `status.resources`; each row acts on its own object.
+    AppResources { app: ObjectRef },
 }
 
 pub struct TableView {
@@ -62,6 +66,9 @@ pub struct TableView {
     pub col_offset: usize,
     /// Columns scrolled out of sight on the (left, right), as last drawn.
     pub hidden_cols: (bool, bool),
+    /// An app's resources as its watch gave them, before the child apps'
+    /// health is laid over them; empty on any other table.
+    pub managed: Vec<crate::model::row::RowRef>,
 }
 
 impl TableView {
@@ -73,10 +80,12 @@ impl TableView {
         }
     }
 
-    /// "pods(shop)", "pods(all)", "nodes", "containers(shop/web-1)".
+    /// "pods(shop)", "pods(all)", "nodes", "containers(shop/web-1)", and
+    /// an app's resources by the app's name, after `applications(argocd)`.
     pub fn base_title(&self) -> String {
         match (&self.mode, &self.namespace, self.kind.namespaced) {
             (TableMode::Contexts, ..) => "contexts".to_owned(),
+            (TableMode::AppResources { app }, ..) => app.name.clone(),
             (TableMode::Forwards, ..) => "portforwards".to_owned(),
             (TableMode::Containers { pod }, ns, _) => format!("containers({}/{pod})", ns.as_deref().unwrap_or("")),
             (_, _, false) => self.kind.plural.clone(),
@@ -85,25 +94,11 @@ impl TableView {
         }
     }
 
+    /// An app's resources may be in any namespace, or none.
     pub fn shows_namespace(&self) -> bool {
-        self.mode == TableMode::Resource && self.kind.namespaced && self.namespace.is_none()
-    }
-}
-
-/// An object, as YAML and describe need it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ObjectRef {
-    pub kind: ResourceKind,
-    pub namespace: Option<String>,
-    pub name: String,
-}
-
-impl ObjectRef {
-    /// "secret shop/db", "node kind-control-plane".
-    pub fn label(&self) -> String {
-        match &self.namespace {
-            Some(ns) => format!("{} {ns}/{}", self.kind.singular, self.name),
-            None => format!("{} {}", self.kind.singular, self.name),
+        match self.mode {
+            TableMode::AppResources { .. } => true,
+            _ => self.mode == TableMode::Resource && self.kind.namespaced && self.namespace.is_none(),
         }
     }
 }

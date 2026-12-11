@@ -1,0 +1,12 @@
+---
+source: src/ui/tests.rs
+expression: "render_at(&mut ro, 160, 8)"
+---
+" dev   all                                                                                                                                      ● live  READONLY"
+"╭ applications(all)[1] ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮"
+"│NAME↑          SYNC         HEALTH     REVISION    AUTO-SYNC    LAST SYNC    MESSAGE                                                                          │"
+"▌out-of-sync    OutOfSync    Healthy    8088f4c     on+prune     -                                                                                             │"
+"╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯"
+" applications(all)                                                                                               <0> all  <1> all  <2> default  <3> kube-system "
+" <enter> open  </> filter   <J> owner    │ <E> events   <y> yaml  <c> copy │ read-only                               │ <?> all keys                             "
+" <:> command   <^z> faults  <space> mark │ <X> explain  <d> desc           │                                         │ <q> quit                        v10.10.10"

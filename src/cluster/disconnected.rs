@@ -110,6 +110,16 @@ impl Cluster for Disconnected {
         none()
     }
 
+    async fn patch_merge(
+        &self,
+        _: &ResourceKind,
+        _: Option<&str>,
+        _: &str,
+        _: serde_json::Value,
+    ) -> Result<(), ClusterError> {
+        none()
+    }
+
     async fn cordon(&self, _: &str, _: bool) -> Result<(), ClusterError> {
         none()
     }

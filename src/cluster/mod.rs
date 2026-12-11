@@ -36,6 +36,9 @@ pub enum ClusterError {
     /// An eviction a disruption budget refuses for now (HTTP 429).
     #[error("{0}")]
     Blocked(String),
+    /// The object changed under a write (HTTP 409).
+    #[error("{0}")]
+    Conflict(String),
     /// What was asked for isn't there (HTTP 404).
     #[error("{0}")]
     NotFound(String),
@@ -234,6 +237,17 @@ pub trait Cluster: Send + Sync + 'static {
         &self,
         kind: &ResourceKind,
         namespace: &str,
+        name: &str,
+        patch: serde_json::Value,
+    ) -> Result<(), ClusterError>;
+
+    /// Applies a JSON merge patch (RFC 7386) to an object. `namespace` is
+    /// `None` for a cluster-scoped kind. An HTTP 409 is
+    /// [`ClusterError::Conflict`].
+    async fn patch_merge(
+        &self,
+        kind: &ResourceKind,
+        namespace: Option<&str>,
         name: &str,
         patch: serde_json::Value,
     ) -> Result<(), ClusterError>;

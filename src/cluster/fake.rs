@@ -20,6 +20,9 @@ use k8s_openapi::api::core::v1::Event;
 /// What one `logs()` call yields.
 pub type LogSession = Vec<Result<String, String>>;
 
+/// A merge patch as `patches_merge` reports it: kind plural, namespace, name, patch.
+pub type MergePatch = (String, Option<String>, String, serde_json::Value);
+
 pub struct FakeCluster {
     pub info: ClusterInfo,
     pub version: Result<String, String>,
@@ -92,6 +95,13 @@ pub struct FakeCluster {
     pub port_forward_silent: bool,
     /// Every JSON Patch sent, in order.
     pub patches: Mutex<Vec<serde_json::Value>>,
+    /// Every JSON merge patch sent, in order.
+    patches_merge: Mutex<Vec<MergePatch>>,
+    /// Every merge patch is refused as a conflict (HTTP 409) with this.
+    pub merge_conflict: Option<String>,
+    /// The next merge patches refused as conflicts, in order; each may
+    /// replace the object first, as the write that caused it would.
+    conflicts: Mutex<std::collections::VecDeque<Option<DynamicObject>>>,
     /// Every object created, in order.
     pub created: Mutex<Vec<DynamicObject>>,
     /// Every `set_readonly` call, in order.
@@ -145,6 +155,9 @@ impl FakeCluster {
             delete_hanging: Vec::new(),
             delete_not_found: Vec::new(),
             patches: Mutex::default(),
+            patches_merge: Mutex::default(),
+            merge_conflict: None,
+            conflicts: Mutex::default(),
             created: Mutex::default(),
             readonly_set: Mutex::default(),
             readonly: Mutex::default(),
@@ -162,6 +175,18 @@ impl FakeCluster {
             namespace: "default".into(),
             server: "https://127.0.0.1:6443/".into(),
         }
+    }
+
+    /// Refuses the next merge patch not yet refused as a conflict, after
+    /// putting `then` in the object's place, if given.
+    pub fn conflict_next(&self, then: Option<DynamicObject>) {
+        self.conflicts.lock().unwrap().push_back(then);
+    }
+
+    /// Every JSON merge patch sent, in order: kind plural, namespace, name
+    /// and the patch.
+    pub fn patches_merge(&self) -> Vec<MergePatch> {
+        self.patches_merge.lock().unwrap().clone()
     }
 
     fn remove_pod(&self, key: &str) {
@@ -429,6 +454,55 @@ impl Cluster for FakeCluster {
         Ok(())
     }
 
+    async fn patch_merge(
+        &self,
+        kind: &ResourceKind,
+        namespace: Option<&str>,
+        name: &str,
+        patch: serde_json::Value,
+    ) -> Result<(), ClusterError> {
+        self.writable()?;
+        if let Some(m) = &self.merge_conflict {
+            return Err(ClusterError::Conflict(m.clone()));
+        }
+        {
+            let next = self.conflicts.lock().unwrap().pop_front();
+            let mut objects = self.objects.lock().unwrap();
+            let found = objects
+                .get_mut(&kind.plural)
+                .into_iter()
+                .flatten()
+                .find(|o| o.metadata.name.as_deref() == Some(name) && o.metadata.namespace.as_deref() == namespace);
+            let modified = || ClusterError::Conflict("the object has been modified".into());
+            if let Some(then) = next {
+                if let (Some(obj), Some(then)) = (found, then) {
+                    *obj = then;
+                }
+                return Err(modified());
+            }
+            // A resourceVersion in the patch must be the object's, as on a server.
+            let wanted = patch.pointer("/metadata/resourceVersion").and_then(serde_json::Value::as_str);
+            if let (Some(obj), Some(rv)) = (found.as_ref(), wanted)
+                && obj.metadata.resource_version.as_deref() != Some(rv)
+            {
+                return Err(modified());
+            }
+            if let Some(obj) = found {
+                let mut doc = serde_json::to_value(&*obj).expect("an object is JSON");
+                json_patch::merge(&mut doc, &patch);
+                *obj = serde_json::from_value(doc).expect("a merged object is still an object");
+            }
+        }
+        self.patches_merge.lock().unwrap().push((
+            kind.plural.clone(),
+            namespace.map(str::to_owned),
+            name.to_owned(),
+            patch,
+        ));
+        self.change(format!("patch {} {}/{name}", kind.plural, namespace.unwrap_or("")));
+        Ok(())
+    }
+
     async fn cordon(&self, node: &str, on: bool) -> Result<(), ClusterError> {
         self.writable()?;
         if self.cordon_hanging {
@@ -620,6 +694,35 @@ mod tests {
         assert!(matches!(fake.usage(UsageKind::Nodes, None, None).await, Err(ClusterError::MetricsNotServed)));
         *fake.node_usage.lock().unwrap() = Some(vec![usage("", "n1", 100)]);
         assert_eq!(fake.usage(UsageKind::Nodes, Some("ignored"), None).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_merge_patch_is_recorded_and_merged_into_the_stored_object() {
+        let fake = FakeCluster::new();
+        let cm = Registry::builtin().lookup("cm").unwrap().clone();
+        let mut obj = DynamicObject::new("x", &cm.api_resource());
+        obj.metadata.namespace = Some("shop".into());
+        obj.data = serde_json::json!({ "data": { "a": "1" } });
+        fake.insert("configmaps", obj);
+        let patch = serde_json::json!({ "metadata": { "annotations": { "k": "v" } }, "data": { "b": "2" } });
+        fake.patch_merge(&cm, Some("shop"), "x", patch.clone()).await.unwrap();
+        assert_eq!(
+            fake.patches_merge(),
+            [("configmaps".to_string(), Some("shop".to_string()), "x".to_string(), patch)]
+        );
+        let got = fake.get(&cm, Some("shop"), "x").await.unwrap();
+        assert_eq!(got.metadata.annotations.unwrap()["k"], "v");
+        assert_eq!(got.data["data"], serde_json::json!({ "a": "1", "b": "2" }));
+    }
+
+    #[tokio::test]
+    async fn read_only_refuses_a_merge_patch() {
+        let fake = FakeCluster::new();
+        let cm = Registry::builtin().lookup("cm").unwrap().clone();
+        fake.set_readonly(true);
+        let r = fake.patch_merge(&cm, Some("shop"), "x", serde_json::json!({})).await;
+        assert!(matches!(r, Err(ClusterError::ReadOnly)));
+        assert!(fake.patches_merge().is_empty());
     }
 
     #[tokio::test]

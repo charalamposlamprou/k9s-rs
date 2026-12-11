@@ -777,6 +777,10 @@ fn change_cols(kk: help::KindKeys) -> Vec<Col> {
     if kk.trigger {
         extras.push(vec![write("t", "trigger", MEDIUM)]);
     }
+    if kk.argo_app {
+        extras.push(vec![write("s", "sync", MEDIUM), write("r", "refresh", MEDIUM)]);
+        extras.push(vec![write("t", "terminate", MEDIUM)]);
+    }
     let mut workload = Vec::new();
     if kk.rollback {
         workload.push(write("^l", "rollback", MEDIUM));
@@ -851,6 +855,7 @@ fn key_grid(app: &App) -> KeyGrid {
                 TableMode::Contexts => Some("switch"),
                 TableMode::Forwards => None,
                 TableMode::Containers { .. } => Some("logs"),
+                TableMode::AppResources { .. } => Some("open"),
                 TableMode::Resource => Some(if t.kind.is("", "nodes") { "pods" } else { "open" }),
             };
             // `esc` beside `/`: with `^z`, they outrank the version.
@@ -887,6 +892,13 @@ fn key_grid(app: &App) -> KeyGrid {
                 TableMode::Contexts => {}
                 // Nothing in the cluster changes: read-only keeps it.
                 TableMode::Forwards => change.push(col(ALWAYS, [h("^d", "stop")])),
+                // Each row is its own object, of any kind: the keys that
+                // look at it. Changes are made from its own table.
+                TableMode::AppResources { .. } => look.extend([
+                    col(ALWAYS, [h("X", "explain"), h("l", "logs")]),
+                    col(HIGH, [hint("y", "yaml", HIGH), hint("d", "desc", HIGH)]),
+                    col(LOW, [hint("c", "copy", LOW)]),
+                ]),
                 TableMode::Containers { .. } => {
                     let (slot, width) = look_slot(true, restarted, true).expect("explain is on");
                     g.slot = width;
@@ -968,11 +980,24 @@ fn key_grid(app: &App) -> KeyGrid {
                 },
             );
             mv.extend([col(ALWAYS, [enter, command]), col(ALWAYS, [hint("esc", "back", ALWAYS)])]);
+            // An Application's `r` refreshes the app, as in its table
+            // (read-only, it is the report's).
+            let argo_app = e.target.kind.is("argoproj.io", "applications") && !app.readonly;
+            let mut wrap = vec![h("w", if e.wrap { "clip" } else { "wrap" })];
+            if !argo_app {
+                wrap.push(hint("r", "refresh", LOW));
+            }
             look.extend([
                 col(ALWAYS, [h("l", "logs"), hint("E", "events", LOW)]),
-                col(HIGH, [h("w", if e.wrap { "clip" } else { "wrap" }), hint("r", "refresh", LOW)]),
+                col(HIGH, wrap),
                 col(LOWEST, [hint("F", "fullscreen", LOWEST)]),
             ]);
+            if argo_app {
+                change.extend([
+                    col(ALWAYS, [write("s", "sync", MEDIUM), write("r", "refresh", MEDIUM)]),
+                    col(MEDIUM, [write("t", "terminate", MEDIUM)]),
+                ]);
+            }
         }
         None => mv.push(col(ALWAYS, [command])),
     }

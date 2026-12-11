@@ -4707,3 +4707,190 @@ fn an_expired_login_is_marked_in_the_header_until_it_clears() {
     a.flash = None;
     assert!(!render(&mut a).lines().next().unwrap().contains("login"));
 }
+
+/// An app on the `argo` kinds, showing `:<name>` with `objects` projected by
+/// the kind's own columns.
+fn argo_table(name: &str, objects: &[serde_json::Value]) -> App {
+    let kind = |k: &str, plural: &str| crate::model::registry::ResourceKind {
+        group: "argoproj.io".into(),
+        version: "v1alpha1".into(),
+        kind: k.into(),
+        plural: plural.into(),
+        singular: k.to_lowercase(),
+        short_names: Vec::new(),
+        namespaced: true,
+        verbs: vec!["list".into(), "watch".into(), "get".into()],
+    };
+    let mut kinds = crate::model::registry::Registry::builtin().kinds().to_vec();
+    kinds.push(kind("Application", "applications"));
+    kinds.push(kind("Rollout", "rollouts"));
+    let mut app = app("all", false);
+    app.update(AppEvent::Discovered { kinds, fresh: true });
+    keys(&mut app, &format!(":{name}\n"));
+    let (id, cols) = match app.top() {
+        Some(View::Table(t)) => (t.id, t.model.columns.clone()),
+        _ => panic!(),
+    };
+    let rows = objects.iter().map(|o| Arc::new(cols.project(&serde_json::from_value(o.clone()).unwrap()))).collect();
+    app.update(AppEvent::Rows { view: id, rows, relist: true, at: std::time::Instant::now() });
+    app
+}
+
+fn argo_app(name: &str, sync: &str, health: &str, op: Option<(&str, &str)>, msg: Option<&str>) -> serde_json::Value {
+    let mut status = serde_json::json!({
+        "health": {"status": health},
+        "sync": {"status": sync, "revision": "8088f4c0d970abb09e250248cc97e35623447cb5"}
+    });
+    if let Some((phase, at)) = op {
+        status["operationState"] = serde_json::json!({"phase": phase, "finishedAt": at, "message": msg.unwrap_or("")});
+    }
+    serde_json::json!({
+        "apiVersion": "argoproj.io/v1alpha1", "kind": "Application",
+        "metadata": {"name": name, "namespace": "argocd", "uid": name},
+        "spec": {"syncPolicy": {"automated": {"prune": true}}},
+        "status": status
+    })
+}
+
+#[test]
+fn applications_table() {
+    let mut apps = vec![
+        argo_app("ok-guestbook", "Synced", "Healthy", Some(("Succeeded", "2025-12-31T23:30:00Z")), None),
+        argo_app("degraded", "Synced", "Degraded", Some(("Succeeded", "2025-12-31T00:00:00Z")), None),
+        argo_app("out-of-sync", "OutOfSync", "Healthy", None, None),
+        argo_app(
+            "sync-failed",
+            "OutOfSync",
+            "Missing",
+            Some(("Failed", "2025-12-31T23:59:00Z")),
+            Some("one or more objects failed to apply"),
+        ),
+    ];
+    // Synced and Healthy, but the latest operation failed.
+    apps.push(argo_app(
+        "retry-failed",
+        "Synced",
+        "Healthy",
+        Some(("Failed", "2025-12-31T22:00:00Z")),
+        Some("hook failed"),
+    ));
+    let mut app = argo_table("applications", &apps);
+    insta::assert_snapshot!(render_at(&mut app, 160, 20));
+}
+
+#[test]
+fn rollouts_table() {
+    let rollout = |name: &str, spec: serde_json::Value, status: serde_json::Value| {
+        serde_json::json!({"apiVersion": "argoproj.io/v1alpha1", "kind": "Rollout",
+            "metadata": {"name": name, "namespace": "rollouts", "uid": name}, "spec": spec, "status": status})
+    };
+    let steps = serde_json::json!({"replicas": 2, "strategy": {"canary": {"steps": [
+        {"setWeight": 50}, {"pause": {}}, {"setWeight": 100}]}}});
+    let mut app = argo_table(
+        "rollouts",
+        &[
+            rollout(
+                "canary-paused",
+                steps.clone(),
+                serde_json::json!({"availableReplicas": 2, "currentStepIndex": 1, "message": "CanaryPauseStep",
+                    "phase": "Paused", "replicas": 2, "updatedReplicas": 1}),
+            ),
+            rollout(
+                "canary-aborted",
+                steps,
+                serde_json::json!({"abort": true, "availableReplicas": 2, "currentStepIndex": 0, "phase": "Degraded",
+                    "replicas": 2, "message": "RolloutAborted: Metric \"always-fail\" assessed Failed"}),
+            ),
+            rollout(
+                "blue-green",
+                serde_json::json!({"replicas": 3, "strategy": {"blueGreen": {}}}),
+                serde_json::json!({"availableReplicas": 3, "phase": "Healthy", "replicas": 3, "updatedReplicas": 3}),
+            ),
+        ],
+    );
+    insta::assert_snapshot!(render_at(&mut app, 160, 20));
+}
+
+#[test]
+fn an_applications_resources() {
+    // The dev cluster's `degraded`, `sync-failed` and `out-of-sync` resources, in one app.
+    let resources = serde_json::json!([
+        {"health":{"status":"Healthy"},"kind":"Service","name":"sync-failed-helm-guestbook","namespace":"sync-failed","status":"Synced","version":"v1"},
+        {"group":"apps","health":{"status":"Missing"},"kind":"Deployment","name":"sync-failed-helm-guestbook","namespace":"sync-failed","status":"OutOfSync","version":"v1"},
+        {"health":{"status":"Healthy"},"kind":"Service","name":"kustomize-guestbook-ui","namespace":"degraded","status":"Synced","version":"v1"},
+        {"group":"apps","health":{"message":"Deployment \"kustomize-guestbook-ui\" exceeded its progress deadline","status":"Degraded"},"kind":"Deployment","name":"kustomize-guestbook-ui","namespace":"degraded","status":"Synced","version":"v1"},
+        {"group":"apps","health":{"status":"Healthy"},"kind":"Deployment","name":"guestbook-ui","namespace":"out-of-sync","status":"OutOfSync","version":"v1"},
+        {"group":"argoproj.io","kind":"Application","name":"example.guestbook","namespace":"argocd","status":"Synced","version":"v1alpha1"},
+        {"group":"rbac.authorization.k8s.io","kind":"ClusterRole","name":"guestbook-reader","status":"Synced","version":"v1"}
+    ]);
+    let mut obj = argo_app("broken", "OutOfSync", "Degraded", None, None);
+    obj["status"]["resources"] = resources;
+    let mut app = argo_table("applications", std::slice::from_ref(&obj));
+    keys(&mut app, "\n");
+    let (id, cols) = match app.top() {
+        Some(View::Table(t)) => (t.id, t.model.columns.clone()),
+        _ => panic!(),
+    };
+    let rows = cols.rows(&serde_json::from_value(obj).unwrap()).into_iter().map(Arc::new).collect();
+    app.update(AppEvent::Rows { view: id, rows, relist: true, at: std::time::Instant::now() });
+    insta::assert_snapshot!(render_at(&mut app, 160, 20));
+}
+
+#[test]
+fn an_applications_change_keys_are_refresh_sync_and_terminate_in_red() {
+    let apps = [argo_app("out-of-sync", "OutOfSync", "Healthy", None, None)];
+    let app = argo_table("applications", &apps);
+    let change: Vec<(String, String, bool)> = key_grid(&app).groups[2]
+        .iter()
+        .flat_map(|c| &c.cells)
+        .map(|h| (h.key.clone(), h.what.clone(), h.write))
+        .collect();
+    for (k, what) in [("r", "refresh"), ("s", "sync"), ("t", "terminate")] {
+        assert!(change.contains(&(k.into(), what.into(), true)), "<{k}> {what}: {change:?}");
+    }
+    let help = help::flat(&app);
+    for (k, word) in [("r", "refresh"), ("R", "hard refresh"), ("s", "sync"), ("t", "stop")] {
+        assert!(help.iter().any(|(hk, d)| *hk == k && d.contains(word)), "<{k}> {word}: {help:?}");
+    }
+    let mut ro = argo_table("applications", &apps);
+    ro.readonly = true;
+    let hints: Vec<String> = key_grid(&ro).hints().map(|h| h.what.clone()).collect();
+    for what in ["refresh", "sync", "terminate"] {
+        assert!(!hints.iter().any(|h| h == what), "read-only: {hints:?}");
+    }
+    assert!(!help::flat(&ro).iter().any(|(_, d)| d.contains("sync")), "read-only help");
+}
+
+#[test]
+fn an_applications_table_and_explain_keys_are_in_help() {
+    // As every_key_in_the_grid_is_in_help_with_its_meaning, for Argo's keys.
+    let apps = [argo_app("out-of-sync", "OutOfSync", "Healthy", None, None)];
+    let mut app = argo_table("applications", &apps);
+    for view in ["table", "explain"] {
+        let help = help::flat(&app);
+        for h in key_grid(&app).hints().filter(|h| ["refresh", "sync", "terminate"].contains(&h.what.as_str())) {
+            let word = if h.what == "terminate" { "stop" } else { h.what.as_str() };
+            assert!(
+                help.iter().any(|(k, d)| *k == h.key && d.contains(word)),
+                "{view}: <{}> {}: {help:?}",
+                h.key,
+                h.what
+            );
+        }
+        keys(&mut app, "X");
+    }
+    assert!(key_grid(&app).hints().any(|h| h.what == "sync" && h.write), "explain of an app offers sync");
+    assert!(!key_grid(&app).hints().any(|h| h.key == "r" && !h.write), "r is the app's refresh");
+    // Read-only, `r` is the report's again, hint and help.
+    app.readonly = true;
+    assert!(key_grid(&app).hints().any(|h| h.key == "r" && h.what == "refresh" && !h.write));
+    assert!(help::flat(&app).contains(&("r", "refresh the report")));
+}
+
+#[test]
+fn an_applications_table_read_only() {
+    let apps = [argo_app("out-of-sync", "OutOfSync", "Healthy", None, None)];
+    let mut ro = argo_table("applications", &apps);
+    ro.readonly = true;
+    insta::assert_snapshot!(render_at(&mut ro, 160, 8));
+}

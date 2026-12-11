@@ -41,6 +41,7 @@ use crate::cluster::{Cluster, ClusterError, WatchParams, cache};
 use crate::config::{Settings, SharedConfig};
 use crate::explain_gather::gather;
 use crate::model::age;
+use crate::model::argo::{self, AppAction};
 use crate::model::columns::ColumnSet;
 use crate::model::drain::{DrainPlan, count, drain_plan};
 use crate::model::explain::{explain, headline};
@@ -952,6 +953,20 @@ impl Executor {
                     let _ = tx.send(AppEvent::ServiceResolved { context, service: *service, port, pod });
                 });
             }
+            Effect::FetchManaged { view, target, then } => {
+                tokio::spawn(async move {
+                    let row = tokio::time::timeout(REQUEST_TIMEOUT, async {
+                        let obj = cluster
+                            .get(&target.kind, target.namespace.as_deref(), &target.name)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        Ok(Box::new(ColumnSet::for_kind(&target.kind).project(&obj)))
+                    })
+                    .await
+                    .unwrap_or_else(|_| Err("timed out".into()));
+                    let _ = tx.send(AppEvent::ManagedFetched { view, target, then, row });
+                });
+            }
             Effect::Unwatch(view) => {
                 if let Some(h) = self.tasks.remove(&view) {
                     h.abort();
@@ -1092,6 +1107,38 @@ impl Executor {
                 let doing = format!("{} {node}…", if on { "cordoning" } else { "uncordoning" });
                 let done = format!("{} {node}", if on { "cordoned" } else { "uncordoned" });
                 self.change(doing, done, async move { cluster.cordon(&node, on).await })
+            }
+            Effect::PlanAppAction { target, action } => {
+                let context = cluster.info().context.clone();
+                tokio::spawn(async move {
+                    let get = cluster.get(&target.kind, target.namespace.as_deref(), &target.name);
+                    let app = match tokio::time::timeout(REQUEST_TIMEOUT, get).await {
+                        Ok(Ok(obj)) => Ok(Box::new(obj)),
+                        Ok(Err(e)) => Err(e.to_string()),
+                        Err(_) => Err("timed out".into()),
+                    };
+                    let _ = tx.send(AppEvent::AppActionPlanned { context, target: *target, action, app });
+                });
+            }
+            Effect::AppAction { target, action, patch, explain } => {
+                let doing = match action {
+                    AppAction::Refresh | AppAction::HardRefresh => format!("refreshing {}…", target.name),
+                    AppAction::Sync => format!("asking to sync {}…", target.name),
+                    AppAction::Terminate => format!("asking to stop {}'s sync…", target.name),
+                };
+                self.action(Status::new(doing), async move {
+                    let done = tokio::time::timeout(REQUEST_TIMEOUT, app_action(&*cluster, &target, action, patch))
+                        .await
+                        .unwrap_or_else(|_| Err("timed out".into()));
+                    // Asked from its explain: look again once Argo CD has done it.
+                    if let (Ok(_), Some(view)) = (&done, explain) {
+                        tokio::spawn(async move {
+                            refreshed(&*cluster, &target, REFRESH_POLL, REFRESH_GIVE_UP).await;
+                            let _ = tx.send(AppEvent::AppRefreshed { view });
+                        });
+                    }
+                    done
+                });
             }
             Effect::PlanDrain { node, pods_kind } => {
                 let context = cluster.info().context.clone();
@@ -1292,6 +1339,71 @@ where
         Err(e) => tracing::warn!("{e}"),
     }
     guard.finish(result);
+}
+
+/// How often, and how long, a refresh asked from the explain view is
+/// waited for before the report is gathered again.
+const REFRESH_POLL: Duration = Duration::from_millis(500);
+const REFRESH_GIVE_UP: Duration = Duration::from_secs(10);
+
+/// Patches an Argo CD Application to ask for `action`. A sync or terminate
+/// is checked against the app as it is right before the patch, which is
+/// pinned to the version checked, and refused if the app has changed
+/// what it would be asked since it was confirmed; a conflict checks again,
+/// and retries once if the app still allows it (Review Focus 3). A refresh
+/// is sent as it is. Times out with the caller.
+async fn app_action(
+    cluster: &dyn Cluster,
+    target: &ObjectRef,
+    action: AppAction,
+    patch: serde_json::Value,
+) -> Result<String, String> {
+    let (ns, name) = (target.namespace.as_deref(), target.name.as_str());
+    let checked = matches!(action, AppAction::Sync | AppAction::Terminate);
+    let mut retried = false;
+    loop {
+        let mut patch = patch.clone();
+        if checked {
+            let app = cluster.get(&target.kind, ns, name).await.map_err(|e| e.to_string())?;
+            if let Some(why) = argo::app_refusal(action, &app) {
+                return Err(why);
+            }
+            // What was confirmed is what is sent: not a sync to a revision bumped since.
+            if argo::app_patch(action, &app) != patch {
+                return Err(argo::changed_since_confirmed(name));
+            }
+            if let Some(rv) = app.metadata.resource_version {
+                patch["metadata"]["resourceVersion"] = serde_json::Value::String(rv);
+            }
+        }
+        match cluster.patch_merge(&target.kind, ns, name, patch).await {
+            Ok(()) => return Ok(argo::app_requested(action, name)),
+            Err(ClusterError::Conflict(_)) if checked && !retried => retried = true,
+            Err(ClusterError::Conflict(_)) if checked => return Err(argo::kept_changing(name)),
+            Err(e) => {
+                let message = e.to_string();
+                let busy = message.contains("another operation is already in progress");
+                return Err(if action == AppAction::Sync && busy { argo::already_running(name) } else { message });
+            }
+        }
+    }
+}
+
+/// Waits until Argo CD has taken an Application's refresh annotation off,
+/// as it does once the refresh is done: true then, false after `give_up`.
+async fn refreshed(cluster: &dyn Cluster, target: &ObjectRef, every: Duration, give_up: Duration) -> bool {
+    let wait = async {
+        loop {
+            if let Ok(app) = cluster.get(&target.kind, target.namespace.as_deref(), &target.name).await {
+                let annotations = app.metadata.annotations.unwrap_or_default();
+                if !annotations.contains_key("argocd.argoproj.io/refresh") {
+                    return;
+                }
+            }
+            tokio::time::sleep(every).await;
+        }
+    };
+    tokio::time::timeout(give_up, wait).await.is_ok()
 }
 
 /// Creates a Job from the cronjob, as a manual run.
@@ -2537,6 +2649,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn fetch_managed_projects_the_object_as_its_own_table_does() {
+        let cluster = FakeCluster::new();
+        put(&cluster, "services", web_service());
+        let (mut exec, mut rx) = executor(Arc::new(cluster));
+        let then = crate::app::ManagedAction::Enter;
+        exec.run(Effect::FetchManaged { view: 7, target: Box::new(object("svc", "web")), then });
+        match rx.recv().await {
+            Some(AppEvent::ManagedFetched {
+                view: 7,
+                target,
+                then: crate::app::ManagedAction::Enter,
+                row: Ok(row),
+            }) => {
+                assert_eq!(target.name, "web");
+                assert_eq!((row.name.as_str(), row.selector.as_deref()), ("web", Some("app=web")));
+            }
+            other => panic!("{other:?}"),
+        }
+        exec.run(Effect::FetchManaged { view: 7, target: Box::new(object("svc", "gone")), then });
+        assert!(matches!(rx.recv().await, Some(AppEvent::ManagedFetched { row: Err(_), .. })));
+    }
+
+    #[tokio::test]
     async fn plan_forward_offers_a_pods_tcp_ports_and_a_services_with_their_targets() {
         let cluster = FakeCluster::new();
         put(&cluster, "pods", web_pod("shop", "web-1", true));
@@ -3062,5 +3197,163 @@ mod tests {
         let flagged = kube_connector(shared, Some(kubeconfig), true);
         assert!(flagged("dev".into()).await.unwrap().1.readonly);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn app_target() -> ObjectRef {
+        let kind = crate::model::registry::ResourceKind {
+            group: "argoproj.io".into(),
+            version: "v1alpha1".into(),
+            kind: "Application".into(),
+            plural: "applications".into(),
+            singular: "application".into(),
+            short_names: Vec::new(),
+            namespaced: true,
+            verbs: vec!["get".into(), "patch".into()],
+        };
+        ObjectRef { kind, namespace: Some("argocd".into()), name: "out-of-sync".into() }
+    }
+
+    #[tokio::test]
+    async fn an_app_action_patches_and_says_what_was_requested() {
+        let cluster = FakeCluster::new();
+        let patch = serde_json::json!({"metadata": {"annotations": {"argocd.argoproj.io/refresh": "normal"}}});
+        let done = app_action(&cluster, &app_target(), AppAction::Refresh, patch.clone()).await;
+        assert_eq!(done, Ok("refresh of out-of-sync requested".into()));
+        let sent = cluster.patches_merge();
+        assert_eq!(sent, [("applications".into(), Some("argocd".into()), "out-of-sync".into(), patch)]);
+    }
+
+    /// The Application `app_target` names, at `rv`, its operation `phase`
+    /// (an `operation` set while it runs, as Argo CD keeps it).
+    fn argo_app(rv: &str, phase: &str) -> DynamicObject {
+        let mut obj = serde_json::json!({
+            "apiVersion": "argoproj.io/v1alpha1", "kind": "Application",
+            "metadata": {"name": "out-of-sync", "namespace": "argocd", "resourceVersion": rv},
+            "spec": {}, "status": {"operationState": {"phase": phase}}
+        });
+        if phase == "Running" {
+            obj["operation"] = serde_json::json!({"sync": {}});
+        }
+        serde_json::from_value(obj).unwrap()
+    }
+
+    /// The sync confirmed for `argo_app`: its spec is the same at every version.
+    fn sync_patch() -> serde_json::Value {
+        argo::app_patch(AppAction::Sync, &argo_app("1", "Succeeded"))
+    }
+
+    #[tokio::test]
+    async fn a_sync_is_checked_again_and_pinned_to_the_version_it_saw() {
+        let cluster = FakeCluster::new();
+        cluster.insert("applications", argo_app("7", "Succeeded"));
+        let done = app_action(&cluster, &app_target(), AppAction::Sync, sync_patch()).await;
+        assert_eq!(done, Ok("sync of out-of-sync requested".into()));
+        let sent = cluster.patches_merge();
+        let mut want = sync_patch();
+        want["metadata"] = serde_json::json!({"resourceVersion": "7"});
+        assert_eq!(sent[0].3, want);
+    }
+
+    #[tokio::test]
+    async fn an_operation_that_started_or_ended_while_the_dialog_was_open_is_refused() {
+        // Review Focus 3: nothing is sent.
+        let cluster = FakeCluster::new();
+        cluster.insert("applications", argo_app("8", "Running"));
+        let done = app_action(&cluster, &app_target(), AppAction::Sync, sync_patch()).await;
+        assert_eq!(done, Err("an operation is already running on out-of-sync".into()));
+        let cluster = FakeCluster::new();
+        cluster.insert("applications", argo_app("9", "Succeeded"));
+        let terminate = serde_json::json!({"status": {"operationState": {"phase": "Terminating"}}});
+        let done = app_action(&cluster, &app_target(), AppAction::Terminate, terminate).await;
+        assert_eq!(done, Err("no operation is running on out-of-sync".into()));
+        assert!(cluster.patches_merge().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_conflict_then_a_running_operation_is_refused() {
+        let cluster = FakeCluster::new();
+        cluster.insert("applications", argo_app("1", "Succeeded"));
+        // Someone started a sync between the GET and the patch.
+        cluster.conflict_next(Some(argo_app("2", "Running")));
+        let done = app_action(&cluster, &app_target(), AppAction::Sync, sync_patch()).await;
+        assert_eq!(done, Err("an operation is already running on out-of-sync".into()));
+        assert!(cluster.patches_merge().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_conflict_with_nothing_running_is_retried_once() {
+        let cluster = FakeCluster::new();
+        cluster.insert("applications", argo_app("1", "Succeeded"));
+        cluster.conflict_next(Some(argo_app("2", "Succeeded")));
+        let done = app_action(&cluster, &app_target(), AppAction::Sync, sync_patch()).await;
+        assert_eq!(done, Ok("sync of out-of-sync requested".into()));
+        let sent = cluster.patches_merge();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].3["metadata"]["resourceVersion"], "2", "the version seen again");
+        // Twice: given up, and a sync's conflict says why.
+        let cluster = FakeCluster::new();
+        cluster.insert("applications", argo_app("1", "Succeeded"));
+        cluster.conflict_next(None);
+        cluster.conflict_next(None);
+        let done = app_action(&cluster, &app_target(), AppAction::Sync, sync_patch()).await;
+        assert_eq!(done, Err("out-of-sync kept changing; try again".into()));
+        assert!(argo::is_refusal(done.as_ref().unwrap_err()), "flashed as a warning");
+        assert!(cluster.patches_merge().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_sync_whose_app_changed_since_it_was_confirmed_is_refused() {
+        // The target revision was bumped while the dialog was open: the
+        // sync confirmed is not the one the app would get now.
+        let cluster = FakeCluster::new();
+        let mut bumped = argo_app("2", "Succeeded");
+        bumped.data["spec"] =
+            serde_json::json!({"source": {"repoURL": "https://example.com/r.git", "targetRevision": "v2"}});
+        cluster.insert("applications", bumped);
+        let done = app_action(&cluster, &app_target(), AppAction::Sync, sync_patch()).await;
+        assert_eq!(done, Err("out-of-sync changed since you confirmed; try again".into()));
+        assert!(argo::is_refusal(done.as_ref().unwrap_err()), "flashed as a warning");
+        assert!(cluster.patches_merge().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_stale_version_is_a_conflict_in_the_fake_too() {
+        let cluster = FakeCluster::new();
+        cluster.insert("applications", argo_app("5", "Succeeded"));
+        let kind = app_target().kind;
+        let stale = serde_json::json!({"metadata": {"resourceVersion": "4"}});
+        let r = cluster.patch_merge(&kind, Some("argocd"), "out-of-sync", stale).await;
+        assert!(matches!(r, Err(ClusterError::Conflict(_))), "{r:?}");
+    }
+
+    #[tokio::test]
+    async fn a_refresh_is_not_checked() {
+        let cluster = FakeCluster::new();
+        cluster.insert("applications", argo_app("3", "Running"));
+        let patch = serde_json::json!({"metadata": {"annotations": {"argocd.argoproj.io/refresh": "hard"}}});
+        let done = app_action(&cluster, &app_target(), AppAction::HardRefresh, patch.clone()).await;
+        assert_eq!(done, Ok("hard refresh of out-of-sync requested".into()));
+        assert_eq!(cluster.patches_merge()[0].3, patch, "no version pinned");
+    }
+
+    #[tokio::test]
+    async fn a_refresh_is_waited_for_until_argo_takes_the_annotation_off() {
+        let cluster = FakeCluster::new();
+        cluster.insert("applications", argo_app("3", "Succeeded"));
+        let fast = Duration::from_millis(10);
+        assert!(refreshed(&cluster, &app_target(), fast, fast * 5).await, "no annotation: done");
+        let patch = serde_json::json!({"metadata": {"annotations": {"argocd.argoproj.io/refresh": "normal"}}});
+        cluster.patch_merge(&app_target().kind, Some("argocd"), "out-of-sync", patch).await.unwrap();
+        assert!(!refreshed(&cluster, &app_target(), fast, fast * 5).await, "still there: given up");
+    }
+
+    #[tokio::test]
+    async fn read_only_refuses_an_app_action_at_the_cluster_too() {
+        let cluster = FakeCluster::new();
+        cluster.insert("applications", argo_app("1", "Succeeded"));
+        cluster.set_readonly(true);
+        let done = app_action(&cluster, &app_target(), AppAction::Sync, sync_patch()).await;
+        assert!(done.unwrap_err().contains("read-only"));
+        assert!(cluster.patches_merge().is_empty());
     }
 }

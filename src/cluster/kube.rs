@@ -528,6 +528,20 @@ impl Cluster for KubeCluster {
         Ok(())
     }
 
+    async fn patch_merge(
+        &self,
+        kind: &ResourceKind,
+        namespace: Option<&str>,
+        name: &str,
+        patch: serde_json::Value,
+    ) -> Result<(), ClusterError> {
+        self.writable()?;
+        match self.dynamic_api(kind, namespace).patch(name, &PatchParams::default(), &Patch::Merge(&patch)).await {
+            Ok(_) => Ok(()),
+            Err(e) => Err(conflict(&e).unwrap_or_else(|| e.into())),
+        }
+    }
+
     async fn cordon(&self, node: &str, on: bool) -> Result<(), ClusterError> {
         self.writable()?;
         let api: Api<Node> = Api::all(self.client.clone());
@@ -854,6 +868,15 @@ fn not_found(e: &::kube::Error) -> Option<ClusterError> {
     })
 }
 
+/// A 409 as the server says it, not kube's dump of the whole status.
+fn conflict(e: &::kube::Error) -> Option<ClusterError> {
+    let ::kube::Error::Api(s) = e else { return None };
+    (s.code == 409).then(|| {
+        let message = s.message.trim();
+        ClusterError::Conflict(if message.is_empty() { error_chain(e) } else { message.to_owned() })
+    })
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -926,6 +949,18 @@ mod tests {
         .unwrap();
         let u = usage_of(UsageKind::Pods, &pod);
         assert!(u.cpu_milli >= 1 && u.mem_bytes >= 1, "sums saturate instead of panicking: {u:?}");
+    }
+
+    #[test]
+    fn a_409_is_a_conflict_with_the_servers_message_and_anything_else_is_not() {
+        let status = |code: u16, message: &str| {
+            Box::new(kube::core::Status { code, message: message.into(), ..Default::default() })
+        };
+        let msg = "Operation cannot be fulfilled on applications.argoproj.io \"x\": the object has been modified";
+        let e = conflict(&::kube::Error::Api(status(409, msg))).expect("a 409");
+        assert!(matches!(&e, ClusterError::Conflict(m) if m == msg), "{e}");
+        assert!(conflict(&::kube::Error::Api(status(404, "gone"))).is_none());
+        assert!(conflict(&::kube::Error::Api(status(500, "boom"))).is_none());
     }
 
     #[test]
@@ -1353,6 +1388,10 @@ users:
             Err(ClusterError::ReadOnly)
         ));
         assert!(matches!(c.patch_json(&cm, "shop", "x", serde_json::json!([])).await, Err(ClusterError::ReadOnly)));
+        assert!(matches!(
+            c.patch_merge(&cm, Some("shop"), "x", serde_json::json!({})).await,
+            Err(ClusterError::ReadOnly)
+        ));
         assert!(matches!(c.cordon("n1", true).await, Err(ClusterError::ReadOnly)));
         assert!(matches!(c.evict("shop", "x").await, Err(ClusterError::ReadOnly)));
         std::fs::remove_dir_all(dir).unwrap();
