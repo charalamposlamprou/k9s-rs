@@ -4,9 +4,10 @@ use std::collections::VecDeque;
 
 use regex::{Regex, RegexBuilder};
 
-use super::ViewId;
+use super::{Effect, ViewId};
 use crate::cluster::LogTarget;
 use crate::feed::{PodCounts, WatchHealth};
+use crate::model::argo;
 use crate::model::explain::Finding;
 use crate::model::filter::Filter;
 use crate::model::pod_status::LastTermination;
@@ -67,11 +68,36 @@ pub struct TableView {
     /// Columns scrolled out of sight on the (left, right), as last drawn.
     pub hidden_cols: (bool, bool),
     /// An app's resources as its watch gave them, before the child apps'
-    /// health is laid over them; empty on any other table.
+    /// health and its Rollouts' progress are laid over them; empty on any
+    /// other table.
     pub managed: Vec<crate::model::row::RowRef>,
+    /// The namespaces an app's Rollouts are read in, as last asked for.
+    pub rollout_namespaces: std::collections::BTreeSet<String>,
+    /// An app's Rollouts as last read.
+    pub rollouts: argo::Rollouts,
 }
 
 impl TableView {
+    /// An app's resources as shown: as watched, with the child apps'
+    /// health and the Rollouts' progress laid over them.
+    pub fn managed_rows(&self, children: &argo::ChildApps) -> Vec<crate::model::row::RowRef> {
+        argo::with_rollouts(&argo::with_children(&self.managed, children), &self.rollouts)
+    }
+
+    /// Reads an app's Rollouts where its resources now have them: in
+    /// this cluster only (`kind`: the Rollouts it serves), and none once
+    /// it has none. Asked only when that changes.
+    pub fn watch_rollouts(&mut self, kind: Option<ResourceKind>) -> Option<Effect> {
+        let local: Vec<_> = self.managed.iter().filter(|r| r.cluster.is_none()).cloned().collect();
+        let namespaces = if kind.is_some() { argo::rollout_namespaces(&local) } else { Default::default() };
+        if namespaces == self.rollout_namespaces {
+            return None;
+        }
+        self.rollouts.retain(|(ns, _), _| namespaces.contains(ns));
+        self.rollout_namespaces.clone_from(&namespaces);
+        Some(Effect::WatchRollouts { view: self.id, kind: Box::new(kind?), namespaces })
+    }
+
     /// "pods(shop) deployment/web", for crumbs.
     pub fn title(&self) -> String {
         match &self.parent {

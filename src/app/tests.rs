@@ -6055,6 +6055,212 @@ fn explain_on_a_rollout_works() {
     );
 }
 
+// ---- a Rollout's canary step among an app's resources ------------------------
+
+/// `:applications` listing `apps`, on a cluster that serves Rollouts.
+fn applications_with_rollouts(apps: &[kube::core::DynamicObject]) -> App {
+    let mut app = App::new(FakeCluster::info(), "argocd".into(), false);
+    app.start();
+    let mut kinds = Registry::builtin().kinds().to_vec();
+    kinds.push(argo_kind("Application", "applications"));
+    kinds.push(argo_kind("Rollout", "rollouts"));
+    app.update(AppEvent::Discovered { kinds, fresh: true });
+    type_str(&mut app, ":applications\n");
+    let columns = top_table(&app).model.columns.clone();
+    set_rows(&mut app, apps.iter().map(|a| Arc::new(columns.project(a))).collect());
+    app
+}
+
+/// A managed Rollout, paused on a canary step as Argo CD reports it.
+fn managed_rollout(ns: &str, name: &str) -> serde_json::Value {
+    serde_json::json!({"group":"argoproj.io","kind":"Rollout","name":name,"namespace":ns,"status":"Synced",
+        "version":"v1alpha1","health":{"status":"Suspended","message":"CanaryPauseStep"}})
+}
+
+/// The app `shop`: a Service, and these Rollouts.
+fn shop_app(rollouts: &[(&str, &str)]) -> kube::core::DynamicObject {
+    let mut resources = vec![serde_json::json!(
+        {"kind":"Service","name":"web","namespace":"shop","status":"Synced","version":"v1","health":{"status":"Healthy"}}
+    )];
+    resources.extend(rollouts.iter().map(|(ns, n)| managed_rollout(ns, n)));
+    argo_application("shop", serde_json::Value::Array(resources))
+}
+
+/// Like [`watched`], with what it asks for.
+fn watched_effects(app: &mut App, obj: &kube::core::DynamicObject, relist: bool) -> Vec<Effect> {
+    let t = top_table(app);
+    let (id, rows) = (t.id, t.model.columns.rows(obj).into_iter().map(Arc::new).collect());
+    app.update(AppEvent::Rows { view: id, rows, relist, at: Instant::now() })
+}
+
+/// The namespaces an effect sets the Rollouts watch of `view` to.
+fn rollouts_watched(effects: &[Effect], view: ViewId) -> Option<Vec<String>> {
+    effects.iter().find_map(|e| match e {
+        Effect::WatchRollouts { view: v, kind, namespaces } if *v == view => {
+            assert_eq!((kind.group.as_str(), kind.plural.as_str()), ("argoproj.io", "rollouts"));
+            Some(namespaces.iter().cloned().collect())
+        }
+        _ => None,
+    })
+}
+
+/// A Rollout's summary, at canary step `index` of 3.
+fn at_step(index: u32) -> argo::RolloutSummary {
+    let obj: kube::core::DynamicObject = serde_json::from_value(serde_json::json!({
+        "apiVersion": "argoproj.io/v1alpha1", "kind": "Rollout",
+        "metadata": {"name": "microservice-a", "namespace": "shop"},
+        "spec": {"strategy": {"canary": {"steps": [{"setWeight": 50}, {"pause": {}}, {"setWeight": 100}]}}},
+        "status": {"currentStepIndex": index, "phase": "Paused", "message": "CanaryPauseStep"}
+    }))
+    .unwrap();
+    argo::rollout_summary(&obj)
+}
+
+fn rollouts_read(view: ViewId, of: &[(&str, &str, u32)]) -> AppEvent {
+    let rollouts = of.iter().map(|(ns, n, i)| ((ns.to_string(), n.to_string()), at_step(*i))).collect();
+    AppEvent::Rollouts { view, rollouts }
+}
+
+/// The MESSAGE of `name`'s row in the table on top.
+fn message_of(app: &App, name: &str) -> String {
+    let t = top_table(app);
+    let row = (0..t.model.len()).map(|i| t.model.row(i).unwrap()).find(|r| r.name == name).expect(name);
+    row.cells.last().cloned().unwrap_or_default()
+}
+
+#[test]
+fn an_apps_rollouts_are_watched_in_their_namespaces() {
+    let shop = shop_app(&[("shop", "microservice-a")]);
+    let mut app = applications_with_rollouts(std::slice::from_ref(&shop));
+    app.update(key(KeyCode::Enter));
+    let view = top_table(&app).id;
+    let effects = watched_effects(&mut app, &shop, true);
+    assert_eq!(rollouts_watched(&effects, view), Some(vec!["shop".to_owned()]));
+    assert_eq!(rollouts_watched(&watched_effects(&mut app, &shop, false), view), None, "already watched");
+
+    // No Rollouts among the resources: nothing to watch.
+    let plain = shop_app(&[]);
+    let mut app = applications_with_rollouts(std::slice::from_ref(&plain));
+    let effects = resources_of(&mut app, &plain);
+    let effects = [effects, watched_effects(&mut app, &plain, false)].concat();
+    assert!(!effects.iter().any(|e| matches!(e, Effect::WatchRollouts { .. })), "{effects:?}");
+
+    // A cluster that doesn't serve Rollouts.
+    let mut app = applications(std::slice::from_ref(&shop));
+    app.update(key(KeyCode::Enter));
+    let effects = watched_effects(&mut app, &shop, true);
+    assert!(!effects.iter().any(|e| matches!(e, Effect::WatchRollouts { .. })), "{effects:?}");
+
+    // An app on another cluster: its Rollouts aren't here.
+    let mut remote = shop.clone();
+    remote.data["spec"]["destination"] = serde_json::json!({"server": "https://prod.example.com:6443"});
+    let mut app = applications_with_rollouts(std::slice::from_ref(&remote));
+    app.update(key(KeyCode::Enter));
+    let effects = watched_effects(&mut app, &remote, true);
+    assert!(!effects.iter().any(|e| matches!(e, Effect::WatchRollouts { .. })), "{effects:?}");
+}
+
+#[test]
+fn a_rollouts_step_is_laid_over_its_row_live() {
+    let shop = shop_app(&[("shop", "microservice-a")]);
+    let mut app = applications_with_rollouts(std::slice::from_ref(&shop));
+    resources_of(&mut app, &shop);
+    let view = top_table(&app).id;
+    assert_eq!(message_of(&app, "microservice-a"), "CanaryPauseStep", "until read: Argo's message");
+    app.update(rollouts_read(view, &[("shop", "microservice-a", 1), ("shop", "not-this-apps", 2)]));
+    assert_eq!(message_of(&app, "microservice-a"), "canary step 1/3 · 50% · CanaryPauseStep");
+    assert_eq!(message_of(&app, "web"), "", "not a Rollout");
+    app.update(rollouts_read(view, &[("shop", "microservice-a", 2)]));
+    assert_eq!(message_of(&app, "microservice-a"), "canary step 2/3 · 50% · CanaryPauseStep");
+    // The app's status changing again keeps what was read.
+    watched(&mut app, &shop, false);
+    assert_eq!(message_of(&app, "microservice-a"), "canary step 2/3 · 50% · CanaryPauseStep");
+    watched(&mut app, &shop, true);
+    assert_eq!(message_of(&app, "microservice-a"), "canary step 2/3 · 50% · CanaryPauseStep");
+    // Another view's Rollouts are not this one's.
+    app.update(rollouts_read(view + 100, &[("shop", "microservice-a", 3)]));
+    assert_eq!(message_of(&app, "microservice-a"), "canary step 2/3 · 50% · CanaryPauseStep");
+}
+
+#[test]
+fn the_watched_namespaces_follow_the_apps_rollouts() {
+    let shop = shop_app(&[("shop", "microservice-a")]);
+    let mut app = applications_with_rollouts(std::slice::from_ref(&shop));
+    resources_of(&mut app, &shop);
+    let view = top_table(&app).id;
+    let grown = shop_app(&[("shop", "microservice-a"), ("pay", "checkout")]);
+    let effects = watched_effects(&mut app, &grown, false);
+    assert_eq!(rollouts_watched(&effects, view), Some(vec!["pay".to_owned(), "shop".to_owned()]));
+    // `shop` loses its Rollout: read where they still are.
+    app.update(rollouts_read(view, &[("shop", "microservice-a", 1)]));
+    let moved = shop_app(&[("pay", "checkout")]);
+    let effects = watched_effects(&mut app, &moved, false);
+    assert_eq!(rollouts_watched(&effects, view), Some(vec!["pay".to_owned()]));
+    // None left: the watch stops.
+    let effects = watched_effects(&mut app, &shop_app(&[]), true);
+    assert_eq!(rollouts_watched(&effects, view), Some(Vec::new()));
+    assert!(top_table(&app).rollouts.is_empty(), "nothing kept of what was read");
+}
+
+#[test]
+fn esc_on_an_apps_resources_stops_its_rollouts_watch() {
+    let shop = shop_app(&[("shop", "microservice-a")]);
+    let mut app = applications_with_rollouts(std::slice::from_ref(&shop));
+    resources_of(&mut app, &shop);
+    let view = top_table(&app).id;
+    let effects = app.update(key(KeyCode::Esc));
+    assert!(matches!(effects[..], [Effect::Unwatch(id)] if id == view), "{effects:?}");
+    // A late snapshot for the closed view changes nothing.
+    assert!(app.update(rollouts_read(view, &[("shop", "microservice-a", 1)])).is_empty());
+    assert_eq!(top_table(&app).mode, TableMode::Resource);
+}
+
+#[test]
+fn an_app_of_apps_shows_its_childrens_health_and_its_rollouts_step() {
+    // Review Focus 4: both overlays on one view.
+    let mut resources = root_apps_resources();
+    resources.as_array_mut().unwrap().push(managed_rollout("shop", "microservice-a"));
+    let root = argo_application("root-apps", resources);
+    let mut degraded = argo_application("example.guestbook", serde_json::json!([]));
+    degraded.data["status"]["health"] = serde_json::json!({"status": "Degraded", "message": "1 pod crash-looping"});
+    let mut app = applications_with_rollouts(&[root.clone(), degraded.clone()]);
+    type_str(&mut app, "j");
+    assert_eq!(top_table(&app).model.selected().unwrap().name, "root-apps");
+    resources_of(&mut app, &root);
+    let view = top_table(&app).id;
+    app.update(rollouts_read(view, &[("shop", "microservice-a", 1)]));
+    let health_of = |app: &App, name: &str| {
+        let t = top_table(app);
+        let row = (0..t.model.len()).map(|i| t.model.row(i).unwrap()).find(|r| r.name == name).unwrap();
+        row.cells[2].clone()
+    };
+    assert_eq!(health_of(&app, "example.guestbook"), "Degraded");
+    assert_eq!(message_of(&app, "microservice-a"), "canary step 1/3 · 50% · CanaryPauseStep");
+    // The applications table below changes: the Rollout keeps its step.
+    let (apps, columns) = match &app.views[0] {
+        View::Table(t) => (t.id, t.model.columns.clone()),
+        _ => panic!(),
+    };
+    let mut healthy = degraded.clone();
+    healthy.data["status"]["health"] = serde_json::json!({"status": "Healthy"});
+    let rows = [&root, &healthy].iter().map(|a| Arc::new(columns.project(a))).collect();
+    app.update(AppEvent::Rows { view: apps, rows, relist: false, at: Instant::now() });
+    assert_eq!(health_of(&app, "example.guestbook"), "Healthy");
+    assert_eq!(message_of(&app, "microservice-a"), "canary step 1/3 · 50% · CanaryPauseStep");
+}
+
+#[test]
+fn the_cursor_stays_on_its_row_when_a_rollouts_step_arrives() {
+    let shop = shop_app(&[("shop", "microservice-a"), ("shop", "microservice-b")]);
+    let mut app = applications_with_rollouts(std::slice::from_ref(&shop));
+    resources_of(&mut app, &shop);
+    let view = top_table(&app).id;
+    type_str(&mut app, "j");
+    let before = top_table(&app).model.selected().unwrap().name.clone();
+    app.update(rollouts_read(view, &[("shop", "microservice-a", 1), ("shop", "microservice-b", 2)]));
+    assert_eq!(top_table(&app).model.selected().unwrap().name, before);
+}
+
 // ---- refresh, sync and terminate on an Application ---------------------------
 
 use crate::model::argo::AppAction;

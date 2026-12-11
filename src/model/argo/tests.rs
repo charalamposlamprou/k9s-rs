@@ -541,3 +541,10 @@ fn rollout_namespaces_are_those_of_the_rollout_rows() {
     assert_eq!(rollout_namespaces(&rows).into_iter().collect::<Vec<_>>(), ["a", "b"]);
     assert!(rollout_namespaces(&rows[3..]).is_empty());
 }
+
+#[test]
+fn a_canary_without_steps_says_its_weight_if_known() {
+    let s = |weight| RolloutSummary { strategy: "Canary", step: None, weight, ..summary(json!({}), json!({})) };
+    assert_eq!(rollout_progress(&s(Some(40))).as_deref(), Some("canary · 40%"));
+    assert_eq!(rollout_progress(&s(None)).as_deref(), Some("canary"));
+}

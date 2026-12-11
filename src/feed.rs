@@ -18,6 +18,7 @@ use tokio::time::Instant;
 use crate::app::{AppEvent, ViewId};
 use crate::cluster::{LIST_PAGE, WatchEvent};
 use crate::model::age;
+use crate::model::argo::{RolloutSummary, Rollouts, rollout_summary};
 use crate::model::columns::ColumnSet;
 use crate::model::row::RowRef;
 
@@ -305,6 +306,79 @@ pub async fn count_pods(view: ViewId, mut events: BoxStream<'static, WatchEvent>
             _ = tokio::time::sleep_until(flush_at), if deadline.is_some() => {
                 deadline = None;
                 if !send(&on) {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// Reads the Rollouts of an app's resources, one watch per namespace,
+/// sending [`AppEvent::Rollouts`] for `view`: as each namespace is listed,
+/// then at most once per [`DEBOUNCE`]. Only their summaries are kept. A
+/// refused or failing watch sends nothing (the watcher retries): the rows
+/// keep Argo CD's message, or what was last read. Runs until the streams
+/// end or the UI goes away.
+pub async fn read_rollouts(
+    view: ViewId,
+    watches: Vec<(String, BoxStream<'static, WatchEvent>)>,
+    tx: UnboundedSender<AppEvent>,
+) {
+    type Read = HashMap<String, ((String, String), RolloutSummary)>;
+    let mut events = futures::stream::select_all(
+        watches.into_iter().map(|(ns, events)| events.map(move |e| (ns.clone(), e)).boxed()),
+    );
+    // By namespace, then object (uid).
+    let mut read: HashMap<String, Read> = HashMap::new();
+    let mut relist: HashMap<String, Read> = HashMap::new();
+    let mut ready = false;
+    let mut deadline: Option<Instant> = None;
+    let entry = |obj: &DynamicObject| {
+        let m = &obj.metadata;
+        let at = (m.namespace.clone().unwrap_or_default(), m.name.clone().unwrap_or_default());
+        (key(obj), (at, rollout_summary(obj)))
+    };
+    let send = |read: &HashMap<String, Read>| {
+        let rollouts: Rollouts = read.values().flat_map(|r| r.values().cloned()).collect();
+        tx.send(AppEvent::Rollouts { view, rollouts }).is_ok()
+    };
+
+    loop {
+        let flush_at = deadline.unwrap_or_else(Instant::now);
+        tokio::select! {
+            biased;
+            event = events.next() => {
+                let Some((ns, event)) = event else { break };
+                match event {
+                    WatchEvent::Init => _ = relist.insert(ns, Read::new()),
+                    WatchEvent::InitApply(obj) => {
+                        let (k, v) = entry(&obj);
+                        relist.entry(ns).or_default().insert(k, v);
+                    }
+                    WatchEvent::InitDone => {
+                        read.insert(ns.clone(), relist.remove(&ns).unwrap_or_default());
+                        (ready, deadline) = (true, None);
+                        if !send(&read) {
+                            break;
+                        }
+                    }
+                    WatchEvent::Apply(obj) => {
+                        let (k, v) = entry(&obj);
+                        if read.entry(ns).or_default().insert(k, v.clone()) != Some(v) {
+                            changed(&mut deadline, ready);
+                        }
+                    }
+                    WatchEvent::Delete(obj) => {
+                        if read.get_mut(&ns).and_then(|r| r.remove(&key(&obj))).is_some() {
+                            changed(&mut deadline, ready);
+                        }
+                    }
+                    WatchEvent::Error(_) | WatchEvent::Forbidden(_) => {}
+                }
+            }
+            _ = tokio::time::sleep_until(flush_at), if deadline.is_some() => {
+                deadline = None;
+                if !send(&read) {
                     break;
                 }
             }
