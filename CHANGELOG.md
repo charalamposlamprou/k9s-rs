@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.39.1 — Startup: save the last version in the background
+- k9s-rs starts a few milliseconds faster again (about 5 ms sooner to the first request on macOS, after an upgrade or on a first start).
+- The "updated to …" notice works as before: it shows once after an upgrade, and never on a first start or a downgrade.
+
 ## v0.39.0 — What's new, inside k9s-rs
 - Type `:whatsnew` (or `:changelog`) to see what changed in each version, newest first, right inside k9s-rs — no internet needed.
 - After an upgrade, the first start shows one line: `updated to vX.Y.Z — :whatsnew shows what changed`.
