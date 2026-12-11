@@ -3949,12 +3949,13 @@ fn whatsnew_lines(app: &App) -> Vec<String> {
 fn whatsnew_and_changelog_open_the_notes_marking_the_running_version() {
     for cmd in [":whatsnew\n", ":changelog\n"] {
         let mut app = app();
+        app.changelog = crate::model::changelog::TEST_CHANGELOG;
         app.version = "0.38.0";
         assert!(type_str(&mut app, cmd).is_empty());
         let Some(View::Text(t)) = app.top() else { panic!("no text view") };
         assert_eq!(t.title(), "what's new");
         let lines = whatsnew_lines(&app);
-        assert!(lines[0].starts_with("v0.38.0 — ") && lines[0].ends_with("(current)"), "{lines:?}");
+        assert_eq!(lines[0], "v0.38.0 — See what changed outside git (current)", "{lines:?}");
         assert_eq!(lines.iter().filter(|l| l.contains("(current)")).count(), 1);
     }
 }
@@ -3962,9 +3963,11 @@ fn whatsnew_and_changelog_open_the_notes_marking_the_running_version() {
 #[test]
 fn whatsnew_for_a_build_not_in_the_changelog_opens_without_a_mark() {
     let mut app = app();
+    app.changelog = crate::model::changelog::TEST_CHANGELOG;
     app.version = "0.99.0-dev";
     type_str(&mut app, ":whatsnew\n");
     let lines = whatsnew_lines(&app);
+    assert_eq!(lines[0], "v0.38.0 — See what changed outside git");
     assert!(lines.len() > 10);
     assert!(!lines.iter().any(|l| l.contains("(current)")));
 }

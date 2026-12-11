@@ -9,6 +9,25 @@ use crate::update::Version;
 /// The changelog this binary was built with.
 pub const CHANGELOG: &str = include_str!("../../CHANGELOG.md");
 
+/// A fixed changelog for tests of the views, which must not change when a
+/// release adds an entry to the real one.
+#[cfg(test)]
+pub const TEST_CHANGELOG: &str = "# Changelog
+
+## v0.38.0 — See what changed outside git
+- `:whatsnew` shows the notes of each release
+- After an upgrade, a notice says so once
+
+## v0.37.0 — Faster lists
+- Big lists scroll without a stall
+- **Sorting** keeps the selection
+
+## v0.36.0 — Port-forwards
+- `shift-f` forwards a port
+
+Earlier versions: https://github.com/charalamposlamprou/k9s-rs/releases
+";
+
 /// Where older notes are.
 pub const EARLIER: &str = "Earlier versions: https://github.com/charalamposlamprou/k9s-rs/releases";
 
@@ -182,6 +201,13 @@ mod tests {
         assert!(versions.contains(&"v0.38.0"));
         assert!(r.iter().all(|r| !r.title.is_empty() && !r.notes.is_empty()), "{r:?}");
         assert!(CHANGELOG.trim_end().ends_with(EARLIER));
+    }
+
+    #[test]
+    fn the_test_changelog_parses() {
+        let r = parse(TEST_CHANGELOG);
+        assert_eq!(r.len(), 3);
+        assert!(TEST_CHANGELOG.trim_end().ends_with(EARLIER));
     }
 
     #[test]

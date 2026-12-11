@@ -777,6 +777,9 @@ pub struct App {
     pub newer_release: Option<String>,
     /// The running version, such as `0.38.0`: `:whatsnew` marks it.
     pub version: &'static str,
+    /// The changelog `:whatsnew` shows: the one compiled in (tests use a
+    /// fixed one, so a release's new entry doesn't change them).
+    pub changelog: &'static str,
     /// A `:ctx` switch is on its way: its connector read the config when it
     /// started.
     switch_pending: bool,
@@ -874,6 +877,7 @@ impl App {
             kept_edit: None,
             newer_release: None,
             version: env!("CARGO_PKG_VERSION"),
+            changelog: crate::model::changelog::CHANGELOG,
             switch_pending: false,
             reloaded_mid_switch: false,
             exec_login: None,

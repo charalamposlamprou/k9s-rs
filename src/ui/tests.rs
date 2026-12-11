@@ -3174,6 +3174,7 @@ fn help_lists_the_whatsnew_command() {
 #[test]
 fn the_whats_new_view_shows_the_notes_and_offers_no_edit() {
     let mut app = app("shop", false);
+    app.changelog = crate::model::changelog::TEST_CHANGELOG;
     app.version = "0.38.0";
     keys(&mut app, ":whatsnew\n");
     let screen = render_at(&mut app, 110, 24);

@@ -39,7 +39,7 @@ impl App {
 
     /// `:whatsnew`: the changelog compiled into the binary, as a document view.
     pub(super) fn open_whats_new(&mut self) -> Vec<Effect> {
-        let notes = crate::model::changelog::parse(crate::model::changelog::CHANGELOG);
+        let notes = crate::model::changelog::parse(self.changelog);
         let lines = crate::model::changelog::lines(&notes, self.version);
         let kind = ResourceKind {
             group: String::new(),
