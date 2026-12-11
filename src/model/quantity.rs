@@ -1,7 +1,7 @@
 //! Kubernetes quantities ("250m", "128Mi") as numbers.
 
 /// The value of a quantity, or `None` if it isn't one.
-fn parse(q: &str) -> Option<f64> {
+pub fn parse(q: &str) -> Option<f64> {
     let q = q.trim();
     let split = q.find(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-')).unwrap_or(q.len());
     let (num, suffix) = q.split_at(split);
