@@ -413,13 +413,13 @@ fn login_needed(failed: ExecFailure, switching: bool) -> AppEvent {
 /// first, so a switch the app asks for on hearing of it already uses it.
 fn config_edited(shared: &SharedConfig, path: &std::path::Path, res: Result<suspend::ConfigEdit, String>) -> AppEvent {
     match res {
-        Ok(suspend::ConfigEdit::Saved(config, warnings)) => {
+        Ok(suspend::ConfigEdit::Saved(config, warnings, help_updated)) => {
             for w in &warnings {
                 tracing::warn!(path = %path.display(), "{w}");
             }
-            tracing::info!(path = %path.display(), "config saved");
+            tracing::info!(path = %path.display(), help_updated, "config saved");
             *shared.write().unwrap_or_else(|e| e.into_inner()) = config.clone();
-            AppEvent::ConfigReloaded { config, warnings }
+            AppEvent::ConfigReloaded { config, warnings, help_updated }
         }
         Ok(suspend::ConfigEdit::Unchanged) => AppEvent::Resumed(Ok("config unchanged".into())),
         Ok(suspend::ConfigEdit::Discarded(e)) => {

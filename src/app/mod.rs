@@ -353,11 +353,12 @@ pub enum AppEvent {
     },
     /// Back from a shell or the editor.
     Resumed(Result<String, String>),
-    /// The config file was edited and saved: the new config, and its
-    /// warnings.
+    /// The config file was edited and saved: the new config, its
+    /// warnings, and whether its help comments were brought up to date.
     ConfigReloaded {
         config: Config,
         warnings: Vec<String>,
+        help_updated: bool,
     },
     /// A config edit that didn't parse was given up; the file is as it
     /// was. The error.
@@ -1476,7 +1477,9 @@ impl App {
                 }
                 Err(e) => self.flash_error(format!("logging in to {context}: {e} (L to try again)")),
             },
-            AppEvent::ConfigReloaded { config, warnings } => return self.reload_config(config, warnings),
+            AppEvent::ConfigReloaded { config, warnings, help_updated } => {
+                return self.reload_config(config, warnings, help_updated);
+            }
             AppEvent::KeptEdit(kept) => {
                 self.kept_edit = kept;
                 self.refresh_config_view();

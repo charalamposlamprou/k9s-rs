@@ -40,7 +40,7 @@ impl App {
     /// apply at once (aliases, guardrails, the pill, the skin, read-only),
     /// in place. A read-only change is set on the same cluster client, so
     /// the views, the namespace, port-forwards and running actions stay.
-    pub fn reload_config(&mut self, config: Config, mut warnings: Vec<String>) -> Vec<Effect> {
+    pub fn reload_config(&mut self, config: Config, mut warnings: Vec<String>, help_updated: bool) -> Vec<Effect> {
         let aliases: Vec<_> = config.aliases.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
         warnings.extend(alias_warnings(&aliases));
         let connected = self.server_version != ServerVersion::NoContext;
@@ -78,9 +78,13 @@ impl App {
         }
         self.refresh_config_view();
         match warnings.split_first() {
+            None if help_updated => self.flash_info("config saved; its help comments were updated"),
             None => self.flash_info("config reloaded"),
-            Some((first, [])) => self.flash_warn(first.clone()),
-            Some((first, rest)) => self.flash_warn(format!("{first} (+{} more)", rest.len())),
+            Some((first, rest)) => {
+                let more = if rest.is_empty() { String::new() } else { format!(" (+{} more)", rest.len()) };
+                let help = if help_updated { " (help comments updated)" } else { "" };
+                self.flash_warn(format!("{first}{more}{help}"));
+            }
         }
         effects
     }
