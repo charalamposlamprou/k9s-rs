@@ -282,11 +282,16 @@ Everything is read from the Kubernetes objects: k9s-rs never calls Argo CD's API
   the row an error until a later one succeeds.
 - **`enter`** shows the resources the app manages (kind, namespace, name, sync, health,
   message). From there `enter`, `d`, `y`, `X` and `l` work on the resource; on one that
-  doesn't exist yet they say so. `esc` goes back.
+  doesn't exist yet they say so. Changes (`s`, `e`, `ctrl-d`, …) are made from the object's
+  own table. An app deployed to another cluster (`spec.destination` other than
+  `in-cluster`) still lists its resources, but they aren't opened or explained here: they
+  say which cluster they're in. `esc` goes back.
 - **`X` explain** says what is wrong, worst first: a failed sync with the resource Argo CD
   rejected, a comparison error (bad repo or path), out-of-sync resources (and that auto-sync
   is off), a degraded resource down to the pod's reason and last output, and, on an
-  app-of-apps, the child Applications that are unhealthy. Healthy apps cost no extra reads.
+  app-of-apps, the child Applications that are unhealthy. Healthy apps cost no extra reads
+  (an app of apps lists its children once). An app on another cluster is explained from its
+  own status, without looking its resources up.
   `k9s-rs explain applications/<name> -n <ns>` prints the same report.
 - **Keys:** `r` refresh, `R` hard refresh, `s` sync and `t` terminate the running sync (see
   the key table). Each asks first, acts on the selected app only, and is refused by
@@ -294,7 +299,7 @@ Everything is read from the Kubernetes objects: k9s-rs never calls Argo CD's API
   The explain view is read-only too in read-only mode: `r` there only refreshes the report.
 
 When `rollouts.argoproj.io` is served, `:rollouts` lists Argo Rollouts, and `enter` shows
-their pods and `l` their logs as for a Deployment. `X` explains a paused Rollout (the step
+their pods (logs from there), as for a Deployment. `X` explains a paused Rollout (the step
 and what it waits for), an aborted one with the failed analysis metric and its job's last
 output. `scale`, `restart` and `rollback` are refused on a Rollout for now
 (`Rollout actions come later`).
