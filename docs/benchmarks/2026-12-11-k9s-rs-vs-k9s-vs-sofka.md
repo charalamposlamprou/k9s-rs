@@ -38,7 +38,18 @@ No scenario timed out for any tool. Startup ranged from 111 to 156 ms for k9s-rs
 
 Filtering, view switching, idle CPU and memory are unchanged within noise (RSS is +0.6 MiB).
 
-Startup is the exception: the median rose from 114 to 132 ms (+18 ms, about 16%), and the whole distribution moved, not just the median (fastest trial 91 to 111 ms, slowest 140 to 156 ms). That puts it back at the 2026-12-06 level and gives up M24's gain. sofka and k9s stayed where they were (136 vs 135 ms, 797 vs 778 ms), so the shift is not the machine. I haven't bisected it. Two differences besides the code could contribute: this run used the installed Homebrew binary (earlier runs used a local `target/release` build), and the cluster has 1533 pods against 1532 plus a different set of workloads (see below). The new startup work in v0.39.0 (more kinds discovered or checked at connect, for Argo and Helm) is the likely cause, but that is a guess until someone measures it.
+Startup is the exception: the median rose from 114 to 132 ms (+18 ms, about 16%), and the whole distribution moved (fastest trial 91 to 111 ms, slowest 140 to 156 ms). sofka and k9s stayed where they were (136 vs 135 ms, 797 vs 778 ms).
+
+### Follow-up: what the startup shift was
+
+A controlled run the same day (all binaries against one cluster, interleaved, 115 trials per version) found:
+
+- **It's the code, not the build.** The Homebrew and local builds of v0.39.0 match (124 / 128 ms median), as do the GitHub asset and a local build of v0.21.0 (118 / 115 ms).
+- **The real code cost is about 6 ms, from one change:** v0.39.0's "what's new" check writes the running version to `state.toml` at startup and flushes it to disk (`F_FULLFSYNC` on macOS) on the main thread, before the first pods request. Time from spawn to the first pods request is about 25 ms in v0.21, v0.30 and v0.38, and 29.9 ms in v0.39; with `state.toml` already holding `0.39.0` it drops back to 25 ms. The write itself measured 5.9 ms median, 4.9 ms of it the flush. The Argo, Rollouts and Helm discovery and the config-help work add nothing measurable.
+- **The benchmark pays it on every launch** (each launch starts with an empty state directory); a real user pays it once per upgrade.
+- **The rest of the +18 ms is session-to-session noise:** within the single controlled session, the same v0.21 binary's median moved between 114 and 125 ms.
+
+The fix moves that write off the startup path (after the first requests); see the v0.39.1 release.
 
 ## Environment
 
