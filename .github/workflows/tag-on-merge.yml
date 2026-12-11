@@ -7,9 +7,13 @@ name: Tag release on merge
 #   release:major   v1.2.3 -> v2.0.0
 # To merge WITHOUT releasing, add the `release:skip` label.
 #
-# This job only decides the version: it bumps Cargo.toml / Cargo.lock to
-# match (dist refuses a tag that disagrees with the crate version), commits
-# that to main, pushes the vX.Y.Z tag, and dispatches release.yml (dist),
+# Every PR also carries a `## What's new` section in its description (checked
+# by whats-new.yml). This job copies it into CHANGELOG.md, which the binary
+# embeds, so the notes ship in the very commit that gets tagged.
+#
+# This job decides the version and writes the notes: it bumps Cargo.toml /
+# Cargo.lock to match (dist refuses a tag that disagrees with the crate
+# version), adds the changelog entry, commits that to main, pushes the vX.Y.Z tag, and dispatches release.yml (dist),
 # which builds every target and publishes the GitHub release, the installers
 # and the Homebrew formula.
 #
@@ -89,6 +93,21 @@ jobs:
           fi
           echo "Next version: $next"
           echo "tag=$next" >> "$GITHUB_OUTPUT"
+
+      - name: Write the release notes into CHANGELOG.md
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+          # Untrusted PR text: only ever passed through the environment.
+          PR_BODY: ${{ github.event.pull_request.body }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          set -euo pipefail
+          if ! notes="$(printf '%s\n' "$PR_BODY" | scripts/release-notes.sh extract)"; then
+            echo "::error::The PR description has no '## What's new' section with bullets, so there are no release notes for ${TAG}."
+            exit 1
+          fi
+          printf '%s\n' "$notes" | scripts/release-notes.sh insert CHANGELOG.md "$TAG" "$PR_TITLE"
+          git diff -- CHANGELOG.md
 
       - name: Bump Cargo.toml and Cargo.lock
         env:

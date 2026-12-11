@@ -594,6 +594,13 @@ dispatches `release.yml` (cargo-dist), which builds every target and publishes
 the GitHub release and the shell installer. `publish-homebrew.yml` then commits
 the updated formula to `Formula/` in this repo.
 
+Each PR description needs a `## What's new` section (the PR template has one):
+a few `- ` bullets saying what a user gets, in plain words. The `What's new`
+check blocks the PR without it, and on merge `tag-on-merge.yml` copies the
+bullets into `CHANGELOG.md` under `## vX.Y.Z — <PR title>` in the release
+commit, so the notes ship in the binary.
+`release:skip` PRs are exempt.
+
 ## Built with
 
 [ratatui](https://ratatui.rs), [kube-rs](https://kube.rs), [tokio](https://tokio.rs)
