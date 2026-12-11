@@ -50,7 +50,9 @@ fn reference(group: &str, kind: &str, name: &str) -> ManagedRef {
         kind: kind.into(),
         namespace: "default".into(),
         name: name.into(),
+        version: "v1".into(),
         out_of_sync: true,
+        requires_pruning: false,
     }
 }
 
@@ -604,17 +606,25 @@ fn no_owner_of_the_record_leaves_out_the_header() {
 fn a_missing_object_will_be_created() {
     let r = drift(&plain_app(), &deployment_ref(), None);
     assert_eq!(r.outcome, DriftOutcome::Missing);
-    assert_eq!(render(&r, now()), ["Deployment/guestbook-ui doesn't exist live: Argo CD will create it.", "", FOOTER]);
+    assert_eq!(render(&r, now()), ["Deployment/guestbook-ui doesn't exist live: Argo CD will create it."]);
     assert_eq!(summary(&r), None);
 }
 
 #[test]
-fn an_object_argo_cd_doesnt_track_is_not_in_git() {
+fn an_object_argo_cd_would_prune_is_not_in_git() {
+    let prune = ManagedRef { requires_pruning: true, ..deployment_ref() };
+    let r = report(&plain_app(), &prune, deployment_live());
+    assert_eq!(r.outcome, DriftOutcome::NotInGit);
+    assert_eq!(render(&r, now()), ["Not in git: Argo CD would prune it."]);
+    assert_eq!(drift(&plain_app(), &prune, None).outcome, DriftOutcome::Missing);
+}
+
+#[test]
+fn an_object_without_a_tracking_label_is_still_compared() {
     let mut live = deployment_live();
     live["metadata"].as_object_mut().unwrap().remove("labels");
     let r = report(&plain_app(), &deployment_ref(), live);
-    assert_eq!(r.outcome, DriftOutcome::NotInGit);
-    assert_eq!(render(&r, now()), ["Not in git: Argo CD would prune it.", "", FOOTER]);
+    assert_eq!(paths(&r), ["metadata.labels"]);
 }
 
 #[test]
@@ -625,10 +635,7 @@ fn server_side_apply_leaves_no_record() {
     let r = report(&plain_app(), &deployment_ref(), live);
     assert_eq!(r.outcome, DriftOutcome::NoRecordSsa);
     assert_eq!(r.applied_by, None);
-    assert_eq!(
-        render(&r, now()),
-        ["Argo CD applies this with server-side apply; there's no record to compare.", "", FOOTER]
-    );
+    assert_eq!(render(&r, now()), ["Argo CD applies this with server-side apply; there's no record to compare."]);
     assert_eq!(summary(&r).unwrap(), "guestbook-ui: no record of what Argo CD applied");
 }
 
@@ -638,6 +645,7 @@ fn no_record_otherwise() {
     live["metadata"]["annotations"].as_object_mut().unwrap().remove(LAST_APPLIED);
     let r = report(&plain_app(), &deployment_ref(), live);
     assert_eq!(r.outcome, DriftOutcome::NoRecord);
+    assert_eq!(render(&r, now()).len(), 1);
     assert_eq!(
         render(&r, now())[0],
         "No record of what was applied (server-side apply, Replace, or an object too large for the annotation); nothing to compare."
@@ -720,7 +728,68 @@ fn a_managed_ref_comes_from_the_apps_status() {
     let r = ManagedRef::from_status(&json!({"group": "apps", "kind": "Deployment", "namespace": "default",
         "name": "guestbook-ui", "status": "OutOfSync", "version": "v1"}));
     assert_eq!(r, deployment_ref());
-    let core =
-        ManagedRef::from_status(&json!({"kind": "Service", "namespace": "default", "name": "dns", "status": "Synced"}));
-    assert_eq!((core.group.as_str(), core.out_of_sync), ("", false));
+    let core = ManagedRef::from_status(&json!({"kind": "Service", "namespace": "default", "name": "dns",
+        "status": "Synced", "version": "v1", "requiresPruning": true}));
+    assert_eq!(
+        (core.group.as_str(), core.version.as_str(), core.out_of_sync, core.requires_pruning),
+        ("", "v1", false, true)
+    );
+}
+
+#[test]
+fn only_line_endings_or_the_final_newline_differing_is_said() {
+    let applied = json!({"apiVersion": "v1", "kind": "ConfigMap",
+        "metadata": {"labels": {"app.kubernetes.io/instance": "guestbook"}, "name": "nginx", "namespace": "default"},
+        "data": {"a": "x\ny\n", "b": "x\ny"}});
+    let mut live = applied.clone();
+    live["metadata"]["annotations"] = json!({LAST_APPLIED: applied.to_string()});
+    live["data"] = json!({"a": "x\r\ny\r\n", "b": "x\ny\n"});
+    let r = report(&plain_app(), &reference("", "ConfigMap", "nginx"), live);
+    assert_eq!(paths(&r), ["data.a", "data.b"]);
+    assert_eq!(
+        render(&r, now()),
+        [
+            "data.a",
+            "only the line endings or the final newline differ",
+            "",
+            "data.b",
+            "only the line endings or the final newline differ",
+            "",
+            FOOTER,
+        ]
+    );
+    assert_eq!(summary(&r).unwrap(), "nginx: 2 fields changed outside git (a, b)");
+}
+
+#[test]
+fn ignore_rule_groups_and_kinds_are_globs() {
+    let mut live = deployment_live();
+    live["spec"]["replicas"] = json!(4);
+    for (group, kind, ignored) in
+        [("*", "Deploy*", true), ("ap*", "*ment", true), ("*.io", "*", false), ("apps", "Stateful*", false)]
+    {
+        let app =
+            app(json!({"ignoreDifferences": [{"group": group, "kind": kind, "jsonPointers": ["/spec/replicas"]}]}));
+        let r = report(&app, &deployment_ref(), live.clone());
+        assert_eq!(r.outcome == DriftOutcome::NoDrift, ignored, "{group} {kind}");
+    }
+}
+
+#[test]
+fn a_record_older_than_argo_cds_server_side_apply_may_be_out_of_date() {
+    let mut live = deployment_live();
+    live["metadata"]["managedFields"].as_array_mut().unwrap().push(json!(
+        {"apiVersion": "apps/v1", "fieldsType": "FieldsV1", "manager": "argocd-controller", "operation": "Apply",
+         "time": "2026-12-11T10:00:00Z", "fieldsV1": {"f:spec": {"f:replicas": {}}}}));
+    let r = report(&plain_app(), &deployment_ref(), live);
+    assert!(r.stale_record);
+    assert_eq!(
+        &render(&r, now())[..3],
+        [
+            "Last applied by Argo CD at 2026-12-11 09:00 UTC (3h ago).",
+            "The record may be out of date: Argo CD now applies this with server-side apply.",
+            "",
+        ]
+    );
+    assert!(!report(&plain_app(), &deployment_ref(), deployment_live()).stale_record);
 }

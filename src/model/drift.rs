@@ -41,15 +41,21 @@ pub struct DriftReport {
     pub outcome: DriftOutcome,
     pub partial_ignores: bool,
     pub out_of_sync: bool,
+    /// Argo CD now applies this server-side, after the record was written.
+    pub stale_record: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ManagedRef {
     pub group: String,
+    /// The API version, to fetch it with.
+    pub version: String,
     pub kind: String,
     pub namespace: String,
     pub name: String,
     pub out_of_sync: bool,
+    /// Argo CD would prune it: it isn't in git.
+    pub requires_pruning: bool,
 }
 
 impl ManagedRef {
@@ -58,10 +64,12 @@ impl ManagedRef {
         let text = |k: &str| r[k].as_str().unwrap_or_default().to_owned();
         ManagedRef {
             group: text("group"),
+            version: text("version"),
             kind: text("kind"),
             namespace: text("namespace"),
             name: text("name"),
             out_of_sync: r["status"] == "OutOfSync",
+            requires_pruning: r["requiresPruning"] == true,
         }
     }
 }
@@ -93,13 +101,12 @@ pub fn drift(app: &DynamicObject, resource: &ManagedRef, live: Option<&DynamicOb
         outcome: DriftOutcome::Missing,
         partial_ignores,
         out_of_sync: resource.out_of_sync,
+        stale_record: false,
     };
     let Some(live) = live else { return report };
     let live = serde_json::to_value(live).unwrap_or_default();
     let meta = &live["metadata"];
-    let tracked = meta["labels"].get("app.kubernetes.io/instance").is_some()
-        || meta["annotations"].get("argocd.argoproj.io/tracking-id").is_some();
-    if !tracked {
+    if resource.requires_pruning {
         report.outcome = DriftOutcome::NotInGit;
         return report;
     }
@@ -110,6 +117,8 @@ pub fn drift(app: &DynamicObject, resource: &ManagedRef, live: Option<&DynamicOb
         return report;
     };
     report.applied_by = record_owner(meta);
+    let recorded_at = report.applied_by.as_ref().and_then(|(_, _, at)| *at);
+    report.stale_record = argo_applied_server_side_at(meta).is_some_and(|ssa| recorded_at.is_none_or(|r| ssa > r));
     let secret = (resource.group.is_empty() && resource.kind == "Secret")
         || (live["kind"] == "Secret" && live["apiVersion"] == "v1");
     if secret {
@@ -129,7 +138,7 @@ fn ignore_rules(app: &DynamicObject, resource: &ManagedRef) -> (Vec<String>, boo
     let mut partial = false;
     for rule in rules.into_iter().flatten() {
         let field = |k: &str| rule[k].as_str().unwrap_or_default();
-        let any_or = |k: &str, want: &str| field(k) == want || field(k) == "*";
+        let any_or = |k: &str, want: &str| glob(field(k), want);
         let unset_or = |k: &str, want: &str| field(k).is_empty() || field(k) == want;
         let applies = any_or("group", &resource.group)
             && any_or("kind", &resource.kind)
@@ -149,15 +158,43 @@ fn ignore_rules(app: &DynamicObject, resource: &ManagedRef) -> (Vec<String>, boo
 /// annotation), whether that is Argo CD, and when.
 fn record_owner(meta: &Value) -> Option<(String, bool, Option<i64>)> {
     let owns = |f: &&Value| f["fieldsV1"]["f:metadata"]["f:annotations"].get(format!("f:{LAST_APPLIED}")).is_some();
-    let time = |f: &Value| f["time"].as_str().and_then(|t| t.parse::<Timestamp>().ok()).map(|t| t.as_second());
+    let time = entry_time;
     let entry = managed_fields(meta).filter(owns).max_by_key(|f| time(f))?;
     let manager = entry["manager"].as_str().unwrap_or_default();
     Some((manager.to_owned(), ARGO_CD.contains(&manager), time(entry)))
 }
 
 fn argo_applies_server_side(meta: &Value) -> bool {
+    argo_ssa_entries(meta).next().is_some()
+}
+
+/// When Argo CD last applied this server-side, if it has.
+fn argo_applied_server_side_at(meta: &Value) -> Option<i64> {
+    argo_ssa_entries(meta).filter_map(entry_time).max()
+}
+
+fn argo_ssa_entries(meta: &Value) -> impl Iterator<Item = &Value> {
     managed_fields(meta)
-        .any(|f| f["operation"] == "Apply" && f["manager"].as_str().is_some_and(|m| ARGO_CD.contains(&m)))
+        .filter(|f| f["operation"] == "Apply" && f["manager"].as_str().is_some_and(|m| ARGO_CD.contains(&m)))
+}
+
+fn entry_time(f: &Value) -> Option<i64> {
+    f["time"].as_str().and_then(|t| t.parse::<Timestamp>().ok()).map(|t| t.as_second())
+}
+
+/// `text` against a pattern where `*` matches anything (`*`, `*.io`, `Deploy*`).
+fn glob(pattern: &str, text: &str) -> bool {
+    let Some((first, rest)) = pattern.split_once('*') else { return pattern == text };
+    let Some(mut text) = text.strip_prefix(first) else { return false };
+    let mut parts: Vec<&str> = rest.split('*').collect();
+    let last = parts.pop().unwrap_or_default();
+    for part in parts {
+        match text.find(part) {
+            Some(i) => text = &text[i + part.len()..],
+            None => return false,
+        }
+    }
+    text.ends_with(last)
 }
 
 fn managed_fields(meta: &Value) -> impl Iterator<Item = &Value> {
@@ -419,6 +456,9 @@ pub fn render(report: &DriftReport, now: i64) -> Vec<String> {
             format!("Last applied by {manager}{when}, not by Argo CD: the comparison is against that.")
         });
     }
+    if report.stale_record {
+        out.push("The record may be out of date: Argo CD now applies this with server-side apply.".to_owned());
+    }
     if report.partial_ignores {
         out.push(PARTIAL_IGNORES.to_owned());
     }
@@ -452,8 +492,10 @@ pub fn render(report: &DriftReport, now: i64) -> Vec<String> {
                 .to_owned(),
         ),
     }
-    out.push(String::new());
-    out.push(FOOTER.to_owned());
+    if matches!(report.outcome, DriftOutcome::Drift(_) | DriftOutcome::NoDrift) {
+        out.push(String::new());
+        out.push(FOOTER.to_owned());
+    }
     out
 }
 
@@ -478,6 +520,9 @@ fn entry_lines(entry: &DriftEntry) -> Vec<String> {
             vec![path.clone(), format!("-  {a}      {APPLIED}"), "+  (removed)".to_owned()]
         }
         DriftEntry::Removed { path, applied: Shown::Hidden } => vec![format!("{path} removed")],
+        DriftEntry::Lines { path, lines } if lines.is_empty() => {
+            vec![path.clone(), "only the line endings or the final newline differ".to_owned()]
+        }
         DriftEntry::Lines { path, lines } => {
             std::iter::once(path.clone()).chain(lines.iter().map(|(c, l)| format!("{c}  {l}"))).collect()
         }
