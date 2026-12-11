@@ -22,28 +22,55 @@ pub struct Release {
 }
 
 /// The releases in `text`, in file order (newest first): `## vX.Y.Z — title`
-/// headings, each followed by `- ` bullets. Anything else is skipped.
+/// headings, each followed by `- ` or `* ` bullets. A bullet's indented
+/// continuation lines and nested bullets are part of it (joined by a
+/// space). Fenced code, other `## ` headings and anything else are skipped.
 pub fn parse(text: &str) -> Vec<Release> {
     let mut out: Vec<Release> = Vec::new();
-    for line in text.lines().map(str::trim) {
+    let mut fenced = false;
+    // Whether the last line was a bullet or its continuation.
+    let mut open = false;
+    for line in text.lines().map(str::trim_end) {
+        let body = line.trim_start();
+        if body.starts_with("```") {
+            fenced = !fenced;
+            continue;
+        }
+        if fenced {
+            continue;
+        }
+        let indented = line.len() != body.len();
         if let Some(head) = line.strip_prefix("## ") {
+            open = false;
             let (version, title) = head.split_once(" — ").unwrap_or((head, ""));
-            let version = version.trim();
-            match Version::parse(version) {
-                Some(v) => {
-                    out.push(Release { version: v.to_string(), title: title.trim().to_owned(), notes: Vec::new() })
-                }
-                // Not a release heading: its bullets belong to no release.
-                None => out.push(Release { version: String::new(), title: String::new(), notes: Vec::new() }),
+            if let Some(v) = Version::parse(version) {
+                out.push(Release { version: v.to_string(), title: title.trim().to_owned(), notes: Vec::new() });
             }
-        } else if let Some(note) = line.strip_prefix("- ")
-            && let Some(last) = out.last_mut()
-        {
-            last.notes.push(note.trim().to_owned());
+            continue;
+        }
+        let Some(last) = out.last_mut() else { continue };
+        let bullet = body.strip_prefix("- ").or_else(|| body.strip_prefix("* "));
+        match bullet {
+            Some(note) if !indented || !open => {
+                last.notes.push(note.trim().to_owned());
+                open = true;
+            }
+            _ if open && indented && !body.is_empty() => {
+                let more = bullet.unwrap_or(body).trim();
+                if let Some(n) = last.notes.last_mut() {
+                    n.push(' ');
+                    n.push_str(more);
+                }
+            }
+            _ => open = false,
         }
     }
-    out.retain(|r| !r.version.is_empty());
     out
+}
+
+/// `text` without `**` bold markers (backticks stay).
+fn plain(text: &str) -> String {
+    text.replace("**", "")
 }
 
 /// The `:whatsnew` document: a heading line and the bullets per release,
@@ -53,8 +80,8 @@ pub fn lines(releases: &[Release], current: &str) -> Vec<String> {
     let mut out = Vec::new();
     for r in releases {
         let mark = if current.as_deref() == Some(r.version.as_str()) { " (current)" } else { "" };
-        out.push(format!("{} — {}{mark}", r.version, r.title));
-        out.extend(r.notes.iter().map(|n| format!("  - {n}")));
+        out.push(format!("{} — {}{mark}", r.version, plain(&r.title)));
+        out.extend(r.notes.iter().map(|n| format!("  - {}", plain(n))));
         out.push(String::new());
     }
     out.push(EARLIER.to_owned());
@@ -109,6 +136,42 @@ mod tests {
         assert_eq!(r, vec![Release { version: "v0.2.0".into(), title: "Second".into(), notes: vec!["one".into()] }]);
     }
 
+    fn notes(text: &str) -> Vec<String> {
+        parse(&format!("## v0.1.0 — T\n{text}")).remove(0).notes
+    }
+
+    #[test]
+    fn parse_skips_fenced_code() {
+        assert_eq!(notes("- a\n```\n- not\n## v9.9.9 — no\n```\n- b\n"), vec!["a", "b"]);
+    }
+
+    #[test]
+    fn parse_joins_continuation_lines_and_nested_bullets_to_their_bullet() {
+        assert_eq!(notes("- a\n  more of a\n  - nested\n- b\n"), vec!["a more of a nested", "b"]);
+        assert_eq!(notes("- a\n\n  not part\n- b"), vec!["a", "b"]);
+    }
+
+    #[test]
+    fn parse_accepts_star_bullets() {
+        assert_eq!(notes("* a\n- b\n"), vec!["a", "b"]);
+    }
+
+    #[test]
+    fn parse_ignores_headings_that_are_not_releases() {
+        let r = parse("## v0.2.0 — Two\n- a\n## Notes\n- b\n## v0.1.0 — One\n- c\n");
+        assert_eq!(r.len(), 2);
+        assert_eq!(r[0].notes, vec!["a", "b"]);
+        assert_eq!(r[1].notes, vec!["c"]);
+    }
+
+    #[test]
+    fn lines_strip_bold_but_keep_backticks() {
+        let r = parse("## v0.1.0 — **T**\n- **bold** and `code`\n");
+        let l = lines(&r, "0.1.0");
+        assert_eq!(l[0], "v0.1.0 — T (current)");
+        assert_eq!(l[1], "  - bold and `code`");
+    }
+
     #[test]
     fn the_embedded_changelog_has_every_backfilled_version_newest_first() {
         let r = parse(CHANGELOG);
@@ -117,7 +180,7 @@ mod tests {
         assert!(parsed.windows(2).all(|w| w[0] > w[1]), "{versions:?}");
         assert_eq!(versions.last(), Some(&"v0.30.0"));
         assert!(versions.contains(&"v0.38.0"));
-        assert!(r.iter().all(|r| !r.title.is_empty() && (2..=5).contains(&r.notes.len())), "{r:?}");
+        assert!(r.iter().all(|r| !r.title.is_empty() && !r.notes.is_empty()), "{r:?}");
         assert!(CHANGELOG.trim_end().ends_with(EARLIER));
     }
 
