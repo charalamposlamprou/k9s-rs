@@ -3973,6 +3973,17 @@ fn whatsnew_for_a_build_not_in_the_changelog_opens_without_a_mark() {
 }
 
 #[test]
+fn the_upgrade_notice_does_not_hide_a_config_warning() {
+    let mut app = app();
+    app.flash_config_warnings(&["bad key".to_string()]);
+    app.flash_upgrade_notice("updated to v0.39.0");
+    assert_eq!(app.flash.as_ref().map(|f| f.text.as_str()), Some("bad key"));
+    let mut app = self::app();
+    app.flash_upgrade_notice("updated to v0.39.0");
+    assert_eq!(app.flash.as_ref().map(|f| f.text.as_str()), Some("updated to v0.39.0"));
+}
+
+#[test]
 fn e_in_the_whats_new_view_edits_nothing() {
     let mut app = app();
     type_str(&mut app, ":whatsnew\n");

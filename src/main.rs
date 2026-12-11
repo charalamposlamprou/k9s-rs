@@ -144,9 +144,10 @@ fn main() -> Result<()> {
     let now = k9s_rs::model::age::now();
     let update = update::Plan::at_startup(state_path.as_deref(), config.update_check, env!("CARGO_PKG_VERSION"), now);
     app.newer_release = update.cached.clone();
-    // After an upgrade, once: the notice never blocks a key.
+    // After an upgrade, once: the notice never blocks a key, nor hides a
+    // config warning.
     if let Some(note) = k9s_rs::model::changelog::on_start(state_path.as_deref(), &state, env!("CARGO_PKG_VERSION")) {
-        app.flash_info(note);
+        app.flash_upgrade_notice(note);
     }
     let memory = tui::Memory { path: state_path, state, update: update.due(now) };
     let login = tui::kube_login(args.kubeconfig.clone());

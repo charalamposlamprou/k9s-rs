@@ -1688,6 +1688,14 @@ impl App {
         self.dirty = true;
     }
 
+    /// The notice after an upgrade, unless something more urgent (a config
+    /// warning) is already showing: that one isn't hidden.
+    pub fn flash_upgrade_notice(&mut self, text: impl Into<String>) {
+        if self.flash.is_none() {
+            self.flash_info(text);
+        }
+    }
+
     pub fn flash_info(&mut self, text: impl Into<String>) {
         self.flash_at(FlashLevel::Info, text);
     }
