@@ -209,6 +209,8 @@ fn a_failed_latest_operation_says_why_and_names_each_failed_resource() {
         ],
         "the Service that synced is not listed"
     );
+    // Auto-sync is on without self-heal, but it's the sync that fails: no word on drift.
+    assert_eq!(find(&found, "1 resource OutOfSync").detail, "Deployment sync-failed/sync-failed-helm-guestbook");
 }
 
 #[test]
@@ -494,8 +496,11 @@ fn a_sync_error_repeating_the_failed_operation_is_left_to_that_finding() {
 fn an_app_of_apps_lists_a_drifted_child_app_among_its_out_of_sync_resources() {
     let a = root(&[("example.guestbook", "OutOfSync"), ("example.ok", "Synced")]);
     let found = app_findings(&a, &[], &[], NOW);
-    let detail = &find(&found, "1 resource OutOfSync").detail;
-    assert_eq!(detail.lines().next(), Some("Application argocd/example.guestbook"));
+    assert_eq!(
+        find(&found, "1 resource OutOfSync").detail,
+        "Application argocd/example.guestbook\n\
+         auto-sync is on without self-heal: changes made outside git stay until the next git change"
+    );
 }
 
 #[test]
@@ -1177,4 +1182,21 @@ fn an_out_of_sync_app_with_auto_sync_but_no_self_heal_says_drift_stays() {
     );
     assert_eq!(detail(json!({"automated": {"selfHeal": true}})), "Rollout rollouts/canary-paused");
     assert_eq!(detail(json!({})), "Rollout rollouts/canary-paused\nauto-sync is off");
+    // While a sync runs, or after one failed, drift is not what keeps it OutOfSync.
+    for phase in ["Running", "Terminating", "Failed", "Error"] {
+        let mut a = app_with_rollout("canary-paused", "Healthy", json!({"automated": {}}));
+        a.data["status"]["operationState"] =
+            json!({"phase": phase, "message": "m", "startedAt": ts(-30), "finishedAt": ts(-10)});
+        let found = app_findings(&a, &[], &[], NOW);
+        assert_eq!(find(&found, "1 resource OutOfSync").detail, "Rollout rollouts/canary-paused", "{phase}");
+    }
+}
+
+#[test]
+fn an_apps_rollout_paused_on_an_inconclusive_analysis_says_so() {
+    let mut r = canary_paused();
+    r.data["status"]["pauseConditions"] = json!([{"reason": "InconclusiveAnalysisRun", "startTime": ts(-600)}]);
+    let found = app_findings(&paused_app(), &[], &[r], NOW);
+    let f = find(&found, "Rollout rollouts/canary-paused paused at step 1/2 (50%), analysis inconclusive");
+    assert_eq!((f.severity, f.detail.as_str()), (Severity::Warn, "paused 10m ago"));
 }

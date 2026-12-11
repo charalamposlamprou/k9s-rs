@@ -352,3 +352,49 @@ async fn explain_an_application_says_where_its_rollout_is_paused() {
          \x20 paused 5m ago\n"
     );
 }
+
+#[tokio::test]
+async fn explain_a_healthy_application_with_a_progressing_rollout_has_no_problems_and_a_note() {
+    let c = canary_demo_cluster();
+    let finished = k8s_openapi::jiff::Timestamp::from_second(1_800_000_000 - 300).unwrap().to_string();
+    c.replace(
+        "applications",
+        obj(json!({"apiVersion": "argoproj.io/v1alpha1", "kind": "Application",
+            "metadata": {"name": "canary-demo", "namespace": "argocd", "uid": "uid-canary-demo"},
+            "spec": {"source": {"path": "canary", "targetRevision": "HEAD", "repoURL": "https://example.com/r.git"},
+                "syncPolicy": {"automated": {"selfHeal": true}}},
+            "status": {"health": {"status": "Healthy"},
+                "operationState": {"phase": "Succeeded", "startedAt": finished, "finishedAt": finished},
+                "resources": [
+                    {"group": "argoproj.io", "health": {"status": "Progressing"},
+                     "kind": "Rollout", "name": "canary-demo", "namespace": "canary-demo",
+                     "status": "Synced", "version": "v1alpha1"}],
+                "sync": {"revision": "4e8c8441d2b0a6c3f5e7d9b1a3c5e7f9a1b3c5d7", "status": "Synced"}}})),
+    );
+    let steps: Vec<serde_json::Value> = (0..8)
+        .map(|i| if i % 2 == 0 { json!({"setWeight": 20 * (i / 2 + 1)}) } else { json!({"pause": {}}) })
+        .collect();
+    c.replace(
+        "rollouts",
+        obj(json!({"apiVersion": "argoproj.io/v1alpha1", "kind": "Rollout",
+            "metadata": {"name": "canary-demo", "namespace": "canary-demo", "uid": "uid-rollout"},
+            "spec": {"replicas": 1, "strategy": {"canary": {"steps": steps}}},
+            "status": {"phase": "Progressing", "currentStepIndex": 2}})),
+    );
+    let req = Request { target: Some("application/canary-demo".into()), all: false, namespace: "argocd".into() };
+    let mut out = Vec::new();
+    let outcome = run(&c, &req, None, false, 1_800_000_000, &mut out).await;
+    let text = String::from_utf8(out).unwrap();
+    assert_eq!(outcome.exit_code(), 0, "{outcome:?} {text}");
+    assert_eq!(
+        text,
+        "explain application/canary-demo · no findings\n\
+         \n\
+         Application/canary-demo is Synced and Healthy (revision 4e8c844)\n\
+         \n\
+         i No problems found\n\
+         i last sync Succeeded 5m ago at 4e8c844\n\
+         Owner / rollout\n\
+         i Rollout canary-demo/canary-demo at canary step 2/8 (20%)\n"
+    );
+}

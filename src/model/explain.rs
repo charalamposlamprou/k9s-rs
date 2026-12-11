@@ -340,7 +340,7 @@ pub fn explain(input: &ExplainInput) -> Vec<Finding> {
     if out.iter().any(Finding::counts) {
         out.retain(|f| f.group != Group::Healthy || f.title == TIMED_OUT || f.title.starts_with(argo::IN_CLUSTER));
     }
-    if out.iter().all(|f| f.group == Group::Healthy) {
+    if out.iter().all(|f| f.group == Group::Healthy || f.note) {
         out.insert(0, finding(Severity::Info, "No problems found", "", Evidence::None).in_group(Group::Healthy));
     }
     // Grouped, worst first within a group. Stable: rule order survives within a severity.

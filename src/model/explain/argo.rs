@@ -61,8 +61,10 @@ impl Resource<'_> {
         self.group == "argoproj.io" && self.kind == "Application"
     }
 
-    fn is_rollout(&self) -> bool {
-        self.group == "argoproj.io" && self.kind == "Rollout"
+    /// A Rollout Argo CD says is Suspended (paused) or Progressing: where it
+    /// is in its update is read from it.
+    fn is_rollout_under_way(&self) -> bool {
+        self.group == "argoproj.io" && self.kind == "Rollout" && matches!(self.health, "Suspended" | "Progressing")
     }
 
     /// Its health is a problem: not Healthy, Progressing or Suspended.
@@ -123,7 +125,7 @@ pub fn rollout_candidates(app: &DynamicObject) -> Vec<(String, String)> {
     }
     resources(app)
         .into_iter()
-        .filter(|r| r.is_rollout() && matches!(r.health, "Suspended" | "Progressing"))
+        .filter(Resource::is_rollout_under_way)
         .map(|r| (r.namespace.into(), r.name.into()))
         .collect()
 }
@@ -143,7 +145,8 @@ fn paused_place(s: &RolloutSummary) -> String {
 }
 
 /// An app's Rollout `r`, read as `ro`: paused (a warning: it waits for a
-/// promote, or resumes by itself after a timed pause step), else where its
+/// promote, resumes by itself after a timed pause step, or waits on an
+/// inconclusive analysis), else where its
 /// update is (a note).
 fn rollout_place_finding(r: &Resource, ro: &DynamicObject, now: i64) -> Finding {
     let d = &ro.data;
@@ -155,8 +158,12 @@ fn rollout_place_finding(r: &Resource, ro: &DynamicObject, now: i64) -> Finding 
     if by_hand || !conditions.is_empty() {
         let at_step = conditions.iter().all(|c| c["reason"].as_str() == Some("CanaryPauseStep"));
         let timed = s.step.filter(|_| !by_hand && at_step).and_then(|(index, _)| pause_duration(ro, index));
+        let inconclusive = conditions
+            .iter()
+            .any(|c| matches!(c["reason"].as_str(), Some("InconclusiveAnalysisRun" | "AnalysisRunInconclusive")));
         let until = match timed {
             Some(dur) => format!("resumes by itself after {dur}"),
+            None if inconclusive => "analysis inconclusive".to_owned(),
             None => "until promoted".to_owned(),
         };
         let since = conditions
@@ -292,8 +299,11 @@ fn own_findings(
         // Then nothing will bring it back by itself.
         match summary.auto_sync {
             "off" => lines.push("auto-sync is off".into()),
-            // Argo CD syncs only when git changes: drift made by hand stays.
-            "on" | "on+prune" => lines.push(NO_SELF_HEAL.into()),
+            // Argo CD syncs only when git changes: drift made by hand stays. Not
+            // while a sync runs, or after one failed: that is what keeps it OutOfSync.
+            "on" | "on+prune" if !matches!(text("phase"), "Running" | "Terminating" | "Failed" | "Error") => {
+                lines.push(NO_SELF_HEAL.into())
+            }
             _ => {}
         }
         out.push(finding(Severity::Warn, title, lines.join("\n"), this.clone()));
@@ -333,7 +343,7 @@ fn own_findings(
         Vec::new()
     } else {
         all.iter()
-            .filter(|r| r.is_rollout() && matches!(r.health, "Suspended" | "Progressing"))
+            .filter(|r| r.is_rollout_under_way())
             .filter_map(|r| {
                 let ro = rollouts.iter().find(|o| {
                     o.metadata.name.as_deref() == Some(r.name)
