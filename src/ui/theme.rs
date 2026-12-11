@@ -10,8 +10,7 @@ use std::sync::RwLock;
 
 use ratatui::style::{Color, Modifier, Style};
 
-use crate::config::{BadgeColor, Skin};
-use crate::model::identity::Env;
+use crate::config::Skin;
 use crate::model::row::Health;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,19 +38,10 @@ pub struct Palette {
     pub cursor_modifier: Modifier,
     /// The name of a row that just changed.
     pub changed: Color,
-    /// Context badges, (background, text), by [`BadgeColor`]: red, amber,
-    /// green, blue.
-    pub badges: [(Color, Color); 4],
-    /// The context pill's background, by guessed environment. A guessed
-    /// prod or staging uses the red or amber badge, so it matches a
-    /// configured `badge = "prod"` or `"staging"`.
-    pub env_dev: Color,
-    /// Subtle: a context that says nothing about its environment.
-    pub env_neutral: Color,
-    /// Text on the dev pill.
-    pub on_env: Color,
-    /// Text on the neutral pill.
-    pub on_env_neutral: Color,
+    /// The context pill's background: subtle, the same for every context.
+    pub pill: Color,
+    /// Text on the context pill.
+    pub on_pill: Color,
     /// The container names before the lines of an all-containers log
     /// view, by container index (round): distinct, and clear of the
     /// warn and error colours.
@@ -74,16 +64,8 @@ impl Palette {
             cursor_fg: Color::Indexed(255),       // near-white
             cursor_modifier: Modifier::BOLD,
             changed: Color::Indexed(177), // violet
-            badges: [
-                (Color::Indexed(160), Color::Indexed(231)),
-                (Color::Indexed(214), Color::Black),
-                (Color::Indexed(28), Color::Indexed(231)),
-                (Color::Indexed(25), Color::Indexed(231)),
-            ],
-            env_dev: Color::Indexed(114),     // green
-            env_neutral: Color::Indexed(240), // grey
-            on_env: Color::Black,
-            on_env_neutral: Color::Indexed(255),
+            pill: Color::Indexed(240),    // grey
+            on_pill: Color::Indexed(255),
             // Sky blue, lavender, green, tan, pink, cyan.
             containers: [
                 Color::Indexed(75),
@@ -111,17 +93,8 @@ impl Palette {
             cursor_fg: Color::Indexed(235),       // near-black
             cursor_modifier: Modifier::BOLD,
             changed: Color::Indexed(90), // dark magenta
-            badges: [
-                (Color::Indexed(160), Color::Indexed(231)),
-                (Color::Indexed(172), Color::Black),
-                (Color::Indexed(28), Color::Indexed(231)),
-                (Color::Indexed(25), Color::Indexed(231)),
-            ],
-            // Saturated enough to stand out on white, with white text.
-            env_dev: Color::Indexed(28),
-            env_neutral: Color::Indexed(247), // mid grey
-            on_env: Color::Indexed(231),
-            on_env_neutral: Color::Indexed(235),
+            pill: Color::Indexed(247),   // mid grey
+            on_pill: Color::Indexed(235),
             // Blue, magenta, green, brown, teal, slate.
             containers: [
                 Color::Indexed(25),
@@ -153,17 +126,8 @@ impl Palette {
             cursor_fg: Color::Reset,
             cursor_modifier: Modifier::BOLD.union(Modifier::UNDERLINED),
             changed: Color::LightMagenta,
-            badges: [
-                (Color::Red, Color::White),
-                (Color::Yellow, Color::Black),
-                (Color::Green, Color::Black),
-                (Color::Blue, Color::White),
-            ],
-            // Black reads on green; the TAG says the rest.
-            env_dev: Color::LightGreen,
-            env_neutral: Color::DarkGray,
-            on_env: Color::Black,
-            on_env_neutral: Color::White,
+            pill: Color::DarkGray,
+            on_pill: Color::White,
             containers: [
                 Color::LightBlue,
                 Color::LightMagenta,
@@ -243,23 +207,11 @@ pub fn info() -> Style {
     Style::new().fg(current().ok).add_modifier(Modifier::BOLD)
 }
 
-/// A context badge: bold text on its colour.
-pub fn badge(color: BadgeColor) -> Style {
-    let (bg, fg) = current().badges[color as usize];
-    Style::new().fg(fg).bg(bg).add_modifier(Modifier::BOLD)
-}
-
-/// The header's context pill: bold, on its environment's colour.
-pub fn env_pill(env: Env) -> Style {
+/// The header's context pill: bold, on the same subtle colour for every
+/// context.
+pub fn context_pill() -> Style {
     let p = current();
-    let (bg, fg) = match env {
-        Env::Prod => return badge(BadgeColor::Red),
-        Env::Staging => return badge(BadgeColor::Amber),
-        Env::Dev => (p.env_dev, p.on_env),
-        Env::Neutral => (p.env_neutral, p.on_env_neutral),
-        Env::Custom(color) => return badge(color),
-    };
-    Style::new().fg(fg).bg(bg).add_modifier(Modifier::BOLD)
+    Style::new().fg(p.on_pill).bg(p.pill).add_modifier(Modifier::BOLD)
 }
 
 /// The header's namespace pill: bold in the accent, on no background, so
@@ -420,23 +372,12 @@ mod tests {
     }
 
     #[test]
-    fn light_pills_read_on_their_colour_and_on_white() {
-        let p = Palette::light();
-        let white = Color::Indexed(231);
-        let pills = [
-            ("prod", p.badges[BadgeColor::Red as usize]),
-            ("staging", p.badges[BadgeColor::Amber as usize]),
-            ("green", p.badges[BadgeColor::Green as usize]),
-            ("blue", p.badges[BadgeColor::Blue as usize]),
-            ("dev", (p.env_dev, p.on_env)),
-            ("neutral", (p.env_neutral, p.on_env_neutral)),
-        ];
-        for (name, (bg, fg)) in pills {
-            assert!(contrast(bg, fg) >= 4.5, "{name}: text {:.2}:1", contrast(bg, fg));
-            assert!(contrast(bg, white) >= 2.0, "{name}: pill against white {:.2}:1", contrast(bg, white));
+    fn the_context_pill_reads_on_its_colour() {
+        for (name, p) in [("dark", Palette::dark()), ("light", Palette::light())] {
+            assert!(contrast(p.pill, p.on_pill) >= 4.5, "{name}: text {:.2}:1", contrast(p.pill, p.on_pill));
         }
-        // Light no longer reuses dark's pale green.
-        assert_ne!(p.env_dev, Palette::dark().env_dev);
+        let (light, white) = (Palette::light(), Color::Indexed(231));
+        assert!(contrast(light.pill, white) >= 2.0, "light pill against white {:.2}:1", contrast(light.pill, white));
     }
 
     #[test]

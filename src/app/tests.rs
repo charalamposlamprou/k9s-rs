@@ -3991,6 +3991,20 @@ fn config_names_a_newer_release_and_the_update_check() {
 }
 
 #[test]
+fn config_says_the_old_badge_keys_can_go() {
+    const LINE: &str = "badge and badge_color are no longer used; you can remove them";
+    let mut app = configured("[[context]]\nmatch = \"*\"\nbadge = \"prod\"\nbadge_color = \"red\"\nalias = \"x\"\n");
+    type_str(&mut app, ":config\n");
+    let lines = config_lines(&app);
+    assert_eq!(lines.iter().filter(|l| *l == LINE).count(), 1, "{lines:?}");
+    assert!(!lines.iter().any(|l| l.starts_with("badge ") && l != LINE), "no badge setting: {lines:?}");
+    assert!(lines.iter().any(|l| l.starts_with("alias") && l.contains('x')), "{lines:?}");
+    let mut app = configured("[[context]]\nmatch = \"*\"\nalias = \"x\"\n");
+    type_str(&mut app, ":config\n");
+    assert!(!config_lines(&app).iter().any(|l| l.contains("badge")));
+}
+
+#[test]
 fn config_is_a_document_view_that_goes_back() {
     let mut app = configured("");
     type_str(&mut app, ":config\n");
@@ -4055,10 +4069,9 @@ fn a_reloaded_config_applies_at_once() {
     let mut app = configured("");
     let effects = reloaded(
         &mut app,
-        "skin = \"light\"\n[aliases]\nweb = \"pods shop app=web\"\n[[context]]\nmatch = \"kind-dev\"\nbadge = \"lab\"\nbadge_color = \"blue\"\nalias = \"devbox\"\n[[guardrail]]\ndeny = true\nactions = [\"delete\"]\n",
+        "skin = \"light\"\n[aliases]\nweb = \"pods shop app=web\"\n[[context]]\nmatch = \"kind-dev\"\nalias = \"devbox\"\n[[guardrail]]\ndeny = true\nactions = [\"delete\"]\n",
         &[],
     );
-    assert_eq!(app.settings.badge, Some(("LAB".into(), crate::config::BadgeColor::Blue)));
     assert_eq!(app.settings.alias.as_deref(), Some("devbox"));
     assert_eq!(app.settings.guardrails.len(), 1);
     assert!(app.registry.is_alias("web"));
@@ -4075,7 +4088,7 @@ fn a_reloaded_config_applies_at_once() {
     // And dropped aliases go.
     reloaded(&mut app, "", &[]);
     assert!(!app.registry.is_alias("web"));
-    assert!(app.settings.guardrails.is_empty() && app.settings.badge.is_none());
+    assert!(app.settings.guardrails.is_empty() && app.settings.alias.is_none());
 }
 
 #[test]
@@ -4202,7 +4215,7 @@ fn a_reload_during_a_ctx_switch_applies_to_the_new_context() {
     let effects = type_str(&mut app, ":ctx prod\n");
     assert_eq!(switches(&effects), ["prod"]);
     // The connector read the old file; the new one makes prod read-only.
-    reloaded(&mut app, "[[context]]\nmatch = \"prod\"\nreadonly = true\nbadge = \"live\"\n", &[]);
+    reloaded(&mut app, "[[context]]\nmatch = \"prod\"\nreadonly = true\nalias = \"live\"\n", &[]);
     let old = Settings::default();
     let effects = app.update(AppEvent::ContextSwitched {
         info: ClusterInfo { context: "prod".into(), ..FakeCluster::info() },
@@ -4211,7 +4224,7 @@ fn a_reload_during_a_ctx_switch_applies_to_the_new_context() {
         remembered: Remembered::default(),
     });
     assert!(app.readonly, "the app follows the new file");
-    assert_eq!(app.settings.badge.as_ref().map(|b| b.0.as_str()), Some("LIVE"));
+    assert_eq!(app.settings.alias.as_deref(), Some("live"));
     assert_eq!(cluster_readonly(&effects), [true], "and the cluster too: {effects:?}");
 }
 
@@ -4232,25 +4245,24 @@ fn a_switch_without_a_reload_keeps_the_connectors_settings() {
 }
 
 #[test]
-fn a_reload_refreshes_the_pills_of_an_open_contexts_table() {
+fn a_reload_refreshes_the_aliases_of_an_open_contexts_table() {
     let contexts = vec![
         ClusterInfo { context: "payments-eu".into(), ..FakeCluster::info() },
         ClusterInfo { context: "sandbox".into(), ..FakeCluster::info() },
     ];
     let mut app = App::picker(contexts, false, None, Config::default());
-    let pill = |app: &App, name: &str| match app.top() {
+    let alias = |app: &App, name: &str| match app.top() {
         Some(View::Table(t)) => (0..t.model.len())
             .filter_map(|i| t.model.row(i))
             .find(|r| r.name == name)
-            .and_then(|r| r.pill.clone())
+            .and_then(|r| r.alias.clone())
             .unwrap(),
         _ => panic!("no table"),
     };
-    assert_eq!(pill(&app, "payments-eu").tag, None);
-    reloaded(&mut app, "[[context]]\nmatch = \"payments-*\"\nbadge = \"prod\"\nalias = \"pay\"\n", &[]);
-    let p = pill(&app, "payments-eu");
-    assert_eq!((p.tag.as_deref(), p.alias.as_str()), (Some("PROD"), "pay"));
-    assert_eq!(pill(&app, "sandbox").tag, None);
+    assert_eq!(alias(&app, "payments-eu"), "payments-eu");
+    reloaded(&mut app, "[[context]]\nmatch = \"payments-*\"\nalias = \"pay\"\n", &[]);
+    assert_eq!(alias(&app, "payments-eu"), "pay");
+    assert_eq!(alias(&app, "sandbox"), "sandbox");
 }
 
 #[test]

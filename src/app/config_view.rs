@@ -123,6 +123,9 @@ impl App {
         if let Some(v) = &self.newer_release {
             lines.push(format!("newer release: {v} — brew upgrade k9s-rs"));
         }
+        if self.config.old_badge_keys {
+            lines.push("badge and badge_color are no longer used; you can remove them".into());
+        }
         lines.push(String::new());
         let width = explained.iter().map(|e| e.key.len()).max().unwrap_or(0);
         let value = explained.iter().map(|e| e.value.chars().count()).max().unwrap_or(0);

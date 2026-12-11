@@ -2,4 +2,4 @@
 source: src/ui/tests.rs
 expression: wide
 ---
-" PROD payments-eu   payments                   ● live  READONLY  ⇄ 2  user ops-readonly  cluster payments-main  k8s 1.31"
+" payments-eu   payments                        ● live  READONLY  ⇄ 2  user ops-readonly  cluster payments-main  k8s 1.31"

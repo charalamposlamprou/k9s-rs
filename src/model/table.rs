@@ -512,7 +512,7 @@ impl TableModel {
 
 /// What a row sorts by on NAME: a context's alias, else its name.
 fn sort_name(row: &Row) -> &str {
-    row.pill.as_ref().map_or(&row.name, |p| &p.alias)
+    row.alias.as_ref().unwrap_or(&row.name)
 }
 
 fn op_time(cell: &str) -> Option<i64> {

@@ -416,7 +416,7 @@ impl ColumnSet {
             container_info,
             default_container,
             owner,
-            pill: None,
+            alias: None,
             current: false,
             kind: None,
             cluster: None,
