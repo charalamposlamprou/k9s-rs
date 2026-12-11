@@ -512,7 +512,7 @@ fn fit_columns<'a>(
     (layout, cut, col_offset, hidden)
 }
 
-/// The picker's columns: CONTEXT (the chip, then the alias), then
+/// The picker's columns: CONTEXT (the alias), then
 /// NAMESPACE, CLUSTER and FULL NAME, as wide as their content; a column
 /// with nothing in it (no context needs its full name) is left out. Too
 /// wide, FULL NAME gives way first (cut, then gone), then CLUSTER and
@@ -520,12 +520,9 @@ fn fit_columns<'a>(
 /// Nothing scrolls sideways.
 fn picker_layout(model: &TableModel, width: u16) -> Vec<Col<'_>> {
     let rows = model.rows();
-    let context = |r: &Row| {
-        let alias = r.pill.as_ref().map_or(r.name.width(), |p| p.alias.width());
-        alias + r.pill.as_ref().and_then(|p| p.chip()).map_or(0, |c| c.width() + 3)
-    };
     // +2: room for the sort arrow.
-    let ctx_w = rows.iter().map(|r| context(r)).max().unwrap_or(0).max("CONTEXT".len() + 2);
+    let ctx_w =
+        rows.iter().map(|r| r.alias.as_ref().unwrap_or(&r.name).width()).max().unwrap_or(0).max("CONTEXT".len() + 2);
     let mut layout: Vec<Col> = vec![("CONTEXT", ctx_w as u16, ColKind::Text, SortKey::Name, None, false)];
     for (i, c) in model.columns.columns.iter().enumerate() {
         let content = rows.iter().map(|r| r.cells.get(i).map_or(0, |s| s.width())).max().unwrap_or(0);
@@ -556,20 +553,13 @@ fn picker_layout(model: &TableModel, width: u16) -> Vec<Col<'_>> {
     layout
 }
 
-/// A cell of the picker, at (x, y, width). CONTEXT is the chip on its
-/// colour, a space, then the alias in the row's style, which loses its
-/// start if it must. FULL NAME is dim and loses its start too: its end
+/// A cell of the picker, at (x, y, width). CONTEXT is the alias in the
+/// row's style, which loses its start if it must. FULL NAME is dim and loses its start too: its end
 /// tells contexts apart. The others lose their end.
 fn picker_cell(buf: &mut Buffer, (x, y, w): (u16, u16, u16), row: &Row, cell: Option<usize>, last: bool, style: Style) {
     let Some(c) = cell else {
-        let (mut x, mut room) = (x, w);
-        if let Some((chip, env)) = row.pill.as_ref().and_then(|p| Some((p.chip()?, p.env))) {
-            buf.set_stringn(x, y, format!(" {chip} "), room as usize, theme::env_pill(env));
-            let used = (chip.width() as u16 + 3).min(room);
-            (x, room) = (x + used, room - used);
-        }
-        let alias = row.pill.as_ref().map_or(row.name.as_str(), |p| p.alias.as_str());
-        buf.set_stringn(x, y, super::cut_start(alias, room as usize), room as usize, style);
+        let alias = row.alias.as_deref().unwrap_or(&row.name);
+        buf.set_stringn(x, y, super::cut_start(alias, w as usize), w as usize, style);
         return;
     };
     let text = row.cells.get(c).map_or("", String::as_str);

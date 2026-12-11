@@ -3748,10 +3748,10 @@ mod tests {
         assert!(matches!(cluster.delete(&cm, Some("shop"), "x", false).await, Err(ClusterError::ReadOnly)));
 
         // A reload: the next :ctx gets the new config, cluster and all.
-        *shared.write().unwrap() = parse("readonly = false\n[[context]]\nmatch = \"dev\"\nbadge = \"lab\"\n");
+        *shared.write().unwrap() = parse("readonly = false\n[[context]]\nmatch = \"dev\"\nalias = \"lab\"\n");
         let (cluster, settings) = connector("dev".into()).await.unwrap();
         assert!(!settings.readonly);
-        assert_eq!(settings.badge.map(|b| b.0).as_deref(), Some("LAB"));
+        assert_eq!(settings.alias.as_deref(), Some("lab"));
         let res = cluster.delete(&cm, Some("shop"), "x", false).await;
         assert!(!matches!(res, Err(ClusterError::ReadOnly)), "{res:?}");
 

@@ -189,7 +189,7 @@ doesn't fit, it is a single line. `?` lists every key.
 | `c` | copy the selected name to the clipboard (`pbcopy`, `wl-copy`, `xclip` or `xsel`; else the terminal's OSC 52, and the name is in the message either way). In an app's history: the deploy's compare link; in a workload's history: the revision's images, one per line; in a Helm release's history: the revision number |
 | `h` | history. On an Argo CD Application, in its table, its resources (the selected child app's, else the app's) or its explain: its deploy history, newest first, live; `●` marks the newest deploy when it is the revision the app is synced to. There `c` copies the compare link (what changed since the previous different revision) and `C` the commit link; nothing else acts on a deploy. On a Rollout, Deployment, StatefulSet or DaemonSet (in its table, its explain or its row among an app's resources): its revisions, and `c` copies a revision's images; on a Helm release (`:helm`): its revisions (see [Workload and Helm history](#workload-and-helm-history)). Works with `--readonly` |
 | `F` (shift) | in YAML, describe, logs, explain and events: fullscreen, the view alone with no header, breadcrumb or key grid; `esc` or `F` again restores it. In other tables: port-forward the selected pod or service: pick one of its TCP ports (skipped when there is one; a pod declaring none asks for the port), then the local port (pre-filled with the same number, or the number + 8000 below 1024). A service forwards to a ready pod behind it |
-| `:config` | the settings in effect for the current context and where each comes from (`--readonly`, a `[[context]]` section by number and match, the top level of the file, a guess from the context name, or the default), the config file's path (or `not created yet`), and the aliases and guardrails. A document view: `/` searches, `w` wraps, `F` is fullscreen; `e` edits the file (see [Config file](#config-file)) |
+| `:config` | the settings in effect for the current context and where each comes from (`--readonly`, a `[[context]]` section by number and match, the top level of the file, or the default), the config file's path (or `not created yet`), and the aliases and guardrails. A document view: `/` searches, `w` wraps, `F` is fullscreen; `e` edits the file (see [Config file](#config-file)) |
 | `:pf` | the port-forwards: target, local address, remote port, open connections, state (`listening` or `error: …`). Outside it, the header counts them (`⇄ 2`) and pod and service rows with one are marked ` ⇄` (` ⇄!` when it fails). `ctrl-d` stops the selected one (no confirmation: nothing in the cluster changes); `esc` goes back |
 | `ctrl-z` | faults only: hide rows that are not warning or failing; again to show all. Combines with `/` |
 | `space` / `ctrl-space` / `ctrl-\` | mark the row and move down / mark a range from the last mark to the cursor / clear all marks. Marks follow the rows across sorting, filtering and updates; only marked rows that are shown count |
@@ -384,7 +384,7 @@ parses, so a broken edit is never saved. One that doesn't parse reopens with
 the error at the top (`# error: …`, naming the line); fix it, or save it
 again unchanged to give up, which leaves the file as it was and flashes
 `config edit discarded: <error>`. A saved file applies at once, without a
-restart: aliases, guardrails, the context's badge and alias, the skin and
+restart: aliases, guardrails, the context's alias, the skin and
 `readonly`. A change to `readonly` applies in place, with no reconnect: the
 cluster client refuses (or allows) changes from then on, and your views,
 namespace, port-forwards and running actions stay as they were.
@@ -414,8 +414,6 @@ match = "*prod*"               # for each key, the first section that sets it wi
 readonly = true
 skin = "light"
 default_namespace = "payments"
-badge = "prod"                 # the TAG on the header's context pill: PROD
-badge_color = "red"            # red | amber | green | blue (default: amber for a staging badge, else red)
 alias = "payments-eu"          # a short name for a long context name
 ```
 
@@ -434,26 +432,18 @@ off, as does setting `K9SRS_NO_UPDATE_CHECK`; it is also skipped when stdout
 is not a terminal.
 
 A context's `alias` is the short name shown for it; without one, an EKS ARN,
-a GKE name or a `kind-` context is shortened to its cluster name. `badge = ""`
-turns the badge off, and with it the guess of the environment (`PROD` and
-`STAGING` from whole words in the name, such as `prod`, `production`, `prd`,
-`stg`, `staging`, `preprod`, `uat` or `qa`, with or without trailing digits
-like `prod01`). An empty `badge` also stops a later matching section from setting one. The pill's
-colour is the environment's: prod red, staging amber, dev green (`dev`, `local`
-or `minikube` in the name, or a `kind-`, `k3d-` or `docker-desktop` context,
-with no TAG), anything else neutral grey. A guessed `PROD` and a configured
-`badge = "prod"` are the same red, as `STAGING` and `badge = "staging"` are the
-same amber; `badge_color` overrides either.
+a GKE name or a `kind-` context is shortened to its cluster name. Context
+badges are gone: an old config's `badge` and `badge_color` keys are ignored,
+and `:config` says you can remove them. To guard a production context, make it
+`readonly` (the header then says `READONLY`) or add a guardrail.
 
-A context's badge is uppercased and cut to 12 characters, so you can tell
-at a glance which cluster you are in. The header has two zones: on the left,
-the context pill (` PROD payments-eu `, on the environment's colour) and the
-namespace, in bold accent text; on the right, the connection (`● live`, `⟳ reconnecting 12s`,
+The header has two zones: on the left, the context pill (` payments-eu `, on
+the same grey for every context) and the namespace, in bold accent text; on the right, the connection (`● live`, `⟳ reconnecting 12s`,
 `✗ unreachable`, `○ connecting` before anything has answered, or `○ no context`
 on the `:ctx` picker before you pick one), `READONLY`, `⇄ <n>` (`⇄ <n> · 1 error` when a forward fails), then the user and cluster when
 they differ from the context, and `k8s 1.31`. On a narrow header the k8s
 version, cluster and user give way first, then the forwards' error words and the connection
-shorten, the alias loses its start (`…ments-eu`), and `STAGING` becomes `STG`;
+shorten, and the alias loses its start (`…ments-eu`);
 then `⇄ <n>` goes and a long namespace loses its start too. The context pill, the
 namespace, `READONLY` and the connection symbol always show. The connection follows the watches,
 those of the nearest table below on a view without one (YAML, describe, logs,
@@ -461,8 +451,8 @@ explain, `:ctx`, `:pf`): a version call that failed doesn't make it red once row
 retried until `k8s` shows. k9s-rs's own
 version is in the `?` help title. The `:ctx` picker marks the
 current context with `●` (and in bold, with the cursor starting on it), and
-lists each context by its alias after a small coloured chip for its TAG
-(`PROD`, `STG`, or a configured badge), then its namespace, its cluster and,
+lists each context by its alias, the aliases in one column, then its
+namespace, its cluster and,
 dim, the full name when the alias doesn't already say it (an EKS ARN loses its
 start first on a narrow terminal), so you see what you are switching into
 before you switch. The terminal's title says the same:
@@ -470,7 +460,7 @@ before you switch. The terminal's title says the same:
 restored on exit, and while a shell or an editor has the terminal (the title
 it sets there doesn't outlive it).
 
-A context's `readonly`, `skin`, `default_namespace` and badge are applied again on
+A context's `readonly`, `skin`, `default_namespace` and alias are applied again on
 every `:ctx` switch, so moving from a read-only context to a writable one
 brings the write keys back, unless you started with `--readonly`. The cluster
 client gets the same read-only setting the header shows.

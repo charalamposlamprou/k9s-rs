@@ -167,12 +167,11 @@ struct Shape {
     words: bool,
     /// The reconnect age beside `⟳`.
     age: bool,
-    short_tag: bool,
     /// How far the alias and the namespace may be cut, see [`share`].
     cut: u8,
 }
 
-/// How far the alias is cut before the TAG shortens…
+/// How far the alias is cut first…
 const ALIAS_MIN: usize = 12;
 /// …the namespace, once `pf` and the reconnect age are gone…
 const NS_MIN: usize = 8;
@@ -244,14 +243,14 @@ fn clip(spans: Vec<Span<'static>>, mut cells: usize) -> Vec<Span<'static>> {
 /// pill), the state on the right. As the width shrinks, the k8s version,
 /// the cluster and the user give way, `⇄ N · E errors` loses its error
 /// words (staying in the warn colour), the connection drops to its symbol,
-/// the alias is cut from the left, `STAGING` becomes `STG`; then `⇄ N`
-/// goes, the reconnect age goes, and
+/// the alias is cut from the left; then `⇄ N` goes, the reconnect age
+/// goes, and
 /// the namespace and the alias are cut further (see [`share`]). The
 /// connection symbol and `READONLY` are never cut: whatever is still too
 /// wide comes off the left zone's end. Measured in cells.
 fn header_line(app: &App, width: usize) -> Line<'static> {
     use crate::model::identity::{self, short_name};
-    let pill = identity::pill(&app.info.context, &app.settings);
+    let alias = identity::alias(&app.info.context, &app.settings);
     let ns = app.namespace.as_deref().unwrap_or("all");
     let conn = connection(app);
     let k8s = match &app.server_version {
@@ -262,9 +261,8 @@ fn header_line(app: &App, width: usize) -> Line<'static> {
     let ctx_short = short_name(&app.info.context);
     let user_short = short_name(&app.info.user);
     let cluster_short = short_name(&app.info.cluster);
-    let new = |name: &str| {
-        !name.is_empty() && !name.eq_ignore_ascii_case(&pill.alias) && !name.eq_ignore_ascii_case(&ctx_short)
-    };
+    let new =
+        |name: &str| !name.is_empty() && !name.eq_ignore_ascii_case(&alias) && !name.eq_ignore_ascii_case(&ctx_short);
     let user = new(&user_short).then_some(user_short.as_str());
     let cluster =
         (new(&cluster_short) && !cluster_short.eq_ignore_ascii_case(&user_short)).then_some(cluster_short.as_str());
@@ -333,16 +331,12 @@ fn header_line(app: &App, width: usize) -> Line<'static> {
         }
         spans
     };
-    let tag = |s: &Shape| match pill.tag.as_deref() {
-        Some("STAGING") if s.short_tag => Some("STG"),
-        t => t,
-    };
     // The left zone's cells besides the alias and the namespace: the
-    // pills' padding, the TAG and the cell between them.
-    let left_rest = |s: &Shape| 2 + tag(s).map_or(0, |t| t.width() + 1) + 1 + 2;
-    let (alias_w, ns_w) = (pill.alias.width(), ns.width());
+    // pills' padding and the cell between them.
+    let left_rest = 2 + 1 + 2;
+    let (alias_w, ns_w) = (alias.width(), ns.width());
 
-    let steps: [fn(&mut Shape); 13] = [
+    let steps: [fn(&mut Shape); 12] = [
         |_| {},
         |s| s.k8s = false,
         |s| s.cluster = false,
@@ -350,30 +344,20 @@ fn header_line(app: &App, width: usize) -> Line<'static> {
         |s| s.pf_errors = false,
         |s| s.words = false,
         |s| s.cut = 1,
-        |s| s.short_tag = true,
         |s| s.pf = false,
         |s| s.age = false,
         |s| s.cut = 2,
         |s| s.cut = 3,
         |s| s.cut = 4,
     ];
-    let mut shape = Shape {
-        k8s: true,
-        cluster: true,
-        user: true,
-        pf_errors: true,
-        pf: true,
-        words: true,
-        age: true,
-        short_tag: false,
-        cut: 0,
-    };
+    let mut shape =
+        Shape { k8s: true, cluster: true, user: true, pf_errors: true, pf: true, words: true, age: true, cut: 0 };
     let mut fit = None;
     for step in steps {
         step(&mut shape);
         let right_w: usize = right(&shape).iter().map(Span::width).sum();
         // At least one cell between the zones.
-        let budget = width.saturating_sub(left_rest(&shape) + 1 + right_w);
+        let budget = width.saturating_sub(left_rest + 1 + right_w);
         if let Some(cells) = share(budget, alias_w, ns_w, shape.cut) {
             fit = Some(cells);
             break;
@@ -382,12 +366,8 @@ fn header_line(app: &App, width: usize) -> Line<'static> {
     // Still too wide: everything at its last cut, and the left zone's
     // end clipped so the right zone stays whole.
     let (alias_cells, ns_cells) = fit.unwrap_or((alias_w.min(CUT_LAST), ns_w.min(CUT_LAST)));
-    let text = match tag(&shape) {
-        Some(t) => format!(" {t} {} ", cut_start(&pill.alias, alias_cells)),
-        None => format!(" {} ", cut_start(&pill.alias, alias_cells)),
-    };
     let left = vec![
-        Span::styled(text, theme::env_pill(pill.env)),
+        Span::styled(format!(" {} ", cut_start(&alias, alias_cells)), theme::context_pill()),
         Span::raw(" "),
         Span::styled(format!(" {} ", cut_start(ns, ns_cells)), theme::ns_pill()),
     ];

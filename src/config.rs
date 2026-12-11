@@ -11,9 +11,10 @@ use serde::Deserialize;
 
 const TOP_KEYS: &[&str] =
     &["default_namespace", "default_view", "readonly", "skin", "update_check", "aliases", "context", "guardrail"];
-const CONTEXT_KEYS: &[&str] = &["match", "readonly", "skin", "default_namespace", "badge", "badge_color", "alias"];
-/// The longest badge shown; longer text is cut.
-const BADGE_MAX: usize = 12;
+const CONTEXT_KEYS: &[&str] = &["match", "readonly", "skin", "default_namespace", "alias"];
+/// Keys of the context badges, which are gone: still accepted anywhere,
+/// and ignored, so an old config loads.
+const OLD_BADGE_KEYS: &[&str] = &["badge", "badge_color"];
 const GUARDRAIL_KEYS: &[&str] = &["contexts", "namespaces", "resources", "actions", "deny", "confirm", "reason"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -43,28 +44,6 @@ impl Skin {
             Skin::Light => "light",
             Skin::HighContrast => "high-contrast",
         }
-    }
-}
-
-/// A context badge's colour.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum BadgeColor {
-    #[default]
-    Red,
-    Amber,
-    Green,
-    Blue,
-}
-
-impl BadgeColor {
-    pub fn parse(name: &str) -> Option<BadgeColor> {
-        Some(match name {
-            "red" => BadgeColor::Red,
-            "amber" => BadgeColor::Amber,
-            "green" => BadgeColor::Green,
-            "blue" => BadgeColor::Blue,
-            _ => return None,
-        })
     }
 }
 
@@ -143,9 +122,6 @@ pub struct ContextSection {
     pub readonly: Option<bool>,
     pub skin: Option<Skin>,
     pub default_namespace: Option<String>,
-    /// Shown in the header, uppercased and cut to 12 characters.
-    pub badge: Option<String>,
-    pub badge_color: Option<BadgeColor>,
     /// A short name for the context, shown instead of its full name.
     pub alias: Option<String>,
 }
@@ -161,6 +137,8 @@ pub struct Config {
     pub guardrails: Vec<Guardrail>,
     /// Look for a newer release once a day; on unless `false`.
     pub update_check: Option<bool>,
+    /// The file still sets `badge` or `badge_color`, which do nothing now.
+    pub old_badge_keys: bool,
 }
 
 /// The config as last loaded or saved from `:config`, shared with the
@@ -176,9 +154,6 @@ pub struct Settings {
     pub skin: Skin,
     pub aliases: Vec<(String, String)>,
     pub guardrails: Vec<Guardrail>,
-    /// The context's badge, as shown, and its colour.
-    /// An empty text means `badge = ""`: no badge, and no environment guess.
-    pub badge: Option<(String, BadgeColor)>,
     pub alias: Option<String>,
 }
 
@@ -202,8 +177,6 @@ struct RawContext {
     readonly: Option<bool>,
     skin: Option<String>,
     default_namespace: Option<String>,
-    badge: Option<String>,
-    badge_color: Option<String>,
     alias: Option<String>,
 }
 
@@ -227,18 +200,6 @@ fn parse_skin(name: &str, place: &str) -> Result<Skin, String> {
         .ok_or_else(|| format!("{place}: unknown skin \"{name}\" (expected auto, dark, light or high-contrast)"))
 }
 
-fn parse_badge_color(name: &str, place: &str) -> Result<BadgeColor, String> {
-    BadgeColor::parse(name)
-        .ok_or_else(|| format!("{place}: unknown badge_color \"{name}\" (expected red, amber, green or blue)"))
-}
-
-/// The badge as the header shows it: trimmed, uppercased, at most
-/// [`BADGE_MAX`] characters. Empty if that leaves nothing, which turns
-/// the badge (and the environment guess) off.
-fn badge_text(raw: &str) -> String {
-    raw.trim().to_uppercase().chars().take(BADGE_MAX).collect()
-}
-
 /// An alias, trimmed; `None` if that leaves nothing.
 fn alias_text(raw: &str) -> Option<String> {
     let text = raw.trim();
@@ -249,6 +210,15 @@ fn unknown_keys(table: &toml::Table, known: &[&str], place: &str, warnings: &mut
     for key in table.keys().filter(|k| !known.contains(&k.as_str())) {
         warnings.push(format!("{place}: unknown key \"{key}\" ignored"));
     }
+}
+
+/// Takes the [`OLD_BADGE_KEYS`] out of `table`; whether there were any.
+fn take_old_badge_keys(table: &mut toml::Table) -> bool {
+    let mut found = false;
+    for key in OLD_BADGE_KEYS {
+        found |= table.remove(*key).is_some();
+    }
+    found
 }
 
 /// One section's values, with the section named in an error.
@@ -286,6 +256,7 @@ fn guardrail(raw: RawGuardrail, n: usize) -> Result<Guardrail, String> {
 pub fn parse(text: &str) -> Result<(Config, Vec<String>), String> {
     let mut table: toml::Table = text.parse().map_err(|e: toml::de::Error| e.to_string())?;
     let mut warnings = Vec::new();
+    let mut old_badge_keys = take_old_badge_keys(&mut table);
     unknown_keys(&table, TOP_KEYS, "config", &mut warnings);
     let mut sections = |key: &str, known: &[&str]| -> Result<Vec<(String, toml::Table)>, String> {
         let Some(value) = table.remove(key) else { return Ok(Vec::new()) };
@@ -295,7 +266,10 @@ pub fn parse(text: &str) -> Result<(Config, Vec<String>), String> {
             .enumerate()
             .map(|(i, item)| {
                 let place = format!("{key} {}", i + 1);
-                let toml::Value::Table(t) = item else { return Err(format!("{place}: not a table")) };
+                let toml::Value::Table(mut t) = item else { return Err(format!("{place}: not a table")) };
+                if key == "context" {
+                    old_badge_keys |= take_old_badge_keys(&mut t);
+                }
                 unknown_keys(&t, known, &place, &mut warnings);
                 Ok((place, t))
             })
@@ -312,6 +286,7 @@ pub fn parse(text: &str) -> Result<(Config, Vec<String>), String> {
         skin: raw.skin.as_deref().map(|s| parse_skin(s, "skin")).transpose()?,
         aliases: raw.aliases,
         update_check: raw.update_check,
+        old_badge_keys,
         ..Config::default()
     };
     for (place, t) in contexts {
@@ -321,8 +296,6 @@ pub fn parse(text: &str) -> Result<(Config, Vec<String>), String> {
             readonly: c.readonly,
             skin: c.skin.as_deref().map(|s| parse_skin(s, &place)).transpose()?,
             default_namespace: c.default_namespace,
-            badge: c.badge.as_deref().map(badge_text),
-            badge_color: c.badge_color.as_deref().map(|s| parse_badge_color(s, &place)).transpose()?,
             alias: c.alias.as_deref().and_then(alias_text),
         });
     }
@@ -409,8 +382,6 @@ pub const TEMPLATE: &str = r##"# k9s-rs config. Every setting below is commented
 # [[context]]
 # match = "*prod*"
 # alias = "payments-eu"
-# badge = "prod"
-# badge_color = "red"
 # readonly = true
 # skin = "light"
 # default_namespace = "payments"
@@ -502,10 +473,7 @@ impl Config {
 
     /// Precedence per key: `--readonly`, the first matching `[[context]]`
     /// that sets it, the top level, the default. Aliases, the default view
-    /// and guardrails are global. The badge and its colour are only set
-    /// per context, each by the first matching section that sets it (so
-    /// the colour may come from another section than the badge); with no
-    /// colour set anywhere, a staging badge is amber and any other red.
+    /// and guardrails are global; the alias is only set per context.
     pub fn settings_for(&self, context: &str, cli_readonly: bool) -> Settings {
         let matching = || self.contexts.iter().filter(|c| glob(&c.pattern, context));
         Settings {
@@ -517,10 +485,6 @@ impl Config {
             skin: matching().find_map(|c| c.skin).or(self.skin).unwrap_or_default(),
             aliases: self.aliases.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
             guardrails: self.guardrails.clone(),
-            badge: matching().find_map(|c| c.badge.clone()).map(|b| {
-                let color = matching().find_map(|c| c.badge_color).unwrap_or_else(|| default_badge_color(&b));
-                (b, color)
-            }),
             alias: matching().find_map(|c| c.alias.clone()),
         }
     }
@@ -534,8 +498,6 @@ pub enum Source {
     /// A `[[context]]` section: its number (from 1, as in the file) and its `match`.
     Context(usize, String),
     TopLevel,
-    /// The environment guessed from the context's name.
-    Guess,
     /// Nothing sets it.
     Default,
 }
@@ -547,7 +509,6 @@ impl Source {
             Source::Flag => "from --readonly".into(),
             Source::Context(n, pattern) => format!("from [[context]] #{n} match \"{pattern}\""),
             Source::TopLevel => "from the top level of the file".into(),
-            Source::Guess => "guessed from the context name".into(),
             Source::Default => "default".into(),
         }
     }
@@ -581,15 +542,6 @@ impl Config {
         let none = || "(none)".to_string();
         let readonly =
             if cli_readonly { Source::Flag } else { source(&|c| c.readonly.is_some(), self.readonly.is_some()) };
-        let pill = crate::model::identity::pill(context, &settings);
-        let badge = match &settings.badge {
-            Some((b, _)) if b.is_empty() => "(off)".to_string(),
-            _ => pill.tag.unwrap_or_else(none),
-        };
-        let badge_source = match source(&|c| c.badge.is_some(), false) {
-            Source::Default if badge != none() => Source::Guess,
-            found => found,
-        };
         let count = |n: usize| (n.to_string(), if n > 0 { Source::TopLevel } else { Source::Default });
         let row = |key, (value, source)| Explained { key, value, source };
         vec![
@@ -610,7 +562,6 @@ impl Config {
                 ),
             ),
             row("alias", (settings.alias.clone().unwrap_or_else(none), source(&|c| c.alias.is_some(), false))),
-            row("badge", (badge, badge_source)),
             row("aliases", count(settings.aliases.len())),
             row("guardrails", count(settings.guardrails.len())),
             row(
@@ -621,17 +572,6 @@ impl Config {
                 ),
             ),
         ]
-    }
-}
-
-/// A badge's colour when none is set: amber for a staging badge, as a
-/// guessed STAGING gets, and red for anything else.
-fn default_badge_color(badge: &str) -> BadgeColor {
-    let lower = badge.to_lowercase();
-    if crate::model::identity::STAGING_WORDS.contains(&lower.trim_end_matches(|c: char| c.is_ascii_digit())) {
-        BadgeColor::Amber
-    } else {
-        BadgeColor::Red
     }
 }
 
@@ -702,19 +642,14 @@ mod tests {
 
     /// What `:config` must show for each key, from the settings the app
     /// actually uses.
-    fn from_settings(s: &Settings, context: &str) -> Vec<(&'static str, String)> {
+    fn from_settings(s: &Settings) -> Vec<(&'static str, String)> {
         let none = || "(none)".to_string();
-        let badge = match &s.badge {
-            Some((b, _)) if b.is_empty() => "(off)".to_string(),
-            _ => crate::model::identity::pill(context, s).tag.unwrap_or_else(none),
-        };
         vec![
             ("readonly", s.readonly.to_string()),
             ("skin", s.skin.name().to_string()),
             ("default_namespace", s.default_namespace.clone().unwrap_or_else(none)),
             ("default_view", s.default_view.clone().unwrap_or_else(none)),
             ("alias", s.alias.clone().unwrap_or_else(none)),
-            ("badge", badge),
             ("aliases", s.aliases.len().to_string()),
             ("guardrails", s.guardrails.len().to_string()),
         ]
@@ -725,14 +660,14 @@ mod tests {
         let configs = [
             "",
             "readonly = true\nskin = \"light\"\ndefault_namespace = \"top\"\ndefault_view = \"deploy\"\n",
-            "readonly = false\n[aliases]\ndp = \"deployments\"\n[[context]]\nmatch = \"*prod*\"\nreadonly = true\nbadge = \"live\"\n\
+            "readonly = false\n[aliases]\ndp = \"deployments\"\n[[context]]\nmatch = \"*prod*\"\nreadonly = true\n\
              [[context]]\nmatch = \"*\"\nskin = \"dark\"\nalias = \"any\"\n",
             // The first match sets other keys only: the rest fall through.
             "readonly = true\nskin = \"light\"\n[[context]]\nmatch = \"*prod*\"\nalias = \"p\"\n\
-             [[context]]\nmatch = \"eu-*\"\nreadonly = false\nbadge = \"\"\nbadge_color = \"blue\"\n\
+             [[context]]\nmatch = \"eu-*\"\nreadonly = false\n\
              [[guardrail]]\ndeny = true\n",
-            "[[context]]\nmatch = \"*staging*\"\nbadge = \"stg\"\ndefault_namespace = \"web\"\n\
-             [[context]]\nmatch = \"*\"\nbadge = \"other\"\nskin = \"high-contrast\"\n",
+            "[[context]]\nmatch = \"*staging*\"\ndefault_namespace = \"web\"\n\
+             [[context]]\nmatch = \"*\"\nskin = \"high-contrast\"\n",
         ];
         let contexts = ["eu-prod-1", "payments-staging", "sandbox", "dev", "arn:aws:eks:eu-west-1:1:cluster/prod-eu"];
         for toml in configs {
@@ -740,7 +675,7 @@ mod tests {
             for context in contexts {
                 for cli in [false, true] {
                     let explained = config.explain(context, cli);
-                    let want = from_settings(&config.settings_for(context, cli), context);
+                    let want = from_settings(&config.settings_for(context, cli));
                     // `update_check` is the top level's alone: no context's setting.
                     let got: Vec<_> = explained
                         .iter()
@@ -761,49 +696,33 @@ mod tests {
     }
 
     #[test]
-    fn a_matching_section_without_readonly_or_badge_falls_through() {
+    fn a_matching_section_without_readonly_falls_through() {
         let toml = "readonly = true\n[[context]]\nmatch = \"*prod*\"\nalias = \"p\"\n\
-                    [[context]]\nmatch = \"eu-*\"\nbadge = \"ops\"\nreadonly = false\n";
+                    [[context]]\nmatch = \"eu-*\"\nreadonly = false\n";
         let config = parse(toml).unwrap().0;
-        // eu-prod: #1 matches but sets neither; #2 supplies both.
+        // eu-prod: #1 matches but doesn't set readonly; #2 does.
         let e = config.explain("eu-prod", false);
         assert_eq!(
             (of(&e, "readonly").value.as_str(), &of(&e, "readonly").source),
             ("false", &Source::Context(2, "eu-*".into()))
         );
-        assert_eq!(
-            (of(&e, "badge").value.as_str(), &of(&e, "badge").source),
-            ("OPS", &Source::Context(2, "eu-*".into()))
-        );
         assert_eq!(of(&e, "alias").source, Source::Context(1, "*prod*".into()));
-        let s = config.settings_for("eu-prod", false);
-        assert!(!s.readonly);
-        assert_eq!(s.badge, Some(("OPS".into(), BadgeColor::Red)));
-        // us-prod: only #1 matches: readonly from the top level, the badge guessed.
+        assert!(!config.settings_for("eu-prod", false).readonly);
+        // us-prod: only #1 matches: readonly from the top level.
         let e = config.explain("us-prod", false);
         assert_eq!((of(&e, "readonly").value.as_str(), &of(&e, "readonly").source), ("true", &Source::TopLevel));
-        assert_eq!((of(&e, "badge").value.as_str(), &of(&e, "badge").source), ("PROD", &Source::Guess));
-        let s = config.settings_for("us-prod", false);
-        assert!(s.readonly);
-        assert_eq!(s.badge, None);
+        assert!(config.settings_for("us-prod", false).readonly);
         // With no top level either: the default.
         let config = parse("[[context]]\nmatch = \"*\"\nalias = \"a\"\n").unwrap().0;
         let e = config.explain("team-a", false);
         assert_eq!((of(&e, "readonly").value.as_str(), &of(&e, "readonly").source), ("false", &Source::Default));
-        assert_eq!((of(&e, "badge").value.as_str(), &of(&e, "badge").source), ("(none)", &Source::Default));
-        let s = config.settings_for("team-a", false);
-        assert!(!s.readonly && s.badge.is_none());
+        assert!(!config.settings_for("team-a", false).readonly);
     }
 
     #[test]
-    fn explain_guesses_the_badge_from_the_name() {
-        let e = explained("", "payments-prod", false);
-        assert_eq!((of(&e, "badge").value.as_str(), &of(&e, "badge").source), ("PROD", &Source::Guess));
-        assert_eq!(of(&explained("", "team-a", false), "badge").source, Source::Default);
-        let set = "[[context]]\nmatch = \"*\"\nbadge = \"ops\"\n";
-        assert_eq!(of(&explained(set, "payments-prod", false), "badge").value, "OPS");
-        let off = "[[context]]\nmatch = \"*\"\nbadge = \"\"\n";
-        assert_eq!(of(&explained(off, "payments-prod", false), "badge").value, "(off)");
+    fn explain_has_no_badge() {
+        let e = explained("[[context]]\nmatch = \"*\"\nbadge = \"ops\"\n", "payments-prod", false);
+        assert!(e.iter().all(|e| e.key != "badge"), "{e:?}");
     }
 
     #[test]
@@ -1044,53 +963,34 @@ readonly = false
     }
 
     #[test]
-    fn badges_parse_per_context() {
-        let c = ok(r#"
-[[context]]
-match = "*prod*"
-badge = "prod"
-badge_color = "amber"
-[[context]]
-match = "kind-*"
-badge = "  a-very-long-badge-name "
-[[context]]
-match = "*"
-badge_color = "blue"
-"#);
-        assert_eq!(c.contexts[0].badge.as_deref(), Some("PROD"));
-        assert_eq!(c.contexts[0].badge_color, Some(BadgeColor::Amber));
-        assert_eq!(c.settings_for("eu-prod", false).badge, Some(("PROD".into(), BadgeColor::Amber)));
-        // Cut to 12, and a later section's colour applies when the first
-        // badge has none.
-        assert_eq!(c.settings_for("kind-a", false).badge, Some(("A-VERY-LONG-".into(), BadgeColor::Blue)));
-        assert_eq!(c.settings_for("other", false).badge, None, "a colour alone is no badge");
-        let red = ok("[[context]]\nmatch = \"x\"\nbadge = \"dev\"\n");
-        assert_eq!(red.settings_for("x", false).badge, Some(("DEV".into(), BadgeColor::Red)));
-        assert_eq!(
-            ok("[[context]]\nmatch = \"x\"\nbadge = \"  \"\n").settings_for("x", false).badge,
-            Some((String::new(), BadgeColor::Red)),
-            "a blank badge is kept, to turn the guess off"
-        );
+    fn old_badge_keys_parse_and_are_ignored() {
+        let (c, warnings) = parse(
+            "badge = \"top\"\nbadge_color = \"red\"\n[[context]]\nmatch = \"*prod*\"\nbadge = 3\n\
+             badge_color = \"pink\"\nalias = \"p\"\nreadonly = true\n",
+        )
+        .unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(c.old_badge_keys);
+        let s = c.settings_for("eu-prod", false);
+        assert_eq!((s.alias.as_deref(), s.readonly), (Some("p"), true), "the other keys still apply");
+        // Either key alone, at either level, counts.
+        assert!(ok("badge_color = \"blue\"\n").old_badge_keys);
+        assert!(ok("[[context]]\nmatch = \"x\"\nbadge = \"dev\"\n").old_badge_keys);
+        assert!(!ok("[[context]]\nmatch = \"x\"\nalias = \"dev\"\n").old_badge_keys);
+        assert!(!ok("").old_badge_keys);
     }
 
     #[test]
     fn alias_is_first_match_wins_per_key() {
         let c = ok(
-            "[[context]]\nmatch = \"eu-*\"\nalias = \"europe\"\n[[context]]\nmatch = \"eu-prod\"\nalias = \"nope\"\nbadge = \"x\"\n",
+            "[[context]]\nmatch = \"eu-*\"\nalias = \"europe\"\n[[context]]\nmatch = \"eu-prod\"\nalias = \"nope\"\nreadonly = true\n",
         );
         let s = c.settings_for("eu-prod", false);
         assert_eq!(s.alias.as_deref(), Some("europe"));
-        assert_eq!(s.badge.map(|b| b.0).as_deref(), Some("X"), "other keys still fall through");
+        assert!(s.readonly, "other keys still fall through");
         assert_eq!(c.settings_for("us", false).alias, None);
         assert_eq!(ok("[[context]]\nmatch = \"x\"\nalias = \"  \"\n").settings_for("x", false).alias, None);
         assert!(err("[[context]]\nmatch = \"a\"\nalias = 3\n").starts_with("context 1: "));
-    }
-
-    #[test]
-    fn a_bad_badge_color_names_its_section() {
-        let e = err("[[context]]\nmatch = \"a\"\n[[context]]\nmatch = \"b\"\nbadge = \"x\"\nbadge_color = \"pink\"\n");
-        assert_eq!(e, "context 2: unknown badge_color \"pink\" (expected red, amber, green or blue)");
-        assert!(err("[[context]]\nmatch = \"a\"\nbadge = 3\n").starts_with("context 1: "));
     }
 
     #[test]
@@ -1153,7 +1053,7 @@ badge_color = "blue"
         assert!(!c.aliases.is_empty());
         let ctx = &c.contexts[0];
         assert!(!ctx.pattern.is_empty());
-        assert!(ctx.alias.is_some() && ctx.badge.is_some() && ctx.badge_color.is_some());
+        assert!(ctx.alias.is_some());
         assert!(ctx.readonly.is_some() && ctx.skin.is_some() && ctx.default_namespace.is_some());
         let g = &c.guardrails[0];
         assert!(!g.contexts.is_empty() && !g.namespaces.is_empty() && !g.resources.is_empty());

@@ -2,14 +2,14 @@
 source: src/ui/tests.rs
 expression: screen
 ---
-" PROD payments-prod-eu-central-001   shop               ● live  user u  k8s 1.35"
+" payments-prod-eu-central-001   shop                    ● live  user u  k8s 1.35"
 "╭ contexts[5] ─────────────────────────────────────────────────────────────────╮"
-"│   CONTEXT↑                             NAMESPACE  CLUSTER                    │"
-"│   local-k8s-cluster                    default    local-k8s-cluster          │"
-"▌ ●  PROD  payments-prod-eu-central-001  billing    payments-prod-eu-central-0…│"
-"│   play                                 default    sandbox                    │"
-"│   product-catalog-dev                  default    product-catalog-dev        │"
-"│    STG  staging-eu-1                   default    staging-eu-1               │"
+"│   CONTEXT↑                      NAMESPACE  CLUSTER                           │"
+"│   local-k8s-cluster             default    local-k8s-cluster                 │"
+"▌ ● payments-prod-eu-central-001  billing    payments-prod-eu-central-001      │"
+"│   play                          default    sandbox                           │"
+"│   product-catalog-dev           default    product-catalog-dev               │"
+"│   staging-eu-1                  default    staging-eu-1                      │"
 "╰──────────────────────────────────────────────────────────────────────────────╯"
 " pods(shop) › contexts                                                          "
 " <enter> switch  </> filter  <^z> faults │ <?> all keys                         "

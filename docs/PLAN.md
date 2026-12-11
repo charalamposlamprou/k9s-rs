@@ -26,7 +26,7 @@ clean-room rewrite: no k9s code, config formats or visuals are copied.
 | 11 | Port-forwards: `shift-f`, background forwards, `:pf` | done | #14 |
 | 12 | Config and safety: config file, aliases, per-context read-only, guardrails, skins | done | #15 |
 | 13 | UI/UX pass: learn from k9s and sofka, then make it better | done | #19 |
-| 14 | Header redesign: two zones, environment pill | done | #23 |
+| 14 | Header redesign: two zones, context pill (badges dropped later) | done | #23 |
 | 15 | Polish: the remaining gaps, leftovers, benchmarks | done | #28 |
 | 16 | Pod tools: attach, wide columns, PVC browser | not started | |
 | 17 | Xray: a workload's object tree | not started | |
@@ -617,6 +617,10 @@ snapshots and a kind run pasted into its PR.
   the settings in effect and where each comes from, and `e` edits the file in `$EDITOR`. Edits
   are checked before they replace the file, apply without a restart, and a read-only change is
   applied to the live client in place (no reconnect); `--readonly` still wins.
+- **Later (2026-12-11):** context badges dropped (the guessed `PROD`/`STAGING` TAG, the
+  environment colours, `badge` and `badge_color`): the pill is one neutral colour for every
+  context and the `:ctx` aliases line up; old keys are ignored and `:config` says so. Spec:
+  [docs/superpowers/specs/2026-12-11-drop-badges-design.md](superpowers/specs/2026-12-11-drop-badges-design.md).
 
 ### M15: Polish
 - **Drain removes finished pods** (Succeeded/Failed) as kubectl does; the dialog counts them.

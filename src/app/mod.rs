@@ -749,8 +749,8 @@ pub struct App {
     pub info: ClusterInfo,
     /// The kubeconfig's contexts, for `:ctx`.
     pub contexts: Vec<ClusterInfo>,
-    /// The loaded config, for each context's own pill in `:ctx` (its badge
-    /// and alias come from that context's section, not the current one's).
+    /// The loaded config, for each context's own alias in `:ctx` (from
+    /// that context's section, not the current one's).
     pub config: Config,
     /// The namespace new views open in; `None` is all namespaces.
     pub namespace: Option<String>,
@@ -1048,7 +1048,7 @@ impl App {
         if self.server_version == ServerVersion::NoContext {
             return "k9s-rs".into();
         }
-        let alias = crate::model::identity::pill(&self.info.context, &self.settings).alias;
+        let alias = identity::alias(&self.info.context, &self.settings);
         format!("k9s-rs: {alias}/{}", self.namespace.as_deref().unwrap_or("all"))
     }
 
@@ -4063,22 +4063,22 @@ impl App {
         vec![Effect::Logs { view: id, target, opts: log_opts(previous, None) }]
     }
 
-    /// The `:ctx` rows: each context with its own pill, from its own
+    /// The `:ctx` rows: each context with its own alias, from its own
     /// config sections.
     pub(super) fn context_rows(&self) -> Vec<RowRef> {
         self.contexts
             .iter()
             .map(|c| {
-                let pill = identity::pill(&c.context, &self.config.settings_for(&c.context, false));
+                let alias = identity::alias(&c.context, &self.config.settings_for(&c.context, false));
                 // The full name only when the alias doesn't already say it
                 // (`kind-dev` is `dev`; an EKS ARN is not its cluster name).
-                let same = c.context.eq_ignore_ascii_case(&pill.alias)
+                let same = c.context.eq_ignore_ascii_case(&alias)
                     || (c.context.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("kind-"))
-                        && identity::short_name(&c.context).eq_ignore_ascii_case(&pill.alias));
+                        && identity::short_name(&c.context).eq_ignore_ascii_case(&alias));
                 let full = if same { String::new() } else { c.context.clone() };
                 let namespace = if c.namespace.is_empty() { "default".to_owned() } else { c.namespace.clone() };
                 Arc::new(Row {
-                    pill: Some(pill),
+                    alias: Some(alias),
                     current: c.context == self.info.context,
                     key: c.context.clone(),
                     name: c.context.clone(),

@@ -55,13 +55,9 @@ impl Filter {
 
     /// A fuzzy filter looks at the name alone; a regex at the namespace and
     /// cells too, as `columns` draw them: an operation by its phase, not
-    /// the time in the cell. Either also sees a context's pill (its alias,
-    /// its TAG and the picker's chip for it).
+    /// the time in the cell. Either also sees a context's alias.
     pub fn matches(&self, row: &Row, columns: &[Column]) -> bool {
-        let pill = row.pill.as_ref().is_some_and(|p| {
-            self.hit(&p.alias) || p.tag.as_deref().is_some_and(|t| self.hit(t)) || p.chip().is_some_and(|c| self.hit(c))
-        });
-        let hit = pill
+        let hit = row.alias.as_deref().is_some_and(|a| self.hit(a))
             || match &self.how {
                 How::Fuzzy(_) => self.hit(&row.name),
                 How::Regex(_) => {

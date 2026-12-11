@@ -101,9 +101,9 @@ fn narrow_header_drops_the_version_then_cluster_then_user() {
     let mut app = eks_prod();
     let full = header_at(&mut app, 120);
     assert!(full.contains("user ops-readonly  cluster payments-main  k8s 1.31\""), "{full}");
-    let mid = header_at(&mut app, 100);
+    let mid = header_at(&mut app, 96);
     assert!(!mid.contains("k8s") && mid.contains("cluster payments-main"), "{mid}");
-    let narrow = header_at(&mut app, 80);
+    let narrow = header_at(&mut app, 76);
     assert!(!narrow.contains("cluster") && narrow.contains("user ops-readonly"), "{narrow}");
 }
 
@@ -1689,22 +1689,21 @@ fn an_error_flash_is_marked() {
     assert!(render(&mut app).contains(" ✗ forbidden"));
 }
 
-fn badged(readonly: bool) -> App {
-    use crate::config::BadgeColor;
+fn aliased(readonly: bool) -> App {
     let mut app = app("shop", readonly);
-    app.settings.badge = Some(("PRODUCTION-EU".chars().take(12).collect(), BadgeColor::Red));
+    app.settings.alias = Some("production-eu".into());
     app.server_version = ServerVersion::Known("v1.35.0".into());
     three_pods(&mut app);
     app
 }
 
 #[test]
-fn badge_readonly_and_a_flash_fit_80_columns() {
-    let mut app = badged(true);
+fn an_alias_readonly_and_a_flash_fit_80_columns() {
+    let mut app = aliased(true);
     app.flash_warn("blocked by guardrail: never delete in prod, use the change process instead");
     let screen = render_at(&mut app, 80, 24);
     let lines: Vec<&str> = screen.lines().collect();
-    assert!(lines[0].starts_with("\" PRODUCTION-E dev   shop ") && lines[0].contains("READONLY"), "{}", lines[0]);
+    assert!(lines[0].starts_with("\" production-eu   shop ") && lines[0].contains("READONLY"), "{}", lines[0]);
     // The breadcrumb keeps its line; the namespace keys give way if need be.
     assert!(lines[20].contains("pods(shop)"), "{}", lines[20]);
     assert!(lines[21].contains("! blocked by guardrail"), "{}", lines[21]);
@@ -1712,7 +1711,7 @@ fn badge_readonly_and_a_flash_fit_80_columns() {
     for (w, h) in [(120, 36), (200, 50)] {
         let screen = render_at(&mut app, w, h);
         let lines: Vec<&str> = screen.lines().map(|l| l.trim_matches('"')).collect();
-        assert!(lines[0].contains(" PRODUCTION-E dev ") && lines[0].contains("READONLY"), "{w}: {}", lines[0]);
+        assert!(lines[0].starts_with(" production-eu   shop ") && lines[0].contains("READONLY"), "{w}: {}", lines[0]);
         assert!(lines[h as usize - 4].contains("pods(shop)"), "{w}");
     }
 }
@@ -1723,23 +1722,12 @@ fn header_at(app: &mut App, w: u16) -> String {
 }
 
 #[test]
-fn a_configured_badge_is_the_pill_tag_on_its_colour() {
-    let mut app = badged(true);
-    let first = header_at(&mut app, 40);
-    assert!(first.starts_with("\" PRODUCTION-E dev   shop ") && first.contains("READONLY"), "{first}");
-    let buf = buffer_with(theme::Palette::dark(), &mut app);
-    let (x, y) = find(&buf, "PRODUCTION-E");
-    let red = theme::Palette::dark().badges[crate::config::BadgeColor::Red as usize].0;
-    assert_eq!(buf[(x, y)].bg, red);
-}
-
-#[test]
 fn a_long_eks_context_shows_its_alias_and_never_the_arn() {
     let mut app = eks_prod();
     app.settings.alias = None;
     for w in [80, 120] {
         let first = header_at(&mut app, w);
-        assert!(first.starts_with("\" PROD prod-payments-eu   payments "), "{w}: {first}");
+        assert!(first.starts_with("\" prod-payments-eu   payments "), "{w}: {first}");
         assert!(first.contains("READONLY") && !first.contains("arn:aws"), "{w}: {first}");
     }
     insta::assert_snapshot!(header_at(&mut app, 80));
@@ -1964,11 +1952,6 @@ fn find(buf: &ratatui::buffer::Buffer, text: &str) -> (u16, u16) {
                 && (0..text.len() as u16).all(|i| buf[(x + i, y)].symbol() == &text[i as usize..=i as usize])
         })
         .expect(text)
-}
-
-/// The red badge, (background, text), which a guessed prod also uses.
-fn red(p: &theme::Palette) -> (Color, Color) {
-    p.badges[crate::config::BadgeColor::Red as usize]
 }
 
 /// `pods`, then a live update in which `name` restarted, as of `at`.
@@ -2597,11 +2580,11 @@ fn header_for_kind_at_120_columns() {
 fn header_for_an_eks_prod_context_at_120_and_80_columns() {
     let mut app = eks_prod();
     let wide = header_at(&mut app, 120);
-    assert!(wide.starts_with("\" PROD payments-eu   payments "), "{wide}");
+    assert!(wide.starts_with("\" payments-eu   payments "), "{wide}");
     assert!(wide.ends_with(" ● live  READONLY  ⇄ 2  user ops-readonly  cluster payments-main  k8s 1.31\""), "{wide}");
     insta::assert_snapshot!("eks_prod_120", wide);
     let narrow = header_at(&mut app, 80);
-    assert!(narrow.starts_with("\" PROD payments-eu   payments "), "{narrow}");
+    assert!(narrow.starts_with("\" payments-eu   payments "), "{narrow}");
     assert!(narrow.ends_with(" ● live  READONLY  ⇄ 2  user ops-readonly\""), "{narrow}");
     insta::assert_snapshot!("eks_prod_80", narrow);
 }
@@ -2642,14 +2625,11 @@ fn header_says_unreachable_in_the_error_colour() {
 
 #[test]
 fn at_40_columns_the_pills_readonly_and_the_connection_symbol_stay() {
-    for (name, mut app, tag, ns) in [
-        ("kind", badged(true), "PRODUCTION-E", " shop "),
-        ("eks", eks_prod(), "PROD", " payments "),
-        ("gke", gke_staging(), "STG", " shop "),
-    ] {
+    for (name, mut app, ns) in
+        [("kind", aliased(true), " shop "), ("eks", eks_prod(), " payments "), ("gke", gke_staging(), " shop ")]
+    {
         let first = header_at(&mut app, 40);
         assert!(cells(&first) <= 40, "{name}: {first}");
-        assert!(first.starts_with(&format!("\" {tag} ")), "{name}: {first}");
         assert!(first.contains(ns) && first.contains("READONLY") && first.contains('●'), "{name}: {first}");
     }
     insta::assert_snapshot!(header_at(&mut gke_staging(), 40));
@@ -2681,11 +2661,13 @@ fn the_header_gives_way_in_order_and_never_overlaps() {
     let mut app = gke_staging();
     let pf = last_whole(&mut app, &|l| l.contains("⇄ 1"));
     let alias = last_whole(&mut app, &|l| l.contains("checkout-staging-europe-west"));
-    let tag = last_whole(&mut app, &|l| l.contains("STAGING"));
-    assert!(alias > tag && tag > pf, "{pf} {alias} {tag}");
-    // The alias is cut from the left, down to 12 cells, before STAGING shortens.
-    let at_tag = header_at(&mut app, tag);
-    assert!(at_tag.contains(" STAGING …europe-west   shop "), "{at_tag}");
+    assert!(alias > pf, "{pf} {alias}");
+    // The alias is cut from the left, but to no less than 12 cells, before `⇄ 1` goes.
+    let cut = header_at(&mut app, alias - 1);
+    assert!(cut.starts_with("\" …") && cut.contains("⇄ 1"), "{cut}");
+    let at_pf = header_at(&mut app, pf);
+    let shown = at_pf.trim_start_matches("\" ").split("   ").next().unwrap();
+    assert!(shown.starts_with('…') && shown.chars().count() >= 12, "{at_pf}");
 }
 
 /// `eks_prod` in a 30-character namespace, its watch reconnecting for 3m20s.
@@ -2707,16 +2689,16 @@ fn long_alias() -> App {
 
 #[test]
 fn readonly_and_the_connection_symbol_are_never_cut() {
-    // (name, app, connection symbol, the TAG: wide, narrow)
-    type Case = (&'static str, fn() -> App, char, &'static str, &'static str);
+    // (name, app, connection symbol)
+    type Case = (&'static str, fn() -> App, char);
     let cases: [Case; 5] = [
-        ("eks", eks_prod, '●', "PROD", "PROD"),
-        ("gke", gke_staging, '●', "STAGING", "STG"),
-        ("badge", || badged(true), '●', "PRODUCTION-E", "PRODUCTION-E"),
-        ("long ns", long_ns_reconnecting, '⟳', "PROD", "PROD"),
-        ("long alias", long_alias, '●', "PROD", "PROD"),
+        ("eks", eks_prod, '●'),
+        ("gke", gke_staging, '●'),
+        ("alias", || aliased(true), '●'),
+        ("long ns", long_ns_reconnecting, '⟳'),
+        ("long alias", long_alias, '●'),
     ];
-    for (name, make, symbol, wide, narrow) in cases {
+    for (name, make, symbol) in cases {
         let mut app = make();
         for w in 40..=160u16 {
             let first = header_at(&mut app, w);
@@ -2724,10 +2706,6 @@ fn readonly_and_the_connection_symbol_are_never_cut() {
             // The right zone is whole: the connection, then READONLY.
             let right = first.rfind(symbol).map(|at| &first[at..]).unwrap_or_else(|| panic!("{name} {w}: {first}"));
             assert!(right.contains("  READONLY"), "{name} {w}: {first}");
-            // The TAG is whole at every width: never cut, only shortened
-            // from STAGING to STG.
-            let tag_shown = [wide, narrow].iter().any(|t| first.starts_with(&format!("\" {t} ")));
-            assert!(tag_shown, "{name} {w}: {first}");
         }
     }
 }
@@ -2749,7 +2727,7 @@ fn at_40_columns_pf_then_the_age_go_before_the_namespace_then_the_alias_is_cut()
     // At 40: the alias has given up its early cells, then the namespace is
     // cut (to no less than 8 cells) before the alias is cut any further.
     let narrow = header_at(&mut app, 40);
-    assert!(narrow.starts_with("\" PROD "), "{narrow}");
+    assert!(narrow.starts_with("\" …"), "{narrow}");
     assert!(narrow.ends_with("  ⟳  READONLY\""), "{narrow}");
     insta::assert_snapshot!(narrow);
 }
@@ -2802,7 +2780,7 @@ fn a_neutral_context_pill_reads_apart_from_the_namespace_pill() {
         let buf = buffer_with(palette, &mut app);
         let ((cx, cy), (nx, ny)) = (find(&buf, "team-a"), find(&buf, "shop "));
         let (ctx, ns) = (&buf[(cx, cy)], &buf[(nx, ny)]);
-        assert_eq!(ctx.bg, palette.env_neutral);
+        assert_eq!(ctx.bg, palette.pill);
         assert_ne!((ctx.bg, ctx.fg), (ns.bg, ns.fg), "{palette:?}");
         // The cell between them is bare.
         assert_eq!(buf[(nx - 2, ny)].bg, Color::Reset);
@@ -2810,33 +2788,28 @@ fn a_neutral_context_pill_reads_apart_from_the_namespace_pill() {
 }
 
 #[test]
-fn product_catalog_dev_is_green_and_not_prod() {
-    let mut app = app("shop", false);
-    app.info.context = "product-catalog-dev".into();
-    let dark = theme::Palette::dark();
-    let buf = buffer_with(dark, &mut app);
-    let (x, y) = find(&buf, "product-catalog-dev");
-    assert_eq!((buf[(x, y)].bg, buf[(x, y)].fg), (dark.env_dev, dark.on_env));
-    assert_ne!(buf[(x, y)].bg, red(&dark).0);
-    assert!(!header_at(&mut app, 120).contains("PROD"));
-}
-
-#[test]
-fn every_palette_draws_the_prod_pill_with_its_tag() {
+fn every_context_gets_the_same_pill_and_no_tag() {
     use theme::Palette;
     for palette in [Palette::dark(), Palette::light(), Palette::high_contrast()] {
-        let mut app = eks_prod();
-        let buf = buffer_with(palette, &mut app);
-        let (x, y) = find(&buf, "PROD payments-eu");
-        assert_eq!((x, y), (1, 0), "{palette:?}");
-        for cx in 0..=x + 16 {
-            let c = &buf[(cx, y)];
-            assert_eq!((c.bg, c.fg), red(&palette), "{palette:?} at {cx}");
-            assert!(c.modifier.contains(Modifier::BOLD));
+        // (app, its alias as the pill shows it)
+        let mut kind = app("shop", false);
+        kind.info.context = "product-catalog-dev".into();
+        for (mut app, alias) in [
+            (eks_prod(), "payments-eu"),
+            (gke_staging(), "checkout-staging-europe-west"),
+            (kind, "product-catalog-dev"),
+        ] {
+            let first = header_at(&mut app, 160);
+            assert!(first.starts_with(&format!("\" {alias} ")), "{palette:?}: {first}");
+            assert!(!first.contains("PROD") && !first.contains("STAGING") && !first.contains("STG"), "{first}");
+            let buf = buffer_with(palette, &mut app);
+            assert_eq!(find(&buf, alias), (1, 0), "{palette:?}");
+            for cx in 0..=alias.len() as u16 + 1 {
+                let c = &buf[(cx, 0)];
+                assert_eq!((c.bg, c.fg), (palette.pill, palette.on_pill), "{palette:?} {alias} at {cx}");
+                assert!(c.modifier.contains(Modifier::BOLD));
+            }
         }
-        // The namespace pill is drawn apart from it.
-        let (nx, _) = find(&buf, "payments ");
-        assert_ne!(buf[(nx, y)].bg, red(&palette).0);
     }
 }
 
@@ -2921,7 +2894,7 @@ const PICKER_ARN: &str = "arn:aws:eks:eu-central-1:123456789012:cluster/payments
 const PICKER_ALIAS: &str = "payments-prod-eu-central-001";
 
 /// Started on the picker with a config, then switched to `current`, then
-/// back on `:ctx`: the config reaches the chips the way it does at runtime.
+/// back on `:ctx`: the config reaches the aliases the way it does at runtime.
 fn picker_app_on(current: &str) -> App {
     let config = crate::config::parse("[[context]]\nmatch = \"sandbox\"\nalias = \"play\"\n").unwrap().0;
     let mut prod = ctx_info(PICKER_ARN);
@@ -3011,41 +2984,32 @@ fn the_full_name_shows_only_when_it_differs_from_the_alias() {
     // A configured alias: the full name says what it stands for.
     assert_eq!(full(" play "), "sandbox", "{screen}");
     // The ARN loses its start, never its end.
-    let prod = full("PROD");
+    let prod = full(PICKER_ALIAS);
     assert!(prod.starts_with('…') && prod.ends_with("cluster/payments-prod-eu-central-001"), "{screen}");
     assert!(!prod.contains("arn:aws"), "{screen}");
     // With room, all of it.
     let wide = render_at(&mut app, 170, 12);
-    assert!(line_of(&wide, "PROD").contains(PICKER_ARN), "{wide}");
+    assert!(line_of(&wide, PICKER_ALIAS).contains(PICKER_ARN), "{wide}");
 }
 
 #[test]
-fn the_prod_chip_is_red_and_nothing_else_has_an_env_background() {
+fn the_ctx_picker_has_no_tags_and_its_aliases_line_up() {
     let dark = theme::Palette::dark();
     let mut app = picker_app();
     let buf = buffer_at(&mut app, dark, 120, 12);
-    let red = red(&dark);
-    let amber = dark.badges[crate::config::BadgeColor::Amber as usize];
-    let envs = [red.0, amber.0, dark.env_dev, dark.env_neutral];
-    let (x, y) = find(&buf, "PROD");
-    for cx in x - 1..x + 5 {
-        assert_eq!((buf[(cx, y)].bg, buf[(cx, y)].fg), red, "chip cell {cx}");
+    let screen: Vec<String> = (0..buf.area.height).map(|y| buf_line(&buf, y)).collect();
+    let all = screen.join("\n");
+    for tag in ["PROD", "STAGING", "STG"] {
+        assert!(!all.contains(tag), "{tag}\n{all}");
     }
-    // A space, then the alias in plain row text.
-    assert_eq!(buf[(x + 5, y)].symbol(), " ");
-    assert_eq!(buf[(x + 6, y)].symbol(), "p");
-    for cx in x + 5..buf.area.width {
-        assert!(!envs.contains(&buf[(cx, y)].bg), "alias row cell {cx}: {}", buf_line(&buf, y));
-    }
-    let (x, y) = find(&buf, "STG");
-    assert_eq!((buf[(x, y)].bg, buf[(x, y)].fg), amber);
-    assert!(!buf_line(&buf, y).contains("STAGING"));
-    // Dev and neutral: no chip, no colour.
-    for name in ["product-catalog-dev", " play "] {
-        let (_, y) = find(&buf, name);
-        for cx in 0..buf.area.width {
-            assert!(!envs.contains(&buf[(cx, y)].bg), "{name} cell {cx}: {}", buf_line(&buf, y));
-        }
+    // Every alias starts in the CONTEXT column, in plain row text.
+    let column = |line: &str, text: &str| line[..line.find(text).unwrap()].chars().count();
+    let x = column(line_of(&all, "CONTEXT"), "CONTEXT");
+    for alias in [PICKER_ALIAS, "local-k8s-cluster", "product-catalog-dev", "staging-eu-1", "play"] {
+        let line = line_of(&all, &format!(" {alias} "));
+        assert_eq!(column(line, alias), x, "{alias}\n{all}");
+        let y = screen.iter().position(|l| l == line).unwrap() as u16;
+        assert_ne!(buf[(x as u16, y)].bg, dark.pill, "{alias}");
     }
 }
 
@@ -3057,11 +3021,11 @@ fn the_ctx_picker_at_80_columns_shows_the_namespace_and_cluster() {
     let header = line_of(&screen, "CONTEXT");
     let at = |name: &str| header[..header.find(name).unwrap()].chars().count();
     let (ns, cluster) = (at("NAMESPACE"), at("CLUSTER"));
-    let prod = line_of(&screen, "PROD");
+    let prod = line_of(&screen, "payments-prod");
     assert!(col(prod, ns).starts_with("billing "), "{screen}");
     assert!(col(prod, cluster).starts_with("payments-prod-eu"), "{screen}");
     let current = line_of(&screen, "▌");
-    assert!(current.contains("▌ ● ") && current.contains("PROD"), "{screen}");
+    assert!(current.contains("▌ ● ") && current.contains("payments-prod"), "{screen}");
     let local = line_of(&screen, "local-k8s-cluster");
     assert!(col(local, ns).starts_with("default "), "{screen}");
     assert!(col(local, cluster).starts_with("local-k8s-cluster"), "{screen}");
@@ -3085,7 +3049,7 @@ fn the_ctx_picker_at_120_columns() {
 }
 
 #[test]
-fn the_ctx_filter_matches_an_alias_a_tag_and_a_full_name() {
+fn the_ctx_filter_matches_an_alias_and_a_full_name() {
     let filtered = |f: &str| {
         let mut app = picker_app();
         keys(&mut app, &format!("/{f}\n"));
@@ -3095,10 +3059,8 @@ fn the_ctx_filter_matches_an_alias_a_tag_and_a_full_name() {
     assert!(screen.contains("contexts[1/5]") && screen.contains(PICKER_ALIAS), "{screen}");
     let screen = filtered("play");
     assert!(screen.contains("sandbox") && !screen.contains("staging"), "{screen}");
-    let screen = filtered("PROD");
-    assert!(screen.contains(PICKER_ALIAS) && !screen.contains("sandbox"), "{screen}");
     let screen = filtered("STG");
-    assert!(screen.contains("staging-eu-1") && !screen.contains("sandbox"), "{screen}");
+    assert!(screen.contains("contexts[0/5]"), "a tag no longer matches: {screen}");
     let screen = filtered("sandbox");
     assert!(screen.contains("contexts[1/5]") && screen.contains(" play "), "{screen}");
 }
@@ -3110,7 +3072,7 @@ fn ctx_info(name: &str) -> crate::cluster::ClusterInfo {
 }
 
 #[test]
-fn a_picker_start_shows_the_configured_badge_and_alias() {
+fn a_picker_start_shows_the_configured_alias_and_no_old_badge() {
     let config = crate::config::parse(
         "[[context]]\nmatch = \"payments-eu\"\nbadge = \"prod\"\n[[context]]\nmatch = \"sandbox\"\nalias = \"play\"\n",
     )
@@ -3120,8 +3082,8 @@ fn a_picker_start_shows_the_configured_badge_and_alias() {
     app.start();
     let dark = theme::Palette::dark();
     let buf = buffer_at(&mut app, dark, 120, 10);
-    let (x, y) = find(&buf, "PROD");
-    assert_eq!((buf[(x, y)].bg, buf[(x, y)].fg), red(&dark), "PROD on the prod red");
+    let (_, y) = find(&buf, "payments-eu");
+    assert!(!buf_line(&buf, y).contains("PROD"), "{}", buf_line(&buf, y));
     let (_, y) = find(&buf, "sandbox");
     let row: String = (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect();
     assert!(row.contains(" play "), "{row}");
@@ -3130,7 +3092,7 @@ fn a_picker_start_shows_the_configured_badge_and_alias() {
 #[test]
 fn a_ctx_switch_keeps_the_config_for_the_next_picker() {
     let config = crate::config::parse(
-        "[[context]]\nmatch = \"payments-eu\"\nbadge = \"prod\"\n[[context]]\nmatch = \"sandbox\"\nalias = \"play\"\n",
+        "[[context]]\nmatch = \"payments-eu\"\nalias = \"pay\"\n[[context]]\nmatch = \"sandbox\"\nalias = \"play\"\n",
     )
     .unwrap()
     .0;
@@ -3148,7 +3110,7 @@ fn a_ctx_switch_keeps_the_config_for_the_next_picker() {
     let screen = render_at(&mut app, 120, 10);
     let line =
         |needle: &str| screen.lines().find(|l| l.contains(needle)).unwrap_or_else(|| panic!("{needle}\n{screen}"));
-    assert!(line("payments-eu").contains("PROD"), "{screen}");
+    assert!(line("payments-eu").contains(" pay "), "{screen}");
     assert!(line("sandbox").contains(" play "), "{screen}");
     keys(&mut app, "/play\n");
     let screen = render_at(&mut app, 120, 10);
@@ -3173,24 +3135,6 @@ fn document_views_speak_for_the_watched_table_below() {
         app.update(AppEvent::WatchHealth { view: id, health: WatchHealth::Live });
         let first = header_at(&mut app, 80);
         assert!(first.contains("● live") && !first.contains("reconnecting"), "{key}: {first}");
-    }
-}
-
-#[test]
-fn a_guessed_and_a_configured_env_share_one_colour() {
-    use crate::model::identity::{Env, pill};
-    let settings = |toml: &str| crate::config::parse(toml).unwrap().0.settings_for("x", false);
-    let prod = pill("x", &settings("[[context]]\nmatch = \"x\"\nbadge = \"prod\"\n"));
-    let staging = pill("x", &settings("[[context]]\nmatch = \"x\"\nbadge = \"staging\"\n"));
-    let blue = pill("x", &settings("[[context]]\nmatch = \"x\"\nbadge = \"prod\"\nbadge_color = \"blue\"\n"));
-    for palette in [theme::Palette::dark(), theme::Palette::light(), theme::Palette::high_contrast()] {
-        theme::with(palette, || {
-            assert_eq!(theme::env_pill(prod.env), theme::env_pill(Env::Prod), "{palette:?}");
-            assert_eq!(theme::env_pill(staging.env), theme::env_pill(Env::Staging), "{palette:?}");
-            assert_ne!(theme::env_pill(Env::Prod), theme::env_pill(Env::Staging), "{palette:?}");
-            assert_eq!(theme::env_pill(blue.env), theme::badge(crate::config::BadgeColor::Blue), "{palette:?}");
-            assert_ne!(theme::env_pill(blue.env), theme::env_pill(Env::Prod), "{palette:?}");
-        });
     }
 }
 
