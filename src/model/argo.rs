@@ -9,6 +9,8 @@ use serde_json::{Value, json};
 use super::registry::Registry;
 use super::row::{Health, Row, RowRef};
 
+pub mod history;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppSummary {
     /// `status.sync.status`: Synced, OutOfSync, Unknown; `Unknown` if absent.

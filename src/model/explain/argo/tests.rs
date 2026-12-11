@@ -1200,3 +1200,41 @@ fn an_apps_rollout_paused_on_an_inconclusive_analysis_says_so() {
     let f = find(&found, "Rollout rollouts/canary-paused paused at step 1/2 (50%), analysis inconclusive");
     assert_eq!((f.severity, f.detail.as_str()), (Severity::Warn, "paused 10m ago"));
 }
+
+/// `status.history` as the user's cluster records it: (id, revision, seconds before NOW), oldest first.
+fn with_history(mut a: DynamicObject, entries: &[(i64, &str, i64)]) -> DynamicObject {
+    a.data["status"]["history"] = entries
+        .iter()
+        .map(|&(id, rev, ago)| {
+            json!({"deployStartedAt": ts(-ago - 13), "deployedAt": ts(-ago), "id": id,
+                "initiatedBy": {"automated": true}, "revision": rev, "source": source("guestbook")})
+        })
+        .collect();
+    a
+}
+
+const OLD: &str = "3b2c1d0e9f8a7b6c5d4e3f2a1b0c9d8e7f6a5b4c";
+
+#[test]
+fn an_app_that_is_not_fine_names_its_last_deploy_in_a_note() {
+    // No history: no line.
+    assert!(!titles(&explain(&input(degraded()))).iter().any(|t| t.starts_with("last deploy")));
+    // One entry: no `before`.
+    let found = explain(&input(with_history(degraded(), &[(0, SHA, 720)])));
+    let f = find(&found, "last deploy 12m ago at 8088f4c");
+    assert_eq!((f.severity, f.group, f.note, f.counts()), (Severity::Info, Group::Rollout, true, false));
+    assert_eq!(found.iter().filter(|f| f.counts()).count(), 1, "the line doesn't count: {:?}", titles(&found));
+    // Several, with re-syncs of the newest on top: before is the last different revision.
+    let a = with_history(degraded(), &[(0, OLD, 10_800), (1, SHA, 3000), (2, SHA, 720)]);
+    find(&explain(&input(a)), "last deploy 12m ago at 8088f4c (before: 3b2c1d0, 3h ago)");
+    // Not fine with nothing else to say: the line beside what is known.
+    let mut a = with_history(degraded(), &[(0, SHA, 720)]);
+    a.data["status"]["resources"] = json!([]);
+    assert_eq!(titles(&explain(&input(a))), ["Application is Synced and Degraded", "last deploy 12m ago at 8088f4c"]);
+}
+
+#[test]
+fn a_fine_app_has_no_last_deploy_line() {
+    let found = explain(&input(with_history(ok_guestbook(), &[(0, OLD, 10_800), (1, SHA, 300)])));
+    assert_eq!(titles(&found), ["No problems found", "last sync Succeeded 5m ago at 8088f4c"]);
+}

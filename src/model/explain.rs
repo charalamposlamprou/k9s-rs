@@ -342,6 +342,9 @@ pub fn explain(input: &ExplainInput) -> Vec<Finding> {
     }
     if out.iter().all(|f| f.group == Group::Healthy || f.note) {
         out.insert(0, finding(Severity::Info, "No problems found", "", Evidence::None).in_group(Group::Healthy));
+    } else if kind == "Application" && is_argo(t) {
+        // Not fine: what was deployed last, and before it, to see what changed.
+        out.extend(argo::last_deploy(t, input.now));
     }
     // Grouped, worst first within a group. Stable: rule order survives within a severity.
     out.sort_by_key(|f| (f.group, f.severity));

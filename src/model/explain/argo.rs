@@ -11,6 +11,7 @@ use serde_json::Value;
 
 use super::{Evidence, Finding, Group, Severity, finding, object_evidence};
 use crate::model::age;
+use crate::model::argo::history::last_deploy_line;
 use crate::model::argo::{
     RolloutSummary, app_summary, is_inconclusive_pause, remote_cluster, rollout_aborted, rollout_pause_conditions,
     rollout_paused_by_hand, rollout_summary,
@@ -378,6 +379,14 @@ fn own_findings(
         out.extend(notes);
     }
     out.into_iter().map(|f| f.in_group(Group::Rollout)).collect()
+}
+
+/// The app's last deploy and the revision before it, a note that doesn't
+/// count: for an app that is not fine, to see what changed. None without history.
+pub fn last_deploy(app: &DynamicObject, now: i64) -> Option<Finding> {
+    let title = last_deploy_line(app, now)?;
+    let found = finding(Severity::Info, title, "", object_evidence("applications", app)).in_group(Group::Rollout);
+    Some(Finding { note: true, ..found })
 }
 
 /// An app of apps' child Applications that are Degraded, OutOfSync or in

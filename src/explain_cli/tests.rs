@@ -212,6 +212,11 @@ async fn all_skips_a_pod_deleted_after_the_list() {
 
 /// The dev cluster's `degraded` app, its Deployment and the pod whose image doesn't exist.
 fn degraded_app_cluster() -> FakeCluster {
+    degraded_app_cluster_with(serde_json::Value::Null)
+}
+
+/// The same, the app with `history` as its `status.history` (when not null).
+fn degraded_app_cluster_with(history: serde_json::Value) -> FakeCluster {
     let mut c = FakeCluster::new();
     c.kinds.push(crate::model::registry::ResourceKind {
         group: "argoproj.io".into(),
@@ -223,9 +228,7 @@ fn degraded_app_cluster() -> FakeCluster {
         namespaced: true,
         verbs: vec!["get".into(), "list".into(), "watch".into()],
     });
-    c.insert(
-        "applications",
-        obj(json!({"apiVersion": "argoproj.io/v1alpha1", "kind": "Application",
+    let mut app = obj(json!({"apiVersion": "argoproj.io/v1alpha1", "kind": "Application",
             "metadata": {"name": "degraded", "namespace": "argocd", "uid": "uid-degraded"},
             "spec": {"source": {"path": "kustomize-guestbook", "targetRevision": "HEAD",
                 "repoURL": "https://github.com/argoproj/argocd-example-apps.git"},
@@ -240,8 +243,11 @@ fn degraded_app_cluster() -> FakeCluster {
                         "message": "Deployment \"kustomize-guestbook-ui\" exceeded its progress deadline"},
                      "kind": "Deployment", "name": "kustomize-guestbook-ui", "namespace": "degraded",
                      "status": "Synced", "version": "v1"}],
-                "sync": {"revision": "8088f4c0d970abb09e250248cc97e35623447cb5", "status": "Synced"}}})),
-    );
+                "sync": {"revision": "8088f4c0d970abb09e250248cc97e35623447cb5", "status": "Synced"}}}));
+    if !history.is_null() {
+        app.data["status"]["history"] = history;
+    }
+    c.insert("applications", app);
     c.insert(
         "deployments",
         obj(json!({"apiVersion": "apps/v1", "kind": "Deployment",
@@ -284,6 +290,37 @@ async fn explain_an_application_follows_it_down_to_the_failing_pod() {
          \x20 Deployment \"kustomize-guestbook-ui\" exceeded its progress deadline\n\
          \x20   kustomize-guestbook-ui-58b45f7d66-r89qf: guestbook-ui: image can't be pulled\n\
          \x20     Back-off pulling image \"nginx:does-not-exist-k9srs\": not found\n"
+    );
+}
+
+#[tokio::test]
+async fn explain_an_application_names_its_last_deploy_and_the_one_before() {
+    let c = degraded_app_cluster_with(json!([
+        {"deployStartedAt": "2027-01-15T04:59:47Z", "deployedAt": "2027-01-15T05:00:00Z", "id": 0,
+         "initiatedBy": {"automated": true}, "revision": "3b2c1d0e9f8a7b6c5d4e3f2a1b0c9d8e7f6a5b4c",
+         "source": {"path": "kustomize-guestbook", "targetRevision": "HEAD",
+            "repoURL": "https://github.com/argoproj/argocd-example-apps.git"}},
+        {"deployStartedAt": "2027-01-15T07:47:47Z", "deployedAt": "2027-01-15T07:48:00Z", "id": 1,
+         "initiatedBy": {"automated": true}, "revision": "8088f4c0d970abb09e250248cc97e35623447cb5",
+         "source": {"path": "kustomize-guestbook", "targetRevision": "HEAD",
+            "repoURL": "https://github.com/argoproj/argocd-example-apps.git"}}]));
+    let req = Request { target: Some("application/degraded".into()), all: false, namespace: "argocd".into() };
+    let mut out = Vec::new();
+    let outcome = run(&c, &req, None, false, 1_800_000_000, &mut out).await;
+    let text = String::from_utf8(out).unwrap();
+    assert_eq!(outcome.exit_code(), 1, "{outcome:?} {text}");
+    assert_eq!(
+        text,
+        "explain application/degraded · 1 finding\n\
+         \n\
+         Application/degraded is Synced and Degraded (revision 8088f4c)\n\
+         \n\
+         Owner / rollout\n\
+         ✗ Deployment degraded/kustomize-guestbook-ui Degraded\n\
+         \x20 Deployment \"kustomize-guestbook-ui\" exceeded its progress deadline\n\
+         \x20   kustomize-guestbook-ui-58b45f7d66-r89qf: guestbook-ui: image can't be pulled\n\
+         \x20     Back-off pulling image \"nginx:does-not-exist-k9srs\": not found\n\
+         i last deploy 12m ago at 8088f4c (before: 3b2c1d0, 3h ago)\n"
     );
 }
 
