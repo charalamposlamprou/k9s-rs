@@ -124,6 +124,9 @@ pub struct ExplainInput {
     pub revisions: Vec<DynamicObject>,
     /// An extra fetch (a deep explain, an app's child apps) didn't come in time.
     pub timed_out: bool,
+    /// The `revisions` didn't come in time: said only when the last change
+    /// would be (the object isn't fine).
+    pub revisions_timed_out: bool,
     pub now: i64,
 }
 
@@ -353,6 +356,9 @@ pub fn explain(input: &ExplainInput) -> Vec<Finding> {
     } else {
         // Not fine: what changed last in a workload, and before it.
         out.extend(last_change(input));
+        if input.revisions_timed_out && !input.timed_out {
+            out.push(finding(Severity::Info, TIMED_OUT, "", Evidence::None).in_group(Group::Healthy));
+        }
     }
     // Grouped, worst first within a group. Stable: rule order survives within a severity.
     out.sort_by_key(|f| (f.group, f.severity));

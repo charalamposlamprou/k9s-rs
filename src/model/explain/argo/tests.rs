@@ -143,6 +143,7 @@ fn input(target: DynamicObject) -> ExplainInput {
         rollouts: vec![],
         revisions: vec![],
         timed_out: false,
+        revisions_timed_out: false,
         now: NOW,
     }
 }

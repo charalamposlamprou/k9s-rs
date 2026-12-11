@@ -449,6 +449,7 @@ async fn explain_a_broken_deployment_names_its_last_change_and_the_one_before() 
             obj(json!({"apiVersion": "apps/v1", "kind": "ReplicaSet",
                 "metadata": {"name": format!("kustomize-guestbook-ui-{hash}"), "namespace": "degraded",
                     "uid": format!("uid-rs-{hash}"), "creationTimestamp": at(ago),
+                    "labels": {"app": "guestbook-ui", "pod-template-hash": hash},
                     "annotations": {"deployment.kubernetes.io/revision": revision},
                     "ownerReferences": [{"apiVersion": "apps/v1", "kind": "Deployment",
                         "name": "kustomize-guestbook-ui", "uid": "uid-deploy", "controller": true}]},

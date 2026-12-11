@@ -32,6 +32,7 @@ fn input(target: Value) -> ExplainInput {
         rollouts: vec![],
         revisions: vec![],
         timed_out: false,
+        revisions_timed_out: false,
         now: NOW,
     }
 }
@@ -358,6 +359,20 @@ fn a_fine_workload_or_one_without_revisions_has_no_last_change() {
     assert_eq!(f.iter().map(|x| x.title.as_str()).collect::<Vec<_>>(), ["No problems found"]);
     let bare = found(&input(deploy(json!({"replicas": 3, "unavailableReplicas": 2}))));
     assert!(!bare.iter().any(|x| x.title.starts_with("last change")), "{bare:?}");
+}
+
+#[test]
+fn revisions_that_did_not_come_in_time_are_said_only_when_not_fine() {
+    let mut broken = input(deploy(json!({"replicas": 3, "unavailableReplicas": 2})));
+    broken.revisions_timed_out = true;
+    let f = explain(&broken);
+    assert_eq!(f.iter().filter(|x| x.title == "some details timed out").count(), 1, "{f:?}");
+    broken.timed_out = true;
+    assert_eq!(explain(&broken).iter().filter(|x| x.title == "some details timed out").count(), 1, "said once");
+    let mut fine = input(deploy(json!({"replicas": 3})));
+    fine.revisions_timed_out = true;
+    let f = explain(&fine);
+    assert_eq!(f.iter().map(|x| x.title.as_str()).collect::<Vec<_>>(), ["No problems found"]);
 }
 
 #[test]
