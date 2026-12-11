@@ -17,6 +17,11 @@ name: Tag release on merge
 # which builds every target and publishes the GitHub release, the installers
 # and the Homebrew formula.
 #
+# Re-running a failed run is safe: if main already has this PR's
+# `release: vX.Y.Z (#PR)` commit, the run resumes that release (pushes the
+# tag if it's missing, dispatches release.yml if there is no release yet)
+# instead of bumping again. See `release-notes.sh version`.
+#
 # Uses only the built-in GITHUB_TOKEN. A tag it pushes can't trigger another
 # workflow, but a workflow_dispatch can, so the release is dispatched
 # explicitly. If main is protected, allow GitHub Actions to push to it.
@@ -58,6 +63,7 @@ jobs:
         id: version
         env:
           LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
+          PR: ${{ github.event.pull_request.number }}
         run: |
           set -euo pipefail
 
@@ -67,36 +73,17 @@ jobs:
           else bump="patch"
           fi
 
-          latest="$(git tag --list 'v*.*.*' --sort=-v:refname | head -n1)"
-          if [ -z "$latest" ]; then
-            # First release: ship the version Cargo.toml already declares.
-            next="v$(sed -nE 's/^version = "([^"]+)"/\1/p' Cargo.toml | head -n1)"
-            echo "No tags yet — first release is $next"
-          else
-            echo "Latest tag: $latest (bump: $bump)"
-            ver="${latest#v}"
-            major="${ver%%.*}"
-            rest="${ver#*.}"
-            minor="${rest%%.*}"
-            patch="${rest#*.}"
-            patch="${patch%%[-+]*}"
-            case "$bump" in
-              major) major=$((major + 1)); minor=0; patch=0 ;;
-              minor) minor=$((minor + 1)); patch=0 ;;
-              patch) patch=$((patch + 1)) ;;
-            esac
-            next="v${major}.${minor}.${patch}"
-          fi
-          if git rev-parse -q --verify "refs/tags/$next" >/dev/null; then
-            echo "::error::$next already exists"
-            exit 1
-          fi
-          echo "Next version: $next"
-          echo "tag=$next" >> "$GITHUB_OUTPUT"
+          # A re-run of this job resumes the release its first run committed
+          # (`release: vX.Y.Z (#PR)` on main): no new bump, no new notes.
+          # Fails while main's HEAD is another PR's release with no tag yet.
+          out="$(scripts/release-notes.sh version "$PR" "$bump")"
+          printf '%s\n' "$out"
+          printf '%s\n' "$out" >> "$GITHUB_OUTPUT"
 
       - name: Write the release notes into CHANGELOG.md
         env:
           TAG: ${{ steps.version.outputs.tag }}
+          RESUME: ${{ steps.version.outputs.resume }}
           # Untrusted PR text: only ever passed through the environment.
           PR_BODY: ${{ github.event.pull_request.body }}
           PR_TITLE: ${{ github.event.pull_request.title }}
@@ -105,10 +92,16 @@ jobs:
           # Falls back to one bullet with the PR title (and a warning) when the
           # description has no usable section, so a merge never breaks the release.
           notes="$(printf '%s\n' "$PR_BODY" | scripts/release-notes.sh notes "$PR_TITLE")"
-          printf '%s\n' "$notes" | scripts/release-notes.sh insert CHANGELOG.md "$TAG" "$PR_TITLE"
+          # On a re-run the entry is already there, and stays as it is; on a
+          # first run an existing entry for the tag is an error.
+          resume=()
+          if [ "$RESUME" = true ]; then resume=(--resume); fi
+          printf '%s\n' "$notes" | scripts/release-notes.sh insert "${resume[@]}" CHANGELOG.md "$TAG" "$PR_TITLE"
           git diff -- CHANGELOG.md
 
       - name: Bump Cargo.toml and Cargo.lock
+        # A re-run's release commit already has the bump.
+        if: steps.version.outputs.resume != 'true'
         env:
           TAG: ${{ steps.version.outputs.tag }}
         run: |
@@ -123,20 +116,38 @@ jobs:
       - name: Commit, tag and push
         env:
           TAG: ${{ steps.version.outputs.tag }}
+          RESUME: ${{ steps.version.outputs.resume }}
+          SHA: ${{ steps.version.outputs.sha }}
           PR: ${{ github.event.pull_request.number }}
         run: |
           set -euo pipefail
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          if ! git diff --quiet; then
+          if [ "$RESUME" = true ]; then
+            # The release commit is on main already; only the tag may be missing.
+            target="$SHA"
+          else
             git commit -am "release: ${TAG} (#${PR})"
             git push origin HEAD:main
+            target=HEAD
           fi
-          git tag -a "$TAG" -m "$TAG"
-          git push origin "$TAG"
+          if git ls-remote --exit-code --tags origin "refs/tags/$TAG" >/dev/null; then
+            echo "$TAG is already pushed"
+          else
+            git rev-parse -q --verify "refs/tags/$TAG" >/dev/null || git tag -a "$TAG" -m "$TAG" "$target"
+            git push origin "$TAG"
+          fi
 
       - name: Start the release (dist)
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.version.outputs.tag }}
-        run: gh workflow run release.yml --repo "$GITHUB_REPOSITORY" --ref "$TAG" -f tag="$TAG"
+          RESUME: ${{ steps.version.outputs.resume }}
+        run: |
+          set -euo pipefail
+          # A re-run whose first run got the release out doesn't start another.
+          if [ "$RESUME" = true ] && gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "The $TAG release exists already"
+            exit 0
+          fi
+          gh workflow run release.yml --repo "$GITHUB_REPOSITORY" --ref "$TAG" -f tag="$TAG"
