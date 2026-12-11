@@ -1341,7 +1341,6 @@ where
     guard.finish(result);
 }
 
-/// Creates a Job from the cronjob, as a manual run.
 /// How often, and how long, a refresh asked from the explain view is
 /// waited for before the report is gathered again.
 const REFRESH_POLL: Duration = Duration::from_millis(500);
@@ -1402,6 +1401,7 @@ async fn refreshed(cluster: &dyn Cluster, target: &ObjectRef, every: Duration, g
     tokio::time::timeout(give_up, wait).await.is_ok()
 }
 
+/// Creates a Job from the cronjob, as a manual run.
 async fn trigger_cronjob(
     cluster: &dyn Cluster,
     target: &ObjectRef,

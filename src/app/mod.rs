@@ -3308,6 +3308,9 @@ impl App {
 
     /// Lays the applications tables' news over every app's resources open.
     fn overlay_child_apps(&mut self) {
+        if !self.views.iter().any(|v| matches!(v, View::Table(t) if matches!(t.mode, TableMode::AppResources { .. }))) {
+            return;
+        }
         let children = self.child_apps();
         for v in &mut self.views {
             if let View::Table(t) = v

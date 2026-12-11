@@ -415,9 +415,10 @@ impl TableModel {
             for (i, c) in r.cells.iter().enumerate() {
                 if let Some(slot) = w.get_mut(i + 2) {
                     // An operation is drawn as its phase and an age, not the time in the cell.
-                    let n = match (cols[i].kind, split_op(c)) {
-                        (ColKind::Op, Some((phase, _))) => phase.chars().count() + 1 + 5,
-                        _ => c.chars().count(),
+                    let op = if cols[i].kind == ColKind::Op { split_op(c) } else { None };
+                    let n = match op {
+                        Some((phase, _)) => phase.chars().count() + 1 + 5,
+                        None => c.chars().count(),
                     };
                     *slot = (*slot).max(n);
                 }
