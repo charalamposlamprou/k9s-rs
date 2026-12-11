@@ -435,3 +435,48 @@ async fn explain_a_healthy_application_with_a_progressing_rollout_has_no_problem
          i Rollout canary-demo/canary-demo at canary step 2/8 (20%)\n"
     );
 }
+
+/// The dev cluster's broken Deployment, after an image change: two ReplicaSets.
+#[tokio::test]
+async fn explain_a_broken_deployment_names_its_last_change_and_the_one_before() {
+    let c = degraded_app_cluster();
+    let at = |ago: i64| k8s_openapi::jiff::Timestamp::from_second(1_800_000_000 - ago).unwrap().to_string();
+    for (hash, revision, ago, image) in
+        [("7d9c5b8f4", "1", 3 * 3600, "nginx:1.27.2"), ("58b45f7d66", "2", 720, "nginx:does-not-exist-k9srs")]
+    {
+        c.insert(
+            "replicasets",
+            obj(json!({"apiVersion": "apps/v1", "kind": "ReplicaSet",
+                "metadata": {"name": format!("kustomize-guestbook-ui-{hash}"), "namespace": "degraded",
+                    "uid": format!("uid-rs-{hash}"), "creationTimestamp": at(ago),
+                    "labels": {"app": "guestbook-ui", "pod-template-hash": hash},
+                    "annotations": {"deployment.kubernetes.io/revision": revision},
+                    "ownerReferences": [{"apiVersion": "apps/v1", "kind": "Deployment",
+                        "name": "kustomize-guestbook-ui", "uid": "uid-deploy", "controller": true}]},
+                "spec": {"replicas": 1, "template": {"spec": {"containers": [
+                    {"name": "guestbook-ui", "image": image}]}}},
+                "status": {"replicas": 1}})),
+        );
+    }
+    let req =
+        Request { target: Some("deploy/kustomize-guestbook-ui".into()), all: false, namespace: "degraded".into() };
+    let mut out = Vec::new();
+    let outcome = run(&c, &req, None, false, 1_800_000_000, &mut out).await;
+    let text = String::from_utf8(out).unwrap();
+    assert_eq!(outcome.exit_code(), 1, "{outcome:?} {text}");
+    assert_eq!(
+        text,
+        "explain deployment/kustomize-guestbook-ui · 3 findings\n\
+         \n\
+         Deployment/kustomize-guestbook-ui is Stalled (0/1)\n\
+         \n\
+         Containers\n\
+         ✗ kustomize-guestbook-ui-58b45f7d66-r89qf: guestbook-ui: image can't be pulled\n\
+         \x20 Back-off pulling image \"nginx:does-not-exist-k9srs\": not found\n\
+         Owner / rollout\n\
+         ✗ rollout stuck\n\
+         \x20 ReplicaSet \"kustomize-guestbook-ui-58b45f7d66\" has timed out progressing.\n\
+         ! 1 of 1 replicas unavailable\n\
+         i last change: revision 2 (nginx:does-not-exist-k9srs), 12m ago; before: revision 1 (nginx:1.27.2)\n"
+    );
+}

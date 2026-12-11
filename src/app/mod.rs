@@ -20,6 +20,7 @@ use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
 use crate::cluster::{Cluster, ClusterInfo, LogOpts, LogTarget, Usage, UsageKind, WatchParams};
 use crate::config::{Config, GuardAction, Settings, Skin};
 use crate::explain_gather::ExplainKinds;
+use crate::feed::history::HistorySource;
 use crate::feed::{PodCounts, WatchHealth};
 use crate::model::age;
 use crate::model::argo;
@@ -29,10 +30,12 @@ use crate::model::drain::{DrainPlan, count};
 use crate::model::explain::Finding;
 use crate::model::filter::Filter;
 use crate::model::guardrail::{Verdict, evaluate};
+use crate::model::helm;
 use crate::model::identity;
 use crate::model::pod_status::LastTermination;
 use crate::model::ports::{ForwardInfo, ForwardState, ForwardTarget, default_local};
 use crate::model::registry::{Registry, ResourceKind};
+use crate::model::revisions::{self, WorkloadKind};
 use crate::model::rollout::RollbackTarget;
 use crate::model::row::{Health, Row, RowRef};
 use crate::model::table::{Sort, SortKey, TableModel};
@@ -443,6 +446,13 @@ pub enum Effect {
         view: ViewId,
         kind: Option<Box<ResourceKind>>,
         namespaces: std::collections::BTreeSet<String>,
+    },
+    /// A history view or `:helm`: reads `source`, sending the view's rows
+    /// as [`AppEvent::Rows`] and its health as [`AppEvent::WatchHealth`],
+    /// until [`Effect::Unwatch`].
+    WatchHistory {
+        view: ViewId,
+        source: Box<HistorySource>,
     },
     /// Stops whatever runs for the view: a watch, a log stream, a usage poll
     /// or its Rollouts watch.
@@ -1055,6 +1065,9 @@ impl App {
                     TableMode::Forwards => 3,
                     TableMode::AppResources { .. } => 4,
                     TableMode::AppHistory { .. } => 5,
+                    TableMode::WorkloadHistory { .. } => 6,
+                    TableMode::Releases => 7,
+                    TableMode::ReleaseHistory { .. } => 8,
                 };
                 let mut h = std::collections::hash_map::DefaultHasher::new();
                 t.kind.plural.hash(&mut h);
@@ -1829,9 +1842,15 @@ impl App {
         if action == Action::Login {
             return self.exec_login();
         }
-        if self.top_table().is_some_and(|t| matches!(t.mode, TableMode::AppHistory { .. }))
-            && let Some(effects) = self.history_key(action)
-        {
+        let mode = self.top_table().map(|t| t.mode.clone());
+        let keyed = match mode {
+            Some(TableMode::AppHistory { .. }) => self.history_key(action),
+            Some(TableMode::WorkloadHistory { .. }) => self.revision_key(action),
+            Some(TableMode::Releases) => self.release_key(action),
+            Some(TableMode::ReleaseHistory { .. }) => self.release_revision_key(action),
+            _ => None,
+        };
+        if let Some(effects) = keyed {
             return effects;
         }
         if self.top_table().is_some_and(|t| t.mode == TableMode::Forwards) {
@@ -1959,7 +1978,7 @@ impl App {
             Action::HistoryToggle => return self.history_toggle(),
             Action::Events => return self.events_for_selection(),
             Action::JumpToOwner => return self.jump_to_owner(),
-            Action::AppHistory => return self.history_for_selection(),
+            Action::History => return self.history_for_selection(),
             Action::Copy => {
                 let copy = |r: RowRef| Effect::Copy { text: r.name.clone(), note: None };
                 return self.selected().map(|(_, r)| copy(r)).into_iter().collect();
@@ -2014,7 +2033,12 @@ impl App {
                 }
                 return Vec::new();
             }
-            TableMode::Contexts | TableMode::Forwards | TableMode::AppHistory { .. } => return Vec::new(),
+            TableMode::Contexts
+            | TableMode::Forwards
+            | TableMode::AppHistory { .. }
+            | TableMode::WorkloadHistory { .. }
+            | TableMode::Releases
+            | TableMode::ReleaseHistory { .. } => return Vec::new(),
         };
         let workload = |k: &ResourceKind| {
             k.group == "apps" && ["deployments", "statefulsets", "replicasets"].contains(&k.plural.as_str())
@@ -2243,7 +2267,13 @@ impl App {
                 name: row.name.clone(),
             }),
             TableMode::AppResources { .. } => None,
-            TableMode::Containers { .. } | TableMode::Contexts | TableMode::Forwards | TableMode::AppHistory { .. } => {
+            TableMode::Containers { .. }
+            | TableMode::Contexts
+            | TableMode::Forwards
+            | TableMode::AppHistory { .. }
+            | TableMode::WorkloadHistory { .. }
+            | TableMode::Releases
+            | TableMode::ReleaseHistory { .. } => {
                 return Vec::new();
             }
         };
@@ -3201,6 +3231,24 @@ impl App {
             Ok(Some(Command::Forwards)) => (self.open_forwards(), false),
             Ok(Some(Command::Config)) => (self.open_config(), false),
             Ok(Some(Command::Skin(name))) => (self.set_skin(name.as_deref()), false),
+            Ok(Some(Command::Helm { .. })) if self.server_version == ServerVersion::NoContext => {
+                self.flash_error("pick a context first");
+                (Vec::new(), false)
+            }
+            Ok(Some(Command::Helm { namespace, filter })) => {
+                let implicit_ns = namespace.is_none();
+                let effects = self.open_helm(namespace, filter);
+                if record {
+                    // As a resource's: replayed in the namespace it opened in.
+                    let mut line = input.trim().to_owned();
+                    if implicit_ns {
+                        line.push(' ');
+                        line.push_str(self.namespace.as_deref().unwrap_or("all"));
+                    }
+                    self.record(&line);
+                }
+                (effects, true)
+            }
             Ok(Some(Command::Context(Some(name)))) => (self.switch_context(&name), false),
             Ok(Some(Command::Resource { .. })) if self.server_version == ServerVersion::NoContext => {
                 self.flash_error("pick a context first");
@@ -3365,6 +3413,12 @@ impl App {
             },
         };
         let Some(View::Table(t)) = self.views.last() else { return Vec::new() };
+        // `:helm` is opened again there, as `:helm <ns>` would.
+        if t.mode == TableMode::Releases {
+            let filter = t.model.filter().map(|f| f.raw.clone());
+            self.namespace = ns;
+            return self.open_helm(None, filter);
+        }
         if t.mode != TableMode::Resource || t.parent.is_some() {
             self.flash_warn("namespace keys work in a resource list only");
             return Vec::new();
@@ -3401,7 +3455,10 @@ impl App {
             TableMode::Contexts
             | TableMode::Forwards
             | TableMode::AppResources { .. }
-            | TableMode::AppHistory { .. } => return Vec::new(),
+            | TableMode::AppHistory { .. }
+            | TableMode::WorkloadHistory { .. }
+            | TableMode::Releases
+            | TableMode::ReleaseHistory { .. } => return Vec::new(),
         }
         let Some(owner) = &row.owner else {
             self.flash_info("no owner");
@@ -3434,7 +3491,12 @@ impl App {
     fn enter_on(&mut self, kind: ResourceKind, mode: TableMode, row: RowRef) -> Vec<Effect> {
         match mode {
             TableMode::Contexts => self.switch_context(&row.name),
-            TableMode::Forwards | TableMode::AppResources { .. } | TableMode::AppHistory { .. } => Vec::new(),
+            TableMode::Forwards
+            | TableMode::AppResources { .. }
+            | TableMode::AppHistory { .. }
+            | TableMode::WorkloadHistory { .. }
+            | TableMode::Releases
+            | TableMode::ReleaseHistory { .. } => Vec::new(),
             TableMode::Resource if kind.is("argoproj.io", "applications") => {
                 let ns = (!row.namespace.is_empty()).then(|| row.namespace.clone());
                 self.open_app_resources(ObjectRef { kind, namespace: ns, name: row.name.clone() })
@@ -3561,36 +3623,152 @@ impl App {
         vec![effect]
     }
 
-    /// `h` in a table: the history of the selected Application; among an
-    /// app's resources, of the selected child app in this cluster, else of
-    /// the app itself; elsewhere nothing.
+    /// `h` in a table: the history of the selected Application, workload
+    /// (Rollout, Deployment, StatefulSet, DaemonSet) or Helm release; among
+    /// an app's resources, of the selected child app or workload in this
+    /// cluster, else of the app itself; elsewhere nothing.
     fn history_for_selection(&mut self) -> Vec<Effect> {
         let Some(t) = self.top_table() else { return Vec::new() };
-        match &t.mode {
+        let (mode, kind) = (t.mode.clone(), t.kind.clone());
+        let row = self.selected().map(|(_, r)| r);
+        let target = |kind: ResourceKind, r: &Row| ObjectRef {
+            kind,
+            namespace: (!r.namespace.is_empty()).then(|| r.namespace.clone()),
+            name: r.name.clone(),
+        };
+        match mode {
             TableMode::AppResources { app } => {
-                let app = app.clone();
-                let child = self.selected().map(|(_, r)| r).filter(|r| {
-                    r.cluster.is_none()
-                        && !argo::is_missing(r)
-                        && r.kind.as_deref().is_some_and(|k| k.is("argoproj.io", "applications"))
-                });
-                match child {
-                    Some(r) => {
-                        let kind = r.kind.as_deref().cloned().expect("an Application");
-                        let namespace = (!r.namespace.is_empty()).then(|| r.namespace.clone());
-                        self.open_app_history(ObjectRef { kind, namespace, name: r.name.clone() }, true)
+                let local = row.filter(|r| r.cluster.is_none() && !argo::is_missing(r));
+                match local.as_ref().and_then(|r| Some((r.kind.as_deref()?.clone(), r))) {
+                    Some((k, r)) if k.is("argoproj.io", "applications") => self.open_app_history(target(k, r), true),
+                    Some((k, r)) if WorkloadKind::of(&k.group, &k.plural).is_some() => {
+                        self.open_workload_history(target(k, r))
                     }
-                    None => self.open_app_history(app, false),
+                    _ => self.open_app_history(app, false),
                 }
             }
-            TableMode::Resource if t.kind.is("argoproj.io", "applications") => {
-                let kind = t.kind.clone();
-                let Some((_, row)) = self.selected() else { return Vec::new() };
-                let namespace = (!row.namespace.is_empty()).then(|| row.namespace.clone());
-                self.open_app_history(ObjectRef { kind, namespace, name: row.name.clone() }, true)
-            }
+            TableMode::Resource if kind.is("argoproj.io", "applications") => match row {
+                Some(r) => self.open_app_history(target(kind, &r), true),
+                None => Vec::new(),
+            },
+            TableMode::Resource if WorkloadKind::of(&kind.group, &kind.plural).is_some() => match row {
+                Some(r) => self.open_workload_history(target(kind, &r)),
+                None => Vec::new(),
+            },
+            TableMode::Releases => match row {
+                Some(r) => self.open_release_history(r.namespace.clone(), r.name.clone()),
+                None => Vec::new(),
+            },
             _ => Vec::new(),
         }
+    }
+
+    /// The kind that holds a `kind` workload's revisions, as the cluster
+    /// serves it.
+    fn owned_kind(&self, kind: WorkloadKind) -> ResourceKind {
+        let builtin = Registry::builtin();
+        match kind.owned_plural() {
+            "replicasets" => self.registry.lookup("replicasets").or_else(|| builtin.lookup("replicasets")).cloned(),
+            _ => self.registry.lookup_kind("apps", "ControllerRevision").cloned(),
+        }
+        .unwrap_or_else(crate::explain_gather::controller_revisions)
+    }
+
+    /// Pushes a history view (or `:helm`) of `kind`, in `mode`, fed by
+    /// `source`; its rows come in the order given (newest first).
+    fn push_history(
+        &mut self,
+        kind: ResourceKind,
+        mode: TableMode,
+        namespace: Option<String>,
+        columns: ColumnSet,
+        parent: Option<String>,
+        source: HistorySource,
+    ) -> Effect {
+        let id = self.next_id();
+        let mut model = TableModel::new(Arc::new(columns));
+        model.set_sort(Sort { key: SortKey::Given, desc: false });
+        self.views.push(View::Table(TableView {
+            id,
+            kind,
+            mode,
+            namespace,
+            selector: None,
+            label_filter: None,
+            field_selector: None,
+            parent,
+            pod_counts: None,
+            model,
+            health: WatchHealth::Live,
+            opened: self.clock,
+            col_offset: 0,
+            hidden_cols: (false, false),
+            managed: Vec::new(),
+            rollout_namespaces: Default::default(),
+            rollouts: Default::default(),
+        }));
+        Effect::WatchHistory { view: id, source: Box::new(source) }
+    }
+
+    /// `h` on a Rollout, Deployment, StatefulSet or DaemonSet: its
+    /// revisions, newest first, live; the crumb names it.
+    pub(super) fn open_workload_history(&mut self, workload: ObjectRef) -> Vec<Effect> {
+        let Some(kind) = WorkloadKind::of(&workload.kind.group, &workload.kind.plural) else { return Vec::new() };
+        let namespace = workload.namespace.clone().unwrap_or_default();
+        let source = HistorySource::Workload {
+            kind,
+            workload: workload.kind.clone(),
+            owned: self.owned_kind(kind),
+            namespace: namespace.clone(),
+            name: workload.name.clone(),
+        };
+        let (wkind, name) = (workload.kind.clone(), workload.name.clone());
+        let mode = TableMode::WorkloadHistory { workload };
+        let columns = revisions::revision_columns(kind);
+        vec![self.push_history(wkind, mode, Some(namespace), columns, Some(name), source)]
+    }
+
+    /// Helm's own kinds: its records are Secrets, or ConfigMaps.
+    fn helm_kinds(&self) -> (ResourceKind, ResourceKind) {
+        let builtin = Registry::builtin();
+        let find = |name: &str| self.registry.lookup(name).or_else(|| builtin.lookup(name)).cloned().expect("builtin");
+        (find("secrets"), find("configmaps"))
+    }
+
+    /// `:helm`: the Helm releases in the current namespace (or `namespace`),
+    /// in place of the views open.
+    fn open_helm(&mut self, namespace: Option<NsArg>, filter: Option<String>) -> Vec<Effect> {
+        match namespace {
+            Some(NsArg::All) => self.namespace = None,
+            Some(NsArg::Named(ns)) => {
+                self.remember_namespace(&ns);
+                self.namespace = Some(ns);
+            }
+            None => {}
+        }
+        let mut effects = self.stop_all();
+        let (secrets, configmaps) = self.helm_kinds();
+        let ns = self.namespace.clone();
+        let source = HistorySource::Helm { secrets: secrets.clone(), configmaps, namespace: ns.clone(), release: None };
+        effects.push(self.push_history(secrets, TableMode::Releases, ns, helm::release_columns(), None, source));
+        if let (Some(f), Some(t)) = (filter, self.top_table()) {
+            t.model.set_filter(&f);
+        }
+        effects
+    }
+
+    /// `enter` or `h` on a release: its revisions, newest first, live.
+    fn open_release_history(&mut self, namespace: String, name: String) -> Vec<Effect> {
+        let (secrets, configmaps) = self.helm_kinds();
+        let source = HistorySource::Helm {
+            secrets: secrets.clone(),
+            configmaps,
+            namespace: Some(namespace.clone()),
+            release: Some(name.clone()),
+        };
+        let mode = TableMode::ReleaseHistory { namespace: namespace.clone(), name: name.clone() };
+        let columns = helm::release_history_columns();
+        vec![self.push_history(secrets, mode, Some(namespace), columns, Some(name), source)]
     }
 
     /// A key in an app's history: `c` copies the selected deploy's compare
@@ -3604,28 +3782,56 @@ impl App {
                 let link = links.map(|l| if action == Action::Copy { l.compare } else { l.commit });
                 Some(link.map(copy_link).into_iter().collect())
             }
-            Action::AppHistory => Some(Vec::new()),
-            Action::Enter
-            | Action::Yaml
-            | Action::Describe
-            | Action::Logs
-            | Action::PreviousLogs
-            | Action::PromoteFull
-            | Action::Abort
-            | Action::Explain
-            | Action::Events
-            | Action::JumpToOwner
-            | Action::PortForward
-            | Action::Delete
-            | Action::Kill
-            | Action::Edit
-            | Action::ShellOrScale
-            | Action::Restart
-            | Action::HardRefresh
-            | Action::Cordon
-            | Action::Trigger
-            | Action::Rollback => {
+            Action::History => Some(Vec::new()),
+            a if object_key(a) => {
                 self.flash_info("a deploy isn't an object: c and C copy its links");
+                Some(Vec::new())
+            }
+            _ => None,
+        }
+    }
+
+    /// A key in a workload's history: `c` copies the selected revision's
+    /// images, one per line; a key about an object says a revision isn't one.
+    fn revision_key(&mut self, action: Action) -> Option<Vec<Effect>> {
+        match action {
+            Action::Copy => {
+                let Some((_, row)) = self.selected() else { return Some(Vec::new()) };
+                if row.images.is_empty() {
+                    self.flash_info(format!("revision {} names no images", row.name));
+                    return Some(Vec::new());
+                }
+                Some(vec![Effect::Copy { text: row.images.join("\n"), note: None }])
+            }
+            Action::History => Some(Vec::new()),
+            a if object_key(a) => {
+                self.flash_info("a revision isn't an object: c copies its images");
+                Some(Vec::new())
+            }
+            _ => None,
+        }
+    }
+
+    /// A key in `:helm`: `enter` and `h` open the release's history; a key
+    /// about an object says a release isn't one (`c` copies its name).
+    fn release_key(&mut self, action: Action) -> Option<Vec<Effect>> {
+        match action {
+            Action::Enter | Action::History => Some(self.history_for_selection()),
+            a if object_key(a) => {
+                self.flash_info("a release isn't an object: enter opens its history");
+                Some(Vec::new())
+            }
+            _ => None,
+        }
+    }
+
+    /// A key in a release's history: `c` copies the revision (for `helm
+    /// rollback`); a key about an object says a revision isn't one.
+    fn release_revision_key(&mut self, action: Action) -> Option<Vec<Effect>> {
+        match action {
+            Action::History => Some(Vec::new()),
+            a if object_key(a) => {
+                self.flash_info("a revision isn't an object: c copies its number");
                 Some(Vec::new())
             }
             _ => None,
@@ -3702,7 +3908,12 @@ impl App {
                 Some((target, _)) => target,
                 None => return Vec::new(),
             },
-            TableMode::Contexts | TableMode::Forwards | TableMode::AppHistory { .. } => return Vec::new(),
+            TableMode::Contexts
+            | TableMode::Forwards
+            | TableMode::AppHistory { .. }
+            | TableMode::WorkloadHistory { .. }
+            | TableMode::Releases
+            | TableMode::ReleaseHistory { .. } => return Vec::new(),
         };
         self.push_text(target, what)
     }
@@ -4043,6 +4254,34 @@ fn with_pod_counts(model: &TableModel, rows: Vec<RowRef>, counts: &PodCounts) ->
             Arc::new(row)
         })
         .collect()
+}
+
+/// Whether `action` acts on the selected row as an object: inert where a
+/// row is a deploy, a revision or a release.
+fn object_key(action: Action) -> bool {
+    matches!(
+        action,
+        Action::Enter
+            | Action::Yaml
+            | Action::Describe
+            | Action::Logs
+            | Action::PreviousLogs
+            | Action::PromoteFull
+            | Action::Abort
+            | Action::Explain
+            | Action::Events
+            | Action::JumpToOwner
+            | Action::PortForward
+            | Action::Delete
+            | Action::Kill
+            | Action::Edit
+            | Action::ShellOrScale
+            | Action::Restart
+            | Action::HardRefresh
+            | Action::Cordon
+            | Action::Trigger
+            | Action::Rollback
+    )
 }
 
 /// Copies a deploy's link; without one, its revision, saying why.

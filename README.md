@@ -26,6 +26,9 @@ Inspired by [k9s](https://github.com/derailed/k9s). This is an independent rewri
   app manages, what was deployed and when (with compare and commit links), an explain that
   says why it is broken, refresh, sync and terminate, and promote, full promote, abort and
   retry on a Rollout
+- History: `h` on a Rollout, Deployment, StatefulSet or DaemonSet shows which images ran in
+  each revision; `:helm` lists Helm releases and their revisions (without the `helm` binary,
+  and without ever showing their values)
 - Snappy with thousands of pods: in a head-to-head with k9s and sofka it starts fastest,
   uses the least memory and filters fastest, and ties sofka on idle CPU
   ([benchmarks](docs/benchmarks/2026-12-08-k9s-rs-vs-k9s-vs-sofka.md))
@@ -174,7 +177,7 @@ doesn't fit, it is a single line. `?` lists every key.
 
 | Key | |
 |---|---|
-| `:` | command: a resource (`:po`, `:deploy kube-system`, `:svc all`, any CRD by name or short name; add a `/filter` and/or a label selector in any order: `:po shop /web app=web,tier!=db`, `:po -A env in (a,b)`), `:ctx [name]`, `:pf`, `:skin [name]`, `:config`, or `:q`. Typing lists up to 10 matching kinds, aliases and commands (your recent commands while the line is empty), then namespaces after a kind (`all` and your favourites first) and contexts after `:ctx`; the best match shows greyed after what you typed. `↑↓` move, `tab` completes, `enter` runs the highlighted one, or exactly what you typed. Opening a namespace that isn't in the cluster's list says so, with a suggestion |
+| `:` | command: a resource (`:po`, `:deploy kube-system`, `:svc all`, any CRD by name or short name; add a `/filter` and/or a label selector in any order: `:po shop /web app=web,tier!=db`, `:po -A env in (a,b)`), `:ctx [name]`, `:pf`, `:helm [ns\|-A]`, `:skin [name]`, `:config`, or `:q`. Typing lists up to 10 matching kinds, aliases and commands (your recent commands while the line is empty), then namespaces after a kind (`all` and your favourites first) and contexts after `:ctx`; the best match shows greyed after what you typed. `↑↓` move, `tab` completes, `enter` runs the highlighted one, or exactly what you typed. Opening a namespace that isn't in the cluster's list says so, with a suggestion |
 | `enter` | open: a workload's or service's pods, a namespace's pods, a node's pods (in every namespace), a pod's containers, a container's logs, a CRD's objects, a context |
 | `y` / `d` | YAML / describe (with events), coloured: field names, failing states (`CrashLoopBackOff`, `Error`, `OOMKilled`, `Ready: false`, a non-zero exit code), healthy ones and Warning events; the text is unchanged, and a Secret's values are still never shown. `/` searches, `n`/`N` jump between matches, `w` wraps |
 | `x` | in a Secret's YAML: reveal the decoded values (asks first); again to mask |
@@ -183,8 +186,8 @@ doesn't fit, it is a single line. `?` lists every key.
 | `[` / `]` / `-` | back / forward through the resource commands you typed at `:` (up to 50, repeats stored once); `-` jumps to the view you were on before your last move, and again to return |
 | `E` | events of the selected object (a container row: of its pod), newest first, without the event's generated NAME (OBJECT says what each is about). Not on an events table |
 | `J` | jump to the controller that owns the selected object (pod to replicaset, replicaset to deployment), filtered to it; `esc` comes back. Not on namespaces, nodes or events |
-| `c` | copy the selected name to the clipboard (`pbcopy`, `wl-copy`, `xclip` or `xsel`; else the terminal's OSC 52, and the name is in the message either way). In an app's history: the deploy's compare link |
-| `h` | on an Argo CD Application, in its table, its resources (the selected child app's, else the app's) or its explain: its deploy history, newest first, live; `●` marks the newest deploy when it is the revision the app is synced to. There `c` copies the compare link (what changed since the previous different revision) and `C` the commit link; nothing else acts on a deploy. Works with `--readonly` |
+| `c` | copy the selected name to the clipboard (`pbcopy`, `wl-copy`, `xclip` or `xsel`; else the terminal's OSC 52, and the name is in the message either way). In an app's history: the deploy's compare link; in a workload's history: the revision's images, one per line; in a Helm release's history: the revision number |
+| `h` | history. On an Argo CD Application, in its table, its resources (the selected child app's, else the app's) or its explain: its deploy history, newest first, live; `●` marks the newest deploy when it is the revision the app is synced to. There `c` copies the compare link (what changed since the previous different revision) and `C` the commit link; nothing else acts on a deploy. On a Rollout, Deployment, StatefulSet or DaemonSet (in its table, its explain or its row among an app's resources): its revisions, and `c` copies a revision's images; on a Helm release (`:helm`): its revisions (see [Workload and Helm history](#workload-and-helm-history)). Works with `--readonly` |
 | `F` (shift) | in YAML, describe, logs, explain and events: fullscreen, the view alone with no header, breadcrumb or key grid; `esc` or `F` again restores it. In other tables: port-forward the selected pod or service: pick one of its TCP ports (skipped when there is one; a pod declaring none asks for the port), then the local port (pre-filled with the same number, or the number + 8000 below 1024). A service forwards to a ready pod behind it |
 | `:config` | the settings in effect for the current context and where each comes from (`--readonly`, a `[[context]]` section by number and match, the top level of the file, a guess from the context name, or the default), the config file's path (or `not created yet`), and the aliases and guardrails. A document view: `/` searches, `w` wraps, `F` is fullscreen; `e` edits the file (see [Config file](#config-file)) |
 | `:pf` | the port-forwards: target, local address, remote port, open connections, state (`listening` or `error: …`). Outside it, the header counts them (`⇄ 2`) and pod and service rows with one are marked ` ⇄` (` ⇄!` when it fails). `ctrl-d` stops the selected one (no confirmation: nothing in the cluster changes); `esc` goes back |
@@ -333,6 +336,35 @@ aborted one (see the key table), there, in its explain and on its row in an app'
 each is refused by `--readonly`, a read-only context or a guardrail (actions `promote`, which
 covers a full promote, `abort`, `retry`), and a Forbidden answer is shown as the server gives
 it. Scale and rollback aren't Rollout actions (`scale isn't available for Rollouts`).
+
+### Workload and Helm history
+
+`h` on a Rollout, Deployment, StatefulSet or DaemonSet (in its table, its explain, or its row
+among an Argo CD app's resources) lists its revisions, newest first, live
+(`rollouts(apps) › microservice-a › history`), from the objects that hold them: a Rollout's or
+Deployment's ReplicaSets, a StatefulSet's or DaemonSet's ControllerRevisions (only those it
+owns). REVISION, CREATED, IMAGES (the containers' images, the first then `+N`), PODS
+(`ready/replicas`, for ReplicaSets) and STATE: `stable`, `canary`, `aborted` or `old` for a
+canary Rollout (`active`, `preview` for a blue-green one), `current` or `old` otherwise; `●`
+marks the one running. After a rollback the reused ReplicaSet keeps its own creation time, so
+CREATED can be older than the row below it. `c` copies the selected revision's images, one per
+line. Nothing else acts on a revision (rollback is Deployment's `ctrl-l`, as before).
+Kubernetes keeps about 10 old revisions (`revisionHistoryLimit`). A workload that isn't fine
+also gets `last change: revision 5 (nginx:1.27.3), 12m ago; before: revision 4 (nginx:1.27.2)`
+in its explain (`rolled back` in place of the age after a rollback).
+
+`:helm` lists the Helm releases in the current namespace (`:helm shop`, or all with `:helm -A`;
+`0`-`9` switch, as in a resource list): NAME, NAMESPACE, REVISION, STATUS, CHART, APP VERSION
+and UPDATED, the latest revision of each, live, as `helm list` has them (uninstalled ones kept
+with `--keep-history` are hidden). `enter` or `h` opens a release's revisions: REVISION,
+UPDATED, STATUS, CHART, APP VERSION and Helm's DESCRIPTION, `●` on the deployed one; `c` copies
+the revision (for `helm rollback`). They are read from Helm's own records, the Secrets (and
+ConfigMaps, when you may read them) labelled `owner=helm`: no `helm` binary is run. A record
+holds the release's values, which may be secrets; k9s-rs decodes only the chart's name and
+versions and the revision's status, description and time, and shows, keeps or logs nothing
+else (a record that doesn't decode shows `-`). Without access to Secrets, `:helm` says so,
+with the server's reason. Helm keeps 10 revisions by default (`--history-max`). All of it works
+with `--readonly`; no watch runs unless one of these views is open.
 
 ### Config file
 

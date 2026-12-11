@@ -12,6 +12,7 @@ use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
 use kube::core::DynamicObject;
 use serde::de::DeserializeOwned;
 
+use super::revisions::{WorkloadKind, last_change_line, workload_revisions};
 use super::{age, columns, pod_status, quantity};
 use crate::model::registry::ObjectRef;
 
@@ -117,8 +118,15 @@ pub struct ExplainInput {
     /// An Application target's Rollouts that Argo CD says are Suspended or
     /// Progressing (at most [`argo::MAX_DEEP`]): where each is in its update.
     pub rollouts: Vec<DynamicObject>,
+    /// A Deployment's ReplicaSets, a StatefulSet's or DaemonSet's
+    /// ControllerRevisions, owned by it: its revisions, for its last change.
+    /// (A Rollout's ReplicaSets are among its `children`.)
+    pub revisions: Vec<DynamicObject>,
     /// An extra fetch (a deep explain, an app's child apps) didn't come in time.
     pub timed_out: bool,
+    /// The `revisions` didn't come in time: said only when the last change
+    /// would be (the object isn't fine).
+    pub revisions_timed_out: bool,
     pub now: i64,
 }
 
@@ -345,6 +353,12 @@ pub fn explain(input: &ExplainInput) -> Vec<Finding> {
     } else if kind == "Application" && is_argo(t) {
         // Not fine: what was deployed last, and before it, to see what changed.
         out.extend(argo::last_deploy(t, input.now));
+    } else {
+        // Not fine: what changed last in a workload, and before it.
+        out.extend(last_change(input));
+        if input.revisions_timed_out && !input.timed_out {
+            out.push(finding(Severity::Info, TIMED_OUT, "", Evidence::None).in_group(Group::Healthy));
+        }
     }
     // Grouped, worst first within a group. Stable: rule order survives within a severity.
     out.sort_by_key(|f| (f.group, f.severity));
@@ -354,6 +368,23 @@ pub fn explain(input: &ExplainInput) -> Vec<Finding> {
     let evidence = recent_evidence(&input.target, &input.events, input.now, &quoted);
     out.extend(evidence);
     out
+}
+
+/// A workload's last change and the revision before it ([`last_change_line`]),
+/// a note that doesn't count: from a Rollout's ReplicaSets among its
+/// children, else from `input.revisions`.
+fn last_change(input: &ExplainInput) -> Option<Finding> {
+    let t = &input.target;
+    let (kind, plural, owned) = match t.types.as_ref().map_or("", |t| t.kind.as_str()) {
+        "Rollout" if is_argo(t) => (WorkloadKind::Rollout, "rollouts", &input.children),
+        "Deployment" => (WorkloadKind::Deployment, "deployments", &input.revisions),
+        "StatefulSet" => (WorkloadKind::StatefulSet, "statefulsets", &input.revisions),
+        "DaemonSet" => (WorkloadKind::DaemonSet, "daemonsets", &input.revisions),
+        _ => return None,
+    };
+    let title = last_change_line(&workload_revisions(kind, t, owned), input.now)?;
+    let found = finding(Severity::Info, title, "", object_evidence(plural, t)).in_group(Group::Rollout);
+    Some(Finding { note: true, ..found })
 }
 
 /// The one-line summary above the findings: `Pod/web is ImagePullBackOff (0/1 ready)`,

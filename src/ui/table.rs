@@ -76,8 +76,9 @@ pub fn draw(
     // The namespaces table marks the namespace the app is scoped to, in
     // the same lead; `scoped` is app state, so it is matched as drawn.
     let namespaces = view.mode == TableMode::Resource && view.kind.is("", "namespaces");
-    // An app's history marks the deploy it is synced to, the same way.
-    let history = matches!(view.mode, TableMode::AppHistory { .. });
+    // A history marks the deploy an app is synced to, or the revision a
+    // workload or release runs, the same way.
+    let history = view.mode.is_history();
     let lead = if picker || namespaces || history { LEAD } else { 0 };
     let body = Rect { x: inner.x + gutter + lead, width: inner.width.saturating_sub(gutter + lead), ..inner };
 
@@ -91,9 +92,8 @@ pub fn draw(
         None => 0,
     };
     // An event's name is a generated id: OBJECT says what it is about. A
-    // deploy's is its REVISION, shown there.
-    let hide_name = (view.mode == TableMode::Resource && view.kind.is("", "events"))
-        || matches!(view.mode, TableMode::AppHistory { .. });
+    // deploy's or revision's is its REVISION, shown there.
+    let hide_name = (view.mode == TableMode::Resource && view.kind.is("", "events")) || view.mode.is_history();
     let (layout, cut, col_offset, hidden) = if picker {
         (picker_layout(model, body.width), Vec::new(), 0, (false, false))
     } else {
@@ -221,6 +221,8 @@ pub fn draw(
             // A drill-down lists what belongs to its parent, not the namespace.
             (false, false) => match &view.parent {
                 _ if matches!(view.mode, TableMode::AppHistory { .. }) => "no deploys recorded yet".to_owned(),
+                _ if view.mode.is_history() => "no revisions found".to_owned(),
+                _ if view.mode == TableMode::Releases => format!("no {}", where_(view, "any namespace")),
                 Some(p) => format!("no {} for {p}", plural(view)),
                 None => format!("no {}", where_(view, "any namespace")),
             },
@@ -281,8 +283,13 @@ pub fn draw(
                 None => &row.name,
                 Some(c) if *kind == ColKind::Age => {
                     let creation = model.columns.columns[*c].is_creation();
-                    row.time(*c, creation)
-                        .map_or(if creation { "" } else { "<none>" }, |t| age::format(t, now, &mut age_buf))
+                    match row.time(*c, creation) {
+                        Some(t) => age::format(t, now, &mut age_buf),
+                        None if creation => "",
+                        // A time the row says it doesn't know (a Helm record that didn't decode).
+                        None if row.cells.get(*c).is_some_and(|s| s == "-") => "-",
+                        None => "<none>",
+                    }
                 }
                 Some(c) if *kind == ColKind::Op => {
                     match columns::split_op(row.cells.get(*c).map_or("", String::as_str)) {
@@ -606,6 +613,8 @@ fn plural(view: &TableView) -> &str {
         TableMode::Containers { .. } => "containers",
         TableMode::AppResources { .. } => "resources",
         TableMode::AppHistory { .. } => "deploys",
+        TableMode::WorkloadHistory { .. } | TableMode::ReleaseHistory { .. } => "revisions",
+        TableMode::Releases => "releases",
         TableMode::Contexts => "contexts",
         TableMode::Forwards | TableMode::Resource => &view.kind.plural,
     }
@@ -615,7 +624,7 @@ fn plural(view: &TableView) -> &str {
 /// table lists, and where, for a namespaced list.
 fn where_(view: &TableView, all: &str) -> String {
     let what = plural(view);
-    if view.mode != TableMode::Resource || !view.kind.namespaced {
+    if !matches!(view.mode, TableMode::Resource | TableMode::Releases) || !view.kind.namespaced {
         return what.to_owned();
     }
     match &view.namespace {

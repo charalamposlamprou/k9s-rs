@@ -15,6 +15,8 @@ use kube::core::DynamicObject;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::time::Instant;
 
+pub mod history;
+
 use crate::app::{AppEvent, ViewId};
 use crate::cluster::{LIST_PAGE, WatchEvent};
 use crate::model::age;

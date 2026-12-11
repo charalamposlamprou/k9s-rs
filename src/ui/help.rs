@@ -5,6 +5,7 @@
 
 use crate::app::{App, TableMode, TextKind, View};
 use crate::model::registry::ResourceKind;
+use crate::model::revisions::WorkloadKind;
 
 pub type Keys = Vec<(&'static str, &'static str)>;
 
@@ -37,6 +38,9 @@ pub struct KindKeys {
     pub argo_app: bool,
     /// An Argo Rollout: `p` promote, `^p` full promote, `a` abort, `r` retry.
     pub rollout: bool,
+    /// `h` history: an Argo CD Application's deploys, or a Rollout's,
+    /// Deployment's, StatefulSet's or DaemonSet's revisions.
+    pub history: bool,
 }
 
 impl KindKeys {
@@ -55,6 +59,7 @@ impl KindKeys {
             explain: !k.is("", "events"),
             argo_app: k.is("argoproj.io", "applications"),
             rollout: k.is("argoproj.io", "rollouts"),
+            history: k.is("argoproj.io", "applications") || WorkloadKind::of(&k.group, &k.plural).is_some(),
         }
     }
 }
@@ -69,6 +74,15 @@ const ARGO_APP_KEYS: [(&str, &str); 4] = [
 
 /// `h` on an Argo CD Application: in its table, its resources and its explain.
 const HISTORY: &str = "history of the app: what was deployed and when, newest first";
+
+/// `h` on a Rollout, Deployment, StatefulSet or DaemonSet: in its table, its
+/// explain and its row among an app's resources.
+const WORKLOAD_HISTORY: &str = "history of the workload: its revisions, their images and state, newest first";
+
+/// `h` where it opens: an app's history, or a workload's.
+fn history_text(kind: &ResourceKind) -> &'static str {
+    if kind.is("argoproj.io", "applications") { HISTORY } else { WORKLOAD_HISTORY }
+}
 
 /// An Argo Rollout's change keys, in its table, its explain and its row
 /// among an app's resources.
@@ -117,7 +131,7 @@ fn view_section(app: &App) -> Section {
                     ("X", "explain: what is wrong with the object, worst first"),
                     ("l p", "logs, previous logs (of a pod)"),
                     ("c", "copy the selected name to the clipboard"),
-                    ("h", "history of the selected app, else this app: what was deployed and when, newest first"),
+                    ("h", "history of the selected app or workload (its revisions), else this app: what was deployed and when"),
                 ]);
                 // A Rollout's row takes its keys.
                 if !app.readonly && t.model.selected().is_some_and(|r| local_rollout(r)) {
@@ -131,6 +145,21 @@ fn view_section(app: &App) -> Section {
                     ("C", "copy the commit link of the deploy; without a link (a Helm chart, another host), its revision"),
                 ]);
                 format!("History of {}", of.name)
+            }
+            TableMode::WorkloadHistory { workload } => {
+                keys.push(("c", "copy the revision's images, one per line"));
+                format!("History of {}", workload.name)
+            }
+            TableMode::Releases => {
+                keys.extend([
+                    ("enter h", "history of the release: its revisions, newest first, ● on the deployed one"),
+                    ("c", "copy the release's name"),
+                ]);
+                "Helm releases (:helm)".to_owned()
+            }
+            TableMode::ReleaseHistory { name, .. } => {
+                keys.push(("c", "copy the revision's number (as helm rollback takes it)"));
+                format!("History of release {name}")
             }
             TableMode::Containers { .. } => {
                 keys.extend([
@@ -169,8 +198,8 @@ fn view_section(app: &App) -> Section {
                     "J" => k.owner,
                     _ => true,
                 });
-                if k.argo_app {
-                    keys.push(("h", HISTORY));
+                if k.history {
+                    keys.push(("h", history_text(&t.kind)));
                 }
                 if k.pods {
                     keys.push(("l p", "logs, previous logs"));
@@ -267,8 +296,8 @@ fn view_section(app: &App) -> Section {
                 ("w", "clip or wrap the details"),
                 ("F", "fullscreen: the view alone (esc or F again restores)"),
             ]);
-            if e.target.kind.is("argoproj.io", "applications") {
-                keys.push(("h", HISTORY));
+            if KindKeys::of(&e.target.kind).history {
+                keys.push(("h", history_text(&e.target.kind)));
             }
             // An Application's keys are its table's: `r` refreshes the app,
             // then the report. Read-only, `r` is the report's alone.
@@ -356,6 +385,7 @@ pub fn sections(app: &App) -> Vec<Section> {
                 (":explain", "explain the selected row, as X does"),
                 (":skin", "a color skin; :skin name sets it"),
                 (":config", "the settings in effect, and where each comes from"),
+                (":helm", "Helm releases (ns, or all with -A); enter or h: a release's revisions"),
                 (":q", "quit"),
             ],
         ),

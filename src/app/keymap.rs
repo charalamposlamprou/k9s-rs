@@ -76,8 +76,10 @@ pub enum Action {
     /// Copy the selected name to the clipboard; in an app's history, the
     /// deploy's compare link.
     Copy,
-    /// `h`: an Argo CD Application's deploy history.
-    AppHistory,
+    /// `h`: history: an Argo CD Application's deploys; a Rollout's,
+    /// Deployment's, StatefulSet's or DaemonSet's revisions; a Helm
+    /// release's revisions.
+    History,
     /// Forward a pod's or service's port to localhost.
     PortForward,
     /// Back, forward through the commands typed at `:`.
@@ -204,7 +206,7 @@ pub fn table(key: KeyEvent) -> Option<Action> {
         KeyCode::Char('X') => Action::Explain,
         KeyCode::Char('J') => Action::JumpToOwner,
         KeyCode::Char('c') => Action::Copy,
-        KeyCode::Char('h') => Action::AppHistory,
+        KeyCode::Char('h') => Action::History,
         KeyCode::Char('F') => Action::PortForward,
         KeyCode::Char('E') => Action::Events,
         KeyCode::Char('[') => Action::HistoryBack,
@@ -286,7 +288,7 @@ pub fn explain(key: KeyEvent) -> Option<Action> {
         KeyCode::Char('R') => Action::HardRefresh,
         KeyCode::Char('s') => Action::ShellOrScale,
         KeyCode::Char('t') => Action::Trigger,
-        KeyCode::Char('h') => Action::AppHistory,
+        KeyCode::Char('h') => Action::History,
         // An Argo Rollout's promote and abort; `r` (above) retries it.
         KeyCode::Char('p') => Action::PreviousLogs,
         KeyCode::Char('a') => Action::Abort,
@@ -456,8 +458,8 @@ mod tests {
 
     #[test]
     fn h_is_an_apps_history_in_tables_and_explain() {
-        assert_eq!(table(c('h')), Some(Action::AppHistory));
-        assert_eq!(explain(c('h')), Some(Action::AppHistory));
+        assert_eq!(table(c('h')), Some(Action::History));
+        assert_eq!(explain(c('h')), Some(Action::History));
         assert_eq!(text(c('h')), None);
         assert_eq!(logs(c('h')), None);
     }

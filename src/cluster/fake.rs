@@ -319,8 +319,13 @@ fn pod_key(obj: &DynamicObject) -> String {
 
 fn in_scope(obj: &DynamicObject, params: &WatchParams) -> bool {
     params.namespace.as_ref().is_none_or(|ns| obj.metadata.namespace.as_ref().is_none_or(|o| o == ns))
+        && params.label_selector.as_deref().is_none_or(|sel| labels_match(obj, sel))
+        && params.field_selector.as_deref().is_none_or(|sel| fields_match(obj, sel))
 }
 
+/// Whether `obj`'s labels match `selector`. Only `k=v` requirements are
+/// understood; any other operator (`!=`, `in`, `exists`…) fails closed: the
+/// object doesn't match.
 fn labels_match(obj: &DynamicObject, selector: &str) -> bool {
     let labels = obj.metadata.labels.clone().unwrap_or_default();
     selector

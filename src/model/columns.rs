@@ -292,6 +292,11 @@ impl ColumnSet {
         Self { columns: names.iter().map(|n| Column::new(n, Text)).collect(), projector: Projector::None }
     }
 
+    /// Columns, each of its kind, for rows the app makes itself.
+    pub fn fixed_kinds(spec: &[(&str, ColKind)]) -> Self {
+        Self { columns: cols(spec), projector: Projector::None }
+    }
+
     /// A CRD's printer columns. Wide-only ones (priority > 0) and paths we
     /// can't evaluate are left out; AGE is added if the CRD has none.
     pub fn from_printer_columns(printer: &[PrinterColumn]) -> Self {
@@ -416,6 +421,7 @@ impl ColumnSet {
             kind: None,
             cluster: None,
             deploy_links: None,
+            images: Box::default(),
         }
     }
 }

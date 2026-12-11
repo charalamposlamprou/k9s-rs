@@ -30,7 +30,9 @@ fn input(target: Value) -> ExplainInput {
         nodes: vec![],
         deep: vec![],
         rollouts: vec![],
+        revisions: vec![],
         timed_out: false,
+        revisions_timed_out: false,
         now: NOW,
     }
 }
@@ -311,6 +313,89 @@ fn deployment_scaled_to_zero_still_reports_rollout() {
     let f = explain(&input(d));
     assert_eq!(f.len(), 1);
     assert!(f[0].title.contains("rollout stuck"));
+}
+
+/// One of `uid-web`'s ReplicaSets, at revision `revision`, made `ago` seconds before NOW.
+fn web_rs(revision: &str, ago: i64, image: &str) -> DynamicObject {
+    obj(json!({"apiVersion": "apps/v1", "kind": "ReplicaSet",
+        "metadata": {"name": format!("web-{revision}"), "namespace": "shop", "uid": format!("rs-{revision}"),
+            "creationTimestamp": ts(-ago), "annotations": {"deployment.kubernetes.io/revision": revision},
+            "ownerReferences": [{"apiVersion": "apps/v1", "kind": "Deployment", "name": "web",
+                "uid": "uid-web", "controller": true}]},
+        "spec": {"template": {"spec": {"containers": [{"name": "web", "image": image}]}}},
+        "status": {"replicas": 0}}))
+}
+
+fn web_revisions() -> Vec<DynamicObject> {
+    vec![web_rs("4", 7200, "nginx:1.27.2"), web_rs("5", 720, "nginx:1.27.3")]
+}
+
+#[test]
+fn a_workload_that_is_not_fine_names_its_last_change_in_a_note() {
+    let mut i = input(deploy(json!({"replicas": 3, "unavailableReplicas": 2})));
+    i.target.metadata.annotations = Some([("deployment.kubernetes.io/revision".to_owned(), "5".to_owned())].into());
+    i.revisions = web_revisions();
+    let f = found(&i);
+    let line = "last change: revision 5 (nginx:1.27.3), 12m ago; before: revision 4 (nginx:1.27.2)";
+    let note = f.iter().find(|x| x.title == line).unwrap_or_else(|| panic!("no last change in {f:?}"));
+    assert_eq!((note.severity, note.group, note.note, note.counts()), (Severity::Info, Group::Rollout, true, false));
+    assert_eq!(
+        note.evidence,
+        Evidence::Object {
+            kind: "deployments".into(),
+            namespace: Some("shop".into()),
+            name: "web".into(),
+            uid: Some("uid-web".into())
+        }
+    );
+    assert_eq!(f.iter().filter(|x| x.counts()).count(), 1, "it doesn't count");
+}
+
+#[test]
+fn a_fine_workload_or_one_without_revisions_has_no_last_change() {
+    let mut fine = input(deploy(json!({"replicas": 3})));
+    fine.revisions = web_revisions();
+    let f = explain(&fine);
+    assert_eq!(f.iter().map(|x| x.title.as_str()).collect::<Vec<_>>(), ["No problems found"]);
+    let bare = found(&input(deploy(json!({"replicas": 3, "unavailableReplicas": 2}))));
+    assert!(!bare.iter().any(|x| x.title.starts_with("last change")), "{bare:?}");
+}
+
+#[test]
+fn revisions_that_did_not_come_in_time_are_said_only_when_not_fine() {
+    let mut broken = input(deploy(json!({"replicas": 3, "unavailableReplicas": 2})));
+    broken.revisions_timed_out = true;
+    let f = explain(&broken);
+    assert_eq!(f.iter().filter(|x| x.title == "some details timed out").count(), 1, "{f:?}");
+    broken.timed_out = true;
+    assert_eq!(explain(&broken).iter().filter(|x| x.title == "some details timed out").count(), 1, "said once");
+    let mut fine = input(deploy(json!({"replicas": 3})));
+    fine.revisions_timed_out = true;
+    let f = explain(&fine);
+    assert_eq!(f.iter().map(|x| x.title.as_str()).collect::<Vec<_>>(), ["No problems found"]);
+}
+
+#[test]
+fn a_statefulset_that_is_not_fine_names_its_last_change_from_its_controller_revisions() {
+    let mut i = input(json!({"apiVersion": "apps/v1", "kind": "StatefulSet",
+        "metadata": {"name": "db", "namespace": "shop", "uid": "uid-db"},
+        "spec": {"replicas": 3}, "status": {"replicas": 3, "readyReplicas": 1, "updateRevision": "db-2"}}));
+    let cr = |name: &str, revision: i64, ago: i64, image: &str| {
+        obj(json!({"apiVersion": "apps/v1", "kind": "ControllerRevision",
+            "metadata": {"name": name, "namespace": "shop", "creationTimestamp": ts(-ago),
+                "ownerReferences": [{"apiVersion": "apps/v1", "kind": "StatefulSet", "name": "db",
+                    "uid": "uid-db", "controller": true}]},
+            "revision": revision,
+            "data": {"spec": {"template": {"spec": {"containers": [{"name": "db", "image": image}]}}}}}))
+    };
+    i.revisions = vec![cr("db-1", 1, 86400, "postgres:16.3"), cr("db-2", 2, 300, "postgres:16.4")];
+    let f = found(&i);
+    assert!(
+        f.iter()
+            .any(|x| x.title == "last change: revision 2 (postgres:16.4), 5m ago; before: revision 1 (postgres:16.3)"
+                && x.note),
+        "{f:?}"
+    );
 }
 
 #[test]

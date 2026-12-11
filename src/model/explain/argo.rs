@@ -14,7 +14,7 @@ use crate::model::age;
 use crate::model::argo::history::last_deploy_line;
 use crate::model::argo::{
     RolloutSummary, app_summary, is_inconclusive_pause, remote_cluster, rollout_aborted, rollout_pause_conditions,
-    rollout_paused_by_hand, rollout_summary,
+    rollout_paused_by_hand, rollout_rs_hash, rollout_summary,
 };
 use crate::model::registry::{ObjectRef, Registry};
 
@@ -657,7 +657,7 @@ fn replicaset_lines(ro: &DynamicObject, strategy: &str, replicasets: &[DynamicOb
     let text = |ptr: &str| ro.data.pointer(ptr).and_then(Value::as_str).unwrap_or_default();
     let (current, stable) = (text("/status/currentPodHash"), text("/status/stableRS"));
     let (new_role, stable_role) = if strategy == "BlueGreen" { ("preview", "active") } else { ("canary", "stable") };
-    let by_hash = |hash: &str| replicasets.iter().find(|r| !hash.is_empty() && hash_of(r) == Some(hash));
+    let by_hash = |hash: &str| replicasets.iter().find(|r| !hash.is_empty() && rollout_rs_hash(r) == Some(hash));
     let line = |role: &str, rs: &DynamicObject| {
         let int = |ptr: &str| rs.data.pointer(ptr).and_then(Value::as_i64).unwrap_or(0);
         let name = rs.metadata.name.as_deref().unwrap_or("?");
@@ -673,12 +673,6 @@ fn replicaset_lines(ro: &DynamicObject, strategy: &str, replicasets: &[DynamicOb
         lines.push(line(stable_role, rs));
     }
     lines
-}
-
-/// A ReplicaSet's pod template hash: its label, else the end of its name.
-fn hash_of(rs: &DynamicObject) -> Option<&str> {
-    let label = rs.metadata.labels.as_ref().and_then(|l| l.get("rollouts-pod-template-hash"));
-    label.map(String::as_str).or_else(|| rs.metadata.name.as_deref()?.rsplit('-').next())
 }
 
 /// `Paused (canary, step 3/8, weight 20%)`, after `Rollout/<name> is`.

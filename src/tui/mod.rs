@@ -793,8 +793,8 @@ impl Executor {
         if let AppEvent::CopyFallback { text, note } = &event {
             // On the loop thread, between frames.
             let _ = self.tx.send(AppEvent::Done(match clipboard::write_osc52(text) {
-                Ok(()) => Ok(format!("sent {text} to the terminal clipboard{}", noted(note.as_deref()))),
-                Err(e) => Err(format!("copy failed: {e}: {text}")),
+                Ok(()) => Ok(format!("sent {} to the terminal clipboard{}", one_line(text), noted(note.as_deref()))),
+                Err(e) => Err(format!("copy failed: {e}: {}", one_line(text))),
             }));
             return;
         }
@@ -995,6 +995,10 @@ impl Executor {
                 if !running.is_empty() {
                     self.rollouts.insert(view, running);
                 }
+            }
+            Effect::WatchHistory { view, source } => {
+                tracing::debug!(view, "watch history");
+                self.track(view, tokio::spawn(feed::history::run(view, *source, cluster, tx)));
             }
             Effect::Unwatch(view) => {
                 if let Some(h) = self.tasks.remove(&view) {
@@ -1220,7 +1224,9 @@ impl Executor {
                     tokio::task::spawn_blocking(move || {
                         let done = clipboard::run_with_timeout(cmd, args, &text, Duration::from_secs(2));
                         let _ = tx.send(match done {
-                            Ok(()) => AppEvent::Done(Ok(format!("copied {text}{}", noted(note.as_deref())))),
+                            Ok(()) => {
+                                AppEvent::Done(Ok(format!("copied {}{}", one_line(&text), noted(note.as_deref()))))
+                            }
                             Err(_) => AppEvent::CopyFallback { text, note },
                         });
                     });
@@ -1619,6 +1625,12 @@ async fn plan_rollback(
         .filter(|s| !s.is_empty());
     let sets = cluster.list(replicasets_kind, ns, selector.as_deref(), None).await.map_err(|e| e.to_string())?;
     rollback_target(&deployment, &sets)
+}
+
+/// Copied text as a message shows it: several lines (a revision's images)
+/// on one, comma-separated.
+fn one_line(text: &str) -> String {
+    text.trim_end().replace('\n', ", ")
 }
 
 /// What a copy's message ends with: " (no web link for bitbucket.org)", or nothing.
@@ -2493,6 +2505,235 @@ mod tests {
         assert!(exec.rollouts.is_empty());
         cluster.push("rollouts", WatchEvent::Apply(rollout_in("shop", "microservice-a", 3)));
         quiet(&mut rx, "nothing read after the view is gone").await;
+    }
+
+    fn apps_kind(kind: &str, plural: &str) -> ResourceKind {
+        let mut k = pods_kind();
+        (k.group, k.kind, k.plural, k.singular) = ("apps".into(), kind.into(), plural.into(), kind.to_lowercase());
+        k
+    }
+
+    fn web_deployment(revision: &str) -> DynamicObject {
+        serde_json::from_value(serde_json::json!({
+            "apiVersion": "apps/v1", "kind": "Deployment",
+            "metadata": {"name": "web", "namespace": "shop", "uid": "d-web",
+                "annotations": {"deployment.kubernetes.io/revision": revision}},
+            "spec": {"selector": {"matchLabels": {"app": "web"}}}
+        }))
+        .unwrap()
+    }
+
+    /// A ReplicaSet of revision `revision` running `image`, owned by `owner` (a uid).
+    fn web_rs(revision: &str, image: &str, owner: &str) -> DynamicObject {
+        serde_json::from_value(serde_json::json!({
+            "apiVersion": "apps/v1", "kind": "ReplicaSet",
+            "metadata": {"name": format!("web-{revision}"), "namespace": "shop", "uid": format!("rs-{owner}-{revision}"),
+                "creationTimestamp": "2026-12-11T10:00:00Z", "labels": {"app": "web"},
+                "annotations": {"deployment.kubernetes.io/revision": revision},
+                "ownerReferences": [{"apiVersion": "apps/v1", "kind": "Deployment", "name": "web", "uid": owner, "controller": true}]},
+            "spec": {"template": {"spec": {"containers": [{"name": "web", "image": image}]}}},
+            "status": {"replicas": 1, "readyReplicas": 1}
+        }))
+        .unwrap()
+    }
+
+    fn watch_web_history() -> Effect {
+        Effect::WatchHistory {
+            view: 5,
+            source: Box::new(feed::history::HistorySource::Workload {
+                kind: crate::model::revisions::WorkloadKind::Deployment,
+                workload: apps_kind("Deployment", "deployments"),
+                owned: apps_kind("ReplicaSet", "replicasets"),
+                namespace: "shop".into(),
+                name: "web".into(),
+            }),
+        }
+    }
+
+    /// The next rows sent for a view: (first cell, IMAGES or CHART…, state) of each.
+    async fn next_rows(rx: &mut mpsc::UnboundedReceiver<AppEvent>) -> (bool, Vec<Vec<String>>) {
+        loop {
+            let event = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await;
+            match event.expect("rows in time").expect("an event") {
+                AppEvent::Rows { rows, relist, .. } => {
+                    return (relist, rows.iter().map(|r| r.cells.to_vec()).collect());
+                }
+                AppEvent::WatchHealth { health: feed::WatchHealth::Live, .. } => {}
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_workload_history_reads_its_own_replicasets_live_until_its_view_goes() {
+        let cluster = FakeCluster::new();
+        cluster.insert("deployments", web_deployment("2"));
+        cluster.insert("deployments", {
+            let mut other = web_deployment("1");
+            other.metadata.name = Some("api".into());
+            other
+        });
+        cluster.insert("replicasets", web_rs("1", "nginx:1.27.1", "d-web"));
+        cluster.insert("replicasets", web_rs("2", "nginx:1.27.2", "d-web"));
+        // Same labels, another owner (a Deployment of the same name, deleted and made again).
+        cluster.insert("replicasets", web_rs("7", "nginx:0.1", "d-old"));
+        let cluster = Arc::new(cluster);
+        let (mut exec, mut rx) = executor(cluster.clone());
+        exec.run(watch_web_history());
+        let (relist, rows) = next_rows(&mut rx).await;
+        assert!(relist, "the first rows are a list");
+        let shown: Vec<(String, String, String)> =
+            rows.iter().map(|c| (c[0].clone(), c[2].clone(), c[4].clone())).collect();
+        let row = |r: &str, i: &str, s: &str| (r.to_owned(), i.to_owned(), s.to_owned());
+        assert_eq!(shown, [row("2", "nginx:1.27.2", "current"), row("1", "nginx:1.27.1", "old")]);
+
+        // A new rollout: its ReplicaSet appears, then the Deployment moves to it.
+        cluster.push("replicasets", WatchEvent::Apply(web_rs("3", "nginx:1.27.3", "d-web")));
+        cluster.push("deployments", WatchEvent::Apply(web_deployment("3")));
+        let (relist, rows) = next_rows(&mut rx).await;
+        assert!(!relist, "live changes");
+        let states: Vec<(&str, &str)> = rows.iter().map(|c| (c[0].as_str(), c[4].as_str())).collect();
+        assert_eq!(states, [("3", "current"), ("2", "old"), ("1", "old")]);
+
+        // Leaving the view stops both watches.
+        exec.run(Effect::Unwatch(5));
+        assert!(exec.tasks.is_empty());
+        cluster.push("replicasets", WatchEvent::Apply(web_rs("4", "nginx:1.27.4", "d-web")));
+        quiet(&mut rx, "nothing after the view is gone").await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_missing_workload_has_no_revisions_and_a_refused_one_says_so() {
+        let cluster = Arc::new(FakeCluster::new());
+        cluster.insert("replicasets", web_rs("1", "nginx:1.27.1", "d-web"));
+        let (mut exec, mut rx) = executor(cluster.clone());
+        exec.run(watch_web_history());
+        assert_eq!(next_rows(&mut rx).await, (true, Vec::new()));
+        cluster.push("replicasets", WatchEvent::Forbidden("replicasets.apps is forbidden".into()));
+        quiet(&mut rx, "not read without a workload").await;
+        cluster.push("deployments", WatchEvent::Forbidden("deployments.apps is forbidden".into()));
+        let event = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.unwrap().unwrap();
+        assert!(
+            matches!(&event, AppEvent::WatchHealth { view: 5, health: feed::WatchHealth::Forbidden { message } }
+                if message == "deployments.apps is forbidden"),
+            "{event:?}"
+        );
+        // A context switch stops it.
+        exec.stop_all();
+        assert!(exec.tasks.is_empty());
+    }
+
+    /// What a release record holds besides its chart: values that must never show.
+    const HELM_SECRET: &str = "s3cr3t-value";
+
+    /// Helm's record of `name`'s revision `version` in `shop`, as a Secret
+    /// (`data.release`: the API's base64 of Helm's base64 of gzipped JSON)
+    /// or a ConfigMap (Helm's base64 only).
+    fn helm_record(secret: bool, name: &str, version: u32, status: &str) -> DynamicObject {
+        use base64::Engine;
+        use std::io::Write;
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let release = serde_json::json!({"name": name, "version": version,
+            "info": {"status": status, "description": "Upgrade complete", "last_deployed": "2026-12-11T15:16:29+02:00",
+                "notes": HELM_SECRET},
+            "chart": {"metadata": {"name": name, "version": format!("1.{version}.0"), "appVersion": "1.27"},
+                "values": {"password": HELM_SECRET}},
+            "config": {"password": HELM_SECRET}, "manifest": HELM_SECRET});
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz.write_all(release.to_string().as_bytes()).unwrap();
+        let helm = b64.encode(gz.finish().unwrap());
+        let labels =
+            serde_json::json!({"owner": "helm", "name": name, "version": version.to_string(), "status": status});
+        let meta = |n: String| {
+            serde_json::json!({"name": n, "namespace": "shop", "uid": format!("{secret}-{name}-{version}"),
+            "resourceVersion": "1", "labels": labels})
+        };
+        serde_json::from_value(if secret {
+            serde_json::json!({"apiVersion": "v1", "kind": "Secret", "type": "helm.sh/release.v1",
+                "metadata": meta(format!("sh.helm.release.v1.{name}.v{version}")),
+                "data": {"release": b64.encode(helm)}})
+        } else {
+            serde_json::json!({"apiVersion": "v1", "kind": "ConfigMap", "metadata": meta(format!("{name}.v{version}")),
+                "data": {"release": helm}})
+        })
+        .unwrap()
+    }
+
+    fn watch_helm(release: Option<&str>) -> Effect {
+        let find = |n: &str| crate::model::registry::Registry::builtin().lookup(n).unwrap().clone();
+        Effect::WatchHistory {
+            view: 5,
+            source: Box::new(feed::history::HistorySource::Helm {
+                secrets: find("secrets"),
+                configmaps: find("configmaps"),
+                namespace: Some("shop".into()),
+                release: release.map(str::to_owned),
+            }),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn helm_lists_releases_from_secrets_and_configmaps_live() {
+        let cluster = FakeCluster::new();
+        cluster.insert("secrets", helm_record(true, "web", 1, "superseded"));
+        cluster.insert("secrets", helm_record(true, "web", 2, "deployed"));
+        cluster.insert("configmaps", helm_record(false, "api", 1, "deployed"));
+        // Not Helm's.
+        let mut other = helm_record(true, "x", 1, "deployed");
+        other.metadata.labels.as_mut().unwrap().remove("owner");
+        cluster.insert("secrets", other);
+        let cluster = Arc::new(cluster);
+        let (mut exec, mut rx) = executor(cluster.clone());
+        exec.run(watch_helm(None));
+        let (relist, rows) = next_rows(&mut rx).await;
+        assert!(relist);
+        let got: Vec<Vec<&str>> = rows.iter().map(|c| c[..3].iter().map(String::as_str).collect()).collect();
+        assert_eq!(got, [vec!["1", "deployed", "api-1.1.0"], vec!["2", "deployed", "web-1.2.0"]]);
+        assert!(!format!("{rows:?}").contains(HELM_SECRET));
+        // A failed upgrade arrives.
+        cluster.push("secrets", WatchEvent::Apply(helm_record(true, "web", 3, "failed")));
+        let (_, rows) = next_rows(&mut rx).await;
+        assert_eq!(rows[1][..3], ["3".to_owned(), "failed".into(), "web-1.3.0".into()]);
+        // ConfigMaps refused: no error, the Secrets' releases stay.
+        cluster.push("configmaps", WatchEvent::Forbidden("configmaps is forbidden".into()));
+        let (_, rows) = next_rows(&mut rx).await;
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        quiet(&mut rx, "no health change for a refused ConfigMaps watch").await;
+        // Secrets refused: the view says so, with the server's reason.
+        cluster.push("secrets", WatchEvent::Forbidden("secrets is forbidden: no list".into()));
+        let event = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.unwrap().unwrap();
+        assert!(
+            matches!(&event, AppEvent::WatchHealth { view: 5, health: feed::WatchHealth::Forbidden { message } }
+                if message == "secrets is forbidden: no list"),
+            "{event:?}"
+        );
+        exec.run(Effect::Unwatch(5));
+        assert!(exec.tasks.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_release_history_reads_only_that_release() {
+        let cluster = FakeCluster::new();
+        for (v, status) in [(1, "superseded"), (2, "deployed"), (3, "failed")] {
+            cluster.insert("secrets", helm_record(true, "web", v, status));
+        }
+        cluster.insert("secrets", helm_record(true, "api", 9, "deployed"));
+        let cluster = Arc::new(cluster);
+        let (mut exec, mut rx) = executor(cluster.clone());
+        exec.run(watch_helm(Some("web")));
+        let (_, rows) = next_rows(&mut rx).await;
+        let got: Vec<(&str, &str, &str)> = rows.iter().map(|c| (c[0].as_str(), c[2].as_str(), c[5].as_str())).collect();
+        assert_eq!(
+            got,
+            [
+                ("3", "failed", "Upgrade complete"),
+                ("2", "deployed", "Upgrade complete"),
+                ("1", "superseded", "Upgrade complete")
+            ]
+        );
+        assert!(!format!("{rows:?}").contains(HELM_SECRET));
+        exec.stop_all();
+        assert!(exec.tasks.is_empty());
     }
 
     #[tokio::test(start_paused = true)]

@@ -23,7 +23,12 @@ impl App {
                 Some((target, _)) => target,
                 None => return Vec::new(),
             },
-            TableMode::Contexts | TableMode::Forwards | TableMode::AppHistory { .. } => return Vec::new(),
+            TableMode::Contexts
+            | TableMode::Forwards
+            | TableMode::AppHistory { .. }
+            | TableMode::WorkloadHistory { .. }
+            | TableMode::Releases
+            | TableMode::ReleaseHistory { .. } => return Vec::new(),
         };
         let id = self.next_id();
         self.views.push(View::Explain(ExplainView::new(id, target.clone())));
@@ -46,7 +51,12 @@ impl App {
                 self.flash_info("events are in the object's own table");
                 return Vec::new();
             }
-            TableMode::Contexts | TableMode::Forwards | TableMode::AppHistory { .. } => return Vec::new(),
+            TableMode::Contexts
+            | TableMode::Forwards
+            | TableMode::AppHistory { .. }
+            | TableMode::WorkloadHistory { .. }
+            | TableMode::Releases
+            | TableMode::ReleaseHistory { .. } => return Vec::new(),
         };
         if uid.is_empty() || uid.contains('/') {
             self.flash_error("no uid for this object");
@@ -93,13 +103,13 @@ impl App {
 
     pub(super) fn explain_action(&mut self, action: Action) -> Vec<Effect> {
         let Some(View::Explain(e)) = self.views.last_mut() else { return Vec::new() };
-        // An Application's history, as from its table.
-        if action == Action::AppHistory {
+        // An Application's or workload's history, as from its table.
+        if action == Action::History {
             let target = e.target.clone();
             return if target.kind.is("argoproj.io", "applications") {
                 self.open_app_history(target, false)
             } else {
-                Vec::new()
+                self.open_workload_history(target)
             };
         }
         // An Argo CD Application's `r`, `R`, `s` and `t`, as in its table;
