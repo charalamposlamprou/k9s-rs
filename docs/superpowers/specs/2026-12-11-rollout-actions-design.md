@@ -1,6 +1,6 @@
 # Argo Rollouts actions: promote, full promote, abort, retry
 
-Status: design. Requested 2026-12-11 ("add promote to k9s-rs"); scope and placement
+Status: design; amended during build (decisions 1, 2, 9) to mirror the plugin exactly. Requested 2026-12-11 ("add promote to k9s-rs"); scope and placement
 proposed by me, placement confirmed by the user ("everywhere you see the rollout").
 
 ## Why
@@ -72,15 +72,21 @@ Argo CD UI. They want to decide and act where they watch: go on, go all the way,
 1. **What each action patches** (mirroring the plugin):
    - promote: if `spec.paused` → `spec.paused: false` (main object); if
      `status.pauseConditions` non-empty → status `{"pauseConditions": null}`; both if both.
-   - full promote: status `{"promoteFull": true}`.
+   - full promote: `spec.paused: false` (main object) if `spec.paused`, then status
+     `{"promoteFull": true}` (as the plugin's full promote).
+   - promote past an inconclusive analysis (`InconclusiveAnalysisRun`/`AnalysisRunInconclusive`):
+     status `{"pauseConditions": null, "controllerPause": false, "currentStepIndex": <i+1>}`,
+     with `i` from the fresh read (as the plugin), and the confirmation adds
+     ` (skips the inconclusive analysis)`.
    - abort: status `{"abort": true}`.
    - retry: status `{"abort": false}`.
 2. **When each is refused** (checked on the watched row, then again on the fresh read):
    - promote: not paused (no `spec.paused`, no pause conditions) → `canary-demo isn't paused`.
-   - full promote: no update in progress (stable == current pod hash and not paused) →
-     `canary-demo has no update to promote`.
-   - abort: no update in progress, or already aborted → `canary-demo has no update to abort`
-     / `canary-demo is already aborted`.
+   - full promote: no update in progress (`currentPodHash == stableRS`, whatever the pause) →
+     `canary-demo has no update to promote` (never leave `promoteFull` armed on a finished
+     Rollout).
+   - abort: no update in progress (same test), or already aborted → `canary-demo has no update
+     to abort` / `canary-demo is already aborted`.
    - retry: not aborted → `canary-demo isn't aborted`.
    Refusals are warnings and send nothing.
 3. **Keys:** `p` (on pods it stays previous logs), `ctrl-p`, `a`, `r` on a Rollout, per kind
@@ -97,7 +103,7 @@ Argo CD UI. They want to decide and act where they watch: go on, go all the way,
 8. **An aborted Rollout** refuses promote and full promote: `canary-demo is aborted; retry it
    first` (the plugin would patch anyway; pushing a version the user just aborted to more
    traffic is the wrong default).
-9. **Promote with both `spec.paused` and pause conditions** sends two patches: `spec.paused`
+9. **Promote (or full promote) with `spec.paused` and a status change** sends two patches: `spec.paused`
    first, then the status. Each is preceded by its own fresh read, re-check and
    `resourceVersion` pin. If the second fails, the flash says what was done and what wasn't
    (`canary-demo resumed, but its pause step wasn't cleared: <reason>`).
