@@ -1348,9 +1348,10 @@ const REFRESH_GIVE_UP: Duration = Duration::from_secs(10);
 
 /// Patches an Argo CD Application to ask for `action`. A sync or terminate
 /// is checked against the app as it is right before the patch, which is
-/// pinned to the version checked; a conflict checks again, and retries
-/// once if the app still allows it (Review Focus 3). A refresh is sent as
-/// it is. Times out with the caller.
+/// pinned to the version checked, and refused if the app has changed
+/// what it would be asked since it was confirmed; a conflict checks again,
+/// and retries once if the app still allows it (Review Focus 3). A refresh
+/// is sent as it is. Times out with the caller.
 async fn app_action(
     cluster: &dyn Cluster,
     target: &ObjectRef,
@@ -1367,6 +1368,10 @@ async fn app_action(
             if let Some(why) = argo::app_refusal(action, &app) {
                 return Err(why);
             }
+            // What was confirmed is what is sent: not a sync to a revision bumped since.
+            if argo::app_patch(action, &app) != patch {
+                return Err(argo::changed_since_confirmed(name));
+            }
             if let Some(rv) = app.metadata.resource_version {
                 patch["metadata"]["resourceVersion"] = serde_json::Value::String(rv);
             }
@@ -1374,10 +1379,10 @@ async fn app_action(
         match cluster.patch_merge(&target.kind, ns, name, patch).await {
             Ok(()) => return Ok(argo::app_requested(action, name)),
             Err(ClusterError::Conflict(_)) if checked && !retried => retried = true,
+            Err(ClusterError::Conflict(_)) if checked => return Err(argo::kept_changing(name)),
             Err(e) => {
                 let message = e.to_string();
-                let busy = matches!(e, ClusterError::Conflict(_))
-                    || message.contains("another operation is already in progress");
+                let busy = message.contains("another operation is already in progress");
                 return Err(if action == AppAction::Sync && busy { argo::already_running(name) } else { message });
             }
         }
@@ -3232,8 +3237,9 @@ mod tests {
         serde_json::from_value(obj).unwrap()
     }
 
+    /// The sync confirmed for `argo_app`: its spec is the same at every version.
     fn sync_patch() -> serde_json::Value {
-        serde_json::json!({"operation": {"sync": {"prune": false}}})
+        argo::app_patch(AppAction::Sync, &argo_app("1", "Succeeded"))
     }
 
     #[tokio::test]
@@ -3290,7 +3296,23 @@ mod tests {
         cluster.conflict_next(None);
         cluster.conflict_next(None);
         let done = app_action(&cluster, &app_target(), AppAction::Sync, sync_patch()).await;
-        assert_eq!(done, Err("an operation is already running on out-of-sync".into()));
+        assert_eq!(done, Err("out-of-sync kept changing; try again".into()));
+        assert!(argo::is_refusal(done.as_ref().unwrap_err()), "flashed as a warning");
+        assert!(cluster.patches_merge().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_sync_whose_app_changed_since_it_was_confirmed_is_refused() {
+        // The target revision was bumped while the dialog was open: the
+        // sync confirmed is not the one the app would get now.
+        let cluster = FakeCluster::new();
+        let mut bumped = argo_app("2", "Succeeded");
+        bumped.data["spec"] =
+            serde_json::json!({"source": {"repoURL": "https://example.com/r.git", "targetRevision": "v2"}});
+        cluster.insert("applications", bumped);
+        let done = app_action(&cluster, &app_target(), AppAction::Sync, sync_patch()).await;
+        assert_eq!(done, Err("out-of-sync changed since you confirmed; try again".into()));
+        assert!(argo::is_refusal(done.as_ref().unwrap_err()), "flashed as a warning");
         assert!(cluster.patches_merge().is_empty());
     }
 
@@ -3330,7 +3352,7 @@ mod tests {
         let cluster = FakeCluster::new();
         cluster.insert("applications", argo_app("1", "Succeeded"));
         cluster.set_readonly(true);
-        let done = app_action(&cluster, &app_target(), AppAction::Sync, serde_json::json!({})).await;
+        let done = app_action(&cluster, &app_target(), AppAction::Sync, sync_patch()).await;
         assert!(done.unwrap_err().contains("read-only"));
         assert!(cluster.patches_merge().is_empty());
     }

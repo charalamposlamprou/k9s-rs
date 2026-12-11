@@ -313,7 +313,24 @@ fn no_operation(name: &str) -> String {
 /// A refusal of an app action, rather than a failure: flashed as a warning
 /// wherever it comes from.
 pub fn is_refusal(message: &str) -> bool {
-    message.starts_with("an operation is already running on ") || message.starts_with("no operation is running on ")
+    message.starts_with("an operation is already running on ")
+        || message.starts_with("no operation is running on ")
+        || message.ends_with(KEPT_CHANGING)
+        || message.ends_with(CHANGED_SINCE_CONFIRMED)
+}
+
+const KEPT_CHANGING: &str = " kept changing; try again";
+const CHANGED_SINCE_CONFIRMED: &str = " changed since you confirmed; try again";
+
+/// A sync or terminate whose pinned patch conflicted again after its one retry.
+pub fn kept_changing(name: &str) -> String {
+    format!("{name}{KEPT_CHANGING}")
+}
+
+/// A sync or terminate whose app would now be asked something else than
+/// what was confirmed (a target revision bumped while the dialog was open).
+pub fn changed_since_confirmed(name: &str) -> String {
+    format!("{name}{CHANGED_SINCE_CONFIRMED}")
 }
 
 /// A sync refused because one is under way (Review Focus 3).
