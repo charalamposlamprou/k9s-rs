@@ -118,9 +118,16 @@ pub fn notice(last: Option<&str>, current: &str) -> Option<String> {
 /// At startup: the upgrade notice, if any; and `current` recorded as the
 /// version seen, in `state.toml` at `path` (a failed save is only logged).
 /// A missing or broken state file is a first start: no notice, and the
-/// file is written.
+/// file is written. A good state file without a version was written by a
+/// release from before the notice: that is an upgrade too.
 pub fn on_start(path: Option<&Path>, state: &State, current: &str) -> Option<String> {
-    let note = notice(state.last_version.as_deref(), current);
+    let note = match state.last_version.as_deref() {
+        Some(last) => notice(Some(last), current),
+        None if path.is_some_and(state_file_is_good) => {
+            Version::parse(current).map(|v| format!("updated to {v} — :whatsnew shows what changed"))
+        }
+        None => None,
+    };
     if state.last_version.as_deref() != Some(current)
         && let Some(path) = path
         && let Err(e) = crate::state::save_version(path, current)
@@ -128,6 +135,11 @@ pub fn on_start(path: Option<&Path>, state: &State, current: &str) -> Option<Str
         tracing::warn!("remembering the version: {e}");
     }
     note
+}
+
+/// Whether `path` holds a state file that parses.
+fn state_file_is_good(path: &Path) -> bool {
+    std::fs::read_to_string(path).is_ok_and(|t| toml::from_str::<State>(&t).is_ok())
 }
 
 #[cfg(test)]
@@ -295,6 +307,33 @@ mod tests {
         let state = crate::state::load_state(&path);
         on_start(Some(&path), &state, "0.38.0");
         assert_eq!(crate::state::load_state(&path).contexts["prod"].favorites, vec!["a".to_string()]);
+    }
+
+    #[test]
+    fn on_start_with_a_state_from_before_the_notice_is_an_upgrade() {
+        let path = dir("older").join("state.toml");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "[contexts.prod]\nfavorites = [\"a\"]\n").unwrap();
+        let state = crate::state::load_state(&path);
+        assert_eq!(
+            on_start(Some(&path), &state, "0.38.0").as_deref(),
+            Some("updated to v0.38.0 — :whatsnew shows what changed")
+        );
+        let state = crate::state::load_state(&path);
+        assert_eq!(state.last_version.as_deref(), Some("0.38.0"));
+        assert_eq!(state.contexts["prod"].favorites, vec!["a".to_string()]);
+        assert_eq!(on_start(Some(&path), &state, "0.38.0"), None);
+    }
+
+    #[test]
+    fn on_start_with_an_empty_state_file_is_an_upgrade() {
+        let path = dir("empty").join("state.toml");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "").unwrap();
+        let state = crate::state::load_state(&path);
+        assert!(on_start(Some(&path), &state, "0.38.0").is_some());
+        assert_eq!(on_start(None, &State::default(), "0.38.0"), None);
+        assert_eq!(on_start(Some(&path), &State::default(), "dev"), None);
     }
 
     #[test]
