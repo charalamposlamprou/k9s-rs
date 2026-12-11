@@ -30,6 +30,7 @@ fn input(target: Value) -> ExplainInput {
         nodes: vec![],
         deep: vec![],
         rollouts: vec![],
+        drift: vec![],
         revisions: vec![],
         timed_out: false,
         revisions_timed_out: false,

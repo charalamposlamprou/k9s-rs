@@ -71,6 +71,8 @@ pub enum Action {
     Rollback,
     /// What is wrong with the object.
     Explain,
+    /// `D`: what changed outside git in an Argo CD app's resource.
+    Drift,
     /// Jump to the controller that owns the selected object.
     JumpToOwner,
     /// Copy the selected name to the clipboard; in an app's history, the
@@ -204,6 +206,7 @@ pub fn table(key: KeyEvent) -> Option<Action> {
         KeyCode::Char('t') => Action::Trigger,
         KeyCode::Char('a') => Action::Abort,
         KeyCode::Char('X') => Action::Explain,
+        KeyCode::Char('D') => Action::Drift,
         KeyCode::Char('J') => Action::JumpToOwner,
         KeyCode::Char('c') => Action::Copy,
         KeyCode::Char('h') => Action::History,
@@ -239,6 +242,8 @@ pub fn text(key: KeyEvent) -> Option<Action> {
         KeyCode::Char('w') => Action::Wrap,
         KeyCode::Char('x') => Action::Reveal,
         KeyCode::Char('e') => Action::Edit,
+        // A drift view's: fetched again.
+        KeyCode::Char('r') => Action::Refresh,
         KeyCode::Char('F') => Action::Fullscreen,
         _ => return None,
     };
@@ -289,6 +294,8 @@ pub fn explain(key: KeyEvent) -> Option<Action> {
         KeyCode::Char('s') => Action::ShellOrScale,
         KeyCode::Char('t') => Action::Trigger,
         KeyCode::Char('h') => Action::History,
+        // The drift of the resource a finding points at.
+        KeyCode::Char('D') => Action::Drift,
         // An Argo Rollout's promote and abort; `r` (above) retries it.
         KeyCode::Char('p') => Action::PreviousLogs,
         KeyCode::Char('a') => Action::Abort,
@@ -454,6 +461,16 @@ mod tests {
         assert_eq!(explain(c('r')), Some(Action::Refresh));
         assert_eq!(text(ctrl('p')), None);
         assert_eq!(logs(c('a')), None);
+    }
+
+    #[test]
+    fn d_is_drift_in_tables_and_explain() {
+        assert_eq!(table(shift('D')), Some(Action::Drift));
+        assert_eq!(explain(shift('D')), Some(Action::Drift));
+        assert_eq!(text(shift('D')), None);
+        assert_eq!(logs(shift('D')), None);
+        assert_eq!(table(c('d')), Some(Action::Describe), "d stays describe");
+        assert_eq!(text(c('r')), Some(Action::Refresh), "a drift view's refresh");
     }
 
     #[test]

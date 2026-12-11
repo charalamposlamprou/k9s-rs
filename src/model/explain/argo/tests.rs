@@ -141,6 +141,7 @@ fn input(target: DynamicObject) -> ExplainInput {
         nodes: vec![],
         deep: vec![],
         rollouts: vec![],
+        drift: vec![],
         revisions: vec![],
         timed_out: false,
         revisions_timed_out: false,
@@ -192,7 +193,7 @@ fn invalid_spec_is_an_error_and_a_warning_condition_is_not() {
             {"type": "SharedResourceWarning", "message": "shared"}],
             "health": {"status": "Healthy"}, "sync": {"status": "Unknown"}}),
     );
-    let found = app_findings(&a, &[], &[], NOW);
+    let found = app_findings(&a, &[], &[], &[], NOW);
     assert_eq!(titles(&found), ["InvalidSpecError"]);
     assert_eq!(found[0].detail, "application destination can't have both name and server");
 }
@@ -259,7 +260,7 @@ fn more_than_ten_out_of_sync_resources_end_in_and_n_more() {
         auto_spec("x"),
         json!({"health": {"status": "Healthy"}, "resources": resources, "sync": {"revision": SHA, "status": "OutOfSync"}}),
     );
-    let found = app_findings(&a, &[], &[], NOW);
+    let found = app_findings(&a, &[], &[], &[], NOW);
     let f = find(&found, "12 resources OutOfSync");
     let lines: Vec<&str> = f.detail.lines().collect();
     assert_eq!(lines.len(), 12, "{lines:?}");
@@ -291,7 +292,7 @@ fn an_unhealthy_resource_is_a_finding_with_its_health_message() {
     let mut a = degraded();
     a.data["status"]["resources"][0]["health"] = json!({"status": "Suspended"});
     a.data["status"]["resources"][1]["health"] = json!({"status": "Progressing"});
-    let found = app_findings(&a, &[], &[], NOW);
+    let found = app_findings(&a, &[], &[], &[], NOW);
     assert_eq!(titles(&found), ["Application is Synced and Degraded"], "no resource is a problem");
 }
 
@@ -330,7 +331,7 @@ fn a_deep_explain_adds_its_top_finding_indented() {
             f(Severity::Error, Group::Rollout, "rollout stuck", "timed out progressing"),
         ],
     )];
-    let found = app_findings(&degraded(), &deep, &[], NOW);
+    let found = app_findings(&degraded(), &deep, &[], &[], NOW);
     let f = find(&found, "Deployment degraded/kustomize-guestbook-ui Degraded");
     assert_eq!(
         f.detail,
@@ -340,7 +341,7 @@ fn a_deep_explain_adds_its_top_finding_indented() {
          \x20   not found"
     );
     // Another object's deep explain is not this one's.
-    let found = app_findings(&degraded(), &[(deep_ref("other"), deep[0].1.clone())], &[], NOW);
+    let found = app_findings(&degraded(), &[(deep_ref("other"), deep[0].1.clone())], &[], &[], NOW);
     let f = find(&found, "Deployment degraded/kustomize-guestbook-ui Degraded");
     assert_eq!(f.detail.lines().count(), 1);
 }
@@ -497,7 +498,7 @@ fn a_sync_error_repeating_the_failed_operation_is_left_to_that_finding() {
 #[test]
 fn an_app_of_apps_lists_a_drifted_child_app_among_its_out_of_sync_resources() {
     let a = root(&[("example.guestbook", "OutOfSync"), ("example.ok", "Synced")]);
-    let found = app_findings(&a, &[], &[], NOW);
+    let found = app_findings(&a, &[], &[], &[], NOW);
     assert_eq!(
         find(&found, "1 resource OutOfSync").detail,
         "Application argocd/example.guestbook\n\
@@ -568,7 +569,7 @@ fn an_unhealthy_resources_evidence_is_its_deep_top_finding_else_the_resource_by_
         uid: Some("uid-web-1".into()),
     };
     let top = Finding { evidence: pod.clone(), ..f(Severity::Error, Group::Containers, "web-1: web: crash loop", "") };
-    let found = app_findings(&degraded(), &[(deep_ref("kustomize-guestbook-ui"), vec![top])], &[], NOW);
+    let found = app_findings(&degraded(), &[(deep_ref("kustomize-guestbook-ui"), vec![top])], &[], &[], NOW);
     assert_eq!(find(&found, "Deployment degraded/kustomize-guestbook-ui Degraded").evidence, pod);
     let a = app(
         "pods",
@@ -577,7 +578,7 @@ fn an_unhealthy_resources_evidence_is_its_deep_top_finding_else_the_resource_by_
             "namespace": "shop", "status": "Synced", "health": {"status": "Degraded"}}],
             "sync": {"revision": SHA, "status": "Synced"}}),
     );
-    let found = app_findings(&a, &[], &[], NOW);
+    let found = app_findings(&a, &[], &[], &[], NOW);
     assert_eq!(
         find(&found, "Pod shop/p Degraded").evidence,
         Evidence::Object { kind: "pods".into(), namespace: Some("shop".into()), name: "p".into(), uid: None }
@@ -1045,7 +1046,7 @@ fn paused_app() -> DynamicObject {
 
 #[test]
 fn an_apps_paused_canary_says_its_step_weight_and_since_when() {
-    let found = app_findings(&paused_app(), &[], &[canary_paused()], NOW);
+    let found = app_findings(&paused_app(), &[], &[canary_paused()], &[], NOW);
     let f = find(&found, "Rollout rollouts/canary-paused paused at step 1/2 (50%), until promoted");
     assert_eq!((f.severity, f.group), (Severity::Warn, Group::Rollout));
     assert_eq!(f.detail, "paused 10m ago");
@@ -1067,7 +1068,7 @@ fn an_apps_paused_canary_says_its_step_weight_and_since_when() {
 fn an_apps_canary_at_a_timed_pause_step_resumes_by_itself() {
     let mut r = canary_paused();
     r.data["spec"]["strategy"]["canary"]["steps"][1] = json!({"pause": {"duration": "30m"}});
-    let found = app_findings(&paused_app(), &[], &[r], NOW);
+    let found = app_findings(&paused_app(), &[], &[r], &[], NOW);
     find(&found, "Rollout rollouts/canary-paused paused at step 1/2 (50%), resumes by itself after 30m");
 }
 
@@ -1076,7 +1077,7 @@ fn an_apps_rollout_paused_by_hand_waits_too() {
     let mut r = canary_paused();
     r.data["spec"]["paused"] = json!(true);
     r.data["status"]["pauseConditions"] = json!([]);
-    let found = app_findings(&paused_app(), &[], &[r], NOW);
+    let found = app_findings(&paused_app(), &[], &[r], &[], NOW);
     let f = find(&found, "Rollout rollouts/canary-paused paused at step 1/2 (50%), until promoted");
     assert_eq!(f.detail, "", "no pause condition says since when");
 }
@@ -1109,7 +1110,7 @@ fn an_apps_paused_blue_green_waits_to_be_promoted() {
         json!({"phase": "Paused", "pauseConditions": [{"reason": "BlueGreenPause", "startTime": ts(-120)}]}),
     );
     let a = app_with_rollout("bg", "Suspended", json!({}));
-    let found = app_findings(&a, &[], &[r], NOW);
+    let found = app_findings(&a, &[], &[r], &[], NOW);
     let f = find(&found, "Rollout rollouts/bg paused (blueGreen), until promoted");
     assert_eq!((f.severity, f.detail.as_str()), (Severity::Warn, "paused 2m ago"));
 }
@@ -1127,7 +1128,7 @@ fn an_apps_progressing_canary_is_a_note_that_does_not_count() {
     let mut a = app_with_rollout("web", "Progressing", json!({"automated": {"selfHeal": true}}));
     a.data["status"]["resources"][0]["status"] = json!("Synced");
     a.data["status"]["sync"]["status"] = json!("Synced");
-    let found = app_findings(&a, &[], std::slice::from_ref(&r), NOW);
+    let found = app_findings(&a, &[], std::slice::from_ref(&r), &[], NOW);
     let f = find(&found, "Rollout rollouts/web at canary step 1/8 (20%)");
     assert_eq!((f.severity, f.group), (Severity::Info, Group::Rollout));
     assert_eq!(
@@ -1164,7 +1165,7 @@ fn an_apps_degraded_rollout_keeps_its_deep_finding_only() {
         ObjectRef { kind, namespace: Some("rollouts".into()), name: "canary-aborted".into() },
         vec![f(Severity::Error, Group::Rollout, "update aborted", "")],
     )];
-    let found = app_findings(&a, &deep, &[canary_aborted()], NOW);
+    let found = app_findings(&a, &deep, &[canary_aborted()], &[], NOW);
     assert_eq!(titles(&found), ["1 resource OutOfSync", "Rollout rollouts/canary-aborted Degraded"]);
 }
 
@@ -1187,7 +1188,7 @@ fn an_apps_rollouts_are_only_read_where_they_are_paused_or_progressing_here() {
     );
     a.data["spec"]["destination"] = json!({"server": "https://prod.example.com"});
     assert!(rollout_candidates(&a).is_empty(), "another cluster's");
-    let found = app_findings(&a, &[], &[canary_paused()], NOW);
+    let found = app_findings(&a, &[], &[canary_paused()], &[], NOW);
     assert!(
         !found.iter().any(|f| f.title.starts_with("Rollout rollouts/canary-paused paused")),
         "{:?}",
@@ -1199,7 +1200,7 @@ fn an_apps_rollouts_are_only_read_where_they_are_paused_or_progressing_here() {
 fn an_out_of_sync_app_with_auto_sync_but_no_self_heal_says_drift_stays() {
     const NO_HEAL: &str = "auto-sync is on without self-heal: changes made outside git stay until the next git change";
     let detail = |policy: Value| {
-        let found = app_findings(&app_with_rollout("canary-paused", "Healthy", policy), &[], &[], NOW);
+        let found = app_findings(&app_with_rollout("canary-paused", "Healthy", policy), &[], &[], &[], NOW);
         find(&found, "1 resource OutOfSync").detail.clone()
     };
     assert_eq!(detail(json!({"automated": {}})), format!("Rollout rollouts/canary-paused\n{NO_HEAL}"));
@@ -1214,7 +1215,7 @@ fn an_out_of_sync_app_with_auto_sync_but_no_self_heal_says_drift_stays() {
         let mut a = app_with_rollout("canary-paused", "Healthy", json!({"automated": {}}));
         a.data["status"]["operationState"] =
             json!({"phase": phase, "message": "m", "startedAt": ts(-30), "finishedAt": ts(-10)});
-        let found = app_findings(&a, &[], &[], NOW);
+        let found = app_findings(&a, &[], &[], &[], NOW);
         assert_eq!(find(&found, "1 resource OutOfSync").detail, "Rollout rollouts/canary-paused", "{phase}");
     }
 }
@@ -1223,7 +1224,7 @@ fn an_out_of_sync_app_with_auto_sync_but_no_self_heal_says_drift_stays() {
 fn an_apps_rollout_paused_on_an_inconclusive_analysis_says_so() {
     let mut r = canary_paused();
     r.data["status"]["pauseConditions"] = json!([{"reason": "InconclusiveAnalysisRun", "startTime": ts(-600)}]);
-    let found = app_findings(&paused_app(), &[], &[r], NOW);
+    let found = app_findings(&paused_app(), &[], &[r], &[], NOW);
     let f = find(&found, "Rollout rollouts/canary-paused paused at step 1/2 (50%), analysis inconclusive");
     assert_eq!((f.severity, f.detail.as_str()), (Severity::Warn, "paused 10m ago"));
 }
@@ -1264,4 +1265,112 @@ fn an_app_that_is_not_fine_names_its_last_deploy_in_a_note() {
 fn a_fine_app_has_no_last_deploy_line() {
     let found = explain(&input(with_history(ok_guestbook(), &[(0, OLD, 10_800), (1, SHA, 300)])));
     assert_eq!(titles(&found), ["No problems found", "last sync Succeeded 5m ago at 8088f4c"]);
+}
+
+// ---- drift -------------------------------------------------------------------
+
+/// A drift report on `r`: `outcome`.
+fn drifted(
+    r: &crate::model::drift::ManagedRef,
+    outcome: crate::model::drift::DriftOutcome,
+) -> crate::model::drift::DriftReport {
+    crate::model::drift::DriftReport {
+        kind: r.kind.clone(),
+        namespace: r.namespace.clone(),
+        name: r.name.clone(),
+        applied_by: None,
+        outcome,
+        partial_ignores: false,
+        out_of_sync: r.out_of_sync,
+        stale_record: false,
+    }
+}
+
+fn changed(path: &str, applied: &str, live: &str) -> crate::model::drift::DriftEntry {
+    use crate::model::drift::{DriftEntry, Shown};
+    DriftEntry::Changed { path: path.into(), applied: Shown::Value(applied.into()), live: Shown::Value(live.into()) }
+}
+
+#[test]
+fn an_out_of_sync_resources_drift_is_a_note_under_the_out_of_sync_finding() {
+    use crate::model::drift::{DriftOutcome, ManagedRef};
+    let a = out_of_sync();
+    let deployment = ManagedRef::from_status(&a.data["status"]["resources"][1]);
+    let image = "spec.template.spec.containers[name=guestbook-ui].image";
+    let report = drifted(
+        &deployment,
+        DriftOutcome::Drift(vec![
+            changed(image, "gcr.io/guestbook:0.2", "nginx:1.27"),
+            changed("spec.replicas", "1", "3"),
+        ]),
+    );
+    let found = explain(&ExplainInput { drift: vec![(deployment.clone(), report)], ..input(a.clone()) });
+    let names = titles(&found);
+    let at = names.iter().position(|t| *t == "1 resource OutOfSync").expect("the finding");
+    assert_eq!(names[at + 1], "guestbook-ui: 2 fields changed outside git (image, replicas)", "{names:?}");
+    let f = &found[at + 1];
+    assert_eq!((f.severity, f.group, f.note, f.counts()), (Severity::Info, Group::Rollout, true, false));
+    assert_eq!(
+        f.evidence,
+        Evidence::Object {
+            kind: "deployments".into(),
+            namespace: Some("out-of-sync".into()),
+            name: "guestbook-ui".into(),
+            uid: None
+        },
+        "D on it opens the resource's drift"
+    );
+    let counted = found.iter().filter(|f| f.counts()).count();
+    let without = explain(&input(a.clone()));
+    assert_eq!(counted, without.iter().filter(|f| f.counts()).count(), "a note doesn't count");
+    // No record: said; no drift, missing or not in git: nothing more than the list says.
+    let no_record = drifted(&deployment, DriftOutcome::NoRecord);
+    let found = explain(&ExplainInput { drift: vec![(deployment.clone(), no_record)], ..input(a.clone()) });
+    find(&found, "guestbook-ui: no record of what Argo CD applied");
+    for outcome in [DriftOutcome::NoDrift, DriftOutcome::Missing, DriftOutcome::NotInGit] {
+        let found = explain(&ExplainInput {
+            drift: vec![(deployment.clone(), drifted(&deployment, outcome))],
+            ..input(a.clone())
+        });
+        assert_eq!(titles(&found), titles(&without));
+    }
+}
+
+#[test]
+fn a_rollouts_drift_note_points_at_the_rollout() {
+    use crate::model::drift::{DriftOutcome, ManagedRef};
+    let a = paused_app();
+    let rollout = ManagedRef::from_status(&a.data["status"]["resources"][0]);
+    let report = drifted(&rollout, DriftOutcome::Drift(vec![changed("spec.replicas", "1", "2")]));
+    let found = app_findings(&a, &[], &[], &[(rollout.clone(), report)], NOW);
+    let f = find(&found, "canary-paused: 1 field changed outside git (replicas)");
+    let Evidence::Object { kind, name, .. } = &f.evidence else { panic!("{:?}", f.evidence) };
+    assert_eq!(
+        (kind.as_str(), name.as_str()),
+        ("rollout", "canary-paused"),
+        "the registry knows a Rollout by its singular"
+    );
+}
+
+#[test]
+fn drift_is_looked_for_in_at_most_five_out_of_sync_resources_that_exist_here() {
+    let resource = |name: &str, status: &str, health: &str| {
+        json!({"group": "apps", "version": "v1", "kind": "Deployment", "namespace": "x", "name": name,
+            "status": status, "health": {"status": health}})
+    };
+    let mut resources = vec![resource("synced", "Synced", "Healthy"), resource("missing", "OutOfSync", "Missing")];
+    let mut prune = resource("prune", "OutOfSync", "Healthy");
+    prune["requiresPruning"] = json!(true);
+    resources.push(prune);
+    for i in 0..7 {
+        resources.push(resource(&format!("d{i}"), "OutOfSync", "Healthy"));
+    }
+    let a = app("big", auto_spec("x"), json!({"resources": resources, "sync": {"status": "OutOfSync"}}));
+    let names: Vec<String> = drift_candidates(&a).into_iter().map(|r| r.name).collect();
+    assert_eq!(names, ["d0", "d1", "d2", "d3", "d4"]);
+    assert!(drift_candidates(&a).iter().all(|r| r.out_of_sync && r.version == "v1"));
+    // Another cluster's: not here.
+    let mut remote = a.clone();
+    remote.data["spec"]["destination"] = json!({"server": "https://prod.example.com:6443"});
+    assert!(drift_candidates(&remote).is_empty());
 }

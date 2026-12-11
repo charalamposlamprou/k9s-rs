@@ -16,6 +16,7 @@ use crate::model::argo::{
     RolloutSummary, app_summary, is_inconclusive_pause, remote_cluster, rollout_aborted, rollout_pause_conditions,
     rollout_paused_by_hand, rollout_rs_hash, rollout_summary,
 };
+use crate::model::drift::{DriftReport, ManagedRef, summary};
 use crate::model::registry::{ObjectRef, Registry};
 
 /// Deep explains per Application explain, at most.
@@ -26,6 +27,8 @@ pub const DEEP_KINDS: [&str; 5] = ["Deployment", "StatefulSet", "DaemonSet", "Ro
 const RUNNING_TOO_LONG: i64 = 300;
 /// OutOfSync resources listed, before `… and N more`.
 const MAX_OUT_OF_SYNC: usize = 10;
+/// OutOfSync resources whose drift an Application's explain looks at, at most.
+pub const MAX_DRIFT: usize = 5;
 
 /// How the note on an app on another cluster starts.
 pub const IN_CLUSTER: &str = "resources are in cluster ";
@@ -198,6 +201,39 @@ fn pause_duration(ro: &DynamicObject, index: u32) -> Option<String> {
     })
 }
 
+/// The OutOfSync resources of `app` whose drift is worth a look, in its
+/// order, at most [`MAX_DRIFT`]: not one that doesn't exist (Missing) or that
+/// Argo CD would prune, which the OutOfSync list already explains. None for
+/// an app on another cluster: they aren't in this one.
+pub fn drift_candidates(app: &DynamicObject) -> Vec<ManagedRef> {
+    if remote_cluster(app).is_some() {
+        return Vec::new();
+    }
+    let list = app.data.pointer("/status/resources").and_then(Value::as_array);
+    list.into_iter()
+        .flatten()
+        .filter(|r| r.pointer("/health/status").and_then(Value::as_str) != Some("Missing"))
+        .map(ManagedRef::from_status)
+        .filter(|r| r.out_of_sync && !r.requires_pruning)
+        .take(MAX_DRIFT)
+        .collect()
+}
+
+/// A note per resource in `drift` that changed outside git (or has no record
+/// to tell), pointing at it so `D` opens its drift.
+fn drift_notes(drift: &[(ManagedRef, DriftReport)]) -> impl Iterator<Item = Finding> + '_ {
+    drift.iter().filter_map(|(r, report)| {
+        let evidence = Evidence::Object {
+            kind: plural(&r.group, &r.kind, None),
+            namespace: Some(r.namespace.clone()).filter(|n| !n.is_empty()),
+            name: r.name.clone(),
+            uid: None,
+        };
+        let found = finding(Severity::Info, summary(report)?, "", evidence);
+        Some(Finding { note: true, ..found })
+    })
+}
+
 /// The namespaces and names of the child Applications `app` manages (an app of apps).
 pub fn child_apps(app: &DynamicObject) -> Vec<(String, String)> {
     resources(app).into_iter().filter(Resource::is_app).map(|r| (r.namespace.into(), r.name.into())).collect()
@@ -206,16 +242,19 @@ pub fn child_apps(app: &DynamicObject) -> Vec<(String, String)> {
 /// What is wrong with an Application, from its own status: error
 /// conditions, a failed or long-running latest operation, OutOfSync and
 /// unhealthy resources (with the top finding of their `deep` explain), and
-/// where its paused or progressing `rollouts` are in their update. With
-/// none of that, an info line saying when it last synced, in the Healthy group.
-/// An app on another cluster says so in a note, whatever else is found.
+/// where its paused or progressing `rollouts` are in their update, and under
+/// the OutOfSync finding a note per resource in `drift` that changed outside
+/// git. With none of that, an info line saying when it last synced, in the
+/// Healthy group. An app on another cluster says so in a note, whatever else
+/// is found.
 pub fn app_findings(
     app: &DynamicObject,
     deep: &[(ObjectRef, Vec<Finding>)],
     rollouts: &[DynamicObject],
+    drift: &[(ManagedRef, DriftReport)],
     now: i64,
 ) -> Vec<Finding> {
-    let mut out = own_findings(app, deep, rollouts, now);
+    let mut out = own_findings(app, deep, rollouts, drift, now);
     if let Some(cluster) = remote_cluster(app) {
         let title = format!("{IN_CLUSTER}{cluster}, so they aren't explained here");
         out.push(finding(Severity::Info, title, "", Evidence::None).in_group(Group::Healthy));
@@ -227,6 +266,7 @@ fn own_findings(
     app: &DynamicObject,
     deep: &[(ObjectRef, Vec<Finding>)],
     rollouts: &[DynamicObject],
+    drift: &[(ManagedRef, DriftReport)],
     now: i64,
 ) -> Vec<Finding> {
     let d = &app.data;
@@ -307,6 +347,7 @@ fn own_findings(
             _ => {}
         }
         out.push(finding(Severity::Warn, title, lines.join("\n"), this.clone()));
+        out.extend(drift_notes(drift));
     }
 
     for r in all.iter().filter(|r| r.unhealthy() && !r.is_app()) {

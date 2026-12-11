@@ -23,9 +23,9 @@ Inspired by [k9s](https://github.com/derailed/k9s). This is an independent rewri
 - A config file: defaults, aliases, per-context read-only, guardrails, skins
 - CPU and MEM columns for pods and nodes when metrics-server is installed
 - Argo CD Applications and Argo Rollouts: sync and health at a glance, the resources an
-  app manages, what was deployed and when (with compare and commit links), an explain that
-  says why it is broken, refresh, sync and terminate, and promote, full promote, abort and
-  retry on a Rollout
+  app manages, what was deployed and when (with compare and commit links), what changed
+  outside git (`D`), an explain that says why it is broken, refresh, sync and terminate, and
+  promote, full promote, abort and retry on a Rollout
 - History: `h` on a Rollout, Deployment, StatefulSet or DaemonSet shows which images ran in
   each revision; `:helm` lists Helm releases and their revisions (without the `helm` binary,
   and without ever showing their values)
@@ -183,6 +183,7 @@ doesn't fit, it is a single line. `?` lists every key.
 | `x` | in a Secret's YAML: reveal the decoded values (asks first); again to mask |
 | `l` / `p` | logs / previous logs of a pod or container. On a pod with several containers, `l` opens all of them in one view (init containers and sidecars too; the `kubectl.kubernetes.io/default-container` annotation only puts its container first): each line starts with its container's name, padded and coloured, earlier lines merged in time order, and an `— install exited (Completed, code 0) —` line when one ends. There, `c` cycles all → one container → the next, and `/` matches the container name too. One container is always reachable from the pod's containers view (`enter`, then `l`). `p` opens the container that restarted (init containers and sidecars count), asks among them (latest to end first, with how each ended) when several did, and says so when none has. In logs: `f` follow (scrolling up pauses, the title counts the new lines; `G` or `f` follows again), `t` timestamps, `w` wrap, `/` filter, `!` only warnings and errors (with `/` too), `1`-`5` the last 1m, 5m, 15m, 1h, 6h, `0` the tail again, plain lines are coloured amber (warnings) or red (errors) by the same rules as `!`, where a logfmt `level=` or a JSON `level` decides when present, `J` pretty-print JSON lines (`LEVEL message key=value`, the level coloured; the filter and `!` still match the raw line) |
 | `X` | explain (not on events): what is wrong with the object, worst first (pods; deployments, statefulsets, daemonsets, replicasets; jobs, cronjobs; PVCs; nodes; recent Warning events for anything else). A headline gives the status and readiness, findings are grouped (containers, scheduling, owner/rollout, volumes, other) with a count in the title, and the last hour's Warning events follow as recent evidence (UTC times, at most 20, then `… N more`). Among the findings: a crash loop or failing init container with its last exit code and restarts, a container that restarted in the last 10 minutes (an older restart shows as an info line, `last restarted 72m ago (Error, exit code 20)`, not counted as a finding, for at most three pods of a workload), and a pod's claims that aren't Bound with the claim's own problem (`ProvisioningFailed: …`); an init container still running after 30 s (`init container wait-for-db still running for 12m; app waits for it`; not a native sidecar), and a run that failed without a restart (a Job's pod); a crashed, failing, stopped or restarted run (crash loops first, older restarts last; three at most) adds its last lines as `last output:`. Exit 137 says what kills (`killed by its liveness probe` with the probe's `checks:` line, as one finding, when its liveness probe is failing; else `killed (SIGKILL) — a failed liveness probe, the node out of memory, or a kill from inside`), exit 143 `stopped (SIGTERM)`; a pod that has ended has no ready count in its headline (`Pod/x is Completed on node`). A pod that can't be scheduled says why in numbers and names (`requests cpu 64, memory 512Gi; largest node allows cpu 8, memory 7.6Gi`, a `nodeSelector` label no node has, `node <n>: taint …:NoSchedule not tolerated`, `node <n>: cordoned`); a failing probe shows what it checks (`checks: GET :8080/healthz every 5s, fails after 3`, `nothing accepts connections on 10.244.1.15:8080 — the app may listen on another port, or only on localhost`, then the ports the container declares); out of memory shows the memory limit and request. A recent-evidence entry a finding already quotes is one line, `(see above)`. `enter` describes what a finding points at (on a restart it opens the previous logs; on a recent-evidence row, the events), `l` the logs, `E` the events, `r` refreshes, `w` wraps |
+| `D` | drift, on a resource among an Argo CD app's resources or an app's explain finding about one: the fields Argo CD set that differ live now, against what it last applied (see [Argo CD and Argo Rollouts](#argo-cd-and-argo-rollouts)). `:diff` does the same. Works with `--readonly` |
 | `[` / `]` / `-` | back / forward through the resource commands you typed at `:` (up to 50, repeats stored once); `-` jumps to the view you were on before your last move, and again to return |
 | `E` | events of the selected object (a container row: of its pod), newest first, without the event's generated NAME (OBJECT says what each is about). Not on an events table |
 | `J` | jump to the controller that owns the selected object (pod to replicaset, replicaset to deployment), filtered to it; `esc` comes back. Not on namespaces, nodes or events |
@@ -288,7 +289,7 @@ Everything is read from the Kubernetes objects: k9s-rs never calls Argo CD's API
   `off`), the last sync's result and age, and its message. A latest sync that Failed makes
   the row an error until a later one succeeds.
 - **`enter`** shows the resources the app manages (kind, namespace, name, sync, health,
-  message). From there `enter`, `d`, `y`, `X` and `l` work on the resource; on one that
+  message). From there `enter`, `d`, `y`, `X`, `D` and `l` work on the resource; on one that
   doesn't exist yet they say so. Changes (`s`, `e`, `ctrl-d`, …) are made from the object's
   own table, except a Rollout's promote, full promote, abort and retry (`p`, `ctrl-p`, `a`,
   `r`), which work on its row. An app deployed to another cluster (`spec.destination` other than
@@ -314,6 +315,24 @@ Everything is read from the Kubernetes objects: k9s-rs never calls Argo CD's API
   copied, and the message says why (`no web link for bitbucket.org`). `esc` goes back.
   An app that isn't fine also gets `last deploy 12m ago at 75e500a (before: 3b2c1d0, 2h ago)`
   in its explain.
+- **`D` drift** (or `:diff`) on a resource among an app's resources shows what changed
+  outside git: each field Argo CD set whose live value differs, with what Argo CD applied
+  (`-`) and what it is now (`+`), compared with the record its apply leaves on the object
+  (`kubectl.kubernetes.io/last-applied-configuration`), so no Argo CD login is needed:
+  ```
+  spec.template.spec.containers[name=guestbook-ui].image
+  -  gcr.io/google-samples/gb-frontend:v5      (what Argo CD applied)
+  +  nginx:1.27                                (live now)
+  ```
+  Only fields Argo CD set are compared (defaults the API server added aren't drift; neither
+  are `500m` against `0.5`, containers in another order, or what the app's
+  `ignoreDifferences` leave out), so fields added by hand aren't shown. A Secret's values are
+  never shown, only which fields changed. Without a record (server-side apply, `Replace`) it
+  says there's nothing to compare; a resource that doesn't exist yet, that Argo CD would
+  prune, or whose record someone else's `kubectl apply` wrote says so. `r` compares again,
+  `/` searches, `esc` goes back. In an OutOfSync app's explain, up to 5 OutOfSync resources
+  get a note each (`guestbook-ui: 2 fields changed outside git (image, replicas)`); `D` on it
+  opens the same view. Git changes not yet synced aren't shown here: `h` has the compare link.
 - **`X` explain** says what is wrong, worst first: a failed sync with the resource Argo CD
   rejected, a comparison error (bad repo or path), out-of-sync resources (and that auto-sync
   is off, or on without self-heal so changes made outside git stay), a degraded resource

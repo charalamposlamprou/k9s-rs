@@ -634,6 +634,13 @@ pub enum Effect {
         target: Box<ObjectRef>,
         then: ManagedAction,
     },
+    /// Gets the Application `app`, then its resource `target` live, for
+    /// the drift view `view`; the answer is [`AppEvent::Text`].
+    FetchDrift {
+        view: ViewId,
+        app: Box<ObjectRef>,
+        target: Box<ObjectRef>,
+    },
     /// Gets a pod or service and lists the ports it offers; the answer is
     /// [`AppEvent::ForwardPlanned`].
     PlanForward(Box<ObjectRef>),
@@ -1976,6 +1983,8 @@ impl App {
             Action::Logs => return self.logs_for_selection(false),
             Action::PreviousLogs => return self.logs_for_selection(true),
             Action::Explain => return self.open_explain(),
+            // Only in an app's resources; elsewhere nothing.
+            Action::Drift => return self.open_drift().unwrap_or_default(),
             Action::HistoryBack => return self.history_back(),
             Action::HistoryForward => return self.history_forward(),
             Action::HistoryToggle => return self.history_toggle(),
@@ -2485,6 +2494,9 @@ impl App {
                 let current = t.search.as_ref().map(|s| s.raw.clone()).unwrap_or_default();
                 self.prompt = Some(Prompt::filter(&current));
             }
+            Action::Refresh if t.what == TextKind::Drift => return vec![self.refetch()],
+            // What it shows isn't an object to edit.
+            Action::Edit if t.what == TextKind::Drift => {}
             // The file, not the cluster: read-only mode doesn't apply.
             Action::Edit if t.what == TextKind::Config => match &self.config_path {
                 Some(path) => return vec![Effect::EditConfig { path: path.clone() }],
@@ -3230,6 +3242,13 @@ impl App {
                 }
                 (self.open_explain(), false)
             }
+            Ok(Some(Command::Diff)) => match self.open_drift() {
+                Some(effects) => (effects, false),
+                None => {
+                    self.flash_warn("diff works on an Argo CD app's resources");
+                    (Vec::new(), false)
+                }
+            },
             Ok(Some(Command::Context(None))) => (self.open_contexts(), false),
             Ok(Some(Command::Forwards)) => (self.open_forwards(), false),
             Ok(Some(Command::Config)) => (self.open_config(), false),
@@ -3927,6 +3946,7 @@ impl App {
         self.views.push(View::Text(TextView {
             id,
             target: target.clone(),
+            app: None,
             what,
             lines: Vec::new(),
             loading: true,
@@ -3943,7 +3963,60 @@ impl App {
     fn refetch(&mut self) -> Effect {
         let Some(View::Text(t)) = self.views.last_mut() else { unreachable!("called on a text view") };
         t.loading = true;
-        Effect::Fetch { view: t.id, target: Box::new(t.target.clone()), what: t.what }
+        match &t.app {
+            Some(app) => {
+                Effect::FetchDrift { view: t.id, app: Box::new(app.clone()), target: Box::new(t.target.clone()) }
+            }
+            None => Effect::Fetch { view: t.id, target: Box::new(t.target.clone()), what: t.what },
+        }
+    }
+
+    /// `D` or `:diff`: the drift view of the selected resource of an app's
+    /// resources, or of the one an app's explain finding points at. None
+    /// where there's no such resource; a resource that can't be looked at
+    /// here (on another cluster, of a kind not served) says why instead.
+    pub(super) fn open_drift(&mut self) -> Option<Vec<Effect>> {
+        let (app, target) = match self.top()? {
+            View::Table(t) => {
+                let TableMode::AppResources { app } = &t.mode else { return None };
+                let app = app.clone();
+                let Some((_, row)) = self.selected() else { return Some(Vec::new()) };
+                let kind_name = row.cells.first().cloned().unwrap_or_default();
+                if let Some(cluster) = &row.cluster {
+                    self.flash_warn(format!("{kind_name}/{} is in cluster {cluster}, not this one", row.name));
+                    return Some(Vec::new());
+                }
+                // A Missing one too: its view says Argo CD will create it.
+                let Some(kind) = row.kind.as_deref().cloned() else {
+                    self.flash_warn(format!("unknown kind {kind_name}"));
+                    return Some(Vec::new());
+                };
+                let namespace = (!row.namespace.is_empty()).then(|| row.namespace.clone());
+                (app, ObjectRef { kind, namespace, name: row.name.clone() })
+            }
+            View::Explain(e) => {
+                let (plural, namespace, name) = e.drift_evidence()?;
+                let kind = self.registry.lookup(plural)?.clone();
+                (e.target.clone(), ObjectRef { kind, namespace: namespace.clone(), name: name.to_owned() })
+            }
+            _ => return None,
+        };
+        let id = self.next_id();
+        self.views.push(View::Text(TextView {
+            id,
+            target: target.clone(),
+            app: Some(app.clone()),
+            what: TextKind::Drift,
+            lines: Vec::new(),
+            loading: true,
+            error: None,
+            top: 0,
+            height: 20,
+            wrap: false,
+            search: None,
+            reveal_match: false,
+        }));
+        Some(vec![Effect::FetchDrift { view: id, app: Box::new(app), target: Box::new(target) }])
     }
 
     fn logs_for_selection(&mut self, previous: bool) -> Vec<Effect> {

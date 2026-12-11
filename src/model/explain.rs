@@ -118,6 +118,9 @@ pub struct ExplainInput {
     /// An Application target's Rollouts that Argo CD says are Suspended or
     /// Progressing (at most [`argo::MAX_DEEP`]): where each is in its update.
     pub rollouts: Vec<DynamicObject>,
+    /// An Application target's OutOfSync resources (at most
+    /// [`argo::MAX_DRIFT`]) against what Argo CD last applied to them.
+    pub drift: Vec<(crate::model::drift::ManagedRef, crate::model::drift::DriftReport)>,
     /// A Deployment's ReplicaSets, a StatefulSet's or DaemonSet's
     /// ControllerRevisions, owned by it: its revisions, for its last change.
     /// (A Rollout's ReplicaSets are among its `children`.)
@@ -293,7 +296,7 @@ pub fn explain(input: &ExplainInput) -> Vec<Finding> {
             // Only the latest operationState counts: its finding says what an
             // OperationCompleted warning says, and an older one is history.
             consume(&mut consumed, t, &["OperationCompleted"]);
-            let mut out = argo::app_findings(t, &input.deep, &input.rollouts, input.now);
+            let mut out = argo::app_findings(t, &input.deep, &input.rollouts, &input.drift, input.now);
             let children = argo::child_findings(t, &input.children);
             // Its children say why an app of apps is not fine.
             if !children.is_empty() {

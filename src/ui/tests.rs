@@ -656,9 +656,9 @@ fn help_scrolls_when_the_screen_is_too_short() {
     keys(&mut app, "j".repeat(40).as_str());
     let end = render_at(&mut app, 120, 24);
     assert!(end.contains("a color skin") && end.contains("quit") && !end.contains("open: pods of"), "{end}");
-    // The Logs and Commands sections grew a line each, so two more steps up
-    // than it once took.
-    keys(&mut app, "kkk");
+    // The Logs section grew a line and Commands two (:diff), so three more
+    // steps up than it once took.
+    keys(&mut app, "kkkk");
     let up = render_at(&mut app, 120, 24);
     assert!(up.contains("sort by name"), "k scrolls back up: {up}");
 }
@@ -5234,4 +5234,69 @@ fn an_empty_history_and_release_list_say_so() {
     let mut app = rollout_history();
     rows_on_top(&mut app, Vec::new());
     assert!(render_at(&mut app, 100, 10).contains("no revisions found"));
+}
+
+// ---- drift -------------------------------------------------------------------
+
+#[test]
+fn an_apps_resources_offer_d_for_drift_and_the_drift_view_r_to_refresh() {
+    let mut app = shop_with_a_rollout(true);
+    assert!(key_grid(&app).hints().any(|h| h.key == "D" && h.what == "drift" && !h.write), "read-only too");
+    assert!(help::flat(&app).iter().any(|(k, w)| *k == "D" && w.starts_with("drift")));
+    assert!(help::flat(&app).iter().any(|(k, w)| *k == ":diff" && w.contains("as D does")));
+    keys(&mut app, "D");
+    let grid = key_grid(&app);
+    assert!(grid.hints().any(|h| h.key == "r" && h.what == "refresh"));
+    assert!(!grid.hints().any(|h| h.key == "e"), "nothing to edit here");
+    let help = help::flat(&app);
+    assert!(help.iter().any(|(k, w)| *k == "r" && w.contains("again")), "{help:?}");
+    assert!(!help.iter().any(|(k, _)| *k == "e"));
+    let id = match app.top() {
+        Some(View::Text(t)) => t.id,
+        _ => panic!(),
+    };
+    let text = "Last applied by Argo CD at 2026-12-11 09:00 UTC (3h ago).\n\nspec.replicas\n-  1      (what Argo CD applied)\n\
+                +  2      (live now)\n\nOnly fields Argo CD set are compared; fields added by hand aren't shown.";
+    app.update(AppEvent::Text { view: id, text: Ok(text.into()) });
+    insta::assert_snapshot!(render_at(&mut app, 100, 14));
+    // Other tables and documents: no D, no r.
+    let mut pods = argo_table("pods", &[]);
+    assert!(!key_grid(&pods).hints().any(|h| h.key == "D"));
+    keys(&mut pods, ":applications\n");
+    assert!(!key_grid(&pods).hints().any(|h| h.key == "D"));
+}
+
+#[test]
+fn an_apps_explain_offers_d_on_a_finding_about_one_of_its_resources() {
+    use crate::model::explain::{Evidence, Finding, Group, Severity};
+    let apps = [argo_app("out-of-sync", "OutOfSync", "Healthy", None, None)];
+    let mut app = argo_table("applications", &apps);
+    keys(&mut app, "X");
+    let id = match app.top() {
+        Some(View::Explain(e)) => e.id,
+        _ => panic!(),
+    };
+    let on = |title: &str, kind: &str, name: &str| Finding {
+        severity: Severity::Info,
+        title: title.into(),
+        detail: String::new(),
+        evidence: Evidence::Object {
+            kind: kind.into(),
+            namespace: Some("argocd".into()),
+            name: name.into(),
+            uid: None,
+        },
+        group: Group::Rollout,
+        restart: false,
+        note: true,
+    };
+    let report = vec![
+        on("1 resource OutOfSync", "applications", "out-of-sync"),
+        on("web: 1 field changed outside git (replicas)", "deployments", "web"),
+    ];
+    app.update(AppEvent::Explained { view: id, headline: String::new(), report: Ok(report) });
+    assert!(!key_grid(&app).hints().any(|h| h.key == "D"), "on the app itself");
+    keys(&mut app, "j");
+    assert!(key_grid(&app).hints().any(|h| h.key == "D" && h.what == "drift"));
+    assert!(help::flat(&app).iter().any(|(k, _)| *k == "D"));
 }

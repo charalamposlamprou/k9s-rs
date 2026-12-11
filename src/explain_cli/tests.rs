@@ -356,15 +356,58 @@ fn canary_demo_cluster() -> FakeCluster {
     let steps: Vec<serde_json::Value> = (0..8)
         .map(|i| if i % 2 == 0 { json!({"setWeight": 20 * (i / 2 + 1)}) } else { json!({"pause": {}}) })
         .collect();
-    c.insert(
-        "rollouts",
-        obj(json!({"apiVersion": "argoproj.io/v1alpha1", "kind": "Rollout",
-            "metadata": {"name": "canary-demo", "namespace": "canary-demo", "uid": "uid-rollout"},
-            "spec": {"replicas": 1, "strategy": {"canary": {"steps": steps}}},
-            "status": {"phase": "Paused", "currentStepIndex": 1, "availableReplicas": 1,
-                "pauseConditions": [{"reason": "CanaryPauseStep", "startTime": paused_at}]}})),
-    );
+    let spec = json!({"replicas": 1, "strategy": {"canary": {"steps": steps}},
+        "template": {"spec": {"containers": [{"name": "canary-demo", "image": "argoproj/rollouts-demo:yellow"}]}}});
+    c.insert("rollouts", canary_demo_rollout(&spec, spec.clone(), &paused_at));
     c
+}
+
+/// The Rollout `canary-demo` paused at its first pause step: `live` its
+/// spec, `applied` what Argo CD last applied.
+fn canary_demo_rollout(applied: &serde_json::Value, live: serde_json::Value, paused_at: &str) -> DynamicObject {
+    let metadata = json!({"name": "canary-demo", "namespace": "canary-demo"});
+    let record =
+        json!({"apiVersion": "argoproj.io/v1alpha1", "kind": "Rollout", "metadata": metadata, "spec": applied});
+    obj(json!({"apiVersion": "argoproj.io/v1alpha1", "kind": "Rollout",
+        "metadata": {"name": "canary-demo", "namespace": "canary-demo", "uid": "uid-rollout",
+            "annotations": {"kubectl.kubernetes.io/last-applied-configuration": record.to_string()}},
+        "spec": live,
+        "status": {"phase": "Paused", "currentStepIndex": 1, "availableReplicas": 1,
+            "pauseConditions": [{"reason": "CanaryPauseStep", "startTime": paused_at}]}}))
+}
+
+#[tokio::test]
+async fn explain_an_application_sums_up_what_changed_outside_git() {
+    let c = canary_demo_cluster();
+    let paused_at = k8s_openapi::jiff::Timestamp::from_second(1_800_000_000 - 300).unwrap().to_string();
+    let steps: Vec<serde_json::Value> = (0..8)
+        .map(|i| if i % 2 == 0 { json!({"setWeight": 20 * (i / 2 + 1)}) } else { json!({"pause": {}}) })
+        .collect();
+    let applied = json!({"replicas": 1, "strategy": {"canary": {"steps": steps}},
+        "template": {"spec": {"containers": [{"name": "canary-demo", "image": "argoproj/rollouts-demo:yellow"}]}}});
+    let mut live = applied.clone();
+    live["replicas"] = json!(2);
+    live["template"]["spec"]["containers"][0]["image"] = json!("argoproj/rollouts-demo:blue");
+    c.replace("rollouts", canary_demo_rollout(&applied, live, &paused_at));
+    let req = Request { target: Some("application/canary-demo".into()), all: false, namespace: "argocd".into() };
+    let mut out = Vec::new();
+    let outcome = run(&c, &req, None, false, 1_800_000_000, &mut out).await;
+    let text = String::from_utf8(out).unwrap();
+    assert_eq!(outcome.exit_code(), 1, "{outcome:?} {text}");
+    assert_eq!(
+        text,
+        "explain application/canary-demo · 2 findings\n\
+         \n\
+         Application/canary-demo is OutOfSync and Progressing (revision 4e8c844)\n\
+         \n\
+         Owner / rollout\n\
+         ! 1 resource OutOfSync\n\
+         \x20 Rollout canary-demo/canary-demo\n\
+         \x20 auto-sync is on without self-heal: changes made outside git stay until the next git change\n\
+         ! Rollout canary-demo/canary-demo paused at step 1/8 (20%), until promoted\n\
+         \x20 paused 5m ago\n\
+         i canary-demo: 2 fields changed outside git (replicas, image)\n"
+    );
 }
 
 #[tokio::test]

@@ -152,6 +152,7 @@ impl App {
                 let id = e.id;
                 return self.explain_again(id);
             }
+            Action::Drift => return self.open_drift().unwrap_or_default(),
             Action::Enter | Action::Logs | Action::Events => {
                 let Some((evidence, recent, previous)) = e
                     .selected_finding()

@@ -13,6 +13,8 @@ pub enum Command {
     Context(Option<String>),
     /// `:explain`: what `X` does on the selected row.
     Explain,
+    /// `:diff`: what `D` does: an Argo CD app's resource's drift.
+    Diff,
     /// `:pf`: the running port-forwards.
     Forwards,
     /// `:config`: the settings in effect and where each comes from.
@@ -36,7 +38,8 @@ pub enum Command {
 }
 
 /// Words `:` completes besides resource names.
-pub const KEYWORDS: &[&str] = &["ctx", "context", "contexts", "q", "quit", "explain", "pf", "skin", "config", "helm"];
+pub const KEYWORDS: &[&str] =
+    &["ctx", "context", "contexts", "q", "quit", "explain", "diff", "pf", "skin", "config", "helm"];
 
 /// Whether `word` is one of the commands above (not a resource name).
 pub fn is_command_word(word: &str) -> bool {
@@ -46,6 +49,7 @@ pub fn is_command_word(word: &str) -> bool {
             | "quit"
             | "exit"
             | "explain"
+            | "diff"
             | "pf"
             | "portforward"
             | "portforwards"
@@ -183,6 +187,10 @@ pub fn parse(input: &str) -> Result<Option<Command>, String> {
             unexpected(rest)?;
             Command::Explain
         }
+        "diff" => {
+            unexpected(rest)?;
+            Command::Diff
+        }
         "config" => {
             unexpected(rest)?;
             Command::Config
@@ -290,6 +298,8 @@ mod tests {
         assert_eq!(parse("quit"), Ok(Some(Command::Quit)));
         assert_eq!(parse("explain"), Ok(Some(Command::Explain)));
         assert_eq!(parse(" EXPLAIN "), Ok(Some(Command::Explain)));
+        assert_eq!(parse("diff"), Ok(Some(Command::Diff)));
+        assert!(KEYWORDS.contains(&"diff") && is_command_word("DIFF"));
         assert_eq!(parse("config"), Ok(Some(Command::Config)));
         assert!(parse("config x").is_err());
         assert_eq!(parse("pf"), Ok(Some(Command::Forwards)));
@@ -319,6 +329,7 @@ mod tests {
         assert!(parse("ctx a b").is_err());
         assert!(parse("q now").is_err());
         assert!(parse("explain pods").is_err());
+        assert!(parse("diff x").is_err());
         assert!(parse("pf all").is_err());
         assert!(parse("skin dark light").is_err());
     }
