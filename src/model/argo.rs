@@ -457,8 +457,7 @@ pub fn rollout_summary(obj: &DynamicObject) -> RolloutSummary {
         _ => (None, None),
     };
     let phase = d.pointer("/status/phase").and_then(Value::as_str).unwrap_or_default().to_owned();
-    let aborted = d.pointer("/status/abort").and_then(Value::as_bool).unwrap_or(false);
-    let health_kind = if aborted || phase == "Degraded" {
+    let health_kind = if rollout_aborted(obj) || phase == "Degraded" {
         Health::Error
     } else if matches!(phase.as_str(), "Progressing" | "Paused") {
         Health::Warn
@@ -476,6 +475,154 @@ pub fn rollout_summary(obj: &DynamicObject) -> RolloutSummary {
         phase,
         message: d.pointer("/status/message").and_then(Value::as_str).unwrap_or_default().replace('\n', " "),
         health_kind,
+    }
+}
+
+/// `spec.paused`: paused by hand (`kubectl argo rollouts pause`).
+pub fn rollout_paused_by_hand(ro: &DynamicObject) -> bool {
+    ro.data.pointer("/spec/paused").and_then(Value::as_bool).unwrap_or(false)
+}
+
+/// `status.pauseConditions`: what the controller paused it for (a pause
+/// step, `BlueGreenPause`, an inconclusive analysis).
+pub fn rollout_pause_conditions(ro: &DynamicObject) -> Vec<&Value> {
+    ro.data.pointer("/status/pauseConditions").and_then(Value::as_array).into_iter().flatten().collect()
+}
+
+/// `status.abort`: its update was aborted, until retried.
+pub fn rollout_aborted(ro: &DynamicObject) -> bool {
+    ro.data.pointer("/status/abort").and_then(Value::as_bool).unwrap_or(false)
+}
+
+fn rollout_paused(ro: &DynamicObject) -> bool {
+    rollout_paused_by_hand(ro) || !rollout_pause_conditions(ro).is_empty()
+}
+
+/// An update is under way: the pods it makes aren't the stable ones yet, or
+/// it is paused (as the kubectl plugin sees it).
+fn rollout_updating(ro: &DynamicObject) -> bool {
+    let text = |ptr: &str| ro.data.pointer(ptr).and_then(Value::as_str).unwrap_or_default();
+    text("/status/currentPodHash") != text("/status/stableRS") || rollout_paused(ro)
+}
+
+/// What can be asked of an Argo Rollout: each is a patch to it (mostly to
+/// its status), which the Rollouts controller acts on, as the kubectl
+/// plugin does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RolloutAction {
+    /// Go on past the current pause (a pause step, blue-green's wait before
+    /// promotion, or a pause by hand).
+    Promote,
+    /// Skip all remaining steps: all traffic to the new version.
+    PromoteFull,
+    /// Stop the update: traffic back to the stable version.
+    Abort,
+    /// Start an aborted update again.
+    Retry,
+}
+
+impl RolloutAction {
+    /// The action's name for guardrails: a full promote is a promote.
+    pub fn guardrail(&self) -> &'static str {
+        match self {
+            Self::Promote | Self::PromoteFull => "promote",
+            Self::Abort => "abort",
+            Self::Retry => "retry",
+        }
+    }
+
+    /// The action as the flash names it (`full promote of x requested`).
+    pub fn verb(&self) -> &'static str {
+        match self {
+            Self::Promote => "promote",
+            Self::PromoteFull => "full promote",
+            Self::Abort => "abort",
+            Self::Retry => "retry",
+        }
+    }
+}
+
+/// Why `action` can't be asked of `ro` as it is now, if it can't. An
+/// aborted Rollout is only retried: promoting the version just aborted is
+/// the wrong default (the plugin would).
+pub fn rollout_refusal(action: RolloutAction, ro: &DynamicObject) -> Option<String> {
+    let name = ro.metadata.name.as_deref().unwrap_or_default();
+    let aborted = rollout_aborted(ro);
+    let refusal = match action {
+        RolloutAction::Promote | RolloutAction::PromoteFull if aborted => "is aborted; retry it first",
+        RolloutAction::Promote if !rollout_paused(ro) => "isn't paused",
+        RolloutAction::PromoteFull if !rollout_updating(ro) => "has no update to promote",
+        RolloutAction::Abort if aborted => "is already aborted",
+        RolloutAction::Abort if !rollout_updating(ro) => "has no update to abort",
+        RolloutAction::Retry if !aborted => "isn't aborted",
+        _ => return None,
+    };
+    Some(format!("{name} {refusal}"))
+}
+
+/// The confirmation's question: the Rollout and what will happen. Steps are
+/// numbered as in the table (`currentStepIndex/steps`); the remaining steps
+/// of a full promote are those from the current one (not yet done) to the
+/// last: at `step 1/8`, 7.
+pub fn rollout_confirm(action: RolloutAction, ro: &DynamicObject) -> String {
+    let name = ro.metadata.name.as_deref().unwrap_or_default();
+    let s = rollout_summary(ro);
+    // A canary's step still to finish, and how many steps from it on.
+    let at_step = s.step.filter(|&(index, total)| s.strategy == "Canary" && index < total);
+    match action {
+        RolloutAction::Promote if rollout_paused_by_hand(ro) && rollout_pause_conditions(ro).is_empty() => {
+            format!("Resume {name}? (paused by hand)")
+        }
+        RolloutAction::Promote if s.strategy == "BlueGreen" => {
+            format!("Promote {name}: switch traffic to the new version?")
+        }
+        RolloutAction::Promote => match (at_step, s.weight) {
+            (Some((index, total)), Some(w)) => format!("Promote {name} past step {index}/{total} ({w}%)?"),
+            (Some((index, total)), None) => format!("Promote {name} past step {index}/{total}?"),
+            (None, _) => format!("Promote {name}?"),
+        },
+        RolloutAction::PromoteFull => match at_step {
+            Some((index, total)) => {
+                let left = total - index;
+                let steps = if left == 1 { "step" } else { "steps" };
+                format!("Fully promote {name}? skips the remaining {left} {steps}; all traffic to the new version")
+            }
+            None => format!("Fully promote {name}? all traffic to the new version now"),
+        },
+        RolloutAction::Abort => format!("Abort {name}? traffic goes back to the stable version"),
+        RolloutAction::Retry => format!("Retry {name}? starts the update again from the first step"),
+    }
+}
+
+/// A JSON merge patch to a Rollout, whole body (`{"spec": …}` or
+/// `{"status": …}`), not yet pinned to a `resourceVersion`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RolloutPatch {
+    /// To the object itself.
+    Spec(Value),
+    /// To its `status` subresource.
+    Status(Value),
+}
+
+/// The patches that ask for `action` on `ro`, in the order to send them. A
+/// promote unpauses the spec if paused by hand, then clears the pause
+/// conditions if any: both when paused both ways.
+pub fn rollout_patches(action: RolloutAction, ro: &DynamicObject) -> Vec<RolloutPatch> {
+    let status = |s: Value| RolloutPatch::Status(json!({ "status": s }));
+    match action {
+        RolloutAction::Promote => {
+            let mut out = Vec::new();
+            if rollout_paused_by_hand(ro) {
+                out.push(RolloutPatch::Spec(json!({"spec": {"paused": false}})));
+            }
+            if !rollout_pause_conditions(ro).is_empty() {
+                out.push(status(json!({"pauseConditions": null})));
+            }
+            out
+        }
+        RolloutAction::PromoteFull => vec![status(json!({"promoteFull": true}))],
+        RolloutAction::Abort => vec![status(json!({"abort": true}))],
+        RolloutAction::Retry => vec![status(json!({"abort": false}))],
     }
 }
 

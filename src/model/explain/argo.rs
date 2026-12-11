@@ -11,7 +11,10 @@ use serde_json::Value;
 
 use super::{Evidence, Finding, Group, Severity, finding, object_evidence};
 use crate::model::age;
-use crate::model::argo::{RolloutSummary, app_summary, remote_cluster, rollout_summary};
+use crate::model::argo::{
+    RolloutSummary, app_summary, remote_cluster, rollout_aborted, rollout_pause_conditions, rollout_paused_by_hand,
+    rollout_summary,
+};
 use crate::model::registry::{ObjectRef, Registry};
 
 /// Deep explains per Application explain, at most.
@@ -149,12 +152,10 @@ fn paused_place(s: &RolloutSummary) -> String {
 /// inconclusive analysis), else where its
 /// update is (a note).
 fn rollout_place_finding(r: &Resource, ro: &DynamicObject, now: i64) -> Finding {
-    let d = &ro.data;
     let s = rollout_summary(ro);
     let evidence = object_evidence("rollouts", ro);
-    let by_hand = d.pointer("/spec/paused").and_then(Value::as_bool).unwrap_or(false);
-    let conditions: Vec<&Value> =
-        d.pointer("/status/pauseConditions").and_then(Value::as_array).into_iter().flatten().collect();
+    let by_hand = rollout_paused_by_hand(ro);
+    let conditions = rollout_pause_conditions(ro);
     if by_hand || !conditions.is_empty() {
         let at_step = conditions.iter().all(|c| c["reason"].as_str() == Some("CanaryPauseStep"));
         let timed = s.step.filter(|_| !by_hand && at_step).and_then(|(index, _)| pause_duration(ro, index));
@@ -462,8 +463,7 @@ pub fn rollout_findings(
     };
     let mut out = Vec::new();
 
-    let aborted = d.pointer("/status/abort").and_then(Value::as_bool).unwrap_or(false);
-    if aborted {
+    if rollout_aborted(ro) {
         let detail = with_sets(vec![text("/status/message").trim().to_owned()]);
         out.push(finding(Severity::Error, "update aborted", detail, this.clone()));
     }
@@ -474,10 +474,10 @@ pub fn rollout_findings(
     }
 
     let mut buf = age::AgeBuf::default();
-    if d.pointer("/spec/paused").and_then(Value::as_bool).unwrap_or(false) {
+    if rollout_paused_by_hand(ro) {
         out.push(finding(Severity::Warn, "paused by user", with_sets(vec![]), this.clone()));
     }
-    for c in d.pointer("/status/pauseConditions").and_then(Value::as_array).into_iter().flatten() {
+    for c in rollout_pause_conditions(ro) {
         let since = c["startTime"].as_str().and_then(|t| t.parse::<k8s_openapi::jiff::Timestamp>().ok());
         let since = since.map(|t| format!("paused {} ago", age::format(t.as_second(), now, &mut buf)));
         let mut evidence = this.clone();
