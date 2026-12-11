@@ -29,6 +29,10 @@ pub struct State {
     /// By context name.
     #[serde(default)]
     pub contexts: BTreeMap<String, Remembered>,
+    /// The version that last ran, such as `0.38.0`: what the notice after
+    /// an upgrade compares with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_version: Option<String>,
 }
 
 /// `$XDG_STATE_HOME/k9s-rs/state.toml`, falling back to `~/.local/state`,
@@ -108,6 +112,18 @@ pub fn save_state_with(path: &Path, context: &str, entry: &Remembered, lock: Loc
     let _lock = Lock::take(&lock_path(path), lock.stale, lock.wait)?;
     let mut state = current(path)?;
     state.contexts.insert(context.to_owned(), entry.clone());
+    write_atomic(path, dir, &state)
+}
+
+/// Records `version` as the one that last ran, keeping the rest of the
+/// state file, under the same lock and atomic write as [`save_state`].
+pub fn save_version(path: &Path, version: &str) -> Result<(), String> {
+    let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    std::fs::create_dir_all(dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
+    let lock = LockTimes::default();
+    let _lock = Lock::take(&lock_path(path), lock.stale, lock.wait)?;
+    let mut state = current(path)?;
+    state.last_version = Some(version.to_owned());
     write_atomic(path, dir, &state)
 }
 

@@ -2,6 +2,7 @@
 
 pub mod age;
 pub mod argo;
+pub mod changelog;
 pub mod columns;
 pub mod container_choice;
 pub mod drain;

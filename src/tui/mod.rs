@@ -1058,6 +1058,7 @@ impl Executor {
                             .map_err(|e| e.to_string())?;
                         match what {
                             TextKind::Config => Err("the config view is not fetched".into()),
+                            TextKind::WhatsNew => Err("the what's new view is not fetched".into()),
                             TextKind::Drift => Err("a drift view is fetched with its app".into()),
                             TextKind::Yaml { reveal } => render::yaml::render(&obj, reveal),
                             TextKind::Describe => {

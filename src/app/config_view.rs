@@ -37,6 +37,38 @@ impl App {
         Vec::new()
     }
 
+    /// `:whatsnew`: the changelog compiled into the binary, as a document view.
+    pub(super) fn open_whats_new(&mut self) -> Vec<Effect> {
+        let notes = crate::model::changelog::parse(crate::model::changelog::CHANGELOG);
+        let lines = crate::model::changelog::lines(&notes, self.version);
+        let kind = ResourceKind {
+            group: String::new(),
+            version: String::new(),
+            kind: "WhatsNew".into(),
+            plural: "whatsnew".into(),
+            singular: "whatsnew".into(),
+            short_names: Vec::new(),
+            namespaced: false,
+            verbs: Vec::new(),
+        };
+        let id = self.next_id();
+        self.views.push(View::Text(TextView {
+            id,
+            target: ObjectRef { kind, namespace: None, name: "whatsnew".into() },
+            app: None,
+            what: TextKind::WhatsNew,
+            lines,
+            loading: false,
+            error: None,
+            top: 0,
+            height: 20,
+            wrap: false,
+            search: None,
+            reveal_match: false,
+        }));
+        Vec::new()
+    }
+
     /// The config file was edited and saved: its settings for this context
     /// apply at once (aliases, guardrails, the pill, the skin, read-only),
     /// in place. A read-only change is set on the same cluster client, so

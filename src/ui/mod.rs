@@ -963,7 +963,7 @@ fn key_grid(app: &App) -> KeyGrid {
             if t.what == TextKind::Drift {
                 // Nothing to change: it is fetched again.
                 look.push(col(ALWAYS, [h("r", "refresh")]));
-            } else {
+            } else if t.what != TextKind::WhatsNew {
                 // The config file, not the cluster: read-only keeps it.
                 let mut keys = vec![if t.what == TextKind::Config { h("e", "edit") } else { write("e", "edit", HIGH) }];
                 if t.target.kind.is("", "secrets") && matches!(t.what, TextKind::Yaml { .. }) {

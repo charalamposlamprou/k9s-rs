@@ -775,6 +775,8 @@ pub struct App {
     /// A newer release than this one, such as `v0.14.0`: the key grid's
     /// version and `:config` say so.
     pub newer_release: Option<String>,
+    /// The running version, such as `0.38.0`: `:whatsnew` marks it.
+    pub version: &'static str,
     /// A `:ctx` switch is on its way: its connector read the config when it
     /// started.
     switch_pending: bool,
@@ -871,6 +873,7 @@ impl App {
             config_exists: false,
             kept_edit: None,
             newer_release: None,
+            version: env!("CARGO_PKG_VERSION"),
             switch_pending: false,
             reloaded_mid_switch: false,
             exec_login: None,
@@ -2496,7 +2499,7 @@ impl App {
             }
             Action::Refresh if t.what == TextKind::Drift => return vec![self.refetch()],
             // What it shows isn't an object to edit.
-            Action::Edit if t.what == TextKind::Drift => {}
+            Action::Edit if matches!(t.what, TextKind::Drift | TextKind::WhatsNew) => {}
             // The file, not the cluster: read-only mode doesn't apply.
             Action::Edit if t.what == TextKind::Config => match &self.config_path {
                 Some(path) => return vec![Effect::EditConfig { path: path.clone() }],
@@ -3252,6 +3255,7 @@ impl App {
             Ok(Some(Command::Context(None))) => (self.open_contexts(), false),
             Ok(Some(Command::Forwards)) => (self.open_forwards(), false),
             Ok(Some(Command::Config)) => (self.open_config(), false),
+            Ok(Some(Command::WhatsNew)) => (self.open_whats_new(), false),
             Ok(Some(Command::Skin(name))) => (self.set_skin(name.as_deref()), false),
             Ok(Some(Command::Helm { .. })) if self.server_version == ServerVersion::NoContext => {
                 self.flash_error("pick a context first");
