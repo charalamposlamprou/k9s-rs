@@ -129,6 +129,8 @@ enum Projector {
     /// An Argo CD Application's managed resources, their kinds resolved
     /// with the registry.
     AppResources(std::sync::Arc<super::registry::Registry>),
+    /// An Argo CD Application's deploys, from its `status.history`.
+    AppHistory,
 }
 
 /// The columns after NAMESPACE and NAME, which every table has.
@@ -279,6 +281,12 @@ impl ColumnSet {
         Self { columns: cols(&argo::MANAGED_COLUMNS.map(|n| (n, Text))), projector: Projector::AppResources(registry) }
     }
 
+    /// An Argo CD Application's deploys, a row each, newest first.
+    pub fn app_history() -> Self {
+        let kind = |n: &str| if n == "DEPLOYED" { Age } else { Text };
+        Self { columns: cols(&argo::history::HISTORY_COLUMNS.map(|n| (n, kind(n)))), projector: Projector::AppHistory }
+    }
+
     /// Columns for rows the app makes itself.
     pub fn fixed(names: &[&str]) -> Self {
         Self { columns: names.iter().map(|n| Column::new(n, Text)).collect(), projector: Projector::None }
@@ -325,13 +333,16 @@ impl ColumnSet {
         self.projector == Projector::Generic
     }
 
-    /// The rows for one object: one, except for containers and an app's
-    /// resources.
+    /// The rows for one object: one, except for containers, an app's
+    /// resources and an app's deploys.
     pub fn rows(&self, obj: &DynamicObject) -> Vec<Row> {
         match self.projector {
             Projector::Builtin(Builtin::Containers) => container_rows(obj),
             Projector::AppResources(ref registry) => {
                 argo::managed_rows(obj, registry).into_iter().map(std::sync::Arc::unwrap_or_clone).collect()
+            }
+            Projector::AppHistory => {
+                argo::history::history_rows(obj).into_iter().map(std::sync::Arc::unwrap_or_clone).collect()
             }
             Projector::None => Vec::new(),
             _ => vec![self.project(obj)],
@@ -346,7 +357,9 @@ impl ColumnSet {
         let created = meta.creation_timestamp.as_ref().map(|t| t.0.as_second());
         let labels = meta.labels.iter().flatten().map(|(k, v)| (k.clone(), v.clone())).collect();
         let (mut cells, health) = match &self.projector {
-            Projector::Generic | Projector::None | Projector::AppResources(_) => (Vec::new(), Health::Ok),
+            Projector::Generic | Projector::None | Projector::AppResources(_) | Projector::AppHistory => {
+                (Vec::new(), Health::Ok)
+            }
             Projector::Builtin(b) => builtin_cells(*b, obj),
             Projector::Printer(paths) => {
                 let value = serde_json::to_value(obj).unwrap_or_default();
@@ -402,6 +415,7 @@ impl ColumnSet {
             current: false,
             kind: None,
             cluster: None,
+            deploy_links: None,
         }
     }
 }

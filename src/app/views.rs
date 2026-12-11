@@ -37,6 +37,9 @@ pub enum TableMode {
     /// The resources an Argo CD Application manages, from its watched
     /// `status.resources`; each row acts on its own object.
     AppResources { app: ObjectRef },
+    /// An Argo CD Application's deploys, from its watched `status.history`;
+    /// a row is a deploy, not an object.
+    AppHistory { app: ObjectRef },
 }
 
 pub struct TableView {
@@ -99,20 +102,24 @@ impl TableView {
         Some(Effect::WatchRollouts { view: self.id, kind, namespaces })
     }
 
-    /// "pods(shop) deployment/web", for crumbs.
+    /// "pods(shop) deployment/web", for crumbs. An app's history names the
+    /// app when what it was opened from doesn't: "microservice-a › history".
     pub fn title(&self) -> String {
-        match &self.parent {
-            Some(p) => format!("{} {p}", self.base_title()),
-            None => self.base_title(),
+        match (&self.mode, &self.parent) {
+            (TableMode::AppHistory { .. }, Some(p)) => format!("{p} › {}", self.base_title()),
+            (_, Some(p)) => format!("{} {p}", self.base_title()),
+            (_, None) => self.base_title(),
         }
     }
 
-    /// "pods(shop)", "pods(all)", "nodes", "containers(shop/web-1)", and
-    /// an app's resources by the app's name, after `applications(argocd)`.
+    /// "pods(shop)", "pods(all)", "nodes", "containers(shop/web-1)", an
+    /// app's resources by the app's name, after `applications(argocd)`, and
+    /// its deploys as "history".
     pub fn base_title(&self) -> String {
         match (&self.mode, &self.namespace, self.kind.namespaced) {
             (TableMode::Contexts, ..) => "contexts".to_owned(),
             (TableMode::AppResources { app }, ..) => app.name.clone(),
+            (TableMode::AppHistory { .. }, ..) => "history".to_owned(),
             (TableMode::Forwards, ..) => "portforwards".to_owned(),
             (TableMode::Containers { pod }, ns, _) => format!("containers({}/{pod})", ns.as_deref().unwrap_or("")),
             (_, _, false) => self.kind.plural.clone(),

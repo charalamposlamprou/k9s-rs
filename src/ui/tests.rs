@@ -3694,6 +3694,19 @@ fn every_key_in_the_grid_is_in_help_with_its_meaning() {
     press(&mut ct, KeyCode::Enter);
     assert!(matches!(ct.top(), Some(View::Table(t)) if matches!(t.mode, TableMode::Containers { .. })));
     check(&ct, "containers");
+    // Argo CD: an app's table, resources, explain and history.
+    let obj = microservice_a();
+    let mut argo = argo_table("applications", std::slice::from_ref(&obj));
+    check(&argo, "applications");
+    keys(&mut argo, "X");
+    check(&argo, "an app's explain");
+    keys(&mut argo, "h");
+    watched(&mut argo, &obj);
+    check(&argo, "an app's history");
+    let mut argo = argo_table("applications", std::slice::from_ref(&obj));
+    keys(&mut argo, "\n");
+    watched(&mut argo, &obj);
+    check(&argo, "an app's resources");
 }
 
 /// A Secret's YAML on top.
@@ -4987,4 +5000,117 @@ fn an_apps_resources_offer_the_rollout_keys_on_a_rollouts_row_only() {
     assert!(!offers_rollout_keys(&app), "on the Service");
     assert!(change_keys(&app).is_empty(), "{:?}", change_keys(&app));
     assert!(!offers_rollout_keys(&shop_with_a_rollout(true)), "read-only");
+}
+
+/// The user's `microservice-a`: three deploys, the newest a re-sync.
+fn microservice_a() -> serde_json::Value {
+    let entry = |id: i64, rev: &str, at: &str, by: serde_json::Value| {
+        serde_json::json!({"id": id, "revision": rev, "deployStartedAt": format!("{at}:00Z"),
+            "deployedAt": format!("{at}:13Z"), "initiatedBy": by,
+            "source": {"repoURL": "https://github.com/acme/kind-gitops-cluster.git",
+                "path": "applications/microservices/microservice-a", "targetRevision": "HEAD"}})
+    };
+    let mut obj = argo_app("microservice-a", "Synced", "Healthy", None, None);
+    obj["status"]["history"] = serde_json::json!([
+        entry(
+            0,
+            "3b2c1d0e9f8a7b6c5d4e3f2a1b0c9d8e7f6a5b4c",
+            "2026-01-01T22:00",
+            serde_json::json!({"username": "alice"})
+        ),
+        entry(
+            1,
+            "75e500a45dccde4f55b79a64e222e0eda9cf155e",
+            "2026-01-02T00:47",
+            serde_json::json!({"automated": true})
+        ),
+        entry(
+            2,
+            "75e500a45dccde4f55b79a64e222e0eda9cf155e",
+            "2026-01-02T00:58",
+            serde_json::json!({"automated": true})
+        )
+    ]);
+    obj
+}
+
+/// The rows the table on top makes of `obj`, as its watch would.
+fn watched(app: &mut App, obj: &serde_json::Value) {
+    let (id, cols) = match app.top() {
+        Some(View::Table(t)) => (t.id, t.model.columns.clone()),
+        _ => panic!(),
+    };
+    let rows = cols.rows(&serde_json::from_value(obj.clone()).unwrap()).into_iter().map(Arc::new).collect();
+    app.update(AppEvent::Rows { view: id, rows, relist: true, at: std::time::Instant::now() });
+}
+
+#[test]
+fn an_applications_history() {
+    let obj = microservice_a();
+    let mut app = argo_table("applications", std::slice::from_ref(&obj));
+    keys(&mut app, "h");
+    watched(&mut app, &obj);
+    insta::assert_snapshot!(render_at(&mut app, 160, 10));
+}
+
+#[test]
+fn an_application_without_history_says_so() {
+    let obj = argo_app("fresh", "OutOfSync", "Missing", None, None);
+    let mut app = argo_table("applications", std::slice::from_ref(&obj));
+    keys(&mut app, "h");
+    watched(&mut app, &obj);
+    assert!(render_at(&mut app, 120, 10).contains("no deploys recorded yet"), "{}", render_at(&mut app, 120, 10));
+}
+
+/// The grid's hint for `key`, if it offers one.
+fn grid_hint(app: &App, key: &str) -> Option<String> {
+    key_grid(app).hints().find(|h| h.key == key).map(|h| h.what.clone())
+}
+
+#[test]
+fn h_history_is_offered_on_applications_only_and_c_big_c_in_the_history() {
+    let obj = microservice_a();
+    for readonly in [false, true] {
+        let mut app = argo_table("applications", std::slice::from_ref(&obj));
+        app.readonly = readonly;
+        assert_eq!(grid_hint(&app, "h").as_deref(), Some("history"), "table, ro: {readonly}");
+        keys(&mut app, "\n");
+        watched(&mut app, &obj);
+        assert_eq!(grid_hint(&app, "h").as_deref(), Some("history"), "resources");
+        keys(&mut app, "h");
+        watched(&mut app, &obj);
+        assert_eq!(grid_hint(&app, "c").as_deref(), Some("compare link"));
+        assert_eq!(grid_hint(&app, "C").as_deref(), Some("commit link"));
+        for k in ["h", "y", "d", "X", "l", "e", "s", "^d", "space"] {
+            assert_eq!(grid_hint(&app, k), None, "history: {k}");
+        }
+        let help = help::flat(&app);
+        assert!(help.iter().any(|(k, d)| *k == "c" && d.contains("compare link")), "{help:?}");
+        assert!(help.iter().any(|(k, d)| *k == "C" && d.contains("commit link")), "{help:?}");
+        let mut app = argo_table("applications", std::slice::from_ref(&obj));
+        app.readonly = readonly;
+        keys(&mut app, "X");
+        assert_eq!(grid_hint(&app, "h").as_deref(), Some("history"), "explain");
+    }
+    let mut pods = argo_table("pods", &[]);
+    assert_eq!(grid_hint(&pods, "h"), None);
+    assert!(!help::flat(&pods).iter().any(|(k, _)| *k == "h"));
+    keys(&mut pods, ":rollouts\n");
+    assert_eq!(grid_hint(&pods, "h"), None);
+}
+
+#[test]
+fn the_current_deploy_is_marked_only_when_it_is_the_synced_revision() {
+    // microservice_a's sync.revision (argo_app's) is 8088f4c, none of its deploys.
+    let mut obj = microservice_a();
+    let lead = |app: &mut App| render_at(app, 120, 8).lines().nth(3).unwrap().chars().take(4).collect::<String>();
+    let mut app = argo_table("applications", std::slice::from_ref(&obj));
+    keys(&mut app, "h");
+    watched(&mut app, &obj);
+    assert!(!lead(&mut app).contains('●'), "{}", render_at(&mut app, 120, 8));
+    obj["status"]["sync"]["revision"] = serde_json::json!("75e500a45dccde4f55b79a64e222e0eda9cf155e");
+    watched(&mut app, &obj);
+    assert!(lead(&mut app).contains('●'), "{}", render_at(&mut app, 120, 8));
+    let second = render_at(&mut app, 120, 8).lines().nth(4).unwrap().chars().take(4).collect::<String>();
+    assert!(!second.contains('●'), "only the newest");
 }

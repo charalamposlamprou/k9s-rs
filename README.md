@@ -23,8 +23,9 @@ Inspired by [k9s](https://github.com/derailed/k9s). This is an independent rewri
 - A config file: defaults, aliases, per-context read-only, guardrails, skins
 - CPU and MEM columns for pods and nodes when metrics-server is installed
 - Argo CD Applications and Argo Rollouts: sync and health at a glance, the resources an
-  app manages, an explain that says why it is broken, refresh, sync and terminate, and
-  promote, full promote, abort and retry on a Rollout
+  app manages, what was deployed and when (with compare and commit links), an explain that
+  says why it is broken, refresh, sync and terminate, and promote, full promote, abort and
+  retry on a Rollout
 - Snappy with thousands of pods: in a head-to-head with k9s and sofka it starts fastest,
   uses the least memory and filters fastest, and ties sofka on idle CPU
   ([benchmarks](docs/benchmarks/2026-12-08-k9s-rs-vs-k9s-vs-sofka.md))
@@ -182,7 +183,8 @@ doesn't fit, it is a single line. `?` lists every key.
 | `[` / `]` / `-` | back / forward through the resource commands you typed at `:` (up to 50, repeats stored once); `-` jumps to the view you were on before your last move, and again to return |
 | `E` | events of the selected object (a container row: of its pod), newest first, without the event's generated NAME (OBJECT says what each is about). Not on an events table |
 | `J` | jump to the controller that owns the selected object (pod to replicaset, replicaset to deployment), filtered to it; `esc` comes back. Not on namespaces, nodes or events |
-| `c` | copy the selected name to the clipboard (`pbcopy`, `wl-copy`, `xclip` or `xsel`; else the terminal's OSC 52, and the name is in the message either way) |
+| `c` | copy the selected name to the clipboard (`pbcopy`, `wl-copy`, `xclip` or `xsel`; else the terminal's OSC 52, and the name is in the message either way). In an app's history: the deploy's compare link |
+| `h` | on an Argo CD Application, in its table, its resources (the selected child app's, else the app's) or its explain: its deploy history, newest first, live; `●` marks the newest deploy when it is the revision the app is synced to. There `c` copies the compare link (what changed since the previous different revision) and `C` the commit link; nothing else acts on a deploy. Works with `--readonly` |
 | `F` (shift) | in YAML, describe, logs, explain and events: fullscreen, the view alone with no header, breadcrumb or key grid; `esc` or `F` again restores it. In other tables: port-forward the selected pod or service: pick one of its TCP ports (skipped when there is one; a pod declaring none asks for the port), then the local port (pre-filled with the same number, or the number + 8000 below 1024). A service forwards to a ready pod behind it |
 | `:config` | the settings in effect for the current context and where each comes from (`--readonly`, a `[[context]]` section by number and match, the top level of the file, a guess from the context name, or the default), the config file's path (or `not created yet`), and the aliases and guardrails. A document view: `/` searches, `w` wraps, `F` is fullscreen; `e` edits the file (see [Config file](#config-file)) |
 | `:pf` | the port-forwards: target, local address, remote port, open connections, state (`listening` or `error: …`). Outside it, the header counts them (`⇄ 2`) and pod and service rows with one are marked ` ⇄` (` ⇄!` when it fails). `ctrl-d` stops the selected one (no confirmation: nothing in the cluster changes); `esc` goes back |
@@ -291,6 +293,24 @@ Everything is read from the Kubernetes objects: k9s-rs never calls Argo CD's API
   say which cluster they're in. `esc` goes back. A Rollout among them shows its progress,
   live, before Argo CD's message (`canary step 1/3 · 50% · CanaryPauseStep`), read from the
   Rollouts in its namespace while the view is open.
+- **`h` history** (in the table, an app's resources, where a child app's row opens that
+  child's, or its explain) lists what Argo CD
+  deployed, newest first, from the app's `status.history` (the last 10 successful syncs by
+  default; failed ones aren't recorded): DEPLOYED (when the sync finished, not when the
+  workloads became healthy), REVISION (a commit's first 7, a tag or chart version as is; a
+  multi-source app's first source, then `+N`), BY (`automated` or the user), TOOK, and SOURCE
+  (`<path or chart> @ <targetRevision>`). `●` marks the newest deploy when it is the
+  revision the app is synced to (`status.sync.revision`); otherwise nothing is marked. It
+  follows the app: a new deploy appears on top.
+  `c` copies the compare link between the selected deploy and the previous one with a
+  different revision (re-syncs of the same revision are skipped), when both are in the same
+  repo; else, and on the oldest, the commit link. `C` copies the commit link. Links are made
+  for GitHub and GitLab (github.com, gitlab.com, GitHub Enterprise and self-hosted GitLab:
+  any host containing `github` or `gitlab`; https, `git@host:` and `ssh://` repo URLs, without
+  their credentials); for a Helm chart, an OCI digest or another host the revision itself is
+  copied, and the message says why (`no web link for bitbucket.org`). `esc` goes back.
+  An app that isn't fine also gets `last deploy 12m ago at 75e500a (before: 3b2c1d0, 2h ago)`
+  in its explain.
 - **`X` explain** says what is wrong, worst first: a failed sync with the resource Argo CD
   rejected, a comparison error (bad repo or path), out-of-sync resources (and that auto-sync
   is off, or on without self-heal so changes made outside git stay), a degraded resource

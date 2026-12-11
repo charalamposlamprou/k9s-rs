@@ -67,6 +67,9 @@ const ARGO_APP_KEYS: [(&str, &str); 4] = [
     ("t", "terminate: stop the running sync (asks first)"),
 ];
 
+/// `h` on an Argo CD Application: in its table, its resources and its explain.
+const HISTORY: &str = "history of the app: what was deployed and when, newest first";
+
 /// An Argo Rollout's change keys, in its table, its explain and its row
 /// among an app's resources.
 pub const ROLLOUT_KEYS: [(&str, &str); 4] = [
@@ -114,12 +117,20 @@ fn view_section(app: &App) -> Section {
                     ("X", "explain: what is wrong with the object, worst first"),
                     ("l p", "logs, previous logs (of a pod)"),
                     ("c", "copy the selected name to the clipboard"),
+                    ("h", "history of the selected app, else this app: what was deployed and when, newest first"),
                 ]);
                 // A Rollout's row takes its keys.
                 if !app.readonly && t.model.selected().is_some_and(|r| local_rollout(r)) {
                     keys.extend(ROLLOUT_KEYS);
                 }
                 format!("Resources of {}", of.name)
+            }
+            TableMode::AppHistory { app: of } => {
+                keys.extend([
+                    ("c", "copy the compare link: what changed since the previous different revision (GitHub, GitLab); else the commit link"),
+                    ("C", "copy the commit link of the deploy; without a link (a Helm chart, another host), its revision"),
+                ]);
+                format!("History of {}", of.name)
             }
             TableMode::Containers { .. } => {
                 keys.extend([
@@ -140,7 +151,7 @@ fn view_section(app: &App) -> Section {
                 keys.push(if k.drain {
                     ("enter", "pods on the node, in every namespace")
                 } else if t.kind.is("argoproj.io", "applications") {
-                    ("enter", "the resources the app manages")
+                    ("enter", "open the resources the app manages")
                 } else {
                     ("enter", "open: pods of a workload, namespace or node, containers of a pod, logs of a container")
                 });
@@ -158,6 +169,9 @@ fn view_section(app: &App) -> Section {
                     "J" => k.owner,
                     _ => true,
                 });
+                if k.argo_app {
+                    keys.push(("h", HISTORY));
+                }
                 if k.pods {
                     keys.push(("l p", "logs, previous logs"));
                 }
@@ -253,6 +267,9 @@ fn view_section(app: &App) -> Section {
                 ("w", "clip or wrap the details"),
                 ("F", "fullscreen: the view alone (esc or F again restores)"),
             ]);
+            if e.target.kind.is("argoproj.io", "applications") {
+                keys.push(("h", HISTORY));
+            }
             // An Application's keys are its table's: `r` refreshes the app,
             // then the report. Read-only, `r` is the report's alone.
             if e.target.kind.is("argoproj.io", "applications") && !app.readonly {

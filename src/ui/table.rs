@@ -29,7 +29,7 @@ const NAME_FLOOR: u16 = 32;
 const MIN_NAME: u16 = 20;
 /// In the picker, the column before CONTEXT that marks the current
 /// context (and, in the namespaces table, before NAME that marks the
-/// scoped namespace): ` ● `.
+/// scoped namespace; in an app's history, the deploy it is synced to): ` ● `.
 const LEAD: u16 = 3;
 /// In the picker, FULL NAME shrinks down to this before it goes.
 const FULL_NAME_MIN: u16 = 12;
@@ -76,7 +76,9 @@ pub fn draw(
     // The namespaces table marks the namespace the app is scoped to, in
     // the same lead; `scoped` is app state, so it is matched as drawn.
     let namespaces = view.mode == TableMode::Resource && view.kind.is("", "namespaces");
-    let lead = if picker || namespaces { LEAD } else { 0 };
+    // An app's history marks the deploy it is synced to, the same way.
+    let history = matches!(view.mode, TableMode::AppHistory { .. });
+    let lead = if picker || namespaces || history { LEAD } else { 0 };
     let body = Rect { x: inner.x + gutter + lead, width: inner.width.saturating_sub(gutter + lead), ..inner };
 
     let show_ns = view.shows_namespace();
@@ -88,8 +90,10 @@ pub fn draw(
         Some(mark) => model.rows().iter().filter_map(|r| Some(r.name.width() + mark(r)?.width())).max().unwrap_or(0),
         None => 0,
     };
-    // An event's name is a generated id: OBJECT says what it is about.
-    let hide_name = view.mode == TableMode::Resource && view.kind.is("", "events");
+    // An event's name is a generated id: OBJECT says what it is about. A
+    // deploy's is its REVISION, shown there.
+    let hide_name = (view.mode == TableMode::Resource && view.kind.is("", "events"))
+        || matches!(view.mode, TableMode::AppHistory { .. });
     let (layout, cut, col_offset, hidden) = if picker {
         (picker_layout(model, body.width), Vec::new(), 0, (false, false))
     } else {
@@ -123,7 +127,12 @@ pub fn draw(
         let arrow = if sort.desc { "↓" } else { "↑" };
         title.push(Span::styled(format!("{arrow}{} ", name.to_lowercase()), theme::sort_arrow()));
     }
-    if let Some(p) = &view.parent {
+    // An app's history names its app, whatever it was opened from.
+    let parent = match &view.mode {
+        TableMode::AppHistory { app } => Some(&app.name),
+        _ => view.parent.as_ref(),
+    };
+    if let Some(p) = parent {
         title.push(Span::styled(format!("{p} "), theme::label()));
     }
     if marked > 0 {
@@ -211,6 +220,7 @@ pub fn draw(
             (false, true) => "no faults".to_owned(),
             // A drill-down lists what belongs to its parent, not the namespace.
             (false, false) => match &view.parent {
+                _ if matches!(view.mode, TableMode::AppHistory { .. }) => "no deploys recorded yet".to_owned(),
                 Some(p) => format!("no {} for {p}", plural(view)),
                 None => format!("no {}", where_(view, "any namespace")),
             },
@@ -247,8 +257,8 @@ pub fn draw(
             let mark = if selected { dim(theme::cursor_tint(theme::marker())) } else { theme::marker() };
             buf.set_string(inner.x, y, "●", mark);
         }
-        // The current context (picker) or namespace: marked in the lead, and bold.
-        if (picker && row.current) || (namespaces && scoped == Some(row.name.as_str())) {
+        // The current context (picker), namespace or deploy: marked in the lead, and bold.
+        if ((picker || history) && row.current) || (namespaces && scoped == Some(row.name.as_str())) {
             if inner.width > gutter + 1 {
                 let mark = if selected { dim(theme::cursor_tint(theme::marker())) } else { theme::marker() };
                 buf.set_string(body.x - LEAD + 1, y, "●", mark);
@@ -595,6 +605,7 @@ fn plural(view: &TableView) -> &str {
     match view.mode {
         TableMode::Containers { .. } => "containers",
         TableMode::AppResources { .. } => "resources",
+        TableMode::AppHistory { .. } => "deploys",
         TableMode::Contexts => "contexts",
         TableMode::Forwards | TableMode::Resource => &view.kind.plural,
     }

@@ -41,6 +41,15 @@ fn a_healthy_synced_app() {
 }
 
 #[test]
+fn the_revision_column_shortens_only_a_full_commit() {
+    let mut a = healthy();
+    for (rev, shown) in [(SHA, "8088f4c"), ("20260101", "20260101"), ("deadbeef01", "deadbeef01"), ("v2", "v2")] {
+        a.data["status"]["sync"]["revision"] = json!(rev);
+        assert_eq!(app_summary(&a).revision, shown);
+    }
+}
+
+#[test]
 fn a_failed_sync_is_an_error_with_its_message() {
     // The dev cluster's `sync-failed`: OutOfSync, Missing, SyncError condition.
     let a = app(

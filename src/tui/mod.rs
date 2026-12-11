@@ -790,10 +790,10 @@ impl Executor {
         if matches!(event, AppEvent::Tick(_)) {
             self.watch_exec(app);
         }
-        if let AppEvent::CopyFallback(text) = &event {
+        if let AppEvent::CopyFallback { text, note } = &event {
             // On the loop thread, between frames.
             let _ = self.tx.send(AppEvent::Done(match clipboard::write_osc52(text) {
-                Ok(()) => Ok(format!("sent {text} to the terminal clipboard")),
+                Ok(()) => Ok(format!("sent {text} to the terminal clipboard{}", noted(note.as_deref()))),
                 Err(e) => Err(format!("copy failed: {e}: {text}")),
             }));
             return;
@@ -1214,19 +1214,19 @@ impl Executor {
                     drain_node(cluster, &node, &pods_kind, DRAIN_GIVE_UP, DRAIN_RETRY, &status).await
                 });
             }
-            Effect::Copy(text) => match clipboard::installed_tool() {
+            Effect::Copy { text, note } => match clipboard::installed_tool() {
                 // A stalled command must not freeze the UI: run it off the loop.
                 Some((cmd, args)) => {
                     tokio::task::spawn_blocking(move || {
                         let done = clipboard::run_with_timeout(cmd, args, &text, Duration::from_secs(2));
                         let _ = tx.send(match done {
-                            Ok(()) => AppEvent::Done(Ok(format!("copied {text}"))),
-                            Err(_) => AppEvent::CopyFallback(text),
+                            Ok(()) => AppEvent::Done(Ok(format!("copied {text}{}", noted(note.as_deref())))),
+                            Err(_) => AppEvent::CopyFallback { text, note },
                         });
                     });
                 }
                 None => {
-                    let _ = tx.send(AppEvent::CopyFallback(text));
+                    let _ = tx.send(AppEvent::CopyFallback { text, note });
                 }
             },
             Effect::Edit(_) | Effect::Shell(_) | Effect::EditConfig { .. } | Effect::ExecLogin { .. } => {
@@ -1619,6 +1619,11 @@ async fn plan_rollback(
         .filter(|s| !s.is_empty());
     let sets = cluster.list(replicasets_kind, ns, selector.as_deref(), None).await.map_err(|e| e.to_string())?;
     rollback_target(&deployment, &sets)
+}
+
+/// What a copy's message ends with: " (no web link for bitbucket.org)", or nothing.
+fn noted(note: Option<&str>) -> String {
+    note.map(|n| format!(" ({n})")).unwrap_or_default()
 }
 
 /// A JSON Patch that puts `template` in the deployment, unless a newer
@@ -3924,5 +3929,14 @@ mod tests {
         let done = app_action(&cluster, &app_target(), AppAction::Sync, sync_patch()).await;
         assert!(done.unwrap_err().contains("read-only"));
         assert!(cluster.patches_merge().is_empty());
+    }
+
+    #[test]
+    fn a_copys_note_follows_what_was_copied() {
+        assert_eq!(
+            format!("copied 15.3.2{}", noted(Some("no web link for a Helm chart"))),
+            "copied 15.3.2 (no web link for a Helm chart)"
+        );
+        assert_eq!(noted(None), "");
     }
 }

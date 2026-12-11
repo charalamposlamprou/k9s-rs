@@ -9,6 +9,8 @@ use serde_json::{Value, json};
 use super::registry::Registry;
 use super::row::{Health, Row, RowRef};
 
+pub mod history;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppSummary {
     /// `status.sync.status`: Synced, OutOfSync, Unknown; `Unknown` if absent.
@@ -118,9 +120,10 @@ fn revision(d: &Value) -> String {
     }
 }
 
-/// A commit's first 7 characters; a branch or tag as it is.
+/// A commit's (40 hex) or a SHA-256 commit's (64 hex) first 7 characters;
+/// anything else (a branch, a tag such as `20260101`) as it is.
 pub fn short_revision(rev: &str) -> &str {
-    if rev.len() > 7 && rev.bytes().all(|b| b.is_ascii_hexdigit()) { &rev[..7] } else { rev }
+    if matches!(rev.len(), 40 | 64) && rev.bytes().all(|b| b.is_ascii_hexdigit()) { &rev[..7] } else { rev }
 }
 
 fn auto_sync(d: &Value) -> &'static str {

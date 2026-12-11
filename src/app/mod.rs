@@ -362,7 +362,10 @@ pub enum AppEvent {
     /// After a config edit: the failed save's kept copy, if one is on disk.
     KeptEdit(Option<std::path::PathBuf>),
     /// The clipboard command failed or stalled: the runtime tries OSC 52.
-    CopyFallback(String),
+    CopyFallback {
+        text: String,
+        note: Option<String>,
+    },
     /// The running port-forwards, by id, whenever one is added, stopped or
     /// changes.
     Forwards(Vec<ForwardInfo>),
@@ -594,8 +597,12 @@ pub enum Effect {
     /// After a login: the current cluster's client lets requests reach the
     /// plugin again (its breaker closes); watches recover by themselves.
     ClearExecFailure,
-    /// Puts text on the clipboard; reports the result as [`AppEvent::Done`].
-    Copy(String),
+    /// Puts text on the clipboard; reports the result as [`AppEvent::Done`],
+    /// `note` after it (why a revision was copied rather than a link).
+    Copy {
+        text: String,
+        note: Option<String>,
+    },
     /// Listens on 127.0.0.1:`local` and forwards each connection to a pod
     /// port; the list of forwards comes back as [`AppEvent::Forwards`], a
     /// failure to bind as [`AppEvent::ForwardFailed`].
@@ -1047,6 +1054,7 @@ impl App {
                     TableMode::Contexts => 2,
                     TableMode::Forwards => 3,
                     TableMode::AppResources { .. } => 4,
+                    TableMode::AppHistory { .. } => 5,
                 };
                 let mut h = std::collections::hash_map::DefaultHasher::new();
                 t.kind.plural.hash(&mut h);
@@ -1461,7 +1469,7 @@ impl App {
                 self.refresh_config_view();
             }
             AppEvent::ConfigDiscarded(e) => self.flash_warn(format!("config edit discarded: {e}")),
-            AppEvent::CopyFallback(_) | AppEvent::Connected(_) => {}
+            AppEvent::CopyFallback { .. } | AppEvent::Connected(_) => {}
             AppEvent::AppActionPlanned { context, target, action, app } => {
                 if context != self.info.context {
                     return Vec::new();
@@ -1821,6 +1829,11 @@ impl App {
         if action == Action::Login {
             return self.exec_login();
         }
+        if self.top_table().is_some_and(|t| matches!(t.mode, TableMode::AppHistory { .. }))
+            && let Some(effects) = self.history_key(action)
+        {
+            return effects;
+        }
         if self.top_table().is_some_and(|t| t.mode == TableMode::Forwards) {
             match action {
                 // Stopping changes nothing in the cluster: no confirmation,
@@ -1946,7 +1959,11 @@ impl App {
             Action::HistoryToggle => return self.history_toggle(),
             Action::Events => return self.events_for_selection(),
             Action::JumpToOwner => return self.jump_to_owner(),
-            Action::Copy => return self.selected().map(|(_, r)| Effect::Copy(r.name.clone())).into_iter().collect(),
+            Action::AppHistory => return self.history_for_selection(),
+            Action::Copy => {
+                let copy = |r: RowRef| Effect::Copy { text: r.name.clone(), note: None };
+                return self.selected().map(|(_, r)| copy(r)).into_iter().collect();
+            }
             // Not a change to the cluster: allowed read-only.
             Action::PortForward => return self.plan_forward(),
             // Marks are for resource lists, not contexts or containers.
@@ -1997,7 +2014,7 @@ impl App {
                 }
                 return Vec::new();
             }
-            TableMode::Contexts | TableMode::Forwards => return Vec::new(),
+            TableMode::Contexts | TableMode::Forwards | TableMode::AppHistory { .. } => return Vec::new(),
         };
         let workload = |k: &ResourceKind| {
             k.group == "apps" && ["deployments", "statefulsets", "replicasets"].contains(&k.plural.as_str())
@@ -2226,7 +2243,9 @@ impl App {
                 name: row.name.clone(),
             }),
             TableMode::AppResources { .. } => None,
-            TableMode::Containers { .. } | TableMode::Contexts | TableMode::Forwards => return Vec::new(),
+            TableMode::Containers { .. } | TableMode::Contexts | TableMode::Forwards | TableMode::AppHistory { .. } => {
+                return Vec::new();
+            }
         };
         let target = match own {
             Some(target) => target,
@@ -3379,7 +3398,10 @@ impl App {
                 self.flash_info("select the pod to jump to its owner");
                 return Vec::new();
             }
-            TableMode::Contexts | TableMode::Forwards | TableMode::AppResources { .. } => return Vec::new(),
+            TableMode::Contexts
+            | TableMode::Forwards
+            | TableMode::AppResources { .. }
+            | TableMode::AppHistory { .. } => return Vec::new(),
         }
         let Some(owner) = &row.owner else {
             self.flash_info("no owner");
@@ -3412,7 +3434,7 @@ impl App {
     fn enter_on(&mut self, kind: ResourceKind, mode: TableMode, row: RowRef) -> Vec<Effect> {
         match mode {
             TableMode::Contexts => self.switch_context(&row.name),
-            TableMode::Forwards | TableMode::AppResources { .. } => Vec::new(),
+            TableMode::Forwards | TableMode::AppResources { .. } | TableMode::AppHistory { .. } => Vec::new(),
             TableMode::Resource if kind.is("argoproj.io", "applications") => {
                 let ns = (!row.namespace.is_empty()).then(|| row.namespace.clone());
                 self.open_app_resources(ObjectRef { kind, namespace: ns, name: row.name.clone() })
@@ -3521,6 +3543,95 @@ impl App {
         vec![effect]
     }
 
+    /// `h`: `app`'s deploys, from its watched `status.history`, newest
+    /// first. `named`: what it is opened from doesn't name the app (its
+    /// table), so the crumb does.
+    pub(super) fn open_app_history(&mut self, app: ObjectRef, named: bool) -> Vec<Effect> {
+        let params = WatchParams {
+            namespace: app.namespace.clone(),
+            label_selector: None,
+            field_selector: Some(format!("metadata.name={}", app.name)),
+        };
+        let columns = Arc::new(ColumnSet::app_history());
+        let (kind, parent) = (app.kind.clone(), named.then(|| app.name.clone()));
+        let effect = self.push_watched(kind, TableMode::AppHistory { app }, params, columns, None, parent);
+        if let Some(t) = self.top_table() {
+            t.model.set_sort(Sort { key: SortKey::Given, desc: false });
+        }
+        vec![effect]
+    }
+
+    /// `h` in a table: the history of the selected Application; among an
+    /// app's resources, of the selected child app in this cluster, else of
+    /// the app itself; elsewhere nothing.
+    fn history_for_selection(&mut self) -> Vec<Effect> {
+        let Some(t) = self.top_table() else { return Vec::new() };
+        match &t.mode {
+            TableMode::AppResources { app } => {
+                let app = app.clone();
+                let child = self.selected().map(|(_, r)| r).filter(|r| {
+                    r.cluster.is_none()
+                        && !argo::is_missing(r)
+                        && r.kind.as_deref().is_some_and(|k| k.is("argoproj.io", "applications"))
+                });
+                match child {
+                    Some(r) => {
+                        let kind = r.kind.as_deref().cloned().expect("an Application");
+                        let namespace = (!r.namespace.is_empty()).then(|| r.namespace.clone());
+                        self.open_app_history(ObjectRef { kind, namespace, name: r.name.clone() }, true)
+                    }
+                    None => self.open_app_history(app, false),
+                }
+            }
+            TableMode::Resource if t.kind.is("argoproj.io", "applications") => {
+                let kind = t.kind.clone();
+                let Some((_, row)) = self.selected() else { return Vec::new() };
+                let namespace = (!row.namespace.is_empty()).then(|| row.namespace.clone());
+                self.open_app_history(ObjectRef { kind, namespace, name: row.name.clone() }, true)
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// A key in an app's history: `c` copies the selected deploy's compare
+    /// link, `C` its commit link (or the revision, saying why there is no
+    /// link); a key about an object says a deploy isn't one. `None`: the key
+    /// is the table's own (moving, filtering, sorting).
+    fn history_key(&mut self, action: Action) -> Option<Vec<Effect>> {
+        match action {
+            Action::Copy | Action::SortCpu => {
+                let links = self.selected().and_then(|(_, r)| r.deploy_links.clone());
+                let link = links.map(|l| if action == Action::Copy { l.compare } else { l.commit });
+                Some(link.map(copy_link).into_iter().collect())
+            }
+            Action::AppHistory => Some(Vec::new()),
+            Action::Enter
+            | Action::Yaml
+            | Action::Describe
+            | Action::Logs
+            | Action::PreviousLogs
+            | Action::PromoteFull
+            | Action::Abort
+            | Action::Explain
+            | Action::Events
+            | Action::JumpToOwner
+            | Action::PortForward
+            | Action::Delete
+            | Action::Kill
+            | Action::Edit
+            | Action::ShellOrScale
+            | Action::Restart
+            | Action::HardRefresh
+            | Action::Cordon
+            | Action::Trigger
+            | Action::Rollback => {
+                self.flash_info("a deploy isn't an object: c and C copy its links");
+                Some(Vec::new())
+            }
+            _ => None,
+        }
+    }
+
     /// The selected resource of an app's resources, with the kind the
     /// cluster serves it as; says why not, if it's in another cluster, isn't
     /// there or isn't known.
@@ -3591,7 +3702,7 @@ impl App {
                 Some((target, _)) => target,
                 None => return Vec::new(),
             },
-            TableMode::Contexts | TableMode::Forwards => return Vec::new(),
+            TableMode::Contexts | TableMode::Forwards | TableMode::AppHistory { .. } => return Vec::new(),
         };
         self.push_text(target, what)
     }
@@ -3932,6 +4043,14 @@ fn with_pod_counts(model: &TableModel, rows: Vec<RowRef>, counts: &PodCounts) ->
             Arc::new(row)
         })
         .collect()
+}
+
+/// Copies a deploy's link; without one, its revision, saying why.
+fn copy_link(link: argo::history::Link) -> Effect {
+    match link {
+        argo::history::Link::Url(text) => Effect::Copy { text, note: None },
+        argo::history::Link::Plain { text, why } => Effect::Copy { text, note: Some(why) },
+    }
 }
 
 /// What a key asks of an Argo CD Application: `r`, `R`, `s` and `t`.
