@@ -310,8 +310,17 @@ pub enum AppEvent {
         action: argo::AppAction,
         app: Result<Box<kube::core::DynamicObject>, String>,
     },
+    /// An Argo Rollout as it is now, fetched for `action`, or why it
+    /// couldn't be.
+    RolloutActionPlanned {
+        context: String,
+        target: ObjectRef,
+        action: argo::RolloutAction,
+        rollout: Result<Box<kube::core::DynamicObject>, String>,
+    },
     /// Argo CD has done the refresh asked from the explain view `view` (or
-    /// stopped being waited for): it can look again.
+    /// stopped being waited for), or a Rollout action asked from it has had
+    /// time to be acted on: it can look again.
     AppRefreshed {
         view: ViewId,
     },
@@ -535,6 +544,23 @@ pub enum Effect {
         target: Box<ObjectRef>,
         action: argo::AppAction,
         patch: serde_json::Value,
+        explain: Option<ViewId>,
+    },
+    /// Gets an Argo Rollout, to confirm `action` on it as it is now; the
+    /// answer is [`AppEvent::RolloutActionPlanned`].
+    PlanRolloutAction {
+        target: Box<ObjectRef>,
+        action: argo::RolloutAction,
+    },
+    /// Patches an Argo Rollout to ask for `action`: before each patch, the
+    /// Rollout is read again, refused if the action no longer applies or
+    /// would no longer be the one `confirmed`, and the patch pinned to the
+    /// version read. One asked from the explain view `explain` reports
+    /// [`AppEvent::AppRefreshed`] a moment after it went through.
+    RolloutAction {
+        target: Box<ObjectRef>,
+        action: argo::RolloutAction,
+        confirmed: String,
         explain: Option<ViewId>,
     },
     /// Lists the pods on a node and plans their eviction; the answer is
@@ -1446,6 +1472,16 @@ impl App {
                     Err(e) => self.flash_error(e),
                 }
             }
+            AppEvent::RolloutActionPlanned { context, target, action, rollout } => {
+                if context != self.info.context {
+                    return Vec::new();
+                }
+                match rollout {
+                    Ok(_) if self.busy() => self.flash_info(format!("{} fetched; press the key again", target.name)),
+                    Ok(ro) => return self.confirm_rollout_action(target, action, &ro),
+                    Err(e) => self.flash_error(e),
+                }
+            }
             AppEvent::AppRefreshed { view } => return self.explain_again(view),
             AppEvent::RollbackPlanned { context, target, plan } => {
                 if context != self.info.context {
@@ -1805,6 +1841,13 @@ impl App {
                 _ => {}
             }
         }
+        // An Argo Rollout's `p`, `ctrl-p`, `a` and `r`: in its table, or its
+        // row among an app's resources.
+        if let Some(rollout_action) = rollout_action(action)
+            && self.selected().is_some_and(|(t, row)| is_rollout_row(t, &row))
+        {
+            return self.rollout_key(rollout_action);
+        }
         // A key the grid doesn't offer for this kind does nothing but say so.
         if let Some(t) = self.top_table().filter(|t| t.mode == TableMode::Resource) {
             let kk = crate::ui::help::KindKeys::of(&t.kind);
@@ -1941,12 +1984,17 @@ impl App {
         }
         let Some((t, row)) = self.selected() else { return Vec::new() };
         let (kind, mode) = (t.kind.clone(), t.mode.clone());
+        let rollout_row = is_rollout_row(t, &row);
         let ns = (!row.namespace.is_empty()).then(|| row.namespace.clone());
         let target = match &mode {
             TableMode::Resource => ObjectRef { kind: kind.clone(), namespace: ns.clone(), name: row.name.clone() },
             TableMode::Containers { pod } => ObjectRef { kind: kind.clone(), namespace: ns.clone(), name: pod.clone() },
             TableMode::AppResources { .. } => {
-                self.flash_info("changes are made from the object's own table");
+                // A Rollout's row refuses scale and rollback as its table does.
+                match rollout_unavailable(action).filter(|_| rollout_row) {
+                    Some(why) => self.flash_warn(why),
+                    None => self.flash_info("changes are made from the object's own table"),
+                }
                 return Vec::new();
             }
             TableMode::Contexts | TableMode::Forwards => return Vec::new(),
@@ -1957,8 +2005,8 @@ impl App {
         match action {
             // Promote, abort and retry are what a Rollout wants; what is
             // built for Deployments mustn't be applied to one by mistake.
-            Action::ShellOrScale | Action::Restart | Action::Rollback if kind.is("argoproj.io", "rollouts") => {
-                self.flash_warn("Rollout actions come later");
+            Action::ShellOrScale | Action::Rollback if kind.is("argoproj.io", "rollouts") => {
+                rollout_unavailable(action).into_iter().for_each(|why| self.flash_warn(why));
             }
             Action::Restart | Action::HardRefresh | Action::ShellOrScale | Action::Trigger
                 if kind.is("argoproj.io", "applications") =>
@@ -2160,6 +2208,78 @@ impl App {
             _ => None,
         };
         self.confirm(title, lines, title, typed, Pending::AppAction { target, action, patch, explain });
+    }
+
+    /// `p`, `ctrl-p`, `a` or `r` on the selected Rollout (in its table, or
+    /// a row of an app's resources): never read-only; one in another
+    /// cluster, or not there yet, says so.
+    fn rollout_key(&mut self, action: argo::RolloutAction) -> Vec<Effect> {
+        if self.readonly {
+            self.flash_warn("read-only mode: changes are disabled");
+            return Vec::new();
+        }
+        let Some((t, row)) = self.selected() else { return Vec::new() };
+        let own = match &t.mode {
+            TableMode::Resource => Some(ObjectRef {
+                kind: t.kind.clone(),
+                namespace: (!row.namespace.is_empty()).then(|| row.namespace.clone()),
+                name: row.name.clone(),
+            }),
+            TableMode::AppResources { .. } => None,
+            TableMode::Containers { .. } | TableMode::Contexts | TableMode::Forwards => return Vec::new(),
+        };
+        let target = match own {
+            Some(target) => target,
+            None => match self.managed_target() {
+                Some((target, _)) => target,
+                None => return Vec::new(),
+            },
+        };
+        self.plan_rollout_action(target, action)
+    }
+
+    /// Fetches the Rollout to confirm `action` on it as it is now, unless a
+    /// guardrail denies it. Read-only is refused before this.
+    pub(super) fn plan_rollout_action(&mut self, target: ObjectRef, action: argo::RolloutAction) -> Vec<Effect> {
+        if self.guard_one(rollout_guard(action), &target).is_none() {
+            return Vec::new();
+        }
+        vec![Effect::PlanRolloutAction { target: Box::new(target), action }]
+    }
+
+    /// The fetched Rollout: refused if the action doesn't apply to it as it
+    /// is now, else confirmed with the question its state asks. In its
+    /// explain, `r` is also the report's refresh key: a retry refused there
+    /// (nothing aborted) gathers the report again.
+    fn confirm_rollout_action(
+        &mut self,
+        target: ObjectRef,
+        action: argo::RolloutAction,
+        ro: &kube::core::DynamicObject,
+    ) -> Vec<Effect> {
+        let explain = match self.views.last() {
+            Some(View::Explain(e)) if e.target == target => Some(e.id),
+            _ => None,
+        };
+        if let Some(why) = argo::rollout_refusal(action, ro) {
+            self.flash_warn(why);
+            return match explain {
+                Some(view) if action == argo::RolloutAction::Retry => self.explain_again(view),
+                _ => Vec::new(),
+            };
+        }
+        let Some(typed) = self.guard_one(rollout_guard(action), &target) else { return Vec::new() };
+        let title = match action {
+            argo::RolloutAction::Promote => "Promote",
+            argo::RolloutAction::PromoteFull => "Full promote",
+            argo::RolloutAction::Abort => "Abort",
+            argo::RolloutAction::Retry => "Retry",
+        };
+        let confirmed = argo::rollout_confirm(action, ro);
+        // Asked from its explain: looked at again there afterwards.
+        let lines = vec![confirmed.clone()];
+        self.confirm(title, lines, title, typed, Pending::RolloutAction { target, action, confirmed, explain });
+        Vec::new()
     }
 
     /// `typed`: what a guardrail wants typed before `yes` works.
@@ -2572,6 +2692,9 @@ impl App {
             Pending::Restart(target) => vec![Effect::Restart(Box::new(target))],
             Pending::AppAction { target, action, patch, explain } => {
                 vec![Effect::AppAction { target: Box::new(target), action, patch, explain }]
+            }
+            Pending::RolloutAction { target, action, confirmed, explain } => {
+                vec![Effect::RolloutAction { target: Box::new(target), action, confirmed, explain }]
             }
             Pending::Edit(target) => vec![Effect::Edit(Box::new(target))],
             Pending::Shell { namespace, pod, containers } => self.shell(namespace, pod, containers),
@@ -3820,6 +3943,42 @@ fn app_action(action: Action) -> Option<argo::AppAction> {
         Action::Trigger => argo::AppAction::Terminate,
         _ => return None,
     })
+}
+
+/// What a key asks of an Argo Rollout: `p`, `ctrl-p`, `a`, and `r` (in its
+/// explain, the report's refresh key).
+fn rollout_action(action: Action) -> Option<argo::RolloutAction> {
+    Some(match action {
+        Action::PreviousLogs => argo::RolloutAction::Promote,
+        Action::PromoteFull => argo::RolloutAction::PromoteFull,
+        Action::Abort => argo::RolloutAction::Abort,
+        Action::Restart | Action::Refresh => argo::RolloutAction::Retry,
+        _ => return None,
+    })
+}
+
+/// The guardrail action a Rollout's action is matched as, by its name.
+fn rollout_guard(action: argo::RolloutAction) -> GuardAction {
+    GuardAction::parse(action.guardrail()).expect("a guardrail action")
+}
+
+/// What a workload key that doesn't apply to a Rollout says.
+fn rollout_unavailable(action: Action) -> Option<&'static str> {
+    match action {
+        Action::ShellOrScale => Some("scale isn't available for Rollouts"),
+        Action::Rollback => Some("rollback isn't available for Rollouts"),
+        _ => None,
+    }
+}
+
+/// Whether `row` of the table `t` is an Argo Rollout: a row of `:rollouts`,
+/// or one among an app's resources.
+fn is_rollout_row(t: &TableView, row: &Row) -> bool {
+    match &t.mode {
+        TableMode::Resource => t.kind.is("argoproj.io", "rollouts"),
+        TableMode::AppResources { .. } => argo::is_rollout_row(row),
+        _ => false,
+    }
 }
 
 /// The guardrail action an Application's action is matched as.

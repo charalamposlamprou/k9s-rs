@@ -4556,7 +4556,7 @@ fn logs_open_all_containers_with_the_default_first_and_a_missing_default_changes
     let Effect::AllLogs { containers, .. } = &effects[0] else { panic!("{effects:?}") };
     assert_eq!(containers, &["api", "web"], "the default first");
 
-    let mut app = super::tests::app();
+    let mut app = self::app();
     set_rows(&mut app, vec![pod_with("web-1", infos(), Some("gone"))]);
     let effects = type_str(&mut app, "l");
     assert!(app.overlay.is_none());
@@ -6042,13 +6042,16 @@ fn enter_on_a_rollout_opens_its_pods() {
 }
 
 #[test]
-fn scale_restart_and_rollback_on_a_rollout_are_refused_for_now() {
+fn scale_and_rollback_on_a_rollout_say_they_arent_available() {
     let mut app = rollouts_table(false);
-    for event in [|| key(KeyCode::Char('s')), || key(KeyCode::Char('r')), || ctrl('l')] {
+    for (event, text) in [
+        (key(KeyCode::Char('s')), "scale isn't available for Rollouts"),
+        (ctrl('l'), "rollback isn't available for Rollouts"),
+    ] {
         app.flash = None;
-        assert!(app.update(event()).is_empty());
+        assert!(app.update(event).is_empty());
         let flash = app.flash.as_ref().expect("a flash");
-        assert_eq!((flash.text.as_str(), flash.level), ("Rollout actions come later", FlashLevel::Warn));
+        assert_eq!((flash.text.as_str(), flash.level), (text, FlashLevel::Warn));
         assert!(app.overlay.is_none(), "nothing to confirm");
     }
 }
@@ -6548,7 +6551,7 @@ fn a_refusal_from_the_server_is_a_warning_like_the_rows() {
 
 #[test]
 fn r_in_another_kinds_explain_still_refreshes_the_report() {
-    let mut app = rollouts_table(false);
+    let mut app = app_on(":deploy shop\n", "shop", "web");
     type_str(&mut app, "X");
     let effects = type_str(&mut app, "r");
     assert!(matches!(&effects[..], [Effect::Explain { .. }]), "{effects:?}");
@@ -6562,4 +6565,369 @@ fn a_hard_refresh_key_elsewhere_does_nothing() {
     let shift = AppEvent::Input(Event::Key(KeyEvent::new(KeyCode::Char('R'), KeyModifiers::SHIFT)));
     assert!(app.update(shift).is_empty());
     assert!(app.overlay.is_none());
+}
+
+// ---- promote, full promote, abort and retry on an Argo Rollout ---------------
+
+use crate::model::argo::RolloutAction;
+
+/// `canary-demo` as the dev cluster's canary example has it, paused at step
+/// 1/8 (20%) of an update.
+fn canary_demo() -> kube::core::DynamicObject {
+    serde_json::from_value(serde_json::json!({
+        "apiVersion": "argoproj.io/v1alpha1", "kind": "Rollout",
+        "metadata": {"name": "canary-demo", "namespace": "shop", "uid": "canary-demo", "resourceVersion": "4711"},
+        "spec": {"replicas": 5, "selector": {"matchLabels": {"app": "canary-demo"}},
+            "strategy": {"canary": {"steps": [
+                {"setWeight": 20}, {"pause": {}}, {"setWeight": 40}, {"pause": {"duration": 10}},
+                {"setWeight": 60}, {"pause": {"duration": 10}}, {"setWeight": 80}, {"pause": {"duration": 10}}]}}},
+        "status": {"availableReplicas": 5, "currentPodHash": "6c5d4b8f9", "stableRS": "7bf84f9696",
+            "currentStepIndex": 1, "message": "CanaryPauseStep", "phase": "Paused", "replicas": 5,
+            "updatedReplicas": 1, "controllerPause": true, "selector": "app=canary-demo",
+            "pauseConditions": [{"reason": "CanaryPauseStep", "startTime": "2026-12-11T09:00:00Z"}]}
+    }))
+    .unwrap()
+}
+
+/// `canary-demo` once its update was aborted.
+fn canary_demo_aborted() -> kube::core::DynamicObject {
+    let mut r = canary_demo();
+    let s = &mut r.data["status"];
+    s["abort"] = serde_json::json!(true);
+    s["currentStepIndex"] = serde_json::json!(0);
+    s["phase"] = serde_json::json!("Degraded");
+    s.as_object_mut().unwrap().remove("pauseConditions");
+    r
+}
+
+/// `canary-demo` done: the new version stable, nothing paused.
+fn canary_demo_healthy() -> kube::core::DynamicObject {
+    let mut r = canary_demo();
+    let s = &mut r.data["status"];
+    s["stableRS"] = serde_json::json!("6c5d4b8f9");
+    s["currentStepIndex"] = serde_json::json!(8);
+    s["phase"] = serde_json::json!("Healthy");
+    s.as_object_mut().unwrap().remove("pauseConditions");
+    r
+}
+
+/// `:rollouts` in `shop`, listing `canary-demo`.
+fn canary_table(readonly: bool) -> App {
+    let mut app = App::new(FakeCluster::info(), "shop".into(), readonly);
+    app.start();
+    let mut kinds = Registry::builtin().kinds().to_vec();
+    kinds.push(argo_kind("Rollout", "rollouts"));
+    app.update(AppEvent::Discovered { kinds, fresh: true });
+    type_str(&mut app, ":rollouts\n");
+    let columns = top_table(&app).model.columns.clone();
+    set_rows(&mut app, vec![Arc::new(columns.project(&canary_demo()))]);
+    app
+}
+
+/// The app `shop`'s resources, `canary-demo` among them and selected.
+fn canary_in_shop(readonly: bool) -> App {
+    let shop = shop_app(&[("shop", "canary-demo")]);
+    let mut app = applications_with_rollouts(std::slice::from_ref(&shop));
+    app.readonly = readonly;
+    resources_of(&mut app, &shop);
+    assert_eq!(top_table(&app).model.selected().unwrap().name, "canary-demo");
+    app
+}
+
+/// `k` on the selected Rollout: the fetch it asks for, answered with `obj`.
+fn rollout_planned(app: &mut App, k: AppEvent, obj: &kube::core::DynamicObject) -> RolloutAction {
+    let effects = app.update(k);
+    let [Effect::PlanRolloutAction { target, action }] = &effects[..] else { panic!("{effects:?}") };
+    assert!(app.overlay.is_none(), "the fetch comes first");
+    assert_eq!((target.kind.plural.as_str(), target.namespace.as_deref()), ("rollouts", Some("shop")));
+    assert_eq!(target.name, "canary-demo");
+    let (target, action) = ((**target).clone(), *action);
+    app.update(AppEvent::RolloutActionPlanned {
+        context: app.info.context.clone(),
+        target,
+        action,
+        rollout: Ok(Box::new(obj.clone())),
+    });
+    action
+}
+
+fn p_key() -> AppEvent {
+    key(KeyCode::Char('p'))
+}
+
+/// Each Rollout key, the object it's fetched as, the action, and the question.
+fn rollout_cases() -> Vec<(AppEvent, kube::core::DynamicObject, RolloutAction, &'static str)> {
+    vec![
+        (p_key(), canary_demo(), RolloutAction::Promote, "Promote canary-demo past step 1/8 (20%)?"),
+        (
+            ctrl('p'),
+            canary_demo(),
+            RolloutAction::PromoteFull,
+            "Fully promote canary-demo? skips the remaining 7 steps; all traffic to the new version",
+        ),
+        (
+            key(KeyCode::Char('a')),
+            canary_demo(),
+            RolloutAction::Abort,
+            "Abort canary-demo? traffic goes back to the stable version",
+        ),
+        (
+            key(KeyCode::Char('r')),
+            canary_demo_aborted(),
+            RolloutAction::Retry,
+            "Retry canary-demo? starts the update again from the first step",
+        ),
+    ]
+}
+
+/// The confirmed effect: what it asks for, of what, and from which explain.
+fn rollout_confirmed(app: &mut App) -> (RolloutAction, String, Option<ViewId>) {
+    let effects = confirm_yes(app);
+    let [Effect::RolloutAction { target, action, confirmed, explain }] = &effects[..] else { panic!("{effects:?}") };
+    assert_eq!((target.kind.plural.as_str(), target.name.as_str()), ("rollouts", "canary-demo"));
+    (*action, confirmed.clone(), *explain)
+}
+
+#[test]
+fn p_ctrl_p_a_and_r_on_a_rollout_ask_first_naming_it_and_what_happens() {
+    for (k, obj, want, line) in rollout_cases() {
+        let mut app = canary_table(false);
+        assert_eq!(rollout_planned(&mut app, k, &obj), want);
+        assert_eq!(confirm_line(&app), line);
+        assert_eq!(rollout_confirmed(&mut app), (want, line.to_owned(), None));
+    }
+}
+
+#[test]
+fn the_same_keys_work_from_a_rollouts_explain() {
+    for (k, obj, want, line) in rollout_cases() {
+        let mut app = canary_table(false);
+        type_str(&mut app, "X");
+        let Some(View::Explain(e)) = app.top() else { panic!() };
+        let id = e.id;
+        assert_eq!(rollout_planned(&mut app, k, &obj), want);
+        assert_eq!(confirm_line(&app), line);
+        assert_eq!(rollout_confirmed(&mut app), (want, line.to_owned(), Some(id)), "looked at again there");
+    }
+    // Once acted on, the explain gathers its report again.
+    let mut app = canary_table(false);
+    type_str(&mut app, "X");
+    let Some(View::Explain(e)) = app.top() else { panic!() };
+    let id = e.id;
+    let effects = app.update(AppEvent::AppRefreshed { view: id });
+    assert!(matches!(&effects[..], [Effect::Explain { view, .. }] if *view == id), "{effects:?}");
+}
+
+#[test]
+fn the_same_keys_work_on_a_rollouts_row_among_an_apps_resources() {
+    for (k, obj, want, line) in rollout_cases() {
+        let mut app = canary_in_shop(false);
+        assert_eq!(rollout_planned(&mut app, k, &obj), want);
+        assert_eq!(confirm_line(&app), line);
+        assert_eq!(rollout_confirmed(&mut app).0, want);
+    }
+}
+
+#[test]
+fn a_rollout_that_doesnt_allow_the_action_says_why_and_opens_nothing() {
+    let cases = [
+        (p_key(), canary_demo_healthy(), "canary-demo isn't paused"),
+        (ctrl('p'), canary_demo_healthy(), "canary-demo has no update to promote"),
+        (p_key(), canary_demo_aborted(), "canary-demo is aborted; retry it first"),
+        (key(KeyCode::Char('a')), canary_demo_aborted(), "canary-demo is already aborted"),
+        (key(KeyCode::Char('a')), canary_demo_healthy(), "canary-demo has no update to abort"),
+        (key(KeyCode::Char('r')), canary_demo(), "canary-demo isn't aborted"),
+    ];
+    for (k, obj, text) in cases {
+        let mut app = canary_table(false);
+        rollout_planned(&mut app, k, &obj);
+        assert!(app.overlay.is_none(), "{text}: {:?}", app.overlay);
+        let flash = app.flash.as_ref().expect("a flash");
+        assert_eq!((flash.text.as_str(), flash.level), (text, FlashLevel::Warn));
+    }
+}
+
+#[test]
+fn a_failed_rollout_fetch_is_flashed_and_a_plan_from_another_context_dropped() {
+    let mut app = canary_table(false);
+    let effects = app.update(p_key());
+    let [Effect::PlanRolloutAction { target, action }] = &effects[..] else { panic!("{effects:?}") };
+    let (target, action) = ((**target).clone(), *action);
+    let rollout = Ok(Box::new(canary_demo()));
+    app.update(AppEvent::RolloutActionPlanned { context: "old".into(), target: target.clone(), action, rollout });
+    assert!(app.overlay.is_none(), "a plan from before a switch");
+    let context = app.info.context.clone();
+    app.update(AppEvent::RolloutActionPlanned { context, target, action, rollout: Err("gone".into()) });
+    assert!(app.overlay.is_none());
+    assert_eq!(flashed(&app), "gone");
+}
+
+#[test]
+fn read_only_refuses_every_rollout_action_everywhere() {
+    let keys = || [p_key(), ctrl('p'), key(KeyCode::Char('a')), key(KeyCode::Char('r'))];
+    let mut explain = canary_table(true);
+    type_str(&mut explain, "X");
+    for (place, mut app) in [("table", canary_table(true)), ("app view", canary_in_shop(true)), ("explain", explain)] {
+        for k in keys() {
+            // Read-only, an explain's `r` is still the report's.
+            if place == "explain" && matches!(&k, AppEvent::Input(Event::Key(e)) if e.code == KeyCode::Char('r')) {
+                let effects = app.update(k);
+                assert!(matches!(&effects[..], [Effect::Explain { .. }]), "{effects:?}");
+                continue;
+            }
+            app.flash = None;
+            assert!(app.update(k).is_empty(), "{place}");
+            assert!(app.overlay.is_none(), "{place}");
+            assert_eq!(flashed(&app), "read-only mode: changes are disabled", "{place}");
+        }
+    }
+}
+
+#[test]
+fn guardrails_match_promote_abort_and_retry() {
+    let cases: [(fn() -> AppEvent, GuardAction); 4] = [
+        (p_key, GuardAction::Promote),
+        (|| ctrl('p'), GuardAction::Promote),
+        (|| key(KeyCode::Char('a')), GuardAction::Abort),
+        (|| key(KeyCode::Char('r')), GuardAction::Retry),
+    ];
+    for (k, action) in cases {
+        for mut app in [canary_table(false), canary_in_shop(false)] {
+            app.info.context = "prod".into();
+            app.settings.guardrails =
+                guarded("prod", GuardRule::Deny, |g| g.actions = vec![action]).settings.guardrails;
+            app.flash = None;
+            assert!(app.update(k()).is_empty(), "{action:?}");
+            assert!(app.overlay.is_none());
+            assert_eq!(flashed(&app), "blocked by guardrail: never delete in prod", "{action:?}");
+        }
+    }
+    // Abort's rule doesn't stop a promote; a type-name rule asks for the name.
+    let mut app = canary_table(false);
+    app.info.context = "prod".into();
+    app.settings.guardrails =
+        guarded("prod", GuardRule::Deny, |g| g.actions = vec![GuardAction::Abort]).settings.guardrails;
+    rollout_planned(&mut app, p_key(), &canary_demo());
+    assert!(app.overlay.is_some());
+    let mut app = canary_table(false);
+    app.info.context = "prod".into();
+    app.settings.guardrails =
+        guarded("prod", GuardRule::TypeName, |g| g.actions = vec![GuardAction::Promote]).settings.guardrails;
+    rollout_planned(&mut app, ctrl('p'), &canary_demo());
+    assert_eq!(typed(&app).0.as_deref(), Some("canary-demo"));
+}
+
+#[test]
+fn a_rollout_of_an_app_on_another_cluster_says_where_it_is() {
+    let mut remote = shop_app(&[("shop", "canary-demo")]);
+    remote.data["spec"]["destination"] = serde_json::json!({"server": "https://prod.example.com:6443"});
+    let mut app = applications_with_rollouts(std::slice::from_ref(&remote));
+    resources_of(&mut app, &remote);
+    for k in [p_key(), ctrl('p'), key(KeyCode::Char('a')), key(KeyCode::Char('r'))] {
+        app.flash = None;
+        assert!(app.update(k).is_empty());
+        assert!(app.overlay.is_none());
+        assert_eq!(flashed(&app), "Rollout/canary-demo is in cluster https://prod.example.com:6443, not this one");
+    }
+}
+
+#[test]
+fn other_rows_of_an_apps_resources_keep_their_keys() {
+    let mut app = canary_in_shop(false);
+    type_str(&mut app, "j");
+    assert_eq!(top_table(&app).model.selected().unwrap().name, "web", "the Service");
+    app.flash = None;
+    assert!(type_str(&mut app, "r").is_empty());
+    assert_eq!(flashed(&app), "changes are made from the object's own table");
+    for k in [p_key(), ctrl('p'), key(KeyCode::Char('a'))] {
+        let effects = app.update(k);
+        assert!(!effects.iter().any(|e| matches!(e, Effect::PlanRolloutAction { .. })), "{effects:?}");
+        assert!(app.overlay.is_none());
+    }
+    // On the Rollout's row, scale and rollback say what they say in its table.
+    let mut app = canary_in_shop(false);
+    for (k, text) in [
+        (key(KeyCode::Char('s')), "scale isn't available for Rollouts"),
+        (ctrl('l'), "rollback isn't available for Rollouts"),
+    ] {
+        assert!(app.update(k).is_empty());
+        assert_eq!(flashed(&app), text);
+    }
+}
+
+#[test]
+fn other_kinds_keep_r_and_p_and_have_no_a_or_ctrl_p() {
+    // A Deployment's `r` restarts it.
+    let mut app = app_on(":deploy shop\n", "shop", "web");
+    assert!(type_str(&mut app, "r").is_empty());
+    assert_eq!(confirm_line(&app), "Restart deployment shop/web?");
+    // An Application's refreshes it.
+    let mut app = argo_apps("Succeeded", false);
+    assert_eq!(planned(&mut app, key(KeyCode::Char('r')), &out_of_sync_app("Succeeded")), AppAction::Refresh);
+    // A pod's `p` opens its previous logs.
+    let mut app = self::app();
+    set_rows(&mut app, vec![row_with("crashy", "default", |r| r.containers = vec!["app".into()].into())]);
+    let effects = app.update(p_key());
+    assert!(matches!(&effects[..], [Effect::Logs { opts, .. }, ..] if opts.previous), "{effects:?}");
+    // `a` and `ctrl-p` do nothing elsewhere.
+    for cmd in [":po shop\n", ":deploy shop\n"] {
+        let mut app = app_on(cmd, "shop", "web");
+        for k in [key(KeyCode::Char('a')), ctrl('p')] {
+            app.flash = None;
+            assert!(app.update(k).is_empty(), "{cmd}");
+            assert!(app.overlay.is_none() && app.flash.is_none(), "{cmd}");
+        }
+    }
+}
+
+#[test]
+fn a_refusal_or_forbidden_answer_from_a_rollouts_patch_is_a_warning() {
+    let mut app = canary_table(false);
+    let context = app.info.context.clone();
+    for (text, level) in [
+        ("canary-demo isn't paused", FlashLevel::Warn),
+        ("canary-demo changed since you confirmed; try again", FlashLevel::Warn),
+        ("canary-demo kept changing; try again", FlashLevel::Warn),
+        (
+            "rollouts.argoproj.io \"canary-demo\" is forbidden: User \"dev\" cannot patch resource \"rollouts/status\"",
+            FlashLevel::Warn,
+        ),
+        ("promote of canary-demo requested", FlashLevel::Info),
+    ] {
+        let result = if level == FlashLevel::Info { Ok(text.into()) } else { Err(text.into()) };
+        app.update(AppEvent::Finished { id: 1, context: context.clone(), result });
+        let flash = app.flash.as_ref().unwrap();
+        assert_eq!((flash.text.as_str(), flash.level), (text, level));
+    }
+}
+
+#[test]
+fn r_in_a_rollouts_explain_refused_as_not_aborted_still_refreshes_the_report() {
+    let mut app = canary_table(false);
+    type_str(&mut app, "X");
+    let Some(View::Explain(e)) = app.top() else { panic!() };
+    let id = e.id;
+    let effects = app.update(key(KeyCode::Char('r')));
+    let [Effect::PlanRolloutAction { target, action }] = &effects[..] else { panic!("{effects:?}") };
+    let (target, action) = ((**target).clone(), *action);
+    let context = app.info.context.clone();
+    let rollout = Ok(Box::new(canary_demo()));
+    let effects = app.update(AppEvent::RolloutActionPlanned { context, target, action, rollout });
+    assert!(matches!(&effects[..], [Effect::Explain { view, .. }] if *view == id), "{effects:?}");
+    assert_eq!(flashed(&app), "canary-demo isn't aborted");
+    assert!(app.overlay.is_none());
+    // Another refusal there, or the same one from the table, gathers nothing.
+    let effects = app.update(p_key());
+    let [Effect::PlanRolloutAction { target, action }] = &effects[..] else { panic!("{effects:?}") };
+    let (target, action) = ((**target).clone(), *action);
+    let context = app.info.context.clone();
+    let rollout = Ok(Box::new(canary_demo_healthy()));
+    assert!(app.update(AppEvent::RolloutActionPlanned { context, target, action, rollout }).is_empty());
+    let mut app = canary_table(false);
+    let effects = app.update(key(KeyCode::Char('r')));
+    let [Effect::PlanRolloutAction { target, action }] = &effects[..] else { panic!("{effects:?}") };
+    let (target, action) = ((**target).clone(), *action);
+    let context = app.info.context.clone();
+    let rollout = Ok(Box::new(canary_demo()));
+    assert!(app.update(AppEvent::RolloutActionPlanned { context, target, action, rollout }).is_empty());
 }

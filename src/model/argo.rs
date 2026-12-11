@@ -277,6 +277,12 @@ pub fn rollout_namespaces(rows: &[RowRef]) -> std::collections::BTreeSet<String>
 
 const ROLLOUT_KEY: &str = "argoproj.io/Rollout/";
 
+/// A managed resource that is an Argo Rollout, by its key
+/// (`group/kind/ns/name`): known whether or not the cluster serves Rollouts.
+pub fn is_rollout_row(row: &Row) -> bool {
+    row.key.starts_with("argoproj.io/Rollout/")
+}
+
 /// A managed resource Argo CD hasn't created (yet).
 pub fn is_missing(row: &Row) -> bool {
     row.cells.get(HEALTH_CELL).is_some_and(|h| h == "Missing")
@@ -380,25 +386,36 @@ fn no_operation(name: &str) -> String {
     format!("no operation is running on {name}")
 }
 
-/// A refusal of an app action, rather than a failure: flashed as a warning
-/// wherever it comes from.
+/// A refusal of an app or Rollout action, rather than a failure: flashed as
+/// a warning wherever it comes from.
 pub fn is_refusal(message: &str) -> bool {
     message.starts_with("an operation is already running on ")
         || message.starts_with("no operation is running on ")
         || message.ends_with(KEPT_CHANGING)
         || message.ends_with(CHANGED_SINCE_CONFIRMED)
+        || ROLLOUT_REFUSALS.iter().any(|r| message.ends_with(r))
+        || is_rollout_forbidden(message)
+}
+
+/// The server's own answer to a Rollout patch it forbids (`rollouts.argoproj.io
+/// "x" is forbidden: User …`): the user's rights, not a failure.
+fn is_rollout_forbidden(message: &str) -> bool {
+    message.starts_with("rollouts.argoproj.io ") && message.contains(" is forbidden: ")
 }
 
 const KEPT_CHANGING: &str = " kept changing; try again";
 const CHANGED_SINCE_CONFIRMED: &str = " changed since you confirmed; try again";
 
-/// A sync or terminate whose pinned patch conflicted again after its one retry.
+/// A sync or terminate whose pinned patch conflicted again after its one
+/// retry; a Rollout's after its third attempt.
 pub fn kept_changing(name: &str) -> String {
     format!("{name}{KEPT_CHANGING}")
 }
 
 /// A sync or terminate whose app would now be asked something else than
-/// what was confirmed (a target revision bumped while the dialog was open).
+/// what was confirmed (a target revision bumped while the dialog was open);
+/// a Rollout action whose question would now be another (paused again at a
+/// later step).
 pub fn changed_since_confirmed(name: &str) -> String {
     format!("{name}{CHANGED_SINCE_CONFIRMED}")
 }
@@ -457,8 +474,7 @@ pub fn rollout_summary(obj: &DynamicObject) -> RolloutSummary {
         _ => (None, None),
     };
     let phase = d.pointer("/status/phase").and_then(Value::as_str).unwrap_or_default().to_owned();
-    let aborted = d.pointer("/status/abort").and_then(Value::as_bool).unwrap_or(false);
-    let health_kind = if aborted || phase == "Degraded" {
+    let health_kind = if rollout_aborted(obj) || phase == "Degraded" {
         Health::Error
     } else if matches!(phase.as_str(), "Progressing" | "Paused") {
         Health::Warn
@@ -476,6 +492,203 @@ pub fn rollout_summary(obj: &DynamicObject) -> RolloutSummary {
         phase,
         message: d.pointer("/status/message").and_then(Value::as_str).unwrap_or_default().replace('\n', " "),
         health_kind,
+    }
+}
+
+/// `spec.paused`: paused by hand (`kubectl argo rollouts pause`).
+pub fn rollout_paused_by_hand(ro: &DynamicObject) -> bool {
+    ro.data.pointer("/spec/paused").and_then(Value::as_bool).unwrap_or(false)
+}
+
+/// `status.pauseConditions`: what the controller paused it for (a pause
+/// step, `BlueGreenPause`, an inconclusive analysis).
+pub fn rollout_pause_conditions(ro: &DynamicObject) -> Vec<&Value> {
+    ro.data.pointer("/status/pauseConditions").and_then(Value::as_array).into_iter().flatten().collect()
+}
+
+/// `status.abort`: its update was aborted, until retried.
+pub fn rollout_aborted(ro: &DynamicObject) -> bool {
+    ro.data.pointer("/status/abort").and_then(Value::as_bool).unwrap_or(false)
+}
+
+fn rollout_paused(ro: &DynamicObject) -> bool {
+    rollout_paused_by_hand(ro) || !rollout_pause_conditions(ro).is_empty()
+}
+
+/// An update is under way: the pods it makes aren't the stable ones yet (as
+/// the kubectl plugin sees it; a pause alone isn't an update).
+fn rollout_updating(ro: &DynamicObject) -> bool {
+    let text = |ptr: &str| ro.data.pointer(ptr).and_then(Value::as_str).unwrap_or_default();
+    text("/status/currentPodHash") != text("/status/stableRS")
+}
+
+/// A pause condition for an analysis that couldn't decide.
+pub fn is_inconclusive_pause(condition: &Value) -> bool {
+    matches!(condition["reason"].as_str(), Some("InconclusiveAnalysisRun" | "AnalysisRunInconclusive"))
+}
+
+/// The canary step a Rollout paused on an inconclusive analysis is at, which
+/// a promote skips (as the plugin does): none for one without a step to go
+/// past.
+fn inconclusive_step(ro: &DynamicObject) -> Option<u32> {
+    let s = rollout_summary(ro);
+    let (index, total) = s.step.filter(|_| s.strategy == "Canary")?;
+    (index < total && rollout_pause_conditions(ro).into_iter().any(is_inconclusive_pause)).then_some(index)
+}
+
+/// The Rollout's name, for the texts.
+fn rollout_name(ro: &DynamicObject) -> &str {
+    ro.metadata.name.as_deref().unwrap_or("this Rollout")
+}
+
+/// What can be asked of an Argo Rollout: each is a patch to it (mostly to
+/// its status), which the Rollouts controller acts on, as the kubectl
+/// plugin does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RolloutAction {
+    /// Go on past the current pause (a pause step, blue-green's wait before
+    /// promotion, or a pause by hand).
+    Promote,
+    /// Skip all remaining steps: all traffic to the new version.
+    PromoteFull,
+    /// Stop the update: traffic back to the stable version.
+    Abort,
+    /// Start an aborted update again.
+    Retry,
+}
+
+impl RolloutAction {
+    /// The action's name for guardrails: a full promote is a promote.
+    pub fn guardrail(&self) -> &'static str {
+        match self {
+            Self::Promote | Self::PromoteFull => "promote",
+            Self::Abort => "abort",
+            Self::Retry => "retry",
+        }
+    }
+
+    /// The action as the flash names it (`full promote of x requested`).
+    pub fn verb(&self) -> &'static str {
+        match self {
+            Self::Promote => "promote",
+            Self::PromoteFull => "full promote",
+            Self::Abort => "abort",
+            Self::Retry => "retry",
+        }
+    }
+}
+
+/// What `rollout_refusal` says after the Rollout's name.
+const ROLLOUT_REFUSALS: [&str; 6] = [
+    " is aborted; retry it first",
+    " isn't paused",
+    " has no update to promote",
+    " is already aborted",
+    " has no update to abort",
+    " isn't aborted",
+];
+
+/// Why `action` can't be asked of `ro` as it is now, if it can't. An
+/// aborted Rollout is only retried: promoting the version just aborted is
+/// the wrong default (the plugin would). A Rollout paused by hand with no
+/// update can be resumed, but has nothing to fully promote or abort.
+pub fn rollout_refusal(action: RolloutAction, ro: &DynamicObject) -> Option<String> {
+    let name = rollout_name(ro);
+    let aborted = rollout_aborted(ro);
+    let [aborted_first, not_paused, nothing_to_promote, already_aborted, nothing_to_abort, not_aborted] =
+        ROLLOUT_REFUSALS;
+    let refusal = match action {
+        RolloutAction::Promote | RolloutAction::PromoteFull if aborted => aborted_first,
+        RolloutAction::Promote if !rollout_paused(ro) => not_paused,
+        RolloutAction::PromoteFull if !rollout_updating(ro) => nothing_to_promote,
+        RolloutAction::Abort if aborted => already_aborted,
+        RolloutAction::Abort if !rollout_updating(ro) => nothing_to_abort,
+        RolloutAction::Retry if !aborted => not_aborted,
+        _ => return None,
+    };
+    Some(format!("{name}{refusal}"))
+}
+
+/// The confirmation's question: the Rollout and what will happen. Steps are
+/// numbered as in the table (`currentStepIndex/steps`); the remaining steps
+/// of a full promote are those from the current one (not yet done) to the
+/// last: at `step 1/8`, 7.
+pub fn rollout_confirm(action: RolloutAction, ro: &DynamicObject) -> String {
+    let name = rollout_name(ro);
+    let s = rollout_summary(ro);
+    let skips = if inconclusive_step(ro).is_some() { " (skips the inconclusive analysis)" } else { "" };
+    // A canary's step still to finish, and how many steps from it on.
+    let at_step = s.step.filter(|&(index, total)| s.strategy == "Canary" && index < total);
+    match action {
+        RolloutAction::Promote if rollout_paused_by_hand(ro) && rollout_pause_conditions(ro).is_empty() => {
+            format!("Resume {name}? (paused by hand)")
+        }
+        RolloutAction::Promote if s.strategy == "BlueGreen" => {
+            format!("Promote {name}: switch traffic to the new version?")
+        }
+        RolloutAction::Promote => match (at_step, s.weight) {
+            (Some((index, total)), Some(w)) => format!("Promote {name} past step {index}/{total} ({w}%){skips}?"),
+            (Some((index, total)), None) => format!("Promote {name} past step {index}/{total}{skips}?"),
+            (None, _) => format!("Promote {name}?"),
+        },
+        RolloutAction::PromoteFull => match at_step {
+            Some((index, total)) => {
+                let left = total - index;
+                let steps = if left == 1 { "step" } else { "steps" };
+                format!("Fully promote {name}? skips the remaining {left} {steps}; all traffic to the new version")
+            }
+            None => format!("Fully promote {name}? all traffic to the new version now"),
+        },
+        RolloutAction::Abort => format!("Abort {name}? traffic goes back to the stable version"),
+        RolloutAction::Retry => format!("Retry {name}? starts the update again from the first step"),
+    }
+}
+
+/// What the flash says once the action's last patch went through.
+pub fn rollout_requested(action: RolloutAction, name: &str) -> String {
+    format!("{} of {name} requested", action.verb())
+}
+
+/// A promote or full promote that resumed the Rollout (its `spec.paused`)
+/// but whose status patch then failed for `reason`: what was done, and what
+/// wasn't.
+pub fn rollout_partial(action: RolloutAction, name: &str, reason: &str) -> String {
+    match action {
+        RolloutAction::PromoteFull => format!("{name} resumed, but its full promote wasn't requested: {reason}"),
+        _ => format!("{name} resumed, but its pause step wasn't cleared: {reason}"),
+    }
+}
+
+/// A JSON merge patch to a Rollout, whole body (`{"spec": …}` or
+/// `{"status": …}`), not yet pinned to a `resourceVersion`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RolloutPatch {
+    /// To the object itself.
+    Spec(Value),
+    /// To its `status` subresource.
+    Status(Value),
+}
+
+/// The patches that ask for `action` on `ro`, in the order to send them. A
+/// promote or full promote first unpauses the spec
+/// if paused by hand. Then a promote clears the pause conditions if any
+/// (past an inconclusive analysis, it also moves to the next step and lifts
+/// the controller's pause); a full promote asks for `promoteFull`.
+pub fn rollout_patches(action: RolloutAction, ro: &DynamicObject) -> Vec<RolloutPatch> {
+    let status = |s: Value| RolloutPatch::Status(json!({ "status": s }));
+    let unpause = rollout_paused_by_hand(ro).then(|| RolloutPatch::Spec(json!({"spec": {"paused": false}})));
+    match action {
+        RolloutAction::Promote => {
+            let clear = match inconclusive_step(ro) {
+                Some(i) => Some(json!({"pauseConditions": null, "controllerPause": false, "currentStepIndex": i + 1})),
+                None if !rollout_pause_conditions(ro).is_empty() => Some(json!({"pauseConditions": null})),
+                None => None,
+            };
+            unpause.into_iter().chain(clear.map(status)).collect()
+        }
+        RolloutAction::PromoteFull => unpause.into_iter().chain([status(json!({"promoteFull": true}))]).collect(),
+        RolloutAction::Abort => vec![status(json!({"abort": true}))],
+        RolloutAction::Retry => vec![status(json!({"abort": false}))],
     }
 }
 

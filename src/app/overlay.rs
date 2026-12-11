@@ -49,6 +49,16 @@ pub enum Pending {
         /// The explain view it was asked from, to look again after a refresh.
         explain: Option<ViewId>,
     },
+    /// A promote, full promote, abort or retry of an Argo Rollout, as
+    /// `confirmed` asked it; re-checked against the Rollout right before
+    /// each patch.
+    RolloutAction {
+        target: ObjectRef,
+        action: crate::model::argo::RolloutAction,
+        confirmed: String,
+        /// The explain view it was asked from, to look again afterwards.
+        explain: Option<ViewId>,
+    },
     /// Edit and shell ask only when a guardrail says so.
     Edit(ObjectRef),
     /// A shell in `pod`: the one container, else a pick of `containers`.

@@ -4902,3 +4902,89 @@ fn an_applications_table_read_only() {
     ro.readonly = true;
     insta::assert_snapshot!(render_at(&mut ro, 160, 8));
 }
+
+/// A canary paused at a step, as `:rollouts` lists it.
+fn canary_rollout() -> serde_json::Value {
+    serde_json::json!({"apiVersion": "argoproj.io/v1alpha1", "kind": "Rollout",
+        "metadata": {"name": "canary-demo", "namespace": "shop", "uid": "canary-demo"},
+        "spec": {"replicas": 2, "strategy": {"canary": {"steps": [{"setWeight": 50}, {"pause": {}}]}}},
+        "status": {"currentStepIndex": 1, "phase": "Paused", "message": "CanaryPauseStep", "replicas": 2,
+            "pauseConditions": [{"reason": "CanaryPauseStep"}]}})
+}
+
+/// The keys the grid offers that change something: key, word, and whether
+/// they write (read-only, none are offered).
+fn change_keys(app: &App) -> Vec<(String, String, bool)> {
+    key_grid(app).hints().filter(|h| h.write).map(|h| (h.key.clone(), h.what.clone(), h.write)).collect()
+}
+
+const ROLLOUT_KEYS: [(&str, &str); 4] = [("p", "promote"), ("^p", "full promote"), ("a", "abort"), ("r", "retry")];
+
+fn offers_rollout_keys(app: &App) -> bool {
+    let change = change_keys(app);
+    let help = help::flat(app);
+    let all = ROLLOUT_KEYS.iter().all(|(k, what)| {
+        change.contains(&((*k).into(), (*what).into(), true)) && help.iter().any(|(hk, d)| hk == k && d.contains(what))
+    });
+    let any = ROLLOUT_KEYS.iter().any(|(k, what)| {
+        change.iter().any(|(ck, cw, _)| ck == k && cw == what) || help.iter().any(|(hk, d)| hk == k && d.contains(what))
+    });
+    assert_eq!(all, any, "all of them or none: {change:?} {help:?}");
+    all
+}
+
+#[test]
+fn a_rollouts_table_and_explain_offer_promote_full_promote_abort_and_retry() {
+    let mut app = argo_table("rollouts", &[canary_rollout()]);
+    assert!(offers_rollout_keys(&app), "table");
+    keys(&mut app, "X");
+    assert!(offers_rollout_keys(&app), "explain");
+    assert!(!key_grid(&app).hints().any(|h| h.key == "r" && !h.write), "r is the Rollout's retry");
+    // Read-only: none of them, and `r` is the report's again.
+    app.readonly = true;
+    assert!(!offers_rollout_keys(&app));
+    assert!(key_grid(&app).hints().any(|h| h.key == "r" && h.what == "refresh" && !h.write));
+    assert!(help::flat(&app).contains(&("r", "refresh the report")));
+    let mut ro = argo_table("rollouts", &[canary_rollout()]);
+    ro.readonly = true;
+    assert!(!offers_rollout_keys(&ro));
+    // Other kinds: none.
+    let apps = [argo_app("out-of-sync", "OutOfSync", "Healthy", None, None)];
+    assert!(!offers_rollout_keys(&argo_table("applications", &apps)));
+    let mut pods = argo_table("pods", &[]);
+    assert!(!offers_rollout_keys(&pods));
+    keys(&mut pods, ":deploy\n");
+    assert!(!offers_rollout_keys(&pods));
+}
+
+/// `shop`'s resources: a Service and the Rollout `canary-demo`, which the
+/// cursor is on.
+fn shop_with_a_rollout(readonly: bool) -> App {
+    let resources = serde_json::json!([
+        {"health":{"status":"Healthy"},"kind":"Service","name":"canary-demo","namespace":"shop","status":"Synced","version":"v1"},
+        {"group":"argoproj.io","health":{"status":"Suspended","message":"CanaryPauseStep"},"kind":"Rollout","name":"canary-demo","namespace":"shop","status":"Synced","version":"v1alpha1"}
+    ]);
+    let mut obj = argo_app("shop", "Synced", "Suspended", None, None);
+    obj["status"]["resources"] = resources;
+    let mut app = argo_table("applications", std::slice::from_ref(&obj));
+    app.readonly = readonly;
+    keys(&mut app, "\n");
+    let (id, cols) = match app.top() {
+        Some(View::Table(t)) => (t.id, t.model.columns.clone()),
+        _ => panic!(),
+    };
+    let rows = cols.rows(&serde_json::from_value(obj).unwrap()).into_iter().map(Arc::new).collect();
+    app.update(AppEvent::Rows { view: id, rows, relist: true, at: std::time::Instant::now() });
+    app
+}
+
+#[test]
+fn an_apps_resources_offer_the_rollout_keys_on_a_rollouts_row_only() {
+    let mut app = shop_with_a_rollout(false);
+    assert!(offers_rollout_keys(&app), "on the Rollout");
+    insta::assert_snapshot!(render_at(&mut app, 160, 8));
+    keys(&mut app, "j");
+    assert!(!offers_rollout_keys(&app), "on the Service");
+    assert!(change_keys(&app).is_empty(), "{:?}", change_keys(&app));
+    assert!(!offers_rollout_keys(&shop_with_a_rollout(true)), "read-only");
+}

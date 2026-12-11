@@ -1,6 +1,6 @@
 # Argo Rollouts actions: promote, full promote, abort, retry
 
-Status: design. Requested 2026-12-11 ("add promote to k9s-rs"); scope and placement
+Status: design; amended during build (decisions 1, 2, 9) to mirror the plugin exactly. Requested 2026-12-11 ("add promote to k9s-rs"); scope and placement
 proposed by me, placement confirmed by the user ("everywhere you see the rollout").
 
 ## Why
@@ -72,15 +72,22 @@ Argo CD UI. They want to decide and act where they watch: go on, go all the way,
 1. **What each action patches** (mirroring the plugin):
    - promote: if `spec.paused` → `spec.paused: false` (main object); if
      `status.pauseConditions` non-empty → status `{"pauseConditions": null}`; both if both.
-   - full promote: status `{"promoteFull": true}`.
+   - full promote: `spec.paused: false` (main object) if `spec.paused`, then status
+     `{"promoteFull": true}` (as the plugin's full promote).
+   - promote past an inconclusive analysis (`InconclusiveAnalysisRun`/`AnalysisRunInconclusive`):
+     status `{"pauseConditions": null, "controllerPause": false, "currentStepIndex": <i+1>}`,
+     with `i` from the fresh read (as the plugin), and the confirmation adds
+     ` (skips the inconclusive analysis)`.
    - abort: status `{"abort": true}`.
    - retry: status `{"abort": false}`.
-2. **When each is refused** (checked on the watched row, then again on the fresh read):
+2. **When each is refused** (checked on the object fetched before the dialog, then again on
+   each fresh read before a patch; not on the watched row, which doesn't carry the object):
    - promote: not paused (no `spec.paused`, no pause conditions) → `canary-demo isn't paused`.
-   - full promote: no update in progress (stable == current pod hash and not paused) →
-     `canary-demo has no update to promote`.
-   - abort: no update in progress, or already aborted → `canary-demo has no update to abort`
-     / `canary-demo is already aborted`.
+   - full promote: no update in progress (`currentPodHash == stableRS`, whatever the pause) →
+     `canary-demo has no update to promote` (never leave `promoteFull` armed on a finished
+     Rollout).
+   - abort: no update in progress (same test), or already aborted → `canary-demo has no update
+     to abort` / `canary-demo is already aborted`.
    - retry: not aborted → `canary-demo isn't aborted`.
    Refusals are warnings and send nothing.
 3. **Keys:** `p` (on pods it stays previous logs), `ctrl-p`, `a`, `r` on a Rollout, per kind
@@ -88,7 +95,7 @@ Argo CD UI. They want to decide and act where they watch: go on, go all the way,
    text. Key grid and `?` help show them on Rollout views/rows only.
 4. **Guardrails:** new action names `promote` (covers full promote), `abort`, `retry`.
 5. **Re-check:** like Application sync: GET the Rollout just before patching, re-run the
-   refusal check on it, pin the patch to its `resourceVersion`; a 409 re-checks once.
+   refusal check on it, pin the patch to its `resourceVersion`; a 409 reads, re-checks and re-pins again (see 10).
 6. **Argo CD drift:** status patches cause none. A manual-pause resume changes
    `spec.paused`; if git has `paused: true`, Argo CD (with self-heal) may pause it again —
    accepted, and visible live.
@@ -97,13 +104,18 @@ Argo CD UI. They want to decide and act where they watch: go on, go all the way,
 8. **An aborted Rollout** refuses promote and full promote: `canary-demo is aborted; retry it
    first` (the plugin would patch anyway; pushing a version the user just aborted to more
    traffic is the wrong default).
-9. **Promote with both `spec.paused` and pause conditions** sends two patches: `spec.paused`
+9. **Promote (or full promote) with `spec.paused` and a status change** sends two patches: `spec.paused`
    first, then the status. Each is preceded by its own fresh read, re-check and
    `resourceVersion` pin. If the second fails, the flash says what was done and what wasn't
-   (`canary-demo resumed, but its pause step wasn't cleared: <reason>`).
+   (`canary-demo resumed, but its pause step wasn't cleared: <reason>`; full promote:
+   `canary-demo resumed, but its full promote wasn't requested: <reason>`), a timeout of either
+   request included. The status patch is sent only if the step and pause reasons are still
+   those read before the resume; otherwise that is the reason (`… changed since you
+   confirmed; try again`).
 10. **Conflicts:** the controller rewrites status often, so a 409 is normal. Each patch
     re-reads, re-checks and re-pins up to 3 attempts in all; after that a warning
-    `canary-demo kept changing; try again`. Never an unpinned retry.
+    `canary-demo kept changing; try again`. Never an unpinned retry: a read without a
+    `resourceVersion` is refused, nothing sent.
 11. **Dialog step numbers** use the same convention as the table and the plugin
     (`currentStepIndex/steps`, `step 1/8`). With no steps, or past the last one, the canary
     text is `Promote canary-demo?`.
@@ -111,6 +123,13 @@ Argo CD UI. They want to decide and act where they watch: go on, go all the way,
     same not-paused check applies.
 13. **Keys:** `a` and `ctrl-p` are unbound in tables and explain today; the builder confirms
     no collision in the explain and app-resources views before binding.
+14. **Changed since confirmed:** before the first patch, if the fresh Rollout would ask
+    another question than the one confirmed (e.g. paused again at a later step), the action
+    is refused with `canary-demo changed since you confirmed; try again` (a warning), nothing
+    sent.
+15. **Explain:** an action asked from a Rollout's explain gathers its report again 2 s after it
+    went through (the explain isn't live). There `r` is retry; refused because the Rollout
+    isn't aborted, it refreshes the report as well.
 
 ## Verification
 

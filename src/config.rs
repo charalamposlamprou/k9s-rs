@@ -86,6 +86,11 @@ pub enum GuardAction {
     Sync,
     /// An Argo CD Application's running operation.
     Terminate,
+    /// An Argo Rollout: promote or full promote.
+    Promote,
+    Abort,
+    /// An aborted Rollout's update, started again.
+    Retry,
 }
 
 impl GuardAction {
@@ -104,6 +109,9 @@ impl GuardAction {
             "refresh" => GuardAction::Refresh,
             "sync" => GuardAction::Sync,
             "terminate" => GuardAction::Terminate,
+            "promote" => GuardAction::Promote,
+            "abort" => GuardAction::Abort,
+            "retry" => GuardAction::Retry,
             _ => return None,
         })
     }
@@ -936,6 +944,22 @@ confirm = "type-name"
         let (config, _) =
             parse("[[guardrail]]\ndeny = true\nactions = [\"refresh\", \"sync\", \"terminate\"]\n").unwrap();
         assert_eq!(config.guardrails[0].actions, [GuardAction::Refresh, GuardAction::Sync, GuardAction::Terminate]);
+    }
+
+    #[test]
+    fn rollout_actions_are_guardrail_actions() {
+        let (config, _) = parse("[[guardrail]]\ndeny = true\nactions = [\"promote\", \"abort\", \"retry\"]\n").unwrap();
+        assert_eq!(config.guardrails[0].actions, [GuardAction::Promote, GuardAction::Abort, GuardAction::Retry]);
+        // The names the Rollout actions go by.
+        use crate::model::argo::RolloutAction::*;
+        for (action, guard) in [
+            (Promote, GuardAction::Promote),
+            (PromoteFull, GuardAction::Promote),
+            (Abort, GuardAction::Abort),
+            (Retry, GuardAction::Retry),
+        ] {
+            assert_eq!(GuardAction::parse(action.guardrail()), Some(guard));
+        }
     }
 
     #[test]

@@ -20,10 +20,11 @@
   - `Fully promote canary-demo? skips the remaining 7 steps; all traffic to the new version` / blue-green `Fully promote canary-demo? all traffic to the new version now`
   - `Abort canary-demo? traffic goes back to the stable version`
   - `Retry canary-demo? starts the update again from the first step`
+- Full promote and abort need an update in progress: `currentPodHash != stableRS` (pause doesn't count).
 - Refusals (Warn, nothing sent): `canary-demo isn't paused`, `canary-demo has no update to promote`, `canary-demo has no update to abort`, `canary-demo is already aborted`, `canary-demo isn't aborted`, `canary-demo is aborted; retry it first` (promote and full promote on an aborted Rollout).
-- Patches: promote → `spec.paused: false` (main) if `spec.paused`, then status `{"pauseConditions": null}` if any; full promote → status `{"promoteFull": true}`; abort → status `{"abort": true}`; retry → status `{"abort": false}`.
+- Patches: promote → `spec.paused: false` (main) if `spec.paused`, then status `{"pauseConditions": null}` if any (inconclusive analysis: `{"pauseConditions": null, "controllerPause": false, "currentStepIndex": i+1}`, confirmation + ` (skips the inconclusive analysis)`); full promote → `spec.paused: false` if `spec.paused`, then status `{"promoteFull": true}`; abort → status `{"abort": true}`; retry → status `{"abort": false}`.
 - Each patch: fresh GET, re-run refusal, pin `metadata.resourceVersion`; on 409 repeat, 3 attempts in all, then `canary-demo kept changing; try again` (Warn). Never unpinned.
-- Partial promote: `canary-demo resumed, but its pause step wasn't cleared: <reason>`.
+- Partial promote: `canary-demo resumed, but its pause step wasn't cleared: <reason>`; partial full promote: `canary-demo resumed, but its full promote wasn't requested: <reason>`.
 - Success flash: `promote of canary-demo requested` / `full promote of …` / `abort of …` / `retry of …`.
 - `--readonly` refuses all (incl. the CLI floor); guardrail names `promote` (covers full promote), `abort`, `retry`. Forbidden → the server's message as a Warn, no retry.
 - Available: Rollouts table, a Rollout's own explain, Rollout rows of an app's resources view (other rows keep `changes are made from the object's own table`; remote apps keep `… is in cluster <dest>, not this one`). Not from an app's explain.

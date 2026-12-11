@@ -549,3 +549,330 @@ fn a_canary_without_steps_says_its_weight_if_known() {
     assert_eq!(rollout_progress(&s(Some(40))).as_deref(), Some("canary · 40%"));
     assert_eq!(rollout_progress(&s(None)).as_deref(), Some("canary"));
 }
+
+/// argoproj/rollouts-demo's `examples/canary` (8 steps) after an image bump,
+/// at its indefinite pause step 1 with 20% of traffic, as the controller
+/// reports it (shape of the dev cluster's `canary-paused`).
+fn canary_demo() -> DynamicObject {
+    object(json!({
+        "apiVersion": "argoproj.io/v1alpha1", "kind": "Rollout",
+        "metadata": {"name": "canary-demo", "namespace": "default", "resourceVersion": "4711"},
+        "spec": {"replicas": 5, "revisionHistoryLimit": 2, "selector": {"matchLabels": {"app": "canary-demo"}},
+            "strategy": {"canary": {"steps": [
+                {"setWeight": 20}, {"pause": {}}, {"setWeight": 40}, {"pause": {"duration": 10}},
+                {"setWeight": 60}, {"pause": {"duration": 10}}, {"setWeight": 80}, {"pause": {"duration": 10}}]}},
+            "template": {"metadata": {"labels": {"app": "canary-demo"}},
+                "spec": {"containers": [{"image": "argoproj/rollouts-demo:yellow", "name": "canary-demo"}]}}},
+        "status": {"HPAReplicas": 5, "availableReplicas": 5, "blueGreen": {},
+            "canary": {"weights": {"canary": {"podTemplateHash": "6c5d4b8f9", "weight": 20},
+                                   "stable": {"podTemplateHash": "7bf84f9696", "weight": 80}}},
+            "controllerPause": true, "currentPodHash": "6c5d4b8f9", "currentStepHash": "6c9fd4d8b4",
+            "currentStepIndex": 1, "message": "CanaryPauseStep", "observedGeneration": "3",
+            "pauseConditions": [{"reason": "CanaryPauseStep", "startTime": "2026-12-11T09:00:00Z"}],
+            "phase": "Paused", "readyReplicas": 5, "replicas": 5, "selector": "app=canary-demo",
+            "stableRS": "7bf84f9696", "updatedReplicas": 1}
+    }))
+}
+
+/// `canary-demo` done: all steps through, the new version stable.
+fn canary_demo_healthy() -> DynamicObject {
+    let mut r = canary_demo();
+    let s = &mut r.data["status"];
+    s["currentStepIndex"] = json!(8);
+    s["stableRS"] = json!("6c5d4b8f9");
+    s["phase"] = json!("Healthy");
+    s["message"] = json!("");
+    s["canary"] = json!({});
+    s.as_object_mut().unwrap().remove("pauseConditions");
+    s.as_object_mut().unwrap().remove("controllerPause");
+    r
+}
+
+/// The dev cluster's `canary-aborted` as `canary-demo`: its analysis failed.
+fn canary_demo_aborted() -> DynamicObject {
+    let mut r = canary_demo();
+    let s = &mut r.data["status"];
+    s["abort"] = json!(true);
+    s["abortedAt"] = json!("2026-12-11T09:05:00Z");
+    s["currentStepIndex"] = json!(0);
+    s["phase"] = json!("Degraded");
+    s["message"] = json!("RolloutAborted: Rollout aborted update to revision 2");
+    s["canary"] = json!({});
+    s.as_object_mut().unwrap().remove("pauseConditions");
+    s.as_object_mut().unwrap().remove("controllerPause");
+    r
+}
+
+/// A blue-green Rollout waiting before promotion, as in the explain tests.
+fn blue_green_demo() -> DynamicObject {
+    object(json!({
+        "apiVersion": "argoproj.io/v1alpha1", "kind": "Rollout",
+        "metadata": {"name": "canary-demo", "namespace": "default"},
+        "spec": {"replicas": 2, "selector": {"matchLabels": {"app": "bg"}},
+            "strategy": {"blueGreen": {"activeService": "bg-active", "previewService": "bg-preview",
+                "autoPromotionEnabled": false}}},
+        "status": {"phase": "Paused", "availableReplicas": 2, "replicas": 4, "currentPodHash": "7d9f8c6b5",
+            "stableRS": "5c4b3a2f1", "message": "BlueGreenPause", "controllerPause": true,
+            "pauseConditions": [{"reason": "BlueGreenPause", "startTime": "2026-12-11T09:00:00Z"}],
+            "blueGreen": {"activeSelector": "5c4b3a2f1", "previewSelector": "7d9f8c6b5"}}
+    }))
+}
+
+/// Paused by hand (`kubectl argo rollouts pause`) mid-update: `spec.paused`,
+/// no pause condition.
+fn paused_by_hand(mut r: DynamicObject) -> DynamicObject {
+    r.data["spec"]["paused"] = json!(true);
+    r.data["status"]["pauseConditions"] = json!([]);
+    r
+}
+
+use RolloutAction::*;
+
+#[test]
+fn each_rollout_action_names_its_guardrail_and_verb() {
+    let all = [Promote, PromoteFull, Abort, Retry];
+    assert_eq!(all.map(|a| a.guardrail()), ["promote", "promote", "abort", "retry"]);
+    assert_eq!(all.map(|a| a.verb()), ["promote", "full promote", "abort", "retry"]);
+}
+
+#[test]
+fn promoting_a_canary_names_the_step_it_goes_past() {
+    assert_eq!(rollout_confirm(Promote, &canary_demo()), "Promote canary-demo past step 1/8 (20%)?");
+}
+
+#[test]
+fn promoting_a_canary_without_steps_or_past_the_last_names_only_it() {
+    let mut no_steps = canary_demo();
+    no_steps.data["spec"]["strategy"]["canary"] = json!({});
+    assert_eq!(rollout_confirm(Promote, &no_steps), "Promote canary-demo?");
+    let mut past_last = canary_demo();
+    past_last.data["status"]["currentStepIndex"] = json!(8);
+    assert_eq!(rollout_confirm(Promote, &past_last), "Promote canary-demo?");
+}
+
+#[test]
+fn promoting_a_blue_green_switches_traffic() {
+    assert_eq!(rollout_confirm(Promote, &blue_green_demo()), "Promote canary-demo: switch traffic to the new version?");
+}
+
+#[test]
+fn promoting_a_rollout_paused_only_by_hand_resumes_it() {
+    assert_eq!(rollout_confirm(Promote, &paused_by_hand(canary_demo())), "Resume canary-demo? (paused by hand)");
+    assert_eq!(rollout_confirm(Promote, &paused_by_hand(blue_green_demo())), "Resume canary-demo? (paused by hand)");
+    let mut both = canary_demo();
+    both.data["spec"]["paused"] = json!(true);
+    assert_eq!(rollout_confirm(Promote, &both), "Promote canary-demo past step 1/8 (20%)?", "the step names more");
+}
+
+#[test]
+fn a_full_promote_counts_the_steps_it_skips() {
+    // At step 1 of 8, steps 1 to 7 are still to run: 7.
+    assert_eq!(
+        rollout_confirm(PromoteFull, &canary_demo()),
+        "Fully promote canary-demo? skips the remaining 7 steps; all traffic to the new version"
+    );
+    let mut last = canary_demo();
+    last.data["status"]["currentStepIndex"] = json!(7);
+    assert_eq!(
+        rollout_confirm(PromoteFull, &last),
+        "Fully promote canary-demo? skips the remaining 1 step; all traffic to the new version"
+    );
+}
+
+#[test]
+fn a_full_promote_with_no_steps_left_sends_all_traffic_now() {
+    let now = "Fully promote canary-demo? all traffic to the new version now";
+    assert_eq!(rollout_confirm(PromoteFull, &blue_green_demo()), now);
+    let mut no_steps = canary_demo();
+    no_steps.data["spec"]["strategy"]["canary"] = json!({});
+    assert_eq!(rollout_confirm(PromoteFull, &no_steps), now);
+    let mut past_last = canary_demo();
+    past_last.data["status"]["currentStepIndex"] = json!(8);
+    assert_eq!(rollout_confirm(PromoteFull, &past_last), now);
+}
+
+#[test]
+fn abort_and_retry_say_what_happens() {
+    assert_eq!(rollout_confirm(Abort, &canary_demo()), "Abort canary-demo? traffic goes back to the stable version");
+    assert_eq!(
+        rollout_confirm(Retry, &canary_demo_aborted()),
+        "Retry canary-demo? starts the update again from the first step"
+    );
+}
+
+#[test]
+fn a_paused_update_allows_promote_full_promote_and_abort_not_retry() {
+    for r in [canary_demo(), blue_green_demo(), paused_by_hand(canary_demo())] {
+        assert_eq!(rollout_refusal(Promote, &r), None);
+        assert_eq!(rollout_refusal(PromoteFull, &r), None);
+        assert_eq!(rollout_refusal(Abort, &r), None);
+        assert_eq!(rollout_refusal(Retry, &r).as_deref(), Some("canary-demo isn't aborted"));
+    }
+}
+
+#[test]
+fn an_update_under_way_and_not_paused_cant_be_promoted_but_can_be_fully() {
+    let mut moving = canary_demo();
+    moving.data["status"]["currentStepIndex"] = json!(3);
+    moving.data["status"]["phase"] = json!("Progressing");
+    moving.data["status"]["pauseConditions"] = json!([]);
+    assert_eq!(rollout_refusal(Promote, &moving).as_deref(), Some("canary-demo isn't paused"));
+    assert_eq!(rollout_refusal(PromoteFull, &moving), None);
+    assert_eq!(rollout_refusal(Abort, &moving), None);
+}
+
+#[test]
+fn a_rollout_with_no_update_refuses_all_four() {
+    let r = canary_demo_healthy();
+    assert_eq!(rollout_refusal(Promote, &r).as_deref(), Some("canary-demo isn't paused"));
+    assert_eq!(rollout_refusal(PromoteFull, &r).as_deref(), Some("canary-demo has no update to promote"));
+    assert_eq!(rollout_refusal(Abort, &r).as_deref(), Some("canary-demo has no update to abort"));
+    assert_eq!(rollout_refusal(Retry, &r).as_deref(), Some("canary-demo isn't aborted"));
+}
+
+#[test]
+fn a_rollout_paused_by_hand_with_no_update_can_be_resumed_but_not_fully_promoted_or_aborted() {
+    // As the plugin: an update is a pod hash that isn't the stable one; a pause isn't one.
+    let r = paused_by_hand(canary_demo_healthy());
+    assert_eq!(rollout_refusal(Promote, &r), None);
+    assert_eq!(rollout_refusal(PromoteFull, &r).as_deref(), Some("canary-demo has no update to promote"));
+    assert_eq!(rollout_refusal(Abort, &r).as_deref(), Some("canary-demo has no update to abort"));
+}
+
+#[test]
+fn a_rollout_without_a_name_is_this_rollout() {
+    let mut r = canary_demo_healthy();
+    r.metadata.name = None;
+    assert_eq!(rollout_refusal(Retry, &r).as_deref(), Some("this Rollout isn't aborted"));
+    assert_eq!(rollout_confirm(Abort, &r), "Abort this Rollout? traffic goes back to the stable version");
+}
+
+#[test]
+fn an_aborted_rollout_is_only_retried() {
+    let r = canary_demo_aborted();
+    let retry_first = Some("canary-demo is aborted; retry it first");
+    assert_eq!(rollout_refusal(Promote, &r).as_deref(), retry_first);
+    assert_eq!(rollout_refusal(PromoteFull, &r).as_deref(), retry_first);
+    assert_eq!(rollout_refusal(Abort, &r).as_deref(), Some("canary-demo is already aborted"));
+    assert_eq!(rollout_refusal(Retry, &r), None);
+    // Paused as well: still aborted first.
+    assert_eq!(rollout_refusal(Promote, &paused_by_hand(r)).as_deref(), retry_first);
+}
+
+fn bodies(patches: Vec<RolloutPatch>) -> Vec<(&'static str, Value)> {
+    patches
+        .into_iter()
+        .map(|p| match p {
+            RolloutPatch::Spec(v) => ("spec", v),
+            RolloutPatch::Status(v) => ("status", v),
+        })
+        .collect()
+}
+
+#[test]
+fn promote_at_a_step_clears_its_pause_conditions() {
+    assert_eq!(
+        bodies(rollout_patches(Promote, &canary_demo())),
+        [("status", json!({"status": {"pauseConditions": null}}))]
+    );
+    assert_eq!(
+        bodies(rollout_patches(Promote, &blue_green_demo())),
+        [("status", json!({"status": {"pauseConditions": null}}))]
+    );
+}
+
+#[test]
+fn promote_paused_by_hand_unpauses_the_spec() {
+    assert_eq!(
+        bodies(rollout_patches(Promote, &paused_by_hand(canary_demo()))),
+        [("spec", json!({"spec": {"paused": false}}))]
+    );
+}
+
+#[test]
+fn promote_paused_both_ways_unpauses_the_spec_then_clears_the_step() {
+    let mut both = canary_demo();
+    both.data["spec"]["paused"] = json!(true);
+    assert_eq!(
+        bodies(rollout_patches(Promote, &both)),
+        [("spec", json!({"spec": {"paused": false}})), ("status", json!({"status": {"pauseConditions": null}}))]
+    );
+}
+
+/// `canary-demo` paused at step 1 because its analysis was inconclusive.
+fn inconclusive(reason: &str) -> DynamicObject {
+    let mut r = canary_demo();
+    r.data["status"]["pauseConditions"] = json!([{"reason": reason, "startTime": "2026-12-11T09:00:00Z"}]);
+    r
+}
+
+#[test]
+fn promoting_past_an_inconclusive_analysis_skips_it() {
+    for reason in ["InconclusiveAnalysisRun", "AnalysisRunInconclusive"] {
+        let r = inconclusive(reason);
+        assert_eq!(
+            rollout_confirm(Promote, &r),
+            "Promote canary-demo past step 1/8 (20%) (skips the inconclusive analysis)?"
+        );
+        assert_eq!(
+            bodies(rollout_patches(Promote, &r)),
+            [("status", json!({"status": {"pauseConditions": null, "controllerPause": false, "currentStepIndex": 2}}))]
+        );
+    }
+}
+
+#[test]
+fn full_promote_paused_by_hand_unpauses_the_spec_first() {
+    assert_eq!(
+        bodies(rollout_patches(PromoteFull, &paused_by_hand(canary_demo()))),
+        [("spec", json!({"spec": {"paused": false}})), ("status", json!({"status": {"promoteFull": true}}))]
+    );
+}
+
+#[test]
+fn full_promote_abort_and_retry_patch_the_status() {
+    assert_eq!(
+        bodies(rollout_patches(PromoteFull, &canary_demo())),
+        [("status", json!({"status": {"promoteFull": true}}))]
+    );
+    assert_eq!(bodies(rollout_patches(Abort, &canary_demo())), [("status", json!({"status": {"abort": true}}))]);
+    assert_eq!(
+        bodies(rollout_patches(Retry, &canary_demo_aborted())),
+        [("status", json!({"status": {"abort": false}}))]
+    );
+}
+
+#[test]
+fn a_rollout_flash_says_what_was_requested_or_half_done() {
+    assert_eq!(rollout_requested(Promote, "canary-demo"), "promote of canary-demo requested");
+    assert_eq!(rollout_requested(PromoteFull, "canary-demo"), "full promote of canary-demo requested");
+    assert_eq!(rollout_requested(Abort, "canary-demo"), "abort of canary-demo requested");
+    assert_eq!(rollout_requested(Retry, "canary-demo"), "retry of canary-demo requested");
+    assert_eq!(
+        rollout_partial(Promote, "canary-demo", "boom"),
+        "canary-demo resumed, but its pause step wasn't cleared: boom"
+    );
+    assert_eq!(
+        rollout_partial(PromoteFull, "canary-demo", "boom"),
+        "canary-demo resumed, but its full promote wasn't requested: boom"
+    );
+}
+
+#[test]
+fn a_rollouts_refusals_and_forbidden_answers_are_warnings() {
+    for refusal in [
+        rollout_refusal(Promote, &canary_demo_healthy()).unwrap(),
+        rollout_refusal(Retry, &canary_demo()).unwrap(),
+        rollout_refusal(Abort, &canary_demo_aborted()).unwrap(),
+        rollout_refusal(PromoteFull, &canary_demo_aborted()).unwrap(),
+        rollout_refusal(PromoteFull, &canary_demo_healthy()).unwrap(),
+        changed_since_confirmed("canary-demo"),
+        kept_changing("canary-demo"),
+        "rollouts.argoproj.io \"canary-demo\" is forbidden: User \"dev\" cannot patch resource \"rollouts/status\""
+            .to_owned(),
+    ] {
+        assert!(is_refusal(&refusal), "{refusal}");
+    }
+    assert!(!is_refusal("ApiError: pods \"web\" is forbidden: User \"dev\" cannot delete"), "not a Rollout's");
+    assert!(!is_refusal("connection refused"));
+}

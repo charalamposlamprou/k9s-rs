@@ -35,6 +35,8 @@ pub struct KindKeys {
     /// An Argo CD Application: `r` refresh, `R` hard refresh, `s` sync,
     /// `t` terminate.
     pub argo_app: bool,
+    /// An Argo Rollout: `p` promote, `^p` full promote, `a` abort, `r` retry.
+    pub rollout: bool,
 }
 
 impl KindKeys {
@@ -52,6 +54,7 @@ impl KindKeys {
             owner: !(k.is("", "namespaces") || k.is("", "nodes") || k.is("", "events")),
             explain: !k.is("", "events"),
             argo_app: k.is("argoproj.io", "applications"),
+            rollout: k.is("argoproj.io", "rollouts"),
         }
     }
 }
@@ -64,6 +67,15 @@ const ARGO_APP_KEYS: [(&str, &str); 4] = [
     ("t", "terminate: stop the running sync (asks first)"),
 ];
 
+/// An Argo Rollout's change keys, in its table, its explain and its row
+/// among an app's resources.
+pub const ROLLOUT_KEYS: [(&str, &str); 4] = [
+    ("p", "promote: go on past the current pause (asks first)"),
+    ("^p", "full promote: skip the remaining steps, all traffic to the new version (asks first)"),
+    ("a", "abort the update: traffic back to the stable version (asks first)"),
+    ("r", "retry an aborted update from the first step (asks first)"),
+];
+
 /// "Pods", "CronJobs", "Ingresses", "NetworkPolicies".
 fn plural_title(kind: &str) -> String {
     if kind.ends_with('s') || kind.ends_with("sh") || kind.ends_with("ch") || kind.ends_with('x') {
@@ -73,6 +85,12 @@ fn plural_title(kind: &str) -> String {
     } else {
         format!("{kind}s")
     }
+}
+
+/// A row of an app's resources that is a Rollout in this cluster, which
+/// its keys act on.
+pub fn local_rollout(row: &crate::model::row::Row) -> bool {
+    crate::model::argo::is_rollout_row(row) && row.cluster.is_none()
 }
 
 /// The section of the view on top: its title and only the keys valid there.
@@ -88,7 +106,7 @@ fn view_section(app: &App) -> Section {
                 keys.push(("^d", "stop the selected port-forward (nothing in the cluster changes)"));
                 "Port-forwards (:pf)".to_owned()
             }
-            TableMode::AppResources { app } => {
+            TableMode::AppResources { app: of } => {
                 keys.extend([
                     ("enter", "open the resource as its own table does; a child app: its resources"),
                     ("y", "YAML"),
@@ -97,7 +115,11 @@ fn view_section(app: &App) -> Section {
                     ("l p", "logs, previous logs (of a pod)"),
                     ("c", "copy the selected name to the clipboard"),
                 ]);
-                format!("Resources of {}", app.name)
+                // A Rollout's row takes its keys.
+                if !app.readonly && t.model.selected().is_some_and(|r| local_rollout(r)) {
+                    keys.extend(ROLLOUT_KEYS);
+                }
+                format!("Resources of {}", of.name)
             }
             TableMode::Containers { .. } => {
                 keys.extend([
@@ -176,6 +198,9 @@ fn view_section(app: &App) -> Section {
                     if k.argo_app {
                         keys.extend(ARGO_APP_KEYS);
                     }
+                    if k.rollout {
+                        keys.extend(ROLLOUT_KEYS);
+                    }
                 }
                 plural_title(&t.kind.kind)
             }
@@ -233,6 +258,11 @@ fn view_section(app: &App) -> Section {
             if e.target.kind.is("argoproj.io", "applications") && !app.readonly {
                 keys.retain(|(k, _)| *k != "r");
                 keys.extend(ARGO_APP_KEYS);
+            }
+            // A Rollout's too: `r` retries it.
+            if e.target.kind.is("argoproj.io", "rollouts") && !app.readonly {
+                keys.retain(|(k, _)| *k != "r");
+                keys.extend(ROLLOUT_KEYS);
             }
             "Explain".to_owned()
         }

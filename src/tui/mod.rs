@@ -41,7 +41,7 @@ use crate::cluster::{Cluster, ClusterError, WatchParams, cache};
 use crate::config::{Settings, SharedConfig};
 use crate::explain_gather::gather;
 use crate::model::age;
-use crate::model::argo::{self, AppAction};
+use crate::model::argo::{self, AppAction, RolloutAction, RolloutPatch};
 use crate::model::columns::ColumnSet;
 use crate::model::drain::{DrainPlan, count, drain_plan};
 use crate::model::explain::{explain, headline};
@@ -1172,6 +1172,33 @@ impl Executor {
                     done
                 });
             }
+            Effect::PlanRolloutAction { target, action } => {
+                let context = cluster.info().context.clone();
+                tokio::spawn(async move {
+                    let get = cluster.get(&target.kind, target.namespace.as_deref(), &target.name);
+                    let rollout = match tokio::time::timeout(REQUEST_TIMEOUT, get).await {
+                        Ok(Ok(obj)) => Ok(Box::new(obj)),
+                        Ok(Err(e)) => Err(e.to_string()),
+                        Err(_) => Err("timed out".into()),
+                    };
+                    let _ = tx.send(AppEvent::RolloutActionPlanned { context, target: *target, action, rollout });
+                });
+            }
+            Effect::RolloutAction { target, action, confirmed, explain } => {
+                let doing = format!("asking to {} {}…", action.verb(), target.name);
+                self.action(Status::new(doing), async move {
+                    // Each request times out on its own: one after a resume says so.
+                    let done = rollout_action(&*cluster, &target, action, &confirmed).await;
+                    // Asked from its explain: look again once the controller has had a moment.
+                    if let (Ok(_), Some(view)) = (&done, explain) {
+                        tokio::spawn(async move {
+                            tokio::time::sleep(ROLLOUT_SETTLE).await;
+                            let _ = tx.send(AppEvent::AppRefreshed { view });
+                        });
+                    }
+                    done
+                });
+            }
             Effect::PlanDrain { node, pods_kind } => {
                 let context = cluster.info().context.clone();
                 tokio::spawn(async move {
@@ -1420,6 +1447,127 @@ async fn app_action(
                 return Err(if action == AppAction::Sync && busy { argo::already_running(name) } else { message });
             }
         }
+    }
+}
+
+/// How long a Rollout's explain waits after an action, for the controller
+/// to have acted on it, before gathering the report again.
+const ROLLOUT_SETTLE: Duration = Duration::from_secs(2);
+
+/// Each Rollout patch is tried this many times in all when the Rollout
+/// changes under it (a 409: the controller writes its status often).
+const ROLLOUT_ATTEMPTS: usize = 3;
+
+/// Asks for `action` on a Rollout, as the dialog `confirmed` it. Before
+/// each patch the Rollout is read again: the action refused if it no longer
+/// applies, or if the question would now be another (it moved on to a later
+/// pause meanwhile); the patches worked out from what was read, and the one
+/// sent pinned to its `resourceVersion` (a read without one is refused:
+/// never unpinned). A conflict does all that again, up to
+/// [`ROLLOUT_ATTEMPTS`] in all. A promote of a Rollout paused by hand first
+/// resumes it (its spec), then, read again, clears its pause (its status)
+/// only if its step and pause reasons are still those seen before the
+/// resume; whatever fails then, the message says what was done. A Forbidden
+/// answer is the server's message. Each request times out after
+/// [`REQUEST_TIMEOUT`].
+async fn rollout_action(
+    cluster: &dyn Cluster,
+    target: &ObjectRef,
+    action: RolloutAction,
+    confirmed: &str,
+) -> Result<String, String> {
+    rollout_action_within(cluster, target, action, confirmed, REQUEST_TIMEOUT).await
+}
+
+/// [`rollout_action`], each request given `limit`.
+async fn rollout_action_within(
+    cluster: &dyn Cluster,
+    target: &ObjectRef,
+    action: RolloutAction,
+    confirmed: &str,
+    limit: Duration,
+) -> Result<String, String> {
+    let (kind, ns, name) = (&target.kind, target.namespace.as_deref(), target.name.as_str());
+    // Once resumed, what fails is told as half done.
+    let mut resumed = false;
+    let mut attempts = 0;
+    // The step and pause reasons the resume was decided on.
+    let mut seen = None;
+    let failed = |resumed: bool, why: String| if resumed { argo::rollout_partial(action, name, &why) } else { why };
+    let timed_out = |_| ClusterError::Other("timed out".into());
+    loop {
+        let read = tokio::time::timeout(limit, cluster.get(kind, ns, name)).await.map_err(timed_out);
+        let ro = read.and_then(|r| r).map_err(|e| failed(resumed, e.to_string()))?;
+        let mut patches = argo::rollout_patches(action, &ro);
+        if resumed {
+            // The spec was resumed: what is left is the status.
+            patches.retain(|p| matches!(p, RolloutPatch::Status(_)));
+            if patches.is_empty() {
+                return Ok(argo::rollout_requested(action, name));
+            }
+        }
+        if let Some(why) = argo::rollout_refusal(action, &ro) {
+            return Err(failed(resumed, why));
+        }
+        if !resumed && argo::rollout_confirm(action, &ro) != confirmed {
+            return Err(argo::changed_since_confirmed(name));
+        }
+        // After the resume, the pause cleared must be the one confirmed.
+        let pause = pause_seen(&ro);
+        if resumed && seen.as_ref() != Some(&pause) {
+            return Err(failed(resumed, argo::changed_since_confirmed(name)));
+        }
+        let Some(rv) = ro.metadata.resource_version.clone() else {
+            return Err(failed(resumed, format!("{name} was read without a resourceVersion; nothing sent")));
+        };
+        let more = patches.len() > 1;
+        let Some(patch) = patches.into_iter().next() else { return Ok(argo::rollout_requested(action, name)) };
+        let pin = |mut body: serde_json::Value| {
+            body["metadata"]["resourceVersion"] = serde_json::Value::String(rv.clone());
+            body
+        };
+        let (spec, sent) = match patch {
+            RolloutPatch::Spec(body) => {
+                (true, tokio::time::timeout(limit, cluster.patch_merge(kind, ns, name, pin(body))).await)
+            }
+            RolloutPatch::Status(body) => {
+                (false, tokio::time::timeout(limit, cluster.patch_status_merge(kind, ns, name, pin(body))).await)
+            }
+        };
+        match sent.map_err(timed_out).and_then(|r| r) {
+            Ok(()) if spec && more => {
+                resumed = true;
+                attempts = 0;
+                seen = Some(pause);
+            }
+            Ok(()) => return Ok(argo::rollout_requested(action, name)),
+            Err(ClusterError::Conflict(_)) => {
+                attempts += 1;
+                if attempts == ROLLOUT_ATTEMPTS {
+                    return Err(failed(resumed, argo::kept_changing(name)));
+                }
+            }
+            Err(e) => return Err(failed(resumed, server_message(e))),
+        }
+    }
+}
+
+/// A Rollout's step and the reasons it is paused for: what a promote clears.
+fn pause_seen(ro: &kube::core::DynamicObject) -> (Option<i64>, Vec<String>) {
+    let step = ro.data.pointer("/status/currentStepIndex").and_then(serde_json::Value::as_i64);
+    let reasons = argo::rollout_pause_conditions(ro)
+        .into_iter()
+        .map(|c| c["reason"].as_str().unwrap_or_default().to_owned())
+        .collect();
+    (step, reasons)
+}
+
+/// What the server said, for a refusal of its own (Forbidden): its message
+/// alone, without the error's wrapping.
+fn server_message(e: ClusterError) -> String {
+    match &e {
+        ClusterError::Kube(::kube::Error::Api(s)) if s.code == 403 || s.is_forbidden() => s.message.clone(),
+        _ => e.to_string(),
     }
 }
 
@@ -3513,6 +3661,259 @@ mod tests {
         let patch = serde_json::json!({"metadata": {"annotations": {"argocd.argoproj.io/refresh": "normal"}}});
         cluster.patch_merge(&app_target().kind, Some("argocd"), "out-of-sync", patch).await.unwrap();
         assert!(!refreshed(&cluster, &app_target(), fast, fast * 5).await, "still there: given up");
+    }
+
+    fn rollout_target() -> ObjectRef {
+        let mut kind = app_target().kind;
+        (kind.kind, kind.plural, kind.singular) = ("Rollout".into(), "rollouts".into(), "rollout".into());
+        ObjectRef { kind, namespace: Some("default".into()), name: "canary-demo".into() }
+    }
+
+    /// `canary-demo` at `rv`, paused at step 1/8 (20%) of an update.
+    fn canary_demo(rv: &str) -> DynamicObject {
+        serde_json::from_value(serde_json::json!({
+            "apiVersion": "argoproj.io/v1alpha1", "kind": "Rollout",
+            "metadata": {"name": "canary-demo", "namespace": "default", "resourceVersion": rv},
+            "spec": {"replicas": 5, "strategy": {"canary": {"steps": [
+                {"setWeight": 20}, {"pause": {}}, {"setWeight": 40}, {"pause": {"duration": 10}},
+                {"setWeight": 60}, {"pause": {"duration": 10}}, {"setWeight": 80}, {"pause": {"duration": 10}}]}}},
+            "status": {"currentPodHash": "6c5d4b8f9", "stableRS": "7bf84f9696", "currentStepIndex": 1,
+                "phase": "Paused", "controllerPause": true,
+                "pauseConditions": [{"reason": "CanaryPauseStep", "startTime": "2026-12-11T09:00:00Z"}]}
+        }))
+        .unwrap()
+    }
+
+    fn paused_by_hand(mut r: DynamicObject) -> DynamicObject {
+        r.data["spec"]["paused"] = serde_json::json!(true);
+        r
+    }
+
+    /// What the dialog asked about `canary-demo` as first fetched.
+    fn asked(action: RolloutAction) -> String {
+        argo::rollout_confirm(action, &canary_demo("1"))
+    }
+
+    fn pinned(mut body: serde_json::Value, rv: &str) -> serde_json::Value {
+        body["metadata"] = serde_json::json!({"resourceVersion": rv});
+        body
+    }
+
+    #[tokio::test]
+    async fn each_rollout_action_patches_its_status_pinned_to_the_version_checked() {
+        for (action, body, done) in [
+            (RolloutAction::Promote, serde_json::json!({"pauseConditions": null}), "promote of canary-demo requested"),
+            (
+                RolloutAction::PromoteFull,
+                serde_json::json!({"promoteFull": true}),
+                "full promote of canary-demo requested",
+            ),
+            (RolloutAction::Abort, serde_json::json!({"abort": true}), "abort of canary-demo requested"),
+        ] {
+            let cluster = FakeCluster::new();
+            cluster.insert("rollouts", canary_demo("7"));
+            let got = rollout_action(&cluster, &rollout_target(), action, &asked(action)).await;
+            assert_eq!(got, Ok(done.into()));
+            let sent = cluster.patches_status();
+            let want = pinned(serde_json::json!({ "status": body }), "7");
+            assert_eq!(sent, [("rollouts".into(), Some("default".into()), "canary-demo".into(), want)]);
+            assert!(cluster.patches_merge().is_empty(), "nothing to the spec");
+        }
+        let cluster = FakeCluster::new();
+        let mut aborted = canary_demo("8");
+        aborted.data["status"]["abort"] = serde_json::json!(true);
+        cluster.insert("rollouts", aborted.clone());
+        let retry = argo::rollout_confirm(RolloutAction::Retry, &aborted);
+        let got = rollout_action(&cluster, &rollout_target(), RolloutAction::Retry, &retry).await;
+        assert_eq!(got, Ok("retry of canary-demo requested".into()));
+        assert_eq!(cluster.patches_status()[0].3, pinned(serde_json::json!({"status": {"abort": false}}), "8"));
+    }
+
+    #[tokio::test]
+    async fn a_rollout_that_moved_on_while_the_dialog_was_open_is_refused_and_nothing_sent() {
+        // Review Focus 1: resumed (and finished) meanwhile.
+        let cluster = FakeCluster::new();
+        let mut done = canary_demo("2");
+        done.data["status"]["stableRS"] = serde_json::json!("6c5d4b8f9");
+        done.data["status"]["pauseConditions"] = serde_json::json!([]);
+        cluster.insert("rollouts", done);
+        for action in [RolloutAction::Promote, RolloutAction::PromoteFull, RolloutAction::Abort] {
+            let got = rollout_action(&cluster, &rollout_target(), action, &asked(action)).await;
+            let why = got.unwrap_err();
+            assert!(argo::is_refusal(&why), "{why}");
+        }
+        // Aborted meanwhile.
+        let cluster = FakeCluster::new();
+        let mut aborted = canary_demo("2");
+        aborted.data["status"]["abort"] = serde_json::json!(true);
+        cluster.insert("rollouts", aborted);
+        let got =
+            rollout_action(&cluster, &rollout_target(), RolloutAction::Promote, &asked(RolloutAction::Promote)).await;
+        assert_eq!(got, Err("canary-demo is aborted; retry it first".into()));
+        // Paused again, at a later step than the one confirmed.
+        let cluster = FakeCluster::new();
+        let mut later = canary_demo("3");
+        later.data["status"]["currentStepIndex"] = serde_json::json!(3);
+        cluster.insert("rollouts", later);
+        let got =
+            rollout_action(&cluster, &rollout_target(), RolloutAction::Promote, &asked(RolloutAction::Promote)).await;
+        assert_eq!(got, Err("canary-demo changed since you confirmed; try again".into()));
+        assert!(cluster.patches_status().is_empty() && cluster.patches_merge().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_rollout_conflict_reads_checks_and_pins_again_three_attempts_in_all() {
+        // Review Focus 2: the controller rewrites status between the GET and the patch.
+        let cluster = FakeCluster::new();
+        cluster.insert("rollouts", canary_demo("1"));
+        cluster.conflict_next(Some(canary_demo("2")));
+        cluster.conflict_next(Some(canary_demo("3")));
+        let got = rollout_action(&cluster, &rollout_target(), RolloutAction::Abort, &asked(RolloutAction::Abort)).await;
+        assert_eq!(got, Ok("abort of canary-demo requested".into()));
+        let sent = cluster.patches_status();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].3["metadata"]["resourceVersion"], "3", "the version seen last");
+        // A third: given up, never sent unpinned.
+        let cluster = FakeCluster::new();
+        cluster.insert("rollouts", canary_demo("1"));
+        (0..3).for_each(|_| cluster.conflict_next(None));
+        let got = rollout_action(&cluster, &rollout_target(), RolloutAction::Abort, &asked(RolloutAction::Abort)).await;
+        assert_eq!(got, Err("canary-demo kept changing; try again".into()));
+        assert!(argo::is_refusal(got.as_ref().unwrap_err()), "flashed as a warning");
+        assert!(cluster.patches_status().is_empty());
+        // A conflict whose new state refuses the action: refused.
+        let cluster = FakeCluster::new();
+        cluster.insert("rollouts", canary_demo("1"));
+        let mut aborted = canary_demo("2");
+        aborted.data["status"]["abort"] = serde_json::json!(true);
+        cluster.conflict_next(Some(aborted));
+        let got = rollout_action(&cluster, &rollout_target(), RolloutAction::Abort, &asked(RolloutAction::Abort)).await;
+        assert_eq!(got, Err("canary-demo is already aborted".into()));
+        assert!(cluster.patches_status().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_canary_paused_by_hand_and_at_a_step_is_resumed_then_its_step_cleared() {
+        // Review Focus 3: two patches, in order, each read and pinned on its own
+        // (the fake, as a server, moves the version on with each write).
+        let cluster = FakeCluster::new();
+        cluster.insert("rollouts", paused_by_hand(canary_demo("1")));
+        let asked = argo::rollout_confirm(RolloutAction::Promote, &paused_by_hand(canary_demo("1")));
+        let got = rollout_action(&cluster, &rollout_target(), RolloutAction::Promote, &asked).await;
+        assert_eq!(got, Ok("promote of canary-demo requested".into()));
+        let spec = cluster.patches_merge();
+        assert_eq!(spec.len(), 1);
+        assert_eq!(spec[0].3, pinned(serde_json::json!({"spec": {"paused": false}}), "1"));
+        let status = cluster.patches_status();
+        assert_eq!(status.len(), 1);
+        assert_eq!(status[0].3, pinned(serde_json::json!({"status": {"pauseConditions": null}}), "2"));
+        // A full promote the same way.
+        let cluster = FakeCluster::new();
+        cluster.insert("rollouts", paused_by_hand(canary_demo("5")));
+        let asked = argo::rollout_confirm(RolloutAction::PromoteFull, &paused_by_hand(canary_demo("5")));
+        let got = rollout_action(&cluster, &rollout_target(), RolloutAction::PromoteFull, &asked).await;
+        assert_eq!(got, Ok("full promote of canary-demo requested".into()));
+        assert_eq!(cluster.patches_merge()[0].3, pinned(serde_json::json!({"spec": {"paused": false}}), "5"));
+        assert_eq!(cluster.patches_status()[0].3, pinned(serde_json::json!({"status": {"promoteFull": true}}), "6"));
+    }
+
+    #[tokio::test]
+    async fn a_status_patch_failing_after_the_resume_says_what_was_done() {
+        for (action, text) in [
+            (RolloutAction::Promote, "canary-demo resumed, but its pause step wasn't cleared: "),
+            (RolloutAction::PromoteFull, "canary-demo resumed, but its full promote wasn't requested: "),
+        ] {
+            let mut cluster = FakeCluster::new();
+            cluster.status_forbidden = Some(FORBIDDEN.into());
+            cluster.insert("rollouts", paused_by_hand(canary_demo("1")));
+            let asked = argo::rollout_confirm(action, &paused_by_hand(canary_demo("1")));
+            let got = rollout_action(&cluster, &rollout_target(), action, &asked).await;
+            assert_eq!(got, Err(format!("{text}{FORBIDDEN}")));
+            assert_eq!(cluster.patches_merge().len(), 1, "resumed");
+            assert!(cluster.patches_status().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_timeout_after_the_resume_says_what_was_done() {
+        let mut cluster = FakeCluster::new();
+        cluster.status_hanging = true;
+        cluster.insert("rollouts", paused_by_hand(canary_demo("1")));
+        let asked = argo::rollout_confirm(RolloutAction::Promote, &paused_by_hand(canary_demo("1")));
+        let limit = Duration::from_millis(50);
+        let got = rollout_action_within(&cluster, &rollout_target(), RolloutAction::Promote, &asked, limit).await;
+        assert_eq!(got, Err("canary-demo resumed, but its pause step wasn't cleared: timed out".into()));
+        assert_eq!(cluster.patches_merge().len(), 1, "resumed");
+        // Before any change: just timed out.
+        let mut cluster = FakeCluster::new();
+        cluster.status_hanging = true;
+        cluster.insert("rollouts", canary_demo("1"));
+        let abort = argo::rollout_confirm(RolloutAction::Abort, &canary_demo("1"));
+        let got = rollout_action_within(&cluster, &rollout_target(), RolloutAction::Abort, &abort, limit).await;
+        assert_eq!(got, Err("timed out".into()));
+    }
+
+    #[tokio::test]
+    async fn a_pause_that_changed_after_the_resume_is_not_cleared() {
+        // Moved on to another step between the resume and the status patch.
+        let cluster = FakeCluster::new();
+        cluster.insert("rollouts", paused_by_hand(canary_demo("1")));
+        let mut later = canary_demo("9");
+        later.data["status"]["currentStepIndex"] = serde_json::json!(3);
+        cluster.after_next_patch(later);
+        let asked = argo::rollout_confirm(RolloutAction::Promote, &paused_by_hand(canary_demo("1")));
+        let got = rollout_action(&cluster, &rollout_target(), RolloutAction::Promote, &asked).await;
+        assert_eq!(
+            got,
+            Err("canary-demo resumed, but its pause step wasn't cleared: canary-demo changed since you confirmed; try again"
+                .into())
+        );
+        assert_eq!(cluster.patches_merge().len(), 1);
+        assert!(cluster.patches_status().is_empty());
+        // Paused for another reason now.
+        let cluster = FakeCluster::new();
+        cluster.insert("rollouts", paused_by_hand(canary_demo("1")));
+        let mut other = canary_demo("9");
+        other.data["status"]["pauseConditions"] =
+            serde_json::json!([{"reason": "InconclusiveAnalysisRun", "startTime": "2026-12-11T09:01:00Z"}]);
+        cluster.after_next_patch(other);
+        let got = rollout_action(&cluster, &rollout_target(), RolloutAction::Promote, &asked).await;
+        assert!(got.unwrap_err().ends_with("changed since you confirmed; try again"));
+        assert!(cluster.patches_status().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_rollout_read_without_a_resource_version_is_never_patched() {
+        let cluster = FakeCluster::new();
+        let mut unversioned = canary_demo("1");
+        unversioned.metadata.resource_version = None;
+        cluster.insert("rollouts", unversioned);
+        let got = rollout_action(&cluster, &rollout_target(), RolloutAction::Abort, &asked(RolloutAction::Abort)).await;
+        assert_eq!(got, Err("canary-demo was read without a resourceVersion; nothing sent".into()));
+        assert!(cluster.patches_status().is_empty() && cluster.patches_merge().is_empty());
+    }
+
+    const FORBIDDEN: &str = "rollouts.argoproj.io \"canary-demo\" is forbidden: User \"dev\" cannot patch resource \"rollouts/status\" in API group \"argoproj.io\" in the namespace \"default\"";
+
+    #[tokio::test]
+    async fn a_forbidden_rollout_patch_gives_the_servers_message_as_a_warning_and_no_retry() {
+        let mut cluster = FakeCluster::new();
+        cluster.status_forbidden = Some(FORBIDDEN.into());
+        cluster.insert("rollouts", canary_demo("1"));
+        let got = rollout_action(&cluster, &rollout_target(), RolloutAction::Abort, &asked(RolloutAction::Abort)).await;
+        assert_eq!(got, Err(FORBIDDEN.into()));
+        assert!(argo::is_refusal(got.as_ref().unwrap_err()), "flashed as a warning");
+        assert!(cluster.patches_status().is_empty());
+    }
+
+    #[tokio::test]
+    async fn read_only_refuses_a_rollout_action_at_the_cluster_too() {
+        let cluster = FakeCluster::new();
+        cluster.insert("rollouts", canary_demo("1"));
+        cluster.set_readonly(true);
+        let got = rollout_action(&cluster, &rollout_target(), RolloutAction::Abort, &asked(RolloutAction::Abort)).await;
+        assert!(got.unwrap_err().contains("read-only"));
+        assert!(cluster.patches_status().is_empty());
     }
 
     #[tokio::test]
