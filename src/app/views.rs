@@ -40,6 +40,23 @@ pub enum TableMode {
     /// An Argo CD Application's deploys, from its watched `status.history`;
     /// a row is a deploy, not an object.
     AppHistory { app: ObjectRef },
+    /// A Rollout's, Deployment's, StatefulSet's or DaemonSet's revisions,
+    /// from the ReplicaSets or ControllerRevisions it owns; a row is a
+    /// revision, not an object.
+    WorkloadHistory { workload: ObjectRef },
+    /// `:helm`: the Helm releases, from their records; a row is a release,
+    /// not an object.
+    Releases,
+    /// A Helm release's revisions, from its records.
+    ReleaseHistory { namespace: String, name: String },
+}
+
+impl TableMode {
+    /// A history: rows are revisions (or deploys), newest first, the one
+    /// running led by `●`.
+    pub fn is_history(&self) -> bool {
+        matches!(self, Self::AppHistory { .. } | Self::WorkloadHistory { .. } | Self::ReleaseHistory { .. })
+    }
 }
 
 pub struct TableView {
@@ -106,7 +123,7 @@ impl TableView {
     /// app when what it was opened from doesn't: "microservice-a › history".
     pub fn title(&self) -> String {
         match (&self.mode, &self.parent) {
-            (TableMode::AppHistory { .. }, Some(p)) => format!("{p} › {}", self.base_title()),
+            (m, Some(p)) if m.is_history() => format!("{p} › {}", self.base_title()),
             (_, Some(p)) => format!("{} {p}", self.base_title()),
             (_, None) => self.base_title(),
         }
@@ -114,12 +131,15 @@ impl TableView {
 
     /// "pods(shop)", "pods(all)", "nodes", "containers(shop/web-1)", an
     /// app's resources by the app's name, after `applications(argocd)`, and
-    /// its deploys as "history".
+    /// its deploys (or a workload's or release's revisions) as "history",
+    /// and `:helm` as "helm(shop)".
     pub fn base_title(&self) -> String {
         match (&self.mode, &self.namespace, self.kind.namespaced) {
             (TableMode::Contexts, ..) => "contexts".to_owned(),
             (TableMode::AppResources { app }, ..) => app.name.clone(),
-            (TableMode::AppHistory { .. }, ..) => "history".to_owned(),
+            (m, ..) if m.is_history() => "history".to_owned(),
+            (TableMode::Releases, Some(ns), _) => format!("helm({ns})"),
+            (TableMode::Releases, None, _) => "helm(all)".to_owned(),
             (TableMode::Forwards, ..) => "portforwards".to_owned(),
             (TableMode::Containers { pod }, ns, _) => format!("containers({}/{pod})", ns.as_deref().unwrap_or("")),
             (_, _, false) => self.kind.plural.clone(),
@@ -132,6 +152,7 @@ impl TableView {
     pub fn shows_namespace(&self) -> bool {
         match self.mode {
             TableMode::AppResources { .. } => true,
+            TableMode::Releases => self.namespace.is_none(),
             _ => self.mode == TableMode::Resource && self.kind.namespaced && self.namespace.is_none(),
         }
     }

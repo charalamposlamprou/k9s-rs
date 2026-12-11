@@ -7157,3 +7157,357 @@ fn h_on_a_child_app_among_an_apps_resources_opens_the_childs_history() {
     assert_eq!(crumbs(&app), ["applications(argocd)", "root-app", "history"]);
     assert!(app.flash.is_none(), "no warning about the row");
 }
+
+// ---- a workload's and a Helm release's history --------------------------------
+
+/// A workload of `plural` (`kind`) named `name` in `shop`.
+fn workload(group: &str, kind: &str, name: &str) -> kube::core::DynamicObject {
+    let api = if group.is_empty() { "v1".to_owned() } else { format!("{group}/v1") };
+    serde_json::from_value(serde_json::json!({
+        "apiVersion": api, "kind": kind,
+        "metadata": {"name": name, "namespace": "shop", "uid": format!("{name}-uid")},
+        "spec": {"selector": {"matchLabels": {"app": name}}}, "status": {}
+    }))
+    .unwrap()
+}
+
+/// `:<plural>` in `shop` on a cluster serving Applications and Rollouts,
+/// listing `objs`.
+fn workloads(plural: &str, objs: &[kube::core::DynamicObject], readonly: bool) -> App {
+    let mut app = App::new(FakeCluster::info(), "shop".into(), readonly);
+    app.start();
+    let mut kinds = Registry::builtin().kinds().to_vec();
+    kinds.push(argo_kind("Application", "applications"));
+    kinds.push(argo_kind("Rollout", "rollouts"));
+    app.update(AppEvent::Discovered { kinds, fresh: true });
+    type_str(&mut app, &format!(":{plural}\n"));
+    let columns = top_table(&app).model.columns.clone();
+    set_rows(&mut app, objs.iter().map(|o| Arc::new(columns.project(o))).collect());
+    app
+}
+
+/// The source of the one history watch `effects` start.
+fn history_source(effects: &[Effect]) -> crate::feed::history::HistorySource {
+    match effects {
+        [Effect::WatchHistory { source, .. }] => (**source).clone(),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Revisions 3 (current, two images), 2 and 1, as a workload history's feed sends them.
+fn three_revisions() -> Vec<RowRef> {
+    use crate::model::revisions::{Revision, WorkloadKind, revision_rows};
+    let rev = |revision: i64, images: &[&str], current: bool| Revision {
+        revision,
+        created: Some(1_000 + revision),
+        images: images.iter().map(|s| s.to_string()).collect(),
+        pods: Some((u8::from(current).into(), u8::from(current).into())),
+        state: if current { "current" } else { "old" },
+        current,
+    };
+    let revs = [rev(3, &["nginx:1.27.3", "envoy:1.30"], true), rev(2, &["nginx:1.27.2"], false), rev(1, &[], false)];
+    revision_rows(WorkloadKind::Deployment, &revs)
+}
+
+fn rows_arrive(app: &mut App, rows: Vec<RowRef>, relist: bool) {
+    let id = top_table(app).id;
+    app.update(AppEvent::Rows { view: id, rows, relist, at: Instant::now() });
+}
+
+#[test]
+fn h_on_each_workload_kind_opens_its_history_and_esc_stops_it() {
+    use crate::feed::history::HistorySource;
+    use crate::model::revisions::WorkloadKind;
+    let kinds = [
+        ("deployments", "apps", "Deployment", WorkloadKind::Deployment, "replicasets"),
+        ("statefulsets", "apps", "StatefulSet", WorkloadKind::StatefulSet, "controllerrevisions"),
+        ("daemonsets", "apps", "DaemonSet", WorkloadKind::DaemonSet, "controllerrevisions"),
+        ("rollouts", "argoproj.io", "Rollout", WorkloadKind::Rollout, "replicasets"),
+    ];
+    for (plural, group, kind, wk, owned_plural) in kinds {
+        for readonly in [false, true] {
+            let mut app = workloads(plural, &[workload(group, kind, "web")], readonly);
+            let effects = type_str(&mut app, "h");
+            let HistorySource::Workload { kind: k, workload, owned, namespace, name } = history_source(&effects) else {
+                panic!("{plural}")
+            };
+            assert_eq!((k, workload.plural.as_str(), owned.plural.as_str()), (wk, plural, owned_plural));
+            assert_eq!((namespace.as_str(), name.as_str()), ("shop", "web"));
+            assert!(matches!(&top_table(&app).mode, TableMode::WorkloadHistory { workload } if workload.name == "web"));
+            assert_eq!(crumbs(&app), [format!("{plural}(shop)"), "web › history".to_owned()], "{plural}");
+            let id = top_table(&app).id;
+            let effects = app.update(key(KeyCode::Esc));
+            assert!(matches!(effects[..], [Effect::Unwatch(v)] if v == id), "{effects:?}");
+            assert_eq!(top_table(&app).mode, TableMode::Resource);
+        }
+    }
+}
+
+#[test]
+fn h_in_a_workloads_explain_opens_its_history() {
+    let mut app = workloads("rollouts", &[workload("argoproj.io", "Rollout", "microservice-a")], true);
+    type_str(&mut app, "X");
+    let effects = type_str(&mut app, "h");
+    let crate::feed::history::HistorySource::Workload { name, .. } = history_source(&effects) else { panic!() };
+    assert_eq!(name, "microservice-a");
+    assert_eq!(crumbs(&app), ["rollouts(shop)", "explain rollout/microservice-a", "microservice-a › history"]);
+}
+
+#[test]
+fn h_among_an_apps_resources_routes_by_row() {
+    let mut root = argo_application(
+        "root-app",
+        serde_json::json!([
+            {"group":"apps","kind":"Deployment","name":"web","namespace":"shop","status":"Synced","version":"v1","health":{"status":"Healthy"}},
+            {"group":"argoproj.io","kind":"Rollout","name":"microservice-a","namespace":"apps","status":"Synced","version":"v1alpha1","health":{"status":"Healthy"}},
+            {"group":"apps","kind":"Deployment","name":"gone","namespace":"shop","status":"OutOfSync","version":"v1","health":{"status":"Missing"}},
+            {"kind":"Service","name":"web","namespace":"shop","status":"Synced","version":"v1","health":{"status":"Healthy"}},
+            {"group":"argoproj.io","kind":"Application","name":"child","namespace":"argocd","status":"Synced","version":"v1alpha1"}
+        ]),
+    );
+    root.data["status"]["history"] = serde_json::json!([history_entry(0, REV_A, GITHUB_REPO)]);
+    let mut app = applications_with_rollouts(std::slice::from_ref(&root));
+    resources_of(&mut app, &root);
+    let select = |app: &mut App, kind: &str, name: &str| {
+        type_str(app, "g");
+        while {
+            let r = top_table(app).model.selected().unwrap();
+            !(r.cells[0] == kind && r.name == name)
+        } {
+            type_str(app, "j");
+        }
+    };
+    let opened = |app: &mut App| {
+        let effects = type_str(app, "h");
+        let what = match &effects[..] {
+            [Effect::WatchHistory { source, .. }] => match &**source {
+                crate::feed::history::HistorySource::Workload { workload, name, namespace, .. } => {
+                    format!("{} {namespace}/{name}", workload.plural)
+                }
+                other => panic!("{other:?}"),
+            },
+            [Effect::Watch { params, .. }] => format!("app {}", params.field_selector.clone().unwrap_or_default()),
+            other => panic!("{other:?}"),
+        };
+        let crumbs = crumbs(app);
+        app.update(key(KeyCode::Esc));
+        (what, crumbs.last().cloned().unwrap())
+    };
+    select(&mut app, "Deployment", "web");
+    assert_eq!(opened(&mut app), ("deployments shop/web".to_owned(), "web › history".to_owned()));
+    select(&mut app, "Rollout", "microservice-a");
+    assert_eq!(opened(&mut app), ("rollouts apps/microservice-a".to_owned(), "microservice-a › history".to_owned()));
+    select(&mut app, "Application", "child");
+    assert_eq!(opened(&mut app), ("app metadata.name=child".to_owned(), "child › history".to_owned()));
+    // Not there yet, or not a workload: the app's own.
+    for (kind, name) in [("Deployment", "gone"), ("Service", "web")] {
+        select(&mut app, kind, name);
+        assert_eq!(opened(&mut app), ("app metadata.name=root-app".to_owned(), "history".to_owned()), "{kind}");
+    }
+    assert!(app.flash.is_none(), "no warning about the row");
+}
+
+#[test]
+fn h_on_kinds_without_history_does_nothing() {
+    for plural in ["replicasets", "services", "configmaps", "jobs"] {
+        let mut app = workloads(plural, &[workload("apps", "ReplicaSet", "web")], false);
+        assert!(type_str(&mut app, "h").is_empty(), "{plural}");
+        assert_eq!(app.views.len(), 1);
+    }
+}
+
+#[test]
+fn a_workload_history_lists_revisions_newest_first_and_updates_live() {
+    let mut app = workloads("deployments", &[workload("apps", "Deployment", "web")], false);
+    type_str(&mut app, "h");
+    rows_arrive(&mut app, three_revisions()[1..].to_vec(), true);
+    assert_eq!(revisions(&app), ["2", "1"]);
+    type_str(&mut app, "j");
+    // A new ReplicaSet: on top, the cursor staying on its revision.
+    rows_arrive(&mut app, three_revisions(), false);
+    assert_eq!(revisions(&app), ["3", "2", "1"]);
+    assert_eq!(top_table(&app).model.selected().unwrap().key, "1");
+}
+
+#[test]
+fn c_copies_a_revisions_images_one_per_line() {
+    for readonly in [false, true] {
+        let mut app = workloads("deployments", &[workload("apps", "Deployment", "web")], readonly);
+        type_str(&mut app, "h");
+        rows_arrive(&mut app, three_revisions(), true);
+        assert_eq!(copied(&mut app, "c"), ("nginx:1.27.3\nenvoy:1.30".to_owned(), None));
+        type_str(&mut app, "j");
+        assert_eq!(copied(&mut app, "c"), ("nginx:1.27.2".to_owned(), None));
+        type_str(&mut app, "j");
+        assert!(type_str(&mut app, "c").is_empty(), "no images known");
+        assert_eq!(flashed(&app), "revision 1 names no images");
+    }
+}
+
+#[test]
+fn a_revision_or_release_is_not_an_object_so_object_keys_only_say_so() {
+    /// The command to start from, how the view is opened, and what object keys say there.
+    type Opened = (&'static str, fn(&mut App), &'static str);
+    let open: [Opened; 3] = [
+        (
+            "deployments",
+            |app| {
+                type_str(app, "h");
+                rows_arrive(app, three_revisions(), true);
+            },
+            "a revision isn't an object: c copies its images",
+        ),
+        ("helm", |app| rows_arrive(app, helm_rows(), true), "a release isn't an object: enter opens its history"),
+        (
+            "helm",
+            |app| {
+                rows_arrive(app, helm_rows(), true);
+                type_str(app, "\n");
+                rows_arrive(app, three_revisions(), true);
+            },
+            "a revision isn't an object: c copies its number",
+        ),
+    ];
+    for (plural, open, said) in open {
+        for readonly in [false, true] {
+            let mut app = workloads(plural, &[workload("apps", "Deployment", "web")], readonly);
+            open(&mut app);
+            let depth = app.views.len();
+            let mut object_keys = vec!["y", "d", "X", "E", "l", "p", "e", "s", "r", "R", "t", "J", "F", "a", " "];
+            if plural == "deployments" || depth == 2 {
+                object_keys.push("\n");
+            }
+            for k in object_keys {
+                app.flash = None;
+                assert!(type_str(&mut app, k).is_empty(), "{said}: {k}");
+                assert_eq!(app.views.len(), depth, "{k}");
+                assert!(app.overlay.is_none(), "{k}");
+                if k != " " {
+                    assert_eq!(flashed(&app), said, "{k}");
+                }
+            }
+            for k in [ctrl('d'), ctrl('k'), ctrl('l')] {
+                assert!(app.update(k).is_empty());
+                assert!(app.overlay.is_none());
+            }
+            assert_eq!(top_table(&app).model.marked_count(), 0);
+        }
+    }
+}
+
+/// Two releases, as `:helm`'s feed sends them.
+fn helm_rows() -> Vec<RowRef> {
+    ["shop/api", "shop/web"]
+        .iter()
+        .map(|k| {
+            let (ns, name) = k.split_once('/').unwrap();
+            Arc::new(Row {
+                key: k.to_string(),
+                namespace: ns.into(),
+                name: name.into(),
+                cells: vec!["2".into(), "deployed".into(), "web-1.0.0".into(), "1.27".into(), "-".into()].into(),
+                ..Row::default()
+            })
+        })
+        .collect()
+}
+
+#[test]
+fn colon_helm_lists_the_releases_here_or_everywhere() {
+    use crate::feed::history::HistorySource;
+    for readonly in [false, true] {
+        let mut app = workloads("pods", &[], readonly);
+        let effects = type_str(&mut app, ":helm\n");
+        let source = effects.iter().find_map(|e| match e {
+            Effect::WatchHistory { source, .. } => Some((**source).clone()),
+            _ => None,
+        });
+        let Some(HistorySource::Helm { secrets, configmaps, namespace, release }) = source else {
+            panic!("{effects:?}")
+        };
+        assert_eq!((secrets.plural.as_str(), configmaps.plural.as_str()), ("secrets", "configmaps"));
+        assert_eq!((namespace.as_deref(), release), (Some("shop"), None));
+        assert!(effects.iter().any(|e| matches!(e, Effect::Unwatch(_))), "in place of the views open");
+        assert_eq!(top_table(&app).mode, TableMode::Releases);
+        assert_eq!(crumbs(&app), ["helm(shop)"]);
+        let effects = type_str(&mut app, ":helm -A /web\n");
+        let source = effects.iter().find_map(|e| match e {
+            Effect::WatchHistory { source, .. } => Some(source),
+            _ => None,
+        });
+        let Some(source) = source else { panic!("{effects:?}") };
+        assert!(matches!(&**source, HistorySource::Helm { namespace: None, release: None, .. }));
+        assert_eq!(crumbs(&app), ["helm(all)"]);
+        assert!(top_table(&app).shows_namespace());
+        assert_eq!(top_table(&app).model.filter().unwrap().raw, "web");
+    }
+}
+
+#[test]
+fn enter_or_h_on_a_release_opens_its_history() {
+    use crate::feed::history::HistorySource;
+    for k in ["\n", "h"] {
+        let mut app = workloads("pods", &[], true);
+        type_str(&mut app, ":helm -A\n");
+        rows_arrive(&mut app, helm_rows(), true);
+        type_str(&mut app, "j");
+        let effects = type_str(&mut app, k);
+        let source = history_source(&effects);
+        let HistorySource::Helm { namespace, release, .. } = source else { panic!() };
+        assert_eq!((namespace.as_deref(), release.as_deref()), (Some("shop"), Some("web")));
+        assert!(matches!(&top_table(&app).mode, TableMode::ReleaseHistory { namespace, name }
+            if namespace == "shop" && name == "web"));
+        assert_eq!(crumbs(&app), ["helm(all)", "web › history"]);
+        // `c` copies the revision, as `helm rollback` takes it.
+        rows_arrive(&mut app, three_revisions(), true);
+        assert_eq!(copied(&mut app, "c"), ("3".to_owned(), None));
+        assert!(type_str(&mut app, "h").is_empty());
+        app.update(key(KeyCode::Esc));
+        assert_eq!(top_table(&app).mode, TableMode::Releases);
+    }
+}
+
+#[test]
+fn a_refused_release_list_says_why() {
+    let mut app = workloads("pods", &[], false);
+    type_str(&mut app, ":helm\n");
+    let id = top_table(&app).id;
+    let message = "secrets is forbidden: User \"dev\" cannot list resource \"secrets\" in the namespace \"shop\"";
+    app.update(AppEvent::WatchHealth { view: id, health: WatchHealth::Forbidden { message: message.into() } });
+    assert!(matches!(&top_table(&app).health, WatchHealth::Forbidden { message: m } if m == message));
+    assert!(type_str(&mut app, "\n").is_empty(), "nothing to open");
+}
+
+#[test]
+fn a_context_switch_stops_the_history_watches() {
+    let mut app = workloads("deployments", &[workload("apps", "Deployment", "web")], false);
+    type_str(&mut app, "h");
+    let ids: Vec<ViewId> = app.views.iter().map(View::id).collect();
+    let other = ClusterInfo { context: "kind-other".into(), namespace: "infra".into(), ..FakeCluster::info() };
+    let effects = app.update(AppEvent::ContextSwitched {
+        info: other,
+        contexts: Vec::new(),
+        settings: Box::default(),
+        remembered: Remembered::default(),
+    });
+    for id in ids {
+        assert!(effects.iter().any(|e| matches!(e, Effect::Unwatch(v) if *v == id)), "{id}: {effects:?}");
+    }
+}
+
+#[test]
+fn namespace_keys_reopen_the_release_list_there() {
+    let mut app = workloads("pods", &[], false);
+    app.favorites = vec!["shop".into(), "prod".into()];
+    type_str(&mut app, ":helm\n");
+    let effects = type_str(&mut app, "2");
+    let source = effects.iter().find_map(|e| match e {
+        Effect::WatchHistory { source, .. } => Some(source),
+        _ => None,
+    });
+    let Some(source) = source else { panic!("{effects:?}") };
+    assert!(matches!(&**source, crate::feed::history::HistorySource::Helm { namespace: Some(ns), .. } if ns == "prod"));
+    assert_eq!(crumbs(&app), ["helm(prod)"]);
+    type_str(&mut app, "0");
+    assert_eq!(crumbs(&app), ["helm(all)"]);
+}

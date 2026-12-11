@@ -319,6 +319,8 @@ fn pod_key(obj: &DynamicObject) -> String {
 
 fn in_scope(obj: &DynamicObject, params: &WatchParams) -> bool {
     params.namespace.as_ref().is_none_or(|ns| obj.metadata.namespace.as_ref().is_none_or(|o| o == ns))
+        && params.label_selector.as_deref().is_none_or(|sel| labels_match(obj, sel))
+        && params.field_selector.as_deref().is_none_or(|sel| fields_match(obj, sel))
 }
 
 fn labels_match(obj: &DynamicObject, selector: &str) -> bool {

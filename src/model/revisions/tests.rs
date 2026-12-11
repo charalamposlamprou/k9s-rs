@@ -339,6 +339,7 @@ fn rows_and_columns_per_kind() {
     assert_eq!(cells(&rows[2]), ["1", t1.as_str(), "nginx:1.27.1", "0/0", "old"]);
     assert_eq!(rows.iter().map(|r| r.current).collect::<Vec<_>>(), [true, false, false], "● on the current one");
     assert_eq!((rows[0].key.as_str(), rows[0].name.as_str(), rows[0].created), ("3", "3", Some(NOW - 720)));
+    assert_eq!(&*rows[1].images, ["nginx:1.27.2", "envoy:1.30"], "every image, for c");
 
     let sts = [Revision { revision: 2, created: None, images: vec![], pods: None, state: "current", current: true }];
     assert_eq!(cells(&revision_rows(WorkloadKind::StatefulSet, &sts)[0]), ["2", "", "-", "current"]);

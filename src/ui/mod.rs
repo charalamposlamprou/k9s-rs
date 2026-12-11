@@ -865,7 +865,11 @@ fn key_grid(app: &App) -> KeyGrid {
             let enter = match &t.mode {
                 _ if refused => None,
                 TableMode::Contexts => Some("switch"),
-                TableMode::Forwards | TableMode::AppHistory { .. } => None,
+                TableMode::Forwards
+                | TableMode::AppHistory { .. }
+                | TableMode::WorkloadHistory { .. }
+                | TableMode::ReleaseHistory { .. } => None,
+                TableMode::Releases => Some("history"),
                 TableMode::Containers { .. } => Some("logs"),
                 TableMode::AppResources { .. } => Some("open"),
                 TableMode::Resource => Some(if t.kind.is("", "nodes") { "pods" } else { "open" }),
@@ -922,6 +926,11 @@ fn key_grid(app: &App) -> KeyGrid {
                 TableMode::AppHistory { .. } => {
                     look.push(col(ALWAYS, [h("c", "compare link"), h("C", "commit link")]));
                 }
+                // A row is a revision: its images, nothing else.
+                TableMode::WorkloadHistory { .. } => look.push(col(ALWAYS, [h("c", "copy images")])),
+                TableMode::ReleaseHistory { .. } => look.push(col(ALWAYS, [h("c", "copy revision")])),
+                // A row is a release: its history.
+                TableMode::Releases => look.push(col(ALWAYS, [h("h", "history"), hint("c", "copy", LOW)])),
                 TableMode::Containers { .. } => {
                     let (slot, width) = look_slot(true, restarted, true).expect("explain is on");
                     g.slot = width;
@@ -951,12 +960,12 @@ fn key_grid(app: &App) -> KeyGrid {
                     if kk.events {
                         more.push(hint("F", "fullscreen", LOWEST));
                     }
-                    if kk.argo_app {
+                    if kk.history {
                         more.push(hint("h", "history", MEDIUM));
                     }
                     more.push(hint("c", "copy", LOW));
-                    // Ranked by its best key: an app's history.
-                    look.push(col(if kk.argo_app { MEDIUM } else { LOW }, more));
+                    // Ranked by its best key: a history.
+                    look.push(col(if kk.history { MEDIUM } else { LOW }, more));
                     change.extend(change_cols(kk));
                 }
             }
@@ -1017,7 +1026,7 @@ fn key_grid(app: &App) -> KeyGrid {
                 wrap.push(hint("r", "refresh", LOW));
             }
             let mut last = vec![hint("F", "fullscreen", LOWEST)];
-            if e.target.kind.is("argoproj.io", "applications") {
+            if help::KindKeys::of(&e.target.kind).history {
                 last.insert(0, hint("h", "history", MEDIUM));
             }
             look.extend([

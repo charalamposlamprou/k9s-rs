@@ -656,8 +656,9 @@ fn help_scrolls_when_the_screen_is_too_short() {
     keys(&mut app, "j".repeat(40).as_str());
     let end = render_at(&mut app, 120, 24);
     assert!(end.contains("a color skin") && end.contains("quit") && !end.contains("open: pods of"), "{end}");
-    // The Logs section grew a line, so one more step up than it once took.
-    keys(&mut app, "kk");
+    // The Logs and Commands sections grew a line each, so two more steps up
+    // than it once took.
+    keys(&mut app, "kkk");
     let up = render_at(&mut app, 120, 24);
     assert!(up.contains("sort by name"), "k scrolls back up: {up}");
 }
@@ -3707,6 +3708,17 @@ fn every_key_in_the_grid_is_in_help_with_its_meaning() {
     keys(&mut argo, "\n");
     watched(&mut argo, &obj);
     check(&argo, "an app's resources");
+    // Histories: a workload's, the Helm releases, a release's.
+    let mut ro = rollout_history();
+    check(&ro, "a rollout's history");
+    press(&mut ro, KeyCode::Esc);
+    keys(&mut ro, "X");
+    check(&ro, "a rollout's explain");
+    let mut helm = helm_releases();
+    check(&helm, ":helm");
+    keys(&mut helm, "\n");
+    rows_on_top(&mut helm, release_revisions());
+    check(&helm, "a release's history");
 }
 
 /// A Secret's YAML on top.
@@ -5068,7 +5080,7 @@ fn grid_hint(app: &App, key: &str) -> Option<String> {
 }
 
 #[test]
-fn h_history_is_offered_on_applications_only_and_c_big_c_in_the_history() {
+fn h_history_is_offered_on_applications_and_c_big_c_in_the_history() {
     let obj = microservice_a();
     for readonly in [false, true] {
         let mut app = argo_table("applications", std::slice::from_ref(&obj));
@@ -5096,7 +5108,7 @@ fn h_history_is_offered_on_applications_only_and_c_big_c_in_the_history() {
     assert_eq!(grid_hint(&pods, "h"), None);
     assert!(!help::flat(&pods).iter().any(|(k, _)| *k == "h"));
     keys(&mut pods, ":rollouts\n");
-    assert_eq!(grid_hint(&pods, "h"), None);
+    assert_eq!(grid_hint(&pods, "h").as_deref(), Some("history"), "a workload's");
 }
 
 #[test]
@@ -5113,4 +5125,169 @@ fn the_current_deploy_is_marked_only_when_it_is_the_synced_revision() {
     assert!(lead(&mut app).contains('●'), "{}", render_at(&mut app, 120, 8));
     let second = render_at(&mut app, 120, 8).lines().nth(4).unwrap().chars().take(4).collect::<String>();
     assert!(!second.contains('●'), "only the newest");
+}
+
+// ---- a workload's and a Helm release's history -------------------------------
+
+/// The user's `microservice-a`: a Rollout mid-canary.
+fn microservice_a_rollout() -> serde_json::Value {
+    serde_json::json!({
+        "apiVersion": "argoproj.io/v1alpha1", "kind": "Rollout",
+        "metadata": {"name": "microservice-a", "namespace": "apps", "uid": "ro-a"},
+        "spec": {"selector": {"matchLabels": {"app": "microservice-a"}}, "strategy": {"canary": {"steps": [{"setWeight": 20}, {"pause": {}}]}}},
+        "status": {"stableRS": "6d4f8b9c7", "currentPodHash": "5c9d7f6b8", "phase": "Paused"}
+    })
+}
+
+/// Rows on the table on top, as its feed would send them.
+fn rows_on_top(app: &mut App, rows: Vec<crate::model::row::RowRef>) {
+    app.update(AppEvent::Rows { view: top_id(app), rows, relist: true, at: std::time::Instant::now() });
+}
+
+/// `:rollouts`, `h` on microservice-a: its canary, stable and old revisions.
+fn rollout_history() -> App {
+    use crate::model::revisions::{Revision, WorkloadKind, revision_rows};
+    let mut app = argo_table("rollouts", &[microservice_a_rollout()]);
+    keys(&mut app, "h");
+    let rev = |revision: i64, ago: i64, images: &[&str], pods: (i64, i64), state: &'static str| Revision {
+        revision,
+        created: Some(T0 + 25 * 3600 - ago),
+        images: images.iter().map(|s| s.to_string()).collect(),
+        pods: Some(pods),
+        state,
+        current: state == "stable",
+    };
+    let revs = [
+        rev(5, 720, &["ghcr.io/acme/microservice-a:1.4.0"], (1, 1), "canary"),
+        rev(4, 3 * 86400, &["ghcr.io/acme/microservice-a:1.3.2", "envoy:1.30"], (4, 4), "stable"),
+        rev(3, 6 * 86400, &["ghcr.io/acme/microservice-a:1.3.1"], (0, 0), "old"),
+    ];
+    rows_on_top(&mut app, revision_rows(WorkloadKind::Rollout, &revs));
+    app
+}
+
+#[test]
+fn a_rollouts_history() {
+    let mut app = rollout_history();
+    insta::assert_snapshot!(render_at(&mut app, 120, 10));
+}
+
+/// Release rows: `web` decoded, `broken` not (no chart, no time).
+fn helm_releases() -> App {
+    let mut app = argo_table("pods", &[]);
+    keys(&mut app, ":helm -A\n");
+    let row = |ns: &str, name: &str, cells: [&str; 5], health| {
+        Arc::new(Row {
+            key: format!("{ns}/{name}"),
+            namespace: ns.into(),
+            name: name.into(),
+            cells: cells.map(str::to_owned).to_vec().into(),
+            health,
+            ..Row::default()
+        })
+    };
+    let at = (T0 + 25 * 3600 - 300).to_string();
+    rows_on_top(
+        &mut app,
+        vec![
+            row("shop", "broken", ["1", "deployed", "-", "-", "-"], Health::Ok),
+            row("shop", "web", ["3", "failed", "web-1.3.0", "1.27.3", &at], Health::Error),
+        ],
+    );
+    app
+}
+
+fn release_revisions() -> Vec<crate::model::row::RowRef> {
+    let row = |v: &str, ago: i64, status: &str, description: &str, health| {
+        Arc::new(Row {
+            key: v.into(),
+            namespace: "shop".into(),
+            name: v.into(),
+            cells: vec![
+                v.into(),
+                (T0 + 25 * 3600 - ago).to_string(),
+                status.into(),
+                format!("web-1.{v}.0"),
+                "1.27.3".into(),
+                description.into(),
+            ]
+            .into(),
+            health,
+            current: status == "deployed",
+            ..Row::default()
+        })
+    };
+    vec![
+        row("3", 300, "failed", "Upgrade \"web\" failed: context deadline exceeded", Health::Error),
+        row("2", 3600, "deployed", "Upgrade complete", Health::Ok),
+        row("1", 7200, "superseded", "Install complete", Health::Ok),
+    ]
+}
+
+#[test]
+fn helm_releases_and_a_releases_history() {
+    let mut app = helm_releases();
+    let screen = render_at(&mut app, 120, 9);
+    assert!(!screen.contains("<none>"), "an unknown time is a dash: {screen}");
+    insta::assert_snapshot!("helm_releases", screen);
+    keys(&mut app, "j\n");
+    rows_on_top(&mut app, release_revisions());
+    insta::assert_snapshot!("helm_release_history", render_at(&mut app, 120, 9));
+}
+
+#[test]
+fn h_history_is_offered_on_workloads_and_their_explain_and_c_in_their_history() {
+    for plural in ["deployments", "statefulsets", "daemonsets", "rollouts"] {
+        let mut app = argo_table(plural, &[]);
+        assert_eq!(grid_hint(&app, "h").as_deref(), Some("history"), "{plural}");
+        assert!(help::flat(&app).iter().any(|(k, d)| *k == "h" && d.contains("revisions")), "{plural}");
+        app.readonly = true;
+        assert_eq!(grid_hint(&app, "h").as_deref(), Some("history"), "{plural} read-only");
+    }
+    for plural in ["replicasets", "jobs", "services"] {
+        let app = argo_table(plural, &[]);
+        assert_eq!(grid_hint(&app, "h"), None, "{plural}");
+    }
+    let mut app = rollout_history();
+    assert_eq!(grid_hint(&app, "c").as_deref(), Some("copy images"));
+    for k in ["h", "y", "d", "X", "l", "e", "s", "^d", "space", "enter", "p", "a"] {
+        assert_eq!(grid_hint(&app, k), None, "history: {k}");
+    }
+    press(&mut app, KeyCode::Esc);
+    keys(&mut app, "X");
+    assert_eq!(grid_hint(&app, "h").as_deref(), Some("history"), "explain");
+    let mut helm = helm_releases();
+    assert_eq!(grid_hint(&helm, "enter").as_deref(), Some("history"));
+    assert_eq!(grid_hint(&helm, "h").as_deref(), Some("history"));
+    for k in ["y", "d", "X", "l", "e", "s", "^d", "space"] {
+        assert_eq!(grid_hint(&helm, k), None, ":helm: {k}");
+    }
+    keys(&mut helm, "\n");
+    assert_eq!(grid_hint(&helm, "c").as_deref(), Some("copy revision"));
+    assert_eq!(grid_hint(&helm, "enter"), None);
+}
+
+#[test]
+fn a_refused_release_list_shows_the_servers_reason() {
+    let mut app = argo_table("pods", &[]);
+    keys(&mut app, ":helm shop\n");
+    let message = "secrets is forbidden: User \"dev\" cannot list resource \"secrets\" in API group \"\" in the namespace \"shop\"";
+    app.update(AppEvent::WatchHealth {
+        view: top_id(&app),
+        health: crate::feed::WatchHealth::Forbidden { message: message.into() },
+    });
+    let screen = render_at(&mut app, 120, 10);
+    assert!(screen.contains("no access: list releases in shop"), "{screen}");
+    assert!(screen.contains("cannot list resource"), "{screen}");
+}
+
+#[test]
+fn an_empty_history_and_release_list_say_so() {
+    let mut app = argo_table("deployments", &[]);
+    keys(&mut app, ":helm shop\n");
+    rows_on_top(&mut app, Vec::new());
+    assert!(render_at(&mut app, 100, 10).contains("no releases in shop"));
+    let mut app = rollout_history();
+    rows_on_top(&mut app, Vec::new());
+    assert!(render_at(&mut app, 100, 10).contains("no revisions found"));
 }

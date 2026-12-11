@@ -19,6 +19,11 @@ pub enum Command {
     Config,
     /// `:skin [name]`
     Skin(Option<String>),
+    /// `:helm [namespace|all|-A] [/filter]`: the Helm releases.
+    Helm {
+        namespace: Option<NsArg>,
+        filter: Option<String>,
+    },
     /// `:<resource> [namespace|all|-A] [/filter] [label=selector]`, in any order.
     Resource {
         name: String,
@@ -31,7 +36,7 @@ pub enum Command {
 }
 
 /// Words `:` completes besides resource names.
-pub const KEYWORDS: &[&str] = &["ctx", "context", "contexts", "q", "quit", "explain", "pf", "skin", "config"];
+pub const KEYWORDS: &[&str] = &["ctx", "context", "contexts", "q", "quit", "explain", "pf", "skin", "config", "helm"];
 
 /// Whether `word` is one of the commands above (not a resource name).
 pub fn is_command_word(word: &str) -> bool {
@@ -49,6 +54,7 @@ pub fn is_command_word(word: &str) -> bool {
             | "contexts"
             | "skin"
             | "config"
+            | "helm"
     )
 }
 
@@ -193,6 +199,11 @@ pub fn parse(input: &str) -> Result<Option<Command>, String> {
             unexpected(rest.get(1..).unwrap_or_default())?;
             Command::Skin(rest.first().cloned())
         }
+        "helm" => match resource(first, rest)? {
+            Command::Resource { labels: Some(l), .. } => return Err(format!(":helm takes no label selector: {l}")),
+            Command::Resource { namespace, filter, .. } => Command::Helm { namespace, filter },
+            _ => unreachable!("resource() makes a Resource"),
+        },
         _ => resource(first, rest)?,
     };
     Ok(Some(cmd))
@@ -291,6 +302,16 @@ mod tests {
         assert_eq!(parse(" PODS  kube-system "), res("pods", Some(NsArg::Named("kube-system".into()))));
         assert_eq!(parse("deploy all"), res("deploy", Some(NsArg::All)));
         assert_eq!(parse("deploy -A"), res("deploy", Some(NsArg::All)));
+        assert_eq!(parse("helm"), Ok(Some(Command::Helm { namespace: None, filter: None })));
+        assert_eq!(
+            parse("helm -A /web"),
+            Ok(Some(Command::Helm { namespace: Some(NsArg::All), filter: Some("web".into()) }))
+        );
+        assert_eq!(
+            parse("helm shop"),
+            Ok(Some(Command::Helm { namespace: Some(NsArg::Named("shop".into())), filter: None }))
+        );
+        assert!(parse("helm app=web").unwrap_err().contains("no label selector"));
     }
 
     #[test]

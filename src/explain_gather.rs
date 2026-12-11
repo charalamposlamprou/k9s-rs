@@ -82,7 +82,7 @@ impl ExplainKinds {
 
 /// `apps/v1` ControllerRevisions, which every cluster serves, for before
 /// the cluster's kinds are known (`k9s-rs explain`).
-fn controller_revisions() -> ResourceKind {
+pub(crate) fn controller_revisions() -> ResourceKind {
     ResourceKind {
         group: "apps".into(),
         version: "v1".into(),
@@ -441,7 +441,7 @@ fn typed<K: DeserializeOwned>(obj: &DynamicObject) -> Option<K> {
 
 /// `owner`'s `spec.selector`, else its `status.selector` (a Rollout with a
 /// `workloadRef` has only that), as a label selector.
-fn selector_of(owner: &DynamicObject) -> Option<String> {
+pub(crate) fn selector_of(owner: &DynamicObject) -> Option<String> {
     owner
         .data
         .pointer("/spec/selector")

@@ -421,6 +421,7 @@ impl ColumnSet {
             kind: None,
             cluster: None,
             deploy_links: None,
+            images: Box::default(),
         }
     }
 }

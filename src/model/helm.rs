@@ -7,7 +7,7 @@
 //! description and time ([`ReleaseInfo`]); nothing else is kept, shown or
 //! logged.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
 
 use base64::Engine;
@@ -154,63 +154,298 @@ fn health(status: &str) -> Health {
     }
 }
 
-/// What a row shows of `obj`: decoded, else its label status and dashes.
-fn shown(obj: &DynamicObject) -> ReleaseInfo {
-    decode_record(obj).unwrap_or_else(|| ReleaseInfo {
-        status: label(obj, "status").unwrap_or_default().to_owned(),
-        ..ReleaseInfo::default()
+/// A record as the rows need it: whose revision it is, its labels, and what
+/// decoding it found. Never the record itself.
+#[derive(Debug, Clone)]
+struct Kept {
+    /// Its resourceVersion: unchanged, it isn't decoded again.
+    rv: Option<String>,
+    namespace: String,
+    release: String,
+    version: i64,
+    secret: bool,
+    /// The `status` label.
+    status: String,
+    created: Option<i64>,
+    /// What decoding found; `None` before it is decoded, or when it didn't decode.
+    info: Option<ReleaseInfo>,
+    decoded: bool,
+}
+
+impl Kept {
+    /// Its labels only: nothing is decoded yet.
+    fn of(obj: &DynamicObject) -> Option<Self> {
+        let (ns, release, version) = release_of(obj)?;
+        Some(Self {
+            rv: obj.metadata.resource_version.clone(),
+            namespace: ns.to_owned(),
+            release: release.to_owned(),
+            version,
+            secret: is_secret(obj),
+            status: label(obj, "status").unwrap_or_default().to_owned(),
+            created: obj.metadata.creation_timestamp.as_ref().map(|t| t.0.as_second()),
+            info: None,
+            decoded: false,
+        })
+    }
+
+    fn of_release(&self, ns: &str, name: &str) -> bool {
+        self.namespace == ns && self.release == name
+    }
+
+    /// Whether `other` is a later record of the same release: a higher
+    /// revision, or the same one from a Secret where this is a ConfigMap.
+    fn superseded_by(&self, other: &Kept) -> bool {
+        other.of_release(&self.namespace, &self.release)
+            && (other.version > self.version || (other.version == self.version && other.secret && !self.secret))
+    }
+
+    /// What the row shows: decoded, else its label status and dashes.
+    fn shown(&self) -> ReleaseInfo {
+        self.info.clone().unwrap_or_else(|| ReleaseInfo { status: self.status.clone(), ..ReleaseInfo::default() })
+    }
+}
+
+/// The key a record is kept by: its uid, else where it is.
+fn record_key(obj: &DynamicObject) -> String {
+    let m = &obj.metadata;
+    m.uid.clone().unwrap_or_else(|| {
+        let kind = if is_secret(obj) { "secret" } else { "configmap" };
+        format!("{kind}/{}/{}", m.namespace.as_deref().unwrap_or_default(), m.name.as_deref().unwrap_or_default())
     })
 }
 
-/// Keeps `obj` in `slot` unless what's there is a Secret and it isn't: the
-/// same revision in both, the Secret wins.
-fn prefer_secret<'a>(slot: &mut Option<&'a DynamicObject>, obj: &'a DynamicObject) {
-    if slot.is_none_or(|old| !is_secret(old)) {
-        *slot = Some(obj);
+/// Helm's records as a watch delivers them (Secrets and ConfigMaps, each
+/// listed on its own), kept as what the rows need and never as the records.
+/// A record is decoded only when it is shown and has changed since it was
+/// last decoded (by its resourceVersion): in a release list, only the
+/// latest record of each release (a relist's at its end, when the latest is
+/// known); in a release's history, every record.
+#[derive(Debug, Default)]
+pub struct Releases {
+    /// A release's history: every record is shown, so decoded.
+    all: bool,
+    /// By key ([`record_key`]).
+    records: HashMap<String, Kept>,
+    /// A relist in progress, of the Secrets (`[0]`) or the ConfigMaps
+    /// (`[1]`): the records so far, which replace that kind's when it ends.
+    relisting: [Option<HashMap<String, Kept>>; 2],
+    /// While a release list is relisted: the latest record of each release
+    /// so far, by its key, to decode when the list is in.
+    pending: [HashMap<String, DynamicObject>; 2],
+    /// How many records were decoded.
+    decoded: u64,
+}
+
+fn source(secrets: bool) -> usize {
+    usize::from(!secrets)
+}
+
+impl Releases {
+    /// For a release list (`all` false) or one release's history.
+    pub fn new(all: bool) -> Self {
+        Self { all, ..Self::default() }
+    }
+
+    /// A list of the Secrets (`secrets`) or the ConfigMaps begins: what
+    /// they had stays shown until it ends.
+    pub fn relist(&mut self, secrets: bool) {
+        self.relisting[source(secrets)] = Some(HashMap::new());
+        self.pending[source(secrets)].clear();
+    }
+
+    /// The list began by [`Releases::relist`] is in: its records replace
+    /// that kind's, the latest of each release decoded.
+    pub fn relisted(&mut self, secrets: bool) {
+        let i = source(secrets);
+        let Some(mut listed) = self.relisting[i].take() else { return };
+        for (key, obj) in std::mem::take(&mut self.pending[i]) {
+            let latest = listed.get(&key).is_some_and(|r| self.is_latest(r, &listed, secrets));
+            if latest && let Some(r) = listed.get_mut(&key) {
+                self.decoded += 1;
+                (r.info, r.decoded) = (decode_record(&obj), true);
+            }
+        }
+        self.records.retain(|_, r| r.secret != secrets);
+        self.records.extend(listed);
+    }
+
+    /// The Secrets or ConfigMaps can't be read: what they had goes.
+    pub fn forget(&mut self, secrets: bool) {
+        let i = source(secrets);
+        self.relisting[i] = None;
+        self.pending[i].clear();
+        self.records.retain(|_, r| r.secret != secrets);
+    }
+
+    /// Whether `r` is the latest record of its release: among `listed` (a
+    /// relist of its kind), else what is kept, and the other kind's.
+    fn is_latest(&self, r: &Kept, listed: &HashMap<String, Kept>, secrets: bool) -> bool {
+        let others = self.records.values().filter(|o| o.secret != secrets);
+        !listed.values().chain(others).any(|o| r.superseded_by(o))
+    }
+
+    /// A record arrived or changed.
+    pub fn apply(&mut self, obj: &DynamicObject) {
+        let Some(mut record) = Kept::of(obj) else { return };
+        let (key, secrets) = (record_key(obj), record.secret);
+        let i = source(secrets);
+        // Unchanged since it was decoded: what it decoded to stands.
+        let known = self.relisting[i].as_ref().and_then(|l| l.get(&key)).or_else(|| self.records.get(&key));
+        if let Some(k) = known.filter(|k| k.decoded && k.rv.is_some() && k.rv == record.rv) {
+            (record.info, record.decoded) = (k.info.clone(), true);
+        }
+        match self.relisting[i].take() {
+            Some(mut listed) => {
+                let defer = !record.decoded && !self.all && self.is_latest(&record, &listed, secrets);
+                if !record.decoded && self.all {
+                    self.decode(&mut record, obj);
+                }
+                if defer {
+                    // Only the latest so far waits for decoding.
+                    let pending = &mut self.pending[i];
+                    pending.retain(|k, _| listed.get(k).is_none_or(|o| !o.superseded_by(&record)));
+                    pending.insert(key.clone(), obj.clone());
+                }
+                listed.insert(key, record);
+                self.relisting[i] = Some(listed);
+            }
+            None => {
+                let listed = HashMap::new();
+                if !record.decoded
+                    && (self.all || (self.is_latest(&record, &listed, secrets) && self.latest_kept(&record)))
+                {
+                    self.decode(&mut record, obj);
+                }
+                self.records.insert(key, record);
+            }
+        }
+    }
+
+    /// Whether no record kept of `r`'s kind supersedes it.
+    fn latest_kept(&self, r: &Kept) -> bool {
+        !self.records.values().filter(|o| o.secret == r.secret).any(|o| r.superseded_by(o))
+    }
+
+    fn decode(&mut self, record: &mut Kept, obj: &DynamicObject) {
+        self.decoded += 1;
+        (record.info, record.decoded) = (decode_record(obj), true);
+    }
+
+    /// A record was deleted.
+    pub fn delete(&mut self, obj: &DynamicObject) {
+        self.records.remove(&record_key(obj));
+    }
+
+    /// How many records were decoded so far.
+    pub fn decoded(&self) -> u64 {
+        self.decoded
+    }
+
+    /// The latest record of each release kept, by (namespace, name).
+    fn latest(&self) -> BTreeMap<(&str, &str), &Kept> {
+        let mut latest: BTreeMap<(&str, &str), &Kept> = BTreeMap::new();
+        for r in self.records.values() {
+            let slot = latest.entry((r.namespace.as_str(), r.release.as_str())).or_insert(r);
+            if slot.superseded_by(r) {
+                *slot = r;
+            }
+        }
+        latest
+    }
+
+    /// The releases as `helm list` has them, cells as [`release_columns`]:
+    /// the latest revision (highest `version` label) of each (namespace,
+    /// name), the Secret's when a ConfigMap has it too; uninstalled ones
+    /// (kept with `--keep-history`) hidden. Sorted by namespace and name;
+    /// the key is `namespace/name`.
+    pub fn rows(&self) -> Vec<RowRef> {
+        self.latest()
+            .into_iter()
+            .filter(|(_, r)| r.status != "uninstalled")
+            .map(|((ns, name), r)| {
+                let info = r.shown();
+                RowRef::new(Row {
+                    key: format!("{ns}/{name}"),
+                    namespace: ns.to_owned(),
+                    name: name.to_owned(),
+                    cells: vec![
+                        r.version.to_string(),
+                        or_dash(&info.status),
+                        chart_cell(&info),
+                        or_dash(&info.app_version),
+                        time_cell(info.updated),
+                    ]
+                    .into(),
+                    created: r.created,
+                    health: health(&info.status),
+                    ..Row::default()
+                })
+            })
+            .collect()
+    }
+
+    /// Release `name`'s revisions in `ns`, newest first, cells as
+    /// [`release_history_columns`], the Secret's record when a ConfigMap
+    /// has the same revision. The key and name are the revision; the
+    /// `deployed` one gets the `●` lead.
+    pub fn history_rows(&self, ns: &str, name: &str) -> Vec<RowRef> {
+        let mut revisions: BTreeMap<i64, &Kept> = BTreeMap::new();
+        for r in self.records.values().filter(|r| r.of_release(ns, name)) {
+            let slot = revisions.entry(r.version).or_insert(r);
+            if slot.superseded_by(r) {
+                *slot = r;
+            }
+        }
+        revisions
+            .into_iter()
+            .rev()
+            .map(|(version, r)| {
+                let info = r.shown();
+                RowRef::new(Row {
+                    key: version.to_string(),
+                    namespace: ns.to_owned(),
+                    name: version.to_string(),
+                    cells: vec![
+                        version.to_string(),
+                        time_cell(info.updated),
+                        or_dash(&info.status),
+                        chart_cell(&info),
+                        or_dash(&info.app_version),
+                        or_dash(&info.description),
+                    ]
+                    .into(),
+                    created: r.created,
+                    health: health(&info.status),
+                    current: info.status == "deployed",
+                    ..Row::default()
+                })
+            })
+            .collect()
     }
 }
 
-/// The releases as `helm list` has them, cells as [`release_columns`]: the
-/// latest revision (highest `version` label) of each (namespace, name), the
-/// Secret's when a ConfigMap has it too; uninstalled ones (kept with
-/// `--keep-history`) hidden. Only those records are decoded. Sorted by
-/// namespace and name; the key is `namespace/name`.
+/// An UPDATED cell: Unix seconds, or `-` when the record didn't say (the
+/// table draws a time column's `-` as it is).
+fn time_cell(at: Option<i64>) -> String {
+    at.map_or_else(|| "-".to_owned(), |t| t.to_string())
+}
+
+/// `records` as one list of Secrets and ConfigMaps, read at once.
+fn stored(records: &[DynamicObject], all: bool) -> Releases {
+    let mut store = Releases::new(all);
+    store.relist(true);
+    store.relist(false);
+    records.iter().for_each(|r| store.apply(r));
+    store.relisted(true);
+    store.relisted(false);
+    store
+}
+
+/// The release rows of `records`, as [`Releases::rows`]; only the records
+/// shown are decoded.
 pub fn release_rows(records: &[DynamicObject]) -> Vec<RowRef> {
-    let mut latest: BTreeMap<(&str, &str), (i64, Option<&DynamicObject>)> = BTreeMap::new();
-    for obj in records {
-        let Some((ns, name, version)) = release_of(obj) else { continue };
-        let slot = latest.entry((ns, name)).or_insert((version, None));
-        if version > slot.0 {
-            *slot = (version, None);
-        }
-        if version == slot.0 {
-            prefer_secret(&mut slot.1, obj);
-        }
-    }
-    latest
-        .into_iter()
-        .filter_map(|((ns, name), (version, obj))| Some((ns, name, version, obj?)))
-        .filter(|(_, _, _, obj)| label(obj, "status") != Some("uninstalled"))
-        .map(|(ns, name, version, obj)| {
-            let info = shown(obj);
-            RowRef::new(Row {
-                key: format!("{ns}/{name}"),
-                namespace: ns.to_owned(),
-                name: name.to_owned(),
-                cells: vec![
-                    version.to_string(),
-                    or_dash(&info.status),
-                    chart_cell(&info),
-                    or_dash(&info.app_version),
-                    info.updated.map(|t| t.to_string()).unwrap_or_default(),
-                ]
-                .into(),
-                created: obj.metadata.creation_timestamp.as_ref().map(|t| t.0.as_second()),
-                health: health(&info.status),
-                ..Row::default()
-            })
-        })
-        .collect()
+    stored(records, false).rows()
 }
 
 /// The release list's columns: NAME and NAMESPACE are the rows' own, then
@@ -225,44 +460,12 @@ pub fn release_columns() -> ColumnSet {
     ])
 }
 
-/// Release `name`'s revisions in `ns`, newest first, cells as
-/// [`release_history_columns`]; each record decoded, the Secret's when a
-/// ConfigMap has the same revision. The key and name are the revision; the
-/// `deployed` one gets the `●` lead.
+/// Release `name`'s revisions in `ns`, as [`Releases::history_rows`]; only
+/// its records are decoded.
 pub fn release_history_rows(records: &[DynamicObject], ns: &str, name: &str) -> Vec<RowRef> {
-    let mut revisions: BTreeMap<i64, Option<&DynamicObject>> = BTreeMap::new();
-    for obj in records {
-        match release_of(obj) {
-            Some((n, r, version)) if n == ns && r == name => prefer_secret(revisions.entry(version).or_default(), obj),
-            _ => {}
-        }
-    }
-    revisions
-        .into_iter()
-        .rev()
-        .filter_map(|(version, obj)| Some((version, obj?)))
-        .map(|(version, obj)| {
-            let info = shown(obj);
-            RowRef::new(Row {
-                key: version.to_string(),
-                namespace: ns.to_owned(),
-                name: version.to_string(),
-                cells: vec![
-                    version.to_string(),
-                    info.updated.map(|t| t.to_string()).unwrap_or_default(),
-                    or_dash(&info.status),
-                    chart_cell(&info),
-                    or_dash(&info.app_version),
-                    or_dash(&info.description),
-                ]
-                .into(),
-                created: obj.metadata.creation_timestamp.as_ref().map(|t| t.0.as_second()),
-                health: health(&info.status),
-                current: info.status == "deployed",
-                ..Row::default()
-            })
-        })
-        .collect()
+    let mine: Vec<DynamicObject> =
+        records.iter().filter(|o| release_of(o).is_some_and(|(n, r, _)| n == ns && r == name)).cloned().collect();
+    stored(&mine, true).history_rows(ns, name)
 }
 
 /// A release history's columns: REVISION, UPDATED (an age, its cell Unix

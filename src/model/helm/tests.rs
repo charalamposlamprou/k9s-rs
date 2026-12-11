@@ -208,10 +208,10 @@ fn a_corrupt_record_shows_dashes_and_its_label_status() {
     assert_eq!(rows.len(), records.len());
     for row in &rows {
         assert_eq!(&cells(row)[..4], ["1", if row.name == "f" { "failed" } else { "deployed" }, "-", "-"]);
-        assert_eq!(cells(row)[4], "", "no time: UPDATED draws none");
+        assert_eq!(cells(row)[4], "-", "no time: UPDATED says so");
     }
     let history = release_history_rows(&records, "shop", "a");
-    assert_eq!(cells(&history[0]), ["1", "", "deployed", "-", "-", "-"]);
+    assert_eq!(cells(&history[0]), ["1", "-", "deployed", "-", "-", "-"]);
 }
 
 #[test]
@@ -363,4 +363,102 @@ fn the_columns() {
             s("DESCRIPTION", Text)
         ]
     );
+}
+
+/// `obj` as a watch delivers it: with its uid and resourceVersion.
+fn stored(mut obj: DynamicObject, uid: &str, rv: &str) -> DynamicObject {
+    obj.metadata.uid = Some(uid.into());
+    obj.metadata.resource_version = Some(rv.into());
+    obj
+}
+
+/// The (namespace, name, REVISION, CHART) of the release rows.
+fn listed(store: &Releases) -> Vec<(String, String, String, String)> {
+    store.rows().iter().map(|r| (r.namespace.clone(), r.name.clone(), r.cells[0].clone(), r.cells[2].clone())).collect()
+}
+
+fn row(ns: &str, name: &str, revision: &str, chart: &str) -> (String, String, String, String) {
+    (ns.into(), name.into(), revision.into(), chart.into())
+}
+
+#[test]
+fn a_relisted_release_list_decodes_only_the_latest_record_of_each_release() {
+    let mut store = Releases::new(false);
+    store.relist(true);
+    // The order a list gives them: by name, so v1 before v2 before v3.
+    for v in 1..=3 {
+        store.apply(&stored(secret("shop", "web", v, &format!("1.{v}.0"), "deployed"), &format!("w{v}"), "1"));
+    }
+    store.apply(&stored(secret("shop", "api", 1, "0.1.0", "deployed"), "a1", "1"));
+    assert_eq!(store.decoded(), 0, "nothing decoded before the list is in");
+    store.relisted(true);
+    assert_eq!(store.decoded(), 2, "web's v3 and api's v1 only");
+    assert_eq!(listed(&store), [row("shop", "api", "1", "web-0.1.0"), row("shop", "web", "3", "web-1.3.0")]);
+}
+
+#[test]
+fn an_unchanged_record_is_never_decoded_twice() {
+    let mut store = Releases::new(false);
+    let web = stored(secret("shop", "web", 1, "1.0.0", "deployed"), "w1", "7");
+    store.relist(true);
+    store.apply(&web);
+    store.relisted(true);
+    store.apply(&web);
+    // A relist (the watch reconnected) delivers it again, unchanged.
+    store.relist(true);
+    store.apply(&web);
+    store.relisted(true);
+    assert_eq!(store.decoded(), 1);
+    // Changed (Helm marked it failed): decoded again.
+    store.apply(&stored(secret("shop", "web", 1, "1.0.0", "failed"), "w1", "8"));
+    assert_eq!(store.decoded(), 2);
+    assert_eq!(store.rows()[0].cells[1], "failed");
+}
+
+#[test]
+fn a_new_revision_arriving_live_is_decoded_and_older_ones_are_not() {
+    let mut store = Releases::new(false);
+    store.relist(true);
+    store.apply(&stored(secret("shop", "web", 2, "1.2.0", "deployed"), "w2", "1"));
+    store.relisted(true);
+    store.apply(&stored(secret("shop", "web", 3, "1.3.0", "pending-upgrade"), "w3", "2"));
+    assert_eq!(store.decoded(), 2);
+    assert_eq!(listed(&store), [row("shop", "web", "3", "web-1.3.0")]);
+    // Helm marks the one before superseded: not the latest, not decoded.
+    store.apply(&stored(secret("shop", "web", 2, "1.2.0", "superseded"), "w2", "3"));
+    assert_eq!(store.decoded(), 2);
+    store.delete(&stored(secret("shop", "web", 3, "1.3.0", "pending-upgrade"), "w3", "2"));
+    let rows = store.rows();
+    assert_eq!(rows[0].cells[0], "2", "the latest left");
+}
+
+#[test]
+fn configmaps_relist_apart_from_secrets_and_can_be_forgotten() {
+    let mut store = Releases::new(false);
+    store.relist(true);
+    store.apply(&stored(secret("shop", "web", 1, "1.0.0", "deployed"), "w1", "1"));
+    store.relisted(true);
+    store.relist(false);
+    store.apply(&stored(configmap("shop", "api", 1, "0.1.0", "deployed"), "c1", "1"));
+    // Mid-list: what was there stays until the list is in.
+    assert_eq!(store.rows().len(), 1);
+    store.relisted(false);
+    assert_eq!(listed(&store), [row("shop", "api", "1", "web-0.1.0"), row("shop", "web", "1", "web-1.0.0")]);
+    store.forget(false);
+    assert_eq!(listed(&store), [row("shop", "web", "1", "web-1.0.0")]);
+}
+
+#[test]
+fn a_release_history_store_decodes_every_record_once() {
+    let mut store = Releases::new(true);
+    store.relist(true);
+    for v in 1..=3 {
+        store.apply(&stored(secret("shop", "web", v, &format!("1.{v}.0"), "superseded"), &format!("w{v}"), "1"));
+    }
+    store.relisted(true);
+    store.apply(&stored(secret("shop", "web", 3, "1.3.0", "superseded"), "w3", "1"));
+    assert_eq!(store.decoded(), 3);
+    let revisions: Vec<String> = store.history_rows("shop", "web").iter().map(|r| r.cells[3].clone()).collect();
+    assert_eq!(revisions, ["web-1.3.0", "web-1.2.0", "web-1.1.0"]);
+    assert!(!format!("{:?}", store.history_rows("shop", "web")).contains(SECRET));
 }

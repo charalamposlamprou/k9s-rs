@@ -56,6 +56,9 @@ pub struct Row {
     pub cluster: Option<String>,
     /// For a deploy in an app's history: what `c` and `C` copy.
     pub deploy_links: Option<Box<crate::model::argo::history::DeployLinks>>,
+    /// For a revision in a workload's history: its containers' images, in
+    /// order, which `c` copies.
+    pub images: Box<[String]>,
 }
 
 /// An `ownerReferences` entry with `controller: true`.

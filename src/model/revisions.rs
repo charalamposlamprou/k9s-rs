@@ -223,7 +223,8 @@ fn images_cell(images: &[String]) -> String {
 }
 
 /// `revisions` as rows, cells as [`revision_columns`]; the key and name are
-/// the revision, CREATED is Unix seconds, `current` gets the `●` lead.
+/// the revision, CREATED is Unix seconds, `current` gets the `●` lead, and
+/// the row keeps every image for `c`.
 pub fn revision_rows(kind: WorkloadKind, revisions: &[Revision]) -> Vec<RowRef> {
     revisions
         .iter()
@@ -244,6 +245,7 @@ pub fn revision_rows(kind: WorkloadKind, revisions: &[Revision]) -> Vec<RowRef> 
                 cells: cells.into(),
                 created: r.created,
                 current: r.current,
+                images: r.images.clone().into(),
                 ..Row::default()
             })
         })
