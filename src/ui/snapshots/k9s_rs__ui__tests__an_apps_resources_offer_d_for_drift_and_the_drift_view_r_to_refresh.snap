@@ -1,0 +1,18 @@
+---
+source: src/ui/tests.rs
+expression: "render_at(&mut app, 100, 14)"
+---
+" dev   all                                                                          ● live  READONLY"
+"╭ drift: Rollout shop/canary-demo ─────────────────────────────────────────────────────────────────╮"
+"│Last applied by Argo CD at 2026-12-11 09:00 UTC (3h ago).                                         │"
+"│                                                                                                  │"
+"│spec.replicas                                                                                     │"
+"│-  1      (what Argo CD applied)                                                                  │"
+"│+  2      (live now)                                                                              │"
+"│                                                                                                  │"
+"│Only fields Argo CD set are compared; fields added by hand aren't shown.                          │"
+"│                                                                                                  │"
+"╰──────────────────────────────────────────────────────────────────────────────────────────────────╯"
+" applications(all) › shop › drift: Rollout shop/canary-demo                                         "
+" <:> command  </> search │ <w> wrap        <r> refresh │ <?> all keys                               "
+" <esc> back              │ <F> fullscreen              │ <q> quit                          v10.10.10"

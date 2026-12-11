@@ -7549,3 +7549,186 @@ fn namespace_keys_reopen_the_release_list_there() {
     type_str(&mut app, "0");
     assert_eq!(crumbs(&app), ["helm(all)"]);
 }
+
+// ---- drift (D, :diff) --------------------------------------------------------
+
+/// The dev cluster's `out-of-sync`: its Deployment changed by hand, its
+/// Service as in git; then a Rollout on another line, and a Secret.
+fn out_of_sync_resources() -> serde_json::Value {
+    serde_json::json!([
+        {"group":"apps","health":{"status":"Healthy"},"kind":"Deployment","name":"guestbook-ui","namespace":"out-of-sync","status":"OutOfSync","version":"v1"},
+        {"health":{"status":"Healthy"},"kind":"Service","name":"guestbook-ui","namespace":"out-of-sync","status":"Synced","version":"v1"}
+    ])
+}
+
+fn text_view(app: &App) -> &TextView {
+    match app.top() {
+        Some(View::Text(t)) => t,
+        _ => panic!("no text view on top"),
+    }
+}
+
+#[test]
+fn d_on_an_apps_resource_opens_its_drift_and_r_fetches_it_again() {
+    let out_of_sync = argo_application("out-of-sync", out_of_sync_resources());
+    let mut app = applications(std::slice::from_ref(&out_of_sync));
+    resources_of(&mut app, &out_of_sync);
+    // Nothing is changed: read-only too.
+    app.readonly = true;
+    let effects = type_str(&mut app, "D");
+    let [Effect::FetchDrift { view, app: of, target }] = &effects[..] else { panic!("{effects:?}") };
+    assert_eq!(
+        (of.kind.plural.as_str(), of.namespace.as_deref(), of.name.as_str()),
+        ("applications", Some("argocd"), "out-of-sync")
+    );
+    assert_eq!(
+        (target.kind.plural.as_str(), target.namespace.as_deref(), target.name.as_str()),
+        ("deployments", Some("out-of-sync"), "guestbook-ui")
+    );
+    let view = *view;
+    let t = text_view(&app);
+    assert_eq!((t.id, t.what, t.loading), (view, TextKind::Drift, true));
+    assert_eq!(t.title(), "drift: Deployment out-of-sync/guestbook-ui");
+    assert_eq!(app.views.last().unwrap().title(), "drift: Deployment out-of-sync/guestbook-ui");
+    let text = "spec.replicas\n-  1      (what Argo CD applied)\n+  3      (live now)";
+    app.update(AppEvent::Text { view, text: Ok(text.into()) });
+    assert_eq!(text_view(&app).lines.len(), 3);
+    // r: fetched again (the app too: it may have synced since).
+    let effects = type_str(&mut app, "r");
+    let [Effect::FetchDrift { view: again, target: t2, .. }] = &effects[..] else { panic!("{effects:?}") };
+    assert_eq!((*again, t2.name.as_str()), (view, "guestbook-ui"));
+    assert!(text_view(&app).loading);
+    // A document: / searches, w wraps, e changes nothing here.
+    assert!(type_str(&mut app, "e").is_empty());
+    type_str(&mut app, "w");
+    assert!(text_view(&app).wrap);
+    app.update(key(KeyCode::Esc));
+    assert!(matches!(top_table(&app).mode, TableMode::AppResources { .. }));
+    // :diff does what D does.
+    let effects = type_str(&mut app, ":diff\n");
+    assert!(matches!(effects[..], [Effect::FetchDrift { .. }]), "{effects:?}");
+}
+
+#[test]
+fn d_on_a_missing_resource_opens_its_drift_and_an_unknown_kind_says_so() {
+    let sync_failed = argo_application("sync-failed", sync_failed_resources());
+    let mut app = applications(std::slice::from_ref(&sync_failed));
+    resources_of(&mut app, &sync_failed);
+    // The Missing Deployment: the view says Argo CD will create it.
+    assert!(matches!(type_str(&mut app, "D")[..], [Effect::FetchDrift { .. }]));
+    app.update(key(KeyCode::Esc));
+    type_str(&mut app, "G");
+    app.flash = None;
+    assert!(type_str(&mut app, "D").is_empty());
+    assert_eq!(flashed(&app), "unknown kind Widget");
+    assert_eq!(app.views.len(), 2);
+}
+
+#[test]
+fn d_on_a_resource_in_another_cluster_says_where_it_is() {
+    let mut remote = argo_application("remote", out_of_sync_resources());
+    remote.data["spec"]["destination"] = serde_json::json!({"server": "https://prod.example.com:6443"});
+    let mut app = applications(std::slice::from_ref(&remote));
+    resources_of(&mut app, &remote);
+    for k in ["D", ":diff\n"] {
+        app.flash = None;
+        assert!(type_str(&mut app, k).is_empty(), "{k}");
+        assert_eq!(flashed(&app), "Deployment/guestbook-ui is in cluster https://prod.example.com:6443, not this one");
+        assert_eq!(app.views.len(), 2, "{k}");
+    }
+}
+
+#[test]
+fn d_elsewhere_does_nothing_and_diff_says_where_it_works() {
+    let out_of_sync = argo_application("out-of-sync", out_of_sync_resources());
+    let mut app = applications(std::slice::from_ref(&out_of_sync));
+    // The applications table itself.
+    assert!(type_str(&mut app, "D").is_empty());
+    assert!(app.flash.is_none(), "{:?}", app.flash);
+    assert!(type_str(&mut app, ":diff\n").is_empty());
+    let f = app.flash.clone().expect("a flash");
+    assert_eq!((f.level, f.text.as_str()), (FlashLevel::Warn, "diff works on an Argo CD app's resources"));
+    // A YAML view: D isn't a key there.
+    app.flash = None;
+    resources_of(&mut app, &out_of_sync);
+    type_str(&mut app, "y");
+    assert!(type_str(&mut app, "D").is_empty());
+    assert_eq!(app.views.len(), 3);
+    assert!(app.flash.is_none());
+    // A pods table.
+    let mut pods = self::app();
+    type_str(&mut pods, ":po\n");
+    set_rows(&mut pods, rows(&["web-1"]));
+    assert!(type_str(&mut pods, "D").is_empty());
+    assert!(pods.flash.is_none());
+}
+
+/// An app's explain, its report `findings`.
+fn app_explain(findings: Vec<crate::model::explain::Finding>) -> App {
+    let out_of_sync = argo_application("out-of-sync", out_of_sync_resources());
+    let mut app = applications(std::slice::from_ref(&out_of_sync));
+    let effects = type_str(&mut app, "X");
+    let Effect::Explain { view, .. } = &effects[0] else { panic!("{effects:?}") };
+    let view = *view;
+    app.update(AppEvent::Explained { view, headline: String::new(), report: Ok(findings) });
+    app
+}
+
+fn finding_on(title: &str, kind: &str, namespace: &str, name: &str) -> crate::model::explain::Finding {
+    use crate::model::explain::{Evidence, Finding, Group, Severity};
+    Finding {
+        severity: Severity::Info,
+        title: title.into(),
+        detail: String::new(),
+        evidence: Evidence::Object {
+            kind: kind.into(),
+            namespace: Some(namespace.into()),
+            name: name.into(),
+            uid: None,
+        },
+        group: Group::Rollout,
+        restart: false,
+        note: true,
+    }
+}
+
+#[test]
+fn d_on_an_apps_explain_finding_opens_the_drift_of_the_resource_it_points_at() {
+    let mut app = app_explain(vec![
+        finding_on("1 resource OutOfSync", "applications", "argocd", "out-of-sync"),
+        finding_on(
+            "guestbook-ui: 2 fields changed outside git (image, replicas)",
+            "deployments",
+            "out-of-sync",
+            "guestbook-ui",
+        ),
+    ]);
+    // On the app itself: nothing; :diff says where it works.
+    assert!(type_str(&mut app, "D").is_empty());
+    assert!(app.flash.is_none());
+    assert!(type_str(&mut app, ":diff\n").is_empty());
+    assert_eq!(flashed(&app), "diff works on an Argo CD app's resources");
+    // On the drift line: the Deployment's drift, against the app.
+    type_str(&mut app, "j");
+    for k in ["D", ":diff\n"] {
+        let effects = type_str(&mut app, k);
+        let [Effect::FetchDrift { app: of, target, .. }] = &effects[..] else { panic!("{k}: {effects:?}") };
+        assert_eq!(
+            (of.name.as_str(), target.kind.plural.as_str(), target.name.as_str()),
+            ("out-of-sync", "deployments", "guestbook-ui")
+        );
+        assert_eq!(text_view(&app).title(), "drift: Deployment out-of-sync/guestbook-ui");
+        app.update(key(KeyCode::Esc));
+    }
+    // Another kind's explain: nothing.
+    let mut pods = self::app();
+    type_str(&mut pods, ":po\n");
+    set_rows(&mut pods, rows(&["web-1"]));
+    let effects = type_str(&mut pods, "X");
+    let Effect::Explain { view, .. } = &effects[0] else { panic!("{effects:?}") };
+    let view = *view;
+    let finding = finding_on("x", "deployments", "default", "web");
+    pods.update(AppEvent::Explained { view, headline: String::new(), report: Ok(vec![finding]) });
+    assert!(type_str(&mut pods, "D").is_empty());
+    assert!(matches!(pods.top(), Some(View::Explain(_))));
+}

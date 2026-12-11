@@ -16,9 +16,13 @@ use serde::de::DeserializeOwned;
 
 use crate::app::views::is_error;
 use crate::app::{LogView, ObjectRef};
-use crate::cluster::{Cluster, LogOpts, LogTarget};
+use crate::cluster::{Cluster, ClusterError, LogOpts, LogTarget};
+use crate::model::argo::remote_cluster;
 use crate::model::columns::selector_string;
-use crate::model::explain::argo::{MAX_DEEP, child_apps, deep_candidates, failed_jobs, rollout_candidates};
+use crate::model::drift::{DriftReport, ManagedRef, drift, render};
+use crate::model::explain::argo::{
+    MAX_DEEP, child_apps, deep_candidates, drift_candidates, failed_jobs, rollout_candidates,
+};
 use crate::model::explain::{ExplainInput, LastRun, MAX_CLAIMS, explain, last_runs, unplaced_pods, wants_nodes};
 use crate::model::registry::{Registry, ResourceKind};
 
@@ -41,6 +45,8 @@ pub struct ExplainKinds {
     /// What a StatefulSet's or DaemonSet's revisions are; a Deployment's are
     /// its ReplicaSets.
     pub controller_revisions: ResourceKind,
+    /// Every kind the cluster serves: an Application's drift may be of any.
+    pub all: Vec<ResourceKind>,
 }
 
 impl ExplainKinds {
@@ -65,6 +71,7 @@ impl ExplainKinds {
                 .lookup_kind("apps", "ControllerRevision")
                 .cloned()
                 .unwrap_or_else(controller_revisions),
+            all: registry.kinds().to_vec(),
         }
     }
 
@@ -76,6 +83,7 @@ impl ExplainKinds {
         kinds.push(self.replicasets.clone());
         kinds.extend(self.analysis_runs.clone());
         kinds.push(self.controller_revisions.clone());
+        kinds.extend(self.all.iter().cloned());
         Registry::new(kinds)
     }
 }
@@ -126,10 +134,13 @@ const DEEP_TIMEOUT: Duration = Duration::from_secs(5);
 const CHILDREN_TIMEOUT: Duration = Duration::from_secs(2);
 /// An app's paused or progressing Rollout that takes longer is left out.
 const ROLLOUT_TIMEOUT: Duration = Duration::from_secs(2);
+/// An app's OutOfSync resource whose drift takes longer is left out.
+const DRIFT_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Fills an Application's child apps (one list per namespace they live in),
-/// its deep explains and its paused or progressing Rollouts, all at the same time. What fails is left out;
-/// what doesn't come in time too, and `timed_out` says so.
+/// its deep explains, its paused or progressing Rollouts and its OutOfSync
+/// resources' drift, all at the same time. What fails is left out; what
+/// doesn't come in time too, and `timed_out` says so.
 async fn app_extras(cluster: &dyn Cluster, registry: &Registry, target: &ObjectRef, input: &mut ExplainInput) {
     let app = &input.target;
     let wanted = child_apps(app);
@@ -183,11 +194,26 @@ async fn app_extras(cluster: &dyn Cluster, registry: &Registry, target: &ObjectR
             }
         })
     }));
-    let (children, deep, rollouts) = futures::join!(children, deep, rollouts);
+    let drifted = join_all(drift_candidates(app).into_iter().filter_map(|r| {
+        let kind = registry.lookup_kind(&r.group, &r.kind)?;
+        Some(async move {
+            match tokio::time::timeout(DRIFT_TIMEOUT, drift_of(cluster, app, kind, &r)).await {
+                Ok(Ok(report)) => Some(Some((r, report))),
+                Ok(Err(e)) => {
+                    tracing::debug!("drift of {}/{}: {e}", r.kind, r.name);
+                    Some(None)
+                }
+                Err(_) => None,
+            }
+        })
+    }));
+    let (children, deep, rollouts, drifted) = futures::join!(children, deep, rollouts, drifted);
     input.timed_out = children.iter().any(Option::is_none)
         || deep.iter().any(Option::is_none)
-        || rollouts.iter().any(Option::is_none);
+        || rollouts.iter().any(Option::is_none)
+        || drifted.iter().any(Option::is_none);
     input.rollouts = rollouts.into_iter().flatten().flatten().collect();
+    input.drift = drifted.into_iter().flatten().flatten().collect();
     input.children = children
         .into_iter()
         .flatten()
@@ -198,6 +224,67 @@ async fn app_extras(cluster: &dyn Cluster, registry: &Registry, target: &ObjectR
         })
         .collect();
     input.deep = deep.into_iter().flatten().flatten().collect();
+}
+
+/// `kind` at `version` (an Application's `status.resources[].version`, the
+/// one Argo CD applied), so a CRD served at several doesn't differ only in
+/// its apiVersion; with none, as served.
+fn at_version(kind: &ResourceKind, version: &str) -> ResourceKind {
+    let mut kind = kind.clone();
+    if !version.is_empty() {
+        kind.version = version.to_owned();
+    }
+    kind
+}
+
+/// Resource `r` of `app` (of `kind`) live, against what was last applied to it.
+async fn drift_of(
+    cluster: &dyn Cluster,
+    app: &DynamicObject,
+    kind: &ResourceKind,
+    r: &ManagedRef,
+) -> Result<DriftReport, String> {
+    let kind = at_version(kind, &r.version);
+    let namespace = (kind.namespaced && !r.namespace.is_empty()).then_some(r.namespace.as_str());
+    let live = match cluster.get(&kind, namespace, &r.name).await {
+        Ok(live) => Some(live),
+        Err(ClusterError::NotFound(_)) => None,
+        Err(e) => return Err(e.to_string()),
+    };
+    Ok(drift(app, r, live.as_ref()))
+}
+
+/// What `D` shows: `target`, one of the resources of the Application `app`,
+/// against what was last applied to it, as text. The app is fetched first,
+/// for its rules and what it says of the resource now.
+pub async fn drift_view(
+    cluster: &dyn Cluster,
+    app: &ObjectRef,
+    target: &ObjectRef,
+    now: i64,
+) -> Result<String, String> {
+    let found = cluster.get(&app.kind, app.namespace.as_deref(), &app.name).await.map_err(|e| e.to_string())?;
+    let label = format!("{}/{}", target.kind.kind, target.name);
+    if let Some(cluster) = remote_cluster(&found) {
+        return Err(format!("{label} is in cluster {cluster}, not this one"));
+    }
+    let namespace = target.namespace.as_deref().unwrap_or_default();
+    let resource = found
+        .data
+        .pointer("/status/resources")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(ManagedRef::from_status)
+        .find(|r| {
+            r.group == target.kind.group
+                && r.kind == target.kind.kind
+                && r.name == target.name
+                && r.namespace == namespace
+        })
+        .ok_or_else(|| format!("{label} isn't one of {}'s resources", app.name))?;
+    let report = drift_of(cluster, &found, &target.kind, &resource).await?;
+    Ok(render(&report, now).join("\n"))
 }
 
 /// [`gather`] for one object, without an Application's extras. A
@@ -267,6 +354,7 @@ async fn gather_one(
         nodes: Vec::new(),
         deep: Vec::new(),
         rollouts: Vec::new(),
+        drift: Vec::new(),
         revisions,
         timed_out,
         revisions_timed_out,
@@ -1556,7 +1644,10 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn gather_a_healthy_apps_rollout_is_not_read() {
         let mut c = FakeCluster::new();
-        c.insert("applications", app_with_rollout("Healthy"));
+        // Synced too: no drift to look at either.
+        let mut app = app_with_rollout("Healthy");
+        app.data["status"]["resources"][0]["status"] = json!("Synced");
+        c.insert("applications", app);
         c.insert("rollouts", paused_rollout());
         // Asked for, it would never come.
         c.get_hanging = vec!["web".into()];
@@ -1601,5 +1692,159 @@ mod tests {
         assert_eq!(c.list(pods, None, Some("app=web"), None).await.unwrap().len(), 2);
         assert_eq!(c.list(pods, None, Some("app=db"), None).await.unwrap().len(), 0);
         assert_eq!(c.list(pods, None, Some("app=web,tier=x"), None).await.unwrap().len(), 0);
+    }
+    // ---- drift ---------------------------------------------------------------
+
+    /// `kind`/`name` in `shop`, live as `live` with `applied` as its last-applied record.
+    fn applied_object(
+        api: &str,
+        kind: &str,
+        name: &str,
+        applied: serde_json::Value,
+        live: serde_json::Value,
+    ) -> DynamicObject {
+        let mut record = json!({"apiVersion": api, "kind": kind, "metadata": {"name": name, "namespace": "shop"}});
+        let mut o = json!({"apiVersion": api, "kind": kind, "metadata": {"name": name, "namespace": "shop",
+            "annotations": {"kubectl.kubernetes.io/last-applied-configuration": ""}}});
+        for (k, v) in applied.as_object().unwrap() {
+            record[k] = v.clone();
+        }
+        for (k, v) in live.as_object().unwrap() {
+            o[k] = v.clone();
+        }
+        o["metadata"]["annotations"]["kubectl.kubernetes.io/last-applied-configuration"] = json!(record.to_string());
+        obj(o)
+    }
+
+    fn out_of_sync(kind: &str, name: &str) -> serde_json::Value {
+        let mut r = managed(kind, name, "Healthy");
+        r["status"] = json!("OutOfSync");
+        if kind == "Secret" {
+            r["group"] = json!("");
+        }
+        r
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_apps_drift_is_looked_at_for_five_out_of_sync_resources_each_within_two_seconds() {
+        let mut c = FakeCluster::new();
+        let names = ["d0", "d1", "d2", "d3", "d4", "d5", "d6"];
+        let resources: Vec<_> = names.iter().map(|n| out_of_sync("Deployment", n)).collect();
+        c.insert("applications", application("drifted", json!(resources)));
+        c.insert(
+            "deployments",
+            applied_object(
+                "apps/v1",
+                "Deployment",
+                "d0",
+                json!({"spec": {"replicas": 1}}),
+                json!({"spec": {"replicas": 3}}),
+            ),
+        );
+        // No record of what was applied.
+        c.insert(
+            "deployments",
+            obj(json!({"apiVersion": "apps/v1", "kind": "Deployment",
+            "metadata": {"name": "d3", "namespace": "shop"}, "spec": {"replicas": 1}})),
+        );
+        c.get_hanging = vec!["d1".into()];
+        let registry = ExplainKinds::from_registry(&Registry::builtin()).registry();
+        let start = tokio::time::Instant::now();
+        let input = gather(&c, &registry, &app_target("drifted"), 0).await.unwrap();
+        assert!(start.elapsed() <= DRIFT_TIMEOUT + Duration::from_millis(100), "{:?}", start.elapsed());
+        assert!(input.timed_out, "d1 didn't come in time");
+        let got: Vec<(&str, Option<String>)> =
+            input.drift.iter().map(|(r, d)| (r.name.as_str(), crate::model::drift::summary(d))).collect();
+        assert_eq!(
+            got,
+            [
+                ("d0", Some("d0: 1 field changed outside git (replicas)".to_owned())),
+                ("d2", None),
+                ("d3", Some("d3: no record of what Argo CD applied".to_owned())),
+                ("d4", None),
+            ],
+            "at most five, d1 left out; d2 and d4 don't exist"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_apps_drift_is_not_looked_for_on_another_cluster_or_without_out_of_sync_resources() {
+        let c = FakeCluster::new();
+        let mut remote = application("remote", json!([out_of_sync("Deployment", "web")]));
+        remote.data["spec"]["destination"] = json!({"server": "https://prod.example.com:6443"});
+        c.insert("applications", remote);
+        c.insert("applications", application("fine", json!([managed("Deployment", "web", "Healthy")])));
+        let registry = ExplainKinds::from_registry(&Registry::builtin()).registry();
+        for name in ["remote", "fine"] {
+            let input = gather(&c, &registry, &app_target(name), 0).await.unwrap();
+            assert!(input.drift.is_empty(), "{name}");
+        }
+    }
+
+    fn secret_app_cluster() -> FakeCluster {
+        let c = FakeCluster::new();
+        c.insert("applications", application("creds", json!([out_of_sync("Secret", "db")])));
+        let b64 = |s: &str| base64::Engine::encode(&base64::engine::general_purpose::STANDARD, s);
+        c.insert(
+            "secrets",
+            applied_object(
+                "v1",
+                "Secret",
+                "db",
+                json!({"data": {"password": b64("hunter2")}, "type": "Opaque"}),
+                json!({"data": {"password": b64("swordfish")}, "type": "Opaque"}),
+            ),
+        );
+        c
+    }
+
+    fn secret_ref(name: &str) -> ObjectRef {
+        let kind = Registry::builtin().lookup("secrets").unwrap().clone();
+        ObjectRef { kind, namespace: Some("shop".into()), name: name.into() }
+    }
+
+    #[tokio::test]
+    async fn the_drift_view_of_a_secret_names_its_paths_never_a_value() {
+        let c = secret_app_cluster();
+        let text = drift_view(&c, &app_target("creds"), &secret_ref("db"), 0).await.unwrap();
+        assert_eq!(
+            text,
+            "data.password changed\n\nOnly fields Argo CD set are compared; fields added by hand aren't shown."
+        );
+        // Nor in explain.
+        let registry = ExplainKinds::from_registry(&Registry::builtin()).registry();
+        let input = gather(&c, &registry, &app_target("creds"), 0).await.unwrap();
+        let found = explain(&input);
+        let all = format!("{found:?}");
+        assert!(all.contains("db: 1 field changed outside git (password)"), "{all}");
+        let b64 = |s: &str| base64::Engine::encode(&base64::engine::general_purpose::STANDARD, s);
+        for secret in ["hunter2", "swordfish", &b64("hunter2"), &b64("swordfish")] {
+            assert!(!text.contains(secret) && !all.contains(secret), "{secret}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_drift_view_is_only_of_the_apps_own_resources_in_this_cluster() {
+        let c = secret_app_cluster();
+        let err = drift_view(&c, &app_target("creds"), &secret_ref("other"), 0).await.unwrap_err();
+        assert_eq!(err, "Secret/other isn't one of creds's resources");
+        let mut remote = application("creds", json!([out_of_sync("Secret", "db")]));
+        remote.data["spec"]["destination"] = json!({"name": "prod"});
+        c.replace("applications", remote);
+        let err = drift_view(&c, &app_target("creds"), &secret_ref("db"), 0).await.unwrap_err();
+        assert_eq!(err, "Secret/db is in cluster prod, not this one");
+        // Gone live: Argo CD will create it.
+        let c = secret_app_cluster();
+        c.insert("applications", application("gone", json!([out_of_sync("Secret", "nope")])));
+        let text = drift_view(&c, &app_target("gone"), &secret_ref("nope"), 0).await.unwrap();
+        assert_eq!(text, "Secret/nope doesn't exist live: Argo CD will create it.");
+    }
+
+    #[test]
+    fn the_live_object_is_fetched_at_the_version_argo_cd_applied() {
+        let registry = Registry::builtin();
+        let deployments = registry.lookup("deployments").unwrap();
+        assert_eq!(at_version(deployments, "v1beta1").api_version(), "apps/v1beta1");
+        assert_eq!(at_version(deployments, "").api_version(), "apps/v1", "none given: the served one");
     }
 }

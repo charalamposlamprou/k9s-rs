@@ -5,6 +5,7 @@ pub mod argo;
 pub mod columns;
 pub mod container_choice;
 pub mod drain;
+pub mod drift;
 pub mod explain;
 pub mod filter;
 pub mod guardrail;

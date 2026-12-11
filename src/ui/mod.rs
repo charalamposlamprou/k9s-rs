@@ -895,7 +895,8 @@ fn key_grid(app: &App) -> KeyGrid {
                     look.extend([
                         col(ALWAYS, [h("X", "explain"), h("l", "logs")]),
                         col(HIGH, [hint("y", "yaml", HIGH), hint("d", "desc", HIGH)]),
-                        col(MEDIUM, [hint("h", "history", MEDIUM), hint("c", "copy", LOW)]),
+                        col(HIGH, [hint("D", "drift", HIGH), hint("h", "history", MEDIUM)]),
+                        col(LOW, [hint("c", "copy", LOW)]),
                     ]);
                     if t.model.selected().is_some_and(|r| help::local_rollout(r)) {
                         let [first, second] = rollout_hints();
@@ -959,12 +960,20 @@ fn key_grid(app: &App) -> KeyGrid {
             }
             mv.push(col(HIGH, find));
             look.push(col(ALWAYS, [h("w", "wrap"), hint("F", "fullscreen", LOWEST)]));
-            // The config file, not the cluster: read-only keeps it.
-            let mut keys = vec![if t.what == TextKind::Config { h("e", "edit") } else { write("e", "edit", HIGH) }];
-            if t.target.kind.is("", "secrets") && matches!(t.what, TextKind::Yaml { .. }) {
-                keys.push(h("x", if matches!(t.what, TextKind::Yaml { reveal: true }) { "mask" } else { "reveal" }));
+            if t.what == TextKind::Drift {
+                // Nothing to change: it is fetched again.
+                look.push(col(ALWAYS, [h("r", "refresh")]));
+            } else {
+                // The config file, not the cluster: read-only keeps it.
+                let mut keys = vec![if t.what == TextKind::Config { h("e", "edit") } else { write("e", "edit", HIGH) }];
+                if t.target.kind.is("", "secrets") && matches!(t.what, TextKind::Yaml { .. }) {
+                    keys.push(h(
+                        "x",
+                        if matches!(t.what, TextKind::Yaml { reveal: true }) { "mask" } else { "reveal" },
+                    ));
+                }
+                change.push(col(ALWAYS, keys));
             }
-            change.push(col(ALWAYS, keys));
         }
         Some(View::Logs(l)) => {
             let esc = if l.filter.is_some() { "clear filter" } else { "back" };
@@ -1008,6 +1017,10 @@ fn key_grid(app: &App) -> KeyGrid {
             let mut last = vec![hint("F", "fullscreen", LOWEST)];
             if help::KindKeys::of(&e.target.kind).history {
                 last.insert(0, hint("h", "history", MEDIUM));
+            }
+            // On a finding about one of an app's resources: its drift.
+            if e.drift_evidence().is_some() {
+                look.push(col(HIGH, [h("D", "drift")]));
             }
             look.extend([
                 col(ALWAYS, [h("l", "logs"), hint("E", "events", LOW)]),

@@ -129,6 +129,7 @@ fn view_section(app: &App) -> Section {
                     ("y", "YAML"),
                     ("d", "describe"),
                     ("X", "explain: what is wrong with the object, worst first"),
+                    ("D", "drift: the fields Argo CD set that differ live now, against what it last applied"),
                     ("l p", "logs, previous logs (of a pod)"),
                     ("c", "copy the selected name to the clipboard"),
                     ("h", "history of the selected app or workload (its revisions), else this app: what was deployed and when"),
@@ -255,6 +256,8 @@ fn view_section(app: &App) -> Section {
             }
             if t.what == TextKind::Config {
                 keys.push(("e", "edit the config file; applied when saved, never saved broken"));
+            } else if t.what == TextKind::Drift {
+                keys.push(("r", "compare again: the app and the object fetched again"));
             } else if !app.readonly {
                 keys.push(("e", "edit"));
             }
@@ -263,6 +266,7 @@ fn view_section(app: &App) -> Section {
                 TextKind::Describe => "Describe".to_owned(),
                 TextKind::Yaml { .. } => "YAML".to_owned(),
                 TextKind::Config => "Config".to_owned(),
+                TextKind::Drift => "Drift".to_owned(),
             }
         }
         Some(View::Logs(l)) => {
@@ -298,6 +302,9 @@ fn view_section(app: &App) -> Section {
             ]);
             if KindKeys::of(&e.target.kind).history {
                 keys.push(("h", history_text(&e.target.kind)));
+            }
+            if e.target.kind.is("argoproj.io", "applications") {
+                keys.push(("D", "drift of the app's resource a finding points at"));
             }
             // An Application's keys are its table's: `r` refreshes the app,
             // then the report. Read-only, `r` is the report's alone.
@@ -383,6 +390,7 @@ pub fn sections(app: &App) -> Vec<Section> {
                 (":pf", "the port-forwards: ⇄ N in the header, ⇄! where one fails"),
                 (":ctx", "the contexts; :ctx name switches"),
                 (":explain", "explain the selected row, as X does"),
+                (":diff", "an Argo CD app's resource's drift, as D does"),
                 (":skin", "a color skin; :skin name sets it"),
                 (":config", "the settings in effect, and where each comes from"),
                 (":helm", "Helm releases (ns, or all with -A); enter or h: a release's revisions"),

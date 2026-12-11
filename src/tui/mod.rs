@@ -39,7 +39,7 @@ use crate::cluster::exec::ExecFailure;
 use crate::cluster::kube::{ConnectOpts, KubeCluster, connect_opts};
 use crate::cluster::{Cluster, ClusterError, WatchParams, cache};
 use crate::config::{Settings, SharedConfig};
-use crate::explain_gather::gather;
+use crate::explain_gather::{drift_view, gather};
 use crate::model::age;
 use crate::model::argo::{self, AppAction, RolloutAction, RolloutPatch};
 use crate::model::columns::ColumnSet;
@@ -971,6 +971,14 @@ impl Executor {
                     let _ = tx.send(AppEvent::ManagedFetched { view, target, then, row });
                 });
             }
+            Effect::FetchDrift { view, app, target } => {
+                tokio::spawn(async move {
+                    let text = tokio::time::timeout(REQUEST_TIMEOUT, drift_view(&*cluster, &app, &target, age::now()))
+                        .await
+                        .unwrap_or_else(|_| Err("timed out".into()));
+                    let _ = tx.send(AppEvent::Text { view, text });
+                });
+            }
             Effect::WatchRollouts { view, kind, namespaces } => {
                 tracing::debug!(view, ?namespaces, "watch rollouts");
                 // Only the namespaces that changed: the others run on, rows and all.
@@ -1050,6 +1058,7 @@ impl Executor {
                             .map_err(|e| e.to_string())?;
                         match what {
                             TextKind::Config => Err("the config view is not fetched".into()),
+                            TextKind::Drift => Err("a drift view is fetched with its app".into()),
                             TextKind::Yaml { reveal } => render::yaml::render(&obj, reveal),
                             TextKind::Describe => {
                                 let uid = obj.metadata.uid.clone().unwrap_or_default();

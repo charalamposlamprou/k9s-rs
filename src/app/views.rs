@@ -8,7 +8,7 @@ use super::{Effect, ViewId};
 use crate::cluster::LogTarget;
 use crate::feed::{PodCounts, WatchHealth};
 use crate::model::argo;
-use crate::model::explain::Finding;
+use crate::model::explain::{Evidence, Finding};
 use crate::model::filter::Filter;
 use crate::model::pod_status::LastTermination;
 pub use crate::model::registry::ObjectRef;
@@ -166,6 +166,8 @@ pub enum TextKind {
     Describe,
     /// `:config`: built in the app, never fetched.
     Config,
+    /// `D`: an Argo CD app's resource against what was last applied to it.
+    Drift,
 }
 
 /// `/` in a text view: matches are highlighted, `n`/`N` jump between them.
@@ -196,6 +198,8 @@ impl Search {
 pub struct TextView {
     pub id: ViewId,
     pub target: ObjectRef,
+    /// A drift view's Argo CD Application, which `target` is one of the resources of.
+    pub app: Option<ObjectRef>,
     pub what: TextKind,
     pub lines: Vec<String>,
     pub loading: bool,
@@ -218,6 +222,13 @@ impl TextView {
             TextKind::Yaml { reveal: true } => "yaml, decoded",
             TextKind::Describe => "describe",
             TextKind::Config => return "config".into(),
+            TextKind::Drift => {
+                let t = &self.target;
+                return match &t.namespace {
+                    Some(ns) => format!("drift: {} {ns}/{}", t.kind.kind, t.name),
+                    None => format!("drift: {} {}", t.kind.kind, t.name),
+                };
+            }
         };
         format!("{what} {}", self.target.label().split_once(' ').map_or("", |(_, n)| n))
     }
@@ -1029,6 +1040,18 @@ impl ExplainView {
         self.findings.get(self.selected)
     }
 
+    /// In an Application's explain, the object the selected finding points
+    /// at, as (plural, namespace, name), unless it's the app itself: one of
+    /// its resources, whose drift `D` shows.
+    pub fn drift_evidence(&self) -> Option<(&str, &Option<String>, &str)> {
+        if !self.target.kind.is("argoproj.io", "applications") {
+            return None;
+        }
+        let Evidence::Object { kind, namespace, name, .. } = &self.selected_finding()?.evidence else { return None };
+        let itself = kind == "applications" && *name == self.target.name && *namespace == self.target.namespace;
+        (!itself).then_some((kind.as_str(), namespace, name.as_str()))
+    }
+
     pub fn move_by(&mut self, delta: isize) {
         let last = self.findings.len().saturating_sub(1) as isize;
         self.selected = (self.selected as isize + delta).clamp(0, last) as usize;
@@ -1097,6 +1120,7 @@ mod tests {
                 namespace: Some("shop".into()),
                 name: "c".into(),
             },
+            app: None,
             what: TextKind::Describe,
             lines: lines.iter().map(|s| s.to_string()).collect(),
             loading: false,

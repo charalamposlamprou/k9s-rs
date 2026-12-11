@@ -23,13 +23,13 @@ because Argo CD's (client-side) apply leaves the applied manifest on each object
    ```
    - Fields Argo CD set whose live value differs → `-` applied / `+` live.
    - Fields Argo CD set that are gone live → `-` applied / `+ (removed)`.
-   - A last line always says: `Only fields Argo CD set are compared; fields added by hand
-     aren't shown.`
+   - After a comparison (drift or no drift), a last line says: `Only fields Argo CD set are
+     compared; fields added by hand aren't shown.`
    - No drift → `No drift in the fields Argo CD set.` (plus the same last line).
    - The view is a normal document view (`/` search, `w` wrap, `esc` back); it is fetched once
      when opened, `r` refreshes it.
 2. **Explain summary:** in an app's explain, under the OutOfSync finding, each listed
-   OutOfSync resource with drift gets `<name>: 2 fields changed outside git (image, replicas)`
+   OutOfSync resource with drift gets `<name>: 2 fields changed outside git (replicas, image)`
    (field names = last path segment, at most 3 then `+N`); without a record:
    `<name>: no record of what Argo CD applied`. `D` on such a line (an explain finding whose
    evidence is that resource) opens the same drift view.
@@ -85,7 +85,7 @@ because Argo CD's (client-side) apply leaves the applied manifest on each object
    wasn't Argo CD (`argocd-controller`), the view says `Last applied by <manager> at <time>, not
    by Argo CD: the comparison is against that.`; otherwise `Last applied by Argo CD at <time>.`
 8. **Other OutOfSync cases:** missing live (404) → `<Kind>/<name> doesn't exist live: Argo CD
-   will create it.`; live but not from Argo CD (no tracking label/annotation) →
+   will create it.`; live but Argo CD marks it requiresPruning →
    `Not in git: Argo CD would prune it.`; no drift on an OutOfSync resource → the "No drift" line
    adds `git may have changed since the last sync (h shows the history).`
 9. **No annotation:** if `managedFields` shows `argocd-controller` with operation `Apply` →

@@ -23,6 +23,7 @@ impl App {
         self.views.push(View::Text(TextView {
             id,
             target: ObjectRef { kind, namespace: None, name: "config".into() },
+            app: None,
             what: TextKind::Config,
             lines,
             loading: false,
