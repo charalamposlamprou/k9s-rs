@@ -39,7 +39,7 @@ use crate::cluster::exec::ExecFailure;
 use crate::cluster::kube::{ConnectOpts, KubeCluster, connect_opts};
 use crate::cluster::{Cluster, ClusterError, WatchParams, cache};
 use crate::config::{Settings, SharedConfig};
-use crate::explain_gather::{drift_view, gather};
+use crate::explain_gather::{drift_view, gather, lookup_managed};
 use crate::model::age;
 use crate::model::argo::{self, AppAction, RolloutAction, RolloutPatch};
 use crate::model::columns::ColumnSet;
@@ -1163,14 +1163,23 @@ impl Executor {
                         .unwrap_or_else(|_| Err("timed out".into()))
                 });
             }
-            Effect::PlanRollback { target, replicasets_kind } => {
+            Effect::ConfirmManaged { lookup, action, confirm } => {
                 let context = cluster.info().context.clone();
                 tokio::spawn(async move {
-                    let plan =
+                    let managed = managed_before_dialog(&*cluster, Some(&lookup)).await;
+                    let _ = tx.send(AppEvent::ManagedLooked { context, action, confirm, managed });
+                });
+            }
+            Effect::PlanRollback { target, replicasets_kind, argo } => {
+                let context = cluster.info().context.clone();
+                tokio::spawn(async move {
+                    let plan = async {
                         tokio::time::timeout(REQUEST_TIMEOUT, plan_rollback(&*cluster, &target, &replicasets_kind))
                             .await
-                            .unwrap_or_else(|_| Err("timed out".into()));
-                    let _ = tx.send(AppEvent::RollbackPlanned { context, target: *target, plan });
+                            .unwrap_or_else(|_| Err("timed out".into()))
+                    };
+                    let (plan, managed) = futures::join!(plan, managed_before_dialog(&*cluster, argo.as_deref()));
+                    let _ = tx.send(AppEvent::RollbackPlanned { context, target: *target, plan, managed });
                 });
             }
             Effect::Rollback { target, current, revision, template } => {
@@ -1650,6 +1659,21 @@ async fn trigger_cronjob(
     let name = job.metadata.name.clone().unwrap_or_default();
     cluster.create(jobs_kind, job).await.map_err(|e| e.to_string())?;
     Ok(format!("created job {name}"))
+}
+
+/// A change dialog waits this long, at most, to say Argo CD manages its object.
+const MANAGED_LOOKUP_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// The Argo CD app `lookup` asks about, if it manages its target; nothing
+/// when nothing is asked, it fails or takes longer than a second (the
+/// dialog opens without the line).
+async fn managed_before_dialog(
+    cluster: &dyn Cluster,
+    lookup: Option<&crate::app::ManagedLookup>,
+) -> Option<Box<argo::managed::Managed>> {
+    let l = lookup?;
+    let found = lookup_managed(cluster, &l.apps_kind, &l.tracked, &l.target);
+    tokio::time::timeout(MANAGED_LOOKUP_TIMEOUT, found).await.ok().flatten().map(Box::new)
 }
 
 /// The revision the deployment can go back to: its ReplicaSets are the ones
@@ -4290,5 +4314,45 @@ mod tests {
             "copied 15.3.2 (no web link for a Helm chart)"
         );
         assert_eq!(noted(None), "");
+    }
+
+    fn web_lookup() -> crate::app::ManagedLookup {
+        let target = ObjectRef {
+            kind: crate::model::registry::Registry::builtin().lookup("deploy").unwrap().clone(),
+            namespace: Some("shop".into()),
+            name: "web".into(),
+        };
+        crate::app::ManagedLookup { apps_kind: app_target().kind, tracked: "guestbook".into(), target }
+    }
+
+    #[tokio::test]
+    async fn a_dialog_learns_which_argo_cd_app_manages_its_object() {
+        let cluster = FakeCluster::new();
+        cluster.insert(
+            "applications",
+            serde_json::from_value(serde_json::json!({
+                "apiVersion": "argoproj.io/v1alpha1", "kind": "Application",
+                "metadata": {"name": "guestbook", "namespace": "argocd"},
+                "spec": {"syncPolicy": {"automated": {"selfHeal": true}}},
+                "status": {"resources": [{"group": "apps", "kind": "Deployment", "namespace": "shop", "name": "web"}]}
+            }))
+            .unwrap(),
+        );
+        let m = managed_before_dialog(&cluster, Some(&web_lookup())).await.expect("managed");
+        assert_eq!((m.app.name.as_str(), m.self_heal), ("guestbook", true));
+        assert_eq!(managed_before_dialog(&cluster, None).await, None);
+    }
+
+    /// Review focus 3: Argo CD forbidden or slow, the dialog opens without the line, in at most a second.
+    #[tokio::test(start_paused = true)]
+    async fn a_lookup_that_fails_or_takes_over_a_second_finds_nothing() {
+        let mut cluster = FakeCluster::new();
+        cluster.list_failing = vec!["applications".into()];
+        assert_eq!(managed_before_dialog(&cluster, Some(&web_lookup())).await, None);
+        cluster.list_failing.clear();
+        cluster.list_hanging = vec!["applications".into()];
+        let start = tokio::time::Instant::now();
+        assert_eq!(managed_before_dialog(&cluster, Some(&web_lookup())).await, None);
+        assert_eq!(start.elapsed(), Duration::from_secs(1));
     }
 }

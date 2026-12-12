@@ -145,6 +145,7 @@ fn input(target: DynamicObject) -> ExplainInput {
         revisions: vec![],
         timed_out: false,
         revisions_timed_out: false,
+        managed: None,
         now: NOW,
     }
 }

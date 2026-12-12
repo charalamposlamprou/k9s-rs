@@ -59,6 +59,10 @@ pub struct Row {
     /// For a revision in a workload's history: its containers' images, in
     /// order, which `c` copies.
     pub images: Box<[String]>,
+    /// The Argo CD app the object's tracking annotation or label names
+    /// (Helm sets the same label): whether that app manages it is asked
+    /// before a change.
+    pub tracked_app: Option<String>,
 }
 
 /// An `ownerReferences` entry with `controller: true`.

@@ -44,6 +44,9 @@ impl Outcome {
 const REPORT_TIMEOUT: Duration = Duration::from_secs(20);
 /// Asking whether an object that failed to explain is gone takes at most this long.
 const GONE_TIMEOUT: Duration = Duration::from_secs(5);
+/// The cluster's kinds that take longer are done without: an Argo CD app
+/// isn't looked up then.
+const DISCOVER_TIMEOUT: Duration = Duration::from_secs(5);
 /// Pods `--all` explains at the same time.
 const PARALLEL: usize = 4;
 
@@ -144,6 +147,14 @@ pub async fn run(
             }
         },
     };
+    // Whether Argo CD manages an object needs to know whether the cluster
+    // serves Applications: the cluster's kinds, unless just pods are explained.
+    if discovered.is_none() && targets.iter().any(|t| !t.kind.is("", "pods")) {
+        discovered = match tokio::time::timeout(DISCOVER_TIMEOUT, cluster.discover()).await {
+            Ok(Ok(kinds)) => Some(Registry::new(kinds)),
+            _ => None,
+        };
+    }
     // A deep explain may need a CRD's kind too (an Application's Rollouts).
     let registry = ExplainKinds::from_registry(discovered.as_ref().unwrap_or(&builtin)).registry();
     let mut reports = futures::stream::iter(targets)

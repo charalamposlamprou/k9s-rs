@@ -10,6 +10,7 @@ use super::registry::Registry;
 use super::row::{Health, Row, RowRef};
 
 pub mod history;
+pub mod managed;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppSummary {

@@ -343,6 +343,20 @@ Everything is read from the Kubernetes objects: k9s-rs never calls Argo CD's API
   (an app of apps lists its children once). An app on another cluster is explained from its
   own status, without looking its resources up.
   `k9s-rs explain applications/<name> -n <ns>` prints the same report.
+- **Managed by Argo CD:** an object whose tracking annotation
+  (`argocd.argoproj.io/tracking-id`) or label (`app.kubernetes.io/instance`) names an app,
+  and which that app lists among its resources, is managed by it (the label alone says
+  nothing: Helm sets it too; a pod never is; nor is an object of an app on another
+  cluster). Its explain says so in a note that doesn't count:
+  `managed by Argo CD app guestbook (self-heal on): changes made here are undone within
+  seconds` (or, without self-heal, `changes here make guestbook OutOfSync until the next
+  sync`); `enter` on it opens the app's resources. The confirmations to delete, kill,
+  scale, restart, roll back or edit (when a guardrail asks) such an object say first what
+  Argo CD will do: `Argo CD (self-heal) will undo this.`, `Argo CD will recreate it.` (a
+  delete), or `This makes Argo CD app guestbook OutOfSync.` A warning only: the dialog still
+  starts on Cancel. The app is looked up then, with one list of the Applications of that
+  name: for at most a second before a dialog (else it opens without the line), and only
+  when the cluster serves Applications and the object is tracked.
 - **Keys:** `r` refresh, `R` hard refresh, `s` sync and `t` terminate the running sync (see
   the key table). Each asks first, acts on the selected app only, and is refused by
   `--readonly`, a read-only context or a guardrail (actions `refresh`, `sync`, `terminate`).

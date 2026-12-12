@@ -12,6 +12,7 @@ use serde_json::Value;
 use super::{Evidence, Finding, Group, Severity, finding, object_evidence};
 use crate::model::age;
 use crate::model::argo::history::last_deploy_line;
+use crate::model::argo::managed::{Managed, explain_line};
 use crate::model::argo::{
     RolloutSummary, app_summary, is_inconclusive_pause, remote_cluster, rollout_aborted, rollout_pause_conditions,
     rollout_paused_by_hand, rollout_rs_hash, rollout_summary,
@@ -32,6 +33,21 @@ pub const MAX_DRIFT: usize = 5;
 
 /// How the note on an app on another cluster starts.
 pub const IN_CLUSTER: &str = "resources are in cluster ";
+/// How the note on an object an Argo CD app manages starts.
+pub const MANAGED_BY: &str = "managed by Argo CD app ";
+
+/// The note on an object `m` manages: it doesn't count, and enter opens
+/// the app's resources.
+pub fn managed_finding(m: &Managed) -> Finding {
+    let evidence = Evidence::Object {
+        kind: m.app.kind.plural.clone(),
+        namespace: m.app.namespace.clone(),
+        name: m.app.name.clone(),
+        uid: None,
+    };
+    let found = finding(Severity::Info, explain_line(m), "", evidence).in_group(Group::Healthy);
+    Finding { note: true, ..found }
+}
 
 /// The detail of an app that is not fine with no finding saying why.
 pub const NO_MESSAGE: &str = "Argo CD gives no message";

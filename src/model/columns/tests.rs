@@ -561,3 +561,17 @@ fn split_op_parses_the_cell() {
     assert_eq!(split_op(""), None);
     assert_eq!(split_op("Failed"), None);
 }
+
+#[test]
+fn a_row_keeps_the_app_its_tracking_annotation_or_label_names() {
+    let tracked = |metadata: serde_json::Value| {
+        row("deploy", json!({"apiVersion": "apps/v1", "kind": "Deployment", "metadata": metadata})).tracked_app
+    };
+    let annotated = json!({"name": "web", "namespace": "shop",
+        "labels": {"app.kubernetes.io/instance": "release"},
+        "annotations": {"argocd.argoproj.io/tracking-id": "guestbook:apps/Deployment:shop/web"}});
+    assert_eq!(tracked(annotated).as_deref(), Some("guestbook"));
+    let labelled = json!({"name": "web", "namespace": "shop", "labels": {"app.kubernetes.io/instance": "podinfo"}});
+    assert_eq!(tracked(labelled).as_deref(), Some("podinfo"));
+    assert_eq!(tracked(json!({"name": "web", "namespace": "shop"})), None);
+}
