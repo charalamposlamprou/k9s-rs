@@ -1166,6 +1166,16 @@ impl Executor {
                 let handle = tokio::spawn(logstream::stream_all_logs(view, cluster, target, containers, opts, tx));
                 self.track(view, handle);
             }
+            Effect::Xray { view, request, merge } => {
+                let handle = tokio::spawn(async move {
+                    // Bounded by its steps (see `gather`): a slow list is a note,
+                    // not the loss of the whole tree.
+                    let result = crate::xray_gather::gather(&*cluster, &request).await.map(Box::new);
+                    let _ = tx.send(AppEvent::Xrayed { view, merge, result });
+                });
+                // Tracked, so leaving the view or switching context stops it.
+                self.track(view, handle);
+            }
             Effect::Explain { view, target, kinds } => {
                 let handle = tokio::spawn(async move {
                     let report = tokio::time::timeout(REQUEST_TIMEOUT, async {

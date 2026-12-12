@@ -22,3 +22,4 @@ pub mod revisions;
 pub mod rollout;
 pub mod row;
 pub mod table;
+pub mod xray;

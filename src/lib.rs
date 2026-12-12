@@ -18,3 +18,4 @@ pub mod state;
 pub mod tui;
 pub mod ui;
 pub mod update;
+pub mod xray_gather;

@@ -34,6 +34,11 @@ pub enum Command {
     Skin(Option<String>),
     /// `:can-i [<verb> <resource> [namespace|all|-A]]`: what the user may do.
     CanI(Option<CanIArgs>),
+    /// `:xray <kind> [namespace|all|-A]`: one relations tree per object.
+    Xray {
+        kind: String,
+        namespace: Option<NsArg>,
+    },
     /// `:helm [namespace|all|-A] [/filter]`: the Helm releases.
     Helm {
         namespace: Option<NsArg>,
@@ -66,6 +71,7 @@ pub const KEYWORDS: &[&str] = &[
     "can-i",
     "whatsnew",
     "changelog",
+    "xray",
 ];
 
 /// Whether `word` is one of the commands above (not a resource name).
@@ -89,6 +95,7 @@ pub fn is_command_word(word: &str) -> bool {
             | "can-i"
             | "whatsnew"
             | "changelog"
+            | "xray"
     )
 }
 
@@ -200,6 +207,8 @@ fn resource(name: String, args: &[String]) -> Result<Command, String> {
     Ok(Command::Resource { name, namespace, filter, labels })
 }
 
+const XRAY_USAGE: &str = "usage: :xray <kind> [<namespace>|all]";
+
 const CAN_I_USAGE: &str = "usage: :can-i [<verb> <resource> [<namespace>|all]]";
 
 pub fn parse(input: &str) -> Result<Option<Command>, String> {
@@ -253,6 +262,16 @@ pub fn parse(input: &str) -> Result<Option<Command>, String> {
                 Command::CanI(Some(CanIArgs { verb: verb.to_lowercase(), resource: resource.clone(), namespace }))
             }
             _ => return Err(CAN_I_USAGE.into()),
+        },
+        "xray" => match rest {
+            [kind] | [kind, _] => Command::Xray {
+                kind: kind.to_lowercase(),
+                namespace: rest.get(1).map(|ns| match ns.as_str() {
+                    "all" | "-A" | "*" => NsArg::All,
+                    _ => NsArg::Named(ns.clone()),
+                }),
+            },
+            _ => return Err(XRAY_USAGE.into()),
         },
         "helm" => match resource(first, rest)? {
             Command::Resource { labels: Some(l), .. } => return Err(format!(":helm takes no label selector: {l}")),
@@ -400,5 +419,17 @@ mod tests {
         assert!(parse("can-i delete").unwrap_err().contains("usage: :can-i"));
         assert!(parse("can-i a b c d").unwrap_err().contains("usage: :can-i"));
         assert!(KEYWORDS.contains(&"can-i") && is_command_word("can-i"));
+    }
+
+    #[test]
+    fn xray_takes_a_kind_and_maybe_a_namespace() {
+        let xray = |kind: &str, namespace| Ok(Some(Command::Xray { kind: kind.into(), namespace }));
+        assert_eq!(parse("xray rollouts apps"), xray("rollouts", Some(NsArg::Named("apps".into()))));
+        assert_eq!(parse("xray Deploy"), xray("deploy", None));
+        assert_eq!(parse("xray secrets -A"), xray("secrets", Some(NsArg::All)));
+        assert_eq!(parse("xray cm all"), xray("cm", Some(NsArg::All)));
+        assert!(parse("xray").unwrap_err().contains("usage: :xray"));
+        assert!(parse("xray a b c").unwrap_err().contains("usage: :xray"));
+        assert!(KEYWORDS.contains(&"xray") && is_command_word("xray"));
     }
 }

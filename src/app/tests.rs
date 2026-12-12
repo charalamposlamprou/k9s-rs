@@ -8221,3 +8221,532 @@ fn argo_applications_kind() -> ResourceKind {
         verbs: vec!["get".into(), "list".into(), "watch".into()],
     }
 }
+
+// ---- Xray ----
+
+mod xray_view {
+    use std::collections::BTreeSet;
+
+    use super::*;
+    use crate::model::xray::tests as fx;
+    use crate::model::xray::{NodeKind, Objects};
+    use crate::xray_gather::{Gathered, XrayRequest, XrayRoot};
+    use serde_json::json;
+
+    /// An app whose cluster serves Rollouts and Applications.
+    fn argo_app() -> App {
+        let mut app = super::app();
+        let mut kinds = Registry::builtin().kinds().to_vec();
+        kinds.extend([argo_kind("Rollout", "rollouts"), argo_kind("Application", "applications")]);
+        app.update(AppEvent::Discovered { kinds, fresh: true });
+        app
+    }
+
+    fn crumbs(app: &App) -> String {
+        app.views.iter().map(View::title).collect::<Vec<_>>().join(" › ")
+    }
+
+    fn xray(app: &App) -> &XrayView {
+        match app.top() {
+            Some(View::Xray(x)) => x,
+            _ => panic!("no xray view on top"),
+        }
+    }
+
+    /// `x` on row `name` of `:<plural> shop`: the view and its request.
+    fn x_on(app: &mut App, plural: &str, name: &str) -> (ViewId, XrayRequest) {
+        x_on_in(app, plural, "shop", name)
+    }
+
+    fn x_on_in(app: &mut App, plural: &str, ns: &str, name: &str) -> (ViewId, XrayRequest) {
+        type_str(app, &format!(":{plural} {ns}\n"));
+        set_rows(app, vec![row_with(name, ns, |_| {})]);
+        let effects = type_str(app, "x");
+        let [Effect::Xray { view, request, merge: false }] = &effects[..] else { panic!("{effects:?}") };
+        (*view, (**request).clone())
+    }
+
+    fn arrive(app: &mut App, view: ViewId, objects: Objects, notes: &[&str]) {
+        let namespaces = BTreeSet::from([Some("shop".to_owned())]);
+        let g = Gathered { objects, notes: notes.iter().map(|n| n.to_string()).collect(), namespaces };
+        app.update(AppEvent::Xrayed { view, merge: false, result: Ok(Box::new(g)) });
+    }
+
+    /// The labels of the lines shown, indented two spaces a level.
+    fn shown(app: &App) -> Vec<String> {
+        let x = xray(app);
+        x.lines
+            .iter()
+            .map(|l| {
+                let n = crate::model::xray::node(&x.roots, &l.node_path).unwrap();
+                format!("{}{}", "  ".repeat(l.depth), n.label)
+            })
+            .collect()
+    }
+
+    /// Moves the cursor to the line labelled `label`.
+    fn select(app: &mut App, label: &str) {
+        let at = shown(app).iter().position(|l| l.trim() == label).unwrap_or_else(|| panic!("{:?}", shown(app)));
+        let Some(View::Xray(x)) = app.views.last_mut() else { panic!() };
+        x.selected = at;
+    }
+
+    fn flash(app: &App) -> String {
+        app.flash.as_ref().map(|f| f.text.clone()).unwrap_or_default()
+    }
+
+    /// A Rollout's tree, shown.
+    fn rollout_tree() -> (App, ViewId) {
+        let mut app = argo_app();
+        let (view, _) = x_on(&mut app, "rollouts", "web");
+        arrive(&mut app, view, fx::rollout_objects(), &[]);
+        (app, view)
+    }
+
+    #[test]
+    fn x_on_each_supported_kind_opens_its_tree() {
+        for plural in [
+            "deployments",
+            "statefulsets",
+            "daemonsets",
+            "replicasets",
+            "rollouts",
+            "jobs",
+            "cronjobs",
+            "pods",
+            "services",
+            "applications",
+            "secrets",
+            "configmaps",
+            "persistentvolumeclaims",
+            "serviceaccounts",
+        ] {
+            let mut app = argo_app();
+            let (view, request) = x_on(&mut app, plural, "web");
+            let XrayRoot::Object(r) = &request.root else { panic!("{request:?}") };
+            assert_eq!(
+                (r.kind.plural.as_str(), r.namespace.as_deref(), r.name.as_str()),
+                (plural, Some("shop"), "web")
+            );
+            assert!(request.apps.is_empty() && request.skip.is_empty());
+            assert!(request.kinds.kinds.iter().any(|k| k.is("argoproj.io", "rollouts")), "served kinds go along");
+            let x = xray(&app);
+            assert!(x.loading && x.id == view);
+            assert_eq!(crumbs(&app), format!("{plural}(shop) › web › xray"));
+        }
+    }
+
+    #[test]
+    fn x_does_nothing_on_kinds_it_does_not_know_or_in_other_views() {
+        let mut app = argo_app();
+        type_str(&mut app, ":no\n");
+        set_rows(&mut app, vec![row_with("node-a", "", |_| {})]);
+        assert!(type_str(&mut app, "x").is_empty());
+        assert!(matches!(app.top(), Some(View::Table(_))));
+        // A container table: not a resource table.
+        type_str(&mut app, ":po shop\n");
+        set_rows(&mut app, vec![row_with("web-1", "shop", |r| r.containers = vec!["app".into()].into())]);
+        type_str(&mut app, "\n");
+        set_rows(&mut app, vec![row_with("app", "shop", |_| {})]);
+        assert!(type_str(&mut app, "x").is_empty());
+    }
+
+    #[test]
+    fn xray_command_opens_a_forest() {
+        let mut app = argo_app();
+        let effects = type_str(&mut app, ":xray rollouts apps\n");
+        let [Effect::Xray { request, .. }] = &effects[..] else { panic!("{effects:?}") };
+        let XrayRoot::Forest { kind, namespace } = &request.root else { panic!() };
+        assert_eq!((kind.plural.as_str(), namespace.as_deref()), ("rollouts", Some("apps")));
+        assert_eq!(xray(&app).title(), "rollouts(apps) › xray");
+        // The current namespace, all, a short name.
+        let effects = type_str(&mut app, ":xray po\n");
+        let [Effect::Xray { request, .. }] = &effects[..] else { panic!("{effects:?}") };
+        assert!(matches!(&request.root, XrayRoot::Forest { namespace: Some(ns), .. } if ns == "default"));
+        let effects = type_str(&mut app, ":xray cm all\n");
+        let [Effect::Xray { request, .. }] = &effects[..] else { panic!("{effects:?}") };
+        assert!(matches!(&request.root, XrayRoot::Forest { kind, namespace: None } if kind.plural == "configmaps"));
+        assert_eq!(xray(&app).title(), "configmaps(all) › xray");
+    }
+
+    #[test]
+    fn xray_command_refuses_what_it_cannot_show() {
+        let mut app = argo_app();
+        let views = app.views.len();
+        assert!(type_str(&mut app, ":xray nodes\n").is_empty());
+        assert!(flash(&app).contains("xray"), "{}", flash(&app));
+        assert!(type_str(&mut app, ":xray nosuch\n").is_empty());
+        assert!(type_str(&mut app, ":xray\n").is_empty());
+        assert!(flash(&app).starts_with("usage: :xray"), "{}", flash(&app));
+        assert_eq!(app.views.len(), views);
+    }
+
+    #[test]
+    fn the_tree_shows_and_esc_goes_back() {
+        let (mut app, _) = rollout_tree();
+        let x = xray(&app);
+        assert!(!x.loading);
+        assert_eq!(
+            shown(&app)[..4],
+            ["Rollout web", "  Service web", "  ReplicaSet web-aaa111 (stable)", "    Service web-stable"]
+        );
+        assert_eq!(shown(&app).last().unwrap(), "  2 old ReplicaSets", "folded");
+        let effects = app.update(key(KeyCode::Esc));
+        assert!(matches!(effects[..], [Effect::Unwatch(_)]));
+        assert!(matches!(app.top(), Some(View::Table(_))));
+    }
+
+    #[test]
+    fn space_folds_and_unfolds() {
+        let (mut app, _) = rollout_tree();
+        select(&mut app, "2 old ReplicaSets");
+        assert!(type_str(&mut app, " ").is_empty(), "nothing to fetch");
+        assert_eq!(shown(&app).last().unwrap(), "    ReplicaSet web-ddd444 (old)");
+        select(&mut app, "ReplicaSet web-aaa111 (stable)");
+        let before = shown(&app).len();
+        type_str(&mut app, " ");
+        assert_eq!(shown(&app).len(), before - 10, "its Service, and three pods with a container and an account each");
+        assert_eq!(shown(&app)[xray(&app).selected], "  ReplicaSet web-aaa111 (stable)", "the cursor stays");
+    }
+
+    #[test]
+    fn r_fetches_again_and_keeps_what_was_folded() {
+        let (mut app, view) = rollout_tree();
+        select(&mut app, "ReplicaSet web-bbb222 (canary)");
+        type_str(&mut app, " ");
+        let folded = shown(&app);
+        let effects = type_str(&mut app, "r");
+        let [Effect::Xray { view: v, merge: false, request }] = &effects[..] else { panic!("{effects:?}") };
+        assert_eq!(*v, view);
+        assert!(request.skip.is_empty(), "everything again");
+        assert!(xray(&app).loading);
+        arrive(&mut app, view, fx::rollout_objects(), &[]);
+        assert_eq!(shown(&app), folded);
+        assert_eq!(shown(&app)[xray(&app).selected].trim(), "ReplicaSet web-bbb222 (canary)");
+    }
+
+    #[test]
+    fn slash_filters_keeping_ancestors_and_esc_clears_it() {
+        let (mut app, _) = rollout_tree();
+        type_str(&mut app, "/canary\n");
+        assert_eq!(
+            shown(&app),
+            ["Rollout web", "  ReplicaSet web-bbb222 (canary)", "    Service web-canary"],
+            "matches and their ancestors"
+        );
+        app.update(key(KeyCode::Esc));
+        assert!(xray(&app).filter.is_empty());
+        assert!(matches!(app.top(), Some(View::Xray(_))), "esc cleared the filter first");
+    }
+
+    #[test]
+    fn ctrl_z_shows_faults_only() {
+        let mut app = argo_app();
+        let (view, _) = x_on(&mut app, "deployments", "web");
+        let l = json!({"app": "web"});
+        let objs = Objects::default()
+            .with("apps", "Deployment", vec![fx::deployment("web", 2, fx::pod_spec(json!([fx::container("app")])))])
+            .with(
+                "apps",
+                "ReplicaSet",
+                vec![fx::rs(
+                    "web-1",
+                    ("Deployment", "web"),
+                    ("deployment.kubernetes.io/revision", "3"),
+                    l.clone(),
+                    2,
+                    1,
+                )],
+            )
+            .with(
+                "",
+                "Pod",
+                vec![
+                    fx::simple_pod("web-1-a", Some(("ReplicaSet", "web-1")), l.clone()),
+                    fx::pod(
+                        "web-1-b",
+                        Some(("ReplicaSet", "web-1")),
+                        l.clone(),
+                        fx::pod_spec(json!([fx::container("app")])),
+                        fx::crashing("app"),
+                    ),
+                ],
+            );
+        arrive(&mut app, view, objs, &[]);
+        app.update(ctrl('z'));
+        assert_eq!(
+            shown(&app),
+            ["Deployment web", "  ReplicaSet web-1 (current)", "    Pod web-1-b", "      Container app"],
+            "the crashing pod and its ancestors"
+        );
+        app.update(key(KeyCode::Esc));
+        assert!(!xray(&app).faults);
+    }
+
+    #[test]
+    fn keys_on_object_nodes_open_as_elsewhere() {
+        let (mut app, view) = rollout_tree();
+        // A workload: fetched, then opened as from its row (its pods).
+        select(&mut app, "ReplicaSet web-aaa111 (stable)");
+        let effects = type_str(&mut app, "\n");
+        let [Effect::FetchManaged { view: v, target, then: ManagedAction::Enter }] = &effects[..] else {
+            panic!("{effects:?}")
+        };
+        assert_eq!((*v, target.kind.plural.as_str(), target.name.as_str()), (view, "replicasets", "web-aaa111"));
+        let effects = type_str(&mut app, "X");
+        assert!(matches!(&effects[..], [Effect::Explain { target, .. }] if target.name == "web-aaa111"));
+        app.update(key(KeyCode::Esc));
+        let effects = type_str(&mut app, "d");
+        assert!(
+            matches!(&effects[..], [Effect::Fetch { what: TextKind::Describe, target, .. }] if target.name == "web-aaa111")
+        );
+        app.update(key(KeyCode::Esc));
+        let effects = type_str(&mut app, "y");
+        assert!(matches!(&effects[..], [Effect::Fetch { what: TextKind::Yaml { reveal: false }, .. }]));
+        app.update(key(KeyCode::Esc));
+        assert!(type_str(&mut app, "l").is_empty());
+        assert_eq!(flash(&app), "logs are for pods and containers");
+        // A pod: its logs as from its row.
+        select(&mut app, "Pod web-bbb222-y1");
+        let effects = type_str(&mut app, "l");
+        assert!(
+            matches!(&effects[..], [Effect::FetchManaged { then: ManagedAction::Logs, target, .. }] if target.kind.plural == "pods")
+        );
+        // A container: its logs.
+        select(&mut app, "Container app");
+        let effects = type_str(&mut app, "l");
+        let [Effect::Logs { target, .. }] = &effects[..] else { panic!("{effects:?}") };
+        assert_eq!((target.namespace.as_str(), target.container.as_deref()), ("shop", Some("app")));
+        assert!(matches!(app.top(), Some(View::Logs(_))));
+        app.update(key(KeyCode::Esc));
+        // A note: nothing.
+        select(&mut app, "2 old ReplicaSets");
+        assert!(type_str(&mut app, "\n").is_empty());
+        assert_eq!(flash(&app), "nothing to open here");
+    }
+
+    #[test]
+    fn xray_has_no_write_keys() {
+        let (mut app, _) = rollout_tree();
+        select(&mut app, "Rollout web");
+        for k in ["e", "s", "a", "p", "t", "u", "R"] {
+            assert!(type_str(&mut app, k).is_empty(), "{k}");
+        }
+        assert!(app.update(ctrl('d')).is_empty());
+        assert!(app.overlay.is_none());
+        assert!(matches!(app.top(), Some(View::Xray(_))));
+    }
+
+    /// An app of apps: `parent` in argocd manages the Rollout and `child`.
+    fn app_of_apps() -> (App, ViewId, Objects) {
+        let mut app = argo_app();
+        let (view, _) = x_on_in(&mut app, "applications", "argocd", "parent");
+        let parent = fx::application(
+            "parent",
+            json!({"server": "https://kubernetes.default.svc"}),
+            json!([
+                fx::res("argoproj.io", "Rollout", "shop", "web", "Healthy"),
+                fx::res("argoproj.io", "Application", "argocd", "child", "Healthy")
+            ]),
+        );
+        let objs = fx::rollout_objects().with("argoproj.io", "Application", vec![parent]);
+        arrive(&mut app, view, objs.clone(), &[]);
+        (app, view, objs)
+    }
+
+    #[test]
+    fn space_on_a_child_app_fetches_its_resources_once() {
+        let (mut app, view, _) = app_of_apps();
+        assert!(shown(&app).contains(&"  Application argocd/child".to_owned()));
+        select(&mut app, "Application argocd/child");
+        let effects = type_str(&mut app, " ");
+        let [Effect::Xray { view: v, merge: true, request }] = &effects[..] else { panic!("{effects:?}") };
+        assert_eq!(*v, view);
+        assert_eq!(request.apps.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["child"]);
+        assert_eq!(request.skip, BTreeSet::from([Some("shop".to_owned())]), "what's fetched isn't again");
+        assert!(xray(&app).loading);
+        let child = fx::application(
+            "child",
+            json!({"server": "https://kubernetes.default.svc"}),
+            json!([fx::res("", "Service", "billing", "api", "Healthy")]),
+        );
+        let more = Objects::default().with("argoproj.io", "Application", vec![child]);
+        let g = Gathered { objects: more, notes: Vec::new(), namespaces: BTreeSet::from([Some("billing".to_owned())]) };
+        app.update(AppEvent::Xrayed { view, merge: true, result: Ok(Box::new(g)) });
+        let lines = shown(&app);
+        let at = lines.iter().position(|l| l == "  Application argocd/child").unwrap();
+        assert_eq!(lines[at + 1], "    Service billing/api", "opened, with what was fetched");
+        assert!(xray(&app).fetched.contains(&Some("billing".to_owned())));
+        assert!(shown(&app).contains(&"  Rollout shop/web".to_owned()), "merged, not replaced");
+        // Folded and opened again: nothing more to fetch.
+        type_str(&mut app, " ");
+        assert!(type_str(&mut app, " ").is_empty());
+        // `r` fetches the child app's again too.
+        let effects = type_str(&mut app, "r");
+        let [Effect::Xray { merge: false, request, .. }] = &effects[..] else { panic!("{effects:?}") };
+        assert_eq!(request.apps.len(), 1);
+    }
+
+    #[test]
+    fn enter_on_an_app_node_opens_its_resources_and_a_remote_apps_resources_open_nothing() {
+        let (mut app, _, _) = app_of_apps();
+        select(&mut app, "Application argocd/child");
+        let effects = type_str(&mut app, "\n");
+        assert!(matches!(&effects[..], [Effect::Watch { .. }]), "{effects:?}");
+        assert_eq!(top_table(&app).title(), "child");
+        app.update(key(KeyCode::Esc));
+        // An app on another cluster: its resources aren't these.
+        let mut app = argo_app();
+        let (view, _) = x_on_in(&mut app, "applications", "argocd", "remote");
+        let remote = fx::application(
+            "remote",
+            json!({"server": "https://prod.example.com"}),
+            json!([fx::res("argoproj.io", "Rollout", "shop", "web", "Healthy")]),
+        );
+        arrive(&mut app, view, fx::rollout_objects().with("argoproj.io", "Application", vec![remote]), &[]);
+        select(&mut app, "Rollout shop/web");
+        for k in ["\n", "y", "d", "X", "l"] {
+            assert!(type_str(&mut app, k).is_empty(), "{k}");
+            assert_eq!(flash(&app), "nothing to open here");
+        }
+    }
+
+    /// Review Focus 4 at the view: a refused kind is a note on top; the
+    /// tree is still there.
+    #[test]
+    fn a_refused_kind_is_a_warning_line_above_the_tree() {
+        let mut app = argo_app();
+        let (view, _) = x_on(&mut app, "secrets", "api-key");
+        let objs =
+            Objects::default().with("apps", "Deployment", vec![fx::deployment("idle", 0, fx::uses_secret("api-key"))]);
+        arrive(&mut app, view, objs, &["can't list rollouts: forbidden"]);
+        assert_eq!(shown(&app), ["can't list rollouts: forbidden", "Secret api-key", "  Deployment idle"]);
+        let x = xray(&app);
+        assert_eq!(x.roots[0].health, Health::Warn);
+        assert!(matches!(x.roots[0].kind, NodeKind::Note(_)));
+    }
+
+    #[test]
+    fn a_failed_fetch_shows_its_error() {
+        let mut app = argo_app();
+        let (view, _) = x_on(&mut app, "applications", "gone");
+        app.update(AppEvent::Xrayed { view, merge: false, result: Err("Application/gone: not found".into()) });
+        let x = xray(&app);
+        assert_eq!(x.error.as_deref(), Some("Application/gone: not found"));
+        assert!(!x.loading && x.lines.is_empty());
+    }
+
+    #[test]
+    fn xray_is_allowed_read_only() {
+        let mut app = readonly_app();
+        type_str(&mut app, ":deploy shop\n");
+        set_rows(&mut app, vec![row_with("web", "shop", |_| {})]);
+        assert!(matches!(&type_str(&mut app, "x")[..], [Effect::Xray { .. }]));
+    }
+
+    #[test]
+    fn a_workload_fetched_from_the_tree_opens_its_pods() {
+        let (mut app, view) = rollout_tree();
+        select(&mut app, "ReplicaSet web-bbb222 (canary)");
+        let effects = type_str(&mut app, "\n");
+        let [Effect::FetchManaged { target, then, .. }] = &effects[..] else { panic!("{effects:?}") };
+        let row = Row {
+            name: "web-bbb222".into(),
+            namespace: "shop".into(),
+            selector: Some("app=web".into()),
+            ..Row::default()
+        };
+        let effects =
+            app.update(AppEvent::ManagedFetched { view, target: target.clone(), then: *then, row: Ok(Box::new(row)) });
+        assert!(matches!(&effects[..], [Effect::Watch { kind, .. }] if kind.plural == "pods"), "{effects:?}");
+        assert_eq!(crumbs(&app), "rollouts(shop) › web › xray › pods(shop) replicaset/web-bbb222");
+    }
+
+    /// An app of apps with two children, both folded.
+    fn two_children() -> (App, ViewId) {
+        let mut app = argo_app();
+        let (view, _) = x_on_in(&mut app, "applications", "argocd", "parent");
+        let parent = fx::application(
+            "parent",
+            json!({"server": "https://kubernetes.default.svc"}),
+            json!([
+                fx::res("argoproj.io", "Application", "argocd", "child", "Healthy"),
+                fx::res("argoproj.io", "Application", "argocd", "child2", "Healthy")
+            ]),
+        );
+        arrive(&mut app, view, Objects::default().with("argoproj.io", "Application", vec![parent]), &[]);
+        (app, view)
+    }
+
+    #[test]
+    fn opening_a_second_child_app_while_one_is_fetched_fetches_everything_once() {
+        let (mut app, _) = two_children();
+        select(&mut app, "Application argocd/child");
+        let effects = type_str(&mut app, " ");
+        assert!(matches!(&effects[..], [Effect::Xray { merge: true, .. }]));
+        select(&mut app, "Application argocd/child2");
+        let effects = type_str(&mut app, " ");
+        let [Effect::Xray { merge: false, request, .. }] = &effects[..] else { panic!("{effects:?}") };
+        let names: Vec<&str> = request.apps.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(names, ["child", "child2"], "a new fetch stops the running one: both again");
+        assert!(request.skip.is_empty());
+    }
+
+    #[test]
+    fn opening_a_child_app_during_a_refresh_is_no_stale_merge() {
+        let (mut app, _) = two_children();
+        type_str(&mut app, "r");
+        select(&mut app, "Application argocd/child");
+        let effects = type_str(&mut app, " ");
+        let [Effect::Xray { merge: false, request, .. }] = &effects[..] else { panic!("{effects:?}") };
+        assert_eq!(request.apps.len(), 1);
+    }
+
+    /// `:applications argocd` showing `a`, its resources opened.
+    fn resources(a: kube::core::DynamicObject) -> App {
+        let mut app = argo_app();
+        type_str(&mut app, ":applications argocd\n");
+        watched(&mut app, &a, true);
+        type_str(&mut app, "\n");
+        watched(&mut app, &a, true);
+        app
+    }
+
+    fn one(group: &str, kind: &str, ns: &str, name: &str, health: &str) -> kube::core::DynamicObject {
+        fx::application(
+            "shop",
+            json!({"server": "https://kubernetes.default.svc"}),
+            json!([fx::res(group, kind, ns, name, health)]),
+        )
+    }
+
+    #[test]
+    fn x_on_an_apps_resource_opens_its_tree() {
+        let mut app = resources(one("argoproj.io", "Rollout", "shop", "web", "Healthy"));
+        let effects = type_str(&mut app, "x");
+        let [Effect::Xray { request, .. }] = &effects[..] else { panic!("{effects:?} {}", flash(&app)) };
+        assert!(matches!(&request.root, XrayRoot::Object(r) if r.kind.plural == "rollouts" && r.name == "web"));
+        assert_eq!(crumbs(&app), "applications(argocd) › shop › web › xray");
+        // A child app: its own tree.
+        let mut app = resources(one("argoproj.io", "Application", "argocd", "child", "Healthy"));
+        let effects = type_str(&mut app, "x");
+        assert!(matches!(&effects[..], [Effect::Xray { request, .. }]
+            if matches!(&request.root, XrayRoot::Object(r) if r.kind.plural == "applications" && r.name == "child")));
+    }
+
+    #[test]
+    fn x_on_an_apps_resource_that_cannot_be_drawn_says_why() {
+        let mut app = resources(one("networking.k8s.io", "Ingress", "shop", "web", "Healthy"));
+        assert!(type_str(&mut app, "x").is_empty());
+        assert_eq!(flash(&app), "xray doesn't draw ingresses");
+        let mut app = resources(one("apps", "Deployment", "shop", "gone", "Missing"));
+        assert!(type_str(&mut app, "x").is_empty());
+        assert_eq!(flash(&app), "Deployment/gone doesn't exist yet");
+        let mut remote = one("apps", "Deployment", "shop", "web", "Healthy");
+        remote.data["spec"]["destination"] = json!({"server": "https://prod.example.com:6443"});
+        let mut app = resources(remote);
+        assert!(type_str(&mut app, "x").is_empty());
+        assert_eq!(flash(&app), "Deployment/web is in cluster https://prod.example.com:6443, not this one");
+        assert!(matches!(app.top(), Some(View::Table(_))));
+    }
+}

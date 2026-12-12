@@ -41,6 +41,8 @@ pub struct KindKeys {
     /// `h` history: an Argo CD Application's deploys, or a Rollout's,
     /// Deployment's, StatefulSet's or DaemonSet's revisions.
     pub history: bool,
+    /// `x` xray: workloads, pods, Services, Applications, and what pods use.
+    pub xray: bool,
 }
 
 impl KindKeys {
@@ -60,6 +62,7 @@ impl KindKeys {
             argo_app: k.is("argoproj.io", "applications"),
             rollout: k.is("argoproj.io", "rollouts"),
             history: k.is("argoproj.io", "applications") || WorkloadKind::of(&k.group, &k.plural).is_some(),
+            xray: !crate::model::xray::needs(k).is_empty(),
         }
     }
 }
@@ -83,6 +86,9 @@ const WORKLOAD_HISTORY: &str = "history of the workload: its revisions, their im
 fn history_text(kind: &ResourceKind) -> &'static str {
     if kind.is("argoproj.io", "applications") { HISTORY } else { WORKLOAD_HISTORY }
 }
+
+/// `x` in a table of a kind Xray draws.
+const XRAY: &str = "xray: how the object relates, as a tree: what it runs and uses, or what uses it";
 
 /// An Argo Rollout's change keys, in its table, its explain and its row
 /// among an app's resources.
@@ -130,6 +136,7 @@ fn view_section(app: &App) -> Section {
                     ("d", "describe"),
                     ("X", "explain: what is wrong with the object, worst first"),
                     ("D", "drift: the fields Argo CD set that differ live now, against what it last applied"),
+                    ("x", "xray of the resource, as from its own table; a child app: its tree"),
                     ("l p", "logs, previous logs (of a pod)"),
                     ("c", "copy the selected name to the clipboard"),
                     ("h", "history of the selected app or workload (its revisions), else this app: what was deployed and when"),
@@ -201,6 +208,9 @@ fn view_section(app: &App) -> Section {
                 });
                 if k.history {
                     keys.push(("h", history_text(&t.kind)));
+                }
+                if k.xray {
+                    keys.push(("x", XRAY));
                 }
                 if k.pods {
                     keys.push(("l p", "logs, previous logs"));
@@ -323,6 +333,20 @@ fn view_section(app: &App) -> Section {
             }
             "Explain".to_owned()
         }
+        Some(View::Xray(_)) => {
+            keys.extend([
+                ("space", "fold or unfold the node; a child app is fetched when first opened"),
+                ("enter", "open the object as its own table does (pods of a workload, containers of a pod, an app's resources, else YAML); a container: its logs"),
+                ("X", "explain the object"),
+                ("y", "YAML"),
+                ("d", "describe"),
+                ("l", "logs of a pod or container"),
+                ("/", "filter by name, keeping what the matches are under"),
+                ("^z", "faults: only what is unhealthy, and what it is under"),
+                ("r", "fetch everything again (folds are kept)"),
+            ]);
+            "Xray".to_owned()
+        }
         None => "Resources".to_owned(),
     };
     // Only while it does something, as the key grid.
@@ -395,6 +419,7 @@ pub fn sections(app: &App) -> Vec<Section> {
                 (":ctx", "the contexts; :ctx name switches"),
                 (":explain", "explain the selected row, as X does"),
                 (":diff", "an Argo CD app's resource's drift, as D does"),
+                (":xray", "one relations tree per object: :xray deploy [ns|all] (x: a row's)"),
                 (":skin", "a color skin; :skin name sets it"),
                 (":config", "the settings in effect, and where each comes from"),
                 (":whatsnew", "what changed in each version (also :changelog)"),

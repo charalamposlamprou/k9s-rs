@@ -431,6 +431,24 @@ impl Cluster for KubeCluster {
         Ok(self.dynamic_api(kind, namespace).list(&lp).await?.items)
     }
 
+    async fn list_metadata(
+        &self,
+        kind: &ResourceKind,
+        namespace: Option<&str>,
+    ) -> Result<Vec<DynamicObject>, ClusterError> {
+        let list = self.dynamic_api(kind, namespace).list_metadata(&ListParams::default()).await?;
+        let types = kube::core::TypeMeta { api_version: kind.api_version(), kind: kind.kind.clone() };
+        Ok(list
+            .items
+            .into_iter()
+            .map(|m| DynamicObject {
+                types: Some(types.clone()),
+                metadata: super::names_only(m.metadata),
+                data: serde_json::json!({}),
+            })
+            .collect())
+    }
+
     async fn events_for(&self, namespace: Option<&str>, uid: &str) -> Result<Vec<Event>, ClusterError> {
         let api: Api<Event> = match namespace {
             Some(ns) => Api::namespaced(self.client.clone(), ns),

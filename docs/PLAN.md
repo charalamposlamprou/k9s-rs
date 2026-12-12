@@ -667,11 +667,20 @@ snapshots and a kind run pasted into its PR.
   `browse`). Refuses a ReadWriteOnce claim already mounted on another node, with the reason.
 
 ### M17: Xray
+- Done. Spec: `docs/superpowers/specs/2026-12-12-xray-design.md`; plan:
+  `docs/superpowers/plans/2026-12-12-xray.md`.
 - `:xray <kind> [ns]` (and `x` on a workload row): a tree of what an object owns and uses:
   Deployment → ReplicaSets → Pods → containers, plus the Services that select it and the
   ConfigMaps, Secrets (names only, never values), PVCs and ServiceAccounts its pods use.
 - Each node shows health with the table colours; `enter` opens the object, `X` explains it,
   the usual keys act on it. Collapse/expand, faults-only.
+- Notes (done): two ways: down from workloads, pods, Services and Argo CD apps (ReplicaSets
+  with the `h` roles, a canary Service under its ReplicaSet), up ("used by") from Secrets,
+  ConfigMaps, PVCs and ServiceAccounts, scanning workload templates so a Deployment scaled to
+  0 still counts. A pure model (`model/xray.rs`) builds the trees from a bag of lists that
+  `xray_gather.rs` fetches (one per kind per namespace, 16 at a time, 5 s each; a refused list
+  is a note above the tree). Secrets are listed by name only (`Cluster::list_metadata`). Child
+  apps are fetched on `space`; folds survive `r`. No write keys in the tree.
 
 ### M18: Pulses
 - `:pulses`: one screen for the current context: per kind counts with ready/failing, node

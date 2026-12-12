@@ -2,5 +2,5 @@
 source: src/ui/tests.rs
 expression: grid(&screen)
 ---
- <enter> open  </> filter   <J> owner    │ <E> events     <y> yaml  <l> logs   <F> forward │ <e> edit     <^k> kill │ <?> all keys                                                                      
- <:> command   <^z> faults  <space> mark │ <X> explain    <d> desc  <s> shell  <c> copy    │ <^d> delete            │ <q> quit                                                                 v10.10.10
+ <enter> open  </> filter   <J> owner    │ <E> events     <y> yaml  <l> logs   <F> forward  <x> xray │ <e> edit     <^k> kill │ <?> all keys                                                            
+ <:> command   <^z> faults  <space> mark │ <X> explain    <d> desc  <s> shell  <c> copy              │ <^d> delete            │ <q> quit                                                       v10.10.10

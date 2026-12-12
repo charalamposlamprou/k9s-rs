@@ -11,7 +11,7 @@ knows nothing of Argo Rollouts or Argo CD apps (the user's `apps` namespace show
 
 ## Goals
 
-1. **Open it:** `x` on a table row, or `:xray <kind> [<ns>|all]` (a forest: one tree per object of
+1. **Open it:** `x` on a table row (also a resource among an Argo CD app's), or `:xray <kind> [<ns>|all]` (a forest: one tree per object of
    that kind in the namespace). A pushed view, breadcrumb `<kind>(<ns>) › <name> › xray`, `esc`
    back.
 2. **Downwards from a workload** (Deployment, StatefulSet, DaemonSet, ReplicaSet, Rollout, Job,
@@ -97,7 +97,10 @@ knows nothing of Argo Rollouts or Argo CD apps (the user's `apps` namespace show
    do nothing and flash `nothing to open here`.
 9. **Keys:** the tree has its own keymap: `space` collapse, `r` refresh, `ctrl-z` faults,
    `enter`/`X`/`d`/`y`/`l`, `/`, `esc`. `x` opens Xray only from resource tables of the
-   supported kinds (it stays Reveal in text views); no write keys in the tree.
+   supported kinds and from an Argo CD app's resources (a resource of a supported kind in
+   this cluster; a child app opens its own tree; a remote, missing or other-kind row says
+   why); it stays Reveal in text views; no write keys in the tree. *(Amended 2026-12-12 after
+   the branch review: the app's resources view was added.)*
 
 ## Left to the builder
 

@@ -72,6 +72,14 @@ pub fn error_chain(err: &(dyn std::error::Error + 'static)) -> String {
     out
 }
 
+/// `meta` without what can carry an object's content: its annotations
+/// (`kubectl.kubernetes.io/last-applied-configuration`) and managed fields.
+pub fn names_only(mut meta: ::kube::api::ObjectMeta) -> ::kube::api::ObjectMeta {
+    meta.annotations = None;
+    meta.managed_fields = None;
+    meta
+}
+
 /// What a watch covers.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WatchParams {
@@ -191,6 +199,16 @@ pub trait Cluster: Send + Sync + 'static {
         namespace: Option<&str>,
         label_selector: Option<&str>,
         field_selector: Option<&str>,
+    ) -> Result<Vec<DynamicObject>, ClusterError>;
+
+    /// The objects of `kind` with their metadata only (names, labels,
+    /// owners): no data comes, so a Secret's values never do. Annotations
+    /// and managed fields are dropped too ([`names_only`]): a Secret's
+    /// `last-applied-configuration` holds its values.
+    async fn list_metadata(
+        &self,
+        kind: &ResourceKind,
+        namespace: Option<&str>,
     ) -> Result<Vec<DynamicObject>, ClusterError>;
 
     /// Current CPU and memory use from metrics.k8s.io; `namespace`

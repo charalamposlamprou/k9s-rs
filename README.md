@@ -17,6 +17,9 @@ Inspired by [k9s](https://github.com/derailed/k9s). This is an independent rewri
 - Logs that resume after a disconnect, shell, describe, YAML, events, edit, delete,
   scale, restart
 - Triage: `ctrl-z` faults only, `X` explains what is wrong with an object
+- Xray (`x`, `:xray`): how objects relate, as a tree: a workload down to its ReplicaSets
+  (with their Rollout roles), pods, containers and what they use; a Secret or ConfigMap up to
+  every workload that uses it (scaled to 0 too); an Argo CD app down to its resources
 - Bulk and node operations: marks, bulk delete and kill, cordon and drain, CronJob
   trigger, Deployment rollback
 - Background port-forwards (`shift-f`, `:pf`)
@@ -180,7 +183,7 @@ doesn't fit, it is a single line. `?` lists every key.
 | `:` | command: a resource (`:po`, `:deploy kube-system`, `:svc all`, any CRD by name or short name; add a `/filter` and/or a label selector in any order: `:po shop /web app=web,tier!=db`, `:po -A env in (a,b)`), `:ctx [name]`, `:pf`, `:helm [ns\|-A]`, `:can-i`, `:skin [name]`, `:config`, `:whatsnew` (or `:changelog`), or `:q`. Typing lists up to 10 matching kinds, aliases and commands (your recent commands while the line is empty), then namespaces after a kind (`all` and your favourites first) and contexts after `:ctx`; the best match shows greyed after what you typed. `↑↓` move, `tab` completes, `enter` runs the highlighted one, or exactly what you typed. Opening a namespace that isn't in the cluster's list says so, with a suggestion |
 | `enter` | open: a workload's or service's pods, a namespace's pods, a node's pods (in every namespace), a pod's containers, a container's logs, a CRD's objects, a context |
 | `y` / `d` | YAML / describe (with events), coloured: field names, failing states (`CrashLoopBackOff`, `Error`, `OOMKilled`, `Ready: false`, a non-zero exit code), healthy ones and Warning events; the text is unchanged, and a Secret's values are still never shown. `/` searches, `n`/`N` jump between matches, `w` wraps |
-| `x` | in a Secret's YAML: reveal the decoded values (asks first); again to mask |
+| `x` | in a table of workloads, pods, Services, Argo CD Applications, Secrets, ConfigMaps, PVCs or ServiceAccounts, or on such a resource among an Argo CD app's resources (a child app: its tree): Xray, how the object relates, as a tree (see [Xray](#xray)). In a Secret's YAML: reveal the decoded values (asks first); again to mask |
 | `l` / `p` | logs / previous logs of a pod or container. On a pod with several containers, `l` opens all of them in one view (init containers and sidecars too; the `kubectl.kubernetes.io/default-container` annotation only puts its container first): each line starts with its container's name, padded and coloured, earlier lines merged in time order, and an `— install exited (Completed, code 0) —` line when one ends. There, `c` cycles all → one container → the next, and `/` matches the container name too. One container is always reachable from the pod's containers view (`enter`, then `l`). `p` opens the container that restarted (init containers and sidecars count), asks among them (latest to end first, with how each ended) when several did, and says so when none has. In logs: `f` follow (scrolling up pauses, the title counts the new lines; `G` or `f` follows again), `t` timestamps, `w` wrap, `/` filter, `!` only warnings and errors (with `/` too), `1`-`5` the last 1m, 5m, 15m, 1h, 6h, `0` the tail again, plain lines are coloured amber (warnings) or red (errors) by the same rules as `!`, where a logfmt `level=` or a JSON `level` decides when present, `J` pretty-print JSON lines (`LEVEL message key=value`, the level coloured; the filter and `!` still match the raw line) |
 | `X` | explain (not on events): what is wrong with the object, worst first (pods; deployments, statefulsets, daemonsets, replicasets; jobs, cronjobs; PVCs; nodes; recent Warning events for anything else). A headline gives the status and readiness, findings are grouped (containers, scheduling, owner/rollout, volumes, other) with a count in the title, and the last hour's Warning events follow as recent evidence (UTC times, at most 20, then `… N more`). Among the findings: a crash loop or failing init container with its last exit code and restarts, a container that restarted in the last 10 minutes (an older restart shows as an info line, `last restarted 72m ago (Error, exit code 20)`, not counted as a finding, for at most three pods of a workload), and a pod's claims that aren't Bound with the claim's own problem (`ProvisioningFailed: …`); an init container still running after 30 s (`init container wait-for-db still running for 12m; app waits for it`; not a native sidecar), and a run that failed without a restart (a Job's pod); a crashed, failing, stopped or restarted run (crash loops first, older restarts last; three at most) adds its last lines as `last output:`. Exit 137 says what kills (`killed by its liveness probe` with the probe's `checks:` line, as one finding, when its liveness probe is failing; else `killed (SIGKILL) — a failed liveness probe, the node out of memory, or a kill from inside`), exit 143 `stopped (SIGTERM)`; a pod that has ended has no ready count in its headline (`Pod/x is Completed on node`). A pod that can't be scheduled says why in numbers and names (`requests cpu 64, memory 512Gi; largest node allows cpu 8, memory 7.6Gi`, a `nodeSelector` label no node has, `node <n>: taint …:NoSchedule not tolerated`, `node <n>: cordoned`); a failing probe shows what it checks (`checks: GET :8080/healthz every 5s, fails after 3`, `nothing accepts connections on 10.244.1.15:8080 — the app may listen on another port, or only on localhost`, then the ports the container declares); out of memory shows the memory limit and request. A recent-evidence entry a finding already quotes is one line, `(see above)`. `enter` describes what a finding points at (on a restart it opens the previous logs; on a recent-evidence row, the events), `l` the logs, `E` the events, `r` refreshes, `w` wraps |
 | `D` | drift, on a resource among an Argo CD app's resources or an app's explain finding about one: the fields Argo CD set that differ live now, against what it last applied (see [Argo CD and Argo Rollouts](#argo-cd-and-argo-rollouts)). `:diff` does the same. Works with `--readonly` |
@@ -193,6 +196,7 @@ doesn't fit, it is a single line. `?` lists every key.
 | `:config` | the settings in effect for the current context and where each comes from (`--readonly`, a `[[context]]` section by number and match, the top level of the file, or the default), the config file's path (or `not created yet`), and the aliases and guardrails. A document view: `/` searches, `w` wraps, `F` is fullscreen; `e` edits the file (see [Config file](#config-file)) |
 | `:can-i` | what you're allowed to do with the kind on top: a table of VERB, RESOURCE, ALLOWED (`yes`, `no`, or `unknown` when the review failed or took over 2 s) and REASON, for get, list, watch, create, update, patch and delete, and the subresources k9s-rs uses: `exec`, `log`, `portforward` and `eviction` on pods, `scale` on Deployments, StatefulSets, ReplicaSets and Rollouts, `status` on Rollouts. In the namespace shown (`all` namespaces too); a cluster-scoped kind (nodes) is asked cluster-wide. `:can-i delete pods [<namespace>\|all]` answers one question on the status line: `yes: you can delete pods in shop` or `no: you can't delete pods in shop` (`pods/exec` works too). Asks the API server for access reviews, which are answered and not stored, so it works with `--readonly` |
 | `:whatsnew` | what changed in each version, newest first, from the notes compiled into this build (the running version is marked `(current)`); also `:changelog`. After an upgrade a one-time notice says `updated to vX.Y.Z — :whatsnew shows what changed` (not on a first start or a downgrade). A document view: `/` searches, `w` wraps, `F` is fullscreen. Older notes: [CHANGELOG.md](CHANGELOG.md) and the releases page |
+| `:xray` | `:xray <kind> [<namespace>\|all]`: one Xray tree per object of the kind (`:xray rollouts apps`, `:xray secrets`), in the current namespace when none is given (see [Xray](#xray)) |
 | `:pf` | the port-forwards: target, local address, remote port, open connections, state (`listening` or `error: …`). Outside it, the header counts them (`⇄ 2`) and pod and service rows with one are marked ` ⇄` (` ⇄!` when it fails). `ctrl-d` stops the selected one (no confirmation: nothing in the cluster changes); `esc` goes back |
 | `ctrl-z` | faults only: hide rows that are not warning or failing; again to show all. Combines with `/` |
 | `space` / `ctrl-space` / `ctrl-\` | mark the row and move down / mark a range from the last mark to the cursor / clear all marks. Marks follow the rows across sorting, filtering and updates; only marked rows that are shown count |
@@ -374,6 +378,51 @@ aborted one (see the key table), there, in its explain and on its row in an app'
 each is refused by `--readonly`, a read-only context or a guardrail (actions `promote`, which
 covers a full promote, `abort`, `retry`), and a Forbidden answer is shown as the server gives
 it. Scale and rollback aren't Rollout actions (`scale isn't available for Rollouts`).
+
+### Xray
+
+`x` on a row (or `:xray <kind> [<namespace>|all]` for every object of a kind) shows how
+objects relate, as a tree (`rollouts(apps) › microservice-a › xray`):
+
+```
+Rollout web  2/2 Paused, step 1/4, 20%
+├─ Service web  ClusterIP
+├─ ReplicaSet web-aaa111 (stable)  1/1
+│  ├─ Service web-stable  ClusterIP
+│  └─ Pod web-aaa111-x1  1/1 Running
+│     ├─ Container app  Running
+│     │  └─ Secret db-creds  [env]
+│     └─ ServiceAccount default  [serviceAccount]
+├─ ReplicaSet web-bbb222 (canary)  1/1
+│  ├─ Service web-canary  ClusterIP
+│  └─ Pod web-bbb222-y1  1/1 Running
+└─ 2 old ReplicaSets  (+)
+```
+
+- **Down** from a Deployment, Rollout, StatefulSet, DaemonSet, ReplicaSet, Job, CronJob, Pod
+  or Service: ReplicaSets with their roles (`stable`, `canary`, `active`, `preview`, `old` for
+  a Rollout, as `h` names them; `current`, `old` for a Deployment; old empty ones folded
+  together), CronJob → Jobs, pods, their containers (init ones marked) and what each uses:
+  ConfigMaps and Secrets from `env`, `envFrom` and volumes (projected and CSI too), then the
+  pod's own ServiceAccount, `imagePullSecrets` and claims. A Service sits under the workload
+  whose pods it selects, or under the one ReplicaSet it selects (a canary Service).
+- **Up** ("used by") from a Secret, ConfigMap, PersistentVolumeClaim or ServiceAccount: every
+  workload whose pod template uses it, even when it runs no pods (`0 pods (scaled to 0)`, a
+  suspended CronJob, a finished Job), and every pod that does, under its owners, each with how
+  (`env`, `envFrom`, `volume`, `imagePullSecrets`, `serviceAccount`). Nothing: `not used by any
+  pod in <ns>`. The `default` ServiceAccount lists 50 workloads, folded.
+- **Argo CD apps:** the app's resources (from its status, fetched in every namespace they are
+  in), each workload expanded as above; child apps folded, fetched when opened with `space`;
+  an app on another cluster lists its resources without opening them.
+- Every line has the object's state in the table colours. `enter` opens the object as its own
+  table does (a workload's pods, a pod's containers, an app's resources, else YAML), `X`
+  explains it, `y`/`d` YAML and describe, `l` logs (a pod, or the container); `space` folds,
+  `/` filters (keeping what matches are under), `ctrl-z` shows only what is unhealthy, `r`
+  fetches again. No key changes anything.
+- It is a snapshot, not a watch: one list per kind per namespace, a few at a time, 5 s each.
+  A list that is refused shows as `can't list rollouts: forbidden` above the tree, built from
+  the rest. Secrets are only ever listed by name (metadata only, annotations dropped): their
+  values never reach k9s-rs. Works with `--readonly`.
 
 ### Workload and Helm history
 
