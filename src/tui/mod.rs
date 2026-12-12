@@ -360,7 +360,9 @@ async fn event_loop(
                 _ => None,
             };
             let event = match effect {
-                Effect::Edit(target) => AppEvent::Resumed(suspend::edit(&*cluster, &target).await),
+                Effect::Edit(target, apps_kind) => {
+                    AppEvent::Resumed(suspend::edit(&*cluster, &target, apps_kind.as_deref()).await)
+                }
                 Effect::Shell(target) => AppEvent::Resumed(suspend::shell(&*cluster, &target).await),
                 Effect::EditConfig { path } => config_edited(&config, &path, suspend::edit_config(&path).await),
                 Effect::ExecLogin { context } => {
@@ -1330,7 +1332,7 @@ impl Executor {
                     let _ = tx.send(AppEvent::CopyFallback { text, note });
                 }
             },
-            Effect::Edit(_) | Effect::Shell(_) | Effect::EditConfig { .. } | Effect::ExecLogin { .. } => {
+            Effect::Edit(..) | Effect::Shell(_) | Effect::EditConfig { .. } | Effect::ExecLogin { .. } => {
                 unreachable!("run by the event loop")
             }
             Effect::SaveNamespaces { context, favorites, namespace } => {
@@ -1709,7 +1711,7 @@ const MANAGED_LOOKUP_TIMEOUT: Duration = Duration::from_secs(1);
 /// The Argo CD app `lookup` asks about, if it manages its target; nothing
 /// when nothing is asked, it fails or takes longer than a second (the
 /// dialog opens without the line).
-async fn managed_before_dialog(
+pub(super) async fn managed_before_dialog(
     cluster: &dyn Cluster,
     lookup: Option<&crate::app::ManagedLookup>,
 ) -> Option<Box<argo::managed::Managed>> {
@@ -3743,7 +3745,7 @@ mod tests {
         exec.run(Effect::SwitchContext("prod".into()));
         let connected = rx.recv().await.unwrap();
         // `e` on dev's table lands in the same batch as prod's answer.
-        exec.takeovers.push(Effect::Edit(Box::new(target)));
+        exec.takeovers.push(Effect::Edit(Box::new(target), None));
         exec.handle(&mut app, connected);
         assert_eq!(exec.cluster.info().context, "prod");
         assert!(exec.takeovers.is_empty(), "{:?}", exec.takeovers);

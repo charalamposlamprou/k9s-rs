@@ -355,9 +355,12 @@ Everything is read from the Kubernetes objects: k9s-rs never calls Argo CD's API
   scale, restart, roll back or edit (when a guardrail asks) such an object say first what
   Argo CD will do: `Argo CD (self-heal) will undo this.`, `Argo CD will recreate it.` (a
   delete), or `This makes Argo CD app guestbook OutOfSync.` A warning only: the dialog still
-  starts on Cancel. The app is looked up then, with one list of the Applications of that
-  name: for at most a second before a dialog (else it opens without the line), and only
-  when the cluster serves Applications and the object is tracked.
+  starts on Cancel. `e` opens the editor with it as the first comment line
+  (`# Argo CD app guestbook (self-heal on) will undo changes made here.` or `# Saving this
+  makes Argo CD app guestbook OutOfSync.`), from the table or the YAML view. The app is
+  looked up then, with one list of the Applications of that name: for at most a second
+  before a dialog or the editor (else it opens without the line), and only when the
+  cluster serves Applications and the object is tracked.
 - **Keys:** `r` refresh, `R` hard refresh, `s` sync and `t` terminate the running sync (see
   the key table). Each asks first, acts on the selected app only, and is refused by
   `--readonly`, a read-only context or a guardrail (actions `refresh`, `sync`, `terminate`).

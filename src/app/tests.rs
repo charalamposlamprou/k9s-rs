@@ -722,11 +722,11 @@ fn e_edits_the_selected_object_or_the_one_shown() {
     let mut app = app();
     set_rows(&mut app, vec![row_with("web-1", "default", |_| {})]);
     let effects = type_str(&mut app, "e");
-    assert!(matches!(&effects[..], [Effect::Edit(t)] if t.name == "web-1"));
+    assert!(matches!(&effects[..], [Effect::Edit(t, _)] if t.name == "web-1"));
     assert!(effects[0].takes_terminal());
     type_str(&mut app, "y");
     let effects = type_str(&mut app, "e");
-    assert!(matches!(&effects[..], [Effect::Edit(t)] if t.name == "web-1"), "from the YAML view too");
+    assert!(matches!(&effects[..], [Effect::Edit(t, _)] if t.name == "web-1"), "from the YAML view too");
 }
 
 #[test]
@@ -3120,7 +3120,7 @@ fn a_deny_guardrail_blocks_delete_before_any_dialog() {
     app.flash = None;
     assert!(app.update(ctrl('k')).is_empty());
     assert_eq!(app.flash.as_ref().unwrap().text, "blocked by guardrail: never delete in prod");
-    assert!(matches!(&type_str(&mut app, "e")[..], [Effect::Edit(_)]));
+    assert!(matches!(&type_str(&mut app, "e")[..], [Effect::Edit(..)]));
 }
 
 #[test]
@@ -3297,7 +3297,7 @@ fn edit_with_a_type_name_guardrail_asks_first() {
     app.update(key(KeyCode::Right));
     type_str(&mut app, "web-1");
     let effects = app.update(key(KeyCode::Enter));
-    assert!(matches!(&effects[..], [Effect::Edit(t)] if t.name == "web-1"), "{effects:?}");
+    assert!(matches!(&effects[..], [Effect::Edit(t, _)] if t.name == "web-1"), "{effects:?}");
     // From the YAML view too.
     type_str(&mut app, "y");
     assert!(type_str(&mut app, "e").is_empty());
@@ -4143,7 +4143,7 @@ fn e_in_config_with_nowhere_to_keep_the_file_says_so() {
 fn e_elsewhere_still_edits_the_object() {
     let mut app = configured("");
     set_rows(&mut app, vec![row_with("web-1", "shop", |_| {})]);
-    assert!(matches!(&type_str(&mut app, "e")[..], [Effect::Edit(_)]));
+    assert!(matches!(&type_str(&mut app, "e")[..], [Effect::Edit(..)]));
     app.readonly = true;
     assert!(type_str(&mut app, "e").is_empty());
     assert_eq!(app.flash.as_ref().unwrap().text, "read-only mode: changes are disabled");
@@ -7927,7 +7927,7 @@ fn an_edit_a_guardrail_confirms_asks_argo_cd_too_and_one_it_does_not_opens_the_e
     assert_eq!(confirm_lines(&app), ["Argo CD (self-heal) will undo this.", "Edit deployment shop/web?"]);
     let mut app = argo_cd_app(":deploy shop\n");
     set_rows(&mut app, vec![tracked_row("web", "guestbook")]);
-    assert!(matches!(&type_str(&mut app, "e")[..], [Effect::Edit(_)]));
+    assert!(matches!(&type_str(&mut app, "e")[..], [Effect::Edit(..)]));
 }
 
 #[test]
@@ -8131,4 +8131,22 @@ fn can_i_works_in_read_only_mode_it_changes_nothing() {
     let effects = type_str(&mut app, ":can-i delete pods\n");
     assert!(matches!(effects[..], [Effect::CanIAsk { .. }]), "{effects:?}");
     assert!(!app.flash.as_ref().is_some_and(|f| f.text.contains("read-only")));
+}
+
+#[test]
+fn an_edit_carries_argo_cds_applications_when_the_cluster_serves_them() {
+    let mut app = argo_cd_app(":deploy shop\n");
+    set_rows(&mut app, vec![tracked_row("web", "guestbook")]);
+    let effects = type_str(&mut app, "e");
+    let [Effect::Edit(t, Some(apps))] = &effects[..] else { panic!("{effects:?}") };
+    assert!(t.name == "web" && apps.is("argoproj.io", "applications"));
+    // From the YAML view too.
+    type_str(&mut app, "y");
+    let effects = type_str(&mut app, "e");
+    assert!(matches!(&effects[..], [Effect::Edit(t, Some(_))] if t.name == "web"), "{effects:?}");
+    // Without Argo CD, nothing to look up.
+    let mut plain = self::app();
+    type_str(&mut plain, ":deploy shop\n");
+    set_rows(&mut plain, vec![tracked_row("web", "guestbook")]);
+    assert!(matches!(&type_str(&mut plain, "e")[..], [Effect::Edit(_, None)]));
 }

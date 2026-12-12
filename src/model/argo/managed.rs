@@ -42,12 +42,17 @@ pub fn split_tracked(tracked: &str) -> (Option<&str>, &str) {
     }
 }
 
-/// The app among `apps` that manages `obj` (of `kind`), if any.
-pub fn managed_by(obj: &DynamicObject, kind: &ResourceKind, apps: &[DynamicObject]) -> Option<Managed> {
+/// The app among `apps` (of `apps_kind`) that manages `obj` (of `kind`), if any.
+pub fn managed_by(
+    obj: &DynamicObject,
+    kind: &ResourceKind,
+    apps_kind: &ResourceKind,
+    apps: &[DynamicObject],
+) -> Option<Managed> {
     let tracked = tracked_app_name(obj)?;
     let name = obj.metadata.name.as_deref()?;
     let namespace = obj.metadata.namespace.as_deref().filter(|_| kind.namespaced);
-    managing_app(&tracked, kind, namespace, name, apps)
+    managing_app(&tracked, kind, namespace, name, apps_kind, apps)
 }
 
 /// [`managed_by`] for the object `name` in `namespace` (`None`: cluster
@@ -60,6 +65,7 @@ pub fn managing_app(
     kind: &ResourceKind,
     namespace: Option<&str>,
     name: &str,
+    apps_kind: &ResourceKind,
     apps: &[DynamicObject],
 ) -> Option<Managed> {
     if kind.is("", "pods") {
@@ -84,7 +90,7 @@ pub fn managing_app(
     })?;
     Some(Managed {
         app: ObjectRef {
-            kind: applications_kind(app),
+            kind: apps_kind.clone(),
             namespace: app.metadata.namespace.clone(),
             name: app_name.to_owned(),
         },
@@ -99,27 +105,22 @@ fn self_heal(app: &DynamicObject) -> bool {
     auto["enabled"] != false && auto["selfHeal"] == true
 }
 
-/// Argo CD's Application kind, at the version `app` is served at.
-fn applications_kind(app: &DynamicObject) -> ResourceKind {
-    let version = app.types.as_ref().and_then(|t| t.api_version.split_once('/')).map_or("v1alpha1", |(_, v)| v);
-    ResourceKind {
-        group: "argoproj.io".into(),
-        version: version.into(),
-        kind: "Application".into(),
-        plural: "applications".into(),
-        singular: "application".into(),
-        short_names: vec!["app".into(), "apps".into()],
-        namespaced: true,
-        verbs: ["get", "list", "watch"].map(String::from).into(),
-    }
-}
-
 /// The line a change dialog adds for `action` on an object `m` manages.
 pub fn dialog_line(m: &Managed, action: GuardAction) -> String {
     match (m.self_heal, action) {
         (true, GuardAction::Delete | GuardAction::Kill) => "Argo CD will recreate it.".into(),
         (true, _) => "Argo CD (self-heal) will undo this.".into(),
         (false, _) => format!("This makes Argo CD app {} OutOfSync.", m.app.name),
+    }
+}
+
+/// The comment line the editor opens with, above its help, on an object `m` manages.
+pub fn edit_line(m: &Managed) -> String {
+    let x = &m.app.name;
+    if m.self_heal {
+        format!("# Argo CD app {x} (self-heal on) will undo changes made here.")
+    } else {
+        format!("# Saving this makes Argo CD app {x} OutOfSync.")
     }
 }
 

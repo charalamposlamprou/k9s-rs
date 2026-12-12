@@ -626,8 +626,10 @@ pub enum Effect {
         node: String,
         pods_kind: Box<ResourceKind>,
     },
-    /// These take over the terminal: the TUI is suspended meanwhile.
-    Edit(Box<ObjectRef>),
+    /// These take over the terminal: the TUI is suspended meanwhile. An
+    /// edit, with Argo CD's Applications kind when the cluster serves it:
+    /// the editor then says whether an app will undo the change.
+    Edit(Box<ObjectRef>, Option<Box<ResourceKind>>),
     Shell(LogTarget),
     /// Edits the config file in the editor; a valid result is saved and
     /// comes back as [`AppEvent::ConfigReloaded`].
@@ -704,7 +706,7 @@ pub enum Effect {
 impl Effect {
     /// Runs with the TUI suspended, on the UI thread.
     pub fn takes_terminal(&self) -> bool {
-        matches!(self, Effect::Edit(_) | Effect::Shell(_) | Effect::EditConfig { .. } | Effect::ExecLogin { .. })
+        matches!(self, Effect::Edit(..) | Effect::Shell(_) | Effect::EditConfig { .. } | Effect::ExecLogin { .. })
     }
 }
 
@@ -2492,7 +2494,7 @@ impl App {
     fn edit(&mut self, target: ObjectRef, tracked: Option<&String>) -> Vec<Effect> {
         match self.guard_one(GuardAction::Edit, &target) {
             None => Vec::new(),
-            Some(None) => vec![Effect::Edit(Box::new(target))],
+            Some(None) => vec![self.edit_effect(target)],
             Some(typed) => {
                 let lines = vec![format!("Edit {}?", target.label())];
                 let lookup = self.managed_lookup(&target, tracked);
@@ -2500,6 +2502,14 @@ impl App {
                 self.confirm_change(GuardAction::Edit, lookup, confirm)
             }
         }
+    }
+
+    /// The editor on `target`, with Argo CD's Applications to look up
+    /// which app manages it, when the cluster serves them.
+    fn edit_effect(&self, target: ObjectRef) -> Effect {
+        let apps_kind =
+            self.registry.lookup_kind("argoproj.io", "Application").filter(|_| self.registry.has_applications());
+        Effect::Edit(Box::new(target), apps_kind.cloned().map(Box::new))
     }
 
     /// A shell in the pod's one container, or a pick of its containers.
@@ -2864,7 +2874,7 @@ impl App {
             Pending::RolloutAction { target, action, confirmed, explain } => {
                 vec![Effect::RolloutAction { target: Box::new(target), action, confirmed, explain }]
             }
-            Pending::Edit(target) => vec![Effect::Edit(Box::new(target))],
+            Pending::Edit(target) => vec![self.edit_effect(target)],
             Pending::Shell { namespace, pod, containers } => self.shell(namespace, pod, containers),
             Pending::Reveal { view } => {
                 if let Some(View::Text(t)) = self.views.last_mut()

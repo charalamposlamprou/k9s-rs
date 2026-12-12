@@ -7,6 +7,19 @@ fn object(value: Value) -> DynamicObject {
     serde_json::from_value(value).unwrap()
 }
 
+fn apps_kind() -> ResourceKind {
+    ResourceKind {
+        group: "argoproj.io".into(),
+        version: "v1alpha1".into(),
+        kind: "Application".into(),
+        plural: "applications".into(),
+        singular: "application".into(),
+        short_names: vec![],
+        namespaced: true,
+        verbs: vec!["get".into(), "list".into(), "watch".into()],
+    }
+}
+
 fn kind(name: &str) -> ResourceKind {
     Registry::builtin().lookup(name).cloned().unwrap()
 }
@@ -64,7 +77,8 @@ fn a_tracked_name_with_a_namespace_is_split_at_the_underscore() {
 
 #[test]
 fn an_app_that_lists_the_object_manages_it() {
-    let m = managed_by(&labelled("guestbook"), &kind("deployments"), &[guestbook(self_healing())]).unwrap();
+    let m =
+        managed_by(&labelled("guestbook"), &kind("deployments"), &apps_kind(), &[guestbook(self_healing())]).unwrap();
     assert_eq!(m.app.name, "guestbook");
     assert_eq!(m.app.namespace.as_deref(), Some("argocd"));
     assert!(m.app.kind.is("argoproj.io", "applications"));
@@ -74,7 +88,8 @@ fn an_app_that_lists_the_object_manages_it() {
 #[test]
 fn self_heal_is_on_only_with_auto_sync_and_self_heal() {
     let heal = |policy: Value| {
-        managed_by(&labelled("guestbook"), &kind("deployments"), &[guestbook(policy)]).map(|m| m.self_heal)
+        managed_by(&labelled("guestbook"), &kind("deployments"), &apps_kind(), &[guestbook(policy)])
+            .map(|m| m.self_heal)
     };
     assert_eq!(heal(self_healing()), Some(true));
     assert_eq!(heal(json!({"automated": {"prune": true}})), Some(false));
@@ -88,13 +103,13 @@ fn self_heal_is_on_only_with_auto_sync_and_self_heal() {
 #[test]
 fn a_helm_label_alone_is_never_enough() {
     let podinfo = labelled("podinfo");
-    assert_eq!(managed_by(&podinfo, &kind("deployments"), &[]), None);
+    assert_eq!(managed_by(&podinfo, &kind("deployments"), &apps_kind(), &[]), None);
     // An app of that name that doesn't list the object doesn't manage it.
     let other = app_in("argocd", "podinfo", self_healing(), json!([resource("apps", "Deployment", "other", "web")]));
-    assert_eq!(managed_by(&podinfo, &kind("deployments"), &[other]), None);
+    assert_eq!(managed_by(&podinfo, &kind("deployments"), &apps_kind(), &[other]), None);
     // Nor one that lists something else of the same name.
     let service = app_in("argocd", "podinfo", self_healing(), json!([resource("", "Service", "shop", "web")]));
-    assert_eq!(managed_by(&podinfo, &kind("deployments"), &[service]), None);
+    assert_eq!(managed_by(&podinfo, &kind("deployments"), &apps_kind(), &[service]), None);
 }
 
 /// Review focus 2: apps in any namespace.
@@ -103,14 +118,18 @@ fn of_two_apps_with_the_same_name_only_the_one_listing_the_object_counts() {
     let lists = json!([resource("apps", "Deployment", "shop", "web")]);
     let other = app_in("argocd", "guestbook", self_healing(), json!([]));
     let team = app_in("team", "guestbook", json!({}), lists.clone());
-    let m = managed_by(&labelled("guestbook"), &kind("deployments"), &[other.clone(), team.clone()]).unwrap();
+    let m =
+        managed_by(&labelled("guestbook"), &kind("deployments"), &apps_kind(), &[other.clone(), team.clone()]).unwrap();
     assert_eq!((m.app.namespace.as_deref(), m.self_heal), (Some("team"), false));
     // The tracked name says which namespace, when both list it.
     let both = app_in("argocd", "guestbook", self_healing(), lists);
-    let m = managed_by(&labelled("team_guestbook"), &kind("deployments"), &[both, team]).unwrap();
+    let m = managed_by(&labelled("team_guestbook"), &kind("deployments"), &apps_kind(), &[both, team]).unwrap();
     assert_eq!(m.app.namespace.as_deref(), Some("team"));
     // And an app in another namespace than it names doesn't count.
-    assert_eq!(managed_by(&labelled("team_guestbook"), &kind("deployments"), &[guestbook(self_healing())]), None);
+    assert_eq!(
+        managed_by(&labelled("team_guestbook"), &kind("deployments"), &apps_kind(), &[guestbook(self_healing())]),
+        None
+    );
 }
 
 #[test]
@@ -118,14 +137,14 @@ fn pods_are_never_managed() {
     let pod = object(json!({"apiVersion": "v1", "kind": "Pod",
         "metadata": {"name": "web", "namespace": "shop", "labels": {"app.kubernetes.io/instance": "guestbook"}}}));
     let app = app_in("argocd", "guestbook", self_healing(), json!([resource("", "Pod", "shop", "web")]));
-    assert_eq!(managed_by(&pod, &kind("pods"), &[app]), None);
+    assert_eq!(managed_by(&pod, &kind("pods"), &apps_kind(), &[app]), None);
 }
 
 #[test]
 fn an_app_deploying_to_another_cluster_never_manages_an_object_here() {
     let mut app = guestbook(self_healing());
     app.data["spec"]["destination"] = json!({"name": "prod", "namespace": "shop"});
-    assert_eq!(managed_by(&labelled("guestbook"), &kind("deployments"), &[app]), None);
+    assert_eq!(managed_by(&labelled("guestbook"), &kind("deployments"), &apps_kind(), &[app]), None);
 }
 
 #[test]
@@ -133,7 +152,7 @@ fn a_cluster_scoped_object_is_listed_without_a_namespace() {
     let ns = object(json!({"apiVersion": "v1", "kind": "Namespace",
         "metadata": {"name": "shop", "labels": {"app.kubernetes.io/instance": "guestbook"}}}));
     let app = app_in("argocd", "guestbook", self_healing(), json!([resource("", "Namespace", "", "shop")]));
-    assert!(managed_by(&ns, &kind("namespaces"), &[app]).is_some());
+    assert!(managed_by(&ns, &kind("namespaces"), &apps_kind(), &[app]).is_some());
 }
 
 #[test]

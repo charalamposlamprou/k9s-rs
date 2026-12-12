@@ -122,28 +122,38 @@ pub async fn gather(
     now: i64,
 ) -> Result<ExplainInput, String> {
     let mut input = gather_one(cluster, registry, target, now, true).await?;
-    if target.kind.is("argoproj.io", "applications") {
-        app_extras(cluster, registry, target, &mut input).await;
+    let managed = managed_extra(cluster, registry, target, &input.target);
+    let extras = async {
+        if target.kind.is("argoproj.io", "applications") {
+            app_extras(cluster, registry, target, &mut input).await;
+        }
+    };
+    let (managed, ()) = futures::join!(managed, extras);
+    match managed {
+        Some(Ok(managed)) => input.managed = managed,
+        Some(Err(_)) => input.timed_out = true,
+        None => {}
     }
-    managed_extra(cluster, registry, target, &mut input).await;
     Ok(input)
 }
 
 /// An Argo CD app that takes longer to say whether it manages the target is left out.
 const MANAGED_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Fills which Argo CD app manages the target, when its tracking names one
-/// and the cluster serves Applications (a pod never is managed): nothing
-/// is asked otherwise.
-async fn managed_extra(cluster: &dyn Cluster, registry: &Registry, target: &ObjectRef, input: &mut ExplainInput) {
+/// Which Argo CD app manages the target (`obj`), when its tracking names
+/// one and the cluster serves Applications (a pod never is managed);
+/// `None` when nothing is asked, `Err` when the answer didn't come in time.
+fn managed_extra<'a>(
+    cluster: &'a dyn Cluster,
+    registry: &'a Registry,
+    target: &'a ObjectRef,
+    obj: &DynamicObject,
+) -> impl Future<Output = Option<Result<Option<Managed>, tokio::time::error::Elapsed>>> + 'a {
     let apps_kind = registry.lookup_kind("argoproj.io", "Application").filter(|_| registry.has_applications());
-    let (Some(apps_kind), Some(tracked)) = (apps_kind, tracked_app_name(&input.target)) else { return };
-    if target.kind.is("", "pods") {
-        return;
-    }
-    match tokio::time::timeout(MANAGED_TIMEOUT, lookup_managed(cluster, apps_kind, &tracked, target)).await {
-        Ok(managed) => input.managed = managed,
-        Err(_) => input.timed_out = true,
+    let tracked = tracked_app_name(obj).filter(|_| !target.kind.is("", "pods"));
+    async move {
+        let (apps_kind, tracked) = (apps_kind?, tracked?);
+        Some(tokio::time::timeout(MANAGED_TIMEOUT, lookup_managed(cluster, apps_kind, &tracked, target)).await)
     }
 }
 
@@ -265,7 +275,7 @@ pub async fn lookup_managed(
             return None;
         }
     };
-    managing_app(tracked, &target.kind, target.namespace.as_deref(), &target.name, &apps)
+    managing_app(tracked, &target.kind, target.namespace.as_deref(), &target.name, apps_kind, &apps)
 }
 
 /// `kind` at `version` (an Application's `status.resources[].version`, the
