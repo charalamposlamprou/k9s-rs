@@ -130,6 +130,9 @@ pub struct ExplainInput {
     /// The `revisions` didn't come in time: said only when the last change
     /// would be (the object isn't fine).
     pub revisions_timed_out: bool,
+    /// The Argo CD Application that manages the target, if one does: a
+    /// note that doesn't count, whatever else is found.
+    pub managed: Option<crate::model::argo::managed::Managed>,
     pub now: i64,
 }
 
@@ -317,6 +320,8 @@ pub fn explain(input: &ExplainInput) -> Vec<Finding> {
         }
         _ => Vec::new(),
     };
+    // Which Argo CD app manages it: a note, whatever else is found.
+    out.extend(input.managed.as_ref().map(argo::managed_finding));
     // A note, not a finding: it stays beside what was found, or nothing.
     if input.timed_out {
         out.push(finding(Severity::Info, TIMED_OUT, "", Evidence::None).in_group(Group::Healthy));
@@ -347,9 +352,14 @@ pub fn explain(input: &ExplainInput) -> Vec<Finding> {
     };
     out.extend(warning_events(&input.events, input.now, &consumed, &pods));
     // A healthy object's notes (an app's last sync) are only for when nothing is wrong;
-    // a timeout's and an app's other cluster, always.
+    // a timeout's, an app's other cluster and the app that manages it, always.
     if out.iter().any(Finding::counts) {
-        out.retain(|f| f.group != Group::Healthy || f.title == TIMED_OUT || f.title.starts_with(argo::IN_CLUSTER));
+        out.retain(|f| {
+            f.group != Group::Healthy
+                || f.title == TIMED_OUT
+                || f.title.starts_with(argo::IN_CLUSTER)
+                || f.title.starts_with(argo::MANAGED_BY)
+        });
     }
     if out.iter().all(|f| f.group == Group::Healthy || f.note) {
         out.insert(0, finding(Severity::Info, "No problems found", "", Evidence::None).in_group(Group::Healthy));

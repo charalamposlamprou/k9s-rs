@@ -34,6 +34,7 @@ fn input(target: Value) -> ExplainInput {
         revisions: vec![],
         timed_out: false,
         revisions_timed_out: false,
+        managed: None,
         now: NOW,
     }
 }
@@ -2453,4 +2454,58 @@ fn two_or_three_unscheduled_pods_collapse_but_three_crash_loops_stay_separate() 
         .collect();
     let f = found(&i);
     assert_eq!(f.iter().filter(|f| f.title.contains("crash")).count(), 3, "{f:?}");
+}
+
+fn managed_by_guestbook(self_heal: bool) -> crate::model::argo::managed::Managed {
+    let apps = crate::model::registry::ResourceKind {
+        group: "argoproj.io".into(),
+        version: "v1alpha1".into(),
+        kind: "Application".into(),
+        plural: "applications".into(),
+        singular: "application".into(),
+        short_names: vec![],
+        namespaced: true,
+        verbs: vec!["get".into(), "list".into(), "watch".into()],
+    };
+    crate::model::argo::managed::Managed {
+        app: ObjectRef { kind: apps, namespace: Some("argocd".into()), name: "guestbook".into() },
+        self_heal,
+    }
+}
+
+#[test]
+fn an_argo_managed_object_says_so_in_a_note_that_does_not_count() {
+    let mut fine = deploy(json!({"replicas": 0}));
+    fine["spec"]["replicas"] = json!(0);
+    let mut i = input(fine);
+    i.managed = Some(managed_by_guestbook(true));
+    let f = explain(&i);
+    let titles: Vec<&str> = f.iter().map(|f| f.title.as_str()).collect();
+    let line = "managed by Argo CD app guestbook (self-heal on): changes made here are undone within seconds";
+    assert_eq!(titles, ["No problems found", line]);
+    let note = &f[1];
+    assert!(!note.counts() && note.severity == Severity::Info);
+    // Enter opens the app's resources.
+    assert_eq!(
+        note.evidence,
+        Evidence::Object {
+            kind: "applications".into(),
+            namespace: Some("argocd".into()),
+            name: "guestbook".into(),
+            uid: None
+        }
+    );
+}
+
+#[test]
+fn the_argo_note_stays_beside_what_is_found() {
+    let mut i = input(deploy(json!({"replicas": 3, "unavailableReplicas": 2, "conditions": [
+        {"type": "Progressing", "status": "False", "reason": "ProgressDeadlineExceeded", "message": "slow"}]})));
+    i.managed = Some(managed_by_guestbook(false));
+    let f = explain(&i);
+    let line =
+        "managed by Argo CD app guestbook (self-heal off): changes here make guestbook OutOfSync until the next sync";
+    assert!(f.iter().any(|x| x.title == line), "{:?}", f.iter().map(|f| &f.title).collect::<Vec<_>>());
+    assert!(f.iter().all(|x| x.title != "No problems found"));
+    assert_eq!(f.iter().filter(|x| x.counts()).count(), f.iter().filter(|x| x.counts() && x.title != line).count());
 }

@@ -19,9 +19,11 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::mpsc;
 
-use crate::app::ObjectRef;
+use crate::app::{ManagedLookup, ObjectRef};
 use crate::cluster::{Cluster, LogTarget, error_chain};
 use crate::config::{self, Config, TEMPLATE};
+use crate::model::argo::managed::{edit_line, tracked_app_name};
+use crate::model::registry::ResourceKind;
 use crate::render;
 
 const HEADER: &str = "\
@@ -68,20 +70,53 @@ fn write_private(path: &Path, content: &str) -> io::Result<()> {
 }
 
 /// Edits an object in the editor until the API server takes it or the
-/// user gives up, as `kubectl edit` does.
-pub async fn edit(cluster: &dyn Cluster, target: &ObjectRef) -> Result<String, String> {
+/// user gives up, as `kubectl edit` does. With Argo CD's `apps_kind`, the
+/// editor first says whether an Argo CD app will undo the change.
+pub async fn edit(
+    cluster: &dyn Cluster,
+    target: &ObjectRef,
+    apps_kind: Option<&ResourceKind>,
+) -> Result<String, String> {
     let obj = cluster.get(&target.kind, target.namespace.as_deref(), &target.name).await.map_err(|e| e.to_string())?;
     let original = render::yaml::for_edit(&obj)?;
+    let header = edit_header(cluster, target, &obj, apps_kind).await;
     let dir = private_dir().map_err(|e| format!("creating a temp dir: {e}"))?;
     let path = dir.join(format!("{}-{}.yaml", target.kind.singular, target.name));
-    let res = edit_loop(cluster, target, &path, &original).await;
+    let res = edit_loop(cluster, target, &path, &original, &header).await;
     let _ = fs::remove_dir_all(&dir);
     res
 }
 
-async fn edit_loop(cluster: &dyn Cluster, target: &ObjectRef, path: &Path, original: &str) -> Result<String, String> {
+/// The help the editor opens with: the Argo CD app that manages `obj` on
+/// top, when its tracking names one that does (asked for at most a second,
+/// as before a dialog; without an answer, the help alone).
+async fn edit_header(
+    cluster: &dyn Cluster,
+    target: &ObjectRef,
+    obj: &DynamicObject,
+    apps_kind: Option<&ResourceKind>,
+) -> String {
+    let lookup = match (apps_kind, tracked_app_name(obj)) {
+        (Some(apps_kind), Some(tracked)) if !target.kind.is("", "pods") => {
+            Some(ManagedLookup { apps_kind: apps_kind.clone(), tracked, target: target.clone() })
+        }
+        _ => None,
+    };
+    match super::managed_before_dialog(cluster, lookup.as_ref()).await {
+        Some(m) => format!("{}\n{HEADER}", edit_line(&m)),
+        None => HEADER.to_owned(),
+    }
+}
+
+async fn edit_loop(
+    cluster: &dyn Cluster,
+    target: &ObjectRef,
+    path: &Path,
+    original: &str,
+    header: &str,
+) -> Result<String, String> {
     let editor = editor();
-    let mut content = format!("{HEADER}{original}");
+    let mut content = format!("{header}{original}");
     // What the user last tried, and why it failed.
     let mut last: Option<(String, String)> = None;
     loop {
@@ -115,7 +150,7 @@ async fn edit_loop(cluster: &dyn Cluster, target: &ObjectRef, path: &Path, origi
             },
             Err(e) => e,
         };
-        content = format!("{HEADER}{}{body}", error_header(&err));
+        content = format!("{header}{}{body}", error_header(&err));
         last = Some((body, err));
     }
 }
@@ -512,7 +547,7 @@ mod tests {
     async fn a_saved_change_is_applied() {
         let (fake, target) = fake_with_cm();
         let res = with_editor("s/mode: dev/mode: prod/", || {
-            tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(edit(&fake, &target)))
+            tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(edit(&fake, &target, None)))
         });
         assert_eq!(res, Ok("edited configmap shop/web-config".into()));
         assert_eq!(*fake.changes.lock().unwrap(), vec!["replace configmaps web-config"]);
@@ -522,7 +557,7 @@ mod tests {
     async fn no_change_is_a_cancel() {
         let (fake, target) = fake_with_cm();
         let res = with_editor("s/nothing-matches-this//", || {
-            tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(edit(&fake, &target)))
+            tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(edit(&fake, &target, None)))
         });
         assert_eq!(res, Ok("edit cancelled: no changes".into()));
         assert!(fake.changes.lock().unwrap().is_empty());
@@ -533,10 +568,105 @@ mod tests {
         let (fake, target) = fake_with_cm();
         // The same broken edit both times: the second round is unchanged.
         let res = with_editor("s/^data:$/data: [/", || {
-            tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(edit(&fake, &target)))
+            tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(edit(&fake, &target, None)))
         });
         let err = res.unwrap_err();
         assert!(err.starts_with("edit cancelled; the last attempt failed: not valid YAML"), "{err}");
+        assert!(fake.changes.lock().unwrap().is_empty());
+    }
+
+    fn argo_apps_kind() -> ResourceKind {
+        ResourceKind {
+            group: "argoproj.io".into(),
+            version: "v1alpha1".into(),
+            kind: "Application".into(),
+            plural: "applications".into(),
+            singular: "application".into(),
+            short_names: vec![],
+            namespaced: true,
+            verbs: vec!["get".into(), "list".into(), "watch".into()],
+        }
+    }
+
+    /// [`fake_with_cm`], the ConfigMap tracked as `guestbook` and the app
+    /// `guestbook` (self-healing or not) listing it.
+    fn fake_with_managed_cm(self_heal: bool) -> (FakeCluster, ObjectRef) {
+        let fake = FakeCluster::new();
+        fake.insert(
+            "configmaps",
+            serde_json::from_value(json!({"apiVersion": "v1", "kind": "ConfigMap",
+                "metadata": {"name": "web-config", "namespace": "shop", "resourceVersion": "7",
+                    "labels": {"app.kubernetes.io/instance": "guestbook"}},
+                "data": {"mode": "dev"}}))
+            .unwrap(),
+        );
+        let target = fake_with_cm().1;
+        fake.insert(
+            "applications",
+            serde_json::from_value(json!({"apiVersion": "argoproj.io/v1alpha1", "kind": "Application",
+                "metadata": {"name": "guestbook", "namespace": "argocd"},
+                "spec": {"syncPolicy": {"automated": {"selfHeal": self_heal}}},
+                "status": {"resources": [{"kind": "ConfigMap", "namespace": "shop", "name": "web-config"}]}}))
+            .unwrap(),
+        );
+        (fake, target)
+    }
+
+    async fn header_of(fake: &FakeCluster, target: &ObjectRef, apps_kind: Option<&ResourceKind>) -> String {
+        let obj = fake.get(&target.kind, target.namespace.as_deref(), &target.name).await.unwrap();
+        edit_header(fake, target, &obj, apps_kind).await
+    }
+
+    #[tokio::test]
+    async fn the_editor_says_first_what_argo_cd_will_do_with_the_change() {
+        let (fake, target) = fake_with_managed_cm(true);
+        let header = header_of(&fake, &target, Some(&argo_apps_kind())).await;
+        assert_eq!(header, format!("# Argo CD app guestbook (self-heal on) will undo changes made here.\n{HEADER}"));
+        let (fake, target) = fake_with_managed_cm(false);
+        let header = header_of(&fake, &target, Some(&argo_apps_kind())).await;
+        assert_eq!(header, format!("# Saving this makes Argo CD app guestbook OutOfSync.\n{HEADER}"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn editing_a_pod_does_not_ask_argo_cd_or_wait() {
+        let mut fake = FakeCluster::new();
+        fake.list_hanging = vec!["applications".into()];
+        let kind = crate::model::registry::Registry::builtin().lookup("po").unwrap().clone();
+        let target = ObjectRef { kind, namespace: Some("shop".into()), name: "p".into() };
+        let obj: DynamicObject = serde_json::from_value(json!({"apiVersion": "v1", "kind": "Pod",
+            "metadata": {"name": "p", "namespace": "shop", "labels": {"app.kubernetes.io/instance": "guestbook"}}}))
+        .unwrap();
+        let start = tokio::time::Instant::now();
+        assert_eq!(edit_header(&fake, &target, &obj, Some(&argo_apps_kind())).await, HEADER);
+        assert_eq!(start.elapsed(), std::time::Duration::ZERO);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_editor_says_nothing_of_argo_cd_untracked_without_it_or_late() {
+        // Untracked.
+        let (fake, target) = fake_with_cm();
+        assert_eq!(header_of(&fake, &target, Some(&argo_apps_kind())).await, HEADER);
+        // Argo CD not served.
+        let (fake, target) = fake_with_managed_cm(true);
+        assert_eq!(header_of(&fake, &target, None).await, HEADER);
+        // The lookup takes too long.
+        let (mut fake, target) = fake_with_managed_cm(true);
+        fake.list_hanging = vec!["applications".into()];
+        let start = tokio::time::Instant::now();
+        assert_eq!(header_of(&fake, &target, Some(&argo_apps_kind())).await, HEADER);
+        assert_eq!(start.elapsed(), std::time::Duration::from_secs(1));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn no_change_under_the_argo_cd_line_is_still_a_cancel() {
+        let (fake, target) = fake_with_managed_cm(true);
+        let res = with_editor("s/nothing-matches-this-either//", || {
+            let apps_kind = argo_apps_kind();
+            tokio::task::block_in_place(|| {
+                tokio::runtime::Handle::current().block_on(edit(&fake, &target, Some(&apps_kind)))
+            })
+        });
+        assert_eq!(res, Ok("edit cancelled: no changes".into()));
         assert!(fake.changes.lock().unwrap().is_empty());
     }
 

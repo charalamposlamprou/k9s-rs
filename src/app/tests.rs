@@ -722,11 +722,11 @@ fn e_edits_the_selected_object_or_the_one_shown() {
     let mut app = app();
     set_rows(&mut app, vec![row_with("web-1", "default", |_| {})]);
     let effects = type_str(&mut app, "e");
-    assert!(matches!(&effects[..], [Effect::Edit(t)] if t.name == "web-1"));
+    assert!(matches!(&effects[..], [Effect::Edit(t, _)] if t.name == "web-1"));
     assert!(effects[0].takes_terminal());
     type_str(&mut app, "y");
     let effects = type_str(&mut app, "e");
-    assert!(matches!(&effects[..], [Effect::Edit(t)] if t.name == "web-1"), "from the YAML view too");
+    assert!(matches!(&effects[..], [Effect::Edit(t, _)] if t.name == "web-1"), "from the YAML view too");
 }
 
 #[test]
@@ -2212,7 +2212,7 @@ fn a_plan_that_arrives_after_a_context_switch_opens_no_dialog() {
         namespace: Some("shop".into()),
         name: "web".into(),
     };
-    app.update(AppEvent::RollbackPlanned { context: old.clone(), target: t, plan: Ok(target()) });
+    app.update(AppEvent::RollbackPlanned { context: old.clone(), target: t, plan: Ok(target()), managed: None });
     assert!(app.overlay.is_none());
     // Not even a failure of the old plan is shown.
     app.flash = None;
@@ -2242,7 +2242,7 @@ fn a_late_plan_does_not_replace_an_open_dialog() {
         namespace: Some("shop".into()),
         name: "web".into(),
     };
-    app.update(AppEvent::RollbackPlanned { context: "kind-dev".into(), target: t, plan: Ok(target()) });
+    app.update(AppEvent::RollbackPlanned { context: "kind-dev".into(), target: t, plan: Ok(target()), managed: None });
     assert!(matches!(app.overlay, Some(Overlay::Help)));
     assert_eq!(app.flash.as_ref().unwrap().text, "rollback plan ready; press ctrl-l again");
 }
@@ -2348,9 +2348,14 @@ fn ctrl_l_on_a_deployment_plans_then_confirms_naming_revision_and_images() {
     let mut app = app_on(":deploy shop\n", "shop", "web");
     let effects = app.update(ctrl('l'));
     assert!(app.overlay.is_none(), "the plan comes first");
-    let [Effect::PlanRollback { target: t, replicasets_kind }] = &effects[..] else { panic!("{effects:?}") };
+    let [Effect::PlanRollback { target: t, replicasets_kind, .. }] = &effects[..] else { panic!("{effects:?}") };
     assert_eq!((t.name.as_str(), replicasets_kind.plural.as_str()), ("web", "replicasets"));
-    app.update(AppEvent::RollbackPlanned { context: "kind-dev".into(), target: (**t).clone(), plan: Ok(target()) });
+    app.update(AppEvent::RollbackPlanned {
+        context: "kind-dev".into(),
+        target: (**t).clone(),
+        plan: Ok(target()),
+        managed: None,
+    });
     let Some(Overlay::Confirm(c)) = &app.overlay else { panic!("{:?}", app.overlay) };
     assert_eq!(c.lines, ["Roll deployment shop/web back to revision 2?", "images: nginx:1.26, side:1"]);
     let effects = confirm_yes(&mut app);
@@ -2367,6 +2372,7 @@ fn a_rollback_with_nowhere_to_go_flashes_and_opens_no_dialog() {
         context: "kind-dev".into(),
         target: (**t).clone(),
         plan: Err("no earlier revision to roll back to".into()),
+        managed: None,
     });
     assert!(app.overlay.is_none());
     assert_eq!(app.flash.as_ref().unwrap().text, "no earlier revision to roll back to");
@@ -3114,7 +3120,7 @@ fn a_deny_guardrail_blocks_delete_before_any_dialog() {
     app.flash = None;
     assert!(app.update(ctrl('k')).is_empty());
     assert_eq!(app.flash.as_ref().unwrap().text, "blocked by guardrail: never delete in prod");
-    assert!(matches!(&type_str(&mut app, "e")[..], [Effect::Edit(_)]));
+    assert!(matches!(&type_str(&mut app, "e")[..], [Effect::Edit(..)]));
 }
 
 #[test]
@@ -3291,7 +3297,7 @@ fn edit_with_a_type_name_guardrail_asks_first() {
     app.update(key(KeyCode::Right));
     type_str(&mut app, "web-1");
     let effects = app.update(key(KeyCode::Enter));
-    assert!(matches!(&effects[..], [Effect::Edit(t)] if t.name == "web-1"), "{effects:?}");
+    assert!(matches!(&effects[..], [Effect::Edit(t, _)] if t.name == "web-1"), "{effects:?}");
     // From the YAML view too.
     type_str(&mut app, "y");
     assert!(type_str(&mut app, "e").is_empty());
@@ -4137,7 +4143,7 @@ fn e_in_config_with_nowhere_to_keep_the_file_says_so() {
 fn e_elsewhere_still_edits_the_object() {
     let mut app = configured("");
     set_rows(&mut app, vec![row_with("web-1", "shop", |_| {})]);
-    assert!(matches!(&type_str(&mut app, "e")[..], [Effect::Edit(_)]));
+    assert!(matches!(&type_str(&mut app, "e")[..], [Effect::Edit(..)]));
     app.readonly = true;
     assert!(type_str(&mut app, "e").is_empty());
     assert_eq!(app.flash.as_ref().unwrap().text, "read-only mode: changes are disabled");
@@ -7784,4 +7790,434 @@ fn d_on_an_apps_explain_finding_opens_the_drift_of_the_resource_it_points_at() {
     pods.update(AppEvent::Explained { view, headline: String::new(), report: Ok(vec![finding]) });
     assert!(type_str(&mut pods, "D").is_empty());
     assert!(matches!(pods.top(), Some(View::Explain(_))));
+}
+
+// ---- "managed by Argo CD" in change dialogs ------------------------------------
+
+/// An app on a cluster that serves Argo CD's Applications, on `:<command>`.
+fn argo_cd_app(command: &str) -> App {
+    let mut app = app();
+    let mut kinds = Registry::builtin().kinds().to_vec();
+    kinds.push(argo_kind("Application", "applications"));
+    app.update(AppEvent::Discovered { kinds, fresh: true });
+    type_str(&mut app, command);
+    app
+}
+
+/// A row tracked as (Argo CD app or Helm release) `instance`.
+fn tracked_row(name: &str, instance: &str) -> RowRef {
+    row_with(name, "shop", |r| {
+        r.tracked_app = Some(instance.into());
+        r.cells = vec!["3/3".into(), "3".into(), "3".into(), String::new()].into();
+    })
+}
+
+fn guestbook_manages(self_heal: bool) -> crate::model::argo::managed::Managed {
+    crate::model::argo::managed::Managed {
+        app: ObjectRef {
+            kind: argo_kind("Application", "applications"),
+            namespace: Some("argocd".into()),
+            name: "guestbook".into(),
+        },
+        self_heal,
+    }
+}
+
+/// The lookup `effects` ask for, answered with `managed`: the dialog then opens.
+fn answer_lookup(app: &mut App, effects: Vec<Effect>, managed: Option<crate::model::argo::managed::Managed>) {
+    let managed = managed.map(Box::new);
+    assert!(app.overlay.is_none(), "the lookup comes first: {:?}", app.overlay);
+    let [Effect::ConfirmManaged { lookup, action, confirm }] = &effects[..] else { panic!("{effects:?}") };
+    assert_eq!(lookup.tracked, "guestbook");
+    assert!(lookup.apps_kind.is("argoproj.io", "applications"));
+    let context = app.info.context.clone();
+    app.update(AppEvent::ManagedLooked { context, action: *action, confirm: confirm.clone(), managed });
+}
+
+#[test]
+fn scale_of_an_object_argo_cd_heals_says_it_will_be_undone() {
+    let mut app = argo_cd_app(":deploy shop\n");
+    set_rows(&mut app, vec![tracked_row("web", "guestbook")]);
+    type_str(&mut app, "s");
+    app.update(key(KeyCode::Backspace));
+    let effects = type_str(&mut app, "5\n");
+    answer_lookup(&mut app, effects, Some(guestbook_manages(true)));
+    assert_eq!(
+        confirm_lines(&app),
+        ["Argo CD (self-heal) will undo this.", "Scale deployment shop/web from 3 to 5 replicas?"]
+    );
+    // Only a warning: it still starts on Cancel, and goes ahead when confirmed.
+    let effects = confirm_yes(&mut app);
+    assert!(matches!(&effects[..], [Effect::Scale(t, 5)] if t.name == "web"), "{effects:?}");
+}
+
+#[test]
+fn delete_of_an_object_argo_cd_heals_says_it_will_be_recreated() {
+    let mut app = argo_cd_app(":deploy shop\n");
+    set_rows(&mut app, vec![tracked_row("web", "guestbook")]);
+    let effects = app.update(ctrl('d'));
+    answer_lookup(&mut app, effects, Some(guestbook_manages(true)));
+    assert_eq!(confirm_lines(&app), ["Argo CD will recreate it.", "Delete deployment shop/web?"]);
+    let effects = confirm_yes(&mut app);
+    assert!(matches!(&effects[..], [Effect::DeleteMany { .. }]), "{effects:?}");
+}
+
+#[test]
+fn a_change_to_an_object_of_an_app_without_self_heal_says_it_goes_out_of_sync() {
+    let mut app = argo_cd_app(":deploy shop\n");
+    set_rows(&mut app, vec![tracked_row("web", "guestbook")]);
+    let effects = type_str(&mut app, "r");
+    answer_lookup(&mut app, effects, Some(guestbook_manages(false)));
+    assert_eq!(
+        confirm_lines(&app),
+        [
+            "This makes Argo CD app guestbook OutOfSync.",
+            "Restart deployment shop/web?",
+            "Its pods are replaced by new ones."
+        ]
+    );
+    app.overlay = None;
+    let effects = app.update(ctrl('d'));
+    answer_lookup(&mut app, effects, Some(guestbook_manages(false)));
+    assert_eq!(confirm_lines(&app)[0], "This makes Argo CD app guestbook OutOfSync.");
+}
+
+/// Review focus 3: no app, Argo CD not reachable, not allowed: the plain dialog.
+#[test]
+fn a_lookup_that_finds_nothing_opens_the_plain_dialog() {
+    let mut app = argo_cd_app(":deploy shop\n");
+    set_rows(&mut app, vec![tracked_row("web", "guestbook")]);
+    let effects = app.update(ctrl('d'));
+    answer_lookup(&mut app, effects, None);
+    assert_eq!(confirm_lines(&app), ["Delete deployment shop/web?"]);
+    assert!(app.flash.is_none());
+}
+
+/// Review focus 3.
+#[test]
+fn without_argo_cd_an_untracked_object_or_a_pod_the_dialog_opens_at_once() {
+    // Argo CD isn't installed.
+    let mut app = app();
+    type_str(&mut app, ":deploy shop\n");
+    set_rows(&mut app, vec![tracked_row("web", "guestbook")]);
+    assert!(app.update(ctrl('d')).is_empty());
+    assert_eq!(confirm_lines(&app), ["Delete deployment shop/web?"]);
+    // Nothing tracks it.
+    let mut app = argo_cd_app(":deploy shop\n");
+    set_rows(&mut app, vec![row_with("web", "shop", |_| {})]);
+    assert!(app.update(ctrl('d')).is_empty());
+    assert_eq!(confirm_lines(&app), ["Delete deployment shop/web?"]);
+    // A pod never is managed.
+    let mut app = argo_cd_app(":po shop\n");
+    set_rows(&mut app, vec![tracked_row("web-1", "guestbook")]);
+    assert!(app.update(ctrl('k')).is_empty());
+    assert_eq!(confirm_lines(&app), ["Kill pod shop/web-1? (grace period 0)"]);
+}
+
+#[test]
+fn an_edit_a_guardrail_confirms_asks_argo_cd_too_and_one_it_does_not_opens_the_editor() {
+    let mut app = guarded("prod", GuardRule::TypeName, |g| g.actions = vec![GuardAction::Edit]);
+    let mut kinds = Registry::builtin().kinds().to_vec();
+    kinds.push(argo_kind("Application", "applications"));
+    app.update(AppEvent::Discovered { kinds: kinds.clone(), fresh: true });
+    type_str(&mut app, ":deploy shop\n");
+    set_rows(&mut app, vec![tracked_row("web", "guestbook")]);
+    let effects = type_str(&mut app, "e");
+    answer_lookup(&mut app, effects, Some(guestbook_manages(true)));
+    assert_eq!(confirm_lines(&app), ["Argo CD (self-heal) will undo this.", "Edit deployment shop/web?"]);
+    let mut app = argo_cd_app(":deploy shop\n");
+    set_rows(&mut app, vec![tracked_row("web", "guestbook")]);
+    assert!(matches!(&type_str(&mut app, "e")[..], [Effect::Edit(..)]));
+}
+
+#[test]
+fn a_rollback_looks_argo_cd_up_with_its_plan() {
+    let mut app = argo_cd_app(":deploy shop\n");
+    set_rows(&mut app, vec![tracked_row("web", "guestbook")]);
+    let effects = app.update(ctrl('l'));
+    let [Effect::PlanRollback { target: t, argo: Some(lookup), .. }] = &effects[..] else { panic!("{effects:?}") };
+    assert_eq!((lookup.tracked.as_str(), lookup.target.name.as_str()), ("guestbook", "web"));
+    app.update(AppEvent::RollbackPlanned {
+        context: "kind-dev".into(),
+        target: (**t).clone(),
+        plan: Ok(target()),
+        managed: Some(Box::new(guestbook_manages(true))),
+    });
+    assert_eq!(
+        confirm_lines(&app)[..2],
+        ["Argo CD (self-heal) will undo this.", "Roll deployment shop/web back to revision 2?"]
+    );
+}
+
+#[test]
+fn a_late_lookup_opens_no_dialog() {
+    let mut app = argo_cd_app(":deploy shop\n");
+    set_rows(&mut app, vec![tracked_row("web", "guestbook")]);
+    let effects = app.update(ctrl('d'));
+    let [Effect::ConfirmManaged { action, confirm, .. }] = &effects[..] else { panic!("{effects:?}") };
+    let looked = |context: &str| AppEvent::ManagedLooked {
+        context: context.into(),
+        action: *action,
+        confirm: confirm.clone(),
+        managed: Some(Box::new(guestbook_manages(true))),
+    };
+    // From before a context switch.
+    app.update(looked("prod"));
+    assert!(app.overlay.is_none());
+    // Over another dialog.
+    app.overlay = Some(Overlay::Help);
+    app.update(looked("kind-dev"));
+    assert!(matches!(app.overlay, Some(Overlay::Help)));
+}
+
+#[test]
+fn enter_on_the_argo_cd_note_opens_the_apps_resources() {
+    let mut app = argo_cd_app(":deploy shop\n");
+    set_rows(&mut app, vec![tracked_row("web", "guestbook")]);
+    let effects = type_str(&mut app, "X");
+    let Effect::Explain { view, .. } = effects[0] else { panic!("{effects:?}") };
+    let app_evidence = Evidence::Object {
+        kind: "applications".into(),
+        namespace: Some("argocd".into()),
+        name: "guestbook".into(),
+        uid: None,
+    };
+    let note = Finding {
+        note: true,
+        ..finding(
+            Severity::Info,
+            "managed by Argo CD app guestbook (self-heal on): changes made here are undone within seconds",
+            app_evidence,
+        )
+    };
+    app.update(AppEvent::Explained { view, headline: String::new(), report: Ok(vec![note]) });
+    let effects = app.update(key(KeyCode::Enter));
+    let Effect::Watch { kind, params, .. } = &effects[0] else { panic!("{effects:?}") };
+    assert_eq!(kind.plural, "applications");
+    assert_eq!(
+        (params.namespace.as_deref(), params.field_selector.as_deref()),
+        (Some("argocd"), Some("metadata.name=guestbook"))
+    );
+    assert!(matches!(top_table(&app).mode, TableMode::AppResources { .. }));
+}
+
+fn text_lines(app: &App) -> Vec<String> {
+    match app.top() {
+        Some(View::Text(t)) => t.lines.clone(),
+        _ => panic!("no text view on top"),
+    }
+}
+
+#[test]
+fn can_i_on_pods_opens_the_table_of_this_namespace_and_asks_every_verb() {
+    let mut app = App::new(FakeCluster::info(), "shop".into(), false);
+    app.start();
+    let effects = type_str(&mut app, ":can-i\n");
+    let Some(View::Text(t)) = app.top() else { panic!("no text view") };
+    assert_eq!((t.title(), t.what, t.loading), ("can-i pods in shop".to_owned(), TextKind::CanI, true));
+    let [Effect::CanI { view, checks }] = &effects[..] else { panic!("{effects:?}") };
+    assert_eq!(*view, t.id);
+    let asked: Vec<String> = checks.iter().map(|c| format!("{} {}", c.verb, c.resource_name())).collect();
+    for want in [
+        "get pods",
+        "delete pods",
+        "create pods/exec",
+        "get pods/log",
+        "create pods/portforward",
+        "create pods/eviction",
+    ] {
+        assert!(asked.contains(&want.to_owned()), "{want} in {asked:?}");
+    }
+    assert!(checks.iter().all(|c| c.namespace.as_deref() == Some("shop")));
+}
+
+#[test]
+fn can_i_answers_land_in_the_table_and_a_failed_review_is_unknown() {
+    let mut app = App::new(FakeCluster::info(), "shop".into(), false);
+    app.start();
+    let effects = type_str(&mut app, ":can-i\n");
+    let Effect::CanI { view, checks } = &effects[0] else { panic!("{effects:?}") };
+    let results: Vec<_> = checks
+        .iter()
+        .map(|c| {
+            let a = if c.verb == "delete" {
+                Err("timed out".to_owned())
+            } else {
+                Ok(crate::model::access::Answer { allowed: true, reason: String::new() })
+            };
+            (c.clone(), a)
+        })
+        .collect();
+    app.update(AppEvent::Text { view: *view, text: Ok(crate::model::access::render(&results)) });
+    let lines = text_lines(&app);
+    assert!(lines[0].starts_with("VERB") && lines[0].contains("ALLOWED") && lines[0].contains("REASON"), "{lines:?}");
+    assert!(
+        lines.iter().any(|l| l.starts_with("delete") && l.contains("unknown") && l.contains("timed out")),
+        "{lines:?}"
+    );
+}
+
+#[test]
+fn can_i_on_nodes_asks_cluster_wide() {
+    let mut app = app();
+    type_str(&mut app, ":no\n");
+    let effects = type_str(&mut app, ":can-i\n");
+    let Effect::CanI { checks, .. } = &effects[0] else { panic!("{effects:?}") };
+    assert!(checks.iter().all(|c| c.resource == "nodes" && c.namespace.is_none()), "{checks:?}");
+    let Some(View::Text(t)) = app.top() else { panic!("no text view") };
+    assert_eq!(t.title(), "can-i nodes cluster-wide");
+}
+
+#[test]
+fn can_i_with_a_verb_and_resource_asks_one_review_and_says_so() {
+    let mut app = App::new(FakeCluster::info(), "shop".into(), false);
+    app.start();
+    let before = app.views.len();
+    let effects = type_str(&mut app, ":can-i delete pods\n");
+    let [Effect::CanIAsk { check, what }] = &effects[..] else { panic!("{effects:?}") };
+    assert_eq!(
+        (check.verb.as_str(), check.resource.as_str(), check.namespace.as_deref()),
+        ("delete", "pods", Some("shop"))
+    );
+    assert_eq!(what, "pods in shop");
+    assert_eq!(app.views.len(), before, "no view for a one-liner");
+    for (arg, ns) in [("all", None), ("kube-system", Some("kube-system"))] {
+        let effects = type_str(&mut app, &format!(":can-i get po {arg}\n"));
+        let [Effect::CanIAsk { check, .. }] = &effects[..] else { panic!("{effects:?}") };
+        assert_eq!(check.namespace.as_deref(), ns);
+    }
+    let effects = type_str(&mut app, ":can-i create nodes shop\n");
+    let [Effect::CanIAsk { check, what }] = &effects[..] else { panic!("{effects:?}") };
+    assert_eq!((check.namespace.as_deref(), what.as_str()), (None, "nodes cluster-wide"));
+    let effects = type_str(&mut app, ":can-i create pods/exec\n");
+    let [Effect::CanIAsk { check, .. }] = &effects[..] else { panic!("{effects:?}") };
+    assert_eq!(check.resource_name(), "pods/exec");
+}
+
+#[test]
+fn can_i_says_yes_or_no_in_the_exact_words() {
+    let mut app = app();
+    app.update(AppEvent::CanIAnswer {
+        context: app.info.context.clone(),
+        text: "no: you can't delete pods in shop".into(),
+        level: FlashLevel::Warn,
+    });
+    assert_eq!(flashed(&app), "no: you can't delete pods in shop");
+    assert_eq!(app.flash.as_ref().unwrap().level, FlashLevel::Warn);
+}
+
+#[test]
+fn can_i_with_an_unknown_resource_or_verb_says_so_and_opens_nothing() {
+    let mut app = app();
+    let before = app.views.len();
+    assert!(type_str(&mut app, ":can-i delete frobnicators\n").is_empty());
+    assert_eq!(flashed(&app), "unknown resource \"frobnicators\"");
+    assert!(app.flash.as_ref().unwrap().is_error());
+    assert!(type_str(&mut app, ":can-i yeet! pods\n").is_empty());
+    assert!(flashed(&app).starts_with("\"yeet!\" isn't a verb"), "{}", flashed(&app));
+    assert_eq!(app.views.len(), before);
+}
+
+#[test]
+fn can_i_without_a_table_to_ask_about_says_what_to_type() {
+    let mut app = app();
+    type_str(&mut app, ":config\n");
+    assert!(type_str(&mut app, ":can-i\n").is_empty());
+    assert!(flashed(&app).contains(":can-i <verb> <resource>"), "{}", flashed(&app));
+}
+
+#[test]
+fn can_i_works_in_read_only_mode_it_changes_nothing() {
+    let mut app = App::new(FakeCluster::info(), "shop".into(), true);
+    app.start();
+    let effects = type_str(&mut app, ":can-i\n");
+    assert!(matches!(effects[..], [Effect::CanI { .. }]), "{effects:?}");
+    let effects = type_str(&mut app, ":can-i delete pods\n");
+    assert!(matches!(effects[..], [Effect::CanIAsk { .. }]), "{effects:?}");
+    assert!(!app.flash.as_ref().is_some_and(|f| f.text.contains("read-only")));
+}
+
+#[test]
+fn an_edit_carries_argo_cds_applications_when_the_cluster_serves_them() {
+    let mut app = argo_cd_app(":deploy shop\n");
+    set_rows(&mut app, vec![tracked_row("web", "guestbook")]);
+    let effects = type_str(&mut app, "e");
+    let [Effect::Edit(t, Some(apps))] = &effects[..] else { panic!("{effects:?}") };
+    assert!(t.name == "web" && apps.is("argoproj.io", "applications"));
+    // From the YAML view too.
+    type_str(&mut app, "y");
+    let effects = type_str(&mut app, "e");
+    assert!(matches!(&effects[..], [Effect::Edit(t, Some(_))] if t.name == "web"), "{effects:?}");
+    // Without Argo CD, nothing to look up.
+    let mut plain = self::app();
+    type_str(&mut plain, ":deploy shop\n");
+    set_rows(&mut plain, vec![tracked_row("web", "guestbook")]);
+    assert!(matches!(&type_str(&mut plain, "e")[..], [Effect::Edit(_, None)]));
+}
+
+#[test]
+fn can_i_accepts_rbac_verbs_beyond_the_tables() {
+    let mut app = app();
+    for verb in ["use", "bind", "escalate", "impersonate", "approve"] {
+        let effects = type_str(&mut app, &format!(":can-i {verb} pods\n"));
+        assert!(matches!(&effects[..], [Effect::CanIAsk { check, .. }] if check.verb == verb), "{verb}: {effects:?}");
+    }
+}
+
+#[test]
+fn a_can_i_answer_from_another_context_is_dropped() {
+    let mut app = app();
+    app.update(AppEvent::CanIAnswer {
+        context: "elsewhere".into(),
+        text: "yes: you can delete pods in shop".into(),
+        level: FlashLevel::Info,
+    });
+    assert!(app.flash.is_none());
+}
+
+#[test]
+fn e_in_the_can_i_view_edits_nothing_even_read_only() {
+    for readonly in [false, true] {
+        let mut app = App::new(FakeCluster::info(), "shop".into(), readonly);
+        app.start();
+        type_str(&mut app, ":can-i\n");
+        app.flash = None;
+        assert!(type_str(&mut app, "e").is_empty(), "readonly={readonly}");
+        assert!(app.flash.is_none(), "{:?}", app.flash);
+        assert!(matches!(app.top(), Some(View::Text(_))));
+    }
+}
+
+#[test]
+fn editing_a_pod_never_looks_up_argo_cd_but_a_configmap_does() {
+    let mut app = app();
+    let kinds = vec![argo_applications_kind()];
+    app.registry = crate::model::registry::Registry::new(
+        crate::model::registry::Registry::builtin().kinds().iter().cloned().chain(kinds).collect(),
+    );
+    let pod = ObjectRef {
+        kind: app.registry.lookup("po").unwrap().clone(),
+        namespace: Some("shop".into()),
+        name: "p".into(),
+    };
+    let cm = ObjectRef {
+        kind: app.registry.lookup("cm").unwrap().clone(),
+        namespace: Some("shop".into()),
+        name: "c".into(),
+    };
+    assert!(matches!(app.edit_effect(pod), Effect::Edit(_, None)));
+    assert!(matches!(app.edit_effect(cm), Effect::Edit(_, Some(_))));
+}
+
+fn argo_applications_kind() -> ResourceKind {
+    ResourceKind {
+        group: "argoproj.io".into(),
+        version: "v1alpha1".into(),
+        kind: "Application".into(),
+        plural: "applications".into(),
+        singular: "application".into(),
+        short_names: vec![],
+        namespaced: true,
+        verbs: vec!["get".into(), "list".into(), "watch".into()],
+    }
 }

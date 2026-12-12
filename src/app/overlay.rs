@@ -130,8 +130,9 @@ pub struct ForwardStart {
 /// What a number typed in an [`Input`] is for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InputFor {
-    /// The replicas to scale `target` to; it has `current` now.
-    Scale { target: ObjectRef, current: Option<i32> },
+    /// The replicas to scale `target` to; it has `current` now, and its
+    /// tracking names Argo CD app `tracked`.
+    Scale { target: ObjectRef, current: Option<i32>, tracked: Option<String> },
     /// The port to forward on a pod that declares none.
     RemotePort { pod: ObjectRef },
     /// The local port of a forward.

@@ -523,3 +523,56 @@ async fn explain_a_broken_deployment_names_its_last_change_and_the_one_before() 
          i last change: revision 2 (nginx:does-not-exist-k9srs), 12m ago; before: revision 1 (nginx:1.27.2)\n"
     );
 }
+
+/// A cluster serving Argo CD, with Deployment `shop/web` tracked as `instance` and the
+/// self-healing app `guestbook` managing `shop/web`.
+fn tracked_web_cluster(instance: &str) -> FakeCluster {
+    let mut c = FakeCluster::new();
+    c.kinds.push(crate::model::registry::ResourceKind {
+        group: "argoproj.io".into(),
+        version: "v1alpha1".into(),
+        kind: "Application".into(),
+        plural: "applications".into(),
+        singular: "application".into(),
+        short_names: vec!["app".into()],
+        namespaced: true,
+        verbs: vec!["get".into(), "list".into(), "watch".into()],
+    });
+    c.insert(
+        "applications",
+        obj(json!({"apiVersion": "argoproj.io/v1alpha1", "kind": "Application",
+            "metadata": {"name": "guestbook", "namespace": "argocd"},
+            "spec": {"syncPolicy": {"automated": {"prune": true, "selfHeal": true}}},
+            "status": {"resources": [{"group": "apps", "version": "v1", "kind": "Deployment",
+                "namespace": "shop", "name": "web"}]}})),
+    );
+    c.insert(
+        "deployments",
+        obj(json!({"apiVersion": "apps/v1", "kind": "Deployment",
+            "metadata": {"name": "web", "namespace": "shop", "uid": "uid-web",
+                "labels": {"app.kubernetes.io/instance": instance}},
+            "spec": {"replicas": 0, "selector": {"matchLabels": {"app": "web"}}},
+            "status": {}})),
+    );
+    c
+}
+
+#[tokio::test]
+async fn explain_a_deployment_argo_cd_manages_says_so() {
+    let c = tracked_web_cluster("guestbook");
+    let req = Request { target: Some("deploy/web".into()), all: false, namespace: "shop".into() };
+    let mut out = Vec::new();
+    let outcome = run(&c, &req, None, false, 1_800_000_000, &mut out).await;
+    let text = String::from_utf8(out).unwrap();
+    assert_eq!(outcome.exit_code(), 0, "a note doesn't count: {text}");
+    assert!(
+        text.contains("i managed by Argo CD app guestbook (self-heal on): changes made here are undone within seconds"),
+        "{text}"
+    );
+    // Review focus 1: a Helm release of the same label, no app listing it.
+    let c = tracked_web_cluster("podinfo");
+    let mut out = Vec::new();
+    run(&c, &req, None, false, 1_800_000_000, &mut out).await;
+    let text = String::from_utf8(out).unwrap();
+    assert!(!text.contains("Argo CD"), "{text}");
+}

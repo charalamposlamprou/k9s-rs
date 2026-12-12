@@ -188,6 +188,8 @@ impl App {
 
     fn describe_evidence(&mut self, evidence: &Evidence) -> Vec<Effect> {
         match self.evidence_target(evidence) {
+            // An app (the one that manages the object, a child app): its resources, as enter on its row.
+            Some(target) if target.kind.is("argoproj.io", "applications") => self.open_app_resources(target),
             Some(target) => self.push_text(target, TextKind::Describe),
             None => {
                 self.flash_info("nothing to describe for this finding");

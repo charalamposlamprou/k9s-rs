@@ -17,6 +17,7 @@ use serde::de::DeserializeOwned;
 use crate::app::views::is_error;
 use crate::app::{LogView, ObjectRef};
 use crate::cluster::{Cluster, ClusterError, LogOpts, LogTarget};
+use crate::model::argo::managed::{Managed, managing_app, split_tracked, tracked_app_name};
 use crate::model::argo::remote_cluster;
 use crate::model::columns::selector_string;
 use crate::model::drift::{DriftReport, ManagedRef, drift, render};
@@ -121,10 +122,39 @@ pub async fn gather(
     now: i64,
 ) -> Result<ExplainInput, String> {
     let mut input = gather_one(cluster, registry, target, now, true).await?;
-    if target.kind.is("argoproj.io", "applications") {
-        app_extras(cluster, registry, target, &mut input).await;
+    let managed = managed_extra(cluster, registry, target, &input.target);
+    let extras = async {
+        if target.kind.is("argoproj.io", "applications") {
+            app_extras(cluster, registry, target, &mut input).await;
+        }
+    };
+    let (managed, ()) = futures::join!(managed, extras);
+    match managed {
+        Some(Ok(managed)) => input.managed = managed,
+        Some(Err(_)) => input.timed_out = true,
+        None => {}
     }
     Ok(input)
+}
+
+/// An Argo CD app that takes longer to say whether it manages the target is left out.
+const MANAGED_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Which Argo CD app manages the target (`obj`), when its tracking names
+/// one and the cluster serves Applications (a pod never is managed);
+/// `None` when nothing is asked, `Err` when the answer didn't come in time.
+fn managed_extra<'a>(
+    cluster: &'a dyn Cluster,
+    registry: &'a Registry,
+    target: &'a ObjectRef,
+    obj: &DynamicObject,
+) -> impl Future<Output = Option<Result<Option<Managed>, tokio::time::error::Elapsed>>> + 'a {
+    let apps_kind = registry.lookup_kind("argoproj.io", "Application").filter(|_| registry.has_applications());
+    let tracked = tracked_app_name(obj).filter(|_| !target.kind.is("", "pods"));
+    async move {
+        let (apps_kind, tracked) = (apps_kind?, tracked?);
+        Some(tokio::time::timeout(MANAGED_TIMEOUT, lookup_managed(cluster, apps_kind, &tracked, target)).await)
+    }
 }
 
 /// A deep explain (the whole gather of one workload or pod) that takes
@@ -224,6 +254,28 @@ async fn app_extras(cluster: &dyn Cluster, registry: &Registry, target: &ObjectR
         })
         .collect();
     input.deep = deep.into_iter().flatten().flatten().collect();
+}
+
+/// The Application named by `tracked` (an object's tracking label or
+/// annotation) that manages `target`: one list of the apps of that name in
+/// every namespace. Unbounded: the caller bounds it. One that can't be
+/// listed (Argo CD not installed, not allowed) manages nothing.
+pub async fn lookup_managed(
+    cluster: &dyn Cluster,
+    apps_kind: &ResourceKind,
+    tracked: &str,
+    target: &ObjectRef,
+) -> Option<Managed> {
+    let (_, name) = split_tracked(tracked);
+    let selector = format!("metadata.name={name}");
+    let apps = match cluster.list(apps_kind, None, None, Some(&selector)).await {
+        Ok(apps) => apps,
+        Err(e) => {
+            tracing::debug!("argo cd apps named {name}: {e}");
+            return None;
+        }
+    };
+    managing_app(tracked, &target.kind, target.namespace.as_deref(), &target.name, apps_kind, &apps)
 }
 
 /// `kind` at `version` (an Application's `status.resources[].version`, the
@@ -358,6 +410,7 @@ async fn gather_one(
         revisions,
         timed_out,
         revisions_timed_out,
+        managed: None,
         now,
     };
     let runs = last_runs(&input);
@@ -1846,5 +1899,109 @@ mod tests {
         let deployments = registry.lookup("deployments").unwrap();
         assert_eq!(at_version(deployments, "v1beta1").api_version(), "apps/v1beta1");
         assert_eq!(at_version(deployments, "").api_version(), "apps/v1", "none given: the served one");
+    }
+
+    /// The builtin kinds and Argo CD's Applications.
+    fn with_applications() -> Registry {
+        let mut kinds = Registry::builtin().kinds().to_vec();
+        kinds.push(argo_applications());
+        Registry::new(kinds)
+    }
+
+    /// Deployment `shop/web` tracked as Argo CD app (or Helm release) `instance`.
+    fn tracked_web(instance: &str) -> DynamicObject {
+        obj(json!({"apiVersion": "apps/v1", "kind": "Deployment",
+            "metadata": {"name": "web", "namespace": "shop", "uid": "d1",
+                "labels": {"app.kubernetes.io/instance": instance}},
+            "spec": {"selector": {"matchLabels": {"app": "web"}}}}))
+    }
+
+    fn self_healing(ns: &str, name: &str, resources: serde_json::Value) -> DynamicObject {
+        let mut app = application(name, resources);
+        app.metadata.namespace = Some(ns.into());
+        app.data["spec"]["syncPolicy"] = json!({"automated": {"selfHeal": true}});
+        app
+    }
+
+    #[tokio::test]
+    async fn gather_an_object_an_argo_app_lists_says_which_app_manages_it() {
+        let c = FakeCluster::new();
+        c.insert("deployments", tracked_web("guestbook"));
+        c.insert("applications", self_healing("argocd", "guestbook", json!([managed("Deployment", "web", "Healthy")])));
+        let registry = with_applications();
+        let input = gather(&c, &registry, &target(&registry, "deployments", "web"), 0).await.unwrap();
+        let m = input.managed.expect("managed");
+        assert_eq!((m.app.namespace.as_deref(), m.app.name.as_str(), m.self_heal), (Some("argocd"), "guestbook", true));
+        assert!(!input.timed_out);
+    }
+
+    /// Review focus 1 and 2.
+    #[tokio::test]
+    async fn gather_a_helm_release_or_an_app_that_does_not_list_it_says_nothing() {
+        let c = FakeCluster::new();
+        c.insert("deployments", tracked_web("podinfo"));
+        // Same name, another namespace, listing something else.
+        c.insert("applications", self_healing("team", "podinfo", json!([managed("Deployment", "other", "Healthy")])));
+        let registry = with_applications();
+        let input = gather(&c, &registry, &target(&registry, "deployments", "web"), 0).await.unwrap();
+        assert_eq!(input.managed, None);
+        assert!(!input.timed_out);
+    }
+
+    #[tokio::test]
+    async fn the_lookup_finds_the_app_that_lists_the_object_among_apps_of_that_name() {
+        let c = FakeCluster::new();
+        c.insert("applications", self_healing("argocd", "guestbook", json!([])));
+        c.insert("applications", self_healing("team", "guestbook", json!([managed("Deployment", "web", "Healthy")])));
+        c.insert("applications", self_healing("team", "other", json!([managed("Deployment", "web", "Healthy")])));
+        let registry = with_applications();
+        let web = target(&registry, "deployments", "web");
+        let m = lookup_managed(&c, &argo_applications(), "guestbook", &web).await.expect("managed");
+        assert_eq!((m.app.namespace.as_deref(), m.app.name.as_str()), (Some("team"), "guestbook"));
+        assert_eq!(lookup_managed(&c, &argo_applications(), "nope", &web).await, None);
+    }
+
+    /// Review focus 3.
+    #[tokio::test(start_paused = true)]
+    async fn gather_without_argo_cd_or_leave_to_list_apps_says_nothing_and_asks_nothing() {
+        let mut c = FakeCluster::new();
+        c.insert("deployments", tracked_web("guestbook"));
+        c.insert("applications", self_healing("argocd", "guestbook", json!([managed("Deployment", "web", "Healthy")])));
+        // Not served: never asked (it would never answer).
+        c.list_hanging = vec!["applications".into()];
+        let builtin = Registry::builtin();
+        let input = gather(&c, &builtin, &target(&builtin, "deployments", "web"), 0).await.unwrap();
+        assert!(input.managed.is_none() && !input.timed_out);
+        // Forbidden: nothing said.
+        c.list_hanging.clear();
+        c.list_failing = vec!["applications".into()];
+        let registry = with_applications();
+        let input = gather(&c, &registry, &target(&registry, "deployments", "web"), 0).await.unwrap();
+        assert!(input.managed.is_none() && !input.timed_out);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn gather_asks_nothing_of_an_untracked_object_or_a_pod() {
+        let mut c = FakeCluster::new();
+        c.insert("deployments", deployment_of("web"));
+        let mut p = pod("web-1", "p1", "web");
+        p.metadata.labels.get_or_insert_default().insert("app.kubernetes.io/instance".into(), "guestbook".into());
+        c.insert("pods", p);
+        c.list_hanging = vec!["applications".into()];
+        let registry = with_applications();
+        let input = gather(&c, &registry, &target(&registry, "deployments", "web"), 0).await.unwrap();
+        assert!(input.managed.is_none() && !input.timed_out);
+        let input = gather(&c, &registry, &target(&registry, "pods", "web-1"), 0).await.unwrap();
+        assert!(input.managed.is_none() && !input.timed_out);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_app_lookup_that_does_not_come_in_time_is_left_out_and_said() {
+        let mut c = FakeCluster::new();
+        c.insert("deployments", tracked_web("guestbook"));
+        c.list_hanging = vec!["applications".into()];
+        let registry = with_applications();
+        let input = gather(&c, &registry, &target(&registry, "deployments", "web"), 0).await.unwrap();
+        assert!(input.managed.is_none() && input.timed_out);
     }
 }

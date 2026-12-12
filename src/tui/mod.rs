@@ -34,12 +34,13 @@ use tokio::task::JoinHandle;
 
 use crate::app::overlay::ForwardChoice;
 use crate::app::views::ObjectRef;
-use crate::app::{App, AppEvent, Effect, TextKind, ViewId};
+use crate::app::{App, AppEvent, Effect, FlashLevel, TextKind, ViewId};
 use crate::cluster::exec::ExecFailure;
 use crate::cluster::kube::{ConnectOpts, KubeCluster, connect_opts};
 use crate::cluster::{Cluster, ClusterError, WatchParams, cache};
 use crate::config::{Settings, SharedConfig};
-use crate::explain_gather::{drift_view, gather};
+use crate::explain_gather::{drift_view, gather, lookup_managed};
+use crate::model::access::{self, Checked};
 use crate::model::age;
 use crate::model::argo::{self, AppAction, RolloutAction, RolloutPatch};
 use crate::model::columns::ColumnSet;
@@ -59,6 +60,10 @@ const TICK: Duration = Duration::from_secs(1);
 const VERSION_RETRY: Duration = Duration::from_secs(5);
 /// Bound one-shot requests, so a hung API server can't leave a view loading.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+/// What `:can-i` waits for one access review.
+const CAN_I_TIMEOUT: Duration = Duration::from_secs(2);
+/// Access reviews of one `:can-i` table in flight at once.
+const CAN_I_PARALLEL: usize = 14;
 /// Listing the namespaces for `:` completion gives up sooner.
 const NAMESPACES_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -355,7 +360,9 @@ async fn event_loop(
                 _ => None,
             };
             let event = match effect {
-                Effect::Edit(target) => AppEvent::Resumed(suspend::edit(&*cluster, &target).await),
+                Effect::Edit(target, apps_kind) => {
+                    AppEvent::Resumed(suspend::edit(&*cluster, &target, apps_kind.as_deref()).await)
+                }
                 Effect::Shell(target) => AppEvent::Resumed(suspend::shell(&*cluster, &target).await),
                 Effect::EditConfig { path } => config_edited(&config, &path, suspend::edit_config(&path).await),
                 Effect::ExecLogin { context } => {
@@ -712,6 +719,23 @@ impl Saver {
     }
 }
 
+/// Asks every check (at most [`CAN_I_PARALLEL`] at once, [`CAN_I_TIMEOUT`] each), in order;
+/// one that fails or is not answered in time is `unknown` with why.
+async fn can_i_table(cluster: &dyn Cluster, checks: Vec<access::Check>) -> String {
+    let results: Vec<Checked> = futures::stream::iter(checks)
+        .map(|check| async move {
+            let answer = match tokio::time::timeout(CAN_I_TIMEOUT, cluster.can_i(&check)).await {
+                Ok(r) => r.map_err(|e| e.to_string()),
+                Err(_) => Err("timed out".to_owned()),
+            };
+            (check, answer)
+        })
+        .buffered(CAN_I_PARALLEL)
+        .collect()
+        .await;
+    access::render(&results)
+}
+
 /// The port-forwards of the current cluster.
 #[derive(Default)]
 struct Forwards {
@@ -1013,6 +1037,26 @@ impl Executor {
                     let _ = tx.send(AppEvent::Text { view, text });
                 });
             }
+            Effect::CanI { view, checks } => {
+                tokio::spawn(async move {
+                    let text = can_i_table(&*cluster, checks).await;
+                    let _ = tx.send(AppEvent::Text { view, text: Ok(text) });
+                });
+            }
+            Effect::CanIAsk { check, what } => {
+                let context = cluster.info().context.clone();
+                tokio::spawn(async move {
+                    let (text, level) = match tokio::time::timeout(CAN_I_TIMEOUT, cluster.can_i(&check)).await {
+                        Ok(Ok(a)) => {
+                            let level = if a.allowed { FlashLevel::Info } else { FlashLevel::Warn };
+                            (access::sentence(a.allowed, &check.verb, &what), level)
+                        }
+                        Ok(Err(e)) => (format!("can-i {} {what}: {e}", check.verb), FlashLevel::Error),
+                        Err(_) => (format!("can-i {} {what}: timed out", check.verb), FlashLevel::Error),
+                    };
+                    let _ = tx.send(AppEvent::CanIAnswer { context, text, level });
+                });
+            }
             Effect::WatchRollouts { view, kind, namespaces } => {
                 tracing::debug!(view, ?namespaces, "watch rollouts");
                 // Only the namespaces that changed: the others run on, rows and all.
@@ -1093,6 +1137,7 @@ impl Executor {
                         match what {
                             TextKind::Config => Err("the config view is not fetched".into()),
                             TextKind::WhatsNew => Err("the what's new view is not fetched".into()),
+                            TextKind::CanI => Err("the can-i view is not fetched".into()),
                             TextKind::Drift => Err("a drift view is fetched with its app".into()),
                             TextKind::Yaml { reveal } => render::yaml::render(&obj, reveal),
                             TextKind::Describe => {
@@ -1163,14 +1208,23 @@ impl Executor {
                         .unwrap_or_else(|_| Err("timed out".into()))
                 });
             }
-            Effect::PlanRollback { target, replicasets_kind } => {
+            Effect::ConfirmManaged { lookup, action, confirm } => {
                 let context = cluster.info().context.clone();
                 tokio::spawn(async move {
-                    let plan =
+                    let managed = managed_before_dialog(&*cluster, Some(&lookup)).await;
+                    let _ = tx.send(AppEvent::ManagedLooked { context, action, confirm, managed });
+                });
+            }
+            Effect::PlanRollback { target, replicasets_kind, argo } => {
+                let context = cluster.info().context.clone();
+                tokio::spawn(async move {
+                    let plan = async {
                         tokio::time::timeout(REQUEST_TIMEOUT, plan_rollback(&*cluster, &target, &replicasets_kind))
                             .await
-                            .unwrap_or_else(|_| Err("timed out".into()));
-                    let _ = tx.send(AppEvent::RollbackPlanned { context, target: *target, plan });
+                            .unwrap_or_else(|_| Err("timed out".into()))
+                    };
+                    let (plan, managed) = futures::join!(plan, managed_before_dialog(&*cluster, argo.as_deref()));
+                    let _ = tx.send(AppEvent::RollbackPlanned { context, target: *target, plan, managed });
                 });
             }
             Effect::Rollback { target, current, revision, template } => {
@@ -1279,7 +1333,7 @@ impl Executor {
                     let _ = tx.send(AppEvent::CopyFallback { text, note });
                 }
             },
-            Effect::Edit(_) | Effect::Shell(_) | Effect::EditConfig { .. } | Effect::ExecLogin { .. } => {
+            Effect::Edit(..) | Effect::Shell(_) | Effect::EditConfig { .. } | Effect::ExecLogin { .. } => {
                 unreachable!("run by the event loop")
             }
             Effect::SaveNamespaces { context, favorites, namespace } => {
@@ -1650,6 +1704,21 @@ async fn trigger_cronjob(
     let name = job.metadata.name.clone().unwrap_or_default();
     cluster.create(jobs_kind, job).await.map_err(|e| e.to_string())?;
     Ok(format!("created job {name}"))
+}
+
+/// A change dialog waits this long, at most, to say Argo CD manages its object.
+const MANAGED_LOOKUP_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// The Argo CD app `lookup` asks about, if it manages its target; nothing
+/// when nothing is asked, it fails or takes longer than a second (the
+/// dialog opens without the line).
+pub(super) async fn managed_before_dialog(
+    cluster: &dyn Cluster,
+    lookup: Option<&crate::app::ManagedLookup>,
+) -> Option<Box<argo::managed::Managed>> {
+    let l = lookup?;
+    let found = lookup_managed(cluster, &l.apps_kind, &l.tracked, &l.target);
+    tokio::time::timeout(MANAGED_LOOKUP_TIMEOUT, found).await.ok().flatten().map(Box::new)
 }
 
 /// The revision the deployment can go back to: its ReplicaSets are the ones
@@ -3677,7 +3746,7 @@ mod tests {
         exec.run(Effect::SwitchContext("prod".into()));
         let connected = rx.recv().await.unwrap();
         // `e` on dev's table lands in the same batch as prod's answer.
-        exec.takeovers.push(Effect::Edit(Box::new(target)));
+        exec.takeovers.push(Effect::Edit(Box::new(target), None));
         exec.handle(&mut app, connected);
         assert_eq!(exec.cluster.info().context, "prod");
         assert!(exec.takeovers.is_empty(), "{:?}", exec.takeovers);
@@ -4290,5 +4359,121 @@ mod tests {
             "copied 15.3.2 (no web link for a Helm chart)"
         );
         assert_eq!(noted(None), "");
+    }
+
+    fn web_lookup() -> crate::app::ManagedLookup {
+        let target = ObjectRef {
+            kind: crate::model::registry::Registry::builtin().lookup("deploy").unwrap().clone(),
+            namespace: Some("shop".into()),
+            name: "web".into(),
+        };
+        crate::app::ManagedLookup { apps_kind: app_target().kind, tracked: "guestbook".into(), target }
+    }
+
+    #[tokio::test]
+    async fn a_dialog_learns_which_argo_cd_app_manages_its_object() {
+        let cluster = FakeCluster::new();
+        cluster.insert(
+            "applications",
+            serde_json::from_value(serde_json::json!({
+                "apiVersion": "argoproj.io/v1alpha1", "kind": "Application",
+                "metadata": {"name": "guestbook", "namespace": "argocd"},
+                "spec": {"syncPolicy": {"automated": {"selfHeal": true}}},
+                "status": {"resources": [{"group": "apps", "kind": "Deployment", "namespace": "shop", "name": "web"}]}
+            }))
+            .unwrap(),
+        );
+        let m = managed_before_dialog(&cluster, Some(&web_lookup())).await.expect("managed");
+        assert_eq!((m.app.name.as_str(), m.self_heal), ("guestbook", true));
+        assert_eq!(managed_before_dialog(&cluster, None).await, None);
+    }
+
+    /// Review focus 3: Argo CD forbidden or slow, the dialog opens without the line, in at most a second.
+    #[tokio::test(start_paused = true)]
+    async fn a_lookup_that_fails_or_takes_over_a_second_finds_nothing() {
+        let mut cluster = FakeCluster::new();
+        cluster.list_failing = vec!["applications".into()];
+        assert_eq!(managed_before_dialog(&cluster, Some(&web_lookup())).await, None);
+        cluster.list_failing.clear();
+        cluster.list_hanging = vec!["applications".into()];
+        let start = tokio::time::Instant::now();
+        assert_eq!(managed_before_dialog(&cluster, Some(&web_lookup())).await, None);
+        assert_eq!(start.elapsed(), Duration::from_secs(1));
+    }
+
+    fn can_i_table(text: Option<AppEvent>) -> String {
+        match text {
+            Some(AppEvent::Text { text, .. }) => text.expect("a table"),
+            other => panic!("expected Text, got {other:?}"),
+        }
+    }
+
+    /// Review focus 4: a review is not a change, so `--readonly` still answers it, and a failing one is `unknown`.
+    #[tokio::test(start_paused = true)]
+    async fn can_i_asks_every_check_read_only_and_shows_a_failure_as_unknown() {
+        let mut cluster = FakeCluster::new();
+        cluster.access_denied = vec!["delete pods".into()];
+        cluster.access_failing = vec!["create pods/exec".into()];
+        let cluster = Arc::new(cluster);
+        cluster.set_readonly(true);
+        let (mut exec, mut rx) = executor(cluster.clone());
+        let checks = crate::model::access::checks(&pods_kind(), Some("shop"));
+        let n = checks.len();
+        exec.run(Effect::CanI { view: 7, checks });
+        let text = can_i_table(rx.recv().await);
+        let line = |verb: &str, res: &str| {
+            text.lines()
+                .find(|l| l.starts_with(verb) && l.split_whitespace().nth(1) == Some(res))
+                .unwrap_or_default()
+                .to_owned()
+        };
+        assert!(line("get", "pods").contains("yes"), "{text}");
+        assert!(line("delete", "pods").contains("no"), "{text}");
+        assert!(line("create", "pods/exec").contains("unknown"), "{text}");
+        assert_eq!(cluster.access_asked.lock().unwrap().len(), n);
+        assert!(cluster.changes.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_review_that_never_answers_is_unknown_after_two_seconds() {
+        let mut cluster = FakeCluster::new();
+        cluster.access_hanging = vec!["watch pods".into()];
+        let (mut exec, mut rx) = executor(Arc::new(cluster));
+        let start = tokio::time::Instant::now();
+        exec.run(Effect::CanI { view: 7, checks: crate::model::access::checks(&pods_kind(), None) });
+        let text = can_i_table(rx.recv().await);
+        assert_eq!(start.elapsed(), Duration::from_secs(2));
+        assert!(
+            text.lines().any(|l| l.starts_with("watch") && l.contains("unknown") && l.contains("timed out")),
+            "{text}"
+        );
+        assert!(text.lines().any(|l| l.starts_with("get") && l.contains("yes")), "{text}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn can_i_one_liner_says_yes_no_or_why_not() {
+        let mut cluster = FakeCluster::new();
+        cluster.access_denied = vec!["delete pods".into()];
+        cluster.access_failing = vec!["create pods".into()];
+        let (mut exec, mut rx) = executor(Arc::new(cluster));
+        let ask = |verb: &str| Effect::CanIAsk {
+            check: crate::model::access::checks(&pods_kind(), Some("shop"))
+                .into_iter()
+                .find(|c| c.verb == verb)
+                .unwrap(),
+            what: "pods in shop".into(),
+        };
+        let mut said = Vec::new();
+        for verb in ["get", "delete", "create"] {
+            exec.run(ask(verb));
+            match rx.recv().await {
+                Some(AppEvent::CanIAnswer { text, level, .. }) => said.push((text, level)),
+                other => panic!("{other:?}"),
+            }
+        }
+        assert_eq!(said[0], ("yes: you can get pods in shop".into(), FlashLevel::Info));
+        assert_eq!(said[1], ("no: you can't delete pods in shop".into(), FlashLevel::Warn));
+        assert_eq!(said[2].1, FlashLevel::Error);
+        assert!(said[2].0.starts_with("can-i create pods in shop: "), "{}", said[2].0);
     }
 }

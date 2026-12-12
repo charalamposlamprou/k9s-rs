@@ -22,6 +22,7 @@ use crate::config::{Config, GuardAction, Settings, Skin};
 use crate::explain_gather::ExplainKinds;
 use crate::feed::history::HistorySource;
 use crate::feed::{PodCounts, WatchHealth};
+use crate::model::access;
 use crate::model::age;
 use crate::model::argo;
 use crate::model::columns::{ColKind, ColumnSet};
@@ -332,6 +333,16 @@ pub enum AppEvent {
         context: String,
         target: ObjectRef,
         plan: Result<RollbackTarget, String>,
+        /// The Argo CD app that manages the deployment, if one does.
+        managed: Option<Box<argo::managed::Managed>>,
+    },
+    /// Whether Argo CD manages what `confirm` asks about: the
+    /// confirmation for `action` can open.
+    ManagedLooked {
+        context: String,
+        action: GuardAction,
+        confirm: Box<Confirm>,
+        managed: Option<Box<argo::managed::Managed>>,
     },
     /// A change to the cluster went through (a message for the user) or
     /// didn't.
@@ -389,6 +400,13 @@ pub enum AppEvent {
         then: ManagedAction,
         row: Result<Box<Row>, String>,
     },
+    /// The answer to [`Effect::CanIAsk`], as it is flashed.
+    CanIAnswer {
+        /// The context it was asked in; an answer from another one is dropped.
+        context: String,
+        text: String,
+        level: FlashLevel,
+    },
     /// The pod (and its port) a service's `port` reaches.
     ServiceResolved {
         context: String,
@@ -416,6 +434,15 @@ struct NamespaceCache {
 
 /// How long a list of namespaces serves completion before `:` asks again.
 const NAMESPACES_TTL: Duration = Duration::from_secs(30);
+
+/// What to ask before a change dialog opens: whether the Argo CD app an
+/// object's tracking names (`tracked`) manages it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManagedLookup {
+    pub apps_kind: ResourceKind,
+    pub tracked: String,
+    pub target: ObjectRef,
+}
 
 /// Work the app asks the runtime to do off the UI thread.
 #[derive(Debug, Clone)]
@@ -529,6 +556,16 @@ pub enum Effect {
     PlanRollback {
         target: Box<ObjectRef>,
         replicasets_kind: Box<ResourceKind>,
+        /// Whether Argo CD manages the deployment, asked at the same time.
+        argo: Option<Box<ManagedLookup>>,
+    },
+    /// Asks (for at most a second) whether the Argo CD app `lookup` names
+    /// manages its target, then opens `confirm` for `action`; the answer
+    /// is [`AppEvent::ManagedLooked`].
+    ConfirmManaged {
+        lookup: Box<ManagedLookup>,
+        action: GuardAction,
+        confirm: Box<Confirm>,
     },
     /// Replaces the deployment's pod template with that of `revision`, if
     /// it is still at revision `current`.
@@ -591,8 +628,10 @@ pub enum Effect {
         node: String,
         pods_kind: Box<ResourceKind>,
     },
-    /// These take over the terminal: the TUI is suspended meanwhile.
-    Edit(Box<ObjectRef>),
+    /// These take over the terminal: the TUI is suspended meanwhile. An
+    /// edit, with Argo CD's Applications kind when the cluster serves it:
+    /// the editor then says whether an app will undo the change.
+    Edit(Box<ObjectRef>, Option<Box<ResourceKind>>),
     Shell(LogTarget),
     /// Edits the config file in the editor; a valid result is saved and
     /// comes back as [`AppEvent::ConfigReloaded`].
@@ -641,6 +680,18 @@ pub enum Effect {
         app: Box<ObjectRef>,
         target: Box<ObjectRef>,
     },
+    /// Asks the access reviews of a `:can-i` table, for the text view
+    /// `view`; the answer is [`AppEvent::Text`].
+    CanI {
+        view: ViewId,
+        checks: Vec<access::Check>,
+    },
+    /// Asks one access review; `what` is where ("pods in shop"). The answer
+    /// is [`AppEvent::CanIAnswer`].
+    CanIAsk {
+        check: access::Check,
+        what: String,
+    },
     /// Gets a pod or service and lists the ports it offers; the answer is
     /// [`AppEvent::ForwardPlanned`].
     PlanForward(Box<ObjectRef>),
@@ -657,7 +708,7 @@ pub enum Effect {
 impl Effect {
     /// Runs with the TUI suspended, on the UI thread.
     pub fn takes_terminal(&self) -> bool {
-        matches!(self, Effect::Edit(_) | Effect::Shell(_) | Effect::EditConfig { .. } | Effect::ExecLogin { .. })
+        matches!(self, Effect::Edit(..) | Effect::Shell(_) | Effect::EditConfig { .. } | Effect::ExecLogin { .. })
     }
 }
 
@@ -1394,6 +1445,11 @@ impl App {
                     self.dirty = true;
                 }
             }
+            AppEvent::CanIAnswer { context, text, level } => {
+                if context == self.info.context {
+                    self.flash_at(level, text);
+                }
+            }
             AppEvent::Explained { view, headline, report } => self.explained(view, headline, report),
             AppEvent::LogLines { view, lines } => {
                 if let Some(View::Logs(l)) = self.views.iter_mut().find(|v| v.id() == view) {
@@ -1521,15 +1577,25 @@ impl App {
                 }
             }
             AppEvent::AppRefreshed { view } => return self.explain_again(view),
-            AppEvent::RollbackPlanned { context, target, plan } => {
+            AppEvent::RollbackPlanned { context, target, plan, managed } => {
                 if context != self.info.context {
                     return Vec::new();
                 }
                 match plan {
                     Ok(_) if self.busy() => self.flash_info("rollback plan ready; press ctrl-l again"),
-                    Ok(plan) => self.confirm_rollback(target, plan),
+                    Ok(plan) => self.confirm_rollback(target, plan, managed.as_deref()),
                     Err(e) => self.flash_error(e),
                 }
+            }
+            AppEvent::ManagedLooked { context, action, confirm, managed } => {
+                if context != self.info.context {
+                    return Vec::new();
+                }
+                if self.busy() {
+                    self.flash_info(format!("{} wasn't asked: another dialog is open", confirm.title));
+                    return Vec::new();
+                }
+                self.overlay = Some(Overlay::Confirm(with_managed(*confirm, action, managed.as_deref())));
             }
             AppEvent::DrainPlanned { context, node, plan } => {
                 if context != self.info.context {
@@ -2139,9 +2205,20 @@ impl App {
                 if kind.is("", "namespaces") {
                     lines.push("Everything in the namespace is deleted with it.".into());
                 }
-                self.confirm(verb, lines, verb, typed, Pending::DeleteMany { targets, force });
+                // One object: whether Argo CD will put it back (the one marked, else the one selected).
+                let tracked = match &marked[..] {
+                    [] => row.tracked_app.as_ref(),
+                    [one] => one.tracked_app.as_ref(),
+                    _ => None,
+                };
+                let lookup = match &targets[..] {
+                    [one] => self.managed_lookup(one, tracked),
+                    _ => None,
+                };
+                let confirm = confirmation(verb, lines, verb, typed, Pending::DeleteMany { targets, force });
+                return self.confirm_change(action, lookup, confirm);
             }
-            Action::Edit => return self.edit(target),
+            Action::Edit => return self.edit(target, row.tracked_app.as_ref()),
             Action::Restart if kind.is("", "nodes") => {
                 // A drain: checked before the plan, so a denied one asks
                 // the cluster nothing.
@@ -2186,9 +2263,11 @@ impl App {
                     self.flash_error("replicasets aren't known to this cluster");
                     return Vec::new();
                 };
+                let argo = self.managed_lookup(&target, row.tracked_app.as_ref()).map(Box::new);
                 return vec![Effect::PlanRollback {
                     target: Box::new(target),
                     replicasets_kind: Box::new(replicasets_kind),
+                    argo,
                 }];
             }
             Action::Rollback => self.flash_warn("ctrl-l works on deployments only (roll back)"),
@@ -2201,7 +2280,9 @@ impl App {
                 }
                 let Some(typed) = self.guard_one(GuardAction::Restart, &target) else { return Vec::new() };
                 let lines = vec![format!("Restart {}?", target.label()), "Its pods are replaced by new ones.".into()];
-                self.confirm("Restart", lines, "Restart", typed, Pending::Restart(target));
+                let lookup = self.managed_lookup(&target, row.tracked_app.as_ref());
+                let confirm = confirmation("Restart", lines, "Restart", typed, Pending::Restart(target));
+                return self.confirm_change(GuardAction::Restart, lookup, confirm);
             }
             Action::ShellOrScale if kind.is("", "pods") => {
                 // In a pod's containers, the one selected.
@@ -2232,7 +2313,7 @@ impl App {
                     label: "replicas".into(),
                     input: current.map(|c| c.to_string()).unwrap_or_default(),
                     error: None,
-                    action: InputFor::Scale { target, current },
+                    action: InputFor::Scale { target, current, tracked: row.tracked_app.clone() },
                 }));
             }
             Action::ShellOrScale => self.flash_warn(
@@ -2360,15 +2441,32 @@ impl App {
 
     /// `typed`: what a guardrail wants typed before `yes` works.
     fn confirm(&mut self, title: &str, lines: Vec<String>, yes: &str, typed: Option<String>, action: Pending) {
-        self.overlay = Some(Overlay::Confirm(Confirm {
-            title: title.into(),
-            lines,
-            yes: yes.into(),
-            focus_yes: false,
-            typed,
-            input: String::new(),
-            action,
-        }));
+        self.overlay = Some(Overlay::Confirm(confirmation(title, lines, yes, typed, action)));
+    }
+
+    /// What to ask before a change to `target`, whose tracking names Argo
+    /// CD app `tracked`: nothing when the cluster has no Argo CD, nothing
+    /// tracks it, or it's a pod (Argo CD manages what makes it).
+    fn managed_lookup(&self, target: &ObjectRef, tracked: Option<&String>) -> Option<ManagedLookup> {
+        if target.kind.is("", "pods") || !self.registry.has_applications() {
+            return None;
+        }
+        let apps_kind = self.registry.lookup_kind("argoproj.io", "Application")?.clone();
+        Some(ManagedLookup { apps_kind, tracked: tracked?.clone(), target: target.clone() })
+    }
+
+    /// Opens `confirm` for `action`; when `lookup` asks something of Argo CD
+    /// first, once it has answered (in at most a second).
+    fn confirm_change(&mut self, action: GuardAction, lookup: Option<ManagedLookup>, confirm: Confirm) -> Vec<Effect> {
+        match lookup {
+            Some(lookup) => {
+                vec![Effect::ConfirmManaged { lookup: Box::new(lookup), action, confirm: Box::new(confirm) }]
+            }
+            None => {
+                self.overlay = Some(Overlay::Confirm(confirm));
+                Vec::new()
+            }
+        }
     }
 
     /// Consults the guardrails before `action` on `resource` objects in each
@@ -2397,17 +2495,30 @@ impl App {
         Some(typed.then(|| target.name.clone()))
     }
 
-    /// `e`: straight to the editor, unless a guardrail wants the name typed.
-    fn edit(&mut self, target: ObjectRef) -> Vec<Effect> {
+    /// `e`: straight to the editor, unless a guardrail wants the name
+    /// typed. `tracked`: the Argo CD app the object's tracking names.
+    fn edit(&mut self, target: ObjectRef, tracked: Option<&String>) -> Vec<Effect> {
         match self.guard_one(GuardAction::Edit, &target) {
             None => Vec::new(),
-            Some(None) => vec![Effect::Edit(Box::new(target))],
+            Some(None) => vec![self.edit_effect(target)],
             Some(typed) => {
                 let lines = vec![format!("Edit {}?", target.label())];
-                self.confirm("Edit", lines, "Edit", typed, Pending::Edit(target));
-                Vec::new()
+                let lookup = self.managed_lookup(&target, tracked);
+                let confirm = confirmation("Edit", lines, "Edit", typed, Pending::Edit(target));
+                self.confirm_change(GuardAction::Edit, lookup, confirm)
             }
         }
+    }
+
+    /// The editor on `target`, with Argo CD's Applications to look up
+    /// which app manages it, when the cluster serves them.
+    fn edit_effect(&self, target: ObjectRef) -> Effect {
+        // Pods are never managed by an app themselves: no lookup, no wait.
+        let apps_kind = self
+            .registry
+            .lookup_kind("argoproj.io", "Application")
+            .filter(|_| self.registry.has_applications() && !target.kind.is("", "pods"));
+        Effect::Edit(Box::new(target), apps_kind.cloned().map(Box::new))
     }
 
     /// A shell in the pod's one container, or a pick of its containers.
@@ -2430,19 +2541,16 @@ impl App {
         self.overlay.is_some() || self.prompt.is_some()
     }
 
-    fn confirm_rollback(&mut self, target: ObjectRef, plan: RollbackTarget) {
+    fn confirm_rollback(&mut self, target: ObjectRef, plan: RollbackTarget, managed: Option<&argo::managed::Managed>) {
         let Some(typed) = self.guard_one(GuardAction::Rollback, &target) else { return };
         let lines = vec![
             format!("Roll {} back to revision {}?", target.label(), plan.revision),
             format!("images: {}", plan.images.join(", ")),
         ];
-        self.confirm(
-            "Roll back",
-            lines,
-            "Roll back",
-            typed,
-            Pending::Rollback { target, current: plan.current, revision: plan.revision, template: plan.template },
-        );
+        let pending =
+            Pending::Rollback { target, current: plan.current, revision: plan.revision, template: plan.template };
+        let confirm = confirmation("Roll back", lines, "Roll back", typed, pending);
+        self.overlay = Some(Overlay::Confirm(with_managed(confirm, GuardAction::Rollback, managed)));
     }
 
     fn confirm_drain(&mut self, node: String, plan: DrainPlan) {
@@ -2511,7 +2619,7 @@ impl App {
             }
             Action::Refresh if t.what == TextKind::Drift => return vec![self.refetch()],
             // What it shows isn't an object to edit.
-            Action::Edit if matches!(t.what, TextKind::Drift | TextKind::WhatsNew) => {}
+            Action::Edit if matches!(t.what, TextKind::Drift | TextKind::WhatsNew | TextKind::CanI) => {}
             // The file, not the cluster: read-only mode doesn't apply.
             Action::Edit if t.what == TextKind::Config => match &self.config_path {
                 Some(path) => return vec![Effect::EditConfig { path: path.clone() }],
@@ -2523,7 +2631,7 @@ impl App {
                     return Vec::new();
                 }
                 let target = t.target.clone();
-                return self.edit(target);
+                return self.edit(target, None);
             }
             Action::Reveal => {
                 let is_secret = t.target.kind.is("", "secrets");
@@ -2775,7 +2883,7 @@ impl App {
             Pending::RolloutAction { target, action, confirmed, explain } => {
                 vec![Effect::RolloutAction { target: Box::new(target), action, confirmed, explain }]
             }
-            Pending::Edit(target) => vec![Effect::Edit(Box::new(target))],
+            Pending::Edit(target) => vec![self.edit_effect(target)],
             Pending::Shell { namespace, pod, containers } => self.shell(namespace, pod, containers),
             Pending::Reveal { view } => {
                 if let Some(View::Text(t)) = self.views.last_mut()
@@ -2811,7 +2919,7 @@ impl App {
     /// with the reason, when what was typed doesn't do.
     fn input_entered(&mut self, i: Input) -> Vec<Effect> {
         match &i.action {
-            InputFor::Scale { target, current } => match i.input.parse::<i32>() {
+            InputFor::Scale { target, current, tracked } => match i.input.parse::<i32>() {
                 Ok(n) if Some(n) == *current => self.flash_info(format!("{} already has {n} replicas", target.label())),
                 Ok(n) => {
                     let from = current.map(|c| format!(" from {c}")).unwrap_or_default();
@@ -2820,7 +2928,9 @@ impl App {
                         lines.push("Zero stops every pod.".into());
                     }
                     let Some(typed) = self.guard_one(GuardAction::Scale, target) else { return Vec::new() };
-                    self.confirm("Scale", lines, "Scale", typed, Pending::Scale(target.clone(), n));
+                    let lookup = self.managed_lookup(target, tracked.as_ref());
+                    let confirm = confirmation("Scale", lines, "Scale", typed, Pending::Scale(target.clone(), n));
+                    return self.confirm_change(GuardAction::Scale, lookup, confirm);
                 }
                 Err(_) => self.flash_error("replicas must be a number"),
             },
@@ -3268,6 +3378,17 @@ impl App {
             Ok(Some(Command::Forwards)) => (self.open_forwards(), false),
             Ok(Some(Command::Config)) => (self.open_config(), false),
             Ok(Some(Command::WhatsNew)) => (self.open_whats_new(), false),
+            Ok(Some(Command::CanI(_))) if self.server_version == ServerVersion::NoContext => {
+                self.flash_error("pick a context first");
+                (Vec::new(), false)
+            }
+            Ok(Some(Command::CanI(args))) => match self.open_can_i(args) {
+                Ok(effects) => (effects, false),
+                Err(e) => {
+                    self.flash_error(e);
+                    (Vec::new(), false)
+                }
+            },
             Ok(Some(Command::Skin(name))) => (self.set_skin(name.as_deref()), false),
             Ok(Some(Command::Helm { .. })) if self.server_version == ServerVersion::NoContext => {
                 self.flash_error("pick a context first");
@@ -4438,6 +4559,20 @@ fn guard_action(action: argo::AppAction) -> GuardAction {
         argo::AppAction::Sync => GuardAction::Sync,
         argo::AppAction::Terminate => GuardAction::Terminate,
     }
+}
+
+/// A confirmation, starting on Cancel.
+fn confirmation(title: &str, lines: Vec<String>, yes: &str, typed: Option<String>, action: Pending) -> Confirm {
+    Confirm { title: title.into(), lines, yes: yes.into(), focus_yes: false, typed, input: String::new(), action }
+}
+
+/// `confirm` for `action`, with what Argo CD will do about it before the
+/// question when an app manages its object. Only a warning.
+fn with_managed(mut confirm: Confirm, action: GuardAction, managed: Option<&argo::managed::Managed>) -> Confirm {
+    if let Some(m) = managed {
+        confirm.lines.insert(0, argo::managed::dialog_line(m, action));
+    }
+    confirm
 }
 
 /// The namespace a guardrail sees `target` in: a Namespace is in itself, so

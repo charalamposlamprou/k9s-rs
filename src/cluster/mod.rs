@@ -13,6 +13,7 @@ use futures::stream::BoxStream;
 use k8s_openapi::api::core::v1::Event;
 use tokio::io::{AsyncRead, AsyncWrite};
 
+use crate::model::access::{Answer, Check};
 use crate::model::columns::PrinterColumn;
 use crate::model::registry::ResourceKind;
 
@@ -284,6 +285,11 @@ pub trait Cluster: Send + Sync + 'static {
         pod: &str,
         port: u16,
     ) -> Result<Box<dyn AsyncReadWrite>, ClusterError>;
+
+    /// Asks the API server whether the current user may do `check`
+    /// (a SelfSubjectAccessReview). The review is created and answered, never
+    /// stored, so it is not a change to the cluster: read-only mode allows it.
+    async fn can_i(&self, check: &Check) -> Result<Answer, ClusterError>;
 
     /// The printer columns of `kind`'s CRD at its version; `None` if it
     /// isn't a CRD.

@@ -422,6 +422,7 @@ impl ColumnSet {
             cluster: None,
             deploy_links: None,
             images: Box::default(),
+            tracked_app: crate::model::argo::managed::tracked_app_name(obj),
         }
     }
 }
