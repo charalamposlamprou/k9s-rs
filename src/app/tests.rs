@@ -8097,7 +8097,11 @@ fn can_i_with_a_verb_and_resource_asks_one_review_and_says_so() {
 #[test]
 fn can_i_says_yes_or_no_in_the_exact_words() {
     let mut app = app();
-    app.update(AppEvent::CanIAnswer { text: "no: you can't delete pods in shop".into(), level: FlashLevel::Warn });
+    app.update(AppEvent::CanIAnswer {
+        context: app.info.context.clone(),
+        text: "no: you can't delete pods in shop".into(),
+        level: FlashLevel::Warn,
+    });
     assert_eq!(flashed(&app), "no: you can't delete pods in shop");
     assert_eq!(app.flash.as_ref().unwrap().level, FlashLevel::Warn);
 }
@@ -8109,8 +8113,8 @@ fn can_i_with_an_unknown_resource_or_verb_says_so_and_opens_nothing() {
     assert!(type_str(&mut app, ":can-i delete frobnicators\n").is_empty());
     assert_eq!(flashed(&app), "unknown resource \"frobnicators\"");
     assert!(app.flash.as_ref().unwrap().is_error());
-    assert!(type_str(&mut app, ":can-i yeet pods\n").is_empty());
-    assert!(flashed(&app).starts_with("unknown verb \"yeet\""), "{}", flashed(&app));
+    assert!(type_str(&mut app, ":can-i yeet! pods\n").is_empty());
+    assert!(flashed(&app).starts_with("\"yeet!\" isn't a verb"), "{}", flashed(&app));
     assert_eq!(app.views.len(), before);
 }
 
@@ -8149,4 +8153,71 @@ fn an_edit_carries_argo_cds_applications_when_the_cluster_serves_them() {
     type_str(&mut plain, ":deploy shop\n");
     set_rows(&mut plain, vec![tracked_row("web", "guestbook")]);
     assert!(matches!(&type_str(&mut plain, "e")[..], [Effect::Edit(_, None)]));
+}
+
+#[test]
+fn can_i_accepts_rbac_verbs_beyond_the_tables() {
+    let mut app = app();
+    for verb in ["use", "bind", "escalate", "impersonate", "approve"] {
+        let effects = type_str(&mut app, &format!(":can-i {verb} pods\n"));
+        assert!(matches!(&effects[..], [Effect::CanIAsk { check, .. }] if check.verb == verb), "{verb}: {effects:?}");
+    }
+}
+
+#[test]
+fn a_can_i_answer_from_another_context_is_dropped() {
+    let mut app = app();
+    app.update(AppEvent::CanIAnswer {
+        context: "elsewhere".into(),
+        text: "yes: you can delete pods in shop".into(),
+        level: FlashLevel::Info,
+    });
+    assert!(app.flash.is_none());
+}
+
+#[test]
+fn e_in_the_can_i_view_edits_nothing_even_read_only() {
+    for readonly in [false, true] {
+        let mut app = App::new(FakeCluster::info(), "shop".into(), readonly);
+        app.start();
+        type_str(&mut app, ":can-i\n");
+        app.flash = None;
+        assert!(type_str(&mut app, "e").is_empty(), "readonly={readonly}");
+        assert!(app.flash.is_none(), "{:?}", app.flash);
+        assert!(matches!(app.top(), Some(View::Text(_))));
+    }
+}
+
+#[test]
+fn editing_a_pod_never_looks_up_argo_cd_but_a_configmap_does() {
+    let mut app = app();
+    let kinds = vec![argo_applications_kind()];
+    app.registry = crate::model::registry::Registry::new(
+        crate::model::registry::Registry::builtin().kinds().iter().cloned().chain(kinds).collect(),
+    );
+    let pod = ObjectRef {
+        kind: app.registry.lookup("po").unwrap().clone(),
+        namespace: Some("shop".into()),
+        name: "p".into(),
+    };
+    let cm = ObjectRef {
+        kind: app.registry.lookup("cm").unwrap().clone(),
+        namespace: Some("shop".into()),
+        name: "c".into(),
+    };
+    assert!(matches!(app.edit_effect(pod), Effect::Edit(_, None)));
+    assert!(matches!(app.edit_effect(cm), Effect::Edit(_, Some(_))));
+}
+
+fn argo_applications_kind() -> ResourceKind {
+    ResourceKind {
+        group: "argoproj.io".into(),
+        version: "v1alpha1".into(),
+        kind: "Application".into(),
+        plural: "applications".into(),
+        singular: "application".into(),
+        short_names: vec![],
+        namespaced: true,
+        verbs: vec!["get".into(), "list".into(), "watch".into()],
+    }
 }

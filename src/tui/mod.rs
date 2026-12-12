@@ -1044,6 +1044,7 @@ impl Executor {
                 });
             }
             Effect::CanIAsk { check, what } => {
+                let context = cluster.info().context.clone();
                 tokio::spawn(async move {
                     let (text, level) = match tokio::time::timeout(CAN_I_TIMEOUT, cluster.can_i(&check)).await {
                         Ok(Ok(a)) => {
@@ -1053,7 +1054,7 @@ impl Executor {
                         Ok(Err(e)) => (format!("can-i {} {what}: {e}", check.verb), FlashLevel::Error),
                         Err(_) => (format!("can-i {} {what}: timed out", check.verb), FlashLevel::Error),
                     };
-                    let _ = tx.send(AppEvent::CanIAnswer { text, level });
+                    let _ = tx.send(AppEvent::CanIAnswer { context, text, level });
                 });
             }
             Effect::WatchRollouts { view, kind, namespaces } => {
@@ -4466,7 +4467,7 @@ mod tests {
         for verb in ["get", "delete", "create"] {
             exec.run(ask(verb));
             match rx.recv().await {
-                Some(AppEvent::CanIAnswer { text, level }) => said.push((text, level)),
+                Some(AppEvent::CanIAnswer { text, level, .. }) => said.push((text, level)),
                 other => panic!("{other:?}"),
             }
         }

@@ -3,8 +3,11 @@
 
 use crate::model::registry::ResourceKind;
 
-/// What `:can-i <verb>` accepts.
-pub const VERBS: &[&str] = &["get", "list", "watch", "create", "update", "patch", "delete", "deletecollection"];
+/// Whether `verb` can be an RBAC verb: any lowercase word (`use`, `bind`,
+/// `escalate`, `impersonate`, a custom one), or `*`; not only the table's.
+pub fn is_verb(verb: &str) -> bool {
+    verb == "*" || (!verb.is_empty() && verb.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'))
+}
 
 /// The verbs `:can-i` shows for every kind, in this order.
 const TABLE_VERBS: &[&str] = &["get", "list", "watch", "create", "update", "patch", "delete"];
@@ -171,6 +174,18 @@ mod tests {
         assert_eq!(all.len(), 7);
         assert!(all.iter().all(|c| c.namespace.is_none()), "{all:?}");
         assert_eq!(scope(&kind("no"), None, Some("shop")), "nodes cluster-wide");
+    }
+
+    #[test]
+    fn any_lowercase_rbac_verb_is_a_verb() {
+        for v in
+            ["get", "deletecollection", "use", "bind", "escalate", "impersonate", "approve", "sign", "my-verb", "*"]
+        {
+            assert!(is_verb(v), "{v}");
+        }
+        for v in ["", "Get", "del ete", "yeet!", "a/b"] {
+            assert!(!is_verb(v), "{v:?}");
+        }
     }
 
     #[test]

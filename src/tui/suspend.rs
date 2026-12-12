@@ -97,7 +97,7 @@ async fn edit_header(
     apps_kind: Option<&ResourceKind>,
 ) -> String {
     let lookup = match (apps_kind, tracked_app_name(obj)) {
-        (Some(apps_kind), Some(tracked)) => {
+        (Some(apps_kind), Some(tracked)) if !target.kind.is("", "pods") => {
             Some(ManagedLookup { apps_kind: apps_kind.clone(), tracked, target: target.clone() })
         }
         _ => None,
@@ -625,6 +625,20 @@ mod tests {
         let (fake, target) = fake_with_managed_cm(false);
         let header = header_of(&fake, &target, Some(&argo_apps_kind())).await;
         assert_eq!(header, format!("# Saving this makes Argo CD app guestbook OutOfSync.\n{HEADER}"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn editing_a_pod_does_not_ask_argo_cd_or_wait() {
+        let mut fake = FakeCluster::new();
+        fake.list_hanging = vec!["applications".into()];
+        let kind = crate::model::registry::Registry::builtin().lookup("po").unwrap().clone();
+        let target = ObjectRef { kind, namespace: Some("shop".into()), name: "p".into() };
+        let obj: DynamicObject = serde_json::from_value(json!({"apiVersion": "v1", "kind": "Pod",
+            "metadata": {"name": "p", "namespace": "shop", "labels": {"app.kubernetes.io/instance": "guestbook"}}}))
+        .unwrap();
+        let start = tokio::time::Instant::now();
+        assert_eq!(edit_header(&fake, &target, &obj, Some(&argo_apps_kind())).await, HEADER);
+        assert_eq!(start.elapsed(), std::time::Duration::ZERO);
     }
 
     #[tokio::test(start_paused = true)]

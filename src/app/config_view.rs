@@ -107,8 +107,8 @@ impl App {
             _ => (args.resource.as_str(), None),
         };
         let kind = self.registry.lookup(name).ok_or_else(|| format!("unknown resource {name:?}"))?.clone();
-        if !access::VERBS.contains(&args.verb.as_str()) {
-            return Err(format!("unknown verb {:?} (one of {})", args.verb, access::VERBS.join(", ")));
+        if !access::is_verb(&args.verb) {
+            return Err(format!("{:?} isn't a verb: a lowercase word like get, delete, use or bind", args.verb));
         }
         let namespace = match args.namespace {
             Some(NsArg::All) => None,

@@ -402,6 +402,8 @@ pub enum AppEvent {
     },
     /// The answer to [`Effect::CanIAsk`], as it is flashed.
     CanIAnswer {
+        /// The context it was asked in; an answer from another one is dropped.
+        context: String,
         text: String,
         level: FlashLevel,
     },
@@ -1443,7 +1445,11 @@ impl App {
                     self.dirty = true;
                 }
             }
-            AppEvent::CanIAnswer { text, level } => self.flash_at(level, text),
+            AppEvent::CanIAnswer { context, text, level } => {
+                if context == self.info.context {
+                    self.flash_at(level, text);
+                }
+            }
             AppEvent::Explained { view, headline, report } => self.explained(view, headline, report),
             AppEvent::LogLines { view, lines } => {
                 if let Some(View::Logs(l)) = self.views.iter_mut().find(|v| v.id() == view) {
@@ -2507,8 +2513,11 @@ impl App {
     /// The editor on `target`, with Argo CD's Applications to look up
     /// which app manages it, when the cluster serves them.
     fn edit_effect(&self, target: ObjectRef) -> Effect {
-        let apps_kind =
-            self.registry.lookup_kind("argoproj.io", "Application").filter(|_| self.registry.has_applications());
+        // Pods are never managed by an app themselves: no lookup, no wait.
+        let apps_kind = self
+            .registry
+            .lookup_kind("argoproj.io", "Application")
+            .filter(|_| self.registry.has_applications() && !target.kind.is("", "pods"));
         Effect::Edit(Box::new(target), apps_kind.cloned().map(Box::new))
     }
 
@@ -2610,7 +2619,7 @@ impl App {
             }
             Action::Refresh if t.what == TextKind::Drift => return vec![self.refetch()],
             // What it shows isn't an object to edit.
-            Action::Edit if matches!(t.what, TextKind::Drift | TextKind::WhatsNew) => {}
+            Action::Edit if matches!(t.what, TextKind::Drift | TextKind::WhatsNew | TextKind::CanI) => {}
             // The file, not the cluster: read-only mode doesn't apply.
             Action::Edit if t.what == TextKind::Config => match &self.config_path {
                 Some(path) => return vec![Effect::EditConfig { path: path.clone() }],
