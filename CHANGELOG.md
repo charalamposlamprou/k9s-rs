@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.40.0 — Managed by Argo CD, and :can-i
+- Explain on any object managed by an Argo CD app now says so, e.g. `managed by Argo CD app microservice-a (self-heal on): changes made here are undone within seconds`; `enter` on that line opens the app.
+- Scale, restart, rollback, delete and edit warn you when Argo CD will undo the change (`Argo CD (self-heal) will undo this.`, or `Argo CD will recreate it.` for a delete), right in the confirmation or at the top of the editor. It only warns; nothing is blocked.
+- New `:can-i` shows what you're allowed to do with the current resource type (get, list, delete, exec, logs, port-forward, scale…), and `:can-i delete pods` answers in one line. Works in read-only mode.
+
 ## v0.39.1 — Startup: save the last version in the background
 - k9s-rs starts a few milliseconds faster again (about 5 ms sooner to the first request on macOS, after an upgrade or on a first start).
 - The "updated to …" notice works as before: it shows once after an upgrade, and never on a first start or a downgrade.
