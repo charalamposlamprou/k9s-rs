@@ -9,6 +9,7 @@ use anyhow::{Context as _, Result, anyhow, bail};
 use async_trait::async_trait;
 use futures::stream::{self, BoxStream};
 use futures::{AsyncBufReadExt, StreamExt, TryStreamExt, future};
+use k8s_openapi::api::authorization::v1::{ResourceAttributes, SelfSubjectAccessReview, SelfSubjectAccessReviewSpec};
 use k8s_openapi::api::core::v1::{Event, Node, Pod};
 use kube::api::{
     AttachParams, AttachedProcess, DeleteParams, EvictParams, ListParams, LogParams, Patch, PatchParams, PostParams,
@@ -26,6 +27,7 @@ use super::{
     error_chain,
 };
 use crate::cluster::exec::{self, Breaker, ExecFailure};
+use crate::model::access::{Answer, Check};
 use crate::model::columns::PrinterColumn;
 use crate::model::quantity;
 use crate::model::registry::ResourceKind;
@@ -576,6 +578,30 @@ impl Cluster for KubeCluster {
             Err(::kube::Error::Api(status)) if status.code == 404 => Ok(()),
             Err(e) => Err(e.into()),
         }
+    }
+
+    async fn can_i(&self, check: &Check) -> Result<Answer, ClusterError> {
+        // A POST, but of a review the server answers and drops, not of an
+        // object: deliberately not behind `writable()`, so `--readonly`
+        // can still ask what it may do.
+        let review = SelfSubjectAccessReview {
+            spec: SelfSubjectAccessReviewSpec {
+                resource_attributes: Some(ResourceAttributes {
+                    verb: Some(check.verb.clone()),
+                    group: Some(check.group.clone()),
+                    resource: Some(check.resource.clone()),
+                    subresource: check.subresource.clone(),
+                    namespace: check.namespace.clone(),
+                    ..ResourceAttributes::default()
+                }),
+                non_resource_attributes: None,
+            },
+            ..SelfSubjectAccessReview::default()
+        };
+        let api: Api<SelfSubjectAccessReview> = Api::all(self.client.clone());
+        let status = api.create(&PostParams::default(), &review).await?.status.unwrap_or_default();
+        let reason = [status.reason, status.evaluation_error].into_iter().flatten().filter(|s| !s.is_empty());
+        Ok(Answer { allowed: status.allowed, reason: reason.collect::<Vec<_>>().join("; ") })
     }
 
     async fn port_forward(

@@ -656,9 +656,9 @@ fn help_scrolls_when_the_screen_is_too_short() {
     keys(&mut app, "j".repeat(40).as_str());
     let end = render_at(&mut app, 120, 24);
     assert!(end.contains("a color skin") && end.contains("quit") && !end.contains("open: pods of"), "{end}");
-    // The Logs section grew a line and Commands three (:diff, :whatsnew), so
-    // four more steps up than it once took.
-    keys(&mut app, "kkkkk");
+    // The Logs section grew a line and Commands several (:diff, :whatsnew,
+    // :can-i), so more steps up than it once took.
+    keys(&mut app, "kkkkkk");
     let up = render_at(&mut app, 120, 24);
     assert!(up.contains("sort by name"), "k scrolls back up: {up}");
 }

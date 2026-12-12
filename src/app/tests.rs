@@ -8000,3 +8000,135 @@ fn enter_on_the_argo_cd_note_opens_the_apps_resources() {
     );
     assert!(matches!(top_table(&app).mode, TableMode::AppResources { .. }));
 }
+
+fn text_lines(app: &App) -> Vec<String> {
+    match app.top() {
+        Some(View::Text(t)) => t.lines.clone(),
+        _ => panic!("no text view on top"),
+    }
+}
+
+#[test]
+fn can_i_on_pods_opens_the_table_of_this_namespace_and_asks_every_verb() {
+    let mut app = App::new(FakeCluster::info(), "shop".into(), false);
+    app.start();
+    let effects = type_str(&mut app, ":can-i\n");
+    let Some(View::Text(t)) = app.top() else { panic!("no text view") };
+    assert_eq!((t.title(), t.what, t.loading), ("can-i pods in shop".to_owned(), TextKind::CanI, true));
+    let [Effect::CanI { view, checks }] = &effects[..] else { panic!("{effects:?}") };
+    assert_eq!(*view, t.id);
+    let asked: Vec<String> = checks.iter().map(|c| format!("{} {}", c.verb, c.resource_name())).collect();
+    for want in [
+        "get pods",
+        "delete pods",
+        "create pods/exec",
+        "get pods/log",
+        "create pods/portforward",
+        "create pods/eviction",
+    ] {
+        assert!(asked.contains(&want.to_owned()), "{want} in {asked:?}");
+    }
+    assert!(checks.iter().all(|c| c.namespace.as_deref() == Some("shop")));
+}
+
+#[test]
+fn can_i_answers_land_in_the_table_and_a_failed_review_is_unknown() {
+    let mut app = App::new(FakeCluster::info(), "shop".into(), false);
+    app.start();
+    let effects = type_str(&mut app, ":can-i\n");
+    let Effect::CanI { view, checks } = &effects[0] else { panic!("{effects:?}") };
+    let results: Vec<_> = checks
+        .iter()
+        .map(|c| {
+            let a = if c.verb == "delete" {
+                Err("timed out".to_owned())
+            } else {
+                Ok(crate::model::access::Answer { allowed: true, reason: String::new() })
+            };
+            (c.clone(), a)
+        })
+        .collect();
+    app.update(AppEvent::Text { view: *view, text: Ok(crate::model::access::render(&results)) });
+    let lines = text_lines(&app);
+    assert!(lines[0].starts_with("VERB") && lines[0].contains("ALLOWED") && lines[0].contains("REASON"), "{lines:?}");
+    assert!(
+        lines.iter().any(|l| l.starts_with("delete") && l.contains("unknown") && l.contains("timed out")),
+        "{lines:?}"
+    );
+}
+
+#[test]
+fn can_i_on_nodes_asks_cluster_wide() {
+    let mut app = app();
+    type_str(&mut app, ":no\n");
+    let effects = type_str(&mut app, ":can-i\n");
+    let Effect::CanI { checks, .. } = &effects[0] else { panic!("{effects:?}") };
+    assert!(checks.iter().all(|c| c.resource == "nodes" && c.namespace.is_none()), "{checks:?}");
+    let Some(View::Text(t)) = app.top() else { panic!("no text view") };
+    assert_eq!(t.title(), "can-i nodes cluster-wide");
+}
+
+#[test]
+fn can_i_with_a_verb_and_resource_asks_one_review_and_says_so() {
+    let mut app = App::new(FakeCluster::info(), "shop".into(), false);
+    app.start();
+    let before = app.views.len();
+    let effects = type_str(&mut app, ":can-i delete pods\n");
+    let [Effect::CanIAsk { check, what }] = &effects[..] else { panic!("{effects:?}") };
+    assert_eq!(
+        (check.verb.as_str(), check.resource.as_str(), check.namespace.as_deref()),
+        ("delete", "pods", Some("shop"))
+    );
+    assert_eq!(what, "pods in shop");
+    assert_eq!(app.views.len(), before, "no view for a one-liner");
+    for (arg, ns) in [("all", None), ("kube-system", Some("kube-system"))] {
+        let effects = type_str(&mut app, &format!(":can-i get po {arg}\n"));
+        let [Effect::CanIAsk { check, .. }] = &effects[..] else { panic!("{effects:?}") };
+        assert_eq!(check.namespace.as_deref(), ns);
+    }
+    let effects = type_str(&mut app, ":can-i create nodes shop\n");
+    let [Effect::CanIAsk { check, what }] = &effects[..] else { panic!("{effects:?}") };
+    assert_eq!((check.namespace.as_deref(), what.as_str()), (None, "nodes cluster-wide"));
+    let effects = type_str(&mut app, ":can-i create pods/exec\n");
+    let [Effect::CanIAsk { check, .. }] = &effects[..] else { panic!("{effects:?}") };
+    assert_eq!(check.resource_name(), "pods/exec");
+}
+
+#[test]
+fn can_i_says_yes_or_no_in_the_exact_words() {
+    let mut app = app();
+    app.update(AppEvent::CanIAnswer { text: "no: you can't delete pods in shop".into(), level: FlashLevel::Warn });
+    assert_eq!(flashed(&app), "no: you can't delete pods in shop");
+    assert_eq!(app.flash.as_ref().unwrap().level, FlashLevel::Warn);
+}
+
+#[test]
+fn can_i_with_an_unknown_resource_or_verb_says_so_and_opens_nothing() {
+    let mut app = app();
+    let before = app.views.len();
+    assert!(type_str(&mut app, ":can-i delete frobnicators\n").is_empty());
+    assert_eq!(flashed(&app), "unknown resource \"frobnicators\"");
+    assert!(app.flash.as_ref().unwrap().is_error());
+    assert!(type_str(&mut app, ":can-i yeet pods\n").is_empty());
+    assert!(flashed(&app).starts_with("unknown verb \"yeet\""), "{}", flashed(&app));
+    assert_eq!(app.views.len(), before);
+}
+
+#[test]
+fn can_i_without_a_table_to_ask_about_says_what_to_type() {
+    let mut app = app();
+    type_str(&mut app, ":config\n");
+    assert!(type_str(&mut app, ":can-i\n").is_empty());
+    assert!(flashed(&app).contains(":can-i <verb> <resource>"), "{}", flashed(&app));
+}
+
+#[test]
+fn can_i_works_in_read_only_mode_it_changes_nothing() {
+    let mut app = App::new(FakeCluster::info(), "shop".into(), true);
+    app.start();
+    let effects = type_str(&mut app, ":can-i\n");
+    assert!(matches!(effects[..], [Effect::CanI { .. }]), "{effects:?}");
+    let effects = type_str(&mut app, ":can-i delete pods\n");
+    assert!(matches!(effects[..], [Effect::CanIAsk { .. }]), "{effects:?}");
+    assert!(!app.flash.as_ref().is_some_and(|f| f.text.contains("read-only")));
+}

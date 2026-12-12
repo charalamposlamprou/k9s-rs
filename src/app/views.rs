@@ -168,6 +168,8 @@ pub enum TextKind {
     Config,
     /// `:whatsnew`: the changelog compiled in, never fetched.
     WhatsNew,
+    /// `:can-i`: the access reviews' answers, built where they are asked.
+    CanI,
     /// `D`: an Argo CD app's resource against what was last applied to it.
     Drift,
 }
@@ -225,6 +227,7 @@ impl TextView {
             TextKind::Describe => "describe",
             TextKind::Config => return "config".into(),
             TextKind::WhatsNew => return "what's new".into(),
+            TextKind::CanI => return format!("can-i {}", self.target.name),
             TextKind::Drift => {
                 let t = &self.target;
                 return match &t.namespace {

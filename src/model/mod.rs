@@ -1,5 +1,6 @@
 //! Data the views show, kept apart from both the cluster and the terminal.
 
+pub mod access;
 pub mod age;
 pub mod argo;
 pub mod changelog;

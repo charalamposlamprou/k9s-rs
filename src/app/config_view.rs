@@ -1,8 +1,10 @@
 //! `:config`: the settings in effect for the current context, and where
 //! each one comes from, as a document view (search, wrap, fullscreen).
 
+use super::command::{CanIArgs, NsArg};
 use super::{App, Effect, ObjectRef, ServerVersion, TableMode, TextKind, TextView, View, alias_warnings};
 use crate::config::{Config, GuardRule, Guardrail, Settings};
+use crate::model::access;
 use crate::model::registry::ResourceKind;
 
 impl App {
@@ -67,6 +69,62 @@ impl App {
             reveal_match: false,
         }));
         Vec::new()
+    }
+
+    /// `:can-i`: the table of what the user may do with the kind on top
+    /// (in its namespace), or one answer for `:can-i <verb> <resource> [ns]`.
+    /// An access review is not a change, so read-only mode allows it.
+    pub(super) fn open_can_i(&mut self, args: Option<CanIArgs>) -> Result<Vec<Effect>, String> {
+        let Some(args) = args else {
+            let top = match self.top() {
+                Some(View::Table(t)) if t.mode == TableMode::Resource => Some((t.kind.clone(), t.namespace.clone())),
+                _ => None,
+            };
+            let (kind, namespace) =
+                top.ok_or(":can-i <verb> <resource> [<namespace>|all], or :can-i on a resource's table")?;
+            let checks = access::checks(&kind, namespace.as_deref());
+            let name = access::scope(&kind, None, namespace.as_deref());
+            let id = self.next_id();
+            let target = ObjectRef { kind: can_i_kind(), namespace: None, name };
+            self.views.push(View::Text(TextView {
+                id,
+                target,
+                app: None,
+                what: TextKind::CanI,
+                lines: Vec::new(),
+                loading: true,
+                error: None,
+                top: 0,
+                height: 20,
+                wrap: false,
+                search: None,
+                reveal_match: false,
+            }));
+            return Ok(vec![Effect::CanI { view: id, checks }]);
+        };
+        let (name, subresource) = match args.resource.split_once('/') {
+            Some((name, sub)) if !sub.is_empty() => (name, Some(sub.to_owned())),
+            _ => (args.resource.as_str(), None),
+        };
+        let kind = self.registry.lookup(name).ok_or_else(|| format!("unknown resource {name:?}"))?.clone();
+        if !access::VERBS.contains(&args.verb.as_str()) {
+            return Err(format!("unknown verb {:?} (one of {})", args.verb, access::VERBS.join(", ")));
+        }
+        let namespace = match args.namespace {
+            Some(NsArg::All) => None,
+            Some(NsArg::Named(ns)) => Some(ns),
+            None => self.namespace.clone(),
+        };
+        let namespace = namespace.filter(|_| kind.namespaced);
+        let what = access::scope(&kind, subresource.as_deref(), namespace.as_deref());
+        let check = access::Check {
+            verb: args.verb,
+            group: kind.group.clone(),
+            resource: kind.plural.clone(),
+            subresource,
+            namespace,
+        };
+        Ok(vec![Effect::CanIAsk { check, what }])
     }
 
     /// The config file was edited and saved: its settings for this context
@@ -210,4 +268,18 @@ fn guardrail(g: &Guardrail) -> String {
         out.push_str(&format!(": {reason}"));
     }
     out
+}
+
+/// The kind a `:can-i` view's target carries; it has no object.
+fn can_i_kind() -> ResourceKind {
+    ResourceKind {
+        group: String::new(),
+        version: String::new(),
+        kind: "CanI".into(),
+        plural: "can-i".into(),
+        singular: "can-i".into(),
+        short_names: Vec::new(),
+        namespaced: false,
+        verbs: Vec::new(),
+    }
 }

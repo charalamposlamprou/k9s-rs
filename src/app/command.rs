@@ -6,6 +6,15 @@ pub enum NsArg {
     Named(String),
 }
 
+/// What `:can-i` asks about, when it is not the view's kind.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CanIArgs {
+    pub verb: String,
+    /// As `:` takes it, or `pods/exec` for a subresource.
+    pub resource: String,
+    pub namespace: Option<NsArg>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     Quit,
@@ -23,6 +32,8 @@ pub enum Command {
     WhatsNew,
     /// `:skin [name]`
     Skin(Option<String>),
+    /// `:can-i [<verb> <resource> [namespace|all|-A]]`: what the user may do.
+    CanI(Option<CanIArgs>),
     /// `:helm [namespace|all|-A] [/filter]`: the Helm releases.
     Helm {
         namespace: Option<NsArg>,
@@ -52,6 +63,7 @@ pub const KEYWORDS: &[&str] = &[
     "skin",
     "config",
     "helm",
+    "can-i",
     "whatsnew",
     "changelog",
 ];
@@ -74,6 +86,7 @@ pub fn is_command_word(word: &str) -> bool {
             | "skin"
             | "config"
             | "helm"
+            | "can-i"
             | "whatsnew"
             | "changelog"
     )
@@ -187,6 +200,8 @@ fn resource(name: String, args: &[String]) -> Result<Command, String> {
     Ok(Command::Resource { name, namespace, filter, labels })
 }
 
+const CAN_I_USAGE: &str = "usage: :can-i [<verb> <resource> [<namespace>|all]]";
+
 pub fn parse(input: &str) -> Result<Option<Command>, String> {
     let tokens = tokenize(input)?;
     let Some((first, rest)) = tokens.split_first() else { return Ok(None) };
@@ -228,6 +243,17 @@ pub fn parse(input: &str) -> Result<Option<Command>, String> {
             unexpected(rest.get(1..).unwrap_or_default())?;
             Command::Skin(rest.first().cloned())
         }
+        "can-i" => match rest {
+            [] => Command::CanI(None),
+            [verb, resource] | [verb, resource, _] => {
+                let namespace = rest.get(2).map(|ns| match ns.as_str() {
+                    "all" | "-A" | "*" => NsArg::All,
+                    _ => NsArg::Named(ns.clone()),
+                });
+                Command::CanI(Some(CanIArgs { verb: verb.to_lowercase(), resource: resource.clone(), namespace }))
+            }
+            _ => return Err(CAN_I_USAGE.into()),
+        },
         "helm" => match resource(first, rest)? {
             Command::Resource { labels: Some(l), .. } => return Err(format!(":helm takes no label selector: {l}")),
             Command::Resource { namespace, filter, .. } => Command::Helm { namespace, filter },
@@ -358,5 +384,21 @@ mod tests {
         assert!(parse("diff x").is_err());
         assert!(parse("pf all").is_err());
         assert!(parse("skin dark light").is_err());
+    }
+
+    #[test]
+    fn can_i_alone_or_with_a_verb_a_resource_and_a_namespace() {
+        let args = |verb: &str, resource: &str, namespace: Option<NsArg>| {
+            Ok(Some(Command::CanI(Some(CanIArgs { verb: verb.into(), resource: resource.into(), namespace }))))
+        };
+        assert_eq!(parse("can-i"), Ok(Some(Command::CanI(None))));
+        assert_eq!(parse("CAN-I"), Ok(Some(Command::CanI(None))));
+        assert_eq!(parse("can-i delete pods"), args("delete", "pods", None));
+        assert_eq!(parse("can-i get po shop"), args("get", "po", Some(NsArg::Named("shop".into()))));
+        assert_eq!(parse("can-i list deploy all"), args("list", "deploy", Some(NsArg::All)));
+        assert_eq!(parse("can-i list deploy -A"), args("list", "deploy", Some(NsArg::All)));
+        assert!(parse("can-i delete").unwrap_err().contains("usage: :can-i"));
+        assert!(parse("can-i a b c d").unwrap_err().contains("usage: :can-i"));
+        assert!(KEYWORDS.contains(&"can-i") && is_command_word("can-i"));
     }
 }

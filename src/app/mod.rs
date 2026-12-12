@@ -22,6 +22,7 @@ use crate::config::{Config, GuardAction, Settings, Skin};
 use crate::explain_gather::ExplainKinds;
 use crate::feed::history::HistorySource;
 use crate::feed::{PodCounts, WatchHealth};
+use crate::model::access;
 use crate::model::age;
 use crate::model::argo;
 use crate::model::columns::{ColKind, ColumnSet};
@@ -399,6 +400,11 @@ pub enum AppEvent {
         then: ManagedAction,
         row: Result<Box<Row>, String>,
     },
+    /// The answer to [`Effect::CanIAsk`], as it is flashed.
+    CanIAnswer {
+        text: String,
+        level: FlashLevel,
+    },
     /// The pod (and its port) a service's `port` reaches.
     ServiceResolved {
         context: String,
@@ -669,6 +675,18 @@ pub enum Effect {
         view: ViewId,
         app: Box<ObjectRef>,
         target: Box<ObjectRef>,
+    },
+    /// Asks the access reviews of a `:can-i` table, for the text view
+    /// `view`; the answer is [`AppEvent::Text`].
+    CanI {
+        view: ViewId,
+        checks: Vec<access::Check>,
+    },
+    /// Asks one access review; `what` is where ("pods in shop"). The answer
+    /// is [`AppEvent::CanIAnswer`].
+    CanIAsk {
+        check: access::Check,
+        what: String,
     },
     /// Gets a pod or service and lists the ports it offers; the answer is
     /// [`AppEvent::ForwardPlanned`].
@@ -1423,6 +1441,7 @@ impl App {
                     self.dirty = true;
                 }
             }
+            AppEvent::CanIAnswer { text, level } => self.flash_at(level, text),
             AppEvent::Explained { view, headline, report } => self.explained(view, headline, report),
             AppEvent::LogLines { view, lines } => {
                 if let Some(View::Logs(l)) = self.views.iter_mut().find(|v| v.id() == view) {
@@ -3340,6 +3359,17 @@ impl App {
             Ok(Some(Command::Forwards)) => (self.open_forwards(), false),
             Ok(Some(Command::Config)) => (self.open_config(), false),
             Ok(Some(Command::WhatsNew)) => (self.open_whats_new(), false),
+            Ok(Some(Command::CanI(_))) if self.server_version == ServerVersion::NoContext => {
+                self.flash_error("pick a context first");
+                (Vec::new(), false)
+            }
+            Ok(Some(Command::CanI(args))) => match self.open_can_i(args) {
+                Ok(effects) => (effects, false),
+                Err(e) => {
+                    self.flash_error(e);
+                    (Vec::new(), false)
+                }
+            },
             Ok(Some(Command::Skin(name))) => (self.set_skin(name.as_deref()), false),
             Ok(Some(Command::Helm { .. })) if self.server_version == ServerVersion::NoContext => {
                 self.flash_error("pick a context first");

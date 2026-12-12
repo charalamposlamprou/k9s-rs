@@ -10,6 +10,7 @@ use k8s_openapi::api::core::v1::Event;
 use super::{
     AsyncReadWrite, Cluster, ClusterError, ClusterInfo, LogOpts, LogTarget, Usage, UsageKind, WatchEvent, WatchParams,
 };
+use crate::model::access::{Answer, Check};
 use crate::model::columns::PrinterColumn;
 use crate::model::registry::ResourceKind;
 
@@ -135,6 +136,10 @@ impl Cluster for Disconnected {
     }
 
     async fn evict(&self, _: &str, _: &str) -> Result<(), ClusterError> {
+        none()
+    }
+
+    async fn can_i(&self, _: &Check) -> Result<Answer, ClusterError> {
         none()
     }
 

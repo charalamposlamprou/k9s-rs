@@ -13,6 +13,7 @@ use tokio::sync::broadcast;
 use super::{
     AsyncReadWrite, Cluster, ClusterError, ClusterInfo, LogOpts, LogTarget, Usage, UsageKind, WatchEvent, WatchParams,
 };
+use crate::model::access::{Answer, Check};
 use crate::model::columns::PrinterColumn;
 use crate::model::registry::{Registry, ResourceKind};
 use k8s_openapi::api::core::v1::Event;
@@ -93,6 +94,14 @@ pub struct FakeCluster {
     pub port_forward_reply_after: Option<std::time::Duration>,
     /// The stream reads and never answers.
     pub port_forward_silent: bool,
+    /// Access reviews answered "no", as "delete pods" or "create pods/exec".
+    pub access_denied: Vec<String>,
+    /// Access reviews that fail, in the same words.
+    pub access_failing: Vec<String>,
+    /// Access reviews that never answer, in the same words.
+    pub access_hanging: Vec<String>,
+    /// Every access review asked, in order.
+    pub access_asked: Mutex<Vec<Check>>,
     /// Every JSON Patch sent, in order.
     pub patches: Mutex<Vec<serde_json::Value>>,
     /// Every JSON merge patch sent, in order.
@@ -173,6 +182,10 @@ impl FakeCluster {
             after_next: Mutex::default(),
             conflicts: Mutex::default(),
             created: Mutex::default(),
+            access_denied: Vec::new(),
+            access_failing: Vec::new(),
+            access_hanging: Vec::new(),
+            access_asked: Mutex::default(),
             readonly_set: Mutex::default(),
             readonly: Mutex::default(),
             objects: Mutex::default(),
@@ -632,6 +645,19 @@ impl Cluster for FakeCluster {
     }
 
     /// An in-memory stream that echoes what it is sent.
+    async fn can_i(&self, check: &Check) -> Result<Answer, ClusterError> {
+        // Not behind `writable()`: a review changes nothing.
+        self.access_asked.lock().unwrap().push(check.clone());
+        let key = format!("{} {}", check.verb, check.resource_name());
+        if self.access_hanging.contains(&key) {
+            std::future::pending::<()>().await;
+        }
+        if self.access_failing.contains(&key) {
+            return Err(ClusterError::Other(format!("can't review {key}")));
+        }
+        Ok(Answer { allowed: !self.access_denied.contains(&key), reason: String::new() })
+    }
+
     async fn port_forward(
         &self,
         namespace: &str,
@@ -892,5 +918,25 @@ mod tests {
         fake.delete(&cm, Some("shop"), "x", false).await.unwrap();
         assert_eq!(*fake.changes.lock().unwrap(), ["delete configmaps shop/x"]);
         assert_eq!(*fake.readonly_set.lock().unwrap(), [true, false]);
+    }
+
+    #[tokio::test]
+    async fn access_reviews_answer_as_configured_and_work_read_only() {
+        let mut fake = FakeCluster::new();
+        fake.access_denied = vec!["delete pods".into()];
+        fake.access_failing = vec!["get pods/log".into()];
+        fake.set_readonly(true);
+        let ask = |verb: &str, sub: Option<&str>| crate::model::access::Check {
+            verb: verb.into(),
+            group: String::new(),
+            resource: "pods".into(),
+            subresource: sub.map(Into::into),
+            namespace: Some("shop".into()),
+        };
+        assert!(fake.can_i(&ask("get", None)).await.unwrap().allowed);
+        assert!(!fake.can_i(&ask("delete", None)).await.unwrap().allowed);
+        assert!(fake.can_i(&ask("get", Some("log"))).await.is_err());
+        assert!(fake.changes.lock().unwrap().is_empty(), "a review changes nothing");
+        assert_eq!(fake.access_asked.lock().unwrap().len(), 3);
     }
 }
