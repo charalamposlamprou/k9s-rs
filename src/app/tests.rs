@@ -8661,4 +8661,92 @@ mod xray_view {
         assert!(matches!(&effects[..], [Effect::Watch { kind, .. }] if kind.plural == "pods"), "{effects:?}");
         assert_eq!(crumbs(&app), "rollouts(shop) › web › xray › pods(shop) replicaset/web-bbb222");
     }
+
+    /// An app of apps with two children, both folded.
+    fn two_children() -> (App, ViewId) {
+        let mut app = argo_app();
+        let (view, _) = x_on_in(&mut app, "applications", "argocd", "parent");
+        let parent = fx::application(
+            "parent",
+            json!({"server": "https://kubernetes.default.svc"}),
+            json!([
+                fx::res("argoproj.io", "Application", "argocd", "child", "Healthy"),
+                fx::res("argoproj.io", "Application", "argocd", "child2", "Healthy")
+            ]),
+        );
+        arrive(&mut app, view, Objects::default().with("argoproj.io", "Application", vec![parent]), &[]);
+        (app, view)
+    }
+
+    #[test]
+    fn opening_a_second_child_app_while_one_is_fetched_fetches_everything_once() {
+        let (mut app, _) = two_children();
+        select(&mut app, "Application argocd/child");
+        let effects = type_str(&mut app, " ");
+        assert!(matches!(&effects[..], [Effect::Xray { merge: true, .. }]));
+        select(&mut app, "Application argocd/child2");
+        let effects = type_str(&mut app, " ");
+        let [Effect::Xray { merge: false, request, .. }] = &effects[..] else { panic!("{effects:?}") };
+        let names: Vec<&str> = request.apps.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(names, ["child", "child2"], "a new fetch stops the running one: both again");
+        assert!(request.skip.is_empty());
+    }
+
+    #[test]
+    fn opening_a_child_app_during_a_refresh_is_no_stale_merge() {
+        let (mut app, _) = two_children();
+        type_str(&mut app, "r");
+        select(&mut app, "Application argocd/child");
+        let effects = type_str(&mut app, " ");
+        let [Effect::Xray { merge: false, request, .. }] = &effects[..] else { panic!("{effects:?}") };
+        assert_eq!(request.apps.len(), 1);
+    }
+
+    /// `:applications argocd` showing `a`, its resources opened.
+    fn resources(a: kube::core::DynamicObject) -> App {
+        let mut app = argo_app();
+        type_str(&mut app, ":applications argocd\n");
+        watched(&mut app, &a, true);
+        type_str(&mut app, "\n");
+        watched(&mut app, &a, true);
+        app
+    }
+
+    fn one(group: &str, kind: &str, ns: &str, name: &str, health: &str) -> kube::core::DynamicObject {
+        fx::application(
+            "shop",
+            json!({"server": "https://kubernetes.default.svc"}),
+            json!([fx::res(group, kind, ns, name, health)]),
+        )
+    }
+
+    #[test]
+    fn x_on_an_apps_resource_opens_its_tree() {
+        let mut app = resources(one("argoproj.io", "Rollout", "shop", "web", "Healthy"));
+        let effects = type_str(&mut app, "x");
+        let [Effect::Xray { request, .. }] = &effects[..] else { panic!("{effects:?} {}", flash(&app)) };
+        assert!(matches!(&request.root, XrayRoot::Object(r) if r.kind.plural == "rollouts" && r.name == "web"));
+        assert_eq!(crumbs(&app), "applications(argocd) › shop › web › xray");
+        // A child app: its own tree.
+        let mut app = resources(one("argoproj.io", "Application", "argocd", "child", "Healthy"));
+        let effects = type_str(&mut app, "x");
+        assert!(matches!(&effects[..], [Effect::Xray { request, .. }]
+            if matches!(&request.root, XrayRoot::Object(r) if r.kind.plural == "applications" && r.name == "child")));
+    }
+
+    #[test]
+    fn x_on_an_apps_resource_that_cannot_be_drawn_says_why() {
+        let mut app = resources(one("networking.k8s.io", "Ingress", "shop", "web", "Healthy"));
+        assert!(type_str(&mut app, "x").is_empty());
+        assert_eq!(flash(&app), "xray doesn't draw ingresses");
+        let mut app = resources(one("apps", "Deployment", "shop", "gone", "Missing"));
+        assert!(type_str(&mut app, "x").is_empty());
+        assert_eq!(flash(&app), "Deployment/gone doesn't exist yet");
+        let mut remote = one("apps", "Deployment", "shop", "web", "Healthy");
+        remote.data["spec"]["destination"] = json!({"server": "https://prod.example.com:6443"});
+        let mut app = resources(remote);
+        assert!(type_str(&mut app, "x").is_empty());
+        assert_eq!(flash(&app), "Deployment/web is in cluster https://prod.example.com:6443, not this one");
+        assert!(matches!(app.top(), Some(View::Table(_))));
+    }
 }

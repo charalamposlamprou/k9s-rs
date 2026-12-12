@@ -441,7 +441,11 @@ impl Cluster for KubeCluster {
         Ok(list
             .items
             .into_iter()
-            .map(|m| DynamicObject { types: Some(types.clone()), metadata: m.metadata, data: serde_json::json!({}) })
+            .map(|m| DynamicObject {
+                types: Some(types.clone()),
+                metadata: super::names_only(m.metadata),
+                data: serde_json::json!({}),
+            })
             .collect())
     }
 

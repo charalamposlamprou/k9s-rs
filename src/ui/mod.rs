@@ -898,7 +898,7 @@ fn key_grid(app: &App) -> KeyGrid {
                         col(ALWAYS, [h("X", "explain"), h("l", "logs")]),
                         col(HIGH, [hint("y", "yaml", HIGH), hint("d", "desc", HIGH)]),
                         col(HIGH, [hint("D", "drift", HIGH), hint("h", "history", MEDIUM)]),
-                        col(LOW, [hint("c", "copy", LOW)]),
+                        col(MEDIUM, [hint("x", "xray", MEDIUM), hint("c", "copy", LOW)]),
                     ]);
                     if t.model.selected().is_some_and(|r| help::local_rollout(r)) {
                         let [first, second] = rollout_hints();

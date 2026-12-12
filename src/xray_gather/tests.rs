@@ -212,3 +212,32 @@ async fn without_rollouts_served_they_are_not_asked_for() {
     assert!(got.notes.is_empty());
     assert!(!listed(&fake).iter().any(|(p, _)| p == "rollouts"));
 }
+
+#[tokio::test]
+async fn an_apps_forest_lists_its_namespaces_apps_once() {
+    let fake = FakeCluster::new();
+    fake.insert("applications", application("a", json!([res("apps", "Deployment", "shop", "web")])));
+    let root = XrayRoot::Forest { kind: kind("applications"), namespace: Some("argocd".into()) };
+    let got = gather(&fake, &request(root)).await.unwrap();
+    let argocd = Some("argocd".to_owned());
+    let apps = listed(&fake).into_iter().filter(|(p, ns)| p == "applications" && *ns == argocd).count();
+    assert_eq!(apps, 1, "{:?}", listed(&fake));
+    assert_eq!(got.objects.list("argoproj.io", "Application").len(), 1);
+}
+
+#[tokio::test]
+async fn a_secrets_forest_drops_annotations_that_hold_values() {
+    let fake = FakeCluster::new();
+    let mut s = secret("shop", "api-key");
+    let applied = r#"{"apiVersion":"v1","kind":"Secret","stringData":{"password":"hunter2"}}"#;
+    s.metadata.annotations =
+        Some([("kubectl.kubernetes.io/last-applied-configuration".to_owned(), applied.to_owned())].into());
+    fake.insert("secrets", s);
+    let root = XrayRoot::Forest { kind: kind("secrets"), namespace: Some("shop".into()) };
+    let got = gather(&fake, &request(root)).await.unwrap();
+    let secret = &got.objects.list("", "Secret")[0];
+    assert_eq!(secret.metadata.name.as_deref(), Some("api-key"));
+    let all = serde_json::to_string(secret).unwrap();
+    assert!(!all.contains("hunter2") && !all.contains("aHVudGVyMg"), "{all}");
+    assert!(secret.metadata.annotations.is_none() && secret.metadata.managed_fields.is_none());
+}

@@ -101,7 +101,11 @@ pub struct Gathered {
 }
 
 /// Fetches what `req` needs. An Application root that can't be read is an
-/// error (there's nothing to show); any list that fails is a note.
+/// error (there's nothing to show); any list that fails or takes longer
+/// than [`LIST_TIMEOUT`] is a note. Bounded by its steps, so it needs no
+/// outer timeout sized to a guess: the root's get or list, the opened apps'
+/// gets (in parallel), then ceil(lists / [`PARALLEL`]) rounds of lists, each
+/// step at most [`LIST_TIMEOUT`].
 pub async fn gather(cluster: &dyn Cluster, req: &XrayRequest) -> Result<Gathered, String> {
     let mut out = Gathered::default();
     let root_kind = req.root.kind();
@@ -109,6 +113,10 @@ pub async fn gather(cluster: &dyn Cluster, req: &XrayRequest) -> Result<Gathered
     let mut wanted: Vec<(String, String)> = needs(root_kind);
     let mut namespaces: BTreeSet<Option<String>> = BTreeSet::new();
     let mut apps: Vec<DynamicObject> = Vec::new();
+    let skipped = |ns: &Option<String>| req.skip.contains(&None) || req.skip.contains(ns);
+    // The apps of a forest's namespace, listed first to learn where their
+    // resources are: not listed again with the rest.
+    let mut apps_listed_in: Option<Option<String>> = None;
     match &req.root {
         XrayRoot::Object(r) if is_app(&r.kind) => {
             let app = get(cluster, r).await.map_err(|e| format!("{}/{}: {e}", r.kind.kind, r.name))?;
@@ -118,9 +126,15 @@ pub async fn gather(cluster: &dyn Cluster, req: &XrayRequest) -> Result<Gathered
             namespaces.insert(r.namespace.clone());
         }
         XrayRoot::Forest { kind, namespace } if is_app(kind) && namespace.is_some() => {
-            match bounded(cluster.list(kind, namespace.as_deref(), None, None)).await {
-                Ok(list) => apps.extend(list),
-                Err(e) => out.notes.push(note(kind, &e)),
+            if !skipped(namespace) {
+                match bounded(cluster.list(kind, namespace.as_deref(), None, None)).await {
+                    Ok(list) => {
+                        out.objects.add_list(kind, list.iter().cloned());
+                        apps.extend(list);
+                    }
+                    Err(e) => out.notes.push(note(kind, &e)),
+                }
+                apps_listed_in = Some(namespace.clone());
             }
             namespaces.insert(namespace.clone());
         }
@@ -128,8 +142,16 @@ pub async fn gather(cluster: &dyn Cluster, req: &XrayRequest) -> Result<Gathered
             namespaces.insert(namespace.clone());
         }
     }
-    for r in &req.apps {
-        match get(cluster, r).await {
+    let opened: Vec<_> = futures::stream::iter(req.apps.iter().cloned())
+        .map(|r| async move {
+            let res = get(cluster, &r).await;
+            (r, res)
+        })
+        .buffer_unordered(PARALLEL)
+        .collect()
+        .await;
+    for (r, res) in opened {
+        match res {
             Ok(app) => apps.push(app),
             Err(e) => out.notes.push(format!("can't read {} {}: {e}", r.kind.kind, r.name)),
         }
@@ -147,14 +169,14 @@ pub async fn gather(cluster: &dyn Cluster, req: &XrayRequest) -> Result<Gathered
     if namespaces.contains(&None) {
         namespaces = BTreeSet::from([None]);
     }
-    let skipped = |ns: &Option<String>| req.skip.contains(&None) || req.skip.contains(ns);
     let todo: Vec<&Option<String>> = namespaces.iter().filter(|ns| !skipped(ns)).collect();
     // A Secret is never listed whole: its names are its metadata.
     let secrets = matches!(&req.root, XrayRoot::Forest { kind, .. } if kind.is("", "secrets"));
     let mut jobs: Vec<(ResourceKind, Option<String>, bool)> = Vec::new();
     for ns in &todo {
         for (g, p) in &wanted {
-            if let Some(kind) = req.kinds.get(g, p).filter(|k| !k.is("", "secrets")) {
+            let again = apps_listed_in.as_ref() == Some(*ns);
+            if let Some(kind) = req.kinds.get(g, p).filter(|k| !(k.is("", "secrets") || is_app(k) && again)) {
                 jobs.push((kind.clone(), (*ns).clone(), false));
             }
         }

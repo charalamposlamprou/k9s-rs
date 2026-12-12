@@ -136,6 +136,7 @@ fn view_section(app: &App) -> Section {
                     ("d", "describe"),
                     ("X", "explain: what is wrong with the object, worst first"),
                     ("D", "drift: the fields Argo CD set that differ live now, against what it last applied"),
+                    ("x", "xray of the resource, as from its own table; a child app: its tree"),
                     ("l p", "logs, previous logs (of a pod)"),
                     ("c", "copy the selected name to the clipboard"),
                     ("h", "history of the selected app or workload (its revisions), else this app: what was deployed and when"),

@@ -60,8 +60,6 @@ const TICK: Duration = Duration::from_secs(1);
 const VERSION_RETRY: Duration = Duration::from_secs(5);
 /// Bound one-shot requests, so a hung API server can't leave a view loading.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
-/// An Xray fetch: many lists, each bounded by its own 5 s, a few at a time.
-const XRAY_TIMEOUT: Duration = Duration::from_secs(30);
 /// What `:can-i` waits for one access review.
 const CAN_I_TIMEOUT: Duration = Duration::from_secs(2);
 /// Access reviews of one `:can-i` table in flight at once.
@@ -1170,10 +1168,9 @@ impl Executor {
             }
             Effect::Xray { view, request, merge } => {
                 let handle = tokio::spawn(async move {
-                    let result = tokio::time::timeout(XRAY_TIMEOUT, crate::xray_gather::gather(&*cluster, &request))
-                        .await
-                        .unwrap_or_else(|_| Err("timed out".into()))
-                        .map(Box::new);
+                    // Bounded by its steps (see `gather`): a slow list is a note,
+                    // not the loss of the whole tree.
+                    let result = crate::xray_gather::gather(&*cluster, &request).await.map(Box::new);
                     let _ = tx.send(AppEvent::Xrayed { view, merge, result });
                 });
                 // Tracked, so leaving the view or switching context stops it.

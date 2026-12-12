@@ -488,7 +488,12 @@ impl Cluster for FakeCluster {
     ) -> Result<Vec<DynamicObject>, ClusterError> {
         self.metadata_lists.lock().unwrap().push(kind.plural.clone());
         let found = self.listed(kind, namespace, None, None).await?;
-        Ok(found.into_iter().map(|o| DynamicObject { data: serde_json::json!({}), ..o }).collect())
+        let stripped = |o: DynamicObject| DynamicObject {
+            metadata: super::names_only(o.metadata),
+            data: serde_json::json!({}),
+            ..o
+        };
+        Ok(found.into_iter().map(stripped).collect())
     }
 
     async fn usage(

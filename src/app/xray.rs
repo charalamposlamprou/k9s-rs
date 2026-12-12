@@ -16,14 +16,27 @@ fn supported(kind: &crate::model::registry::ResourceKind) -> bool {
 }
 
 impl App {
-    /// `x` on a resource table's row of a kind Xray knows; elsewhere nothing.
+    /// `x` on a resource table's row of a kind Xray knows, or on a
+    /// resource among an Argo CD app's (here, of such a kind); elsewhere
+    /// nothing.
     pub(super) fn open_xray_selected(&mut self) -> Vec<Effect> {
         let Some((t, row)) = self.selected() else { return Vec::new() };
-        if t.mode != TableMode::Resource || !supported(&t.kind) {
-            return Vec::new();
-        }
-        let namespace = (!row.namespace.is_empty()).then(|| row.namespace.clone());
-        let target = ObjectRef { kind: t.kind.clone(), namespace, name: row.name.clone() };
+        let target = match &t.mode {
+            TableMode::Resource if supported(&t.kind) => {
+                let namespace = (!row.namespace.is_empty()).then(|| row.namespace.clone());
+                ObjectRef { kind: t.kind.clone(), namespace, name: row.name.clone() }
+            }
+            // In another cluster, missing or of an unknown kind: it says why.
+            TableMode::AppResources { .. } => match self.managed_target() {
+                Some((target, _)) if supported(&target.kind) => target,
+                Some((target, _)) => {
+                    self.flash_info(format!("xray doesn't draw {}", target.kind.plural));
+                    return Vec::new();
+                }
+                None => return Vec::new(),
+            },
+            _ => return Vec::new(),
+        };
         self.open_xray(XrayRoot::Object(target))
     }
 
@@ -107,7 +120,11 @@ impl App {
                 if let Some(app) = x.toggle() {
                     x.apps.push(app.clone());
                     let id = x.id;
-                    return self.xray_fetch(id, vec![app], true).into_iter().collect();
+                    // One fetch per view: a new one stops the running one, so
+                    // while one runs, everything (every opened app) again.
+                    let merge = !x.loading;
+                    let apps = if merge { vec![app] } else { Vec::new() };
+                    return self.xray_fetch(id, apps, merge).into_iter().collect();
                 }
             }
             Action::Refresh => {
