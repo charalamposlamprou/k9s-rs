@@ -108,6 +108,15 @@ fn a_deployments_revisions_are_its_own_annotated_replicasets_newest_first() {
 }
 
 #[test]
+fn replicaset_roles_name_each_set_with_its_history_state() {
+    let roles = replicaset_roles(WorkloadKind::Deployment, &deployment("3"), &deployment_sets());
+    assert_eq!(
+        roles,
+        [("web-6b7c8d9f1".to_owned(), "current"), ("web-7c8d9e0f2".into(), "old"), ("web-5d4f8b7c9".into(), "old")]
+    );
+}
+
+#[test]
 fn a_deployment_without_a_revision_has_its_highest_as_current() {
     let mut d = deployment("3");
     d.metadata.annotations = None;

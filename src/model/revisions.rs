@@ -80,29 +80,15 @@ pub struct Revision {
 /// ReplicaSets or ControllerRevisions; others' are left out by owner uid).
 /// A ReplicaSet without a revision annotation is skipped.
 pub fn workload_revisions(kind: WorkloadKind, workload: &DynamicObject, owned: &[DynamicObject]) -> Vec<Revision> {
-    let Some(uid) = workload.metadata.uid.as_deref() else { return Vec::new() };
-    // A list's items may come without their kind; a Rollout's AnalysisRuns carry its revision too.
-    let held = kind.held_kind();
-    let mine = |o: &&DynamicObject| {
-        o.types.as_ref().is_none_or(|t| t.kind == held)
-            && o.metadata.owner_references.iter().flatten().any(|r| r.uid == uid)
-    };
-    let mut found: Vec<(i64, &DynamicObject)> =
-        owned.iter().filter(mine).filter_map(|o| Some((revision_of(kind, o)?, o))).collect();
-    found.sort_by(|(a, x), (b, y)| b.cmp(a).then(y.metadata.creation_timestamp.cmp(&x.metadata.creation_timestamp)));
-    let highest = found.first().map(|(r, _)| *r);
-    let mut out: Vec<Revision> = found
+    let mut out: Vec<Revision> = with_states(kind, workload, owned.iter())
         .into_iter()
-        .map(|(revision, o)| {
-            let state = state(kind, workload, o, revision, highest);
-            Revision {
-                revision,
-                created: o.metadata.creation_timestamp.as_ref().map(|t| t.0.as_second()),
-                images: images(kind, o),
-                pods: kind.has_pods().then(|| pods(o)),
-                state,
-                current: matches!(state, "stable" | "active" | "current"),
-            }
+        .map(|(revision, o, state)| Revision {
+            revision,
+            created: o.metadata.creation_timestamp.as_ref().map(|t| t.0.as_second()),
+            images: images(kind, o),
+            pods: kind.has_pods().then(|| pods(o)),
+            state,
+            current: matches!(state, "stable" | "active" | "current"),
         })
         .collect();
     // A StatefulSet whose status names neither of its revisions: its newest is current.
@@ -113,6 +99,40 @@ pub fn workload_revisions(kind: WorkloadKind, workload: &DynamicObject, owned: &
         (r.state, r.current) = ("current", true);
     }
     out
+}
+
+/// The state (as [`Revision::state`]) of each of `workload`'s ReplicaSets
+/// among `owned`, by name: the same rules as its history. A ReplicaSet
+/// without a revision annotation has none.
+pub fn replicaset_roles<'a>(
+    kind: WorkloadKind,
+    workload: &DynamicObject,
+    owned: impl IntoIterator<Item = &'a DynamicObject>,
+) -> Vec<(String, &'static str)> {
+    with_states(kind, workload, owned.into_iter())
+        .into_iter()
+        .filter_map(|(_, o, state)| Some((o.metadata.name.clone()?, state)))
+        .collect()
+}
+
+/// `workload`'s revisions among `owned`, newest first, each with its state.
+fn with_states<'a>(
+    kind: WorkloadKind,
+    workload: &DynamicObject,
+    owned: impl Iterator<Item = &'a DynamicObject>,
+) -> Vec<(i64, &'a DynamicObject, &'static str)> {
+    let Some(uid) = workload.metadata.uid.as_deref() else { return Vec::new() };
+    // A list's items may come without their kind; a Rollout's AnalysisRuns carry its revision too.
+    let held = kind.held_kind();
+    let mine = |o: &&DynamicObject| {
+        o.types.as_ref().is_none_or(|t| t.kind == held)
+            && o.metadata.owner_references.iter().flatten().any(|r| r.uid == uid)
+    };
+    let mut found: Vec<(i64, &DynamicObject)> =
+        owned.filter(mine).filter_map(|o| Some((revision_of(kind, o)?, o))).collect();
+    found.sort_by(|(a, x), (b, y)| b.cmp(a).then(y.metadata.creation_timestamp.cmp(&x.metadata.creation_timestamp)));
+    let highest = found.first().map(|(r, _)| *r);
+    found.into_iter().map(|(revision, o)| (revision, o, state(kind, workload, o, revision, highest))).collect()
 }
 
 fn revision_of(kind: WorkloadKind, o: &DynamicObject) -> Option<i64> {
