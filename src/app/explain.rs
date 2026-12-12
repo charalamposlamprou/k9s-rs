@@ -30,6 +30,11 @@ impl App {
             | TableMode::Releases
             | TableMode::ReleaseHistory { .. } => return Vec::new(),
         };
+        self.push_explain(target)
+    }
+
+    /// Pushes the explain view of `target`, gathering.
+    pub(super) fn push_explain(&mut self, target: ObjectRef) -> Vec<Effect> {
         let id = self.next_id();
         self.views.push(View::Explain(ExplainView::new(id, target.clone())));
         vec![self.explain_effect(id, target)]

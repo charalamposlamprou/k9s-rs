@@ -1,6 +1,6 @@
 //! What can be on the view stack.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, HashMap, VecDeque};
 
 use regex::{Regex, RegexBuilder};
 
@@ -13,7 +13,10 @@ use crate::model::filter::Filter;
 use crate::model::pod_status::LastTermination;
 pub use crate::model::registry::ObjectRef;
 use crate::model::registry::ResourceKind;
+use crate::model::row::Health;
 use crate::model::table::TableModel;
+use crate::model::xray::{self, Flat, Node, NodeKind, Objects};
+use crate::xray_gather::{Gathered, XrayRoot};
 
 /// The selector a watch uses: the drill-down's and the `/-l` one, both.
 pub fn combined_selector(drill: Option<&str>, label: Option<&str>) -> Option<String> {
@@ -1084,6 +1087,231 @@ pub fn explain_title(singular: &str, name: &str, findings: &[Finding]) -> String
     }
 }
 
+/// Past this many trees, a forest lists the first and `… and N more`.
+const MAX_TREES: usize = 500;
+
+/// `x` or `:xray`: how objects relate, as a tree (or a forest), from a
+/// snapshot fetched on open, on `r` and when a child app is opened.
+#[derive(Debug)]
+pub struct XrayView {
+    pub id: ViewId,
+    pub root: XrayRoot,
+    /// What the trees are built from, as fetched.
+    pub objects: Objects,
+    /// `can't list rollouts: forbidden`: shown above the trees.
+    pub notes: Vec<String>,
+    /// The namespaces fetched (`None`: all of them).
+    pub fetched: BTreeSet<Option<String>>,
+    /// Child apps opened with `space`: fetched again on `r`.
+    pub apps: Vec<ObjectRef>,
+    /// The notes, then the trees.
+    pub roots: Vec<Node>,
+    /// The lines shown, as the filter and faults leave them.
+    pub lines: Vec<Flat>,
+    pub selected: usize,
+    /// First line shown.
+    pub top: usize,
+    /// Lines that fit, from the last frame.
+    pub height: usize,
+    /// `/`: only matching nodes and their ancestors.
+    pub filter: String,
+    /// `ctrl-z`: only unhealthy nodes and their ancestors.
+    pub faults: bool,
+    /// A fetch is on its way; the old trees stay until it arrives.
+    pub loading: bool,
+    /// Why the last fetch failed; the trees are cleared with it.
+    pub error: Option<String>,
+    /// Folded or not, by node identity (the labels from its root down), so
+    /// a rebuild keeps what the user folded.
+    folds: HashMap<Vec<String>, bool>,
+}
+
+impl XrayView {
+    pub fn new(id: ViewId, root: XrayRoot) -> Self {
+        Self {
+            id,
+            root,
+            objects: Objects::default(),
+            notes: Vec::new(),
+            fetched: BTreeSet::new(),
+            apps: Vec::new(),
+            roots: Vec::new(),
+            lines: Vec::new(),
+            selected: 0,
+            top: 0,
+            height: 20,
+            filter: String::new(),
+            faults: false,
+            loading: true,
+            error: None,
+            folds: HashMap::new(),
+        }
+    }
+
+    /// "web › xray"; a forest "rollouts(apps) › xray".
+    pub fn title(&self) -> String {
+        match &self.root {
+            XrayRoot::Object(r) => format!("{} › xray", r.name),
+            XrayRoot::Forest { kind, namespace } => {
+                format!("{}({}) › xray", kind.plural, namespace.as_deref().unwrap_or("all"))
+            }
+        }
+    }
+
+    /// A fetch arrived: it replaces what was fetched, or (`merge`, a child
+    /// app opened) adds to it. The trees are built again, keeping folds and
+    /// the selected node.
+    pub fn gathered(&mut self, g: Gathered, merge: bool) {
+        self.loading = false;
+        self.error = None;
+        if merge {
+            self.objects.merge(g.objects);
+            for n in g.notes {
+                if !self.notes.contains(&n) {
+                    self.notes.push(n);
+                }
+            }
+            self.fetched.extend(g.namespaces);
+        } else {
+            self.objects = g.objects;
+            self.notes = g.notes;
+            self.fetched = g.namespaces;
+        }
+        self.rebuild();
+    }
+
+    /// The fetch failed: its error replaces the trees.
+    pub fn failed(&mut self, error: String) {
+        self.loading = false;
+        self.roots.clear();
+        self.lines.clear();
+        self.error = Some(error);
+    }
+
+    fn rebuild(&mut self) {
+        let keep = self.selected_identity();
+        let mut roots: Vec<Node> = self.notes.iter().map(|n| Node { health: Health::Warn, ..Node::note(n) }).collect();
+        let trees = match &self.root {
+            XrayRoot::Object(r) => vec![xray::down(r, &self.objects)],
+            XrayRoot::Forest { kind, namespace } => {
+                let mut trees = xray::forest(kind, namespace.as_deref(), &self.objects);
+                if trees.is_empty() {
+                    trees.push(Node::note(format!(
+                        "no {} in {}",
+                        kind.plural,
+                        namespace.as_deref().unwrap_or("any namespace")
+                    )));
+                }
+                if trees.len() > MAX_TREES {
+                    let more = trees.len() - MAX_TREES;
+                    trees.truncate(MAX_TREES);
+                    trees.push(Node::more(more));
+                }
+                trees
+            }
+        };
+        roots.extend(trees);
+        fn apply(nodes: &mut [Node], above: &mut Vec<String>, folds: &HashMap<Vec<String>, bool>) {
+            for n in nodes {
+                above.push(n.label.clone());
+                if let Some(folded) = folds.get(above.as_slice()) {
+                    n.collapsed = *folded;
+                }
+                apply(&mut n.children, above, folds);
+                above.pop();
+            }
+        }
+        apply(&mut roots, &mut Vec::new(), &self.folds);
+        self.roots = roots;
+        self.reflatten();
+        if let Some(keep) = keep
+            && let Some(i) = self.lines.iter().position(|l| self.identity(&l.node_path) == keep)
+        {
+            self.selected = i;
+        }
+    }
+
+    /// The lines again, after a fold, the filter or faults changed.
+    fn reflatten(&mut self) {
+        self.lines = xray::flatten(&self.roots, &self.filter, self.faults);
+        self.move_by(0);
+    }
+
+    pub fn set_filter(&mut self, filter: &str) {
+        self.filter = filter.to_owned();
+        self.selected = 0;
+        self.reflatten();
+    }
+
+    pub fn set_faults(&mut self, on: bool) {
+        self.faults = on;
+        self.selected = 0;
+        self.reflatten();
+    }
+
+    /// The labels from the root down to the node at `path`.
+    fn identity(&self, path: &[usize]) -> Vec<String> {
+        (1..=path.len()).filter_map(|i| xray::node(&self.roots, &path[..i]).map(|n| n.label.clone())).collect()
+    }
+
+    fn selected_identity(&self) -> Option<Vec<String>> {
+        self.lines.get(self.selected).map(|l| self.identity(&l.node_path))
+    }
+
+    /// The node under the cursor and its path.
+    pub fn selected_node(&self) -> Option<(&Node, &[usize])> {
+        let line = self.lines.get(self.selected)?;
+        Some((xray::node(&self.roots, &line.node_path)?, &line.node_path))
+    }
+
+    /// Folds or unfolds the selected node (one with children, or a child
+    /// app, whose children may still have to be fetched). A child app
+    /// opened for the first time is returned: its resources are fetched.
+    pub fn toggle(&mut self) -> Option<ObjectRef> {
+        let (node, path) = self.selected_node()?;
+        let child_app = match &node.kind {
+            NodeKind::Object(r)
+                if path.len() > 1 && r.kind.is("argoproj.io", "applications") && !self.under_remote_app(path) =>
+            {
+                Some(r.clone())
+            }
+            _ => None,
+        };
+        if node.children.is_empty() && child_app.is_none() {
+            return None;
+        }
+        let path = path.to_vec();
+        xray::toggle(&mut self.roots, &path);
+        let folded = xray::node(&self.roots, &path).is_some_and(|n| n.collapsed);
+        self.folds.insert(self.identity(&path), folded);
+        self.reflatten();
+        child_app.filter(|app| !folded && !self.apps.contains(app))
+    }
+
+    /// Whether the node at `path` is under an app on another cluster: the
+    /// objects of the same names here are not its.
+    pub fn under_remote_app(&self, path: &[usize]) -> bool {
+        (1..path.len()).any(|i| {
+            let Some(NodeKind::Object(r)) = xray::node(&self.roots, &path[..i]).map(|n| &n.kind) else { return false };
+            r.kind.is("argoproj.io", "applications")
+                && self.objects.list("argoproj.io", "Application").iter().any(|a| {
+                    a.metadata.name.as_deref() == Some(r.name.as_str())
+                        && a.metadata.namespace == r.namespace
+                        && argo::remote_cluster(a).is_some()
+                })
+        })
+    }
+
+    pub fn move_by(&mut self, delta: isize) {
+        let last = self.lines.len().saturating_sub(1) as isize;
+        self.selected = (self.selected as isize + delta).clamp(0, last) as usize;
+    }
+
+    pub fn page(&self) -> isize {
+        self.height.max(1) as isize
+    }
+}
+
 // A stack of a few views: boxing tables would cost more indirection than
 // the size difference costs memory.
 #[allow(clippy::large_enum_variant)]
@@ -1092,6 +1320,7 @@ pub enum View {
     Text(TextView),
     Logs(LogView),
     Explain(ExplainView),
+    Xray(XrayView),
 }
 
 impl View {
@@ -1101,6 +1330,7 @@ impl View {
             View::Text(t) => t.id,
             View::Logs(l) => l.id,
             View::Explain(e) => e.id,
+            View::Xray(x) => x.id,
         }
     }
 
@@ -1110,6 +1340,7 @@ impl View {
             View::Text(t) => t.title(),
             View::Logs(l) => l.title(),
             View::Explain(e) => e.title(),
+            View::Xray(x) => x.title(),
         }
     }
 }

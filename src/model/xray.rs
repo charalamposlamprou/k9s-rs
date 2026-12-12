@@ -60,6 +60,35 @@ impl Objects {
         self
     }
 
+    /// Adds what `other` has: an object it has too (same uid, else same
+    /// namespace and name) is replaced by `other`'s.
+    pub fn merge(&mut self, other: Objects) {
+        for k in other.kinds {
+            if !self.kinds.iter().any(|m| m.group == k.group && m.kind == k.kind) {
+                self.kinds.push(k);
+            }
+        }
+        let id = |o: &DynamicObject| {
+            let m = &o.metadata;
+            m.uid.clone().unwrap_or_else(|| {
+                format!("{}/{}", m.namespace.as_deref().unwrap_or(""), m.name.as_deref().unwrap_or(""))
+            })
+        };
+        for (key, items) in other.by_kind {
+            let list = self.by_kind.entry(key).or_default();
+            let mut at: HashMap<String, usize> = list.iter().enumerate().map(|(i, o)| (id(o), i)).collect();
+            for o in items {
+                match at.get(&id(&o)) {
+                    Some(&i) => list[i] = o,
+                    None => {
+                        at.insert(id(&o), list.len());
+                        list.push(o);
+                    }
+                }
+            }
+        }
+    }
+
     pub fn list(&self, group: &str, kind: &str) -> &[DynamicObject] {
         self.by_kind.get(&(group.to_owned(), kind.to_owned())).map_or(&[], Vec::as_slice)
     }
@@ -99,7 +128,8 @@ pub struct Node {
 }
 
 impl Node {
-    fn note(label: impl Into<String>) -> Self {
+    /// A line that is no object: `can't list rollouts: forbidden`.
+    pub fn note(label: impl Into<String>) -> Self {
         let label = label.into();
         Node {
             kind: NodeKind::Note(label.clone()),
@@ -112,7 +142,8 @@ impl Node {
         }
     }
 
-    fn more(n: usize) -> Self {
+    /// `… and N more`.
+    pub fn more(n: usize) -> Self {
         Node { kind: NodeKind::More(n), ..Node::note(format!("… and {n} more")) }
     }
 
@@ -1238,5 +1269,6 @@ impl<'a> Level<'a> {
     }
 }
 
+/// Fixtures shared with the view's tests.
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

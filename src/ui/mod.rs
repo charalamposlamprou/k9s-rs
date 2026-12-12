@@ -8,6 +8,7 @@ pub mod overlay;
 pub mod table;
 pub mod text;
 pub mod theme;
+pub mod xray;
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
@@ -59,6 +60,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         Some(View::Text(t)) => text::draw(frame.buffer_mut(), body, t),
         Some(View::Logs(l)) => logs::draw(frame.buffer_mut(), body, l),
         Some(View::Explain(e)) => explain::draw(frame.buffer_mut(), body, e),
+        Some(View::Xray(x)) => xray::draw(frame.buffer_mut(), body, x),
         None => {
             if let Some(name) = app.waiting_for() {
                 let line = Line::styled(crate::app::waiting_text(name), theme::label());
@@ -947,6 +949,9 @@ fn key_grid(app: &App) -> KeyGrid {
                     more.push(hint("c", "copy", LOW));
                     // Ranked by its best key: a history.
                     look.push(col(if kk.history { MEDIUM } else { LOW }, more));
+                    if kk.xray {
+                        look.push(col(MEDIUM, [hint("x", "xray", MEDIUM)]));
+                    }
                     change.extend(change_cols(kk));
                 }
             }
@@ -1037,6 +1042,25 @@ fn key_grid(app: &App) -> KeyGrid {
                 let [first, second] = rollout_hints();
                 change.extend([col(ALWAYS, first), col(MEDIUM, second)]);
             }
+        }
+        Some(View::Xray(x)) => {
+            let esc = if !x.filter.is_empty() {
+                "clear filter"
+            } else if x.faults {
+                "clear faults"
+            } else {
+                "back"
+            };
+            mv.extend([
+                col(ALWAYS, [h("enter", "open"), command]),
+                col(ALWAYS, [h("space", "fold"), hint("esc", esc, ALWAYS)]),
+                col(HIGH, [h("/", "filter"), hint("^z", "faults", ALWAYS)]),
+            ]);
+            look.extend([
+                col(ALWAYS, [h("X", "explain"), h("l", "logs")]),
+                col(HIGH, [hint("y", "yaml", HIGH), hint("d", "desc", HIGH)]),
+                col(MEDIUM, [hint("r", "refresh", MEDIUM)]),
+            ]);
         }
         None => mv.push(col(ALWAYS, [command])),
     }

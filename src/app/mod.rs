@@ -9,6 +9,7 @@ pub mod keymap;
 pub mod overlay;
 pub mod prompt;
 pub mod views;
+mod xray;
 
 use std::cell::Cell;
 use std::sync::Arc;
@@ -46,8 +47,8 @@ use keymap::Action;
 use overlay::{Confirm, ForwardChoice, ForwardStart, HelpState, Input, InputFor, Overlay, Pending, PickFor, Picker};
 use prompt::{Args, Prompt, PromptKind};
 pub use views::{
-    ExplainView, LogLine, LogView, ObjectRef, TableMode, TableView, TextKind, TextView, View, combined_selector,
-    explain_title,
+    ExplainView, LogLine, LogView, ObjectRef, TableMode, TableView, TextKind, TextView, View, XrayView,
+    combined_selector, explain_title,
 };
 
 pub type ViewId = u64;
@@ -240,6 +241,13 @@ pub enum AppEvent {
     },
     /// A release newer than this one is out, such as `v0.14.0`.
     NewerRelease(String),
+    /// What an Xray fetch came to; `merge`: a child app's, added to what
+    /// the view has.
+    Xrayed {
+        view: ViewId,
+        merge: bool,
+        result: Result<Box<crate::xray_gather::Gathered>, String>,
+    },
     /// What gathering and judging an object came to.
     Explained {
         view: ViewId,
@@ -513,6 +521,13 @@ pub enum Effect {
         target: LogTarget,
         containers: Vec<String>,
         opts: LogOpts,
+    },
+    /// Fetches what an Xray view's trees are built from
+    /// ([`AppEvent::Xrayed`]); `merge`: a child app opened.
+    Xray {
+        view: ViewId,
+        request: Box<crate::xray_gather::XrayRequest>,
+        merge: bool,
     },
     /// Gathers what `target` needs to be explained and reports the findings.
     Explain {
@@ -1142,6 +1157,7 @@ impl App {
             View::Text(_) => (1, 0, 0),
             View::Logs(_) => (2, 0, 0),
             View::Explain(_) => (3, 0, 0),
+            View::Xray(_) => (4, 0, 0),
         })
     }
 
@@ -1151,7 +1167,7 @@ impl App {
         match self.top() {
             Some(View::Text(_) | View::Logs(_) | View::Explain(_)) => true,
             Some(View::Table(t)) => t.mode == TableMode::Resource && t.kind.is("", "events"),
-            None => false,
+            Some(View::Xray(_)) | None => false,
         }
     }
 
@@ -1451,6 +1467,7 @@ impl App {
                 }
             }
             AppEvent::Explained { view, headline, report } => self.explained(view, headline, report),
+            AppEvent::Xrayed { view, merge, result } => self.xrayed(view, merge, result),
             AppEvent::LogLines { view, lines } => {
                 if let Some(View::Logs(l)) = self.views.iter_mut().find(|v| v.id() == view) {
                     l.push(lines);
@@ -1902,6 +1919,7 @@ impl App {
             Some(View::Text(_)) => keymap::text(key),
             Some(View::Logs(_)) => keymap::logs(key),
             Some(View::Explain(_)) => keymap::explain(key),
+            Some(View::Xray(_)) => keymap::xray(key),
         };
         let Some(action) = action else { return Vec::new() };
         match action {
@@ -1923,6 +1941,7 @@ impl App {
                     Some(View::Text(_)) => self.text_action(action),
                     Some(View::Logs(_)) => self.logs_action(action),
                     Some(View::Explain(_)) => self.explain_action(action),
+                    Some(View::Xray(_)) => self.xray_action(action),
                 };
             }
         }
@@ -2064,6 +2083,7 @@ impl App {
             Action::Logs => return self.logs_for_selection(false),
             Action::PreviousLogs => return self.logs_for_selection(true),
             Action::Explain => return self.open_explain(),
+            Action::Xray => return self.open_xray_selected(),
             // Only in an app's resources; elsewhere nothing.
             Action::Drift => return self.open_drift().unwrap_or_default(),
             Action::HistoryBack => return self.history_back(),
@@ -3273,6 +3293,7 @@ impl App {
                 l.top = 0;
                 l.resume();
             }
+            Some(View::Xray(x)) => x.set_filter(raw),
             Some(View::Explain(_)) | None => {}
         }
     }
@@ -3390,6 +3411,11 @@ impl App {
                 }
             },
             Ok(Some(Command::Skin(name))) => (self.set_skin(name.as_deref()), false),
+            Ok(Some(Command::Xray { .. })) if self.server_version == ServerVersion::NoContext => {
+                self.flash_error("pick a context first");
+                (Vec::new(), false)
+            }
+            Ok(Some(Command::Xray { kind, namespace })) => (self.xray_command(&kind, namespace), false),
             Ok(Some(Command::Helm { .. })) if self.server_version == ServerVersion::NoContext => {
                 self.flash_error("pick a context first");
                 (Vec::new(), false)
@@ -4482,6 +4508,7 @@ fn object_key(action: Action) -> bool {
             | Action::PromoteFull
             | Action::Abort
             | Action::Explain
+            | Action::Xray
             | Action::Events
             | Action::JumpToOwner
             | Action::PortForward

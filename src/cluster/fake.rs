@@ -67,6 +67,10 @@ pub struct FakeCluster {
     pub get_hanging: Vec<String>,
     /// Names that are listed but whose `get` finds nothing: deleted in between.
     pub get_gone: Vec<String>,
+    /// Every `list` call: plural and namespace, in order.
+    pub list_calls: Mutex<Vec<(String, Option<String>)>>,
+    /// Every `list_metadata` call's plural, in order.
+    pub metadata_lists: Mutex<Vec<String>>,
     /// Plurals whose `list` fails.
     pub list_failing: Vec<String>,
     /// Plurals whose `list` never returns.
@@ -168,6 +172,8 @@ impl FakeCluster {
             get_hanging: Vec::new(),
             get_gone: Vec::new(),
             list_failing: Vec::new(),
+            metadata_lists: Mutex::default(),
+            list_calls: Mutex::default(),
             list_hanging: Vec::new(),
             evict_throttled: Vec::new(),
             failing_deletes: Vec::new(),
@@ -282,6 +288,35 @@ impl FakeCluster {
             }
         }
         Ok(())
+    }
+
+    /// The stored objects of `kind` matching, as `list` and
+    /// `list_metadata` answer; a failing or hanging plural fails or hangs.
+    async fn listed(
+        &self,
+        kind: &ResourceKind,
+        namespace: Option<&str>,
+        label_selector: Option<&str>,
+        field_selector: Option<&str>,
+    ) -> Result<Vec<DynamicObject>, ClusterError> {
+        if self.list_failing.contains(&kind.plural) {
+            return Err(ClusterError::Other(format!("{} is forbidden", kind.plural)));
+        }
+        if self.list_hanging.contains(&kind.plural) {
+            std::future::pending::<()>().await;
+        }
+        let objects = self.objects.lock().unwrap();
+        let namespace = namespace.filter(|_| kind.namespaced);
+        let found = objects
+            .get(&kind.plural)
+            .into_iter()
+            .flatten()
+            .filter(|o| namespace.is_none_or(|ns| o.metadata.namespace.as_deref() == Some(ns)))
+            .filter(|o| label_selector.is_none_or(|sel| labels_match(o, sel)))
+            .filter(|o| field_selector.is_none_or(|sel| fields_match(o, sel)))
+            .cloned()
+            .collect();
+        Ok(found)
     }
 
     fn remove_pod(&self, key: &str) {
@@ -441,24 +476,19 @@ impl Cluster for FakeCluster {
         label_selector: Option<&str>,
         field_selector: Option<&str>,
     ) -> Result<Vec<DynamicObject>, ClusterError> {
-        if self.list_failing.contains(&kind.plural) {
-            return Err(ClusterError::Other(format!("{} is forbidden", kind.plural)));
-        }
-        if self.list_hanging.contains(&kind.plural) {
-            std::future::pending::<()>().await;
-        }
-        let objects = self.objects.lock().unwrap();
-        let namespace = namespace.filter(|_| kind.namespaced);
-        let found = objects
-            .get(&kind.plural)
-            .into_iter()
-            .flatten()
-            .filter(|o| namespace.is_none_or(|ns| o.metadata.namespace.as_deref() == Some(ns)))
-            .filter(|o| label_selector.is_none_or(|sel| labels_match(o, sel)))
-            .filter(|o| field_selector.is_none_or(|sel| fields_match(o, sel)))
-            .cloned()
-            .collect();
-        Ok(found)
+        self.list_calls.lock().unwrap().push((kind.plural.clone(), namespace.map(str::to_owned)));
+        self.listed(kind, namespace, label_selector, field_selector).await
+    }
+
+    /// As `list`, each object stripped to its metadata.
+    async fn list_metadata(
+        &self,
+        kind: &ResourceKind,
+        namespace: Option<&str>,
+    ) -> Result<Vec<DynamicObject>, ClusterError> {
+        self.metadata_lists.lock().unwrap().push(kind.plural.clone());
+        let found = self.listed(kind, namespace, None, None).await?;
+        Ok(found.into_iter().map(|o| DynamicObject { data: serde_json::json!({}), ..o }).collect())
     }
 
     async fn usage(

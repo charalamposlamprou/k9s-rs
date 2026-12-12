@@ -6,7 +6,7 @@ const NS: &str = "shop";
 const RO_REV: &str = "rollout.argoproj.io/revision";
 const DP_REV: &str = "deployment.kubernetes.io/revision";
 
-fn obj(v: Value) -> DynamicObject {
+pub(crate) fn obj(v: Value) -> DynamicObject {
     serde_json::from_value(v).unwrap()
 }
 
@@ -16,7 +16,7 @@ fn oref(group: &str, kind: &str, name: &str) -> ObjectRef {
 
 /// Metadata as the cluster has it: uid `uid-<name>`, owned by `owner`
 /// (kind, name) through its uid `uid-<owner name>`.
-fn meta(name: &str, owner: Option<(&str, &str)>, labels: Value) -> Value {
+pub(crate) fn meta(name: &str, owner: Option<(&str, &str)>, labels: Value) -> Value {
     let mut m = json!({"name": name, "namespace": NS, "uid": format!("uid-{name}"), "labels": labels,
         "creationTimestamp": "2026-12-01T10:00:00Z"});
     if let Some((kind, owner)) = owner {
@@ -32,12 +32,12 @@ fn meta(name: &str, owner: Option<(&str, &str)>, labels: Value) -> Value {
     m
 }
 
-fn container(name: &str) -> Value {
+pub(crate) fn container(name: &str) -> Value {
     json!({"name": name, "image": format!("{name}:1")})
 }
 
 /// A pod spec: the containers given, plus the auto-injected token volume.
-fn pod_spec(containers: Value) -> Value {
+pub(crate) fn pod_spec(containers: Value) -> Value {
     let mut containers = containers;
     let token = json!({"name": "kube-api-access-x7k2p", "mountPath": "/var/run/secrets/kubernetes.io/serviceaccount"});
     for c in containers.as_array_mut().unwrap() {
@@ -52,7 +52,7 @@ fn pod_spec(containers: Value) -> Value {
             {"configMap": {"name": "kube-root-ca.crt", "items": [{"key": "ca.crt", "path": "ca.crt"}]}}]}}]})
 }
 
-fn running(names: &[&str]) -> Value {
+pub(crate) fn running(names: &[&str]) -> Value {
     let statuses: Vec<Value> = names
         .iter()
         .map(|n| json!({"name": n, "ready": true, "restartCount": 0, "state": {"running": {"startedAt": "2026-12-01T10:00:00Z"}}}))
@@ -60,30 +60,30 @@ fn running(names: &[&str]) -> Value {
     json!({"phase": "Running", "containerStatuses": statuses})
 }
 
-fn crashing(name: &str) -> Value {
+pub(crate) fn crashing(name: &str) -> Value {
     json!({"phase": "Running", "containerStatuses": [{"name": name, "ready": false, "restartCount": 7,
         "state": {"waiting": {"reason": "CrashLoopBackOff"}}}]})
 }
 
-fn pod(name: &str, owner: Option<(&str, &str)>, labels: Value, spec: Value, status: Value) -> DynamicObject {
+pub(crate) fn pod(name: &str, owner: Option<(&str, &str)>, labels: Value, spec: Value, status: Value) -> DynamicObject {
     obj(
         json!({"apiVersion": "v1", "kind": "Pod", "metadata": meta(name, owner, labels), "spec": spec, "status": status}),
     )
 }
 
-fn simple_pod(name: &str, owner: Option<(&str, &str)>, labels: Value) -> DynamicObject {
+pub(crate) fn simple_pod(name: &str, owner: Option<(&str, &str)>, labels: Value) -> DynamicObject {
     pod(name, owner, labels, pod_spec(json!([container("app")])), running(&["app"]))
 }
 
 /// A Service; its uid apart from its namesake workload's, as in a cluster.
-fn service(name: &str, selector: Value, type_: &str) -> DynamicObject {
+pub(crate) fn service(name: &str, selector: Value, type_: &str) -> DynamicObject {
     let mut m = meta(name, None, json!({}));
     m["uid"] = json!(format!("uid-svc-{name}"));
     obj(json!({"apiVersion": "v1", "kind": "Service", "metadata": m,
         "spec": {"type": type_, "selector": selector, "clusterIP": "10.0.0.1"}}))
 }
 
-fn rs(
+pub(crate) fn rs(
     name: &str,
     owner: (&str, &str),
     revision: (&str, &str),
@@ -151,7 +151,7 @@ fn line(roots: &[Node], f: &Flat) -> String {
 
 // ---- a Rollout mid-canary (Review Focus 1) ----
 
-fn rollout() -> DynamicObject {
+pub(crate) fn rollout() -> DynamicObject {
     obj(json!({"apiVersion": "argoproj.io/v1alpha1", "kind": "Rollout",
         "metadata": meta("web", None, json!({})),
         "spec": {"replicas": 4, "selector": {"matchLabels": {"app": "web"}},
@@ -163,7 +163,7 @@ fn rollout() -> DynamicObject {
             "pauseConditions": [{"reason": "CanaryPauseStep"}]}}))
 }
 
-fn rollout_objects() -> Objects {
+pub(crate) fn rollout_objects() -> Objects {
     let hash = |h: &str| json!({"app": "web", "rollouts-pod-template-hash": h});
     let mut pods: Vec<DynamicObject> = (1..=3)
         .map(|i| simple_pod(&format!("web-aaa111-x{i}"), Some(("ReplicaSet", "web-aaa111")), hash("aaa111")))
@@ -233,7 +233,7 @@ fn a_blue_green_rollout_has_active_and_preview() {
 
 // ---- a Deployment ----
 
-fn deployment(name: &str, replicas: i64, spec: Value) -> DynamicObject {
+pub(crate) fn deployment(name: &str, replicas: i64, spec: Value) -> DynamicObject {
     let mut m = meta(name, None, json!({}));
     m["annotations"] = json!({DP_REV: "3"});
     obj(json!({"apiVersion": "apps/v1", "kind": "Deployment", "metadata": m,
@@ -473,7 +473,7 @@ fn a_service_shows_the_pods_it_selects() {
 
 // ---- used by (Review Focus 2) ----
 
-fn uses_secret(secret: &str) -> Value {
+pub(crate) fn uses_secret(secret: &str) -> Value {
     pod_spec(json!([{"name": "app", "image": "app:1",
         "env": [{"name": "K", "valueFrom": {"secretKeyRef": {"name": secret, "key": "k"}}}]}]))
 }
@@ -698,14 +698,14 @@ fn secret_values_never_show() {
 
 // ---- Argo CD apps ----
 
-fn application(name: &str, destination: Value, resources: Value) -> DynamicObject {
+pub(crate) fn application(name: &str, destination: Value, resources: Value) -> DynamicObject {
     obj(json!({"apiVersion": "argoproj.io/v1alpha1", "kind": "Application",
         "metadata": {"name": name, "namespace": "argocd", "uid": format!("uid-{name}")},
         "spec": {"destination": destination},
         "status": {"sync": {"status": "Synced"}, "health": {"status": "Healthy"}, "resources": resources}}))
 }
 
-fn res(group: &str, kind: &str, ns: &str, name: &str, health: &str) -> Value {
+pub(crate) fn res(group: &str, kind: &str, ns: &str, name: &str, health: &str) -> Value {
     json!({"group": group, "version": "v1", "kind": kind, "namespace": ns, "name": name, "status": "Synced",
         "health": {"status": health}})
 }

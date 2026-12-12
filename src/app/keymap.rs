@@ -71,6 +71,10 @@ pub enum Action {
     Rollback,
     /// What is wrong with the object.
     Explain,
+    /// `x`: how the object relates to others, as a tree.
+    Xray,
+    /// `space` in a tree: fold or unfold the node.
+    Fold,
     /// `D`: what changed outside git in an Argo CD app's resource.
     Drift,
     /// Jump to the controller that owns the selected object.
@@ -206,6 +210,7 @@ pub fn table(key: KeyEvent) -> Option<Action> {
         KeyCode::Char('t') => Action::Trigger,
         KeyCode::Char('a') => Action::Abort,
         KeyCode::Char('X') => Action::Explain,
+        KeyCode::Char('x') => Action::Xray,
         KeyCode::Char('D') => Action::Drift,
         KeyCode::Char('J') => Action::JumpToOwner,
         KeyCode::Char('c') => Action::Copy,
@@ -301,6 +306,30 @@ pub fn explain(key: KeyEvent) -> Option<Action> {
         KeyCode::Char('a') => Action::Abort,
         KeyCode::Char('w') => Action::Wrap,
         KeyCode::Char('F') => Action::Fullscreen,
+        _ => return None,
+    };
+    Some(action)
+}
+
+/// Bindings in an Xray tree: looking only, no changes.
+pub fn xray(key: KeyEvent) -> Option<Action> {
+    if let Some(a) = common(key) {
+        return Some(a);
+    }
+    if key.modifiers == KeyModifiers::CONTROL && key.code == KeyCode::Char('z') {
+        return Some(Action::Faults);
+    }
+    if !plain(&key) {
+        return None;
+    }
+    let action = match key.code {
+        KeyCode::Char(' ') => Action::Fold,
+        KeyCode::Enter => Action::Enter,
+        KeyCode::Char('X') => Action::Explain,
+        KeyCode::Char('d') => Action::Describe,
+        KeyCode::Char('y') => Action::Yaml,
+        KeyCode::Char('l') => Action::Logs,
+        KeyCode::Char('r') => Action::Refresh,
         _ => return None,
     };
     Some(action)
@@ -507,5 +536,32 @@ mod tests {
         assert_eq!(table(c('2')), Some(Action::Namespace(2)), "digits in tables stay namespaces");
         assert_eq!(text(c('2')), None);
         assert_eq!(text(c('!')), None);
+    }
+
+    #[test]
+    fn x_is_xray_in_tables_and_reveal_in_text() {
+        assert_eq!(table(c('x')), Some(Action::Xray));
+        assert_eq!(text(c('x')), Some(Action::Reveal));
+        assert_eq!(logs(c('x')), None);
+        assert_eq!(explain(c('x')), None);
+    }
+
+    #[test]
+    fn xray_keys_look_and_never_change() {
+        assert_eq!(xray(c(' ')), Some(Action::Fold));
+        assert_eq!(xray(k(KeyCode::Enter)), Some(Action::Enter));
+        assert_eq!(xray(shift('X')), Some(Action::Explain));
+        assert_eq!(xray(c('d')), Some(Action::Describe));
+        assert_eq!(xray(c('y')), Some(Action::Yaml));
+        assert_eq!(xray(c('l')), Some(Action::Logs));
+        assert_eq!(xray(c('r')), Some(Action::Refresh));
+        assert_eq!(xray(ctrl('z')), Some(Action::Faults));
+        assert_eq!(xray(c('/')), Some(Action::Filter));
+        assert_eq!(xray(k(KeyCode::Esc)), Some(Action::Back));
+        for ch in ['e', 's', 'a', 'p', 't', 'u', 'x'] {
+            assert_eq!(xray(c(ch)), None, "{ch}");
+        }
+        assert_eq!(xray(ctrl('d')), None);
+        assert_eq!(xray(ctrl('k')), None);
     }
 }

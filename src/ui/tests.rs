@@ -653,12 +653,12 @@ fn help_scrolls_when_the_screen_is_too_short() {
     keys(&mut app, "?");
     let top = render_at(&mut app, 120, 24);
     assert!(top.contains("j k scroll") && top.contains("describe") && !top.contains("sort by name"), "{top}");
-    keys(&mut app, "j".repeat(40).as_str());
+    keys(&mut app, "j".repeat(50).as_str());
     let end = render_at(&mut app, 120, 24);
     assert!(end.contains("a color skin") && end.contains("quit") && !end.contains("open: pods of"), "{end}");
     // The Logs section grew a line and Commands several (:diff, :whatsnew,
-    // :can-i), so more steps up than it once took.
-    keys(&mut app, "kkkkkk");
+    // :can-i, :xray) and Pods one (x), so more steps up than it once took.
+    keys(&mut app, "kkkkkkkk");
     let up = render_at(&mut app, 120, 24);
     assert!(up.contains("sort by name"), "k scrolls back up: {up}");
 }
@@ -5319,4 +5319,72 @@ fn an_apps_explain_offers_d_on_a_finding_about_one_of_its_resources() {
     keys(&mut app, "j");
     assert!(key_grid(&app).hints().any(|h| h.key == "D" && h.what == "drift"));
     assert!(help::flat(&app).iter().any(|(k, _)| *k == "D"));
+}
+
+/// `x` on Rollout shop/web mid-canary, its tree arrived.
+fn rollout_xray() -> App {
+    use crate::model::xray::tests::rollout;
+    let ro = serde_json::to_value(rollout()).unwrap();
+    let mut app = argo_table("rollouts", &[ro]);
+    let effects = press(&mut app, KeyCode::Char('x'));
+    let [crate::app::Effect::Xray { view, .. }] = effects[..] else { panic!("{effects:?}") };
+    let g = crate::xray_gather::Gathered {
+        objects: crate::model::xray::tests::rollout_objects(),
+        notes: vec!["can't list persistentvolumeclaims: forbidden".into()],
+        namespaces: Default::default(),
+    };
+    app.update(AppEvent::Xrayed { view, merge: false, result: Ok(Box::new(g)) });
+    app
+}
+
+#[test]
+fn xray_of_a_canary_rollout() {
+    let mut app = rollout_xray();
+    insta::assert_snapshot!(render_at(&mut app, 90, 30));
+}
+
+#[test]
+fn xray_colours_by_health_and_dims_the_kind_tag() {
+    let mut app = rollout_xray();
+    let mut term = Terminal::new(TestBackend::new(90, 30)).unwrap();
+    term.draw(|f| draw(f, &mut app)).unwrap();
+    let buf = term.backend().buffer().clone();
+    let row = |text: &str| {
+        (0..buf.area.height)
+            .find(|&y| (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect::<String>().contains(text))
+            .unwrap_or_else(|| panic!("no {text:?}"))
+    };
+    let col = |y: u16, text: &str| {
+        let line: String = (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect();
+        line.find(text).map(|b| line[..b].chars().count() as u16).unwrap()
+    };
+    // The note about a refused list is a warning.
+    // (It is under the cursor: the cursor's colours of a warning.)
+    let y = row("can't list");
+    assert_eq!(buf[(col(y, "can't"), y)].fg, theme::cursor(Health::Warn).fg.unwrap());
+    // A paused canary's state is a warning; its kind tag is dim.
+    let y = row("Rollout web");
+    assert_eq!(buf[(col(y, "Rollout"), y)].fg, theme::label().fg.unwrap_or(Color::Reset));
+    assert_eq!(buf[(col(y, "Paused"), y)].fg, theme::health(Health::Warn).fg.unwrap());
+    assert!(screen_text(&buf).contains("├─ ReplicaSet web-aaa111 (stable)"));
+}
+
+#[test]
+fn xray_key_grid_offers_its_keys_and_no_changes() {
+    let mut app = rollout_xray();
+    let screen = render_at(&mut app, 160, 30);
+    let hints = grid(&screen);
+    for k in ["<space> fold", "<enter> open", "</> filter", "<^z> faults", "<X> explain", "<l> logs", "<r> refresh"] {
+        assert!(hints.contains(k), "{k}: {hints}");
+    }
+    assert!(!hints.contains("edit") && !hints.contains("delete"), "{hints}");
+    let help = crate::ui::help_for(&app);
+    assert!(help.iter().any(|(k, _)| *k == "space"));
+}
+
+fn screen_text(buf: &ratatui::buffer::Buffer) -> String {
+    (0..buf.area.height)
+        .map(|y| (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n")
 }

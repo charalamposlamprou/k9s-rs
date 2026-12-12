@@ -193,6 +193,14 @@ pub trait Cluster: Send + Sync + 'static {
         field_selector: Option<&str>,
     ) -> Result<Vec<DynamicObject>, ClusterError>;
 
+    /// The objects of `kind` with their metadata only (names, labels,
+    /// owners): no data comes, so a Secret's values never do.
+    async fn list_metadata(
+        &self,
+        kind: &ResourceKind,
+        namespace: Option<&str>,
+    ) -> Result<Vec<DynamicObject>, ClusterError>;
+
     /// Current CPU and memory use from metrics.k8s.io; `namespace`
     /// and `label_selector` are ignored for nodes. [`ClusterError::MetricsNotServed`]
     /// if the cluster has no metrics API.

@@ -75,6 +75,10 @@ impl Cluster for Disconnected {
         none()
     }
 
+    async fn list_metadata(&self, _: &ResourceKind, _: Option<&str>) -> Result<Vec<DynamicObject>, ClusterError> {
+        none()
+    }
+
     async fn usage(&self, _: UsageKind, _: Option<&str>, _: Option<&str>) -> Result<Vec<Usage>, ClusterError> {
         none()
     }
