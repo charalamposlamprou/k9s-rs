@@ -25,6 +25,8 @@ const MAX_CHILDREN: usize = 200;
 const DEFAULT_SA_USERS: usize = 50;
 /// The service account token volume the API server adds to every pod.
 const TOKEN_VOLUME: &str = "kube-api-access-";
+/// The ConfigMap the token volume reads in every namespace.
+const ROOT_CA: &str = "kube-root-ca.crt";
 const MIRROR: &str = "kubernetes.io/config.mirror";
 /// How deep an app-of-apps is expanded from the data at hand.
 const MAX_APP_DEPTH: usize = 5;
@@ -171,13 +173,21 @@ pub fn known_kind(group: &str, kind: &str) -> ResourceKind {
 
 /// The tree under `root` (a workload, pod or Service): what it runs and
 /// what that uses. A Secret, ConfigMap, PersistentVolumeClaim or
-/// ServiceAccount gets its users ([`up`]).
+/// ServiceAccount gets its users ([`up`]), an Argo CD Application its
+/// resources ([`app`]).
 pub fn down(root: &ObjectRef, objs: &Objects) -> Node {
     let ix = Index::new(objs);
-    match Target::of(&root.kind.group, &root.kind.kind) {
-        Some(_) => ix.up_ref(root, &ix.users_in(root.namespace.as_deref().unwrap_or_default())),
-        None => ix.down_ref(root),
+    let ns = root.namespace.as_deref().unwrap_or_default();
+    let (group, kind) = (root.kind.group.as_str(), root.kind.kind.as_str());
+    if Target::of(group, kind).is_some() {
+        return ix.up_ref(root, &ix.users_in(ns));
     }
+    if (group, kind) == ("argoproj.io", "Application")
+        && let Some(e) = ix.find(group, kind, ns, &root.name)
+    {
+        return ix.app_node(e.obj, &mut Vec::new());
+    }
+    ix.down_ref(root)
 }
 
 /// `target` (a Secret, ConfigMap, PersistentVolumeClaim or ServiceAccount)
@@ -500,6 +510,13 @@ fn template_spec<'a>(ix: &Index<'a>, e: Entry<'a>) -> Option<&'a Value> {
     }
 }
 
+/// A ReplicaSet a Deployment or Rollout keeps from an earlier revision,
+/// scaled to 0: its template isn't run (the owner's own template is).
+fn is_old_revision(e: Entry) -> bool {
+    let replicas = e.obj.data.pointer("/spec/replicas").and_then(Value::as_i64).unwrap_or(1);
+    e.is("apps", "ReplicaSet") && e.owner().is_some() && replicas == 0
+}
+
 /// A StatefulSet's claim templates' names: its pods' claims are `<template>-<set>-<ordinal>`.
 fn claim_templates(sts: &DynamicObject) -> Vec<String> {
     let templates = sts.data.pointer("/spec/volumeClaimTemplates").and_then(Value::as_array);
@@ -705,6 +722,8 @@ struct Index<'a> {
     owned: HashMap<&'a str, Vec<Entry<'a>>>,
     by_name: HashMap<(&'a str, &'a str, &'a str, &'a str), Entry<'a>>,
     pods: HashMap<&'a str, Vec<Entry<'a>>>,
+    /// By namespace.
+    services: HashMap<&'a str, Vec<Entry<'a>>>,
 }
 
 impl<'a> Index<'a> {
@@ -715,6 +734,7 @@ impl<'a> Index<'a> {
             owned: HashMap::new(),
             by_name: HashMap::new(),
             pods: HashMap::new(),
+            services: HashMap::new(),
         };
         for ((group, kind), list) in &objs.by_kind {
             for obj in list {
@@ -728,6 +748,8 @@ impl<'a> Index<'a> {
                 ix.by_name.insert((group, kind, e.ns(), e.name()), e);
                 if e.is("", "Pod") {
                     ix.pods.entry(e.ns()).or_default().push(e);
+                } else if e.is("", "Service") {
+                    ix.services.entry(e.ns()).or_default().push(e);
                 }
             }
         }
@@ -807,7 +829,11 @@ impl<'a> Index<'a> {
                 out.extend(claims);
                 out
             }
-            ("", "Pod") => self.pod_children(e),
+            ("", "Pod") => {
+                let (mut out, _) = self.services(e.ns(), &[&[e]]);
+                out.extend(self.pod_children(e));
+                out
+            }
             ("", "Service") => {
                 let selector = service_selector(e.obj);
                 let pods = self.pods_in(e.ns()).iter().filter(|p| selects(&selector, p.obj)).copied().collect();
@@ -867,9 +893,7 @@ impl<'a> Index<'a> {
         let mut workload = Vec::new();
         let mut per_group: Vec<Vec<Node>> = vec![Vec::new(); groups.len()];
         let with_pods = groups.iter().filter(|g| !g.is_empty()).count();
-        for svc in
-            self.objs.list("", "Service").iter().filter(|s| s.metadata.namespace.as_deref().unwrap_or_default() == ns)
-        {
+        for svc in self.services.get(ns).into_iter().flatten().map(|e| e.obj) {
             if svc.data.pointer("/spec/type").and_then(Value::as_str) == Some("ExternalName") {
                 continue;
             }
@@ -962,8 +986,9 @@ impl<'a> Index<'a> {
 
     /// Every use in `ns`: each pod's, and each workload template's.
     fn users_in(&self, ns: &str) -> Users<'a> {
-        const TEMPLATES: [(&str, &str); 6] = [
+        const TEMPLATES: [(&str, &str); 7] = [
             ("apps", "Deployment"),
+            ("apps", "ReplicaSet"),
             ("apps", "StatefulSet"),
             ("apps", "DaemonSet"),
             ("argoproj.io", "Rollout"),
@@ -989,7 +1014,7 @@ impl<'a> Index<'a> {
         for (group, kind) in TEMPLATES {
             for o in self.objs.list(group, kind) {
                 let e = Entry { group, kind, obj: o };
-                if e.ns() != ns {
+                if e.ns() != ns || is_old_revision(e) {
                     continue;
                 }
                 if let Some(spec) = template_spec(self, e) {
@@ -1023,7 +1048,11 @@ impl<'a> Index<'a> {
             tree.insert(&self.chain_up(e), &how);
         }
         if tree.branches.is_empty() {
-            root.children.push(Node::note(format!("not used by any pod in {ns}")));
+            let note = match (t, target.name.as_str()) {
+                (Target::ConfigMap, ROOT_CA) => "used by every pod's service account token".to_owned(),
+                _ => format!("not used by any pod in {ns}"),
+            };
+            root.children.push(Node::note(note));
             return root;
         }
         let default_account = t == Target::ServiceAccount && target.name == "default";

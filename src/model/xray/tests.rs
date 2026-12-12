@@ -555,7 +555,54 @@ fn each_way_of_using_is_noted() {
     assert_eq!(how("", "ServiceAccount", "web-sa").as_deref(), Some("serviceAccount"));
     assert_eq!(how("", "PersistentVolumeClaim", "busy-cache").as_deref(), Some("volume"));
     let root_ca = up(&oref("", "ConfigMap", "kube-root-ca.crt"), &objs);
-    assert_eq!(labels(&root_ca.children), ["not used by any pod in shop"], "the token volume is noise");
+    assert_eq!(
+        labels(&root_ca.children),
+        ["used by every pod's service account token"],
+        "the token volume isn't listed pod by pod, but the ConfigMap is in use"
+    );
+}
+
+#[test]
+fn a_finished_job_and_a_bare_replicaset_are_users_but_an_old_revision_is_not() {
+    let l = json!({"app": "web"});
+    let mut bare = rs("standalone", ("Deployment", "x"), (DP_REV, "1"), json!({"app": "s"}), 0, 0);
+    bare.metadata.owner_references = None;
+    bare.data["spec"]["template"]["spec"] = uses_secret("api-key");
+    let mut old = rs("web-old", ("Deployment", "web"), (DP_REV, "2"), l.clone(), 0, 0);
+    old.data["spec"]["template"]["spec"] = uses_secret("api-key");
+    let objs = Objects::default()
+        .with("batch", "Job", vec![job("migrate", None, uses_secret("api-key"), true)])
+        .with("apps", "ReplicaSet", vec![bare, old])
+        .with("apps", "Deployment", vec![deployment("web", 1, uses_secret("other"))])
+        .with("", "Pod", vec![]);
+    let tree = up(&oref("", "Secret", "api-key"), &objs);
+    assert_eq!(labels(&tree.children), ["Job migrate", "ReplicaSet standalone"]);
+    assert_eq!(tree.children[0].how.as_deref(), Some("env"), "a Complete Job still uses it");
+}
+
+#[test]
+fn a_pod_root_shows_the_services_selecting_it() {
+    let objs = Objects::default().with("", "Pod", vec![simple_pod("web-1", None, json!({"app": "web"}))]).with(
+        "",
+        "Service",
+        vec![service("web", json!({"app": "web"}), "ClusterIP"), service("db", json!({"app": "db"}), "ClusterIP")],
+    );
+    let tree = down(&oref("", "Pod", "web-1"), &objs);
+    assert_eq!(tree.children[0].label, "Service web");
+    assert!(!has(&tree, "Service db"));
+}
+
+#[test]
+fn down_on_an_application_is_its_app_tree() {
+    let a = application("shop", json!({}), json!([res("", "Service", NS, "web", "Healthy")]));
+    let objs = Objects::default().with("argoproj.io", "Application", vec![a]);
+    let r = ObjectRef {
+        kind: known_kind("argoproj.io", "Application"),
+        namespace: Some("argocd".into()),
+        name: "shop".into(),
+    };
+    let tree = down(&r, &objs);
+    assert_eq!(labels(&tree.children), ["Service shop/web"]);
 }
 
 #[test]
@@ -902,7 +949,11 @@ fn a_fifteen_hundred_pod_namespace_builds_quickly() {
     let took = start.elapsed();
     assert_eq!(labels(&deploy_tree.children), ["Service svc150", "ReplicaSet svc150-rs (current)"]);
     assert_eq!(deploy_tree.children[1].children.len(), 5);
-    assert_eq!(pod_tree.children.len(), 2, "its container and its ServiceAccount");
+    assert_eq!(
+        labels(&pod_tree.children),
+        ["Service svc150", "Container app", "ServiceAccount default"],
+        "the Service selecting it, its container and its ServiceAccount"
+    );
     assert_eq!(users.children.len(), 201, "capped, with … and N more");
     assert_eq!(users.children[200].kind, NodeKind::More(100));
     // Debug builds are ~10× slower than release; the bound is for matching
