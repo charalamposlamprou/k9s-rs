@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.41.0 — Xray: relations as a tree, both ways
+- Press `x` on a workload, Service, Argo CD app, Secret, ConfigMap, PVC or ServiceAccount (also from an Argo app's resources) to see its relations as a tree: Rollout/Deployment → ReplicaSets (stable, canary, active, preview, old) → pods → containers → the ConfigMaps, Secrets, PVCs and ServiceAccount they use, with the Services that select them.
+- On a Secret, ConfigMap, PVC or ServiceAccount, `x` shows who uses it — including workloads scaled to 0 and suspended CronJobs — so you can tell whether it's safe to change or delete.
+- `:xray <kind> [namespace|all]` shows a whole namespace at once; `space` folds, `ctrl-z` shows only problems, `/` filters, `enter`/`X`/`l` work on every node. Secret names only, never their values.
+
 ## v0.40.0 — Managed by Argo CD, and :can-i
 - Explain on any object managed by an Argo CD app now says so, e.g. `managed by Argo CD app microservice-a (self-heal on): changes made here are undone within seconds`; `enter` on that line opens the app.
 - Scale, restart, rollback, delete and edit warn you when Argo CD will undo the change (`Argo CD (self-heal) will undo this.`, or `Argo CD will recreate it.` for a delete), right in the confirmation or at the top of the editor. It only warns; nothing is blocked.
