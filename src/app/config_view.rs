@@ -147,6 +147,11 @@ impl App {
                 skin: config.skin.unwrap_or_default(),
                 aliases,
                 guardrails: config.guardrails.clone(),
+                pvc_browser_image: config
+                    .pvc_browser_image
+                    .clone()
+                    .unwrap_or_else(|| crate::config::PVC_BROWSER_IMAGE.into()),
+                pvc_browser_root: config.pvc_browser_root.unwrap_or(false),
                 ..Settings::default()
             }
         };

@@ -67,6 +67,15 @@ pub enum Pending {
         pod: String,
         containers: Vec<String>,
     },
+    /// A helper pod `name` that mounts `pvc` read-only, as the dialog said.
+    BrowsePvc {
+        namespace: String,
+        pvc: String,
+        image: String,
+        root: bool,
+        placement: crate::model::pvc_browse::Placement,
+        name: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

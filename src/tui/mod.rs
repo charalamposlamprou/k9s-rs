@@ -1356,6 +1356,15 @@ impl Executor {
             Effect::Edit(..) | Effect::Shell(_) | Effect::EditConfig { .. } | Effect::ExecLogin { .. } => {
                 unreachable!("run by the event loop")
             }
+            // Task 3 (PVC browser executor): listing the pods and answering
+            // with AppEvent::PvcBrowsePlan, and running the helper pod, come
+            // next. Until then both are logged and ignored: nothing is created.
+            Effect::PreparePvcBrowse { namespace, pvc } => {
+                tracing::warn!(%namespace, %pvc, "PVC browser: planning isn't wired yet (Task 3); ignored");
+            }
+            Effect::BrowsePvc { namespace, pvc, name, .. } => {
+                tracing::warn!(%namespace, %pvc, pod = %name, "PVC browser: running isn't wired yet (Task 3); ignored");
+            }
             Effect::SaveNamespaces { context, favorites, namespace } => {
                 self.saver.save(context, Remembered { favorites, namespace: Some(namespace) });
             }

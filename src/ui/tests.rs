@@ -5961,3 +5961,24 @@ mod pulses {
         insta::assert_snapshot!(screen);
     }
 }
+
+#[test]
+fn b_browse_is_in_the_grid_and_help_of_pvcs_only() {
+    let browse = |app: &App| key_grid(app).hints().any(|h| h.key == "b" && h.what == "browse" && h.write);
+    let help_line =
+        |app: &App| help::flat(app).iter().any(|(k, d)| *k == "b" && *d == "browse the volume (read-only helper pod)");
+    let mut pvcs = app("shop", false);
+    open_with_cells(&mut pvcs, ":pvc\n", &[("data-0", vec!["Bound"; 6])]);
+    assert!(browse(&pvcs), "{}", hint_text(&pvcs));
+    assert!(help_line(&pvcs), "{:?}", help::flat(&pvcs));
+    for cmd in [":po\n", ":deploy\n", ":pv\n", ":sts\n", ":no\n"] {
+        let mut other = app("shop", false);
+        open_with_cells(&mut other, cmd, &[("x", vec!["a"; 6])]);
+        assert!(!browse(&other), "{cmd}: {}", hint_text(&other));
+        assert!(!help::flat(&other).iter().any(|(k, _)| *k == "b"), "{cmd}");
+    }
+    let mut ro = app("shop", true);
+    open_with_cells(&mut ro, ":pvc\n", &[("data-0", vec!["Bound"; 6])]);
+    assert!(!browse(&ro), "read-only: {}", hint_text(&ro));
+    assert!(!help_line(&ro), "read-only help");
+}

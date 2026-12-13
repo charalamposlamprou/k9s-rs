@@ -772,6 +772,9 @@ fn change_cols(kk: help::KindKeys) -> Vec<Col> {
     if kk.rollout {
         extras.extend(rollout_hints());
     }
+    if kk.pvc {
+        extras.push(vec![write("b", "browse", MEDIUM)]);
+    }
     let mut workload = Vec::new();
     if kk.rollback {
         workload.push(write("^l", "rollback", MEDIUM));

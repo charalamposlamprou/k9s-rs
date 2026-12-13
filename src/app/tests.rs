@@ -9869,3 +9869,213 @@ mod pulses_view {
         assert_eq!(app.flash.as_ref().unwrap().text, "no Argo CD apps deploy into apps");
     }
 }
+
+// ---- PVC browser ------------------------------------------------------------
+
+use crate::model::pvc_browse::Placement;
+
+const HELPER: &str = "k9s-rs-browse-data-0-abcde";
+
+fn pvc_app() -> App {
+    app_on(":pvc shop\n", "shop", "data-0")
+}
+
+fn plan(placement: Result<Placement, String>) -> AppEvent {
+    AppEvent::PvcBrowsePlan {
+        context: "kind-dev".into(),
+        namespace: "shop".into(),
+        pvc: "data-0".into(),
+        placement,
+        name: HELPER.into(),
+    }
+}
+
+fn prepared(effects: &[Effect]) -> bool {
+    matches!(effects, [Effect::PreparePvcBrowse { namespace, pvc }] if namespace == "shop" && pvc == "data-0")
+}
+
+#[test]
+fn b_on_a_pvc_plans_then_confirms_then_browses() {
+    let mut app = pvc_app();
+    let effects = type_str(&mut app, "b");
+    assert!(prepared(&effects), "{effects:?}");
+    assert!(app.overlay.is_none(), "the plan comes first");
+    app.update(plan(Ok(Placement::Node("n1".into()))));
+    assert_eq!(
+        confirm_lines(&app),
+        ["Browse PVC shop/data-0? Starts pod k9s-rs-browse-data-0-abcde on n1 with image busybox:1.36, \
+          volume read-only; deleted when you leave."]
+    );
+    assert_eq!(typed(&app).0, None);
+    let effects = confirm_yes(&mut app);
+    let [Effect::BrowsePvc { namespace, pvc, image, root, placement, name }] = &effects[..] else {
+        panic!("{effects:?}")
+    };
+    assert_eq!(
+        (namespace.as_str(), pvc.as_str(), image.as_str(), *root, placement, name.as_str()),
+        ("shop", "data-0", "busybox:1.36", false, &Placement::Node("n1".into()), HELPER)
+    );
+}
+
+#[test]
+fn the_browse_confirm_starts_on_cancel_and_esc_does_nothing() {
+    let mut app = pvc_app();
+    type_str(&mut app, "b");
+    app.update(plan(Ok(Placement::Any)));
+    assert!(!typed(&app).2, "Cancel is the default");
+    assert!(app.update(key(KeyCode::Enter)).is_empty());
+    assert!(app.overlay.is_none());
+    type_str(&mut app, "b");
+    app.update(plan(Ok(Placement::Any)));
+    assert!(app.update(key(KeyCode::Esc)).is_empty());
+    assert!(app.overlay.is_none());
+}
+
+#[test]
+fn the_browse_confirm_names_any_node_the_configured_image_and_root() {
+    let mut app = pvc_app();
+    let config = crate::config::parse(
+        "pvc_browser_image = \"alpine:3.20\"\n[[context]]\nmatch = \"kind-*\"\npvc_browser_root = true\n",
+    )
+    .unwrap()
+    .0;
+    app.apply_settings(config.settings_for("kind-dev", false));
+    type_str(&mut app, "b");
+    app.update(plan(Ok(Placement::Any)));
+    assert_eq!(
+        confirm_lines(&app),
+        ["Browse PVC shop/data-0? Starts pod k9s-rs-browse-data-0-abcde on any node with image alpine:3.20 as root, \
+          volume read-only; deleted when you leave."]
+    );
+    let effects = confirm_yes(&mut app);
+    assert!(
+        matches!(&effects[..], [Effect::BrowsePvc { image, root: true, placement: Placement::Any, .. }]
+            if image == "alpine:3.20"),
+        "{effects:?}"
+    );
+}
+
+#[test]
+fn a_refused_plan_is_flashed_and_asks_nothing() {
+    let mut app = pvc_app();
+    type_str(&mut app, "b");
+    let effects = app.update(plan(Err("data-0 is ReadWriteOncePod and in use by pod web-0".into())));
+    assert!(effects.is_empty());
+    assert!(app.overlay.is_none());
+    let flash = app.flash.as_ref().unwrap();
+    assert_eq!(
+        (flash.text.as_str(), flash.level),
+        ("data-0 is ReadWriteOncePod and in use by pod web-0", FlashLevel::Warn)
+    );
+}
+
+#[test]
+fn a_plan_from_another_context_or_while_busy_opens_nothing() {
+    let mut app = pvc_app();
+    type_str(&mut app, "b");
+    let AppEvent::PvcBrowsePlan { namespace, pvc, placement, name, .. } = plan(Ok(Placement::Any)) else { panic!() };
+    app.update(AppEvent::PvcBrowsePlan { context: "other".into(), namespace, pvc, placement, name });
+    assert!(app.overlay.is_none());
+    type_str(&mut app, "?");
+    app.update(plan(Ok(Placement::Any)));
+    assert!(matches!(app.overlay, Some(Overlay::Help)), "the help stays");
+    assert_eq!(app.flash.as_ref().unwrap().text, "browse plan ready; press b again");
+}
+
+#[test]
+fn readonly_refuses_browse_before_any_effect() {
+    let mut app = readonly_app();
+    type_str(&mut app, ":pvc shop\n");
+    set_rows(&mut app, vec![row_with("data-0", "shop", |_| {})]);
+    assert!(type_str(&mut app, "b").is_empty());
+    assert!(app.overlay.is_none());
+    assert_eq!(app.flash.as_ref().unwrap().text, "read-only mode: changes are disabled");
+}
+
+#[test]
+fn a_read_only_context_refuses_browse_and_a_late_plan() {
+    let mut app = pvc_app();
+    let config = crate::config::parse("[[context]]\nmatch = \"kind-*\"\nreadonly = true\n").unwrap().0;
+    app.apply_settings(config.settings_for("kind-dev", false));
+    assert!(type_str(&mut app, "b").is_empty());
+    assert_eq!(app.flash.take().unwrap().text, "read-only mode: changes are disabled");
+    // A plan asked before the context turned read-only opens nothing.
+    app.update(plan(Ok(Placement::Any)));
+    assert!(app.overlay.is_none());
+    assert_eq!(app.flash.take().unwrap().text, "read-only mode: changes are disabled");
+}
+
+#[test]
+fn a_browse_guardrail_refuses_before_any_effect_and_a_late_plan() {
+    let mut app = guarded("prod", GuardRule::Deny, |g| g.actions = vec![GuardAction::Browse]);
+    type_str(&mut app, ":pvc shop\n");
+    set_rows(&mut app, vec![row_with("data-0", "shop", |_| {})]);
+    assert!(type_str(&mut app, "b").is_empty());
+    assert!(app.overlay.is_none());
+    assert_eq!(app.flash.take().unwrap().text, "blocked by guardrail: never delete in prod");
+    let AppEvent::PvcBrowsePlan { namespace, pvc, placement, name, .. } = plan(Ok(Placement::Any)) else { panic!() };
+    app.update(AppEvent::PvcBrowsePlan { context: "prod".into(), namespace, pvc, placement, name });
+    assert!(app.overlay.is_none());
+    assert_eq!(app.flash.take().unwrap().text, "blocked by guardrail: never delete in prod");
+}
+
+/// RF 4: a rule naming only the namespace, or only some contexts, refuses
+/// browse exactly as it refuses shell; outside it, both go ahead.
+#[test]
+fn namespace_only_and_context_only_guardrails_refuse_browse_as_they_refuse_shell() {
+    type Shape = fn(&mut Guardrail);
+    let namespace_only: Shape = |g| {
+        g.contexts = Vec::new();
+        g.namespaces = vec!["shop".into()];
+    };
+    let context_only: Shape = |_| {};
+    let cases: [(&str, Shape, &str, &str, bool); 5] = [
+        ("namespace only", namespace_only, "prod", "shop", true),
+        ("namespace only", namespace_only, "kind-dev", "shop", true),
+        ("namespace only", namespace_only, "kind-dev", "web", false),
+        ("context only", context_only, "eu-prod-1", "web", true),
+        ("context only", context_only, "kind-dev", "shop", false),
+    ];
+    for (what, shape, context, ns, refused) in cases {
+        let mut app = guarded(context, GuardRule::Deny, shape);
+        set_rows(&mut app, vec![row_with("web-1", ns, |r| r.containers = vec!["app".into()].into())]);
+        let shell = type_str(&mut app, "s");
+        type_str(&mut app, &format!(":pvc {ns}\n"));
+        set_rows(&mut app, vec![row_with("data-0", ns, |_| {})]);
+        let browse = type_str(&mut app, "b");
+        assert_eq!(shell.is_empty(), refused, "{what} {context}/{ns}: shell {shell:?}");
+        assert_eq!(browse.is_empty(), refused, "{what} {context}/{ns}: browse {browse:?}");
+    }
+}
+
+#[test]
+fn a_type_name_guardrail_asks_for_the_pvc_name_at_the_browse_confirm() {
+    let mut app = guarded("prod", GuardRule::TypeName, |g| g.actions = vec![GuardAction::Browse]);
+    type_str(&mut app, ":pvc shop\n");
+    set_rows(&mut app, vec![row_with("data-0", "shop", |_| {})]);
+    assert!(!type_str(&mut app, "b").is_empty(), "type-name: the plan still goes");
+    let AppEvent::PvcBrowsePlan { namespace, pvc, placement, name, .. } = plan(Ok(Placement::Any)) else { panic!() };
+    app.update(AppEvent::PvcBrowsePlan { context: "prod".into(), namespace, pvc, placement, name });
+    assert_eq!(typed(&app).0.as_deref(), Some("data-0"));
+    app.update(key(KeyCode::Right));
+    assert!(app.update(key(KeyCode::Enter)).is_empty(), "nothing typed");
+    type_str(&mut app, "data-0");
+    let effects = app.update(key(KeyCode::Enter));
+    assert!(matches!(&effects[..], [Effect::BrowsePvc { pvc, .. }] if pvc == "data-0"), "{effects:?}");
+}
+
+#[test]
+fn b_on_other_rows_does_nothing() {
+    for cmd in [":po shop\n", ":deploy shop\n", ":pv\n", ":sts shop\n"] {
+        let mut app = app_on(cmd, "shop", "x");
+        app.flash = None;
+        assert!(type_str(&mut app, "b").is_empty(), "{cmd}");
+        assert!(app.overlay.is_none(), "{cmd}");
+        assert!(app.flash.is_none(), "{cmd}: {:?}", app.flash);
+    }
+    // Nor in read-only, where it isn't refused either: there is nothing to refuse.
+    let mut app = readonly_app();
+    set_rows(&mut app, vec![row_with("web-1", "shop", |_| {})]);
+    assert!(type_str(&mut app, "b").is_empty());
+    assert!(app.flash.is_none(), "{:?}", app.flash);
+}
