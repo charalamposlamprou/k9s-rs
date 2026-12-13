@@ -478,7 +478,9 @@ current namespace (`pulses(apps)`), or every namespace when the scope is all (`p
   with nothing is `0`, one you may not list `no access` (left out of the headline), one
   still loading `…`; a dropped watch shows `⟳` and its age, as tables do, until it resumes.
 - **Warnings**: the Warning events of the last hour, newest first; the same reason on the
-  same object is one line with how often (`×12`); as many as fit.
+  same object is one line, whose message and how often (`×12`, shown above 1) are its newest
+  event's, not a sum: kubelet's `Failed` events for one unpullable image read `Failed ×7
+  pod/default/mypod Error: ImagePullBackOff`; as many as fit.
 - **Keys**: arrows or `h` `j` `k` `l` move across the tiles and down into the warnings; `enter`
   on a tile opens that kind's table in the same scope, with faults only (`ctrl-z`) on when the
   tile has failing or progressing rows (on `Argo CD apps → ns`: `:apps` in all namespaces,

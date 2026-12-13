@@ -243,8 +243,10 @@ pub struct Warning {
     pub object: String,
     /// The newest event's message.
     pub message: String,
-    /// How often it happened: the folded events' counts summed (an event
-    /// without one counts once).
+    /// How often the newest event happened (its series' count, else its
+    /// own, else once): kubelet's events for one failure (`Failed to pull`,
+    /// `ErrImagePull`, `ImagePullBackOff`) each count the same retries, so
+    /// a sum would count them over.
     pub count: usize,
     /// When the newest was seen, Unix seconds.
     pub last_seen: i64,
@@ -271,11 +273,12 @@ pub fn warnings(columns: &ColumnSet, events: &[RowRef], now: i64) -> Vec<Warning
             count: 0,
             last_seen: i64::MIN,
         });
-        // The API server merges repeats into one event with a count.
-        w.count += e.occurrences.map_or(1, |n| n.max(1) as usize);
+        // The count and the message are the newest event's, together. The
+        // API server merges repeats into one event with a count.
         if seen > w.last_seen {
             w.last_seen = seen;
             w.message = cell(columns, e, "MESSAGE").to_owned();
+            w.count = e.occurrences.map_or(1, |n| n.max(1) as usize);
         }
     }
     let mut list: Vec<Warning> = folded.into_values().collect();
