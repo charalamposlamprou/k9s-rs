@@ -4016,10 +4016,10 @@ fn config_opens_a_view_with_the_file_the_context_and_each_setting() {
     assert!(lines[0].ends_with("/home/me/.config/k9s-rs/config.toml"), "{lines:?}");
     assert!(lines[1].ends_with(&app.info.context), "{lines:?}");
     let readonly = lines.iter().find(|l| l.starts_with("readonly")).unwrap();
-    assert!(
-        readonly.contains(&format!("true    (from [[context]] #1 match \"*{}*\")", app.info.context)),
-        "{readonly}"
-    );
+    let squeezed = readonly.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(squeezed.contains(&format!("true (from [[context]] #1 match \"*{}*\")", app.info.context)), "{readonly}");
+    let helm = lines.iter().find(|l| l.starts_with("helm_values")).unwrap();
+    assert!(helm.contains("secrets") && helm.contains("default"), "{helm}");
     assert!(lines.iter().any(|l| l == "  dp = deployments"), "{lines:?}");
     assert!(lines.iter().any(|l| l == "  #1 deny delete on contexts *prod*: no"), "{lines:?}");
 }
@@ -9034,4 +9034,15 @@ fn d_on_two_marked_revisions_needs_only_their_records() {
     assert_eq!(top_table(&app).model.selected().unwrap().name, "2");
     let (_, records) = release_fetch(&type_str(&mut app, "D"));
     assert_eq!(records, ["secrets/sh.helm.release.v1.web.v1", "secrets/sh.helm.release.v1.web.v3"]);
+}
+
+#[test]
+fn a_config_edit_to_helm_values_applies_to_an_open_values_view() {
+    let mut app = helm_history(false, true);
+    let (view, _) = release_fetch(&type_str(&mut app, "v"));
+    app.update(AppEvent::Release { view, details: Ok(vec![release_detail(3, "1.1")]) });
+    assert!(helm_doc(&app).contains("tag: '1.1'") || helm_doc(&app).contains("tag: \"1.1\""), "{}", helm_doc(&app));
+    app.reload_config(crate::config::parse("helm_values = \"all\"\n").unwrap().0, Vec::new(), false);
+    assert!(helm_doc(&app).contains("tag: ••••"), "{}", helm_doc(&app));
+    assert!(!helm_doc(&app).contains(HELM_SECRET));
 }

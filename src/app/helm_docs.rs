@@ -74,6 +74,7 @@ impl App {
             details: Vec::new(),
             reveal: false,
             computed: false,
+            mode: self.settings.helm_values,
         };
         self.views.push(View::Text(TextView {
             id,
