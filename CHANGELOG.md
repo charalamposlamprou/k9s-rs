@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.44.0 — Helm values: hide only what looks like a secret
+- Helm values (`v`) and their changes (`D`) now hide only what looks like a secret — passwords, tokens, API keys, client secrets, connection strings, webhook URLs, private keys and similar — and show everything else in clear (env names and values, hosts, memory, flags, tolerations…).
+- Secrets are recognised by their key names (in any case or separator style), inside config files and URLs held in values, and by shape (PEM, JWT, known token prefixes like `ghp_`/`glpat-`/`xoxb-`, long random tokens).
+- New config option `helm_values`: `"secrets"` (default), `"strings"` (mask every string, as in v0.43) or `"all"` — per context too, e.g. stricter for `*prod*`. `x` still reveals everything.
+
 ## v0.43.0 — Helm values: show numbers, booleans and image references
 - Helm values (`v`) and their changes (`D`) now show numbers, booleans and image references (`image.tag`, `image.repository`, …) in clear, so `replicas: 3` and an image bump from `1.1` to `2.0` are readable at a glance.
 - Every other string value stays masked (`••••`) until you press `x`, and Secret data in manifests stays fully masked.
