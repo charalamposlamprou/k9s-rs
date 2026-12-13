@@ -274,9 +274,11 @@ impl Prompt {
                 Some((k, rest)) => (k.to_lowercase(), rest),
                 None => (first_lower.clone(), &[][..]),
             };
-            let Some(kind) = registry.lookup(&kind_word) else { return };
-            if !kind.namespaced {
-                return;
+            if !matches!(kind_word.as_str(), "pulses" | "pulse") {
+                let Some(kind) = registry.lookup(&kind_word) else { return };
+                if !kind.namespaced {
+                    return;
+                }
             }
             // A flag eats the word after it; any other word is a namespace
             // (or a filter or selector) already given.
@@ -569,6 +571,19 @@ mod tests {
         assert_eq!(names(&p), ["apps", "api-gateway"]);
         assert!(p.suggestions.iter().all(|s| s.tag == Tag::Namespace));
         assert_eq!(p.ghost(), "ps");
+    }
+
+    #[test]
+    fn pulses_completes_a_namespace_once() {
+        for cmd in ["pulses ", "pulse "] {
+            let (p, _) = typed_args(cmd);
+            assert_eq!(names(&p)[..3], ["all", "shop", "default"], "{cmd}");
+            assert!(p.suggestions.iter().all(|s| s.tag == Tag::Namespace));
+        }
+        let (p, _) = typed_args("pulses ap");
+        assert_eq!(names(&p), ["apps", "api-gateway"]);
+        let (p, _) = typed_args("pulses shop ");
+        assert!(p.suggestions.is_empty());
     }
 
     #[test]
