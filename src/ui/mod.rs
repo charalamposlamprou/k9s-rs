@@ -61,6 +61,8 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         Some(View::Logs(l)) => logs::draw(frame.buffer_mut(), body, l),
         Some(View::Explain(e)) => explain::draw(frame.buffer_mut(), body, e),
         Some(View::Xray(x)) => xray::draw(frame.buffer_mut(), body, x),
+        // Drawn in its own module (M18 task 3); blank until then.
+        Some(View::Pulses(_)) => {}
         None => {
             if let Some(name) = app.waiting_for() {
                 let line = Line::styled(crate::app::waiting_text(name), theme::label());
@@ -1077,7 +1079,7 @@ fn key_grid(app: &App) -> KeyGrid {
                 col(MEDIUM, [hint("r", "refresh", MEDIUM)]),
             ]);
         }
-        None => mv.push(col(ALWAYS, [command])),
+        Some(View::Pulses(_)) | None => mv.push(col(ALWAYS, [command])),
     }
     let writes = |c: &Vec<Col>| c.iter().flat_map(|c| &c.cells).filter(|h| h.write).count();
     let all = change.iter().map(|c| c.cells.len()).sum::<usize>();

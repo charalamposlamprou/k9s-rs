@@ -4,7 +4,7 @@ use std::collections::{BTreeSet, HashMap, VecDeque};
 
 use regex::{Regex, RegexBuilder};
 
-use super::{Effect, ViewId};
+use super::{Effect, PulsesView, ViewId};
 use crate::cluster::LogTarget;
 use crate::feed::{PodCounts, WatchHealth};
 use crate::model::argo;
@@ -1403,6 +1403,7 @@ pub enum View {
     Logs(LogView),
     Explain(ExplainView),
     Xray(XrayView),
+    Pulses(PulsesView),
 }
 
 impl View {
@@ -1413,6 +1414,7 @@ impl View {
             View::Logs(l) => l.id,
             View::Explain(e) => e.id,
             View::Xray(x) => x.id,
+            View::Pulses(p) => p.id,
         }
     }
 
@@ -1423,6 +1425,7 @@ impl View {
             View::Logs(l) => l.title(),
             View::Explain(e) => e.title(),
             View::Xray(x) => x.title(),
+            View::Pulses(p) => p.title(),
         }
     }
 }

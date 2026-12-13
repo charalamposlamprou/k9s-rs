@@ -366,6 +366,7 @@ fn view_section(app: &App) -> Section {
             ]);
             "Xray".to_owned()
         }
+        Some(View::Pulses(_)) => "Pulses".to_owned(),
         None => "Resources".to_owned(),
     };
     // Only while it does something, as the key grid.

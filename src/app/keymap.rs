@@ -19,6 +19,9 @@ pub enum Action {
     PageDown,
     Top,
     Bottom,
+    /// Pulses: focus the tile to the left or right.
+    Left,
+    Right,
     Filter,
     // Tables
     /// Scroll the columns by one, or to the end / the start.
@@ -348,6 +351,32 @@ pub fn xray(key: KeyEvent) -> Option<Action> {
     Some(action)
 }
 
+/// Bindings in Pulses: moving between tiles and warnings, opening, reading
+/// again. Looking only: no changes, and no `/`.
+pub fn pulses(key: KeyEvent) -> Option<Action> {
+    if plain(&key) && key.code == KeyCode::Char('/') {
+        return None;
+    }
+    match key.code {
+        KeyCode::Char('h') if plain(&key) => return Some(Action::Left),
+        KeyCode::Char('l') if plain(&key) => return Some(Action::Right),
+        KeyCode::Left if key.modifiers.is_empty() => return Some(Action::Left),
+        KeyCode::Right if key.modifiers.is_empty() => return Some(Action::Right),
+        _ => {}
+    }
+    if let Some(a) = common(key) {
+        return Some(a);
+    }
+    if !plain(&key) {
+        return None;
+    }
+    match key.code {
+        KeyCode::Enter => Some(Action::Enter),
+        KeyCode::Char('r') => Some(Action::Refresh),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -411,6 +440,26 @@ mod tests {
             assert_eq!(map(c('/')), Some(Action::Filter));
             assert_eq!(map(c('?')), Some(Action::Help));
             assert_eq!(map(k(KeyCode::Esc)), Some(Action::Back));
+        }
+    }
+
+    #[test]
+    fn pulses_keys_move_open_and_refresh_but_change_nothing() {
+        assert_eq!(pulses(c('h')), Some(Action::Left));
+        assert_eq!(pulses(k(KeyCode::Left)), Some(Action::Left));
+        assert_eq!(pulses(c('l')), Some(Action::Right));
+        assert_eq!(pulses(k(KeyCode::Right)), Some(Action::Right));
+        assert_eq!(pulses(c('j')), Some(Action::Down));
+        assert_eq!(pulses(k(KeyCode::Up)), Some(Action::Up));
+        assert_eq!(pulses(k(KeyCode::Enter)), Some(Action::Enter));
+        assert_eq!(pulses(c('r')), Some(Action::Refresh));
+        assert_eq!(pulses(c('?')), Some(Action::Help));
+        assert_eq!(pulses(k(KeyCode::Esc)), Some(Action::Back));
+        assert_eq!(pulses(c(':')), Some(Action::Command));
+        // `/` is not used here, and nothing writes.
+        assert_eq!(pulses(c('/')), None);
+        for key in [ctrl('d'), ctrl('k'), ctrl('l'), c('e'), c('s'), c('t'), c('u'), shift('R')] {
+            assert_eq!(pulses(key), None, "{key:?}");
         }
     }
 

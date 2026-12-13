@@ -9,6 +9,7 @@ mod helm_docs;
 pub mod keymap;
 pub mod overlay;
 pub mod prompt;
+mod pulses;
 pub mod views;
 mod xray;
 
@@ -51,6 +52,8 @@ pub use views::{
     ExplainView, HelmDoc, HelmText, LogLine, LogView, ObjectRef, TableMode, TableView, TextKind, TextView, View,
     XrayView, combined_selector, explain_title,
 };
+
+pub use pulses::{PulseFocus, PulseTile, PulsesView, TileFeed};
 
 pub type ViewId = u64;
 
@@ -1181,6 +1184,7 @@ impl App {
             View::Logs(_) => (2, 0, 0),
             View::Explain(_) => (3, 0, 0),
             View::Xray(_) => (4, 0, 0),
+            View::Pulses(_) => (5, 0, 0),
         })
     }
 
@@ -1190,7 +1194,7 @@ impl App {
         match self.top() {
             Some(View::Text(_) | View::Logs(_) | View::Explain(_)) => true,
             Some(View::Table(t)) => t.mode == TableMode::Resource && t.kind.is("", "events"),
-            Some(View::Xray(_)) | None => false,
+            Some(View::Xray(_) | View::Pulses(_)) | None => false,
         }
     }
 
@@ -1323,8 +1327,10 @@ impl App {
                 if !self.registry.has_metrics() && !self.probed {
                     // The API went away: the columns do too.
                     for v in &mut self.views {
-                        if let View::Table(t) = v {
-                            t.model.set_usage(None);
+                        match v {
+                            View::Table(t) => t.model.set_usage(None),
+                            View::Pulses(p) => p.tiles.iter_mut().for_each(|t| t.feed.model.set_usage(None)),
+                            _ => {}
                         }
                     }
                 }
@@ -1363,6 +1369,17 @@ impl App {
                 return effects;
             }
             AppEvent::Rows { view, rows, relist, at } => {
+                // A pulses tile's: counted, never highlighted.
+                if let Some(feed) = self.tile_feed(view) {
+                    let first = !feed.model.loaded();
+                    feed.model.set_rows(rows);
+                    self.advance_clock(at);
+                    self.dirty = true;
+                    if first {
+                        self.poll_usage_loaded(view);
+                    }
+                    return Vec::new();
+                }
                 let mut first = false;
                 // Only an app's resources need the child apps' health.
                 let managed = self.views.iter().any(
@@ -1401,7 +1418,10 @@ impl App {
                 return effects;
             }
             AppEvent::Columns { view, columns } => {
-                if let Some(t) = self.table_by_id(view) {
+                if let Some(feed) = self.tile_feed(view) {
+                    feed.model = TableModel::new(columns);
+                    self.dirty = true;
+                } else if let Some(t) = self.table_by_id(view) {
                     let filter = t.model.filter().map(|f| f.raw.clone());
                     let faults = t.model.faults_only();
                     let mut old = std::mem::replace(&mut t.model, TableModel::new(columns));
@@ -1412,7 +1432,10 @@ impl App {
                 }
             }
             AppEvent::WatchHealth { view, health } => {
-                if let Some(t) = self.table_by_id(view) {
+                if let Some(feed) = self.tile_feed(view) {
+                    feed.health = health;
+                    self.dirty = true;
+                } else if let Some(t) = self.table_by_id(view) {
                     t.health = health;
                     self.dirty = true;
                 }
@@ -1456,9 +1479,9 @@ impl App {
                 let (ok, discovered) = (rows.is_ok(), self.registry.has_metrics());
                 let clock = self.clock;
                 if generation == self.usage_generation
-                    && let Some(t) = self.table_by_id(view)
+                    && let Some(model) = self.model_by_id(view)
                 {
-                    t.model.set_usage(rows.as_deref().ok());
+                    model.set_usage(rows.as_deref().ok());
                     self.dirty = true;
                     if ok && !discovered && !self.probed {
                         // Installed since discovery: poll on from now.
@@ -1820,13 +1843,7 @@ impl App {
     /// polled last), else a probe every 60 s in case they are installed
     /// later. A failed probe shows nothing.
     fn poll_usage(&mut self, now: Instant) -> Vec<Effect> {
-        let Some(View::Table(t)) = self.views.last() else { return Vec::new() };
-        // Not before the first LIST is in: the poll must not compete with it.
-        if !t.model.loaded() {
-            return Vec::new();
-        }
-        let Some(kind) = usage_kind(t) else { return Vec::new() };
-        let (view, namespace, label_selector) = (t.id, t.namespace.clone(), usage_selector(t));
+        let Some((view, kind, namespace, label_selector)) = self.usage_target() else { return Vec::new() };
         if self.registry.has_metrics() || self.probed {
             if self.usage_due.is_some_and(|(id, at)| id == view && now < at) {
                 return Vec::new();
@@ -1847,16 +1864,33 @@ impl App {
     fn poll_usage_loaded(&mut self, id: ViewId) {
         let served = self.registry.has_metrics() || self.probed;
         if served
-            && let Some(View::Table(t)) = self.views.last()
-            && t.id == id
-            && let Some(kind) = usage_kind(t)
+            && let Some((view, kind, namespace, label_selector)) = self.usage_target()
+            && view == id
         {
             self.usage_generation += 1;
             self.usage_due = self.clock.map(|c| (id, c + USAGE_EVERY));
-            let (namespace, label_selector, generation) =
-                (t.namespace.clone(), usage_selector(t), self.usage_generation);
+            let generation = self.usage_generation;
             self.queued.push(Effect::PollUsage { view: id, kind, namespace, label_selector, generation });
         }
+    }
+
+    /// What the view on top polls usage for, once its list is in (the poll
+    /// must not compete with it): a pods or nodes table's, or Pulses' nodes
+    /// tile's (by its watch's id). The id, kind, namespace and selector.
+    fn usage_target(&self) -> Option<(ViewId, UsageKind, Option<String>, Option<String>)> {
+        match self.views.last()? {
+            View::Table(t) if t.model.loaded() => Some((t.id, usage_kind(t)?, t.namespace.clone(), usage_selector(t))),
+            View::Pulses(p) => Some((p.nodes_loaded()?, UsageKind::Nodes, None, None)),
+            _ => None,
+        }
+    }
+
+    /// The rows of a table, or of a pulses tile, by its watch's id.
+    fn model_by_id(&mut self, id: ViewId) -> Option<&mut TableModel> {
+        if self.tile_feed(id).is_some() {
+            return self.tile_feed(id).map(|f| &mut f.model);
+        }
+        self.table_by_id(id).map(|t| &mut t.model)
     }
 
     /// Moves the clock on to `at` (never back) and returns it.
@@ -1937,6 +1971,7 @@ impl App {
             Some(View::Logs(_)) => keymap::logs(key),
             Some(View::Explain(_)) => keymap::explain(key),
             Some(View::Xray(_)) => keymap::xray(key),
+            Some(View::Pulses(_)) => keymap::pulses(key),
         };
         let Some(action) = action else { return Vec::new() };
         match action {
@@ -1959,6 +1994,7 @@ impl App {
                     Some(View::Logs(_)) => self.logs_action(action),
                     Some(View::Explain(_)) => self.explain_action(action),
                     Some(View::Xray(_)) => self.xray_action(action),
+                    Some(View::Pulses(_)) => self.pulses_action(action),
                 };
             }
         }
@@ -3321,7 +3357,8 @@ impl App {
                 l.resume();
             }
             Some(View::Xray(x)) => x.set_filter(raw),
-            Some(View::Explain(_)) | None => {}
+            // Pulses has no filter.
+            Some(View::Explain(_) | View::Pulses(_)) | None => {}
         }
     }
 
@@ -3443,6 +3480,11 @@ impl App {
                 (Vec::new(), false)
             }
             Ok(Some(Command::Xray { kind, namespace })) => (self.xray_command(&kind, namespace), false),
+            Ok(Some(Command::Pulses)) if self.server_version == ServerVersion::NoContext => {
+                self.flash_error("pick a context first");
+                (Vec::new(), false)
+            }
+            Ok(Some(Command::Pulses)) => (self.open_pulses(), false),
             Ok(Some(Command::Helm { .. })) if self.server_version == ServerVersion::NoContext => {
                 self.flash_error("pick a context first");
                 (Vec::new(), false)
@@ -3497,7 +3539,7 @@ impl App {
 
     fn stop_all(&mut self) -> Vec<Effect> {
         self.overlay = None;
-        self.views.drain(..).map(|v| Effect::Unwatch(v.id())).collect()
+        self.views.drain(..).flat_map(|v| unwatch(&v)).collect()
     }
 
     /// Replaces the view stack with a table of `name`.
@@ -3609,7 +3651,7 @@ impl App {
     fn back(&mut self) -> Vec<Effect> {
         if self.views.len() > 1 {
             let v = self.views.pop().expect("checked");
-            return vec![Effect::Unwatch(v.id())];
+            return unwatch(&v);
         }
         Vec::new()
     }
@@ -4458,6 +4500,8 @@ impl App {
         settings: Settings,
         remembered: Remembered,
     ) -> Vec<Effect> {
+        // Pulses on top is opened again on the new cluster, fresh.
+        let pulses = matches!(self.views.last(), Some(View::Pulses(_)));
         let mut effects = self.stop_all();
         // Ids stay unique across clusters, so a late event from the old
         // one can't land on a new view.
@@ -4493,8 +4537,19 @@ impl App {
         self.contexts = contexts;
         self.flash_info(format!("switched to {}", self.info.context));
         effects.extend(self.start());
+        if pulses {
+            effects.extend(self.open_pulses());
+        }
         effects.push(Effect::SetSkin(self.settings.skin));
         effects
+    }
+}
+
+/// What stops everything `v` runs: its watch, or each of a pulses view's.
+fn unwatch(v: &View) -> Vec<Effect> {
+    match v {
+        View::Pulses(p) => p.watch_ids().into_iter().map(Effect::Unwatch).collect(),
+        v => vec![Effect::Unwatch(v.id())],
     }
 }
 
