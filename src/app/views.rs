@@ -10,6 +10,7 @@ use crate::feed::{PodCounts, WatchHealth};
 use crate::model::argo;
 use crate::model::explain::{Evidence, Finding};
 use crate::model::filter::Filter;
+use crate::model::helm;
 use crate::model::pod_status::LastTermination;
 pub use crate::model::registry::ObjectRef;
 use crate::model::registry::ResourceKind;
@@ -56,7 +57,7 @@ pub enum TableMode {
 
 impl TableMode {
     /// A history: rows are revisions (or deploys), newest first, the one
-    /// running led by `●`.
+    /// running led by `◆`.
     pub fn is_history(&self) -> bool {
         matches!(self, Self::AppHistory { .. } | Self::WorkloadHistory { .. } | Self::ReleaseHistory { .. })
     }
@@ -175,6 +176,63 @@ pub enum TextKind {
     CanI,
     /// `D`: an Argo CD app's resource against what was last applied to it.
     Drift,
+    /// `m`, `n`, `v` or `D` on a Helm release's revision: built from its
+    /// record(s), which only the view keeps ([`HelmText`]).
+    Helm(HelmDoc),
+}
+
+/// Which of a Helm revision's documents a view shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HelmDoc {
+    Manifest,
+    Notes,
+    Values,
+    /// Two revisions: what changed from the first to the second.
+    Compare,
+}
+
+/// A Helm document view's revision(s): what was read of them, kept while
+/// the view is open and dropped with it, and how they are shown. Nothing
+/// of them is logged (`ReleaseDetail`'s `Debug` prints none of it).
+#[derive(Debug)]
+pub struct HelmText {
+    pub doc: HelmDoc,
+    pub release: String,
+    /// The revisions shown, older first, and their records.
+    pub revisions: Vec<i64>,
+    pub records: Vec<ObjectRef>,
+    /// As read, in the order of `records`; empty until read (or when the
+    /// read failed).
+    pub details: Vec<helm::ReleaseDetail>,
+    /// `x`: values shown as they are, in this view only, until it is left.
+    pub reveal: bool,
+    /// `a`, in values: the chart's defaults with the user's merged in.
+    pub computed: bool,
+}
+
+impl HelmText {
+    pub fn title(&self) -> String {
+        let first = self.revisions.first().copied().unwrap_or_default();
+        let last = self.revisions.last().copied().unwrap_or_default();
+        match self.doc {
+            HelmDoc::Manifest => helm::manifest_title(&self.release, last),
+            HelmDoc::Notes => helm::notes_title(&self.release, last),
+            HelmDoc::Values => helm::values_title(&self.release, last, self.computed),
+            HelmDoc::Compare => helm::compare_title(&self.release, first, last),
+        }
+    }
+
+    /// The document as it is to be shown now; `None` until read.
+    pub fn document(&self) -> Option<String> {
+        let reveal = self.reveal;
+        Some(match (self.doc, &self.details[..]) {
+            (HelmDoc::Manifest, [d]) => helm::manifest_doc(d, reveal),
+            (HelmDoc::Notes, [d]) => helm::notes_doc(d, reveal),
+            (HelmDoc::Values, [d]) => helm::values_doc(d, self.computed, reveal),
+            (HelmDoc::Compare, [a, b]) => helm::compare_doc(a, b, reveal),
+            _ => return None,
+        })
+    }
 }
 
 /// `/` in a text view: matches are highlighted, `n`/`N` jump between them.
@@ -220,6 +278,8 @@ pub struct TextView {
     /// Bring the current match into view on the next frame, once the
     /// height is known.
     pub reveal_match: bool,
+    /// A Helm document view's revision(s).
+    pub helm: Option<Box<HelmText>>,
 }
 
 impl TextView {
@@ -231,6 +291,7 @@ impl TextView {
             TextKind::Config => return "config".into(),
             TextKind::WhatsNew => return "what's new".into(),
             TextKind::CanI => return format!("can-i {}", self.target.name),
+            TextKind::Helm(_) => return self.helm.as_ref().map(|h| h.title()).unwrap_or_default(),
             TextKind::Drift => {
                 let t = &self.target;
                 return match &t.namespace {
@@ -240,6 +301,25 @@ impl TextView {
             }
         };
         format!("{what} {}", self.target.label().split_once(' ').map_or("", |(_, n)| n))
+    }
+
+    /// A Helm document view's document, made again as it is to be shown
+    /// now (nothing until its revisions are read).
+    pub fn show_helm(&mut self) {
+        if let Some(text) = self.helm.as_ref().and_then(|h| h.document()) {
+            self.set_text(&text);
+        }
+    }
+
+    /// What it shows now: `text`, its lines searched again.
+    pub fn set_text(&mut self, text: &str) {
+        self.lines = text.lines().map(str::to_owned).collect();
+        self.error = None;
+        let raw = self.search.as_ref().map(|s| s.raw.clone());
+        if let Some(raw) = raw {
+            self.set_search(&raw);
+        }
+        self.scroll(0);
     }
 
     pub fn scroll(&mut self, delta: isize) {
@@ -1367,6 +1447,7 @@ mod tests {
             wrap: false,
             search: None,
             reveal_match: false,
+            helm: None,
         }
     }
 

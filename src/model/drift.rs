@@ -406,7 +406,7 @@ fn cut(s: &str) -> String {
 }
 
 /// The lines removed (`-`) and added (`+`) from `a` to `b`, unchanged ones left out.
-fn line_diff(a: &str, b: &str) -> Vec<(char, String)> {
+pub(crate) fn line_diff(a: &str, b: &str) -> Vec<(char, String)> {
     let (a, b): (Vec<&str>, Vec<&str>) = (a.lines().collect(), b.lines().collect());
     let prefix = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
     let suffix = a[prefix..].iter().rev().zip(b[prefix..].iter().rev()).take_while(|(x, y)| x == y).count();

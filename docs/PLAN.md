@@ -31,7 +31,7 @@ clean-room rewrite: no k9s code, config formats or visuals are copied.
 | 16 | Pod tools: attach, wide columns, PVC browser | not started | |
 | 17 | Xray: a workload's object tree | not started | |
 | 18 | Pulses: a cluster summary dashboard | not started | |
-| 19 | Helm inspector | not started | |
+| 19 | Helm inspector: a revision's manifest, notes, values and changes (read-only: no rollback or uninstall) | done | |
 | 20 | Argo CD and Argo Rollouts: tables, managed resources, explain, refresh/sync/terminate | done | |
 | 21 | Plugins, hotkeys, session timeline | not started | |
 | 22 | Parity fixes: missing times, recent restarts, kind-aware keys, events order, current namespace, logs notice, workload STATUS | done | |
@@ -689,12 +689,15 @@ snapshots and a kind run pasted into its PR.
   existing watches; `enter` on a tile opens that view filtered to the faults.
 
 ### M19: Helm inspector
-- `:helm [ns]` lists releases (read from Helm's release Secrets, decoded locally; never shows
-  other Secret data): name, chart, version, app version, status, revision, updated.
-- `enter` shows the history; `v` values (user-supplied, `a` for all), `m` the manifest,
-  `n` the notes. Rollback to a revision and uninstall are changes: confirmed, read-only
-  refused, guardrails (actions `rollback`, `delete`). They shell out to `helm` if present;
-  without it they say so and the inspector stays read-only.
+- Done, read-only. `:helm [ns]` lists releases (read from Helm's release Secrets, and
+  ConfigMaps, decoded locally): name, chart, version, app version, status, revision, updated;
+  `enter` shows the history.
+- On a revision: `m` the manifest (Secret values masked), `n` the notes, `v` the values
+  (user-supplied, `a` computed), `D` what changed from the previous revision (or the two marked
+  with `space`). Every value masked until `x` (asks first; leaving the view masks again); `r`
+  reads the record again. The record is read (one get, 5 s) when the view opens and kept only
+  while it is open; never logged.
+- Not done, by decision: rollback and uninstall (changes; use `helm`).
 
 ### M20: Argo CD and Argo Rollouts
 - Done. Recognised per kind, when `applications.argoproj.io` / `rollouts.argoproj.io` is served;

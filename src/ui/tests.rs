@@ -3683,6 +3683,10 @@ fn every_key_in_the_grid_is_in_help_with_its_meaning() {
     keys(&mut helm, "\n");
     rows_on_top(&mut helm, release_revisions());
     check(&helm, "a release's history");
+    for k in ["m", "n", "v", "D"] {
+        let app = helm_doc(k);
+        check(&app, &format!("a release's {k}"));
+    }
 }
 
 /// A Secret's YAML on top.
@@ -5083,12 +5087,12 @@ fn the_current_deploy_is_marked_only_when_it_is_the_synced_revision() {
     let mut app = argo_table("applications", std::slice::from_ref(&obj));
     keys(&mut app, "h");
     watched(&mut app, &obj);
-    assert!(!lead(&mut app).contains('●'), "{}", render_at(&mut app, 120, 8));
+    assert!(!lead(&mut app).contains('◆'), "{}", render_at(&mut app, 120, 8));
     obj["status"]["sync"]["revision"] = serde_json::json!("75e500a45dccde4f55b79a64e222e0eda9cf155e");
     watched(&mut app, &obj);
-    assert!(lead(&mut app).contains('●'), "{}", render_at(&mut app, 120, 8));
+    assert!(lead(&mut app).contains('◆'), "{}", render_at(&mut app, 120, 8));
     let second = render_at(&mut app, 120, 8).lines().nth(4).unwrap().chars().take(4).collect::<String>();
-    assert!(!second.contains('●'), "only the newest");
+    assert!(!second.contains('◆'), "only the newest");
 }
 
 // ---- a workload's and a Helm release's history -------------------------------
@@ -5178,6 +5182,10 @@ fn release_revisions() -> Vec<crate::model::row::RowRef> {
             .into(),
             health,
             current: status == "deployed",
+            record: Some(Box::new(crate::model::helm::RecordRef {
+                secret: true,
+                name: format!("sh.helm.release.v1.web.v{v}"),
+            })),
             ..Row::default()
         })
     };
@@ -5229,6 +5237,112 @@ fn h_history_is_offered_on_workloads_and_their_explain_and_c_in_their_history() 
     keys(&mut helm, "\n");
     assert_eq!(grid_hint(&helm, "c").as_deref(), Some("copy revision"));
     assert_eq!(grid_hint(&helm, "enter"), None);
+}
+
+const HELM_SECRET: &str = "s3cr3t-value";
+
+/// Web's `revision`, decoded from its record: the secret in the user's
+/// values, the manifest's Secret and the notes.
+fn release_detail(revision: i64, tag: &str) -> crate::model::helm::ReleaseDetail {
+    use base64::Engine;
+    let release = serde_json::json!({
+        "name": "web", "namespace": "shop", "version": revision,
+        "info": {"status": "deployed", "notes": format!("Visit http://web.local\nPassword: {HELM_SECRET}")},
+        "chart": {"values": {"image": {"repository": "nginx", "tag": "1.0"}, "replicas": 1}},
+        "config": {"image": {"tag": tag}, "db": {"password": HELM_SECRET}},
+        "manifest": format!(
+            "---\n# Source: web/templates/secret.yaml\napiVersion: v1\nkind: Secret\nmetadata:\n  name: db\n  namespace: shop\n\
+             stringData:\n  password: {HELM_SECRET}\n---\n# Source: web/templates/cm.yaml\napiVersion: v1\nkind: ConfigMap\n\
+             metadata:\n  name: web\n  namespace: shop\ndata:\n  tag: \"{tag}\"\n"
+        ),
+    });
+    let record: kube::core::DynamicObject = serde_json::from_value(serde_json::json!({
+        "apiVersion": "v1", "kind": "ConfigMap",
+        "metadata": {"name": format!("sh.helm.release.v1.web.v{revision}"), "namespace": "shop",
+            "labels": {"owner": "helm", "name": "web", "version": revision.to_string()}},
+        "data": {"release": base64::engine::general_purpose::STANDARD.encode(release.to_string())},
+    }))
+    .unwrap();
+    crate::model::helm::decode_detail(&record).unwrap()
+}
+
+/// `:helm`, web's history, then `k` on its newest revision, read.
+fn helm_doc(k: &str) -> App {
+    let mut app = helm_releases();
+    keys(&mut app, "j\n");
+    rows_on_top(&mut app, release_revisions());
+    let effects = press(&mut app, KeyCode::Char(k.chars().next().unwrap()));
+    let [crate::app::Effect::FetchRelease { view, records }] = &effects[..] else { panic!("{effects:?}") };
+    let details = match records.len() {
+        1 => vec![release_detail(3, "1.1")],
+        _ => vec![release_detail(2, "1.0"), release_detail(3, "1.1")],
+    };
+    app.update(AppEvent::Release { view: *view, details: Ok(details) });
+    app
+}
+
+#[test]
+fn a_releases_history_offers_m_n_v_d_and_marks() {
+    let mut app = helm_releases();
+    keys(&mut app, "j\n");
+    rows_on_top(&mut app, release_revisions());
+    for (k, what) in [("m", "manifest"), ("n", "notes"), ("v", "values"), ("D", "compare"), ("space", "mark")] {
+        assert_eq!(grid_hint(&app, k).as_deref(), Some(what), "{k}");
+    }
+    for k in ["m", "n", "v", "D", "space"] {
+        assert!(help::flat(&app).iter().any(|(hk, _)| hk.split_whitespace().any(|t| t == k)), "{k}");
+    }
+    // Two marked: shown as marked.
+    keys(&mut app, " j ");
+    let screen = render_at(&mut app, 120, 10);
+    assert!(screen.contains("[2 marked]"), "{screen}");
+    // The deployed revision's lead is `◆`; a mark is `●`, in the gutter.
+    let row = |rev: &str| {
+        screen.lines().find(|l| l.contains(&format!("  {rev}  "))).unwrap().trim_start_matches('"').to_owned()
+    };
+    assert!(row("3").starts_with("│●") && !row("3").contains('◆'), "{screen}");
+    assert!(row("2").starts_with("│  ◆") && !row("2").contains('●'), "{screen}");
+    assert!(row("1").starts_with("▌●"), "{screen}");
+    insta::assert_snapshot!("helm_release_history_marked", screen);
+}
+
+#[test]
+fn a_helm_document_offers_x_r_and_in_values_a() {
+    for k in ["m", "n", "v", "D"] {
+        for readonly in [false, true] {
+            let mut app = helm_doc(k);
+            app.readonly = readonly;
+            assert_eq!(grid_hint(&app, "x").as_deref(), Some("reveal"), "{k}");
+            assert_eq!(grid_hint(&app, "r").as_deref(), Some("re-read"), "{k}");
+            assert_eq!(grid_hint(&app, "e"), None, "{k}: nothing to edit");
+            let a = grid_hint(&app, "a");
+            assert_eq!(a.as_deref(), (k == "v").then_some("computed"), "{k}");
+            let help = help::flat(&app);
+            assert!(help.iter().any(|(hk, d)| *hk == "x" && d.contains("reveal")), "{k}: {help:?}");
+            assert_eq!(help.iter().any(|(hk, _)| *hk == "a"), k == "v", "{k}: {help:?}");
+            assert!(!help.iter().any(|(hk, _)| *hk == "e"), "{k}: {help:?}");
+        }
+    }
+    let mut app = helm_doc("v");
+    keys(&mut app, "a");
+    assert_eq!(grid_hint(&app, "a").as_deref(), Some("user"));
+}
+
+#[test]
+fn helm_documents_are_drawn_masked() {
+    for (k, name) in [("m", "helm_manifest"), ("n", "helm_notes"), ("v", "helm_values"), ("D", "helm_compare")] {
+        let mut app = helm_doc(k);
+        let screen = render_at(&mut app, 100, 20);
+        assert!(!screen.contains(HELM_SECRET), "{screen}");
+        insta::assert_snapshot!(name, screen);
+    }
+    // Computed: the chart's defaults too, masked.
+    let mut app = helm_doc("v");
+    keys(&mut app, "a");
+    let screen = render_at(&mut app, 100, 20);
+    assert!(screen.contains("values: web rev 3 (computed)"), "{screen}");
+    assert!(screen.contains("repository: ••••"), "{screen}");
+    assert!(!screen.contains(HELM_SECRET), "{screen}");
 }
 
 #[test]

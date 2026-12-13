@@ -3,12 +3,13 @@
 //! Nothing here talks to the cluster.
 //!
 //! A record holds the release's values, which may be secrets. Decoding
-//! keeps only the chart's name and versions and the revision's status,
-//! description and time ([`ReleaseInfo`]); nothing else is kept, shown or
-//! logged.
+//! for the lists keeps only the chart's name and versions and the
+//! revision's status, description and time ([`ReleaseInfo`]); nothing else
+//! is kept, shown or logged. One revision's manifest, notes and values are
+//! decoded only when asked for ([`decode_detail`]), and shown masked.
 
 use std::collections::{BTreeMap, HashMap};
-use std::io::Read;
+use std::io::{BufReader, Read};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -16,9 +17,25 @@ use flate2::read::GzDecoder;
 use k8s_openapi::jiff::Timestamp;
 use kube::core::DynamicObject;
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
 
 use crate::model::columns::{ColKind, ColumnSet};
 use crate::model::row::{Health, Row, RowRef};
+
+mod detail;
+
+pub use detail::{
+    ReleaseDetail, compare_doc, compare_title, decode_detail, manifest_doc, manifest_title, no_previous, notes_doc,
+    notes_title, values_doc, values_title,
+};
+
+/// Where a revision's record is: a Secret (Helm's default) or a ConfigMap,
+/// by name in the release's namespace.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordRef {
+    pub secret: bool,
+    pub name: String,
+}
 
 /// The most of a gzipped record decoded: far more than any release (a
 /// Secret holds at most 1 MiB), so a hostile one can't fill memory.
@@ -86,11 +103,11 @@ fn release_of(obj: &DynamicObject) -> Option<(&str, &str, i64)> {
     Some((ns, label(obj, "name")?, label(obj, "version")?.parse().ok()?))
 }
 
-/// The record's chart and info; `None` when it doesn't decode. A Secret's
-/// `data.release` is the API's base64 of Helm's base64, a ConfigMap's only
-/// Helm's; under it, gzipped JSON (by its magic bytes, as Helm tells) or
-/// plain JSON.
-pub fn decode_record(obj: &DynamicObject) -> Option<ReleaseInfo> {
+/// The record's JSON as `T` (which keeps only the fields it names); `None`
+/// when it doesn't decode. A Secret's `data.release` is the API's base64 of
+/// Helm's base64, a ConfigMap's only Helm's; under it, gzipped JSON (by its
+/// magic bytes, as Helm tells) or plain JSON.
+fn decode_json<T: DeserializeOwned>(obj: &DynamicObject) -> Option<T> {
     let field = obj.data.pointer("/data/release")?.as_str()?;
     let api;
     let helm = if is_secret(obj) {
@@ -100,13 +117,18 @@ pub fn decode_record(obj: &DynamicObject) -> Option<ReleaseInfo> {
         field.as_bytes()
     };
     let raw = STANDARD.decode(helm).ok()?;
-    let record: Option<Record> = if raw.starts_with(&[0x1f, 0x8b]) {
-        serde_json::from_reader(GzDecoder::new(raw.as_slice()).take(MAX_RECORD)).ok()
+    if raw.starts_with(&[0x1f, 0x8b]) {
+        // Buffered: serde_json reads a byte at a time.
+        serde_json::from_reader(BufReader::new(GzDecoder::new(raw.as_slice()).take(MAX_RECORD))).ok()
     } else {
         serde_json::from_slice(&raw).ok()
-    };
-    drop(raw);
-    let Record { chart, info } = record?;
+    }
+}
+
+/// The record's chart and info; `None` when it doesn't decode (as
+/// [`decode_json`]).
+pub fn decode_record(obj: &DynamicObject) -> Option<ReleaseInfo> {
+    let Record { chart, info } = decode_json(obj)?;
     if chart.is_none() && info.is_none() {
         return None;
     }
@@ -164,6 +186,8 @@ struct Kept {
     release: String,
     version: i64,
     secret: bool,
+    /// The record's own name.
+    object: String,
     /// The `status` label.
     status: String,
     created: Option<i64>,
@@ -182,6 +206,7 @@ impl Kept {
             release: release.to_owned(),
             version,
             secret: is_secret(obj),
+            object: obj.metadata.name.clone().unwrap_or_default(),
             status: label(obj, "status").unwrap_or_default().to_owned(),
             created: obj.metadata.creation_timestamp.as_ref().map(|t| t.0.as_second()),
             info: None,
@@ -434,6 +459,7 @@ impl Releases {
                     created: r.created,
                     health: health(&info.status),
                     current: info.status == "deployed",
+                    record: Some(Box::new(RecordRef { secret: r.secret, name: r.object.clone() })),
                     ..Row::default()
                 })
             })

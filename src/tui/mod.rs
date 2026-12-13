@@ -46,6 +46,7 @@ use crate::model::argo::{self, AppAction, RolloutAction, RolloutPatch};
 use crate::model::columns::ColumnSet;
 use crate::model::drain::{DrainPlan, count, drain_plan};
 use crate::model::explain::{explain, headline};
+use crate::model::helm::{self, ReleaseDetail};
 use crate::model::ports::{ForwardInfo, ForwardState, pod_ports, resolve_service, service_ports};
 use crate::model::registry::ResourceKind;
 use crate::model::rollout::{RollbackTarget, job_from_cronjob, rollback_target};
@@ -64,6 +65,8 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 const CAN_I_TIMEOUT: Duration = Duration::from_secs(2);
 /// Access reviews of one `:can-i` table in flight at once.
 const CAN_I_PARALLEL: usize = 14;
+/// What reading one Helm record may take.
+const RELEASE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Listing the namespaces for `:` completion gives up sooner.
 const NAMESPACES_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -1037,6 +1040,12 @@ impl Executor {
                     let _ = tx.send(AppEvent::Text { view, text });
                 });
             }
+            Effect::FetchRelease { view, records } => {
+                tokio::spawn(async move {
+                    let details = read_releases(&*cluster, &records).await;
+                    let _ = tx.send(AppEvent::Release { view, details });
+                });
+            }
             Effect::CanI { view, checks } => {
                 tokio::spawn(async move {
                     let text = can_i_table(&*cluster, checks).await;
@@ -1139,6 +1148,7 @@ impl Executor {
                             TextKind::WhatsNew => Err("the what's new view is not fetched".into()),
                             TextKind::CanI => Err("the can-i view is not fetched".into()),
                             TextKind::Drift => Err("a drift view is fetched with its app".into()),
+                            TextKind::Helm(_) => Err("a Helm document is read with FetchRelease".into()),
                             TextKind::Yaml { reveal } => render::yaml::render(&obj, reveal),
                             TextKind::Describe => {
                                 let uid = obj.metadata.uid.clone().unwrap_or_default();
@@ -2083,6 +2093,23 @@ fn delete_count(force: bool, finished: usize, total: usize, what: &str) -> Strin
     format!("{} {finished}/{total} {what}", if force { "killing" } else { "deleting" })
 }
 
+/// Helm revisions' `records`, read (one get each) and decoded, in order; the
+/// first that can't be read says why. Never logged: they hold the
+/// release's values. An error names the record and the reason (the API's
+/// message, a timeout, not decodable), never anything of its content.
+async fn read_releases(cluster: &dyn Cluster, records: &[ObjectRef]) -> Result<Vec<ReleaseDetail>, String> {
+    let mut details = Vec::with_capacity(records.len());
+    for r in records {
+        let obj = tokio::time::timeout(RELEASE_TIMEOUT, cluster.get(&r.kind, r.namespace.as_deref(), &r.name))
+            .await
+            .map_err(|_| format!("{}: timed out", r.name))?
+            .map_err(|e| format!("{}: {e}", r.name))?;
+        let detail = helm::decode_detail(&obj).ok_or_else(|| format!("{} can't be read as a Helm release", r.name))?;
+        details.push(detail);
+    }
+    Ok(details)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2832,6 +2859,72 @@ mod tests {
         );
         exec.run(Effect::Unwatch(5));
         assert!(exec.tasks.is_empty());
+    }
+
+    /// The records of revisions `versions` of `name` in `shop`: Secrets, or
+    /// ConfigMaps (named as `helm_record` names them).
+    fn release_records(secret: bool, name: &str, versions: &[u32]) -> Effect {
+        let kind = crate::model::registry::Registry::builtin()
+            .lookup(if secret { "secrets" } else { "configmaps" })
+            .unwrap()
+            .clone();
+        let record = |v: u32| if secret { format!("sh.helm.release.v1.{name}.v{v}") } else { format!("{name}.v{v}") };
+        let records = versions
+            .iter()
+            .map(|&v| ObjectRef { kind: kind.clone(), namespace: Some("shop".into()), name: record(v) })
+            .collect();
+        Effect::FetchRelease { view: 7, records }
+    }
+
+    async fn release_read(
+        rx: &mut tokio::sync::mpsc::UnboundedReceiver<AppEvent>,
+    ) -> Result<Vec<ReleaseDetail>, String> {
+        match tokio::time::timeout(Duration::from_secs(30), rx.recv()).await.unwrap().unwrap() {
+            AppEvent::Release { view: 7, details } => details,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_helm_document_reads_its_records_secret_or_configmap_in_order() {
+        let cluster = FakeCluster::new();
+        for v in [1, 2] {
+            cluster.insert("secrets", helm_record(true, "web", v, "superseded"));
+            cluster.insert("configmaps", helm_record(false, "api", v, "superseded"));
+        }
+        let (mut exec, mut rx) = executor(Arc::new(cluster));
+        exec.run(release_records(true, "web", &[1, 2]));
+        let details = release_read(&mut rx).await.unwrap();
+        let got: Vec<(&str, i64)> = details.iter().map(|d| (d.release.as_str(), d.revision)).collect();
+        assert_eq!(got, [("web", 1), ("web", 2)]);
+        assert!(!format!("{details:?}").contains(HELM_SECRET));
+        assert!(helm::values_doc(&details[0], false, true).contains(HELM_SECRET), "the values are there, masked");
+        exec.run(release_records(false, "api", &[2]));
+        let details = release_read(&mut rx).await.unwrap();
+        assert_eq!((details[0].release.as_str(), details[0].revision), ("api", 2));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_helm_record_that_is_gone_hangs_or_does_not_decode_says_so() {
+        let mut cluster = FakeCluster::new();
+        cluster.insert("secrets", helm_record(true, "web", 1, "superseded"));
+        let mut bad = helm_record(true, "web", 2, "deployed");
+        bad.data["data"]["release"] = serde_json::json!("bm90IGhlbG0=");
+        cluster.insert("secrets", bad);
+        cluster.get_hanging.push("sh.helm.release.v1.web.v3".into());
+        let (mut exec, mut rx) = executor(Arc::new(cluster));
+        exec.run(release_records(true, "web", &[1, 2]));
+        assert_eq!(
+            release_read(&mut rx).await.unwrap_err(),
+            "sh.helm.release.v1.web.v2 can't be read as a Helm release"
+        );
+        exec.run(release_records(true, "web", &[9]));
+        let e = release_read(&mut rx).await.unwrap_err();
+        assert!(e.starts_with("sh.helm.release.v1.web.v9: "), "{e}");
+        let at = tokio::time::Instant::now();
+        exec.run(release_records(true, "web", &[3]));
+        assert_eq!(release_read(&mut rx).await.unwrap_err(), "sh.helm.release.v1.web.v3: timed out");
+        assert_eq!(at.elapsed(), RELEASE_TIMEOUT, "5 s for one record");
     }
 
     #[tokio::test(start_paused = true)]

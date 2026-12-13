@@ -8,7 +8,7 @@ use ratatui::widgets::{Block, BorderType, Paragraph, Widget, Wrap};
 use regex::Regex;
 
 use super::theme;
-use crate::app::{TextKind, TextView};
+use crate::app::{HelmDoc, TextKind, TextView};
 
 pub fn draw(buf: &mut Buffer, area: Rect, view: &mut TextView) {
     let mut title = vec![Span::styled(format!(" {} ", view.title()), theme::title())];
@@ -33,7 +33,7 @@ pub fn draw(buf: &mut Buffer, area: Rect, view: &mut TextView) {
     if std::mem::take(&mut view.reveal_match) {
         view.show_match();
     }
-    let yaml = matches!(view.what, TextKind::Yaml { .. });
+    let yaml = matches!(view.what, TextKind::Yaml { .. } | TextKind::Helm(HelmDoc::Manifest | HelmDoc::Values));
     let describe = view.what == TextKind::Describe;
     let re = view.search.as_ref().map(|s| &s.re);
     let current = view.search.as_ref().and_then(|s| s.matches.get(s.current).copied());

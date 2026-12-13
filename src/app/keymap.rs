@@ -75,8 +75,16 @@ pub enum Action {
     Xray,
     /// `space` in a tree: fold or unfold the node.
     Fold,
-    /// `D`: what changed outside git in an Argo CD app's resource.
+    /// `D`: what changed outside git in an Argo CD app's resource; in a
+    /// Helm release's history, what changed between two revisions.
     Drift,
+    /// `m`, `n`, `v` in a Helm release's history: the revision's manifest,
+    /// notes and values.
+    Manifest,
+    Notes,
+    Values,
+    /// `a` in a Helm revision's values: the user's, or computed.
+    Computed,
     /// Jump to the controller that owns the selected object.
     JumpToOwner,
     /// Copy the selected name to the clipboard; in an app's history, the
@@ -212,6 +220,9 @@ pub fn table(key: KeyEvent) -> Option<Action> {
         KeyCode::Char('X') => Action::Explain,
         KeyCode::Char('x') => Action::Xray,
         KeyCode::Char('D') => Action::Drift,
+        KeyCode::Char('m') => Action::Manifest,
+        KeyCode::Char('n') => Action::Notes,
+        KeyCode::Char('v') => Action::Values,
         KeyCode::Char('J') => Action::JumpToOwner,
         KeyCode::Char('c') => Action::Copy,
         KeyCode::Char('h') => Action::History,
@@ -247,7 +258,9 @@ pub fn text(key: KeyEvent) -> Option<Action> {
         KeyCode::Char('w') => Action::Wrap,
         KeyCode::Char('x') => Action::Reveal,
         KeyCode::Char('e') => Action::Edit,
-        // A drift view's: fetched again.
+        // A Helm revision's values: the user's, or computed.
+        KeyCode::Char('a') => Action::Computed,
+        // A drift view's, a Helm document's: fetched again.
         KeyCode::Char('r') => Action::Refresh,
         KeyCode::Char('F') => Action::Fullscreen,
         _ => return None,
