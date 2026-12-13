@@ -70,9 +70,10 @@ pub struct Row {
     /// into one Event, with `count` or `series.count`); `None` when it
     /// doesn't say. Not a cell, so a filter never matches it.
     pub occurrences: Option<u32>,
-    /// For an Argo CD Application: the namespace it deploys into
-    /// (`spec.destination.namespace`), wherever the Application itself
-    /// lives. Not a cell, so a filter never matches it.
+    /// For an Argo CD Application deploying into this cluster: the
+    /// namespace it deploys into (`spec.destination.namespace`), wherever
+    /// the Application itself lives; `None` for another cluster. Not a
+    /// cell, so a filter never matches it.
     pub destination: Option<String>,
 }
 

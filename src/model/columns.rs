@@ -407,9 +407,7 @@ impl ColumnSet {
             _ => None,
         };
         let destination = match &self.projector {
-            Projector::Builtin(Builtin::Application) => {
-                obj.data.pointer("/spec/destination/namespace").and_then(|v| v.as_str()).map(str::to_owned)
-            }
+            Projector::Builtin(Builtin::Application) => in_cluster_destination(obj),
             _ => None,
         };
         Row {
@@ -438,6 +436,16 @@ impl ColumnSet {
             destination,
         }
     }
+}
+
+/// The namespace an Argo CD Application deploys into, when that is in
+/// this cluster (the one Argo CD runs in: destination `in-cluster`, or the
+/// API server's in-cluster address); `None` for another cluster's.
+fn in_cluster_destination(obj: &DynamicObject) -> Option<String> {
+    let text = |ptr: &str| obj.data.pointer(ptr).and_then(|v| v.as_str());
+    let here = text("/spec/destination/server") == Some("https://kubernetes.default.svc")
+        || text("/spec/destination/name") == Some("in-cluster");
+    here.then(|| text("/spec/destination/namespace")).flatten().map(str::to_owned)
 }
 
 /// How often an event happened: its series' count, else its own.

@@ -1424,11 +1424,11 @@ impl App {
                     feed.model = TableModel::new(columns);
                     self.dirty = true;
                 } else if let Some(t) = self.table_by_id(view) {
-                    let filter = t.model.filter().map(|f| f.raw.clone());
+                    let filter = t.model.filter().cloned();
                     let faults = t.model.faults_only();
                     let mut old = std::mem::replace(&mut t.model, TableModel::new(columns));
                     t.model.inherit_marks(&mut old);
-                    t.model.set_filter(filter.as_deref().unwrap_or(""));
+                    t.model.set_filter_to(filter);
                     t.model.set_faults_only(faults);
                     self.dirty = true;
                 }
@@ -3332,7 +3332,7 @@ impl App {
         let Some(View::Table(t)) = self.views.last() else { return Vec::new() };
         let (kind, parent, selector) = (t.kind.clone(), t.parent.clone(), t.selector.clone());
         let field_selector = t.field_selector.clone();
-        let filter = t.model.filter().map(|f| f.raw.clone());
+        let filter = t.model.filter().cloned();
         let (faults, sort) = (t.model.faults_only(), t.model.sort());
         let old_view = self.views.pop();
         let old = old_view.as_ref().map(|v| Effect::Unwatch(v.id()));
@@ -3352,7 +3352,7 @@ impl App {
         let watch = self.push_watched(kind, TableMode::Resource, params, columns, selector, parent);
         if let Some(t) = self.top_table() {
             t.label_filter = label;
-            t.model.set_filter(filter.as_deref().unwrap_or(""));
+            t.model.set_filter_to(filter);
             t.model.set_faults_only(faults);
             t.model.restore_usage(usage);
             t.model.set_sort(sort);

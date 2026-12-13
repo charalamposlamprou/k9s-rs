@@ -3,6 +3,7 @@
 //! has an id of its own, events for it are routed here, and they all stop
 //! when the view goes.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use super::keymap::Action;
@@ -10,8 +11,10 @@ use super::{App, Effect, View, ViewId};
 use crate::cluster::WatchParams;
 use crate::feed::WatchHealth;
 use crate::model::columns::ColumnSet;
+use crate::model::filter::Filter;
 use crate::model::pulses::{TileKind, TileState, Warning, deploying_into, tally, warnings};
 use crate::model::registry::{Registry, ResourceKind};
+use crate::model::row::RowRef;
 use crate::model::table::TableModel;
 
 /// Tiles in a row before the drawing says otherwise.
@@ -81,12 +84,13 @@ impl PulseTile {
         }
     }
 
-    /// The rows it counts.
-    fn rows(&self) -> Vec<crate::model::row::RowRef> {
+    /// The rows it counts: its watch's, borrowed, unless it counts by
+    /// destination.
+    fn rows(&self) -> Cow<'_, [RowRef]> {
         let rows = self.feed.model.rows();
         match &self.into {
-            Some(ns) => deploying_into(rows, ns),
-            None => rows.to_vec(),
+            Some(ns) => Cow::Owned(deploying_into(rows, ns)),
+            None => Cow::Borrowed(rows),
         }
     }
 
@@ -425,22 +429,26 @@ impl App {
                 let Some(tile) = p.tiles.get(i) else { return Vec::new() };
                 let faults = matches!(tile.state(now), TileState::Ready(t) if t.warn + t.error > 0);
                 let (resource, scope) = (tile.feed.resource.clone(), p.scope.clone());
-                // Exactly the apps counted, by name, as a warning's filter.
-                let filter = (tile.into.is_some() && tile.feed.model.loaded()).then(|| {
-                    let mut names: Vec<String> = tile.rows().iter().map(|r| regex::escape(&r.name)).collect();
-                    names.sort();
-                    names.dedup();
-                    match &names[..] {
-                        [one] => format!("^{one}$"),
-                        _ => format!("^({})$", names.join("|")),
-                    }
-                });
-                let scope = if tile.into.is_some() { None } else { scope };
+                // By destination: exactly the apps counted, by name alone,
+                // across namespaces; nothing while they load or if none.
+                let filter = match &tile.into {
+                    Some(_) if !tile.feed.model.loaded() || tile.feed.forbidden() => return Vec::new(),
+                    Some(ns) => match Filter::names(tile.rows().iter().map(|r| r.name.clone())) {
+                        Some(f) => Some(f),
+                        None => {
+                            let text = format!("no Argo CD apps deploy into {ns}");
+                            self.flash_info(text);
+                            return Vec::new();
+                        }
+                    },
+                    None => None,
+                };
+                let scope = if filter.is_some() { None } else { scope };
                 let effect = self.push_table(resource, scope, None, None);
                 if let Some(t) = self.top_table() {
                     t.model.set_faults_only(faults);
-                    if let Some(f) = &filter {
-                        t.model.set_filter(f);
+                    if filter.is_some() {
+                        t.model.set_filter_to(filter);
                     }
                 }
                 vec![effect]

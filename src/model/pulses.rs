@@ -159,8 +159,8 @@ pub fn tally(kind: TileKind, columns: &ColumnSet, rows: &[RowRef], usage: Option
     t
 }
 
-/// The Argo CD Applications among `rows` that deploy into `namespace`,
-/// wherever they live.
+/// The Argo CD Applications among `rows` that deploy into `namespace` of
+/// this cluster, wherever they live.
 pub fn deploying_into(rows: &[RowRef], namespace: &str) -> Vec<RowRef> {
     rows.iter().filter(|r| r.destination.as_deref() == Some(namespace)).cloned().collect()
 }
@@ -273,12 +273,17 @@ pub fn warnings(columns: &ColumnSet, events: &[RowRef], now: i64) -> Vec<Warning
             count: 0,
             last_seen: i64::MIN,
         });
-        // The count and the message are the newest event's, together. The
-        // API server merges repeats into one event with a count.
-        if seen > w.last_seen {
+        // The count and the message are the newest event's, together; of
+        // events seen the same second, the higher count's, then the first
+        // message, whatever order they come in. The API server merges
+        // repeats into one event with a count.
+        let (count, message) = (e.occurrences.map_or(1, |n| n.max(1) as usize), cell(columns, e, "MESSAGE"));
+        let newer =
+            (seen, count, std::cmp::Reverse(message)) > (w.last_seen, w.count, std::cmp::Reverse(w.message.as_str()));
+        if newer {
             w.last_seen = seen;
-            w.message = cell(columns, e, "MESSAGE").to_owned();
-            w.count = e.occurrences.map_or(1, |n| n.max(1) as usize);
+            w.message = message.to_owned();
+            w.count = count;
         }
     }
     let mut list: Vec<Warning> = folded.into_values().collect();

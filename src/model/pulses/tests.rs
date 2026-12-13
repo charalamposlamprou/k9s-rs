@@ -316,6 +316,20 @@ fn a_warning_counts_the_occurrences_its_events_carry() {
 }
 
 #[test]
+fn events_seen_the_same_second_fold_to_the_higher_count_then_the_message() {
+    let at = |message: &str, n: u32| {
+        let mut r = (*event(5, "Warning", "Failed", "pod/p", message)).clone();
+        r.occurrences = Some(n);
+        Arc::new(r)
+    };
+    let (a, b, c) = (at("Error: ErrImagePull", 4), at("Error: ImagePullBackOff", 7), at("Error: Z", 7));
+    for order in [vec![a.clone(), b.clone(), c.clone()], vec![c.clone(), b.clone(), a.clone()], vec![b, a, c]] {
+        let w = warnings(&event_columns(), &order, NOW);
+        assert_eq!((w[0].count, w[0].message.as_str()), (7, "Error: ImagePullBackOff"), "whatever the order");
+    }
+}
+
+#[test]
 fn an_unpullable_image_reads_as_its_newest_event_with_that_events_count() {
     // kubelet's three Warning `Failed` events for one pod.
     let failed = |ago: i64, message: &str, n: u32| {

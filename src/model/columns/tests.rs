@@ -510,6 +510,14 @@ fn an_application_carries_where_it_deploys_out_of_sight() {
     assert_eq!(r.destination.as_deref(), Some("shop-ns"));
     assert!(!r.cells.iter().any(|c| c.contains("shop-ns")), "not a cell: a filter never matches it");
     assert_eq!(app(json!({})).destination, None);
+    // In this cluster only: by its name, or its server.
+    let r = app(json!({"destination": {"namespace": "shop-ns", "name": "in-cluster"}}));
+    assert_eq!(r.destination.as_deref(), Some("shop-ns"));
+    let r = app(json!({"destination": {"namespace": "shop-ns", "server": "https://prod.example:6443"}}));
+    assert_eq!(r.destination, None, "another cluster's shop-ns is not this one's");
+    let r = app(json!({"destination": {"namespace": "shop-ns", "name": "prod"}}));
+    assert_eq!(r.destination, None);
+    assert_eq!(app(json!({"destination": {"namespace": "shop-ns"}})).destination, None);
     // Only Applications carry one.
     let r = row(
         "pods",

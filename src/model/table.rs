@@ -262,7 +262,12 @@ impl TableModel {
 
     /// Filters the rows; an empty string clears the filter.
     pub fn set_filter(&mut self, raw: &str) {
-        let filter = Filter::new(raw);
+        self.set_filter_to(Filter::new(raw));
+    }
+
+    /// Filters the rows by `filter` as built (one a view sets, such as
+    /// [`Filter::names`], kept as it is); `None` clears it.
+    pub fn set_filter_to(&mut self, filter: Option<Filter>) {
         if filter != self.filter {
             self.filter = filter;
             self.reorder();

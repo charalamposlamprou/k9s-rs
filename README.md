@@ -471,8 +471,9 @@ current namespace (`pulses(apps)`), or every namespace when the scope is all (`p
   narrow tile drops only the benign ones: nodes not ready and cordoned; pods pending,
   restarted in the last hour (`↻N/1h`) and running; CronJobs suspended and active; PVCs
   pending, lost and bound; Argo CD apps out of sync and synced. In a namespace, the Argo CD
-  apps tile (`Argo CD apps → apps`) counts the Applications deploying into it
-  (`spec.destination.namespace`), wherever they live (usually `argocd`), so it watches
+  apps tile (`Argo CD apps → apps`) counts the Applications deploying into it in this cluster
+  (`spec.destination.namespace`, with the destination `in-cluster` or
+  `https://kubernetes.default.svc`), wherever they live (usually `argocd`), so it watches
   Applications in every namespace; if that list is refused it counts the Applications in the
   namespace itself, as `Argo CD apps`. Every other tile counts by the object's own namespace. A kind
   with nothing is `0`, one you may not list `no access` (left out of the headline), one
@@ -484,7 +485,8 @@ current namespace (`pulses(apps)`), or every namespace when the scope is all (`p
 - **Keys**: arrows or `h` `j` `k` `l` move across the tiles and down into the warnings; `enter`
   on a tile opens that kind's table in the same scope, with faults only (`ctrl-z`) on when the
   tile has failing or progressing rows (on `Argo CD apps → ns`: `:apps` in all namespaces,
-  filtered to exactly the apps it counts); `enter` on a warning opens its object's table,
+  filtered to exactly the apps it counts, by name alone, shown as `^(a|b)$` and cleared by
+  `esc`; nothing while it loads, and a note when no app deploys there); `enter` on a warning opens its object's table,
   filtered to it, in its namespace; `0`–`9` switch the namespace as in tables (`0` all,
   `1`–`9` the namespaces beside the breadcrumb) and read the pulses again there, in place,
   the focus kept on its tile; `r` reads everything again; `esc` goes back. No key

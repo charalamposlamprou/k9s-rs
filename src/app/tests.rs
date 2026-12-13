@@ -9778,4 +9778,54 @@ mod pulses_view {
         assert!(top_table(&app).model.filter().is_none());
         assert_eq!(top_table(&app).title(), "applications(all)");
     }
+
+    fn focus_argo(app: &mut App) {
+        let i = view(app).tiles.iter().position(|t| t.kind == TileKind::ArgoApps).unwrap();
+        view_mut(app).focus = PulseFocus::Tile(i);
+    }
+
+    #[test]
+    fn enter_on_the_argo_tile_filters_by_exact_name_alone() {
+        let mut app = with_argo("apps");
+        // An app named like the namespace it lives in.
+        tile_rows(&mut app, TileKind::ArgoApps, vec![argo_app("argocd", "apps", Health::Ok)]);
+        focus_argo(&mut app);
+        app.update(key(KeyCode::Enter));
+        assert_eq!(top_table(&app).model.filter().map(|f| f.raw.as_str()), Some("^argocd$"));
+        let id = top_table(&app).id;
+        let rows = vec![
+            row_with("argocd", "argocd", |_| {}),
+            row_with("other", "argocd", |_| {}),
+            row_with("argocd-extra", "x", |_| {}),
+            row_with("ARGOCD", "y", |_| {}),
+        ];
+        rows_to(&mut app, id, rows);
+        let names = |app: &App| -> Vec<String> {
+            let m = &top_table(app).model;
+            (0..m.len()).map(|i| format!("{}/{}", m.row(i).unwrap().namespace, m.row(i).unwrap().name)).collect()
+        };
+        assert_eq!(names(&app), ["argocd/argocd"], "not every app in the namespace `argocd`");
+        // New columns keep it.
+        let columns = Arc::new(ColumnSet::for_kind(&argo_kind("Application", "applications")));
+        app.update(AppEvent::Columns { view: id, columns });
+        rows_to(&mut app, id, vec![row_with("argocd", "argocd", |_| {}), row_with("other", "argocd", |_| {})]);
+        assert_eq!(names(&app), ["argocd/argocd"]);
+        // esc clears it, as any filter.
+        app.update(key(KeyCode::Esc));
+        assert!(top_table(&app).model.filter().is_none());
+        assert_eq!(top_table(&app).model.len(), 2);
+    }
+
+    #[test]
+    fn enter_on_the_argo_tile_while_loading_or_with_no_apps_does_nothing() {
+        let mut app = with_argo("apps");
+        focus_argo(&mut app);
+        let effects = app.update(key(KeyCode::Enter));
+        assert!(watches(&effects).is_empty(), "still loading: {effects:?}");
+        assert!(matches!(top(&app), View::Pulses(_)));
+        tile_rows(&mut app, TileKind::ArgoApps, vec![argo_app("infra", "kube-system", Health::Ok)]);
+        assert!(watches(&app.update(key(KeyCode::Enter))).is_empty());
+        assert!(matches!(top(&app), View::Pulses(_)));
+        assert_eq!(app.flash.as_ref().unwrap().text, "no Argo CD apps deploy into apps");
+    }
 }
