@@ -1,7 +1,6 @@
 ---
 source: src/ui/tests.rs
-assertion_line: 3165
-expression: "render_at(&mut app, 100, 25)"
+expression: "render_at(&mut app, 100, 30)"
 ---
 " dev   shop                                                                             ○ connecting"
 "╭ config ──────────────────────────────────────────────────────────────────────────────────────────╮"
@@ -23,6 +22,11 @@ expression: "render_at(&mut app, 100, 25)"
 "│                                                                                                  │"
 "│aliases                                                                                           │"
 "│  dp = deployments                                                                                │"
+"│                                                                                                  │"
+"│guardrails                                                                                        │"
+"│  #1 deny delete                                                                                  │"
+"│                                                                                                  │"
+"│                                                                                                  │"
 "│                                                                                                  │"
 "╰──────────────────────────────────────────────────────────────────────────────────────────────────╯"
 " pods(shop) › config                                                                                "

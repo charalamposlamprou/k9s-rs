@@ -10079,3 +10079,80 @@ fn b_on_other_rows_does_nothing() {
     assert!(type_str(&mut app, "b").is_empty());
     assert!(app.flash.is_none(), "{:?}", app.flash);
 }
+
+// ---- PVC browser: starting, the shell and cleanup ----------------------------
+
+fn helper_started(context: &str, start: BrowseStart) -> AppEvent {
+    AppEvent::PvcBrowseStarted {
+        context: context.into(),
+        namespace: "shop".into(),
+        pvc: "data-0".into(),
+        name: HELPER.into(),
+        start,
+    }
+}
+
+/// `b`, a plan and Browse: the helper is starting.
+fn browsing() -> App {
+    let mut app = pvc_app();
+    type_str(&mut app, "b");
+    app.update(plan(Ok(Placement::Any)));
+    let effects = confirm_yes(&mut app);
+    assert!(matches!(&effects[..], [Effect::BrowsePvc { .. }]), "{effects:?}");
+    app
+}
+
+fn cancels(effects: &[Effect]) -> bool {
+    effects.iter().any(|e| matches!(e, Effect::CancelPvcBrowse { .. }))
+}
+
+#[test]
+fn esc_while_the_helper_starts_cancels_it_once() {
+    let mut app = browsing();
+    let effects = app.update(key(KeyCode::Esc));
+    assert!(matches!(&effects[..], [Effect::CancelPvcBrowse { name }] if name == HELPER), "{effects:?}");
+    assert!(!cancels(&app.update(key(KeyCode::Esc))), "the next esc is an esc again");
+}
+
+#[test]
+fn esc_in_a_dialog_while_the_helper_starts_closes_the_dialog() {
+    let mut app = browsing();
+    app.update(key(KeyCode::Char('?')));
+    assert!(app.overlay.is_some());
+    assert!(!cancels(&app.update(key(KeyCode::Esc))));
+    assert!(app.overlay.is_none());
+    assert!(cancels(&app.update(key(KeyCode::Esc))));
+}
+
+#[test]
+fn a_running_helper_opens_its_shell_and_esc_is_esc_again() {
+    let mut app = browsing();
+    let effects = app.update(helper_started("kind-dev", BrowseStart::Ready));
+    let [effect @ Effect::PvcShell { namespace, pvc, name }] = &effects[..] else { panic!("{effects:?}") };
+    assert_eq!((namespace.as_str(), pvc.as_str(), name.as_str()), ("shop", "data-0", HELPER));
+    assert!(effect.takes_terminal());
+    assert!(!cancels(&app.update(key(KeyCode::Esc))));
+}
+
+#[test]
+fn a_start_that_ended_is_flashed_and_esc_is_esc_again() {
+    let mut app = browsing();
+    let why = "browse: ImagePullBackOff: Back-off pulling image \"nope:1\"; helper pod deleted";
+    assert!(app.update(helper_started("kind-dev", BrowseStart::Over(Err(why.into())))).is_empty());
+    let flash = app.flash.as_ref().unwrap();
+    assert_eq!((flash.text.as_str(), flash.level), (why, FlashLevel::Error));
+    assert!(!cancels(&app.update(key(KeyCode::Esc))));
+
+    let mut app = browsing();
+    app.update(key(KeyCode::Esc));
+    app.update(helper_started("kind-dev", BrowseStart::Over(Ok("browse cancelled: helper pod deleted".into()))));
+    let flash = app.flash.as_ref().unwrap();
+    assert_eq!((flash.text.as_str(), flash.level), ("browse cancelled: helper pod deleted", FlashLevel::Info));
+}
+
+#[test]
+fn a_helper_ready_on_a_context_since_left_is_deleted_not_opened() {
+    let mut app = browsing();
+    let effects = app.update(helper_started("prod", BrowseStart::Ready));
+    assert!(matches!(&effects[..], [Effect::EndPvcBrowse { name }] if name == HELPER), "{effects:?}");
+}

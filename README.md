@@ -26,6 +26,8 @@ Inspired by [k9s](https://github.com/derailed/k9s). This is an independent rewri
 - Bulk and node operations: marks, bulk delete and kill, cordon and drain, CronJob
   trigger, Deployment rollback
 - Background port-forwards (`shift-f`, `:pf`)
+- PVC browser (`b` on a PVC): a shell on the volume, mounted read-only in a short-lived
+  helper pod that is deleted when you leave
 - A config file: defaults, aliases, per-context read-only, guardrails, skins
 - CPU and MEM columns for pods and nodes when metrics-server is installed
 - Argo CD Applications and Argo Rollouts: sync and health at a glance, the resources an
@@ -210,6 +212,7 @@ doesn't fit, it is a single line. `?` lists every key.
 | `e` | edit in `$KUBE_EDITOR` / `$EDITOR` / `vi`; a rejected change reopens the editor with the error, as `kubectl edit` does |
 | `s` | shell into a pod (asks which container) or container; or scale a deployment, statefulset, replicaset (asks for the count, then confirms) |
 | `r` | restart a deployment, statefulset, daemonset (asks first); on a node, drain it: cordon, then evict every pod except DaemonSet and static pods, and delete finished (Succeeded or Failed) pods as `kubectl drain` does. The dialog lists the first five pods to evict, how many finished pods it removes, what is skipped, and which pods lose emptyDir data or have no controller. Evictions a disruption budget refuses are retried for 60 s; the message says how many are still blocked. After its eviction is accepted, the drain waits for each pod to terminate (or be replaced under the same name by a new pod), up to 5 minutes from the start; it then says how many pods are gone (and how many of those were finished), and how many are still terminating, which counts as a failure. Pods that arrive after the dialog opened are evicted too |
+| `b` | on a PVC: browse the volume in a read-only helper pod (asks first; see [PVC browser](#pvc-browser)) |
 | `t` | on a cronjob: run it now, as a Job named `<cronjob>-manual-<time>` with the cronjob's template and owner (asks first) |
 | `ctrl-l` | on a deployment: roll back to the ReplicaSet with the highest earlier revision, replacing the pod template; the dialog names the revision and its images (asks first); a paused deployment is refused, and so is a rollback if another rollout lands while the dialog is open |
 | `r` / `R` / `s` / `t` | on an Argo CD Application, in its table or its explain: `r` refresh (Argo CD compares it with git again: the `argocd.argoproj.io/refresh: normal` annotation), `R` hard refresh (`hard`: the manifests are generated again), `s` sync to each source's `targetRevision` (a multi-source app's in source order; one with none is left to Argo CD's default, shown as `HEAD`), pruning only if the automated sync policy prunes, with its sync options and retry, as the Sync button does, and `t` terminate the running sync. Each asks first (`Sync out-of-sync to HEAD? prune: off`) and acts on the selected app only, not on marked rows. A sync while an operation runs is refused (`an operation is already running on <app>`), as is a terminate with none running; both are checked again right before the change, which is made only to the version checked. In an app's explain, `r` refreshes the app, then gathers the report again once Argo CD is done (read-only, `r` refreshes the report alone). The row updates as Argo CD acts; a message says what was requested |
@@ -429,6 +432,45 @@ Rollout web  2/2 Paused, step 1/4, 20%
   the rest. Secrets are only ever listed by name (metadata only, annotations dropped): their
   values never reach k9s-rs. Works with `--readonly`.
 
+### PVC browser
+
+`b` on a PVC row (in `:pvc`) opens a shell on the volume, to see what is on it and how full
+it is, without writing a pod manifest:
+
+- **Asks first**, naming the helper pod, where it runs and its image:
+  `Browse PVC shop/data-0? Starts pod k9s-rs-browse-data-0-x7k2p on kind-worker with image
+  busybox:1.36, volume read-only; deleted when you leave.` The dialog starts on Cancel.
+- **The helper pod** `k9s-rs-browse-<pvc>-<5 random letters or digits>` (labels
+  `app.kubernetes.io/managed-by=k9s-rs`, `k9s-rs.io/browse=<pvc>`) mounts the claim at
+  `/data` **read-only** (both the volume and the mount), with no service account token and
+  no `fsGroup` (which could change ownership on the volume). It runs as user 65534 with no
+  privilege escalation, all capabilities dropped, the runtime's default seccomp profile and
+  a read-only root filesystem, so a namespace that enforces Pod Security "restricted"
+  accepts it. It asks for 10m CPU and 16Mi memory (64Mi limit).
+- **Where:** a ReadWriteOnce claim in use is attached to one node, so the helper runs on
+  the node of the pod using it; otherwise anywhere. Refused, with the reason: a claim that
+  isn't Bound (`data-0 is Pending, nothing to browse`) and a ReadWriteOncePod claim in use
+  (`data-0 is ReadWriteOncePod and in use by pod web-0`).
+- **Starting:** up to 60 s for the pod to run, with `browse: starting <pod>…` (and what it
+  waits on) on the status line; `esc` cancels. An image that can't be pulled, a refusal by
+  admission (Pod Security, a policy engine), a pod still unschedulable or not running after
+  60 s ends the start with the reason (the pod's own, the API's, or its last Warning event).
+- **The shell** starts in `/data` and shows `df -h .` first. Files only root can read need
+  `pvc_browser_root = true` (the pod then runs as user 0, still read-only; "restricted"
+  refuses it). To copy a file out, while the shell is open, from another terminal:
+  `kubectl cp <namespace>/<pod>:/data/<file> .` (the image needs `tar`; busybox has it).
+- **Cleanup:** the pod is deleted when you leave the shell (`✓ browse: helper pod deleted`),
+  when the start is cancelled or fails, when the context is switched while it starts, and
+  when k9s-rs quits with one alive (best effort, up to 2 s). If k9s-rs is killed, the pod
+  stops by itself within the hour (`activeDeadlineSeconds: 3600`, `sleep 3600`);
+  `kubectl delete pods -l app.kubernetes.io/managed-by=k9s-rs` removes any left.
+- **Refused** by `--readonly`, a read-only context and guardrails with the action `browse`.
+  A guardrail matches it on the PVC: `resources = ["pods"]` doesn't cover it,
+  `resources = ["persistentvolumeclaims"]` (or omitted) does.
+- **Config** (top level and per `[[context]]`, shown in `:config`):
+  `pvc_browser_image = "busybox:1.36"` (any image with `sh`; a private registry's copy where
+  Docker Hub isn't reachable) and `pvc_browser_root = false`.
+
 ### Pulses
 
 `:pulses [namespace|all]` (or `:pulse`) answers "is anything wrong here, and where?" on one screen, for the
@@ -583,6 +625,8 @@ readonly = false               # --readonly always wins
 skin = "auto"                  # auto | dark | light | high-contrast
 update_check = true            # look for a newer release once a day
 helm_values = "secrets"        # what a Helm values view hides until x: secrets | strings | all
+pvc_browser_image = "busybox:1.36"  # the PVC browser's helper pod image
+pvc_browser_root = false       # run it as root (still read-only; "restricted" refuses it)
 
 [aliases]                      # :web opens `pods shop app=web`; :web /x adds a filter
 dp = "deployments"
@@ -668,7 +712,7 @@ any dialog opens:
 contexts = ["*prod*"]         # globs; omitted = any
 namespaces = ["*"]            # a node or other cluster-scoped object matches only "*" or omitted
 resources = ["deployments"]   # any name of the kind (deploy, dp, Deployment, deployments.apps); case is ignored
-actions = ["delete", "kill"]  # delete kill edit shell scale restart cordon drain trigger rollback refresh sync terminate promote abort retry
+actions = ["delete", "kill"]  # delete kill edit shell scale restart cordon drain trigger rollback refresh sync terminate promote abort retry browse
 deny = true                   # or: confirm = "type-name"
 reason = "never delete in prod"
 ```
@@ -680,7 +724,8 @@ grace period of 0); one for `kill` covers only kill. Likewise a rule for
 `cordon` covers `drain`, which cordons first; one for `drain` covers only
 drain. On an Argo CD Application, `refresh` covers a hard refresh too, and
 `sync` and `terminate` are their own. On an Argo Rollout, `promote` covers
-a full promote too, and `abort` and `retry` are their own. A drain is checked against the node, not the pods it evicts: their
+a full promote too, and `abort` and `retry` are their own. `browse` (the PVC browser) is
+matched on the PVC, not on the helper pod it creates. A drain is checked against the node, not the pods it evicts: their
 namespaces' `delete` rules don't apply (an eviction still respects
 PodDisruptionBudgets). Deleting a namespace is matched by its own name, so
 `namespaces = ["payments"]` protects deleting `payments` as well as what is in

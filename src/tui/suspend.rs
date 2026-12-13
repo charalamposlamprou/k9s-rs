@@ -397,8 +397,9 @@ impl Drop for StdinPump {
     }
 }
 
-/// A shell in a container, with this terminal as its terminal.
-pub async fn shell(cluster: &dyn Cluster, target: &LogTarget) -> Result<String, String> {
+/// A shell in a container running `command`, with this terminal as its
+/// terminal.
+pub async fn shell(cluster: &dyn Cluster, target: &LogTarget, command: &str) -> Result<String, String> {
     let size = terminal::size().unwrap_or((80, 24));
     let where_ = match &target.container {
         Some(c) => format!("{}/{} ({c})", target.namespace, target.pod),
@@ -406,7 +407,7 @@ pub async fn shell(cluster: &dyn Cluster, target: &LogTarget) -> Result<String, 
     };
     let mut out = tokio::io::stdout();
     let _ = out.write_all(format!("k9s-rs: shell in {where_}; exit it to come back\r\n").as_bytes()).await;
-    let mut proc = cluster.shell(target, size).await.map_err(|e| format!("shell in {where_}: {e}"))?;
+    let mut proc = cluster.shell(target, command, size).await.map_err(|e| format!("shell in {where_}: {e}"))?;
     terminal::enable_raw_mode().map_err(|e| e.to_string())?;
     let res = pump(&mut proc).await;
     let _ = terminal::disable_raw_mode();

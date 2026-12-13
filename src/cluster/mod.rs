@@ -80,6 +80,9 @@ pub fn names_only(mut meta: ::kube::api::ObjectMeta) -> ::kube::api::ObjectMeta 
     meta
 }
 
+/// A plain shell: bash where the image has it, else sh.
+pub const SHELL: &str = "command -v bash >/dev/null 2>&1 && exec bash || exec sh";
+
 /// What a watch covers.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WatchParams {
@@ -291,9 +294,15 @@ pub trait Cluster: Send + Sync + 'static {
     /// already gone counts as evicted.
     async fn evict(&self, namespace: &str, pod: &str) -> Result<(), ClusterError>;
 
-    /// An interactive shell in a container, with a terminal of `size`
+    /// An interactive shell in a container running `command` (with `sh
+    /// -c`; [`SHELL`] for a plain one), with a terminal of `size`
     /// (columns, rows).
-    async fn shell(&self, target: &LogTarget, size: (u16, u16)) -> Result<::kube::api::AttachedProcess, ClusterError>;
+    async fn shell(
+        &self,
+        target: &LogTarget,
+        command: &str,
+        size: (u16, u16),
+    ) -> Result<::kube::api::AttachedProcess, ClusterError>;
 
     /// A byte stream to `port` on a pod, one per connection. Not a change to
     /// the cluster, so read-only mode allows it.

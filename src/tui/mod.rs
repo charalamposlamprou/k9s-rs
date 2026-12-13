@@ -8,6 +8,7 @@
 //! leaves the TUI, runs them, and comes back with a full redraw.
 
 pub mod background;
+mod browse;
 mod clipboard;
 mod forward;
 mod logstream;
@@ -317,6 +318,7 @@ async fn event_loop(
         usage_logged: Arc::default(),
         version: None,
         forwards: Forwards::default(),
+        helpers: browse::Helpers::default(),
         saver: Saver::new(memory),
         dark_background,
         titles: TITLE_SAVED.load(Ordering::SeqCst),
@@ -330,7 +332,7 @@ async fn event_loop(
 
     begin(&mut exec, app.start());
     let mut res = Ok(());
-    loop {
+    'events: loop {
         if app.take_dirty() {
             if let Err(e) = term.draw(|f| ui::draw(f, &mut app)) {
                 res = Err(e.into());
@@ -366,11 +368,30 @@ async fn event_loop(
                 Effect::Edit(target, apps_kind) => {
                     AppEvent::Resumed(suspend::edit(&*cluster, &target, apps_kind.as_deref()).await)
                 }
-                Effect::Shell(target) => AppEvent::Resumed(suspend::shell(&*cluster, &target).await),
+                Effect::Shell(target) => {
+                    AppEvent::Resumed(suspend::shell(&*cluster, &target, crate::cluster::SHELL).await)
+                }
                 Effect::EditConfig { path } => config_edited(&config, &path, suspend::edit_config(&path).await),
                 Effect::ExecLogin { context } => {
                     let result = suspend::exec_login(&exec.login, &context).await;
                     AppEvent::LoggedIn { context, result }
+                }
+                Effect::PvcShell { namespace, pvc, name } => {
+                    let shell = match exec.helpers.cluster_of(&name) {
+                        Some((cluster, _)) => {
+                            tracing::info!(%namespace, %pvc, pod = %name, "browse: shell");
+                            let target = crate::cluster::LogTarget {
+                                namespace,
+                                pod: name.clone(),
+                                container: Some("browse".into()),
+                            };
+                            suspend::shell(&*cluster, &target, crate::model::pvc_browse::SHELL).await
+                        }
+                        None => Err("browse: the helper pod is gone".into()),
+                    };
+                    // Deleted off the loop: the screen comes back at once.
+                    exec.end_browse(name, shell);
+                    AppEvent::Resumed(Ok(String::new()))
                 }
                 _ => unreachable!("only takeovers"),
             };
@@ -379,7 +400,9 @@ async fn event_loop(
             }
             if let Err(e) = resume(term) {
                 tracing::error!("restoring the TUI: {e}");
-                return Err(e.into());
+                // Out through the cleanup below: helper pods are deleted.
+                res = Err(e.into());
+                break 'events;
             }
             if let Err(e) = title_from_takeover(&mut io::stdout(), saved, exec.title.as_deref()) {
                 tracing::warn!("setting the terminal title: {e}");
@@ -393,6 +416,7 @@ async fn event_loop(
             }
             for effect in std::mem::take(&mut exec.takeovers) {
                 tracing::warn!("ignoring {effect:?} on resume");
+                exec.drop_takeover(effect, "browse: another takeover was running");
             }
         }
         if app.should_quit() {
@@ -409,6 +433,8 @@ async fn event_loop(
     // lock, and the screen shouldn't look frozen meanwhile.
     let _ = leave_tui();
     restore_title();
+    // No helper pod is left behind (best effort, as at most this long).
+    exec.helpers.delete_all(browse::QUIT_BOUND).await;
     // The last namespace change should make it to disk.
     exec.saver.flush().await;
     res
@@ -600,6 +626,8 @@ struct Executor {
     /// The server version fetch of the current cluster.
     version: Option<JoinHandle<()>>,
     forwards: Forwards,
+    /// The PVC browser's helper pods alive.
+    helpers: browse::Helpers,
     saver: Saver,
     /// What the terminal said its background is, for the `auto` skin.
     dark_background: bool,
@@ -909,9 +937,15 @@ impl Executor {
                 // Actions on the old cluster run on, but out of sight; their
                 // results still flash.
                 self.first_live_action = self.last_action + 1;
+                // A helper pod starting there is deleted; one whose shell
+                // won't open now, too.
+                self.helpers.cancel_all();
                 if !self.takeovers.is_empty() {
                     let dropped = std::mem::take(&mut self.takeovers);
                     tracing::warn!(?dropped, "dropping an edit or shell asked for on the previous context");
+                    for effect in dropped {
+                        self.drop_takeover(effect, "browse: the context changed");
+                    }
                 }
                 let (info, contexts) = (cluster.info().clone(), cluster.contexts());
                 self.cluster = cluster;
@@ -1356,15 +1390,29 @@ impl Executor {
             Effect::Edit(..) | Effect::Shell(_) | Effect::EditConfig { .. } | Effect::ExecLogin { .. } => {
                 unreachable!("run by the event loop")
             }
-            // Task 3 (PVC browser executor): listing the pods and answering
-            // with AppEvent::PvcBrowsePlan, and running the helper pod, come
-            // next. Until then both are logged and ignored: nothing is created.
             Effect::PreparePvcBrowse { namespace, pvc } => {
-                tracing::warn!(%namespace, %pvc, "PVC browser: planning isn't wired yet (Task 3); ignored");
+                let context = cluster.info().context.clone();
+                tokio::spawn(async move {
+                    let placement = tokio::time::timeout(REQUEST_TIMEOUT, browse::plan(&*cluster, &namespace, &pvc))
+                        .await
+                        .unwrap_or_else(|_| Err(format!("{pvc}: timed out")));
+                    let name = crate::model::pvc_browse::helper_name(&pvc, &browse::suffix());
+                    let _ = tx.send(AppEvent::PvcBrowsePlan { context, namespace, pvc, placement, name });
+                });
             }
-            Effect::BrowsePvc { namespace, pvc, name, .. } => {
-                tracing::warn!(%namespace, %pvc, pod = %name, "PVC browser: running isn't wired yet (Task 3); ignored");
+            Effect::BrowsePvc { namespace, pvc, image, root, placement, name } => {
+                let spec = browse::spec(namespace, pvc, image, root, placement, &name);
+                let (helpers, context) = (self.helpers.clone(), cluster.info().context.clone());
+                let status = Status::new(format!("browse: starting {name}… (esc cancels)"));
+                let shown = status.clone();
+                self.action(status, async move {
+                    browse::start(cluster, helpers, spec, name, shown, tx, context).await;
+                    Ok(String::new())
+                });
             }
+            Effect::CancelPvcBrowse { name } => self.helpers.cancel(&name),
+            Effect::EndPvcBrowse { name } => self.end_browse(name, Err("browse: the context changed".into())),
+            Effect::PvcShell { .. } => unreachable!("run by the event loop"),
             Effect::SaveNamespaces { context, favorites, namespace } => {
                 self.saver.save(context, Remembered { favorites, namespace: Some(namespace) });
             }
@@ -1426,6 +1474,22 @@ impl Executor {
         let id = self.action_id();
         let context = self.cluster.info().context.clone();
         tokio::spawn(report(id, context, self.tx.clone(), status, work));
+    }
+
+    /// Deletes the helper pod `name` after its shell ended with `shell`
+    /// (or never opened), and flashes how that went.
+    fn end_browse(&self, name: String, shell: Result<String, String>) {
+        let (helpers, tx) = (self.helpers.clone(), self.tx.clone());
+        tokio::spawn(async move {
+            let _ = tx.send(AppEvent::Done(browse::end(&helpers, &name, shell).await));
+        });
+    }
+
+    /// A takeover that won't run: a helper pod's shell then ends at once.
+    fn drop_takeover(&self, effect: Effect, why: &str) {
+        if let Effect::PvcShell { name, .. } = effect {
+            self.end_browse(name, Err(why.to_owned()));
+        }
     }
 
     fn track(&mut self, view: ViewId, handle: JoinHandle<()>) {
@@ -3045,7 +3109,7 @@ mod tests {
     }
 
     /// An executor on `cluster`, and the events its tasks send back.
-    fn executor(cluster: Arc<FakeCluster>) -> (Executor, mpsc::UnboundedReceiver<AppEvent>) {
+    pub(super) fn executor(cluster: Arc<FakeCluster>) -> (Executor, mpsc::UnboundedReceiver<AppEvent>) {
         let (tx, rx) = mpsc::unbounded_channel();
         let connector: Connector = Arc::new(|_| Box::pin(async { Err(anyhow::anyhow!("no")) }));
         let memory = Memory {
@@ -3069,6 +3133,7 @@ mod tests {
             usage_logged: Arc::default(),
             version: None,
             forwards: Forwards::default(),
+            helpers: browse::Helpers::default(),
             saver: Saver::new(memory),
             dark_background: true,
             titles: false,

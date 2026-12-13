@@ -522,7 +522,7 @@ pub const TEMPLATE: &str = r##"# k9s-rs config. Every setting below is commented
 # skin = "light"
 # default_namespace = "payments"
 # helm_values = "all"
-# pvc_browser_root = true
+# pvc_browser_image = "registry.example.com/busybox:1.36"
 
 # Stop or slow down changes. Empty or left out means any; entries are globs
 # (as above).
@@ -1337,7 +1337,9 @@ readonly = false
         assert!(ctx.alias.is_some());
         assert!(ctx.readonly.is_some() && ctx.skin.is_some() && ctx.default_namespace.is_some());
         assert_eq!(ctx.helm_values, Some(HelmValues::All));
-        assert_eq!(ctx.pvc_browser_root, Some(true));
+        // Root is no example for prod: a private registry's image is.
+        assert_eq!(ctx.pvc_browser_root, None);
+        assert_eq!(ctx.pvc_browser_image.as_deref(), Some("registry.example.com/busybox:1.36"));
         let g = &c.guardrails[0];
         assert!(!g.contexts.is_empty() && !g.namespaces.is_empty() && !g.resources.is_empty());
         assert!(!g.actions.is_empty() && g.reason.is_some());
@@ -1383,7 +1385,7 @@ readonly = false
         (2119, 0xa0c1_f11c_977f_f384),
     ];
     /// (length, FNV-1a) of [`TEMPLATE`].
-    const TEMPLATE_PIN: (usize, u64) = (2461, 0x2807_2ab6_cfc7_a4a6);
+    const TEMPLATE_PIN: (usize, u64) = (2493, 0x7fee_2edf_a0f4_9424);
 
     #[test]
     fn the_template_and_every_past_help_block_are_pinned() {

@@ -147,7 +147,7 @@ impl Cluster for Disconnected {
         none()
     }
 
-    async fn shell(&self, _: &LogTarget, _: (u16, u16)) -> Result<::kube::api::AttachedProcess, ClusterError> {
+    async fn shell(&self, _: &LogTarget, _: &str, _: (u16, u16)) -> Result<::kube::api::AttachedProcess, ClusterError> {
         none()
     }
 

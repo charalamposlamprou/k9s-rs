@@ -72,8 +72,6 @@ pub struct KubeCluster {
 
 /// What `kubectl rollout restart` sets on a pod template.
 const RESTARTED_AT: &str = "kubectl.kubernetes.io/restartedAt";
-/// bash if the image has it, else sh.
-const SHELL: &str = "command -v bash >/dev/null 2>&1 && exec bash || exec sh";
 
 /// A context's kubeconfig, read and resolved: all of a connect but the
 /// credentials. Nothing runs (no exec plugin) and the terminal isn't used,
@@ -639,14 +637,19 @@ impl Cluster for KubeCluster {
         Ok(Box::new(ForwardedStream { stream, forwarder, error }))
     }
 
-    async fn shell(&self, target: &LogTarget, size: (u16, u16)) -> Result<AttachedProcess, ClusterError> {
+    async fn shell(
+        &self,
+        target: &LogTarget,
+        command: &str,
+        size: (u16, u16),
+    ) -> Result<AttachedProcess, ClusterError> {
         self.writable()?;
         let api: Api<Pod> = Api::namespaced(self.client.clone(), &target.namespace);
         let mut ap = AttachParams::interactive_tty();
         if let Some(c) = &target.container {
             ap = ap.container(c);
         }
-        let mut proc = api.exec(&target.pod, ["sh", "-c", SHELL], &ap).await?;
+        let mut proc = api.exec(&target.pod, ["sh", "-c", command], &ap).await?;
         if let Some(mut tx) = proc.terminal_size() {
             use futures::SinkExt;
             let _ = tx.send(TerminalSize { width: size.0, height: size.1 }).await;

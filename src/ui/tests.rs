@@ -3162,7 +3162,7 @@ fn the_config_view_lists_each_setting_with_its_source() {
     app.config_path = Some("/home/me/.config/k9s-rs/config.toml".into());
     app.config_exists = true;
     keys(&mut app, ":config\n");
-    insta::assert_snapshot!(render_at(&mut app, 100, 25));
+    insta::assert_snapshot!(render_at(&mut app, 100, 30));
 }
 
 #[test]
