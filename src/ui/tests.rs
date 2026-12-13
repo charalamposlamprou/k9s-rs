@@ -5704,7 +5704,8 @@ mod pulses {
                     540,
                 ),
                 ("BackoffLimitExceeded", "job/migrate", "apps", "Job has reached the specified backoff limit", 1, 1500),
-                ("NodeNotReady", "node/node-d", "", "Node node-d status is now: NodeNotReady", 1, 2400),
+                // Node events land in `default`; a node has no namespace.
+                ("NodeNotReady", "node/node-d", "default", "Node node-d status is now: NodeNotReady", 1, 2400),
             ],
         );
         app
@@ -5742,6 +5743,7 @@ mod pulses {
         assert!(screen.contains("busiest CPU node-a 90% · MEM node-b 88%"), "{screen}");
         assert!(screen.contains("BackOff ×12") && screen.contains("pod/apps/api-crash"), "{screen}");
         assert!(!screen.contains("×1 ") && screen.contains("node/node-d"), "{screen}");
+        assert!(!screen.contains("node/default"), "a cluster-scoped object has no namespace: {screen}");
         insta::assert_snapshot!(screen);
     }
 
@@ -5761,6 +5763,8 @@ mod pulses {
         assert_eq!(buf[(x, y)].fg, theme::health(Health::Error).fg.unwrap());
         let (x, y) = find(&buf, "BackOff");
         assert_eq!(buf[(x, y)].fg, theme::warn_text().fg.unwrap());
+        let (x, y) = find(&buf, "suspended 1");
+        assert_eq!(buf[(x + 10, y)].fg, theme::health(Health::Warn).fg.unwrap(), "a problem entry, as the others");
     }
 
     #[test]
@@ -5895,6 +5899,17 @@ mod pulses {
         }
         // The message keeps a readable share of the line.
         assert!(screen.contains("0/1 nodes are available"), "{screen}");
+        // Wide characters are cut by width, never past it.
+        events(&mut app, &[("Failed", "pod/日本語日本語日本語日本語日本語-abc", "apps", msg, 1, 60)]);
+        let screen = render_at(&mut app, 80, 24);
+        assert!(screen.contains("…") && screen.contains("-abc"), "{screen}");
+        events(
+            &mut app,
+            &[
+                ("FailedScheduling", "pod/coredns-674b8bbfcf-sz5zb", "kube-system", msg, 1, 60),
+                ("FailedScheduling", "pod/coredns-674b8bbfcf-wbz4b", "kube-system", msg, 1, 60),
+            ],
+        );
         // With room, the namespace stays.
         let wide = render_at(&mut app, 160, 40);
         assert!(wide.contains("pod/kube-system/coredns-674b8bbfcf-sz5zb"), "{wide}");

@@ -15,6 +15,7 @@ use crate::app::{PulseFocus, PulsesView};
 use crate::feed::WatchHealth;
 use crate::model::age::{self, AgeBuf};
 use crate::model::pulses::{NodeUsage, Tally, TileKind, TileState, Warning, headline};
+use crate::model::registry::Registry;
 use crate::model::row::Health;
 
 /// Between tiles in a row.
@@ -214,7 +215,7 @@ fn extras(kind: TileKind, t: &Tally, width: usize) -> Vec<Span<'static>> {
         }
         let style = match label {
             "not ready" | "lost" => theme::health(Health::Error),
-            "cordoned" | "pending" | "out of sync" | "restarted 1h" => theme::health(Health::Warn),
+            "cordoned" | "pending" | "out of sync" | "suspended" | "restarted 1h" => theme::health(Health::Warn),
             _ => theme::value(),
         };
         let entry = if label == "restarted 1h" {
@@ -305,19 +306,47 @@ fn warnings_header(view: &PulsesView, list: &[Warning], now: i64) -> Line<'stati
     Line::from(spans)
 }
 
-/// `kind/name`, or `kind/ns/name` across all namespaces.
-fn object(w: &Warning, all: bool) -> String {
+/// `kind/name`, or `kind/ns/name` across all namespaces for a namespaced
+/// kind (a node's events are in `default`, but a node is in none).
+fn object(w: &Warning, all: bool, registry: &Registry) -> String {
     match w.object.split_once('/') {
-        Some((kind, name)) if all && !w.namespace.is_empty() => format!("{kind}/{}/{name}", w.namespace),
+        Some((kind, name)) if all && !w.namespace.is_empty() && namespaced(registry, kind) => {
+            format!("{kind}/{}/{name}", w.namespace)
+        }
         _ => w.object.clone(),
     }
 }
 
-/// `object` in `w` columns. Generated names differ at the end, so when it
-/// doesn't fit the namespace goes first, then the middle of the name
-/// (`pod/coredns…cf-sz5zb`), never its end.
-fn fit_object(w: &Warning, all: bool, width: usize) -> String {
-    let full = object(w, all);
+/// Whether `kind` (as OBJECT writes it, `pod`) is namespaced; an unknown
+/// kind is taken to be.
+fn namespaced(registry: &Registry, kind: &str) -> bool {
+    registry.lookup(kind).is_none_or(|k| k.namespaced)
+}
+
+/// `s`'s first `cols` columns (`from_end`: its last), whole characters only.
+fn take_cols(s: &str, cols: usize, from_end: bool) -> String {
+    let mut out: Vec<char> = Vec::new();
+    let mut used = 0;
+    let chars: Box<dyn Iterator<Item = char>> = if from_end { Box::new(s.chars().rev()) } else { Box::new(s.chars()) };
+    for c in chars {
+        let cw = unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
+        if used + cw > cols {
+            break;
+        }
+        used += cw;
+        out.push(c);
+    }
+    if from_end {
+        out.reverse();
+    }
+    out.into_iter().collect()
+}
+
+/// The object in `width` columns. Generated names differ at the end, so
+/// when it doesn't fit the namespace goes first, then the middle of the
+/// name (`pod/coredns…cf-sz5zb`), never its end.
+fn fit_object(w: &Warning, all: bool, registry: &Registry, width: usize) -> String {
+    let full = object(w, all, registry);
     if full.width() <= width {
         return full;
     }
@@ -331,12 +360,9 @@ fn fit_object(w: &Warning, all: bool, width: usize) -> String {
         return fit(&full, width);
     }
     // A third of the room for the start, the rest for the end.
-    let chars: Vec<char> = name.chars().collect();
     let head = (room - 1) / 3;
-    let tail = room - 1 - head;
-    let start: String = chars[..head].iter().collect();
-    let end: String = chars[chars.len() - tail..].iter().collect();
-    format!("{lead}{start}…{end}")
+    let tail = room.saturating_sub(1 + head);
+    format!("{lead}{}…{}", take_cols(name, head, false), take_cols(name, tail, true))
 }
 
 /// `BackOff ×12`, or the reason alone for one.
@@ -346,7 +372,7 @@ fn reason(w: &Warning) -> (String, String) {
 }
 
 /// The warnings from `area`'s top, as many as fit, scrolled to the focus.
-fn warnings(buf: &mut Buffer, area: Rect, view: &PulsesView, list: &[Warning], now: i64) {
+fn warnings(buf: &mut Buffer, area: Rect, view: &PulsesView, list: &[Warning], registry: &Registry, now: i64) {
     let rows = area.height as usize;
     if rows == 0 || list.is_empty() {
         return;
@@ -358,7 +384,7 @@ fn warnings(buf: &mut Buffer, area: Rect, view: &PulsesView, list: &[Warning], n
     let first = focus.map_or(0, |j| (j + 1).saturating_sub(rows));
     let shown = &list[first..list.len().min(first + rows)];
     let all = view.scope.is_none();
-    let objects: Vec<String> = shown.iter().map(|w| object(w, all)).collect();
+    let objects: Vec<String> = shown.iter().map(|w| object(w, all, registry)).collect();
     let reasons: Vec<(String, String)> = shown.iter().map(reason).collect();
     let mut ages = Vec::new();
     for w in shown {
@@ -392,7 +418,7 @@ fn warnings(buf: &mut Buffer, area: Rect, view: &PulsesView, list: &[Warning], n
             spans.push(Span::raw(pad(reason_w - head_w)));
         }
         spans.push(Span::raw("  "));
-        let obj = fit_object(w, all, object_w);
+        let obj = fit_object(w, all, registry, object_w);
         let obj_pad = object_w.saturating_sub(obj.width());
         spans.push(Span::styled(obj, pick(Style::new())));
         spans.push(Span::raw(pad(obj_pad + 2)));
@@ -411,8 +437,9 @@ fn warnings(buf: &mut Buffer, area: Rect, view: &PulsesView, list: &[Warning], n
 }
 
 /// Draws `view`; `metrics` is whether the cluster serves usage (for what
-/// the nodes' line says before or without a sample).
-pub fn draw(buf: &mut Buffer, area: Rect, view: &mut PulsesView, now: i64, metrics: bool) {
+/// the nodes' line says before or without a sample); `registry` says which
+/// kinds have no namespace.
+pub fn draw(buf: &mut Buffer, area: Rect, view: &mut PulsesView, now: i64, metrics: bool, registry: &Registry) {
     let title = Line::from(Span::styled(format!(" {} ", view.title()), theme::title()));
     let block = Block::bordered().border_type(BorderType::Rounded).border_style(theme::border()).title(title);
     let inner = block.inner(area);
@@ -484,6 +511,6 @@ pub fn draw(buf: &mut Buffer, area: Rect, view: &mut PulsesView, now: i64, metri
     line(buf, &mut y, warnings_header(view, &list, now));
     if y < bottom {
         let rest = Rect { x: inner.x, y, width: inner.width, height: bottom - y };
-        warnings(buf, rest, view, &list, now);
+        warnings(buf, rest, view, &list, registry, now);
     }
 }

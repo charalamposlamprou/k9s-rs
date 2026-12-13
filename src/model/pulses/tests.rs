@@ -311,3 +311,38 @@ fn a_warning_counts_the_occurrences_its_events_carry() {
     let w = warnings(&event_columns(), &[with(Some(12), 10), with(Some(3), 20), with(None, 30)], NOW);
     assert_eq!(w[0].count, 16);
 }
+
+#[test]
+fn a_recurring_scheduler_event_counts_by_its_series_not_its_first_time() {
+    let kind = crate::model::registry::Registry::builtin().lookup("events").unwrap().clone();
+    let cols = ColumnSet::for_kind(&kind);
+    let t0 = 1_767_225_600;
+    let ts = |secs: i64| k8s_openapi::jiff::Timestamp::from_second(secs).unwrap().to_string();
+    let event = |name: &str, reason: &str, extra: serde_json::Value| -> RowRef {
+        let mut v = serde_json::json!({
+            "apiVersion": "v1", "kind": "Event",
+            "metadata": {"name": name, "namespace": "apps", "creationTimestamp": ts(t0)},
+            "involvedObject": {"kind": "Pod", "name": name}, "type": "Warning", "reason": reason, "message": "m"
+        });
+        v.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        Arc::new(cols.project(&serde_json::from_value(v).unwrap()))
+    };
+    let now = t0 + 4 * 3600;
+    let events = vec![
+        // First seen 2 h ago, last observed a minute ago.
+        event(
+            "api-1",
+            "FailedScheduling",
+            serde_json::json!({
+                "eventTime": ts(now - 2 * 3600),
+                "series": {"count": 30, "lastObservedTime": ts(now - 60)}
+            }),
+        ),
+        event("web-1", "BackOff", serde_json::json!({"lastTimestamp": ts(now - 600), "count": 2})),
+    ];
+    let list = warnings(&cols, &events, now);
+    let reasons: Vec<&str> = list.iter().map(|w| w.reason.as_str()).collect();
+    assert_eq!(reasons, ["FailedScheduling", "BackOff"], "kept, and newest first");
+    assert_eq!(list[0].last_seen, now - 60);
+    assert_eq!(list[0].count, 30);
+}

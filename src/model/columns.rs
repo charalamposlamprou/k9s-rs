@@ -919,10 +919,10 @@ fn builtin_cells(b: Builtin, obj: &DynamicObject) -> (Vec<String>, Health) {
         }
         Builtin::Event => {
             let Some(ev) = typed::<Event>(obj) else { return (Vec::new(), Health::Ok) };
-            let last = ev
-                .last_timestamp
-                .as_ref()
-                .map(|t| t.0.as_second())
+            // A recurring event (the scheduler's) sets eventTime once and
+            // moves its series on: the series' last observation is newest.
+            let last = (ev.series.as_ref().and_then(|s| s.last_observed_time.as_ref()).map(|t| t.0.as_second()))
+                .or_else(|| ev.last_timestamp.as_ref().map(|t| t.0.as_second()))
                 .or_else(|| ev.event_time.as_ref().map(|t| t.0.as_second()))
                 .or_else(|| ev.metadata.creation_timestamp.as_ref().map(|t| t.0.as_second()));
             let type_ = ev.type_.unwrap_or_default();

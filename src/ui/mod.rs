@@ -63,7 +63,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         Some(View::Logs(l)) => logs::draw(frame.buffer_mut(), body, l),
         Some(View::Explain(e)) => explain::draw(frame.buffer_mut(), body, e),
         Some(View::Xray(x)) => xray::draw(frame.buffer_mut(), body, x),
-        Some(View::Pulses(p)) => pulses::draw(frame.buffer_mut(), body, p, now, metrics),
+        Some(View::Pulses(p)) => pulses::draw(frame.buffer_mut(), body, p, now, metrics, &app.registry),
         None => {
             if let Some(name) = app.waiting_for() {
                 let line = Line::styled(crate::app::waiting_text(name), theme::label());

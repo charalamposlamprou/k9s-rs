@@ -436,7 +436,7 @@ current namespace (`pulses(apps)`), or every namespace when the scope is all (`p
 
 ```
 ╭ pulses(all) ─────────────────────────────────────────────────────────────────╮
-│2 failing · 3 progressing · 1 node not ready                                  │
+│2 failing · 3 progressing · 1 node not ready  (Rollouts still loading…)       │
 │CPU 42% MEM 54% · busiest CPU node-a 90% · MEM node-b 88%                     │
 │                                                                              │
 │Nodes 4 ▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇  Pods 10 ▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇  Deployments 3 ▇▇▇▇▇▇▇▇▇▇  │
@@ -458,7 +458,9 @@ current namespace (`pulses(apps)`), or every namespace when the scope is all (`p
 ```
 
 - **The headline** counts what the tiles count: `All healthy`, or the failing, progressing
-  and not-ready nodes, worst first, each in its colour.
+  and not-ready nodes, worst first, each in its colour, then the kinds still loading. A
+  cordoned node is shown on the Nodes tile but not counted in the headline: cordoning is a
+  choice, not a fault.
 - **Node use**, with metrics-server: the cluster's CPU and memory (summed use over summed
   allocatable, over the nodes sampled) and the busiest node of each, every 15 s as the tables
   poll; `no metrics-server` without it.

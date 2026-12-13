@@ -197,6 +197,29 @@ fn pvc_and_event() {
 }
 
 #[test]
+fn an_events_last_seen_is_its_series_last_observation_first() {
+    let ev = |extra: serde_json::Value| {
+        let mut v = json!({
+            "apiVersion": "v1", "kind": "Event",
+            "metadata": {"name": "e", "creationTimestamp": "2026-01-01T00:00:00Z"},
+            "involvedObject": {"kind": "Pod", "name": "web-1"}, "type": "Warning", "reason": "FailedScheduling"
+        });
+        v.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        let r = row("ev", v);
+        cells(&r)[0].to_string()
+    };
+    // A scheduler event: eventTime once, then its series moves on.
+    let series = json!({"eventTime": "2026-01-01T01:00:00.000000Z",
+                        "series": {"count": 9, "lastObservedTime": "2026-01-01T02:58:00.000000Z"},
+                        "lastTimestamp": null});
+    assert_eq!(ev(series), (1_767_225_600 + 2 * 3600 + 58 * 60).to_string());
+    let legacy = json!({"lastTimestamp": "2026-01-01T00:30:00Z", "eventTime": "2026-01-01T00:10:00.000000Z"});
+    assert_eq!(ev(legacy), (1_767_225_600 + 1800).to_string());
+    assert_eq!(ev(json!({"eventTime": "2026-01-01T00:10:00.000000Z"})), (1_767_225_600 + 600).to_string());
+    assert_eq!(ev(json!({})), "1767225600", "creation, last");
+}
+
+#[test]
 fn an_event_carries_how_often_it_happened_outside_its_cells() {
     let ev = |extra: serde_json::Value| {
         let mut v = json!({
