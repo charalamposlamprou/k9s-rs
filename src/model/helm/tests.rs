@@ -11,7 +11,7 @@ use crate::model::columns::ColKind;
 use crate::model::row::Health;
 
 /// What a record's values hold, and must never be shown.
-const SECRET: &str = "s3cr3t-value";
+pub(super) const SECRET: &str = "s3cr3t-value";
 
 /// A release as Helm stores it: the chart (with its values and templates),
 /// the user's values, the rendered manifest and `info`. Values everywhere.
@@ -39,7 +39,7 @@ fn release(name: &str, version: i64, chart_version: &str, status: &str, descript
     })
 }
 
-fn gzip(bytes: &[u8]) -> Vec<u8> {
+pub(super) fn gzip(bytes: &[u8]) -> Vec<u8> {
     let mut gz = GzEncoder::new(Vec::new(), Compression::default());
     gz.write_all(bytes).unwrap();
     gz.finish().unwrap()
@@ -47,18 +47,18 @@ fn gzip(bytes: &[u8]) -> Vec<u8> {
 
 /// Helm's own encoding of `release`: base64 of its gzipped JSON, or of the
 /// JSON itself (older records, or a record written uncompressed).
-fn helm_encoded(release: &Value, gzipped: bool) -> String {
+pub(super) fn helm_encoded(release: &Value, gzipped: bool) -> String {
     let json = serde_json::to_vec(release).unwrap();
     STANDARD.encode(if gzipped { gzip(&json) } else { json })
 }
 
-fn labels(name: &str, version: &str, status: &str) -> Value {
+pub(super) fn labels(name: &str, version: &str, status: &str) -> Value {
     json!({"name": name, "owner": "helm", "status": status, "version": version, "modifiedAt": "1796994989"})
 }
 
 /// A Helm Secret as the API serves it: `data.release` is the API's base64
 /// of Helm's base64.
-fn secret_with(ns: &str, name: &str, version: &str, status: &str, helm: &str) -> DynamicObject {
+pub(super) fn secret_with(ns: &str, name: &str, version: &str, status: &str, helm: &str) -> DynamicObject {
     serde_json::from_value(json!({
         "apiVersion": "v1", "kind": "Secret",
         "metadata": {"name": format!("sh.helm.release.v1.{name}.v{version}"), "namespace": ns,
@@ -70,7 +70,7 @@ fn secret_with(ns: &str, name: &str, version: &str, status: &str, helm: &str) ->
 }
 
 /// A Helm ConfigMap: `data.release` is Helm's base64 as it is.
-fn configmap_with(ns: &str, name: &str, version: &str, status: &str, helm: &str) -> DynamicObject {
+pub(super) fn configmap_with(ns: &str, name: &str, version: &str, status: &str, helm: &str) -> DynamicObject {
     serde_json::from_value(json!({
         "apiVersion": "v1", "kind": "ConfigMap",
         "metadata": {"name": format!("{name}.v{version}"), "namespace": ns,

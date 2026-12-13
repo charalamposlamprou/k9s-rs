@@ -1,0 +1,434 @@
+//! One revision of a Helm release in full: what Helm deployed (its
+//! manifest), the chart's notes and the values, decoded from the
+//! revision's record only when a view asks for them, and shown with every
+//! value and every Secret's values masked until revealed.
+//!
+//! None of it is logged, and [`ReleaseDetail`]'s `Debug` prints none of it.
+
+use std::collections::{BTreeSet, HashMap};
+
+use kube::core::DynamicObject;
+use serde::Deserialize;
+use serde_json::{Map, Value};
+
+use super::{decode_json, release_of};
+use crate::model::drift::line_diff;
+
+/// What a masked value shows.
+const MASK: &str = "••••";
+
+const NO_NOTES: &str = "(no notes)";
+const NO_VALUES: &str = "(no values)";
+const NO_MANIFEST: &str = "(no manifest)";
+const NO_DIFFERENCES: &str = "No differences.";
+const UNREADABLE: &str = "# (not readable as YAML: hidden until revealed)\n";
+const LAST_APPLIED: &str = "kubectl.kubernetes.io/last-applied-configuration";
+
+/// A revision's manifest, notes and values: decoded on demand, kept only
+/// while it is shown. Its content is reachable only through the documents
+/// below, masked unless revealed.
+pub struct ReleaseDetail {
+    pub namespace: String,
+    pub release: String,
+    pub revision: i64,
+    /// The rendered objects, as Helm stored them (multi-document YAML).
+    manifest: String,
+    notes: String,
+    /// What the user set (`config`): `{}` when nothing.
+    values: Value,
+    /// The chart's defaults (`chart.values`): `{}` when none.
+    defaults: Value,
+}
+
+/// Its content may be secrets: never printed.
+impl std::fmt::Debug for ReleaseDetail {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReleaseDetail")
+            .field("namespace", &self.namespace)
+            .field("release", &self.release)
+            .field("revision", &self.revision)
+            .field("content", &format_args!("<manifest, notes and values redacted>"))
+            .finish()
+    }
+}
+
+/// The fields of a release record a detail reads; serde skips the rest
+/// (the chart's templates and files, hooks) without keeping them.
+#[derive(Deserialize)]
+struct DetailRecord {
+    name: Option<String>,
+    namespace: Option<String>,
+    version: Option<i64>,
+    manifest: Option<String>,
+    info: Option<DetailInfo>,
+    config: Option<Value>,
+    chart: Option<DetailChart>,
+}
+
+#[derive(Deserialize)]
+struct DetailInfo {
+    notes: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct DetailChart {
+    values: Option<Value>,
+}
+
+/// `v`, or `{}` when it is nothing.
+fn or_empty(v: Option<Value>) -> Value {
+    v.filter(|v| !v.is_null()).unwrap_or_else(|| Value::Object(Map::new()))
+}
+
+/// A release record's revision in full; `None` when it doesn't decode (as
+/// the release list's decoding, the same 64 MiB cap).
+pub fn decode_detail(record: &DynamicObject) -> Option<ReleaseDetail> {
+    let r: DetailRecord = decode_json(record)?;
+    if r.manifest.is_none() && r.info.is_none() && r.config.is_none() && r.chart.is_none() {
+        return None;
+    }
+    let (namespace, release, revision) = match release_of(record) {
+        Some((ns, name, version)) => (ns.to_owned(), name.to_owned(), version),
+        None => (r.namespace.unwrap_or_default(), r.name.unwrap_or_default(), r.version.unwrap_or_default()),
+    };
+    Some(ReleaseDetail {
+        namespace,
+        release,
+        revision,
+        manifest: r.manifest.unwrap_or_default(),
+        notes: r.info.and_then(|i| i.notes).unwrap_or_default(),
+        values: or_empty(r.config),
+        defaults: or_empty(r.chart.and_then(|c| c.values)),
+    })
+}
+
+/// `manifest: web rev 3`.
+pub fn manifest_title(d: &ReleaseDetail) -> String {
+    format!("manifest: {} rev {}", d.release, d.revision)
+}
+
+/// `notes: web rev 3`.
+pub fn notes_title(d: &ReleaseDetail) -> String {
+    format!("notes: {} rev {}", d.release, d.revision)
+}
+
+/// `values: web rev 3 (user)`, or `(computed)`.
+pub fn values_title(d: &ReleaseDetail, computed: bool) -> String {
+    format!("values: {} rev {} ({})", d.release, d.revision, if computed { "computed" } else { "user" })
+}
+
+/// `compare: web rev 2 → 3`.
+pub fn compare_title(a: &ReleaseDetail, b: &ReleaseDetail) -> String {
+    format!("compare: {} rev {} → {}", a.release, a.revision, b.revision)
+}
+
+/// What comparing `d` with the revision before it says when there is none.
+pub fn no_previous(d: &ReleaseDetail) -> String {
+    format!("{} rev {} has no earlier revision to compare it with (space marks two to compare).", d.release, d.revision)
+}
+
+/// The chart's rendered notes, or `(no notes)`.
+pub fn notes_doc(d: &ReleaseDetail) -> String {
+    if d.notes.trim().is_empty() { NO_NOTES.to_owned() } else { d.notes.trim_end().to_owned() }
+}
+
+/// Every object Helm deployed: revealed, as Helm stored it; else each
+/// Secret's `data`/`stringData` values masked (the Secret re-written, its
+/// `# Source:` line kept) and any document that isn't YAML hidden.
+pub fn manifest_doc(d: &ReleaseDetail, reveal: bool) -> String {
+    if d.manifest.trim().is_empty() {
+        return NO_MANIFEST.to_owned();
+    }
+    if reveal {
+        return d.manifest.clone();
+    }
+    documents(&d.manifest).into_iter().map(|doc| format!("---\n{}", masked_document(doc).0)).collect()
+}
+
+/// The user's values (`computed` false) or the chart's defaults with them
+/// merged in (as Helm does: maps merge deeply, anything else, lists too,
+/// is replaced; a user `null` removes the key), as YAML; unless `reveal`,
+/// every key kept and every value masked.
+pub fn values_doc(d: &ReleaseDetail, computed: bool, reveal: bool) -> String {
+    let mut v = if computed { merged(&d.defaults, &d.values) } else { d.values.clone() };
+    if v.as_object().is_some_and(Map::is_empty) {
+        return NO_VALUES.to_owned();
+    }
+    if !reveal {
+        mask_leaves(&mut v);
+    }
+    // The error may quote a value: never shown.
+    serde_saphyr::to_string(&v).unwrap_or_else(|_| "(the values can't be shown as YAML)".to_owned())
+}
+
+/// What changed from `a` to `b`: the user's values by path (`- db.password:
+/// ••••`, `+ …`) and the manifest by object (`Kind ns/name`: `added`,
+/// `removed` or a line diff of its YAML), values and Secret values masked
+/// unless `reveal`; `No differences.` when nothing did.
+pub fn compare_doc(a: &ReleaseDetail, b: &ReleaseDetail, reveal: bool) -> String {
+    let mut values = Vec::new();
+    diff_values(Some(&a.values), Some(&b.values), "", reveal, &mut values);
+    let manifest = diff_manifests(&a.manifest, &b.manifest, reveal);
+    let mut out = Vec::new();
+    if !values.is_empty() {
+        out.push("Values (user)".to_owned());
+        out.extend(values);
+    }
+    if !manifest.is_empty() {
+        if !out.is_empty() {
+            out.push(String::new());
+        }
+        out.push("Manifest".to_owned());
+        out.extend(manifest);
+    }
+    if out.is_empty() { NO_DIFFERENCES.to_owned() } else { out.join("\n") }
+}
+
+/// `user` merged into `defaults`, as Helm coalesces values.
+fn merged(defaults: &Value, user: &Value) -> Value {
+    match (defaults, user) {
+        (Value::Object(d), Value::Object(u)) => {
+            let mut out = d.clone();
+            for (k, uv) in u {
+                if uv.is_null() {
+                    out.remove(k);
+                    continue;
+                }
+                let v = match out.get(k) {
+                    Some(dv) => merged(dv, uv),
+                    None => uv.clone(),
+                };
+                out.insert(k.clone(), v);
+            }
+            Value::Object(out)
+        }
+        (d, Value::Null) => d.clone(),
+        (_, u) => u.clone(),
+    }
+}
+
+/// Every scalar, at any depth, as [`MASK`]; maps and lists stay.
+fn mask_leaves(v: &mut Value) {
+    match v {
+        Value::Object(map) => map.values_mut().for_each(mask_leaves),
+        Value::Array(items) => items.iter_mut().for_each(mask_leaves),
+        leaf => *leaf = Value::String(MASK.to_owned()),
+    }
+}
+
+/// `key` after `path`: `a.b`, or `a["x.y"]` when it isn't a plain name.
+fn child_path(path: &str, key: &str) -> String {
+    let plain = !key.is_empty() && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+    match (plain, path.is_empty()) {
+        (true, true) => key.to_owned(),
+        (true, false) => format!("{path}.{key}"),
+        (false, _) => format!("{path}[{}]", Value::String(key.to_owned())),
+    }
+}
+
+/// A leaf as one line: masked unless `reveal` (an empty map or list shows
+/// as it is: there is nothing in it).
+fn leaf_text(v: &Value, reveal: bool) -> String {
+    match v {
+        Value::Object(m) if m.is_empty() => "{}".to_owned(),
+        Value::Array(a) if a.is_empty() => "[]".to_owned(),
+        _ if !reveal => MASK.to_owned(),
+        Value::String(s) if !s.contains('\n') => s.clone(),
+        other => other.to_string(),
+    }
+}
+
+/// `v`'s leaves under `path`, each as a `sign` line.
+fn leaf_lines(v: &Value, path: &str, sign: char, reveal: bool, out: &mut Vec<String>) {
+    match v {
+        Value::Object(map) if !map.is_empty() => {
+            for (k, child) in map {
+                leaf_lines(child, &child_path(path, k), sign, reveal, out);
+            }
+        }
+        Value::Array(items) if !items.is_empty() => {
+            for (i, child) in items.iter().enumerate() {
+                leaf_lines(child, &format!("{path}[{i}]"), sign, reveal, out);
+            }
+        }
+        leaf => out.push(format!("  {sign} {path}: {}", leaf_text(leaf, reveal))),
+    }
+}
+
+/// The leaves removed (`-`) and added (`+`) from `a` to `b` under `path`, in
+/// key order; a changed leaf is removed, then added.
+fn diff_values(a: Option<&Value>, b: Option<&Value>, path: &str, reveal: bool, out: &mut Vec<String>) {
+    match (a, b) {
+        (Some(a), Some(b)) if a == b => {}
+        (Some(Value::Object(a)), Some(Value::Object(b))) => {
+            let keys: BTreeSet<&String> = a.keys().chain(b.keys()).collect();
+            for k in keys {
+                diff_values(a.get(k), b.get(k), &child_path(path, k), reveal, out);
+            }
+        }
+        (Some(Value::Array(a)), Some(Value::Array(b))) => {
+            for i in 0..a.len().max(b.len()) {
+                diff_values(a.get(i), b.get(i), &format!("{path}[{i}]"), reveal, out);
+            }
+        }
+        (a, b) => {
+            if let Some(a) = a {
+                leaf_lines(a, path, '-', reveal, out);
+            }
+            if let Some(b) = b {
+                leaf_lines(b, path, '+', reveal, out);
+            }
+        }
+    }
+}
+
+/// A multi-document manifest's documents (split on `---` lines), those
+/// with nothing but comments left out.
+fn documents(manifest: &str) -> Vec<&str> {
+    let (mut docs, mut start, mut at) = (Vec::new(), 0, 0);
+    for line in manifest.split_inclusive('\n') {
+        if line.trim_end() == "---" {
+            docs.push(&manifest[start..at]);
+            start = at + line.len();
+        }
+        at += line.len();
+    }
+    docs.push(&manifest[start..]);
+    docs.retain(|d| !blank(d));
+    docs
+}
+
+fn blank(doc: &str) -> bool {
+    doc.lines().map(str::trim).all(|l| l.is_empty() || l.starts_with('#'))
+}
+
+/// Masks the values of `v` if it is a Secret, and of the Secrets in its
+/// `items` if it is a list; whether it held any.
+fn mask_secrets(v: &mut Value) -> bool {
+    let mut masked = false;
+    if let Some(Value::Array(items)) = v.get_mut("items") {
+        for item in items {
+            masked |= mask_secrets(item);
+        }
+    }
+    if v.get("kind").and_then(Value::as_str) == Some("Secret") {
+        for field in ["data", "stringData"] {
+            if let Some(values) = v.get_mut(field) {
+                mask_leaves(values);
+                masked = true;
+            }
+        }
+        // kubectl apply leaves a copy of the Secret, values included, here.
+        if let Some(Value::Object(ann)) = v.pointer_mut("/metadata/annotations")
+            && let Some(copy) = ann.get_mut(LAST_APPLIED)
+        {
+            *copy = Value::String(MASK.to_owned());
+            masked = true;
+        }
+    }
+    masked
+}
+
+/// A document masked, and what it parsed to (`None` when it isn't YAML):
+/// one holding Secret values re-written with them masked (only its
+/// `# Source:` lines kept of its comments), one that isn't YAML hidden,
+/// any other as it is.
+fn masked_document(doc: &str) -> (String, Option<Value>) {
+    let Ok(parsed) = serde_saphyr::from_str::<Value>(doc) else {
+        return (UNREADABLE.to_owned(), None);
+    };
+    let mut masked = parsed.clone();
+    if !mask_secrets(&mut masked) {
+        return (with_newline(doc), Some(parsed));
+    }
+    let Ok(yaml) = serde_saphyr::to_string(&masked) else {
+        return (UNREADABLE.to_owned(), Some(parsed));
+    };
+    let sources: String = doc
+        .lines()
+        .take_while(|l| l.trim().is_empty() || l.starts_with('#'))
+        .filter(|l| l.starts_with("# Source: "))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    (sources + &with_newline(&yaml), Some(parsed))
+}
+
+fn with_newline(text: &str) -> String {
+    if text.ends_with('\n') { text.to_owned() } else { format!("{text}\n") }
+}
+
+/// One object of a manifest, for comparing.
+struct Object {
+    /// apiVersion, kind, namespace and name; or where it is in the manifest.
+    key: String,
+    /// `Deployment shop/web`.
+    label: String,
+    /// As shown: masked unless revealed.
+    text: String,
+    /// What it parsed to, and the document: Secret values differ here even
+    /// when masked alike.
+    parsed: Option<Value>,
+    raw: String,
+}
+
+fn objects(manifest: &str, reveal: bool) -> Vec<Object> {
+    documents(manifest)
+        .into_iter()
+        .enumerate()
+        .map(|(i, doc)| {
+            let (masked, parsed) = masked_document(doc);
+            let text = if reveal { with_newline(doc) } else { masked };
+            let field = |v: &Value, p: &str| v.pointer(p).and_then(Value::as_str).unwrap_or_default().to_owned();
+            let named =
+                parsed.as_ref().filter(|v| !field(v, "/kind").is_empty() && !field(v, "/metadata/name").is_empty());
+            let (key, label) = match named {
+                Some(v) => {
+                    let (kind, ns, name) =
+                        (field(v, "/kind"), field(v, "/metadata/namespace"), field(v, "/metadata/name"));
+                    let label = if ns.is_empty() { format!("{kind} {name}") } else { format!("{kind} {ns}/{name}") };
+                    (format!("{}/{kind}/{ns}/{name}", field(v, "/apiVersion")), label)
+                }
+                None => (format!("#{i}"), format!("document {}", i + 1)),
+            };
+            Object { key, label, text, parsed, raw: doc.to_owned() }
+        })
+        .collect()
+}
+
+/// Whether what masking hides changed: the values (not their YAML's
+/// layout), or the document when it isn't YAML.
+fn hidden_change(old: &Object, new: &Object) -> bool {
+    match (&old.parsed, &new.parsed) {
+        (Some(a), Some(b)) => a != b,
+        _ => old.raw != new.raw,
+    }
+}
+
+/// The manifest's changes by object: `b`'s in its order, then those only
+/// `a` had.
+fn diff_manifests(a: &str, b: &str, reveal: bool) -> Vec<String> {
+    let (a, b) = (objects(a, reveal), objects(b, reveal));
+    let in_a: HashMap<&str, &Object> = a.iter().map(|o| (o.key.as_str(), o)).collect();
+    let in_b: HashMap<&str, &Object> = b.iter().map(|o| (o.key.as_str(), o)).collect();
+    let mut out = Vec::new();
+    for new in &b {
+        let Some(old) = in_a.get(new.key.as_str()) else {
+            out.push(format!("  {}: added", new.label));
+            continue;
+        };
+        let lines = line_diff(&old.text, &new.text);
+        if !lines.is_empty() {
+            out.push(format!("  {}", new.label));
+            out.extend(lines.into_iter().map(|(sign, line)| format!("    {sign} {line}")));
+        } else if !reveal && old.text == new.text && hidden_change(old, new) {
+            out.push(format!("  {}: values changed (x shows them)", new.label));
+        }
+    }
+    for old in a.iter().filter(|o| !in_b.contains_key(o.key.as_str())) {
+        out.push(format!("  {}: removed", old.label));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests;
