@@ -470,15 +470,26 @@ current namespace (`pulses(apps)`), or every namespace when the scope is all (`p
   `◐` progressing, `✗` failing, `●` done), and its own breakdown, problems first so a
   narrow tile drops only the benign ones: nodes not ready and cordoned; pods pending,
   restarted in the last hour (`↻N/1h`) and running; CronJobs suspended and active; PVCs
-  pending, lost and bound; Argo CD apps out of sync and synced. A kind
+  pending, lost and bound; Argo CD apps out of sync and synced. In a namespace, the Argo CD
+  apps tile (`Argo CD apps → apps`) counts the Applications deploying into it in this cluster
+  (`spec.destination.namespace`, with the destination `in-cluster` or
+  `https://kubernetes.default.svc`), wherever they live (usually `argocd`), so it watches
+  Applications in every namespace; if that list is refused it counts the Applications in the
+  namespace itself, as `Argo CD apps`. Every other tile counts by the object's own namespace. A kind
   with nothing is `0`, one you may not list `no access` (left out of the headline), one
   still loading `…`; a dropped watch shows `⟳` and its age, as tables do, until it resumes.
 - **Warnings**: the Warning events of the last hour, newest first; the same reason on the
-  same object is one line with how often (`×12`); as many as fit.
+  same object is one line, whose message and how often (`×12`, shown above 1) are its newest
+  event's, not a sum: kubelet's `Failed` events for one unpullable image read `Failed ×7
+  pod/default/mypod Error: ImagePullBackOff`; as many as fit.
 - **Keys**: arrows or `h` `j` `k` `l` move across the tiles and down into the warnings; `enter`
   on a tile opens that kind's table in the same scope, with faults only (`ctrl-z`) on when the
-  tile has failing or progressing rows; `enter` on a warning opens its object's table,
-  filtered to it, in its namespace; `r` reads everything again; `esc` goes back. No key
+  tile has failing or progressing rows (on `Argo CD apps → ns`: `:apps` in all namespaces,
+  filtered to exactly the apps it counts, by name alone, shown as `^(a|b)$` and cleared by
+  `esc`; nothing while it loads, and a note when no app deploys there); `enter` on a warning opens its object's table,
+  filtered to it, in its namespace; `0`–`9` switch the namespace as in tables (`0` all,
+  `1`–`9` the namespaces beside the breadcrumb) and read the pulses again there, in place,
+  the focus kept on its tile; `r` reads everything again; `esc` goes back. No key
   changes anything; works with `--readonly`.
 - It is live: one watch per kind (and one for Warning events) while the screen is open, all
   stopped when it closes. Secrets are never watched. 5,000 pods and 1,000 warnings draw in

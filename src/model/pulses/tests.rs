@@ -261,7 +261,8 @@ fn warnings_fold_by_reason_and_object_newest_first() {
     assert_eq!((w[0].reason.as_str(), w[0].object.as_str(), w[0].count), ("Failed", "pod/api", 1));
     assert_eq!(w[0].last_seen, NOW - 30);
     assert_eq!((w[1].object.as_str(), w[1].count), ("pod/other", 1));
-    assert_eq!((w[2].reason.as_str(), w[2].object.as_str(), w[2].count), ("BackOff", "pod/web", 12));
+    // The newest event's own count, not the sum: these carry none, so once.
+    assert_eq!((w[2].reason.as_str(), w[2].object.as_str(), w[2].count), ("BackOff", "pod/web", 1));
     assert_eq!(w[2].last_seen, NOW - 600, "the newest of the folded");
     assert_eq!(w[2].message, "Back-off");
 }
@@ -295,7 +296,7 @@ fn warnings_fold_per_namespace() {
     let w = warnings(&event_columns(), &events, NOW);
     let lines: Vec<(&str, &str, usize)> =
         w.iter().map(|w| (w.namespace.as_str(), w.object.as_str(), w.count)).collect();
-    assert_eq!(lines, [("a", "pod/web-1", 2), ("b", "pod/web-1", 1)]);
+    assert_eq!(lines, [("a", "pod/web-1", 1), ("b", "pod/web-1", 1)]);
 }
 
 #[test]
@@ -307,9 +308,49 @@ fn a_warning_counts_the_occurrences_its_events_carry() {
     };
     let w = warnings(&event_columns(), &[with(Some(12), 10)], NOW);
     assert_eq!(w[0].count, 12);
-    // Folded events add up; one without a count happened once.
-    let w = warnings(&event_columns(), &[with(Some(12), 10), with(Some(3), 20), with(None, 30)], NOW);
-    assert_eq!(w[0].count, 16);
+    // Folded, the newest event's count, not the sum; one without a count happened once.
+    let w = warnings(&event_columns(), &[with(Some(3), 20), with(Some(12), 10), with(None, 30)], NOW);
+    assert_eq!(w[0].count, 12);
+    let w = warnings(&event_columns(), &[with(Some(12), 20), with(None, 10)], NOW);
+    assert_eq!(w[0].count, 1);
+}
+
+#[test]
+fn events_seen_the_same_second_fold_to_the_higher_count_then_the_message() {
+    let at = |message: &str, n: u32| {
+        let mut r = (*event(5, "Warning", "Failed", "pod/p", message)).clone();
+        r.occurrences = Some(n);
+        Arc::new(r)
+    };
+    let (a, b, c) = (at("Error: ErrImagePull", 4), at("Error: ImagePullBackOff", 7), at("Error: Z", 7));
+    for order in [vec![a.clone(), b.clone(), c.clone()], vec![c.clone(), b.clone(), a.clone()], vec![b, a, c]] {
+        let w = warnings(&event_columns(), &order, NOW);
+        assert_eq!((w[0].count, w[0].message.as_str()), (7, "Error: ImagePullBackOff"), "whatever the order");
+    }
+}
+
+#[test]
+fn an_unpullable_image_reads_as_its_newest_event_with_that_events_count() {
+    // kubelet's three Warning `Failed` events for one pod.
+    let failed = |ago: i64, message: &str, n: u32| {
+        let mut r = (*event(ago, "Warning", "Failed", "pod/mypod", message)).clone();
+        r.namespace = "default".into();
+        r.occurrences = Some(n);
+        Arc::new(r)
+    };
+    let events = vec![
+        failed(90, "Failed to pull image \"nope:latest\": not found", 4),
+        failed(60, "Error: ErrImagePull", 4),
+        failed(5, "Error: ImagePullBackOff", 7),
+    ];
+    for order in [events.clone(), events.iter().rev().cloned().collect()] {
+        let w = warnings(&event_columns(), &order, NOW);
+        assert_eq!(w.len(), 1);
+        let w = &w[0];
+        assert_eq!((w.reason.as_str(), w.namespace.as_str(), w.object.as_str()), ("Failed", "default", "pod/mypod"));
+        assert_eq!((w.count, w.message.as_str()), (7, "Error: ImagePullBackOff"), "not ×15, not a flipping message");
+        assert_eq!(w.last_seen, NOW - 5);
+    }
 }
 
 #[test]

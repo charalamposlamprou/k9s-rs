@@ -373,6 +373,7 @@ pub fn pulses(key: KeyEvent) -> Option<Action> {
     match key.code {
         KeyCode::Enter => Some(Action::Enter),
         KeyCode::Char('r') => Some(Action::Refresh),
+        KeyCode::Char(c @ '0'..='9') => Some(Action::Namespace(c as u8 - b'0')),
         _ => None,
     }
 }
@@ -458,6 +459,9 @@ mod tests {
         assert_eq!(pulses(c(':')), Some(Action::Command));
         // `/` is not used here, and nothing writes.
         assert_eq!(pulses(c('/')), None);
+        // Digits switch the namespace, as in tables.
+        assert_eq!(pulses(c('0')), Some(Action::Namespace(0)));
+        assert_eq!(pulses(c('3')), Some(Action::Namespace(3)));
         for key in [ctrl('d'), ctrl('k'), ctrl('l'), c('e'), c('s'), c('t'), c('u'), shift('R')] {
             assert_eq!(pulses(key), None, "{key:?}");
         }

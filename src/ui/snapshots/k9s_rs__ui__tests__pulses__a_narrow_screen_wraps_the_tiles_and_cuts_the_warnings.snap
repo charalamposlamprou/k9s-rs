@@ -23,6 +23,6 @@ expression: screen
 "│BackoffLimitExceeded  job/apps/migrate     Job has reached the specified … 25m│"
 "│NodeNotReady          node/node-d          Node node-d status is now: Nod… 40m│"
 "╰──────────────────────────────────────────────────────────────────────────────╯"
-" pods(all) › pulses(all)                                                        "
+" pods(all) › pulses(all)        <0> all  <1> shop  <2> default  <3> kube-system "
 " <enter> open  <←→↑↓> move │ <r> refresh │ <?> all keys                         "
 " <:> command   <esc> back  │             │ <q> quit                    v10.10.10"

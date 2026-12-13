@@ -11,7 +11,7 @@ use ratatui::widgets::{Block, BorderType, Widget};
 use unicode_width::UnicodeWidthStr;
 
 use super::theme;
-use crate::app::{PulseFocus, PulsesView};
+use crate::app::{PulseFocus, PulseTile, PulsesView};
 use crate::feed::WatchHealth;
 use crate::model::age::{self, AgeBuf};
 use crate::model::pulses::{NodeUsage, Tally, TileKind, TileState, Warning, headline};
@@ -254,9 +254,10 @@ fn tile_lines(kind: TileKind, state: &TileState) -> u16 {
 
 /// One tile at `area`: its title with the total and a bar, its counts by
 /// health, its breakdown (as many of these lines as `area` has).
-fn tile(buf: &mut Buffer, area: Rect, kind: TileKind, state: &TileState, health: &WatchHealth, now: i64) {
+fn tile(buf: &mut Buffer, area: Rect, pulse: &PulseTile, state: &TileState, now: i64) {
+    let (kind, health) = (pulse.kind, &pulse.feed.health);
     let w = area.width as usize;
-    let mut title = vec![Span::styled(kind.title().to_owned(), theme::header()), Span::raw(" ")];
+    let mut title = vec![Span::styled(pulse.title(), theme::header()), Span::raw(" ")];
     match state {
         TileState::Loading => title.push(Span::styled("…", theme::label())),
         TileState::Forbidden => title.push(Span::styled("no access", theme::label())),
@@ -488,7 +489,7 @@ pub fn draw(buf: &mut Buffer, area: Rect, view: &mut PulsesView, now: i64, metri
         tops.push(top);
         top += h + row_gap;
     }
-    for (i, ((kind, state), t)) in states.iter().zip(&view.tiles).enumerate() {
+    for (i, ((_, state), t)) in states.iter().zip(&view.tiles).enumerate() {
         let (row, col) = (i / per_row as usize, i as u16 % per_row);
         let ty = tops[row];
         if ty >= bottom {
@@ -496,7 +497,7 @@ pub fn draw(buf: &mut Buffer, area: Rect, view: &mut PulsesView, now: i64, metri
         }
         let x = inner.x + col * (tile_w + GAP);
         let rect = Rect { x, y: ty, width: tile_w, height: heights[row].min(bottom - ty) };
-        tile(buf, rect, *kind, state, &t.feed.health, now);
+        tile(buf, rect, t, state, now);
         if view.focus == PulseFocus::Tile(i) {
             buf.set_style(rect, theme::cursor_tint(Style::new()));
             for dy in 0..rect.height {

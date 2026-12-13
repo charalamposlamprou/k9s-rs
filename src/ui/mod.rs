@@ -487,9 +487,12 @@ fn cut_right(line: Line<'static>, width: usize) -> Line<'static> {
 
 /// The namespace keys, when they apply: "<0> all <1> shop <2> default".
 fn namespace_keys(app: &App) -> Option<Line<'static>> {
-    let Some(View::Table(t)) = app.top() else { return None };
-    if t.mode != TableMode::Resource || !t.kind.namespaced || t.parent.is_some() || app.prompt.is_some() {
-        return None;
+    match app.top() {
+        // Pulses switch their scope as a table does.
+        Some(View::Pulses(_)) if app.prompt.is_none() => {}
+        Some(View::Table(t))
+            if t.mode == TableMode::Resource && t.kind.namespaced && t.parent.is_none() && app.prompt.is_none() => {}
+        _ => return None,
     }
     let mut spans = vec![Span::styled("<0>", theme::key()), Span::styled(" all ", theme::label())];
     for (i, ns) in app.favorites.iter().enumerate() {

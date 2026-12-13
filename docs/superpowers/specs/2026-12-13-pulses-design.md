@@ -30,8 +30,12 @@ answers "is anything wrong here, and where?" in the first second, and gets you t
    - A kind with zero objects shows `0` (dim); a kind the user may not list shows `no access`
      (dim) and is left out of the headline; a kind still loading shows `…`.
 4. **Recent warnings:** the Warning events of the last hour in scope, newest first, the same
-   reason on the same object folded into one line with a count (`BackOff ×12 pod/web-1 2m`),
-   as many as fit.
+   reason on the same object folded into one line (`BackOff ×12 pod/web-1 2m`), as many as
+   fit. The count (`×N`, shown only above 1), the message and the time are all the newest
+   event's of the fold (its `series.count`, else `count`, else 1), never a sum across the
+   events: kubelet's three `Failed` events for an unpullable image (`Failed to pull image …`
+   ×4, `Error: ErrImagePull` ×4, `Error: ImagePullBackOff` ×7, newest) read
+   `Failed ×7  pod/default/mypod  Error: ImagePullBackOff`.
 5. **Live:** the counts follow the watches (no polling except metrics, every 15 s as the
    tables do); a watch that drops shows the table's stale marker on the tile and resumes as
    tables do.
