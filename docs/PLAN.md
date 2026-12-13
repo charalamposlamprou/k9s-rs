@@ -694,7 +694,8 @@ snapshots and a kind run pasted into its PR.
   `enter` shows the history.
 - On a revision: `m` the manifest (Secret values masked), `n` the notes, `v` the values
   (user-supplied, `a` computed), `D` what changed from the previous revision (or the two marked
-  with `space`). Every value masked until `x` (asks first; leaving the view masks again); `r`
+  with `space`). String values masked until `x` (numbers, booleans and image references shown
+  since v0.43; asks first; leaving the view masks again); `r`
   reads the record again. The record is read (one get, 5 s) when the view opens and kept only
   while it is open; never logged.
 - Not done, by decision: rollback and uninstall (changes; use `helm`).

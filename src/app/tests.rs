@@ -8915,7 +8915,7 @@ fn a_toggles_user_and_computed_values_and_only_there() {
     assert!(!helm_doc(&app).contains("repository"));
     assert!(type_str(&mut app, "a").is_empty(), "nothing fetched");
     assert_eq!(text_view(&app).title(), "values: web rev 3 (computed)");
-    assert!(helm_doc(&app).contains("repository: ••••"), "{}", helm_doc(&app));
+    assert!(helm_doc(&app).contains("repository: nginx"), "{}", helm_doc(&app));
     assert!(!helm_doc(&app).contains(HELM_SECRET));
     // Revealed, both stay as they were set.
     type_str(&mut app, "x");
@@ -8968,7 +8968,7 @@ fn d_compares_with_the_previous_revision_masked() {
         assert_eq!(text_view(&app).title(), "compare: web rev 2 → 3");
         app.update(AppEvent::Release { view, details: Ok(vec![release_detail(2, "1.0"), release_detail(3, "1.1")]) });
         let doc = helm_doc(&app);
-        assert!(doc.starts_with("Values (user)\n  - image.tag: ••••\n  + image.tag: ••••"), "{doc}");
+        assert!(doc.starts_with("Values (user)\n  - image.tag: 1.0\n  + image.tag: 1.1"), "{doc}");
         assert!(doc.contains("ConfigMap shop/web"), "{doc}");
         assert!(!doc.contains(HELM_SECRET), "{doc}");
         // a is for values.
