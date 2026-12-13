@@ -3162,7 +3162,7 @@ fn the_config_view_lists_each_setting_with_its_source() {
     app.config_path = Some("/home/me/.config/k9s-rs/config.toml".into());
     app.config_exists = true;
     keys(&mut app, ":config\n");
-    insta::assert_snapshot!(render_at(&mut app, 100, 25));
+    insta::assert_snapshot!(render_at(&mut app, 100, 30));
 }
 
 #[test]
@@ -5960,4 +5960,25 @@ mod pulses {
         assert!(help.iter().any(|(k, w)| *k == ":pulses [ns|all]" && w.contains("health")), "{help:?}");
         insta::assert_snapshot!(screen);
     }
+}
+
+#[test]
+fn b_browse_is_in_the_grid_and_help_of_pvcs_only() {
+    let browse = |app: &App| key_grid(app).hints().any(|h| h.key == "b" && h.what == "browse" && h.write);
+    let help_line =
+        |app: &App| help::flat(app).iter().any(|(k, d)| *k == "b" && *d == "browse the volume (read-only helper pod)");
+    let mut pvcs = app("shop", false);
+    open_with_cells(&mut pvcs, ":pvc\n", &[("data-0", vec!["Bound"; 6])]);
+    assert!(browse(&pvcs), "{}", hint_text(&pvcs));
+    assert!(help_line(&pvcs), "{:?}", help::flat(&pvcs));
+    for cmd in [":po\n", ":deploy\n", ":pv\n", ":sts\n", ":no\n"] {
+        let mut other = app("shop", false);
+        open_with_cells(&mut other, cmd, &[("x", vec!["a"; 6])]);
+        assert!(!browse(&other), "{cmd}: {}", hint_text(&other));
+        assert!(!help::flat(&other).iter().any(|(k, _)| *k == "b"), "{cmd}");
+    }
+    let mut ro = app("shop", true);
+    open_with_cells(&mut ro, ":pvc\n", &[("data-0", vec!["Bound"; 6])]);
+    assert!(!browse(&ro), "read-only: {}", hint_text(&ro));
+    assert!(!help_line(&ro), "read-only help");
 }

@@ -125,8 +125,15 @@ pub struct FakeCluster {
     /// The next merge patches refused as conflicts, in order; each may
     /// replace the object first, as the write that caused it would.
     conflicts: Mutex<std::collections::VecDeque<Option<DynamicObject>>>,
-    /// Every object created, in order.
+    /// Every object created, in order. A created pod is also stored (with
+    /// uid `uid-<name>`), so `get` finds it.
     pub created: Mutex<Vec<DynamicObject>>,
+    /// Every `create` is refused as Forbidden (HTTP 403) with this message,
+    /// as an admission check refuses.
+    pub create_forbidden: Option<String>,
+    /// The statuses a pod goes through: each `get` of a pod puts the next
+    /// one in place; the last stays.
+    pub pod_statuses: Mutex<VecDeque<serde_json::Value>>,
     /// Every `set_readonly` call, in order.
     pub readonly_set: Mutex<Vec<bool>>,
     /// While set, every change is refused with `ReadOnly`.
@@ -188,6 +195,8 @@ impl FakeCluster {
             after_next: Mutex::default(),
             conflicts: Mutex::default(),
             created: Mutex::default(),
+            create_forbidden: None,
+            pod_statuses: Mutex::default(),
             access_denied: Vec::new(),
             access_failing: Vec::new(),
             access_hanging: Vec::new(),
@@ -455,7 +464,16 @@ impl Cluster for FakeCluster {
                 }
             }
         }
-        let objects = self.objects.lock().unwrap();
+        let mut objects = self.objects.lock().unwrap();
+        if kind.plural == "pods"
+            && let Some(status) = self.pod_statuses.lock().unwrap().pop_front()
+            && let Some(pod) = objects.get_mut("pods").into_iter().flatten().find(|o| {
+                o.metadata.name.as_deref() == Some(name)
+                    && (namespace.is_none() || o.metadata.namespace.as_deref() == namespace)
+            })
+        {
+            pod.data["status"] = status;
+        }
         objects
             .get(&kind.plural)
             .into_iter()
@@ -552,6 +570,25 @@ impl Cluster for FakeCluster {
         Ok(())
     }
 
+    /// As `delete` of a pod, but allowed in read-only mode, and NotFound
+    /// unless the pod is stored.
+    async fn delete_helper(&self, namespace: &str, name: &str) -> Result<(), ClusterError> {
+        if self.delete_hanging.iter().any(|n| n == name) {
+            std::future::pending::<()>().await;
+        }
+        if self.failing_deletes.iter().any(|n| n == name) {
+            return Err(ClusterError::Other(format!("{name} is protected")));
+        }
+        let key = format!("{namespace}/{name}");
+        let stored = self.objects.lock().unwrap().get("pods").is_some_and(|p| p.iter().any(|o| pod_key(o) == key));
+        if !stored {
+            return Err(ClusterError::NotFound(format!("pods {name:?} not found")));
+        }
+        self.change(format!("delete pods {key}"));
+        self.remove_pod(&key);
+        Ok(())
+    }
+
     async fn replace(&self, kind: &ResourceKind, obj: DynamicObject) -> Result<(), ClusterError> {
         self.writable()?;
         self.change(format!("replace {} {}", kind.plural, obj.metadata.name.unwrap_or_default()));
@@ -572,8 +609,17 @@ impl Cluster for FakeCluster {
 
     async fn create(&self, kind: &ResourceKind, obj: DynamicObject) -> Result<(), ClusterError> {
         self.writable()?;
+        if let Some(message) = &self.create_forbidden {
+            let status = kube::core::Status::failure(message, "Forbidden").with_code(403);
+            return Err(ClusterError::Kube(kube::Error::Api(Box::new(status))));
+        }
         let ns = obj.metadata.namespace.as_deref().unwrap_or("");
         self.change(format!("create {} {ns}/{}", kind.plural, obj.metadata.name.as_deref().unwrap_or("")));
+        if kind.plural == "pods" {
+            let mut stored = obj.clone();
+            stored.metadata.uid = Some(format!("uid-{}", obj.metadata.name.as_deref().unwrap_or("")));
+            self.insert("pods", stored);
+        }
         self.created.lock().unwrap().push(obj);
         Ok(())
     }
@@ -677,7 +723,12 @@ impl Cluster for FakeCluster {
         Ok(())
     }
 
-    async fn shell(&self, _target: &LogTarget, _size: (u16, u16)) -> Result<kube::api::AttachedProcess, ClusterError> {
+    async fn shell(
+        &self,
+        _target: &LogTarget,
+        _command: &str,
+        _size: (u16, u16),
+    ) -> Result<kube::api::AttachedProcess, ClusterError> {
         Err(ClusterError::Other("the fake cluster has no shell".into()))
     }
 

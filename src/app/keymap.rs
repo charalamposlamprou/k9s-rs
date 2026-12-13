@@ -72,6 +72,8 @@ pub enum Action {
     Trigger,
     /// Roll a deployment back to its previous revision.
     Rollback,
+    /// `b` on a PVC: browse the volume in a read-only helper pod.
+    Browse,
     /// What is wrong with the object.
     Explain,
     /// `x`: how the object relates to others, as a tree.
@@ -220,6 +222,7 @@ pub fn table(key: KeyEvent) -> Option<Action> {
         KeyCode::Char('u') => Action::Cordon,
         KeyCode::Char('t') => Action::Trigger,
         KeyCode::Char('a') => Action::Abort,
+        KeyCode::Char('b') => Action::Browse,
         KeyCode::Char('X') => Action::Explain,
         KeyCode::Char('x') => Action::Xray,
         KeyCode::Char('D') => Action::Drift,
@@ -507,6 +510,15 @@ mod tests {
         assert_eq!(table(c('r')), Some(Action::Restart));
         assert_eq!(table(shift('R')), Some(Action::HardRefresh));
         assert_eq!(logs(ctrl('d')), None, "no delete from logs");
+    }
+
+    #[test]
+    fn b_browses_and_ctrl_b_still_pages_up() {
+        assert_eq!(table(c('b')), Some(Action::Browse));
+        assert_eq!(table(ctrl('b')), Some(Action::PageUp));
+        for map in [text, logs, explain, xray] {
+            assert_eq!(map(c('b')), None, "only a table browses");
+        }
     }
 
     #[test]

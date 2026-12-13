@@ -19,11 +19,24 @@ const TOP_KEYS: &[&str] = &[
     "skin",
     "update_check",
     "helm_values",
+    "pvc_browser_image",
+    "pvc_browser_root",
     "aliases",
     "context",
     "guardrail",
 ];
-const CONTEXT_KEYS: &[&str] = &["match", "readonly", "skin", "default_namespace", "alias", "helm_values"];
+const CONTEXT_KEYS: &[&str] = &[
+    "match",
+    "readonly",
+    "skin",
+    "default_namespace",
+    "alias",
+    "helm_values",
+    "pvc_browser_image",
+    "pvc_browser_root",
+];
+/// The PVC browser's helper image when nothing sets one.
+pub const PVC_BROWSER_IMAGE: &str = "busybox:1.36";
 /// Keys of the context badges, which are gone: still accepted anywhere,
 /// and ignored, so an old config loads.
 const OLD_BADGE_KEYS: &[&str] = &["badge", "badge_color"];
@@ -141,6 +154,8 @@ guard_actions! {
     Abort = "abort",
     /// An aborted Rollout's update, started again.
     Retry = "retry",
+    /// `b` on a PVC: a helper pod that mounts it read-only.
+    Browse = "browse",
 }
 
 impl GuardAction {
@@ -178,6 +193,8 @@ pub struct ContextSection {
     /// A short name for the context, shown instead of its full name.
     pub alias: Option<String>,
     pub helm_values: Option<HelmValues>,
+    pub pvc_browser_image: Option<String>,
+    pub pvc_browser_root: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -187,6 +204,8 @@ pub struct Config {
     pub readonly: Option<bool>,
     pub skin: Option<Skin>,
     pub helm_values: Option<HelmValues>,
+    pub pvc_browser_image: Option<String>,
+    pub pvc_browser_root: Option<bool>,
     pub aliases: BTreeMap<String, String>,
     pub contexts: Vec<ContextSection>,
     pub guardrails: Vec<Guardrail>,
@@ -201,7 +220,7 @@ pub struct Config {
 pub type SharedConfig = std::sync::Arc<std::sync::RwLock<Config>>;
 
 /// The effective settings for one context.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settings {
     pub readonly: bool,
     pub default_namespace: Option<String>,
@@ -211,6 +230,26 @@ pub struct Settings {
     pub guardrails: Vec<Guardrail>,
     pub alias: Option<String>,
     pub helm_values: HelmValues,
+    /// The PVC browser's helper pod: its image, and whether it runs as root.
+    pub pvc_browser_image: String,
+    pub pvc_browser_root: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            readonly: false,
+            default_namespace: None,
+            default_view: None,
+            skin: Skin::default(),
+            aliases: Vec::new(),
+            guardrails: Vec::new(),
+            alias: None,
+            helm_values: HelmValues::default(),
+            pvc_browser_image: PVC_BROWSER_IMAGE.into(),
+            pvc_browser_root: false,
+        }
+    }
 }
 
 /// The top level; the `[[context]]` and `[[guardrail]]` sections are
@@ -223,6 +262,8 @@ struct RawConfig {
     skin: Option<String>,
     update_check: Option<bool>,
     helm_values: Option<String>,
+    pvc_browser_image: Option<String>,
+    pvc_browser_root: Option<bool>,
     #[serde(default)]
     aliases: BTreeMap<String, String>,
 }
@@ -236,6 +277,8 @@ struct RawContext {
     default_namespace: Option<String>,
     alias: Option<String>,
     helm_values: Option<String>,
+    pvc_browser_image: Option<String>,
+    pvc_browser_root: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -262,6 +305,15 @@ fn parse_skin(name: &str, place: &str) -> Result<Skin, String> {
 fn alias_text(raw: &str) -> Option<String> {
     let text = raw.trim();
     (!text.is_empty()).then(|| text.to_string())
+}
+
+/// An image name, trimmed; it can't be empty.
+fn pvc_browser_image(raw: Option<String>, place: &str) -> Result<Option<String>, String> {
+    raw.map(|i| {
+        let i = i.trim();
+        if i.is_empty() { Err(format!("{place}: pvc_browser_image is empty")) } else { Ok(i.to_string()) }
+    })
+    .transpose()
 }
 
 fn unknown_keys(table: &toml::Table, known: &[&str], place: &str, warnings: &mut Vec<String>) {
@@ -343,6 +395,8 @@ pub fn parse(text: &str) -> Result<(Config, Vec<String>), String> {
         readonly: raw.readonly,
         skin: raw.skin.as_deref().map(|s| parse_skin(s, "skin")).transpose()?,
         helm_values: raw.helm_values.as_deref().map(|s| parse_helm_values(s, "helm_values")).transpose()?,
+        pvc_browser_image: pvc_browser_image(raw.pvc_browser_image, "config")?,
+        pvc_browser_root: raw.pvc_browser_root,
         aliases: raw.aliases,
         update_check: raw.update_check,
         old_badge_keys,
@@ -357,6 +411,8 @@ pub fn parse(text: &str) -> Result<(Config, Vec<String>), String> {
             default_namespace: c.default_namespace,
             alias: c.alias.as_deref().and_then(alias_text),
             helm_values: c.helm_values.as_deref().map(|s| parse_helm_values(s, &place)).transpose()?,
+            pvc_browser_image: pvc_browser_image(c.pvc_browser_image, &place)?,
+            pvc_browser_root: c.pvc_browser_root,
         });
     }
     for (i, (place, t)) in guardrails.into_iter().enumerate() {
@@ -434,6 +490,14 @@ pub const TEMPLATE: &str = r##"# k9s-rs config. Every setting below is commented
 # tokens), "strings" (every string) or "all" (every value). Per context too.
 # helm_values = "secrets"
 
+# The PVC browser (b on a PVC): the helper pod's image, and whether it runs
+# as root, for files owned by root and unreadable by others (with every
+# capability dropped, root can't read other users' private files; a
+# namespace that enforces Pod Security "restricted" refuses root). The
+# volume stays read-only either way. Per context too.
+# pvc_browser_image = "busybox:1.36"
+# pvc_browser_root = false
+
 # Where to start (-n and -A still win), and what to open (a RESOURCE on the
 # command line still wins).
 # default_namespace = "default"
@@ -459,11 +523,12 @@ pub const TEMPLATE: &str = r##"# k9s-rs config. Every setting below is commented
 # skin = "light"
 # default_namespace = "payments"
 # helm_values = "all"
+# pvc_browser_image = "registry.example.com/busybox:1.36"
 
 # Stop or slow down changes. Empty or left out means any; entries are globs
 # (as above).
 # Actions: delete kill edit shell scale restart cordon drain trigger rollback
-# refresh sync terminate promote abort retry.
+# refresh sync terminate promote abort retry browse.
 # Use deny = true to refuse, or (instead) confirm = "type-name" to ask for
 # the object's name.
 # [[guardrail]]
@@ -577,6 +642,11 @@ impl Config {
             guardrails: self.guardrails.clone(),
             alias: matching().find_map(|c| c.alias.clone()),
             helm_values: matching().find_map(|c| c.helm_values).or(self.helm_values).unwrap_or_default(),
+            pvc_browser_image: matching()
+                .find_map(|c| c.pvc_browser_image.clone())
+                .or_else(|| self.pvc_browser_image.clone())
+                .unwrap_or_else(|| PVC_BROWSER_IMAGE.into()),
+            pvc_browser_root: matching().find_map(|c| c.pvc_browser_root).or(self.pvc_browser_root).unwrap_or(false),
         }
     }
 }
@@ -658,6 +728,20 @@ impl Config {
                 (
                     settings.helm_values.name().to_string(),
                     source(&|c| c.helm_values.is_some(), self.helm_values.is_some()),
+                ),
+            ),
+            row(
+                "pvc_browser_image",
+                (
+                    settings.pvc_browser_image.clone(),
+                    source(&|c| c.pvc_browser_image.is_some(), self.pvc_browser_image.is_some()),
+                ),
+            ),
+            row(
+                "pvc_browser_root",
+                (
+                    settings.pvc_browser_root.to_string(),
+                    source(&|c| c.pvc_browser_root.is_some(), self.pvc_browser_root.is_some()),
                 ),
             ),
             row("aliases", count(settings.aliases.len())),
@@ -749,6 +833,8 @@ mod tests {
             ("default_view", s.default_view.clone().unwrap_or_else(none)),
             ("alias", s.alias.clone().unwrap_or_else(none)),
             ("helm_values", s.helm_values.name().to_string()),
+            ("pvc_browser_image", s.pvc_browser_image.clone()),
+            ("pvc_browser_root", s.pvc_browser_root.to_string()),
             ("aliases", s.aliases.len().to_string()),
             ("guardrails", s.guardrails.len().to_string()),
         ]
@@ -767,6 +853,8 @@ mod tests {
              [[guardrail]]\ndeny = true\n",
             "[[context]]\nmatch = \"*staging*\"\ndefault_namespace = \"web\"\n\
              [[context]]\nmatch = \"*\"\nskin = \"high-contrast\"\n",
+            "pvc_browser_image = \"a:1\"\n[[context]]\nmatch = \"*prod*\"\npvc_browser_root = true\n\
+             [[context]]\nmatch = \"*staging*\"\npvc_browser_image = \"b:2\"\n",
         ];
         let contexts = ["eu-prod-1", "payments-staging", "sandbox", "dev", "arn:aws:eks:eu-west-1:1:cluster/prod-eu"];
         for toml in configs {
@@ -1158,6 +1246,67 @@ readonly = false
     }
 
     #[test]
+    fn the_pvc_browser_keys_parse_per_context_and_the_first_matching_section_wins() {
+        let c = ok("pvc_browser_image = \"alpine:3.20\"\npvc_browser_root = false\n\
+                    [[context]]\nmatch = \"*prod*\"\npvc_browser_root = true\n\
+                    [[context]]\nmatch = \"*\"\npvc_browser_image = \"busybox:1.37\"\npvc_browser_root = false\n");
+        assert_eq!((c.pvc_browser_image.as_deref(), c.pvc_browser_root), (Some("alpine:3.20"), Some(false)));
+        assert_eq!(c.contexts[0].pvc_browser_root, Some(true));
+        let s = c.settings_for("eu-prod", false);
+        assert_eq!((s.pvc_browser_image.as_str(), s.pvc_browser_root), ("busybox:1.37", true));
+        let s = c.settings_for("dev", false);
+        assert_eq!((s.pvc_browser_image.as_str(), s.pvc_browser_root), ("busybox:1.37", false));
+        let s = ok("pvc_browser_image = \"alpine:3.20\"\n").settings_for("dev", false);
+        assert_eq!((s.pvc_browser_image.as_str(), s.pvc_browser_root), ("alpine:3.20", false));
+        let s = ok("").settings_for("dev", false);
+        assert_eq!((s.pvc_browser_image.as_str(), s.pvc_browser_root), ("busybox:1.36", false), "the defaults");
+        assert_eq!(Settings::default().pvc_browser_image, "busybox:1.36");
+    }
+
+    #[test]
+    fn wrong_pvc_browser_values_name_their_section() {
+        assert!(err("pvc_browser_image = 3\n").starts_with("config: "));
+        assert!(err("pvc_browser_root = \"yes\"\n").starts_with("config: "));
+        assert!(err("[[context]]\nmatch = \"a\"\npvc_browser_root = 1\n").starts_with("context 1: "));
+        let e = err("[[context]]\nmatch = \"a\"\n[[context]]\nmatch = \"b\"\npvc_browser_image = true\n");
+        assert!(e.starts_with("context 2: "), "{e}");
+        let e = err("pvc_browser_image = \"  \"\n");
+        assert_eq!(e, "config: pvc_browser_image is empty");
+        let e = err("[[context]]\nmatch = \"a\"\npvc_browser_image = \"\"\n");
+        assert_eq!(e, "context 1: pvc_browser_image is empty");
+    }
+
+    #[test]
+    fn browse_is_a_guardrail_action() {
+        let c = ok("[[guardrail]]\ndeny = true\nactions = [\"browse\", \"shell\"]\n");
+        assert_eq!(c.guardrails[0].actions, [GuardAction::Browse, GuardAction::Shell]);
+        assert_eq!(GuardAction::Browse.name(), "browse");
+    }
+
+    #[test]
+    fn explain_says_where_the_pvc_browser_keys_come_from() {
+        let toml = "pvc_browser_image = \"alpine:3.20\"\n[[context]]\nmatch = \"*prod*\"\npvc_browser_root = true\n";
+        let e = explained(toml, "eu-prod", false);
+        assert_eq!(
+            (of(&e, "pvc_browser_image").value.as_str(), &of(&e, "pvc_browser_image").source),
+            ("alpine:3.20", &Source::TopLevel)
+        );
+        assert_eq!(
+            (of(&e, "pvc_browser_root").value.as_str(), &of(&e, "pvc_browser_root").source),
+            ("true", &Source::Context(1, "*prod*".into()))
+        );
+        let e = explained("", "dev", false);
+        assert_eq!(
+            (of(&e, "pvc_browser_image").value.as_str(), &of(&e, "pvc_browser_image").source),
+            ("busybox:1.36", &Source::Default)
+        );
+        assert_eq!(
+            (of(&e, "pvc_browser_root").value.as_str(), &of(&e, "pvc_browser_root").source),
+            ("false", &Source::Default)
+        );
+    }
+
+    #[test]
     fn explain_says_where_helm_values_comes_from() {
         let toml = "helm_values = \"strings\"\n[[context]]\nmatch = \"*prod*\"\nhelm_values = \"all\"\n";
         let e = explained(toml, "eu-prod", false);
@@ -1182,12 +1331,16 @@ readonly = false
         assert!(c.skin.is_some() && c.readonly.is_some() && c.update_check.is_some());
         assert!(c.default_namespace.is_some() && c.default_view.is_some());
         assert_eq!(c.helm_values, Some(HelmValues::Secrets));
+        assert_eq!((c.pvc_browser_image.as_deref(), c.pvc_browser_root), (Some("busybox:1.36"), Some(false)));
         assert!(!c.aliases.is_empty());
         let ctx = c.contexts.last().unwrap();
         assert!(!ctx.pattern.is_empty());
         assert!(ctx.alias.is_some());
         assert!(ctx.readonly.is_some() && ctx.skin.is_some() && ctx.default_namespace.is_some());
         assert_eq!(ctx.helm_values, Some(HelmValues::All));
+        // Root is no example for prod: a private registry's image is.
+        assert_eq!(ctx.pvc_browser_root, None);
+        assert_eq!(ctx.pvc_browser_image.as_deref(), Some("registry.example.com/busybox:1.36"));
         let g = &c.guardrails[0];
         assert!(!g.contexts.is_empty() && !g.namespaces.is_empty() && !g.resources.is_empty());
         assert!(!g.actions.is_empty() && g.reason.is_some());
@@ -1224,15 +1377,16 @@ readonly = false
     }
 
     /// (length, FNV-1a) of each [`PAST_HELP`] entry, in order.
-    const PAST_HELP_PINS: [(usize, u64); 5] = [
+    const PAST_HELP_PINS: [(usize, u64); 6] = [
         (1363, 0x2616_5b3a_cc59_96f7),
         (1509, 0x3a97_de7d_79d0_3a68),
         (1534, 0x6173_438c_4510_c9f6),
         (1495, 0x18fb_06ca_fd08_856a),
         (1767, 0xd4d8_1355_2587_7d5f),
+        (2119, 0xa0c1_f11c_977f_f384),
     ];
     /// (length, FNV-1a) of [`TEMPLATE`].
-    const TEMPLATE_PIN: (usize, u64) = (2119, 0xa0c1_f11c_977f_f384);
+    const TEMPLATE_PIN: (usize, u64) = (2590, 0x2219_355d_89d9_e50e);
 
     #[test]
     fn the_template_and_every_past_help_block_are_pinned() {

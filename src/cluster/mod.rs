@@ -80,6 +80,9 @@ pub fn names_only(mut meta: ::kube::api::ObjectMeta) -> ::kube::api::ObjectMeta 
     meta
 }
 
+/// A plain shell: bash where the image has it, else sh.
+pub const SHELL: &str = "command -v bash >/dev/null 2>&1 && exec bash || exec sh";
+
 /// What a watch covers.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WatchParams {
@@ -238,6 +241,13 @@ pub trait Cluster: Send + Sync + 'static {
         force: bool,
     ) -> Result<(), ClusterError>;
 
+    /// Deletes a PVC browser helper pod k9s-rs created, with a normal grace
+    /// period. Unlike [`Cluster::delete`] it is allowed in read-only mode:
+    /// the context may have turned read-only after the pod was made, and
+    /// cleaning up must never be refused. Used only by that cleanup. A pod
+    /// that isn't there is [`ClusterError::NotFound`].
+    async fn delete_helper(&self, namespace: &str, name: &str) -> Result<(), ClusterError>;
+
     /// Replaces an object with an edited copy; its resourceVersion makes a
     /// concurrent change fail instead of being overwritten.
     async fn replace(&self, kind: &ResourceKind, obj: DynamicObject) -> Result<(), ClusterError>;
@@ -291,9 +301,15 @@ pub trait Cluster: Send + Sync + 'static {
     /// already gone counts as evicted.
     async fn evict(&self, namespace: &str, pod: &str) -> Result<(), ClusterError>;
 
-    /// An interactive shell in a container, with a terminal of `size`
+    /// An interactive shell in a container running `command` (with `sh
+    /// -c`; [`SHELL`] for a plain one), with a terminal of `size`
     /// (columns, rows).
-    async fn shell(&self, target: &LogTarget, size: (u16, u16)) -> Result<::kube::api::AttachedProcess, ClusterError>;
+    async fn shell(
+        &self,
+        target: &LogTarget,
+        command: &str,
+        size: (u16, u16),
+    ) -> Result<::kube::api::AttachedProcess, ClusterError>;
 
     /// A byte stream to `port` on a pod, one per connection. Not a change to
     /// the cluster, so read-only mode allows it.

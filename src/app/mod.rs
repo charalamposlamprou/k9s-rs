@@ -38,6 +38,7 @@ use crate::model::helm;
 use crate::model::identity;
 use crate::model::pod_status::LastTermination;
 use crate::model::ports::{ForwardInfo, ForwardState, ForwardTarget, default_local};
+use crate::model::pvc_browse::Placement;
 use crate::model::registry::{Registry, ResourceKind};
 use crate::model::revisions::{self, WorkloadKind};
 use crate::model::rollout::RollbackTarget;
@@ -354,6 +355,25 @@ pub enum AppEvent {
         /// The Argo CD app that manages the deployment, if one does.
         managed: Option<Box<argo::managed::Managed>>,
     },
+    /// The answer to [`Effect::PreparePvcBrowse`], from `context`: where a
+    /// helper pod for `pvc` can run (or why it can't), and the name it
+    /// would get.
+    PvcBrowsePlan {
+        context: String,
+        namespace: String,
+        pvc: String,
+        placement: Result<Placement, String>,
+        name: String,
+    },
+    /// The helper pod `name` for `pvc`, started on `context`, is running
+    /// (its shell opens) or won't be: [`BrowseStart`].
+    PvcBrowseStarted {
+        context: String,
+        namespace: String,
+        pvc: String,
+        name: String,
+        start: BrowseStart,
+    },
     /// Whether Argo CD manages what `confirm` asks about: the
     /// confirmation for `action` can open.
     ManagedLooked {
@@ -653,6 +673,43 @@ pub enum Effect {
         node: String,
         pods_kind: Box<ResourceKind>,
     },
+    /// Lists the pods of `namespace` to see where a helper pod for `pvc`
+    /// can run, and picks its name; the answer is
+    /// [`AppEvent::PvcBrowsePlan`]. Reads only.
+    PreparePvcBrowse {
+        namespace: String,
+        pvc: String,
+    },
+    /// Starts the helper pod `name` (mounting `pvc` read-only, with
+    /// `image`, as root if `root`, at `placement`), opens a shell in it
+    /// with the TUI suspended, and deletes it when the shell ends.
+    BrowsePvc {
+        namespace: String,
+        pvc: String,
+        image: String,
+        root: bool,
+        placement: Placement,
+        name: String,
+    },
+    /// `esc` while the helper pod `name` starts: it is deleted, and the
+    /// start ends with [`BrowseStart::Over`].
+    CancelPvcBrowse {
+        name: String,
+    },
+    /// Deletes the running helper pod `name` without opening its shell:
+    /// it came up just after `esc` cancelled it (`cancelled`), or on a
+    /// context since left.
+    EndPvcBrowse {
+        name: String,
+        cancelled: bool,
+    },
+    /// The shell in the running helper pod `name`, which is deleted when
+    /// the shell ends (a takeover, like [`Effect::Shell`]).
+    PvcShell {
+        namespace: String,
+        pvc: String,
+        name: String,
+    },
     /// These take over the terminal: the TUI is suspended meanwhile. An
     /// edit, with Argo CD's Applications kind when the cluster serves it:
     /// the editor then says whether an app will undo the change.
@@ -739,8 +796,24 @@ pub enum Effect {
 impl Effect {
     /// Runs with the TUI suspended, on the UI thread.
     pub fn takes_terminal(&self) -> bool {
-        matches!(self, Effect::Edit(..) | Effect::Shell(_) | Effect::EditConfig { .. } | Effect::ExecLogin { .. })
+        matches!(
+            self,
+            Effect::Edit(..)
+                | Effect::Shell(_)
+                | Effect::PvcShell { .. }
+                | Effect::EditConfig { .. }
+                | Effect::ExecLogin { .. }
+        )
     }
+}
+
+/// How the start of a PVC browser's helper pod ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BrowseStart {
+    /// Running: its shell opens.
+    Ready,
+    /// Cancelled, failed or refused, with what to flash (a cancel is `Ok`).
+    Over(Result<String, String>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -888,6 +961,12 @@ pub struct App {
     /// Long actions still running, oldest first; the progress line shows
     /// the newest.
     pub in_flight: Vec<InFlight>,
+    /// The PVC browser's helper pod being started, if one is: `esc`
+    /// cancels it.
+    pub browse_starting: Option<String>,
+    /// The helper pod `esc` cancelled, until its start is heard of: one
+    /// that ran before the cancel reached it is deleted, not opened.
+    browse_cancelled: Option<String>,
     /// The local-port input of the forward just asked for, and the port
     /// typed: reopened, with the error, if the bind fails.
     pending_forward: Option<(Input, u16)>,
@@ -974,6 +1053,8 @@ impl App {
             help: HelpState::default(),
             forwards: Vec::new(),
             in_flight: Vec::new(),
+            browse_starting: None,
+            browse_cancelled: None,
             pending_forward: None,
             history: Vec::new(),
             history_pos: 0,
@@ -1272,6 +1353,13 @@ impl App {
                 }
                 if self.prompt.is_some() {
                     return self.prompt_key(key);
+                }
+                if key.code == KeyCode::Esc
+                    && key.modifiers.is_empty()
+                    && let Some(name) = self.browse_starting.take()
+                {
+                    self.browse_cancelled = Some(name.clone());
+                    return vec![Effect::CancelPvcBrowse { name }];
                 }
                 return self.view_key(key);
             }
@@ -1649,6 +1737,37 @@ impl App {
                     Ok(_) if self.busy() => self.flash_info("rollback plan ready; press ctrl-l again"),
                     Ok(plan) => self.confirm_rollback(target, plan, managed.as_deref()),
                     Err(e) => self.flash_error(e),
+                }
+            }
+            AppEvent::PvcBrowsePlan { context, namespace, pvc, placement, name } => {
+                if context != self.info.context {
+                    return Vec::new();
+                }
+                match placement {
+                    Ok(_) if self.busy() => self.flash_info("browse plan ready; press b again"),
+                    Ok(placement) => self.confirm_browse(namespace, pvc, placement, name),
+                    Err(why) => self.flash_warn(why),
+                }
+            }
+            AppEvent::PvcBrowseStarted { context, namespace, pvc, name, start } => {
+                if self.browse_starting.as_ref() == Some(&name) {
+                    self.browse_starting = None;
+                }
+                let cancelled = self.browse_cancelled.as_ref() == Some(&name);
+                if cancelled {
+                    self.browse_cancelled = None;
+                }
+                match start {
+                    BrowseStart::Ready if cancelled => {
+                        return vec![Effect::EndPvcBrowse { name, cancelled: true }];
+                    }
+                    // Opened on another cluster than the one shown: never.
+                    BrowseStart::Ready if context != self.info.context => {
+                        return vec![Effect::EndPvcBrowse { name, cancelled: false }];
+                    }
+                    BrowseStart::Ready => return vec![Effect::PvcShell { namespace, pvc, name }],
+                    BrowseStart::Over(Ok(msg)) => self.flash_info(msg),
+                    BrowseStart::Over(Err(e)) => self.flash_error(e),
                 }
             }
             AppEvent::ManagedLooked { context, action, confirm, managed } => {
@@ -2175,6 +2294,7 @@ impl App {
             Action::Mark => model.into_iter().for_each(TableModel::toggle_mark),
             Action::MarkRange => model.into_iter().for_each(TableModel::mark_range),
             Action::ClearMarks => model.into_iter().for_each(TableModel::clear_marks),
+            Action::Browse => return self.browse_pvc(),
             // An Argo CD Application's alone.
             Action::HardRefresh if !self.top_table().is_some_and(|t| t.kind.is("argoproj.io", "applications")) => {}
             Action::Delete
@@ -2625,6 +2745,53 @@ impl App {
         vec![Effect::Shell(LogTarget { namespace, pod, container: containers.into_iter().next() })]
     }
 
+    /// `b`: on a PVC in its own table, asks where a helper pod can run;
+    /// anywhere else, nothing. Refused in read-only and by a guardrail
+    /// before anything is asked of the cluster.
+    fn browse_pvc(&mut self) -> Vec<Effect> {
+        let Some((t, row)) = self.selected() else { return Vec::new() };
+        if t.mode != TableMode::Resource || !t.kind.is("", "persistentvolumeclaims") {
+            return Vec::new();
+        }
+        let target = ObjectRef { kind: t.kind.clone(), namespace: Some(row.namespace.clone()), name: row.name.clone() };
+        if self.readonly {
+            self.flash_warn("read-only mode: changes are disabled");
+            return Vec::new();
+        }
+        if self.guard_one(GuardAction::Browse, &target).is_none() {
+            return Vec::new();
+        }
+        vec![Effect::PreparePvcBrowse { namespace: row.namespace.clone(), pvc: row.name.clone() }]
+    }
+
+    /// The plan for `b` is in: asks, with the image and root mode of the
+    /// settings now, which the dialog names and the pod then uses. Read-only
+    /// and the guardrails are checked again: either may have changed since.
+    fn confirm_browse(&mut self, namespace: String, pvc: String, placement: Placement, name: String) {
+        if self.readonly {
+            self.flash_warn("read-only mode: changes are disabled");
+            return;
+        }
+        let Some(kind) = self.registry.lookup_kind("", "PersistentVolumeClaim").cloned() else {
+            self.flash_error("persistentvolumeclaims aren't known to this cluster");
+            return;
+        };
+        let target = ObjectRef { kind, namespace: Some(namespace.clone()), name: pvc.clone() };
+        let Some(typed) = self.guard_one(GuardAction::Browse, &target) else { return };
+        let (image, root) = (self.settings.pvc_browser_image.clone(), self.settings.pvc_browser_root);
+        let node = match &placement {
+            Placement::Node(node) => node.as_str(),
+            Placement::Any => "any node",
+        };
+        let as_root = if root { " as root" } else { "" };
+        let lines = vec![format!(
+            "Browse PVC {namespace}/{pvc}? Starts pod {name} on {node} with image {image}{as_root}, \
+             volume read-only; deleted when you leave."
+        )];
+        let pending = Pending::BrowsePvc { namespace, pvc, image, root, placement, name };
+        self.confirm("Browse", lines, "Browse", typed, pending);
+    }
+
     /// Whether the user is in a dialog or typing: a late answer mustn't
     /// replace what they're doing.
     fn busy(&self) -> bool {
@@ -2978,6 +3145,10 @@ impl App {
             }
             Pending::Edit(target) => vec![self.edit_effect(target)],
             Pending::Shell { namespace, pod, containers } => self.shell(namespace, pod, containers),
+            Pending::BrowsePvc { namespace, pvc, image, root, placement, name } => {
+                self.browse_starting = Some(name.clone());
+                vec![Effect::BrowsePvc { namespace, pvc, image, root, placement, name }]
+            }
             Pending::Reveal { view } => {
                 if self.helm_revealed(view) {
                     return Vec::new();

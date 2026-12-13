@@ -43,6 +43,8 @@ pub struct KindKeys {
     pub history: bool,
     /// `x` xray: workloads, pods, Services, Applications, and what pods use.
     pub xray: bool,
+    /// `b` browse: a PVC's volume, in a read-only helper pod.
+    pub pvc: bool,
 }
 
 impl KindKeys {
@@ -63,6 +65,7 @@ impl KindKeys {
             rollout: k.is("argoproj.io", "rollouts"),
             history: k.is("argoproj.io", "applications") || WorkloadKind::of(&k.group, &k.plural).is_some(),
             xray: !crate::model::xray::needs(k).is_empty(),
+            pvc: k.is("", "persistentvolumeclaims"),
         }
     }
 }
@@ -261,6 +264,9 @@ fn view_section(app: &App) -> Section {
                     }
                     if k.rollout {
                         keys.extend(ROLLOUT_KEYS);
+                    }
+                    if k.pvc {
+                        keys.push(("b", "browse the volume (read-only helper pod)"));
                     }
                 }
                 plural_title(&t.kind.kind)

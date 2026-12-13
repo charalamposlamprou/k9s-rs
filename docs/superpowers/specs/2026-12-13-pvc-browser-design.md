@@ -34,7 +34,7 @@ one feature that creates an object, so it is guarded like a write action.
 5. **The helper pod** (*calls*): name `k9s-rs-browse-<pvc, cut to fit 63>-<5 random [a-z0-9]>`;
    labels `app.kubernetes.io/managed-by=k9s-rs`, `k9s-rs.io/browse=<pvc>` (cut to 63);
    `restartPolicy: Never`; `activeDeadlineSeconds: 3600` and command `sleep 3600` (a backstop
-   if k9s-rs dies); `automountServiceAccountToken: false`; one container `browse` with image
+   if k9s-rs dies); `terminationGracePeriodSeconds: 1` (`sleep` ignores SIGTERM); `automountServiceAccountToken: false`; one container `browse` with image
    from config, `stdin`/`tty` true; volume `persistentVolumeClaim.readOnly: true` and
    `volumeMounts.readOnly: true`; security context passing Pod Security "restricted":
    `runAsNonRoot: true`, `runAsUser: 65534`, `runAsGroup: 65534`,
