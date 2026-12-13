@@ -37,8 +37,9 @@ answers "is anything wrong here, and where?" in the first second, and gets you t
    tables do.
 6. **Keys:** arrows / `hjkl` move between tiles and the warnings list; `enter` on a tile opens
    that kind's table in the same scope, with faults only (`ctrl-z`) on when the tile has any
-   failing or progressing rows; `enter` on a warning opens its object (as from `:events`);
-   `r` re-reads; `esc` back; `?` help. `/` is not used here (*call*).
+   failing or progressing rows; `enter` on a warning opens its involved object's table
+   filtered to it, in its namespace; `r` re-reads; `esc` back; `?` help. `/` is not used
+   here (*call*).
 
 ```
 ╭ pulses(all) ─────────────────────────────────────────────────────────────╮

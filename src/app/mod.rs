@@ -1345,6 +1345,8 @@ impl App {
                         self.flash_error(format!("unknown resource {name:?}"));
                     }
                 }
+                // A pulses view opened before discovery gets the kinds it found.
+                effects.extend(self.sync_pulse_tiles());
                 let args = self.prompt_args();
                 if let Some(p) = &mut self.prompt
                     && p.kind == PromptKind::Command
@@ -4500,8 +4502,10 @@ impl App {
         settings: Settings,
         remembered: Remembered,
     ) -> Vec<Effect> {
-        // Pulses on top is opened again on the new cluster, fresh.
-        let pulses = matches!(self.views.last(), Some(View::Pulses(_)));
+        // Pulses on top (or under the `:ctx` list it was switched from) is
+        // opened again on the new cluster, fresh.
+        let shown = self.views.iter().rev().find(|v| !matches!(v, View::Table(t) if t.mode == TableMode::Contexts));
+        let pulses = matches!(shown, Some(View::Pulses(_)));
         let mut effects = self.stop_all();
         // Ids stay unique across clusters, so a late event from the old
         // one can't land on a new view.

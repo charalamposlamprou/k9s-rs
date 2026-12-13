@@ -151,13 +151,8 @@ impl PulsesView {
         use PulseFocus::{Tile, Warning};
         let (n, per) = (self.tiles.len(), self.per_row.max(1));
         let last = n.saturating_sub(1);
-        // Warnings expire: a focus past them is on the last (or a tile).
-        let focus = match self.focus {
-            Warning(_) if warnings == 0 => Tile(last),
-            Warning(j) => Warning(j.min(warnings - 1)),
-            f => f,
-        };
-        self.focus = match (focus, action) {
+        self.clamp(warnings);
+        self.focus = match (self.focus, action) {
             (Tile(i), Action::Left) => Tile(i.saturating_sub(1)),
             (Tile(i), Action::Right) => Tile((i + 1).min(last)),
             (Tile(i), Action::Down) if i + per < n => Tile(i + per),
@@ -171,6 +166,19 @@ impl PulsesView {
             (_, Action::Bottom) if warnings > 0 => Warning(warnings - 1),
             (_, Action::Bottom) => Tile(last),
             (f, _) => f,
+        };
+    }
+}
+
+impl PulsesView {
+    /// Warnings expire and tiles go: a focus past them is on the last
+    /// warning (or the last tile).
+    fn clamp(&mut self, warnings: usize) {
+        let last = self.tiles.len().saturating_sub(1);
+        self.focus = match self.focus {
+            PulseFocus::Warning(_) if warnings == 0 => PulseFocus::Tile(last),
+            PulseFocus::Warning(j) => PulseFocus::Warning(j.min(warnings - 1)),
+            PulseFocus::Tile(i) => PulseFocus::Tile(i.min(last)),
         };
     }
 }
@@ -196,8 +204,12 @@ fn tile_resource(registry: &Registry, kind: TileKind) -> Option<ResourceKind> {
 }
 
 impl App {
-    /// `:pulses`: the view on top of what is open, its watches started.
+    /// `:pulses`: the view on top of what is open, its watches started; on
+    /// a pulses view, that one read again (never a second copy).
     pub(super) fn open_pulses(&mut self) -> Vec<Effect> {
+        if matches!(self.views.last(), Some(View::Pulses(_))) {
+            return self.pulses_refresh();
+        }
         let id = self.next_id();
         let scope = self.namespace.clone();
         let (tiles, events, effects) = self.pulse_feeds(scope.as_ref());
@@ -230,6 +242,53 @@ impl App {
         let (events, watch) = TileFeed::start(self.next_id(), events, scope, Some("type=Warning"));
         effects.push(watch);
         (tiles, events, effects)
+    }
+
+    /// After discovery (a context switch opens pulses on the builtin kinds):
+    /// in every pulses view, a tile for each kind now served that has none,
+    /// in its place, and the tiles of kinds no longer served stopped. The
+    /// focus stays on its tile.
+    pub(super) fn sync_pulse_tiles(&mut self) -> Vec<Effect> {
+        let wanted: Vec<(TileKind, ResourceKind)> =
+            TileKind::ORDER.into_iter().filter_map(|k| tile_resource(&self.registry, k).map(|r| (k, r))).collect();
+        let order = |k: TileKind| TileKind::ORDER.iter().position(|o| *o == k);
+        let mut effects = Vec::new();
+        for i in 0..self.views.len() {
+            let View::Pulses(p) = &mut self.views[i] else { continue };
+            let focused = match p.focus {
+                PulseFocus::Tile(t) => p.tiles.get(t).map(|t| t.kind),
+                PulseFocus::Warning(_) => None,
+            };
+            p.tiles.retain(|t| {
+                let keep = wanted.iter().any(|(k, _)| *k == t.kind);
+                if !keep {
+                    effects.push(Effect::Unwatch(t.watch));
+                }
+                keep
+            });
+            let missing: Vec<(TileKind, ResourceKind)> =
+                wanted.iter().filter(|(k, _)| !p.tiles.iter().any(|t| t.kind == *k)).cloned().collect();
+            let scope = p.scope.clone();
+            let mut added = Vec::new();
+            for (kind, resource) in missing {
+                let (feed, watch) = TileFeed::start(self.next_id(), resource, scope.as_ref(), None);
+                effects.push(watch);
+                added.push(PulseTile { kind, watch: feed.watch, feed });
+            }
+            let View::Pulses(p) = &mut self.views[i] else { continue };
+            if added.is_empty() && p.tiles.len() == wanted.len() {
+                continue;
+            }
+            p.tiles.extend(added);
+            p.tiles.sort_by_key(|t| order(t.kind));
+            if let Some(i) = focused.and_then(|k| p.tiles.iter().position(|t| t.kind == k)) {
+                p.focus = PulseFocus::Tile(i);
+            } else if let PulseFocus::Tile(i) = p.focus {
+                p.focus = PulseFocus::Tile(i.min(p.tiles.len().saturating_sub(1)));
+            }
+            self.dirty = true;
+        }
+        effects
     }
 
     /// The feed of the pulses watch `id`, in any pulses view open.
@@ -280,7 +339,9 @@ impl App {
     /// object's table, filtered to it.
     fn pulses_enter(&mut self) -> Vec<Effect> {
         let now = self.now;
-        let Some(View::Pulses(p)) = self.views.last() else { return Vec::new() };
+        let Some(View::Pulses(p)) = self.views.last_mut() else { return Vec::new() };
+        let warnings = p.warnings(now);
+        p.clamp(warnings.len());
         match p.focus {
             PulseFocus::Tile(i) => {
                 let Some(tile) = p.tiles.get(i) else { return Vec::new() };
@@ -293,8 +354,8 @@ impl App {
                 vec![effect]
             }
             PulseFocus::Warning(j) => {
-                let Some(w) = p.warnings(now).into_iter().nth(j) else { return Vec::new() };
-                let namespace = warning_namespace(&p.events.model, &w);
+                let Some(w) = warnings.into_iter().nth(j) else { return Vec::new() };
+                let namespace = Some(w.namespace).filter(|ns| !ns.is_empty());
                 let Some((kind, name)) = w.object.split_once('/') else { return Vec::new() };
                 let Some(kind) = self.registry.lookup(kind).cloned() else {
                     self.flash_info(format!("{kind} isn't served by this cluster"));
@@ -309,18 +370,4 @@ impl App {
             }
         }
     }
-}
-
-/// The namespace of the newest event folded into `w` (an event's is its
-/// object's); `None` when there is none.
-fn warning_namespace(events: &TableModel, w: &Warning) -> Option<String> {
-    let (reason, object, seen) = (events.column("REASON")?, events.column("OBJECT")?, events.column("LAST SEEN")?);
-    let cell = |r: &crate::model::row::Row, i: usize| r.cells.get(i).map_or("", String::as_str).to_owned();
-    events
-        .rows()
-        .iter()
-        .filter(|r| cell(r, reason) == w.reason && cell(r, object) == w.object)
-        .max_by_key(|r| cell(r, seen).parse::<i64>().unwrap_or(i64::MIN))
-        .map(|r| r.namespace.clone())
-        .filter(|ns| !ns.is_empty())
 }

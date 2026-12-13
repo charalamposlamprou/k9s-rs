@@ -402,6 +402,10 @@ impl ColumnSet {
             Projector::Builtin(Builtin::Node) => node_allocatable(obj),
             _ => None,
         };
+        let occurrences = match &self.projector {
+            Projector::Builtin(Builtin::Event) => event_occurrences(obj),
+            _ => None,
+        };
         Row {
             key,
             namespace,
@@ -424,8 +428,15 @@ impl ColumnSet {
             images: Box::default(),
             tracked_app: crate::model::argo::managed::tracked_app_name(obj),
             record: None,
+            occurrences,
         }
     }
+}
+
+/// How often an event happened: its series' count, else its own.
+fn event_occurrences(obj: &DynamicObject) -> Option<u32> {
+    let count = |path: &str| obj.data.pointer(path)?.as_u64().and_then(|n| u32::try_from(n).ok());
+    count("/series/count").or_else(|| count("/count"))
 }
 
 /// A node's allocatable CPU (millicores) and memory (bytes), for %CPU and %MEM.

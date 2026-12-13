@@ -283,3 +283,31 @@ fn an_event_without_a_time_is_skipped() {
     let events = vec![row("e", &["", "Warning", "X", "pod/a", "m"], Health::Warn)];
     assert!(warnings(&event_columns(), &events, NOW).is_empty());
 }
+
+#[test]
+fn warnings_fold_per_namespace() {
+    let in_ns = |ns: &str, ago: i64| {
+        let mut r = (*event(ago, "Warning", "BackOff", "pod/web-1", "Back-off")).clone();
+        r.namespace = ns.into();
+        Arc::new(r)
+    };
+    let events = vec![in_ns("a", 10), in_ns("b", 20), in_ns("a", 30)];
+    let w = warnings(&event_columns(), &events, NOW);
+    let lines: Vec<(&str, &str, usize)> =
+        w.iter().map(|w| (w.namespace.as_str(), w.object.as_str(), w.count)).collect();
+    assert_eq!(lines, [("a", "pod/web-1", 2), ("b", "pod/web-1", 1)]);
+}
+
+#[test]
+fn a_warning_counts_the_occurrences_its_events_carry() {
+    let with = |n: Option<u32>, ago: i64| {
+        let mut r = (*event(ago, "Warning", "BackOff", "pod/web", "Back-off")).clone();
+        r.occurrences = n;
+        Arc::new(r)
+    };
+    let w = warnings(&event_columns(), &[with(Some(12), 10)], NOW);
+    assert_eq!(w[0].count, 12);
+    // Folded events add up; one without a count happened once.
+    let w = warnings(&event_columns(), &[with(Some(12), 10), with(Some(3), 20), with(None, 30)], NOW);
+    assert_eq!(w[0].count, 16);
+}

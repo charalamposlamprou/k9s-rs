@@ -9510,4 +9510,105 @@ mod pulses_view {
         let t0 = Instant::now();
         assert!(polls(&app.update(AppEvent::Tick(t0))).is_empty(), "nodes not loaded: no poll");
     }
+
+    fn warning_in(app: &App, ns: &str, object: &str, seen: i64) -> RowRef {
+        let mut r = (*warning_event(app, "BackOff", object, seen)).clone();
+        r.namespace = ns.into();
+        r.key = format!("{ns}/{seen}");
+        Arc::new(r)
+    }
+
+    #[test]
+    fn warnings_of_same_named_objects_in_two_namespaces_stay_apart_and_open_their_own() {
+        let mut app = super::app();
+        type_str(&mut app, ":po all\n");
+        type_str(&mut app, ":pulses\n");
+        let now = app.now;
+        let events = view(&app).events.watch;
+        let rows = vec![warning_in(&app, "a", "pod/web-1", now - 10), warning_in(&app, "b", "pod/web-1", now - 20)];
+        rows_to(&mut app, events, rows);
+        let w = view(&app).warnings(now);
+        assert_eq!(w.iter().map(|w| w.namespace.as_str()).collect::<Vec<_>>(), ["a", "b"]);
+        for (i, ns) in ["a", "b"].into_iter().enumerate() {
+            view_mut(&mut app).focus = PulseFocus::Warning(i);
+            let effects = app.update(key(KeyCode::Enter));
+            assert_eq!(watches(&effects)[0].2.as_deref(), Some(ns));
+            while !matches!(top(&app), View::Pulses(_)) {
+                app.update(key(KeyCode::Esc));
+            }
+        }
+    }
+
+    #[test]
+    fn enter_on_a_warning_past_the_list_opens_the_last() {
+        let (mut app, _) = pulses();
+        let now = app.now;
+        let events = view(&app).events.watch;
+        let rows = vec![warning_event(&app, "BackOff", "pod/web-1", now - 30)];
+        rows_to(&mut app, events, rows);
+        view_mut(&mut app).focus = PulseFocus::Warning(5);
+        let effects = app.update(key(KeyCode::Enter));
+        assert_eq!(watches(&effects)[0].1, "pods", "{effects:?}");
+    }
+
+    fn switch(app: &mut App) -> Vec<Effect> {
+        let other = ClusterInfo { context: "kind-other".into(), namespace: "infra".into(), ..FakeCluster::info() };
+        app.update(AppEvent::ContextSwitched {
+            info: other,
+            contexts: Vec::new(),
+            settings: Box::default(),
+            remembered: Remembered::default(),
+        })
+    }
+
+    #[test]
+    fn discovery_after_a_context_switch_adds_the_tiles_it_finds() {
+        let (mut app, _) = pulses();
+        switch(&mut app);
+        assert!(!kinds(&app).contains(&TileKind::ArgoApps), "the builtin registry before discovery");
+        view_mut(&mut app).focus = PulseFocus::Tile(1);
+        let mut kinds_found = Registry::builtin().kinds().to_vec();
+        kinds_found.extend([argo_kind("Application", "applications"), argo_kind("Rollout", "rollouts")]);
+        let effects = app.update(AppEvent::Discovered { kinds: kinds_found.clone(), fresh: true });
+        assert_eq!(kinds(&app)[8..], [TileKind::ArgoApps, TileKind::Rollouts]);
+        let w = watches(&effects);
+        let started: Vec<(ViewId, &str)> = w.iter().map(|(id, p, ..)| (*id, p.as_str())).collect();
+        assert_eq!(
+            started,
+            [(tile_id(&app, TileKind::ArgoApps), "applications"), (tile_id(&app, TileKind::Rollouts), "rollouts")]
+        );
+        assert_eq!(w[0].2.as_deref(), Some("infra"));
+        assert_eq!(view(&app).focus, PulseFocus::Tile(1), "the focus stays on its tile");
+        // Discovered again, the same: nothing new.
+        let effects = app.update(AppEvent::Discovered { kinds: kinds_found, fresh: true });
+        assert!(watches(&effects).is_empty());
+        // Argo gone: its tiles stop.
+        let (apps, rollouts) = (tile_id(&app, TileKind::ArgoApps), tile_id(&app, TileKind::Rollouts));
+        let effects = app.update(AppEvent::Discovered { kinds: Registry::builtin().kinds().to_vec(), fresh: true });
+        assert_eq!(unwatched(&effects), [apps, rollouts]);
+        assert_eq!(kinds(&app).len(), 8);
+    }
+
+    #[test]
+    fn a_context_picked_from_ctx_over_pulses_reopens_pulses() {
+        let (mut app, _) = pulses();
+        app.contexts = FakeCluster::new().contexts_list();
+        type_str(&mut app, ":ctx\n");
+        assert_eq!(top_table(&app).title(), "contexts");
+        let effects = switch(&mut app);
+        assert_eq!(view(&app).title(), "pulses(infra)");
+        assert!(watches(&effects).iter().any(|(_, p, ..)| p == "events"));
+    }
+
+    #[test]
+    fn colon_pulses_on_pulses_reads_again_instead_of_opening_another() {
+        let (mut app, _) = pulses();
+        let (old, depth) = (tile_ids(&app), app.views.len());
+        let effects = type_str(&mut app, ":pulses\n");
+        assert_eq!(app.views.len(), depth);
+        assert_eq!(unwatched(&effects), old);
+        let mut started: Vec<ViewId> = watches(&effects).into_iter().map(|(id, ..)| id).collect();
+        started.sort_unstable();
+        assert_eq!(started, tile_ids(&app));
+    }
 }

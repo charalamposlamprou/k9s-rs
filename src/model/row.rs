@@ -66,6 +66,10 @@ pub struct Row {
     /// For a revision in a Helm release's history: its record, which `m`,
     /// `n`, `v` and `D` read.
     pub record: Option<Box<crate::model::helm::RecordRef>>,
+    /// For an event: how often it happened (the API server merges repeats
+    /// into one Event, with `count` or `series.count`); `None` when it
+    /// doesn't say. Not a cell, so a filter never matches it.
+    pub occurrences: Option<u32>,
 }
 
 /// An `ownerReferences` entry with `controller: true`.

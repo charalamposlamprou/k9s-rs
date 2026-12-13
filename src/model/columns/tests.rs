@@ -197,6 +197,22 @@ fn pvc_and_event() {
 }
 
 #[test]
+fn an_event_carries_how_often_it_happened_outside_its_cells() {
+    let ev = |extra: serde_json::Value| {
+        let mut v = json!({
+            "apiVersion": "v1", "kind": "Event", "metadata": {"name": "e"},
+            "involvedObject": {"kind": "Pod", "name": "web-1"}, "type": "Warning", "reason": "BackOff"
+        });
+        v.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        row("ev", v)
+    };
+    assert_eq!(ev(json!({"count": 12})).occurrences, Some(12));
+    assert_eq!(ev(json!({"count": 1, "series": {"count": 40}})).occurrences, Some(40), "a series counts more");
+    assert_eq!(ev(json!({})).occurrences, None);
+    assert!(!ev(json!({"count": 12})).cells.iter().any(|c| c == "12"));
+}
+
+#[test]
 fn crd_printer_columns() {
     let pc = |name: &str, type_: &str, path: &str, priority| PrinterColumn {
         name: name.into(),

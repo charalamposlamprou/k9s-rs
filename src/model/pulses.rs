@@ -230,20 +230,24 @@ pub fn headline(tiles: &[(TileKind, TileState)]) -> (String, Health) {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Warning {
     pub reason: String,
+    /// The events' namespace, which is the object's (empty for a
+    /// cluster-scoped object's events outside any).
+    pub namespace: String,
     /// `kind/name`, as the Events table shows it.
     pub object: String,
     /// The newest event's message.
     pub message: String,
-    /// How many events were folded; 1 when it happened once.
+    /// How often it happened: the folded events' counts summed (an event
+    /// without one counts once).
     pub count: usize,
     /// When the newest was seen, Unix seconds.
     pub last_seen: i64,
 }
 
-/// The Warning events seen in the last hour, one per reason and object,
-/// newest first. An event with no time is left out.
+/// The Warning events seen in the last hour, one per reason, namespace and
+/// object, newest first. An event with no time is left out.
 pub fn warnings(columns: &ColumnSet, events: &[RowRef], now: i64) -> Vec<Warning> {
-    let mut folded: HashMap<(&str, &str), Warning> = HashMap::new();
+    let mut folded: HashMap<(&str, &str, &str), Warning> = HashMap::new();
     for e in events {
         if cell(columns, e, "TYPE") != "Warning" {
             continue;
@@ -253,14 +257,16 @@ pub fn warnings(columns: &ColumnSet, events: &[RowRef], now: i64) -> Vec<Warning
             continue;
         }
         let (reason, object) = (cell(columns, e, "REASON"), cell(columns, e, "OBJECT"));
-        let w = folded.entry((reason, object)).or_insert_with(|| Warning {
+        let w = folded.entry((reason, e.namespace.as_str(), object)).or_insert_with(|| Warning {
             reason: reason.to_owned(),
+            namespace: e.namespace.clone(),
             object: object.to_owned(),
             message: String::new(),
             count: 0,
             last_seen: i64::MIN,
         });
-        w.count += 1;
+        // The API server merges repeats into one event with a count.
+        w.count += e.occurrences.map_or(1, |n| n.max(1) as usize);
         if seen > w.last_seen {
             w.last_seen = seen;
             w.message = cell(columns, e, "MESSAGE").to_owned();
@@ -268,7 +274,9 @@ pub fn warnings(columns: &ColumnSet, events: &[RowRef], now: i64) -> Vec<Warning
     }
     let mut list: Vec<Warning> = folded.into_values().collect();
     list.sort_by(|a, b| {
-        b.last_seen.cmp(&a.last_seen).then_with(|| (&a.reason, &a.object).cmp(&(&b.reason, &b.object)))
+        b.last_seen
+            .cmp(&a.last_seen)
+            .then_with(|| (&a.reason, &a.namespace, &a.object).cmp(&(&b.reason, &b.namespace, &b.object)))
     });
     list
 }
