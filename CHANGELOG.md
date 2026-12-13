@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.45.0 — M18 Pulses: one screen for how the cluster is doing
+- `:pulses` (or `:pulse`): one live screen for how the cluster is doing, in your current namespace scope. A headline (`All healthy`, or e.g. `3 failing · 2 progressing · 1 node not ready`), a tile per kind (Nodes with CPU/memory, Pods with restarts in the last hour, Deployments, StatefulSets, DaemonSets, Jobs, CronJobs, PVCs, and Argo CD apps and Rollouts when installed) counted in the table colours, and the last hour's warnings with repeats folded (`BackOff ×23`).
+- `enter` on a tile opens that table already filtered to its problems; `enter` on a warning opens the object it's about. Read-only; its watches run only while the screen is open.
+- Event times now follow an event's latest occurrence (`series.lastObservedTime`), so repeating scheduler warnings show when they last happened in `:events` too.
+
 ## v0.44.0 — Helm values: hide only what looks like a secret
 - Helm values (`v`) and their changes (`D`) now hide only what looks like a secret — passwords, tokens, API keys, client secrets, connection strings, webhook URLs, private keys and similar — and show everything else in clear (env names and values, hosts, memory, flags, tolerations…).
 - Secrets are recognised by their key names (in any case or separator style), inside config files and URLs held in values, and by shape (PEM, JWT, known token prefixes like `ghp_`/`glpat-`/`xoxb-`, long random tokens).
