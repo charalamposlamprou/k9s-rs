@@ -169,7 +169,7 @@ fn view_section(app: &App) -> Section {
                 keys.extend([
                     ("m", "manifest: every object Helm deployed for the revision, Secret values masked"),
                     ("n", "notes: the chart's notes, the values set masked"),
-                    ("v", "values: the values set for the revision, keys shown, every value masked"),
+                    ("v", "values: the values set for the revision; strings masked, numbers, booleans and image tags shown"),
                     ("D", "compare the revision with the one before it, or the two marked: values by path, objects by line"),
                     ("space", "mark the revision and move down: with two marked, D compares those"),
                     ("c", "copy the revision's number (as helm rollback takes it)"),

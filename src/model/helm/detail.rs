@@ -183,14 +183,14 @@ pub fn manifest_doc(d: &ReleaseDetail, reveal: bool) -> String {
 /// The user's values (`computed` false) or the chart's defaults with them
 /// merged in (as Helm does: maps merge deeply, anything else, lists too,
 /// is replaced; a user `null` removes the key), as YAML; unless `reveal`,
-/// every key kept and every value masked.
+/// every key kept and every string masked (see [`shown`]).
 pub fn values_doc(d: &ReleaseDetail, computed: bool, reveal: bool) -> String {
     let mut v = if computed { merged(&d.defaults, &d.values) } else { d.values.clone() };
     if v.as_object().is_some_and(Map::is_empty) {
         return NO_VALUES.to_owned();
     }
     if !reveal {
-        mask_leaves(&mut v);
+        mask_values(&mut v, Slot::ROOT);
     }
     // The error may quote a value: never shown.
     serde_saphyr::to_string(&v).unwrap_or_else(|_| "(the values can't be shown as YAML)".to_owned())
@@ -202,7 +202,7 @@ pub fn values_doc(d: &ReleaseDetail, computed: bool, reveal: bool) -> String {
 /// unless `reveal`; `No differences.` when nothing did.
 pub fn compare_doc(a: &ReleaseDetail, b: &ReleaseDetail, reveal: bool) -> String {
     let mut values = Vec::new();
-    diff_values(Some(&a.values), Some(&b.values), "", reveal, &mut values);
+    diff_values(Some(&a.values), Some(&b.values), "", Slot::ROOT, reveal, &mut values);
     let manifest = diff_manifests(&a.manifest, &b.manifest, reveal);
     let mut out = Vec::new();
     if !values.is_empty() {
@@ -251,6 +251,54 @@ fn mask_leaves(v: &mut Value) {
     }
 }
 
+/// Where a value sits in the values: its key, its parent's key (neither for
+/// a list's item), and whether the key is at the top level.
+#[derive(Clone, Copy)]
+struct Slot<'a> {
+    key: Option<&'a str>,
+    parent: Option<&'a str>,
+    top: bool,
+    root: bool,
+}
+
+impl<'a> Slot<'a> {
+    const ROOT: Slot<'static> = Slot { key: None, parent: None, top: false, root: true };
+    const ITEM: Slot<'static> = Slot { key: None, parent: None, top: false, root: false };
+
+    fn child(self, key: &'a str) -> Slot<'a> {
+        Slot { key: Some(key), parent: self.key, top: self.root, root: false }
+    }
+}
+
+/// Whether a values leaf is shown while masked: numbers, booleans and null
+/// (they can't be a secret's text), an image reference's string (`tag`,
+/// `repository`, `registry`, `digest`, `pullPolicy` under `image` or a key
+/// ending in `image`/`Image`) and the top-level `nameOverride` and
+/// `fullnameOverride`; every other string, multi-line too, is masked.
+fn shown(v: &Value, at: Slot) -> bool {
+    match v {
+        Value::String(s) => {
+            let (Some(key), false) = (at.key, s.contains('\n')) else {
+                return false;
+            };
+            let image = at.parent.is_some_and(|p| p == "image" || p.ends_with("image") || p.ends_with("Image"));
+            (image && matches!(key, "tag" | "repository" | "registry" | "digest" | "pullPolicy"))
+                || (at.top && matches!(key, "nameOverride" | "fullnameOverride"))
+        }
+        _ => true,
+    }
+}
+
+/// The values with every leaf [`shown`] doesn't show as [`MASK`].
+fn mask_values(v: &mut Value, at: Slot) {
+    match v {
+        Value::Object(map) => map.iter_mut().for_each(|(k, child)| mask_values(child, at.child(k))),
+        Value::Array(items) => items.iter_mut().for_each(|item| mask_values(item, Slot::ITEM)),
+        leaf if shown(leaf, at) => {}
+        leaf => *leaf = Value::String(MASK.to_owned()),
+    }
+}
+
 /// `key` after `path`: `a.b`, or `a["x.y"]` when it isn't a plain name.
 fn child_path(path: &str, key: &str) -> String {
     let plain = !key.is_empty() && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
@@ -263,55 +311,55 @@ fn child_path(path: &str, key: &str) -> String {
 
 /// A leaf as one line: masked unless `reveal` (an empty map or list shows
 /// as it is: there is nothing in it).
-fn leaf_text(v: &Value, reveal: bool) -> String {
+fn leaf_text(v: &Value, at: Slot, reveal: bool) -> String {
     match v {
         Value::Object(m) if m.is_empty() => "{}".to_owned(),
         Value::Array(a) if a.is_empty() => "[]".to_owned(),
-        _ if !reveal => MASK.to_owned(),
+        _ if !reveal && !shown(v, at) => MASK.to_owned(),
         Value::String(s) if !s.contains('\n') => s.clone(),
         other => other.to_string(),
     }
 }
 
 /// `v`'s leaves under `path`, each as a `sign` line.
-fn leaf_lines(v: &Value, path: &str, sign: char, reveal: bool, out: &mut Vec<String>) {
+fn leaf_lines(v: &Value, path: &str, at: Slot, sign: char, reveal: bool, out: &mut Vec<String>) {
     match v {
         Value::Object(map) if !map.is_empty() => {
             for (k, child) in map {
-                leaf_lines(child, &child_path(path, k), sign, reveal, out);
+                leaf_lines(child, &child_path(path, k), at.child(k), sign, reveal, out);
             }
         }
         Value::Array(items) if !items.is_empty() => {
             for (i, child) in items.iter().enumerate() {
-                leaf_lines(child, &format!("{path}[{i}]"), sign, reveal, out);
+                leaf_lines(child, &format!("{path}[{i}]"), Slot::ITEM, sign, reveal, out);
             }
         }
-        leaf => out.push(format!("  {sign} {path}: {}", leaf_text(leaf, reveal))),
+        leaf => out.push(format!("  {sign} {path}: {}", leaf_text(leaf, at, reveal))),
     }
 }
 
 /// The leaves removed (`-`) and added (`+`) from `a` to `b` under `path`, in
 /// key order; a changed leaf is removed, then added.
-fn diff_values(a: Option<&Value>, b: Option<&Value>, path: &str, reveal: bool, out: &mut Vec<String>) {
+fn diff_values(a: Option<&Value>, b: Option<&Value>, path: &str, at: Slot, reveal: bool, out: &mut Vec<String>) {
     match (a, b) {
         (Some(a), Some(b)) if a == b => {}
         (Some(Value::Object(a)), Some(Value::Object(b))) => {
             let keys: BTreeSet<&String> = a.keys().chain(b.keys()).collect();
             for k in keys {
-                diff_values(a.get(k), b.get(k), &child_path(path, k), reveal, out);
+                diff_values(a.get(k), b.get(k), &child_path(path, k), at.child(k), reveal, out);
             }
         }
         (Some(Value::Array(a)), Some(Value::Array(b))) => {
             for i in 0..a.len().max(b.len()) {
-                diff_values(a.get(i), b.get(i), &format!("{path}[{i}]"), reveal, out);
+                diff_values(a.get(i), b.get(i), &format!("{path}[{i}]"), Slot::ITEM, reveal, out);
             }
         }
         (a, b) => {
             if let Some(a) = a {
-                leaf_lines(a, path, '-', reveal, out);
+                leaf_lines(a, path, at, '-', reveal, out);
             }
             if let Some(b) = b {
-                leaf_lines(b, path, '+', reveal, out);
+                leaf_lines(b, path, at, '+', reveal, out);
             }
         }
     }

@@ -162,22 +162,89 @@ fn secrets_in_a_list_and_unreadable_documents_stay_hidden() {
 }
 
 #[test]
-fn the_values_keep_their_keys_and_mask_every_scalar() {
+fn the_values_keep_their_keys_and_mask_every_string() {
     let d = detail(1, "nginx:1.1");
     let masked = values_doc(&d, false, false);
     assert_hidden(&masked);
-    for key in
-        ["image:", "tag: ••••", "db:", "password: ••••", "users:", "- ••••", "ports:", "removed: ••••", "x: ••••"]
+    for key in ["image:", "tag: \"1.1\"", "db:", "password: ••••", "users:", "- ••••", "ports:", "- 8080", "x: true"]
     {
         assert!(masked.contains(key), "{key} in {masked}");
     }
-    assert!(!masked.contains("1.1"), "{masked}");
+    assert!(masked.contains("removed: null"), "{masked}");
     assert!(!masked.contains("admin"), "{masked}");
-    assert!(!masked.contains("8080"), "{masked}");
 
     let revealed = values_doc(&d, false, true);
     assert!(revealed.contains(SECRET), "{revealed}");
     assert!(revealed.contains("admin"), "{revealed}");
+}
+
+/// The values `doc` shows, as JSON.
+fn shown_values(values: Value) -> Value {
+    let mut r = release(1, "x", "");
+    r["config"] = values;
+    let d = decode_detail(&record(&r)).unwrap();
+    serde_saphyr::from_str(&values_doc(&d, false, false)).unwrap()
+}
+
+#[test]
+fn numbers_booleans_and_null_are_shown_strings_masked_at_any_depth() {
+    let got = shown_values(json!({
+        "replicas": 3, "ratio": 0.5, "debug": false, "none": null,
+        "a": {"b": {"c": "deep", "d": 7}},
+        "list": ["x", 1, {"k": "v", "n": true}],
+        "multi": "line one\nline two",
+        "empty": "",
+    }));
+    assert_eq!(
+        got,
+        json!({
+            "replicas": 3, "ratio": 0.5, "debug": false, "none": null,
+            "a": {"b": {"c": "••••", "d": 7}},
+            "list": ["••••", 1, {"k": "••••", "n": true}],
+            "multi": "••••",
+            "empty": "••••",
+        })
+    );
+}
+
+#[test]
+fn image_references_are_shown_and_a_tag_elsewhere_is_not() {
+    let got = shown_values(json!({
+        "image": {"tag": "2.0", "repository": "nginx", "registry": "ghcr.io", "digest": "sha256:ab", "pullPolicy": "Always", "other": "x"},
+        "redis": {"image": {"tag": "7"}},
+        "sidecarImage": {"tag": "9"},
+        "cache": {"tag": "t", "image": "nginx:1"},
+        "images": {"tag": "t"},
+        "list": [{"image": {"tag": "in-list"}}],
+        "nameOverride": "short",
+        "fullnameOverride": "full",
+        "x": {"nameOverride": "n", "fullnameOverride": "f"},
+    }));
+    assert_eq!(
+        got,
+        json!({
+            "image": {"tag": "2.0", "repository": "nginx", "registry": "ghcr.io", "digest": "sha256:ab", "pullPolicy": "Always", "other": "••••"},
+            "redis": {"image": {"tag": "7"}},
+            "sidecarImage": {"tag": "9"},
+            "cache": {"tag": "••••", "image": "••••"},
+            "images": {"tag": "••••"},
+            "list": [{"image": {"tag": "in-list"}}],
+            "nameOverride": "short",
+            "fullnameOverride": "full",
+            "x": {"nameOverride": "••••", "fullnameOverride": "••••"},
+        })
+    );
+}
+
+#[test]
+fn a_planted_secret_is_masked_everywhere_until_revealed() {
+    let (a, b) = changed();
+    for computed in [false, true] {
+        assert_hidden(&values_doc(&b, computed, false));
+        assert!(values_doc(&b, computed, true).contains(SECRET));
+    }
+    assert_hidden(&compare_doc(&a, &b, false));
+    assert!(compare_doc(&a, &b, true).contains(SECRET));
 }
 
 #[test]
@@ -197,7 +264,8 @@ fn computed_values_merge_deeply_lists_replace_and_the_user_wins() {
     );
     let masked = values_doc(&d, true, false);
     assert_hidden(&masked);
-    assert!(masked.contains("repository: ••••"), "{masked}");
+    assert!(masked.contains("repository: nginx"), "{masked}");
+    assert!(masked.contains("host: ••••"), "{masked}");
     assert!(!masked.contains("removed"), "{masked}");
 }
 
@@ -243,7 +311,7 @@ fn changed() -> (ReleaseDetail, ReleaseDetail) {
     let a = release(1, "nginx:1.0", "");
     let mut b = release(2, "nginx:1.1", "");
     b["config"]["db"]["password"] = json!("n3w-pa55");
-    b["config"]["image"] = json!({"tag": "1.1", "registry": "ghcr.io"});
+    b["config"]["image"] = json!({"tag": "2.0", "registry": "ghcr.io"});
     b["config"].as_object_mut().unwrap().remove("dotted.key");
     let m = manifest("nginx:1.1").replace(&secret_b64(), &STANDARD.encode("n3w-pa55"))
         + "---\napiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: extra\n  namespace: shop\ndata:\n  a: b\n";
@@ -268,8 +336,10 @@ fn a_comparison_has_values_by_path_and_objects_added_removed_or_changed() {
             "Values (user)",
             "  - db.password: ••••",
             "  + db.password: ••••",
-            "  - [\"dotted.key\"].x: ••••",
-            "  + image.registry: ••••",
+            "  - [\"dotted.key\"].x: true",
+            "  + image.registry: ghcr.io",
+            "  - image.tag: 1.1",
+            "  + image.tag: 2.0",
             "",
             "Manifest",
             "  Secret shop/db: values changed (x shows them)",
@@ -286,6 +356,7 @@ fn a_comparison_has_values_by_path_and_objects_added_removed_or_changed() {
     assert!(revealed.contains(&format!("  - db.password: {SECRET}")), "{revealed}");
     assert!(revealed.contains("  + db.password: n3w-pa55"), "{revealed}");
     assert!(revealed.contains("  + image.registry: ghcr.io"), "{revealed}");
+    assert!(revealed.contains("  + image.tag: 2.0"), "{revealed}");
     assert!(revealed.contains(&format!("    -   password: {}", secret_b64())), "{revealed}");
 }
 

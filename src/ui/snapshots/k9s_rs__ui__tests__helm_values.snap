@@ -7,7 +7,7 @@ expression: screen
 "│db:                                                                                               │"
 "│  password: ••••                                                                                  │"
 "│image:                                                                                            │"
-"│  tag: ••••                                                                                       │"
+"│  tag: "1.1"                                                                                      │"
 "│                                                                                                  │"
 "│                                                                                                  │"
 "│                                                                                                  │"

@@ -5341,7 +5341,7 @@ fn helm_documents_are_drawn_masked() {
     keys(&mut app, "a");
     let screen = render_at(&mut app, 100, 20);
     assert!(screen.contains("values: web rev 3 (computed)"), "{screen}");
-    assert!(screen.contains("repository: ••••"), "{screen}");
+    assert!(screen.contains("repository: nginx"), "{screen}");
     assert!(!screen.contains(HELM_SECRET), "{screen}");
 }
 
