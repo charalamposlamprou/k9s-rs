@@ -516,8 +516,6 @@ fn every_secret_looking_key_is_masked_whatever_its_case_or_separators() {
         "cookie",
         "salt",
         "jwt",
-        "cert",
-        "certificate",
         "tlskey",
         "sshkey",
     ];
@@ -1090,4 +1088,121 @@ fn names_of_secrets_flags_and_null_are_shown_numbers_masked() {
         ("cluster/uuid", json!("550e8400-e29b-41d4-a716-446655440000")),
     ]);
     assert_masked(&[("password", json!(1234)), ("auth/port", json!(5432)), ("redis/token", json!(1.5))]);
+}
+
+#[test]
+fn key_names_lose_trailing_digits_and_value_cookies_passphrases_account_keys_mask() {
+    assert_masked(&[
+        ("server/dev/devRootTokenValue", json!("root")), // vault
+        ("rootTokenValue", json!("s.9xQ2LmP7")),
+        ("datadog/apiKeyValue", json!("plain")),
+        ("auth/token2", json!("plain")),
+        ("secretAccessKeyValue", json!("plain")),
+        ("erlangCookie", json!("SWQOKODSQALRPCLNMEQG")), // rabbitmq
+        ("extraEnvVars/RABBITMQ_ERLANG_COOKIE", json!("plain")),
+        ("gpg/gpgPassphrase", json!("correct horse battery")), // flux/argo signing
+        ("azure/storageAccountKey", json!("plain")),
+        ("backup/connection", json!("DefaultEndpointsProtocol=https;AccountName=acct;AccountKey=Zm9v;")),
+    ]);
+    assert_shown(&[("value", json!("plain")), ("values", json!("plain")), ("replicas2", json!("x"))]);
+}
+
+#[test]
+fn a_flags_value_after_a_space_or_in_the_next_list_item_is_masked() {
+    assert_masked(&[
+        ("controller/extraArgs", json!("--log-level=info --oidc-client-secret Tr0ub4dor")), // dex/oauth2-proxy
+        ("server/extraArgs", json!("-password Tr0ub4dor")),
+    ]);
+    assert_shown(&[
+        ("extraArgs", json!("--enable-leader-election --health-probe-bind-address=0")),
+        ("extraArgs", json!("--v=2 --logtostderr")),
+        ("javaOpts", json!("-Xms512m -Xmx2048m -XX:+UseG1GC")),
+    ]);
+    // oauth2-proxy `extraArgs: ["--client-secret", "x"]`.
+    let got = shown_in(
+        Secrets,
+        json!({"extraArgs": ["--client-secret", "Tr0ub4dor", "--token", "abc", "--upstream", "http://x", "--auth", true]}),
+    );
+    assert_eq!(
+        got["extraArgs"],
+        json!(["--client-secret", MASK, "--token", MASK, "--upstream", "http://x", "--auth", true])
+    );
+    let (a, b) = values_pair(json!({"args": ["--token", "old"]}), json!({"args": ["--token", "new"]}));
+    let doc = compare_doc(&a, &b, false, Secrets);
+    assert!(doc.contains("  - args[1]: ••••") && doc.contains("  + args[1]: ••••"), "{doc}");
+    let (a, b) = values_pair(json!({}), json!({"args": ["--token", "new"]}));
+    assert!(compare_doc(&a, &b, false, Secrets).contains("  + args[1]: ••••"));
+}
+
+#[test]
+fn more_hashes_and_token_prefixes_are_masked() {
+    assert_masked(&[
+        ("users/admin", json!("admin:{SHA}W6ph5Mm5Pz8GgiULbPgzG37mj9g=")), // registry htpasswd
+        ("ldap/hash", json!("{SSHA}abcdefgh")),
+        ("users/root", json!("$1$salt$hash")),
+        ("users/root", json!("$5$rounds=5000$salt$hash")),
+        ("users/root", json!("$y$j9T$salt$hash")),
+        ("auth/hash", json!("$argon2id$v=19$m=65536,t=3,p=4$c29tZQ$Rdes")),
+        ("x/a", json!("gldt-AbCdEf123456")),
+        ("x/b", json!("glptt-abcdef123")),
+        ("x/c", json!("xapp-1-A0123-4567-abcdef")),
+        ("x/d", json!("xoxe.xoxp-1-Mi0yLTEy")),
+        ("x/e", json!("rk_live_51HxYzAbCdEf")),
+        ("x/f", json!("rk_test_51HxYzAbCdEf")),
+        ("x/g", json!("sk_live_51HxYzAbCdEf")),
+        ("x/h", json!("hvb.AAAAAQJqtzO0Fn3x")),
+        ("x/i", json!("ghu_AbCdEf123456")),
+        ("x/j", json!("ghr_AbCdEf123456")),
+    ]);
+}
+
+#[test]
+fn an_env_pair_masks_its_value_outside_a_list_too() {
+    let got = shown_in(
+        Secrets,
+        json!({
+            "envObj": {"name": "DB_PASSWORD", "value": "pw999abc"},
+            "envNested": [{"envVar": {"name": "DB_PASSWORD", "value": "pw123abc"}}],
+            "plain": {"name": "LOG_LEVEL", "value": "debug"},
+        }),
+    );
+    assert_eq!(got["envObj"]["value"], json!(MASK));
+    assert_eq!(got["envNested"][0]["envVar"]["value"], json!(MASK));
+    assert_eq!(got["plain"]["value"], "debug");
+}
+
+#[test]
+fn a_tokens_url_user_and_a_colon_path_segment_are_masked() {
+    assert_masked(&[
+        ("argocd/repo/url", json!("https://ghp_AbCdEf0123456789@github.com/o/r")),
+        ("app/errorReporting", json!("https://0123456789abcdef0123456789abcdef@o123.ingest.sentry.io/456")),
+        (
+            "alertmanager/telegram/url",
+            json!("https://api.telegram.org/bot123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw/sendMessage"),
+        ),
+    ]);
+    assert_shown(&[
+        ("repo/url", json!("https://git@github.com/o/r")),
+        ("repo/ssh", json!("ssh://git@github.com:22/o/r")),
+        ("otel/endpoint", json!("http://mimir-distributor.mimir.svc:8080/api/v1/push")),
+    ]);
+}
+
+#[test]
+fn flags_paths_arns_dashed_sk_names_and_cert_keys_are_shown() {
+    assert_shown(&[
+        ("args", json!("--enable-leader-election --leader-elect-resource-name=abcdefgh01234567")),
+        ("persistence/mountPath", json!("/var/lib/postgresql/data/pgdata1/AbCdEfGh0123456789")),
+        ("serviceAccount/roleArn", json!("arn:aws:iam::123456789012:role/eks-AppRole-1A2B3C4D5E6F")),
+        ("clusterName", json!("sk-cluster-01")),
+        ("cluster/name", json!("sk-prod-eu-west-1-ab")),
+        ("cert/duration", json!("2160h")),
+        ("certificate/issuerRef/name", json!("letsencrypt")),
+        ("cert", json!("web-tls")),
+    ]);
+    assert_masked(&[
+        ("x/slack", json!("xoxb-1234-5678")),
+        ("x/openai", json!("sk-proj-AbCdEf123")),
+        ("tls/cert", json!("-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n")),
+    ]);
 }

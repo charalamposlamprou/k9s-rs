@@ -255,8 +255,8 @@ fn mask_leaves(v: &mut Value) {
 }
 
 /// Where a value sits in the values: its key, its parent's key (neither for
-/// a list's item), whether the key is at the top level, whether it is a
-/// list's item, and whether its name or an ancestor's says it is a secret.
+/// a list's item), whether the key is at the top level, and whether its
+/// name, an ancestor's or the flag before it says it is a secret.
 #[derive(Clone, Copy)]
 struct Slot<'a> {
     mode: HelmValues,
@@ -264,32 +264,42 @@ struct Slot<'a> {
     parent: Option<&'a str>,
     top: bool,
     root: bool,
-    item: bool,
     secret: bool,
 }
 
 impl<'a> Slot<'a> {
     fn root(mode: HelmValues) -> Slot<'static> {
-        Slot { mode, key: None, parent: None, top: false, root: true, item: false, secret: false }
+        Slot { mode, key: None, parent: None, top: false, root: true, secret: false }
     }
 
-    /// A list's item.
-    fn item(self) -> Slot<'static> {
-        Slot { mode: self.mode, key: None, parent: None, top: false, root: false, item: true, secret: self.secret }
+    /// A list's item; `after_flag`: the item before it is a flag naming a
+    /// secret (`--token`), so this one is its value.
+    fn item(self, after_flag: bool) -> Slot<'static> {
+        let secret = self.secret || (after_flag && self.mode == HelmValues::Secrets);
+        Slot { mode: self.mode, key: None, parent: None, top: false, root: false, secret }
     }
 
     /// `key`'s slot in an object; `named_secret`: whether the object (either
     /// of the pair, when comparing) has a `name` that looks secret, so its
-    /// `value` is masked when it is a list's item (an env pair).
+    /// `value` is masked (an env pair).
     fn child(self, key: &'a str, named_secret: bool) -> Slot<'a> {
         let secrets = self.mode == HelmValues::Secrets;
         let secret = if secrets && names_existing(key) {
             false
         } else {
-            self.secret || (secrets && (secret_key(key) || (self.item && key == "value" && named_secret)))
+            self.secret || (secrets && (secret_key(key) || (key == "value" && named_secret)))
         };
-        Slot { mode: self.mode, key: Some(key), parent: self.key, top: self.root, root: false, item: false, secret }
+        Slot { mode: self.mode, key: Some(key), parent: self.key, top: self.root, root: false, secret }
     }
+}
+
+/// Whether a list's item is a flag naming a secret with its value in the
+/// next item (`--token`, not `--token=x`).
+fn secret_flag(v: Option<&Value>) -> bool {
+    v.and_then(Value::as_str).is_some_and(|s| {
+        let name = s.strip_prefix("--").or_else(|| s.strip_prefix('-')).unwrap_or_default();
+        !name.is_empty() && !name.contains(['=', ' ']) && secret_key(name)
+    })
 }
 
 /// Whether any of `maps` has a `name` that looks like a secret's.
@@ -322,8 +332,6 @@ const SECRET_KEYS: &[&str] = &[
     "cookie",
     "salt",
     "jwt",
-    "cert",
-    "certificate",
     "tlskey",
     "sshkey",
     "securejsondata",
@@ -363,6 +371,8 @@ const SECRET_ENDINGS: &[&str] = &[
     "consumerkey",
     "secretkeybase",
     "bindpw",
+    "passphrase",
+    "accountkey",
     "dsn",
 ];
 
@@ -381,6 +391,7 @@ const SECRET_LAST_WORDS: &[&str] = &[
     "tokens",
     "credential",
     "credentials",
+    "cookie",
 ];
 
 /// Whether a key names an existing object (`existingSecret`,
@@ -397,9 +408,18 @@ fn secret_key(key: &str) -> bool {
     if names_existing(&k) || k.ends_with("pullsecrets") {
         return false;
     }
-    SECRET_KEYS.contains(&k.as_str())
+    let k = without_value(&k);
+    SECRET_KEYS.contains(&k)
         || SECRET_ENDINGS.iter().any(|e| k.ends_with(e))
-        || last_word(key).is_some_and(|w| SECRET_LAST_WORDS.contains(&w.as_str()))
+        || last_word(key).is_some_and(|w| SECRET_LAST_WORDS.contains(&without_value(&w)))
+}
+
+/// A name without its trailing digits, then a trailing `value`/`values`
+/// when something is left (`rootTokenValue` → `roottoken`, `token2` →
+/// `token`).
+fn without_value(k: &str) -> &str {
+    let k = k.trim_end_matches(|c: char| c.is_ascii_digit());
+    k.strip_suffix("values").or_else(|| k.strip_suffix("value")).filter(|r| !r.is_empty()).unwrap_or(k)
 }
 
 /// A key's last word, lower-cased: after the last `-`, `_`, `.` or camelCase
@@ -420,8 +440,10 @@ fn last_word(key: &str) -> Option<String> {
 
 /// A JWT (`eyJ…` with two dots) anywhere.
 static JWT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"eyJ[\w-]+\.[\w-]+\.").expect("regex"));
-/// An htpasswd hash: bcrypt, Apache MD5, SHA-512 crypt.
-static HTPASSWD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\$(2[aby]|apr1|6)\$").expect("regex"));
+/// A password hash: bcrypt, Apache MD5, MD5/SHA-256/SHA-512 crypt,
+/// yescrypt, Argon2, LDAP `{SHA}`/`{SSHA}`.
+static HTPASSWD: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\$(2[aby]|apr1|1|5|6|y|argon2(id|i|d))\$|\{S?SHA\}").expect("regex"));
 /// A URL with a password: `scheme://user:pass@` (the user may be empty).
 static URL_PASSWORD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"://[^\s/?#@:]*:[^\s/?#@]+@").expect("regex"));
 /// An `Authorization` header's value.
@@ -429,7 +451,7 @@ static HEADER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^(bearer|basi
 /// A known token's prefix, whatever its length.
 static PREFIXED: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"^((glpat-|glrt-|ghp_|gho_|ghs_|xoxb-|xoxp-|xoxa-|sk-|hvs\.)[\w.~-]{6,}|AKIA[A-Z0-9]{12,}|token-[a-z0-9]+:[A-Za-z0-9]{20,})$",
+        r"^((glpat-|glrt-|gldt-|glptt-|ghp_|gho_|ghs_|ghu_|ghr_|github_pat_|xoxb-|xoxp-|xoxa-|xoxe|xapp-|sk-|sk_live_|sk_test_|rk_live_|rk_test_|npm_|hvs\.|hvb\.|SG\.)[\w.~-]{6,}|AKIA[A-Z0-9]{12,}|token-[a-z0-9]+:[A-Za-z0-9]{20,})$",
     )
     .expect("regex")
 });
@@ -439,6 +461,11 @@ static PREFIXED: LazyLock<Regex> = LazyLock::new(|| {
 static KEY_VALUE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?m)(?:^|[^A-Za-z0-9_.\-])-{0,2}["']?([A-Za-z_][A-Za-z0-9_.\-]*)["']?[ \t]*[:=]"#).expect("regex")
 });
+/// A flag and its value after a space: `--client-secret abc`.
+static SPACED_FLAG: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?:^|\s)--?([A-Za-z][A-Za-z0-9_.\-]*)[ \t]+[^\s-]").expect("regex"));
+/// A URL's user (`https://<user>@` or `https://<user>:…@`).
+static URL_USER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"://([^\s/?#@:]+)[^\s/?#@]*@").expect("regex"));
 /// An env pair in YAML text: `- name: <key>` and `value:` on the next line.
 static ENV_PAIR: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?m)^[ \t]*-[ \t]*name:[ \t]*["']?([A-Za-z_][A-Za-z0-9_.\-]*)["']?[ \t]*\r?\n[ \t]*value:"#)
@@ -466,7 +493,9 @@ fn secret_shaped(s: &str) -> bool {
         || s.contains("hooks.slack.com/services/")
         || s.contains("/api/webhooks/")
         || HEADER.is_match(s)
-        || PREFIXED.is_match(s)
+        || (PREFIXED.is_match(s)
+            && !(s.starts_with("sk-") && !s.chars().any(|c| c.is_ascii_uppercase()) && dashed_name(s)))
+        || URL_USER.captures_iter(s).any(|c| secret_user(&c[1]))
         || secret_assignment(s)
         || random_path_segment(s)
         || wrapped_token(s)
@@ -478,7 +507,7 @@ fn secret_shaped(s: &str) -> bool {
 /// `false`, `null` or `""` assigned is not a secret, nor a block of only
 /// those (`auth:` / `  enabled: true`).
 fn secret_assignment(s: &str) -> bool {
-    if ENV_PAIR.captures_iter(s).any(|c| secret_key(&c[1])) {
+    if ENV_PAIR.captures_iter(s).chain(SPACED_FLAG.captures_iter(s)).any(|c| secret_key(&c[1])) {
         return true;
     }
     KEY_VALUE.captures_iter(s).any(|c| {
@@ -532,6 +561,16 @@ fn harmless_block(line: &str, after: &str) -> bool {
         })
 }
 
+/// Whether a URL's user is a token: a known prefix (`ghp_…@github.com`) or
+/// 20 or more letters and digits mixed (a Sentry DSN's key).
+fn secret_user(user: &str) -> bool {
+    PREFIXED.is_match(user)
+        || (user.len() >= 20
+            && user.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+            && user.chars().any(|c| c.is_ascii_alphabetic())
+            && user.chars().any(|c| c.is_ascii_digit()))
+}
+
 /// Whether a URL's path has a segment of 20 or more letters and digits mixed
 /// (`/T0AB1CD2E/B0FG3HI4J/aBcDeF…`), not a dashed name (see [`dashed_name`]).
 fn random_path_segment(s: &str) -> bool {
@@ -541,7 +580,7 @@ fn random_path_segment(s: &str) -> bool {
     let path = rest.split(['?', '#']).next().unwrap_or_default();
     path.split('/').skip(1).any(|seg| {
         seg.len() >= 20
-            && seg.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+            && seg.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | ':'))
             && seg.chars().any(|c| c.is_ascii_alphabetic())
             && seg.chars().any(|c| c.is_ascii_digit())
             && !dashed_name(seg)
@@ -556,7 +595,7 @@ fn wrapped_token(s: &str) -> bool {
     let Some((_, init)) = chunks.split_last() else {
         return false;
     };
-    init.iter().all(|c| c.len() >= 16) && token_like(&chunks.concat())
+    chunks.iter().all(|c| !c.starts_with('-')) && init.iter().all(|c| c.len() >= 16) && token_like(&chunks.concat())
 }
 
 /// A random-looking token: 32 or more of `[A-Za-z0-9+/=_-]`, letters and
@@ -572,7 +611,13 @@ fn token_like(s: &str) -> bool {
             && s.chars().all(|c| base(c) || matches!(c, '.' | '~' | ':'))
             && !HOSTNAME.is_match(s)
             && !(s.contains('/') && s.split('/').any(|seg| seg.contains('.'))));
-    s.len() >= 32 && charset && (upper || lower) && s.chars().any(|c| c.is_ascii_digit()) && (upper || !dashed_name(s))
+    !s.starts_with('/')
+        && !s.starts_with("arn:")
+        && s.len() >= 32
+        && charset
+        && (upper || lower)
+        && s.chars().any(|c| c.is_ascii_digit())
+        && (upper || !dashed_name(s))
 }
 
 /// A lower-case name with hyphens (`my-service-eu-west-1`) or a UUID: every
@@ -621,7 +666,14 @@ fn mask_values(v: &mut Value, at: Slot) {
             let named = named_secret(&[map]);
             map.iter_mut().for_each(|(k, child)| mask_values(child, at.child(k, named)));
         }
-        Value::Array(items) => items.iter_mut().for_each(|item| mask_values(item, at.item())),
+        Value::Array(items) => {
+            let mut after_flag = false;
+            for item in items {
+                let flag = secret_flag(Some(item));
+                mask_values(item, at.item(after_flag));
+                after_flag = flag;
+            }
+        }
         leaf if shown(leaf, at) => {}
         leaf => *leaf = Value::String(MASK.to_owned()),
     }
@@ -660,7 +712,8 @@ fn leaf_lines(v: &Value, path: &str, at: Slot, sign: char, reveal: bool, out: &m
         }
         Value::Array(items) if !items.is_empty() => {
             for (i, child) in items.iter().enumerate() {
-                leaf_lines(child, &format!("{path}[{i}]"), at.item(), sign, reveal, out);
+                let after_flag = i > 0 && secret_flag(items.get(i - 1));
+                leaf_lines(child, &format!("{path}[{i}]"), at.item(after_flag), sign, reveal, out);
             }
         }
         leaf => out.push(format!("  {sign} {path}: {}", leaf_text(leaf, at, reveal))),
@@ -681,7 +734,8 @@ fn diff_values(a: Option<&Value>, b: Option<&Value>, path: &str, at: Slot, revea
         }
         (Some(Value::Array(a)), Some(Value::Array(b))) => {
             for i in 0..a.len().max(b.len()) {
-                diff_values(a.get(i), b.get(i), &format!("{path}[{i}]"), at.item(), reveal, out);
+                let after_flag = i > 0 && (secret_flag(a.get(i - 1)) || secret_flag(b.get(i - 1)));
+                diff_values(a.get(i), b.get(i), &format!("{path}[{i}]"), at.item(after_flag), reveal, out);
             }
         }
         (a, b) => {
