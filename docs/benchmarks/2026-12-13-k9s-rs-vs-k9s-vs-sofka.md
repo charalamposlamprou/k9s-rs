@@ -42,20 +42,18 @@ startup by 16 ms on the median (the ranges still overlap).
 Against 12-11b, every k9s-rs number moved up a little (startup +6 ms, filter apply +5 ms,
 StatefulSets +3 ms), and so did sofka's (startup +17 ms, filter apply +5.5 ms, filter clear
 +2.7 ms) while k9s's stayed put or moved within its own noise. Because sofka shifted by as much or
-more, I read most of this as a session effect rather than a k9s-rs regression. One difference
-from 12-11b: the user's own 4-node kind cluster (with Argo CD, Loki and Prometheus) was running
-in Docker on the same machine during this run, which loads the CPU the API server and the tools
-share. The StatefulSets switch (+3 ms with sofka flat) is the one number not mirrored by sofka;
-its ranges overlap (14.5–25.5 ms then, 18.6–25.8 ms now), so it is within noise at 10 trials, but
-worth watching in the next run.
+more, I read most of this as a session effect rather than a k9s-rs regression; no other
+cluster or heavy process was running during the run, so its cause is not known. The StatefulSets
+switch (+3 ms with sofka flat) is the one number not mirrored by sofka; its ranges overlap
+(14.5–25.5 ms then, 18.6–25.8 ms now), so it is within noise at 10 trials, but worth watching
+in the next run.
 
 Memory is flat (+0.2 MiB over 12-11b, +0.7 MiB over 12-06) after a lot of new features, and idle
 CPU is unchanged: views that aren't open cost nothing.
 
 ## Environment
 
-- **Machine:** Apple M4, 24 GiB, macOS 26.7.3. The user's kind cluster `local-k8s-cluster`
-  (4 nodes) was also running in Docker.
+- **Machine:** Apple M4, 24 GiB, macOS 26.7.3; the dev cluster was the only one running.
 - **Cluster:** kind v1.33.1 (`k9srs-dev`) with metrics-server, created with
   `scripts/dev-cluster.sh up`, `seed` and `load 1500`, plus 6 StatefulSets in `infra`
   (`bench-sts` with 5 replicas, `bench-sts-1` to `bench-sts-5` with 1 each, image
@@ -77,4 +75,4 @@ a run.
 k9s-rs v0.47.0 still starts, filters and switches views faster than k9s and sofka, uses the least
 memory, and ties or beats them on idle CPU. Eight releases of features since v0.39.1 left memory
 and idle CPU flat; the small upward moves in timing are matched by sofka in the same session, so
-they look like machine load rather than regressions.
+they look like session drift rather than regressions.
