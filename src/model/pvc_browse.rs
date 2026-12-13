@@ -36,10 +36,13 @@ pub fn placement(pvc: &PersistentVolumeClaim, pods: &[Pod]) -> Result<Placement,
             p.metadata.name.as_deref().unwrap_or_default()
         )),
         // Shared modes let any node mount it; a lone ReadWriteOnce claim is
-        // held by the node of the pod using it.
-        Some(p) if has("ReadWriteOnce") && !has("ReadWriteMany") && !has("ReadOnlyMany") => {
-            Ok(p.spec.as_ref().and_then(|s| s.node_name.clone()).map_or(Placement::Any, Placement::Node))
-        }
+        // held by the node of a scheduled pod using it (an unscheduled one
+        // holds no node yet, so it must not hide one that does).
+        Some(_) if has("ReadWriteOnce") && !has("ReadWriteMany") && !has("ReadOnlyMany") => Ok(pods
+            .iter()
+            .filter(|p| uses(p, pvc))
+            .find_map(|p| p.spec.as_ref().and_then(|s| s.node_name.clone()))
+            .map_or(Placement::Any, Placement::Node)),
         _ => Ok(Placement::Any),
     }
 }
@@ -64,6 +67,7 @@ pub struct HelperSpec {
     pub pvc: String,
     pub image: String,
     /// Run as uid 0, for volumes whose files the unprivileged user can't read.
+    /// Root mode needs a namespace below Pod Security "restricted" (which rejects uid 0).
     pub root: bool,
     pub placement: Placement,
     /// Five characters `[a-z0-9]` that make the name unique; chosen by the caller.

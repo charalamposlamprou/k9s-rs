@@ -49,6 +49,14 @@ fn a_read_write_once_claim_in_use_follows_the_pod_to_its_node() {
 }
 
 #[test]
+fn a_read_write_once_claim_follows_a_scheduled_user_past_an_unscheduled_one() {
+    let mut pending = pod("web-1", "data", "", "Pending");
+    pending.spec.as_mut().unwrap().node_name = None;
+    let pods = [pending, pod("web-0", "data", "n1", "Running")];
+    assert_eq!(placement(&pvc("Bound", &["ReadWriteOnce"]), &pods), Ok(Placement::Node("n1".into())));
+}
+
+#[test]
 fn a_read_write_once_claim_not_in_use_runs_anywhere() {
     let pods = [pod("other", "else", "n9", "Running")];
     assert_eq!(placement(&pvc("Bound", &["ReadWriteOnce"]), &pods), Ok(Placement::Any));
