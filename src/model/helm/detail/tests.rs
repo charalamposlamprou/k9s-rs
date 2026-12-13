@@ -80,7 +80,7 @@ fn a_secret_and_a_configmap_record_decode_to_the_same_detail() {
             assert_eq!(manifest_doc(d, reveal), manifest_doc(&from_secret, reveal));
             assert_eq!(values_doc(d, true, reveal), values_doc(&from_secret, true, reveal));
         }
-        assert_eq!(notes_doc(d), "Visit http://web.local");
+        assert_eq!(notes_doc(d, false), "Visit http://web.local");
     }
 }
 
@@ -208,12 +208,12 @@ fn empty_notes_and_values_say_so() {
     r["chart"]["values"] = Value::Null;
     r["manifest"] = json!("");
     let d = decode_detail(&record(&r)).unwrap();
-    assert_eq!(notes_doc(&d), "(no notes)");
+    assert_eq!(notes_doc(&d, false), "(no notes)");
     let d = decode_detail(&record(&release(1, "x", "  \n"))).unwrap();
-    assert_eq!(notes_doc(&d), "(no notes)");
+    assert_eq!(notes_doc(&d, false), "(no notes)");
     r.as_object_mut().unwrap().remove("info");
     let d = decode_detail(&record(&r)).unwrap();
-    assert_eq!(notes_doc(&d), "(no notes)");
+    assert_eq!(notes_doc(&d, false), "(no notes)");
     assert_eq!(values_doc(&d, false, false), "(no values)");
     assert_eq!(values_doc(&d, true, true), "(no values)");
     assert_eq!(manifest_doc(&d, false), "(no manifest)");
@@ -324,4 +324,76 @@ fn a_huge_manifest_renders_and_compares_quickly() {
     let doc = compare_doc(&a, &b, false);
     assert_eq!(doc.matches("+   image: nginx:1.1").count(), 3000);
     assert!(start.elapsed() < Duration::from_secs(10), "{:?}", start.elapsed());
+}
+
+#[test]
+fn the_notes_mask_the_users_string_values_until_revealed() {
+    // A 6-character secret, its base64 and the long one; not short
+    // strings, numbers, booleans or chart defaults.
+    let mut r = release(1, "x", "");
+    r["config"]["short"] = json!("pw6chr");
+    r["config"]["tiny"] = json!("abc");
+    r["config"]["port"] = json!(5432);
+    let notes = format!(
+        "Password: {SECRET}\nAlso: pw6chr ({b64})\nShort: abc on 5432 (true)\nHost: db.local\n",
+        b64 = STANDARD.encode("pw6chr")
+    );
+    r["info"]["notes"] = json!(notes);
+    let d = decode_detail(&record(&r)).unwrap();
+    let masked = notes_doc(&d, false);
+    assert_hidden(&masked);
+    assert!(!masked.contains("pw6chr"), "{masked}");
+    assert!(!masked.contains(&STANDARD.encode("pw6chr")), "{masked}");
+    assert_eq!(masked, "Password: ••••\nAlso: •••• (••••)\nShort: abc on 5432 (true)\nHost: db.local");
+    assert_eq!(notes_doc(&d, true), notes.trim_end());
+}
+
+#[test]
+fn a_secret_nested_anywhere_in_a_document_is_masked() {
+    let manifest = format!(
+        "---\napiVersion: template.openshift.io/v1\nkind: Template\nmetadata:\n  name: t\nobjects:\n  - apiVersion: v1\n    \
+         kind: Secret\n    metadata:\n      name: a\n    stringData:\n      pw: {SECRET}\n    other:\n      deep:\n        \
+         - kind: Secret\n          data:\n            pw: {b64}\n",
+        b64 = secret_b64()
+    );
+    let mut r = release(1, "x", "");
+    r["manifest"] = json!(manifest);
+    let d = decode_detail(&record(&r)).unwrap();
+    let masked = manifest_doc(&d, false);
+    assert_hidden(&masked);
+    assert_eq!(masked.matches("pw: ••••").count(), 2, "{masked}");
+}
+
+#[test]
+fn a_separator_with_a_comment_splits_documents() {
+    let manifest = format!(
+        "---\napiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: b\ndata:\n  x: ---y\n--- # Source: s.yaml\n\
+         apiVersion: v1\nkind: Secret\nmetadata:\n  name: a\nstringData:\n  pw: {SECRET}\n---\t\n---#c\n---x: 1\n"
+    );
+    let mut r = release(1, "x", "");
+    r["manifest"] = json!(manifest);
+    let d = decode_detail(&record(&r)).unwrap();
+    let masked = manifest_doc(&d, false);
+    assert_hidden(&masked);
+    assert!(masked.contains("pw: ••••"), "{masked}");
+    assert!(masked.contains("  x: ---y\n"), "{masked}");
+    // `---x: 1` is not a separator: it is a key.
+    assert_eq!(masked.matches("---\n").count(), 3, "{masked}");
+}
+
+#[test]
+fn objects_with_the_same_key_are_compared_each() {
+    let cm = |v: &str| format!("---\napiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: same\ndata:\n  v: {v}\n");
+    let rel = |version: i64, manifest: String| {
+        let mut r = release(version, "x", "");
+        r["manifest"] = json!(manifest);
+        decode_detail(&record(&r)).unwrap()
+    };
+    let a = rel(1, cm("one") + &cm("two"));
+    assert_eq!(compare_doc(&a, &rel(2, cm("one") + &cm("two")), false), "No differences.");
+    assert_eq!(
+        compare_doc(&a, &rel(2, cm("one") + &cm("three")), false),
+        "Manifest\n  ConfigMap same (2)\n    -   v: two\n    +   v: three"
+    );
+    assert_eq!(compare_doc(&a, &rel(2, cm("one")), false), "Manifest\n  ConfigMap same (2): removed");
 }

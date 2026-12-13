@@ -7,6 +7,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 
+use base64::Engine;
 use kube::core::DynamicObject;
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -16,6 +17,10 @@ use crate::model::drift::line_diff;
 
 /// What a masked value shows.
 const MASK: &str = "••••";
+
+/// The shortest of the user's strings the notes hide: shorter ones match
+/// too much ordinary text.
+const MIN_HIDDEN: usize = 6;
 
 const NO_NOTES: &str = "(no notes)";
 const NO_VALUES: &str = "(no values)";
@@ -127,9 +132,38 @@ pub fn no_previous(d: &ReleaseDetail) -> String {
     format!("{} rev {} has no earlier revision to compare it with (space marks two to compare).", d.release, d.revision)
 }
 
-/// The chart's rendered notes, or `(no notes)`.
-pub fn notes_doc(d: &ReleaseDetail) -> String {
-    if d.notes.trim().is_empty() { NO_NOTES.to_owned() } else { d.notes.trim_end().to_owned() }
+/// The chart's rendered notes, or `(no notes)`; unless `reveal`, every
+/// string the user set (of 6 characters or more), and its base64, masked
+/// wherever the notes print it.
+pub fn notes_doc(d: &ReleaseDetail, reveal: bool) -> String {
+    if d.notes.trim().is_empty() {
+        return NO_NOTES.to_owned();
+    }
+    let mut notes = d.notes.trim_end().to_owned();
+    if !reveal {
+        let mut secrets = Vec::new();
+        user_strings(&d.values, &mut secrets);
+        secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
+        secrets.dedup();
+        for s in secrets {
+            notes = notes.replace(&s, MASK);
+        }
+    }
+    notes
+}
+
+/// The strings among `v`'s leaves long enough to be worth hiding, each
+/// also as base64 (as a Secret's `data` would print it).
+fn user_strings(v: &Value, out: &mut Vec<String>) {
+    match v {
+        Value::Object(map) => map.values().for_each(|v| user_strings(v, out)),
+        Value::Array(items) => items.iter().for_each(|v| user_strings(v, out)),
+        Value::String(s) if s.chars().count() >= MIN_HIDDEN => {
+            out.push(base64::engine::general_purpose::STANDARD.encode(s));
+            out.push(s.clone());
+        }
+        _ => {}
+    }
 }
 
 /// Every object Helm deployed: revealed, as Helm stored it; else each
@@ -282,14 +316,19 @@ fn diff_values(a: Option<&Value>, b: Option<&Value>, path: &str, reveal: bool, o
     }
 }
 
-/// A multi-document manifest's documents (split on `---` lines), those
-/// with nothing but comments left out.
+/// A multi-document manifest's documents, those with nothing but comments
+/// left out. As Helm splits them: on a line of `---` followed by nothing,
+/// a space or a comment (`--- # Source: …`; the comment starts the next
+/// document).
 fn documents(manifest: &str) -> Vec<&str> {
     let (mut docs, mut start, mut at) = (Vec::new(), 0, 0);
     for line in manifest.split_inclusive('\n') {
-        if line.trim_end() == "---" {
+        if let Some(rest) = line.strip_prefix("---")
+            && (rest.is_empty() || rest.starts_with(char::is_whitespace) || rest.starts_with('#'))
+        {
             docs.push(&manifest[start..at]);
-            start = at + line.len();
+            let after = rest.trim_start_matches([' ', '\t']);
+            start = if after.trim().is_empty() { at + line.len() } else { at + line.len() - after.len() };
         }
         at += line.len();
     }
@@ -302,14 +341,22 @@ fn blank(doc: &str) -> bool {
     doc.lines().map(str::trim).all(|l| l.is_empty() || l.starts_with('#'))
 }
 
-/// Masks the values of `v` if it is a Secret, and of the Secrets in its
-/// `items` if it is a list; whether it held any.
+/// Masks the values of every Secret in `v`: itself, or nested at any depth
+/// (a list's `items`, a Template's `objects`); whether it held any.
 fn mask_secrets(v: &mut Value) -> bool {
     let mut masked = false;
-    if let Some(Value::Array(items)) = v.get_mut("items") {
-        for item in items {
-            masked |= mask_secrets(item);
+    match v {
+        Value::Object(map) => {
+            for child in map.values_mut() {
+                masked |= mask_secrets(child);
+            }
         }
+        Value::Array(items) => {
+            for item in items {
+                masked |= mask_secrets(item);
+            }
+        }
+        _ => return false,
     }
     if v.get("kind").and_then(Value::as_str) == Some("Secret") {
         for field in ["data", "stringData"] {
@@ -346,7 +393,8 @@ fn masked_document(doc: &str) -> (String, Option<Value>) {
     };
     let sources: String = doc
         .lines()
-        .take_while(|l| l.trim().is_empty() || l.starts_with('#'))
+        .map(str::trim_start)
+        .take_while(|l| l.is_empty() || l.starts_with('#'))
         .filter(|l| l.starts_with("# Source: "))
         .map(|l| format!("{l}\n"))
         .collect();
@@ -371,7 +419,10 @@ struct Object {
     raw: String,
 }
 
+/// A manifest's objects; one whose key an earlier one has too gets its
+/// count after it (`ConfigMap same (2)`), so each is compared with its own.
 fn objects(manifest: &str, reveal: bool) -> Vec<Object> {
+    let mut seen: HashMap<String, usize> = HashMap::new();
     documents(manifest)
         .into_iter()
         .enumerate()
@@ -390,6 +441,8 @@ fn objects(manifest: &str, reveal: bool) -> Vec<Object> {
                 }
                 None => (format!("#{i}"), format!("document {}", i + 1)),
             };
+            let n = seen.entry(key.clone()).and_modify(|n| *n += 1).or_insert(1);
+            let (key, label) = if *n > 1 { (format!("{key}#{n}"), format!("{label} ({n})")) } else { (key, label) };
             Object { key, label, text, parsed, raw: doc.to_owned() }
         })
         .collect()
