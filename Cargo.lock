@@ -1478,7 +1478,7 @@ dependencies = [
 
 [[package]]
 name = "k9s-rs"
-version = "0.46.0"
+version = "0.46.1"
 dependencies = [
  "anyhow",
  "async-trait",

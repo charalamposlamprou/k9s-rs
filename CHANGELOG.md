@@ -1,5 +1,8 @@
 # Changelog
 
+## v0.46.1 — Pulses: take a namespace (:pulses apps, :pulses all)
+- `:pulses` takes a namespace like other commands: `:pulses apps`, `:pulses all` (or `-A`); namespaces complete as you type. On Pulses itself it switches in place. Plain `:pulses` stays in the current namespace.
+
 ## v0.46.0 — Pulses: namespace keys, Argo CD apps by destination, newest-event warning counts
 - `:pulses`: `0`–`9` switch the namespace right there, as in tables (`0` all; `1`–`9` the namespaces beside the breadcrumb).
 - In a namespace, the Argo CD apps tile (`Argo CD apps → apps`) counts the apps that deploy into that namespace on this cluster, wherever the Application lives (usually `argocd`); `enter` opens `:apps` with exactly those apps.
