@@ -1026,9 +1026,19 @@ impl App {
         app
     }
 
-    /// Applies a context's settings: read-only mode and the aliases.
+    /// Applies a context's settings: read-only mode, the aliases, and what
+    /// open Helm values views mask (shown again so).
     pub fn apply_settings(&mut self, settings: Settings) {
         self.readonly = settings.readonly;
+        for view in &mut self.views {
+            if let View::Text(t) = view
+                && let Some(helm) = t.helm.as_mut()
+                && helm.mode != settings.helm_values
+            {
+                helm.mode = settings.helm_values;
+                t.show_helm();
+            }
+        }
         self.settings = settings;
         self.registry = std::mem::take(&mut self.registry).with_aliases(&self.aliases());
     }

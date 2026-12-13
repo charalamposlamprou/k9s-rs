@@ -545,7 +545,6 @@ fn every_secret_looking_key_is_masked_whatever_its_case_or_separators() {
         "dbPasswd",
         "aws_credentials",
         "redisConnectionString",
-        "existingSecret",
     ];
     for key in exact.iter().chain(&variants) {
         assert!(masks_key(key, json!("plain")), "{key} masked");
@@ -591,7 +590,7 @@ fn a_secret_key_masks_its_whole_subtree() {
     assert_eq!(
         got,
         json!({
-            "auth": {"user": MASK, "pass": MASK, "enabled": MASK, "list": [MASK, MASK], "deep": {"n": MASK}, "none": {}},
+            "auth": {"user": MASK, "pass": MASK, "enabled": true, "list": [MASK, MASK], "deep": {"n": MASK}, "none": {}},
             "app": {"credentials": [{"id": MASK, "key": MASK}]},
             "plain": {"user": "x"},
         })
@@ -829,4 +828,266 @@ fn a_planted_secret_under_a_secret_key_or_env_stays_masked_until_revealed() {
         assert!(!compare_doc(&a, &b, false, mode).contains(SECRET), "{mode:?}");
         assert!(compare_doc(&a, &b, true, mode).contains(SECRET), "{mode:?}");
     }
+}
+
+/// `leaf` at `path` (`/`-separated keys; `[]` wraps what follows in a list).
+fn nest(path: &str, leaf: Value) -> (Value, String) {
+    let mut v = leaf;
+    let mut pointer = String::new();
+    for seg in path.rsplit('/') {
+        if seg == "[]" {
+            v = json!([v]);
+            pointer = format!("/0{pointer}");
+        } else {
+            v = json!({ seg: v });
+            pointer = format!("/{}{pointer}", seg.replace('~', "~0").replace('/', "~1"));
+        }
+    }
+    (v, pointer)
+}
+
+/// Whether the default mode masks `leaf` at a chart's `path`; anything but
+/// the mask or the leaf as set fails.
+fn masked_at(path: &str, leaf: Value) -> bool {
+    let (values, pointer) = nest(path, leaf.clone());
+    let got = shown_in(Secrets, values);
+    let v = got.pointer(&pointer).unwrap_or_else(|| panic!("{path}: {got}"));
+    assert!(*v == json!(MASK) || *v == leaf, "{path}: {v}");
+    *v == json!(MASK)
+}
+
+fn assert_masked(cases: &[(&str, Value)]) {
+    for (path, leaf) in cases {
+        assert!(masked_at(path, leaf.clone()), "{path} = {leaf} masked");
+    }
+}
+
+fn assert_shown(cases: &[(&str, Value)]) {
+    for (path, leaf) in cases {
+        assert!(!masked_at(path, leaf.clone()), "{path} = {leaf} shown");
+    }
+}
+
+#[test]
+fn l1_secret_key_endings_from_charts_are_masked() {
+    assert_masked(&[
+        ("webserverSecretKey", json!("a1b2c3d4")),            // airflow
+        ("fernetKey", json!("plain")),                        // airflow
+        ("scaleway/scwSecretKey", json!("plain")),            // external-dns
+        ("minio/minioSecretKey", json!("minio123")),          // mlflow/loki style
+        ("global/appConfig/secret_key_base", json!("plain")), // gitlab
+        ("config/server/signingKey", json!("plain")),         // dex/oauth
+        ("webhook/hmacKey", json!("plain")),
+        ("vault/encryptionKey", json!("plain")),
+        ("git/sshKey", json!("plain")),
+        ("ingress/tlsKey", json!("plain")),
+        ("meilisearch/environment/MEILI_MASTER_KEY", json!("plain")),
+        ("enterprise/licenseKey", json!("plain")),
+    ]);
+    let got = shown_in(
+        Secrets,
+        json!({
+            "env": [{"name": "AWS_SECRET_KEY", "value": "plain"}, {"name": "DJANGO_SECRET_KEY", "value": "plain"}],
+            "extraEnv": {"AWS_SECRET_KEY": "plain", "DJANGO_SECRET_KEY": "plain"},
+        }),
+    );
+    assert_eq!(got["env"][0]["value"], json!(MASK));
+    assert_eq!(got["env"][1]["value"], json!(MASK));
+    assert_eq!(got["extraEnv"], json!({"AWS_SECRET_KEY": MASK, "DJANGO_SECRET_KEY": MASK}));
+}
+
+#[test]
+fn l2_a_keys_last_word_masks_it() {
+    assert_masked(&[
+        ("ldap/bindpw", json!("plain")), // postgresql
+        ("nexus/adminPwd", json!("plain")),
+        ("extraEnvVars/DB_PWD", json!("plain")),
+        ("extraEnvVars/DB_PASS", json!("plain")),
+        ("config/SMTP_PASS", json!("plain")),
+        ("sasl/client/passwords", json!("u1pass,u2pass")), // kafka
+        ("secrets/MY_APP_KEY", json!("plain")),            // a `secrets:` map
+        ("app/apiTokens/[]", json!("plain")),
+        ("db/userCredential", json!("plain")),
+    ]);
+    assert_shown(&[
+        ("proxy/bypass", json!("localhost")),
+        ("ui/compass", json!("north")),
+        ("imagePullSecrets/[]/name", json!("regcred")),
+        ("global/imagePullSecrets/[]", json!("regcred")),
+    ]);
+}
+
+#[test]
+fn l3_secrets_assigned_inside_config_strings_mask_them() {
+    let dex = "connectors:\n- type: github\n  id: github\n  name: GitHub\n  config:\n    clientID: abc\n    clientSecret: s3cr3tv4lue\n";
+    let runner = "[[runners]]\n  token = \"glrt-abc\"\n  [runners.cache.s3]\n    SecretKey = \"minio123\"\n";
+    let runner_key = "[[runners]]\n  [runners.cache.s3]\n    AccessKey = \"x\"\n    SecretKey = \"minio123\"\n";
+    let vault = "seal \"transit\" {\n  address = \"https://vault:8200\"\n  token = \"s.abc123\"\n}\n";
+    let ldap = "[[servers]]\nhost = \"ldap\"\nbind_dn = \"cn=admin\"\nbind_password = 'hunter2'\n";
+    let realm = r#"{"realm":"x","clients":[{"clientId":"app","secret":"abc"}]}"#;
+    let scrape = "- job_name: x\n  basic_auth:\n    username: u\n    password: p\n";
+    assert_masked(&[
+        ("configs/cm/dex.config", json!(dex)), // argo-cd
+        ("runners/config", json!(runner)),     // gitlab-runner
+        ("runners/config", json!(runner_key)),
+        ("server/ha/config", json!(vault)),                                    // vault
+        ("ldap/config", json!(ldap)),                                          // grafana
+        ("config/sentryConfPy", json!("SECRET_KEY = 'abc'\nDEBUG = False\n")), // sentry
+        ("extraConfiguration", json!("default_user = admin\ndefault_pass = hunter2\n")), // rabbitmq
+        ("extraEnv", json!("- name: AIRFLOW__CORE__FERNET_KEY\n  value: abc\n")), // airflow
+        ("extraEnv", json!("- name: \"DB_PASSWORD\"\n  value: \"abc\"\n")),
+        ("keycloakConfigCli/configuration/realm.json", json!(realm)), // keycloak
+        ("extraScrapeConfigs", json!(scrape)),                        // prometheus
+        (
+            "imageCredentials/dockerconfigjson",
+            json!(r#"{"auths":{"r.io":{"username":"u","password":"p","auth":"dTpw"}}}"#),
+        ),
+        ("imageCredentials/dockerconfigjson", json!(r#"{"auths":{"r.io":{"auth":"dTpw"}}}"#)),
+        ("extraArgs/[]", json!("--db-password=hunter2")),
+        ("server/extraArgs/[]", json!("-token=abc")),
+        ("config", json!("DB_PASSWORD=hunter2")),
+    ]);
+    assert_shown(&[
+        ("grafana.ini/server", json!("[server]\nhttp_port = 3000\n")),
+        ("extraArgs/[]", json!("--token-file=/var/run/token")),
+        ("extraArgs/[]", json!("--secret-name=db")),
+        ("config", json!("auth_enabled: false\n")),
+        ("config", json!("auth:\n  enabled: true\npassword: \"\"\nexistingSecret: db\nsecretName: tls\n")),
+        ("config", json!("password: null\ntokenTTL: 5m\npasswordPolicy: strict\n")),
+        ("extraEnv", json!("- name: LOG_LEVEL\n  value: debug\n")),
+    ]);
+}
+
+#[test]
+fn l4_urls_and_connection_strings_with_secrets_are_masked() {
+    assert_masked(&[
+        (
+            "alertmanager/config/global/slack_api_url",
+            json!("https://hooks.slack.com/services/T0AB1CD2E/B0FG3HI4J/aBcDeFgHiJkL"),
+        ),
+        ("notifications/webhookUrl", json!("https://discord.com/api/webhooks/1234567890/AbCdEf-ghIJkl")),
+        ("webhook/url", json!("https://api.example.com/hook?token=abc123def456")),
+        ("webhook/url", json!("https://api.example.com/v1?client=x&access_token=abc")),
+        ("backup/blobUrl", json!("https://acct.blob.core.windows.net/c?sv=2022&sig=AbC%2Bd")),
+        ("datasource/url", json!("jdbc:postgresql://db:5432/app?user=app&password=hunter2")),
+        ("mssql/connection", json!("Server=db;Database=app;User Id=sa;Password=hunter2;")),
+        ("monitor/url", json!("https://hc.example.com/ping/AbC123dEf456GhI789jK0")),
+    ]);
+    assert_shown(&[
+        ("ingress/url", json!("https://demo.example.com/path?page=2&sort=name")),
+        ("release/url", json!("https://github.com/org/repo/releases/download/v1.2.3/app-linux-amd64.tar.gz")),
+        ("repo/url", json!("https://charts.example.com/kube-prometheus-stack-45")),
+        ("db/url", json!("postgres://app@db.local:5432/shop")),
+    ]);
+}
+
+#[test]
+fn l5_wrapped_tokens_headers_and_secure_json_data_are_masked() {
+    let b64 = "TUlJRXBBSUJBQUtDQVFFQTBHc2Y0TUlJRXBBSUJBQUtD";
+    assert_masked(&[
+        ("sso/key", json!(format!("{b64}\n{b64}\nQVFFQTBH\n"))),
+        ("sso/key", json!(format!("{b64} {b64} QVFF"))), // folded plain scalar
+        ("datasources/httpHeaderValue1", json!("Bearer abcdef0123456789")),
+        ("probe/header", json!("Basic dXNlcjpwYXNzd29yZA==")),
+        ("github/header", json!("token ghx0123456789abcdef")),
+        ("probe/header", json!("Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2ln")),
+        ("grafana/datasources/[]/secureJsonData/httpHeaderValue1", json!("x")),
+    ]);
+    assert_shown(&[
+        ("docs/note", json!("Token rotation is enabled every hour for 2 users")),
+        ("description", json!("Number of replicas for the API server in region 1 and 2 only")),
+        ("probe/header", json!("Bearer")),
+    ]);
+}
+
+#[test]
+fn l6_tokens_with_dots_tildes_and_colons_are_masked_hosts_and_images_are_not() {
+    assert_masked(&[
+        ("vault/token", json!("plain")), // the key alone
+        ("injector/agentDefaults/note", json!("hvs.CAESIJ1kQ2xR3sT4uV5wX6yZ7aB8cD9eF0gH1iJ2kL3mN4oP5qR")),
+        ("smtp/apikey2", json!("SG.aBcDeFgHiJkLmNoPqRsTuV.wXyZ0123456789aBcDeFgHiJkLmNoPqRsTuVwXyZ01")), // SendGrid
+        ("azure/clientSecretValue", json!("abc8Q~xYz1AbCdEfGhIjKlMnOpQrStUvWxYz0123")),
+        ("tfc/note", json!("AbCdEfGhIjKlMn.atlasv1.0123456789aBcDeFgHiJkLmNoPqRsTuVwXyZ0123456789")),
+        ("rancher/note", json!("token-x7k2m:abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqr")),
+    ]);
+    assert_shown(&[
+        ("image/full", json!("ghcr.io/org/team/image-name:v1.2.3-20240101")),
+        ("image/full", json!("registry.example.com:5000/Team/App:V1.2.3-beta4567890")),
+        ("service/host", json!("MyService2.Production.Example.com")),
+        ("service/host", json!("demo.example.com:8443")),
+        ("job/schedule", json!("2024-01-01T00:00:00.000Z")),
+        ("logging/class", json!("org.apache.kafka.common.security.plain.PlainLoginModule")),
+    ]);
+}
+
+#[test]
+fn l7_dashed_names_and_uuids_are_shown_known_prefixes_are_masked() {
+    assert_masked(&[
+        ("mailgun/note", json!("key-3ax6xnjp29jd6fds4gc373sgvjxteol0")),
+        ("x/a", json!("glpat-xY3zA9bC")),
+        ("x/b", json!("glrt-t1_AbCdEf")),
+        ("x/c", json!("ghp_aB3dE6gH")),
+        ("x/d", json!("gho_aB3dE6gH")),
+        ("x/e", json!("ghs_aB3dE6gH")),
+        ("x/f", json!("xoxb-1234-5678")),
+        ("x/g", json!("xoxp-1234-5678")),
+        ("x/h", json!("xoxa-1234-5678")),
+        ("x/i", json!("sk-proj-abc123")),
+        ("x/j", json!("AKIAIOSFODNN7EXAMPLE")),
+        ("x/k", json!("hvs.CAESIabc")),
+    ]);
+    assert_shown(&[
+        ("service/name", json!("my-service-eu-west-1")),
+        ("service/name", json!("my-service-name-for-production-in-eu-west-1")),
+        ("cluster/id", json!("550e8400-e29b-41d4-a716-446655440000")),
+        ("x/skip", json!("sk-")),
+        ("x/task", json!("task-runner")),
+    ]);
+}
+
+#[test]
+fn l8_more_secret_names_and_htpasswd_hashes_are_masked() {
+    assert_masked(&[
+        ("parse/masterKey", json!("plain")),
+        ("enterprise/licenseKey", json!("plain")),
+        ("enterprise/license", json!("plain")),
+        ("laravel/appKey", json!("plain")),
+        ("alertmanager/config/receivers/[]/pagerduty_configs/[]/routing_key", json!("plain")),
+        ("alertmanager/config/receivers/[]/pagerduty_configs/[]/service_key", json!("plain")),
+        ("pagerduty/integrationKey", json!("plain")),
+        ("twitter/consumerKey", json!("plain")),
+        ("ingress/basicAuth", json!("plain")),
+        ("app/sentryDsn", json!("plain")),
+        ("extraEnv/SENTRY_DSN", json!("plain")),
+        ("registry/htpasswd", json!("plain")),
+        ("users/admin", json!("admin:$apr1$H6uskkkW$IgXLP6ewTrSuBkTrqE8wj/")),
+        ("users/admin", json!("admin:$2y$05$abcdefghijklmnopqrstuv")),
+        ("users/root", json!("$6$saltsalt$hash")),
+    ]);
+}
+
+#[test]
+fn names_of_secrets_flags_and_null_are_shown_numbers_masked() {
+    assert_shown(&[
+        ("auth/existingSecret", json!("db")), // bitnami: a Secret's name
+        ("existingSecret", json!("db")),
+        ("auth/existingSecretPasswordKey", json!("password")),
+        ("existingSecretPasswordKey", json!("password")),
+        ("serviceAccount/automountServiceAccountToken", json!(false)),
+        ("auth/enabled", json!(true)),
+        ("usePasswordFiles", json!(true)),
+        ("password", json!(null)),
+        ("tls/secretName", json!("web-tls")),
+        ("vault/tokenTTL", json!("1h")),
+        ("keycloak/passwordPolicy", json!("length(12)")),
+        ("generator/passwordLength", json!(32)),
+        ("tls/keyRef", json!("tls.key")),
+        ("env/[]/valueFrom/secretKeyRef/key", json!("password")),
+        ("env/[]/valueFrom/secretKeyRef/name", json!("db")),
+        ("ingress/host", json!("demo.example.com")),
+        ("resources/limits/memory", json!("512Mi")),
+        ("image/repository", json!("ghcr.io/org/app")),
+        ("cluster/uuid", json!("550e8400-e29b-41d4-a716-446655440000")),
+    ]);
+    assert_masked(&[("password", json!(1234)), ("auth/port", json!(5432)), ("redis/token", json!(1.5))]);
 }

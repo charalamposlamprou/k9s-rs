@@ -6,9 +6,11 @@
 //! None of it is logged, and [`ReleaseDetail`]'s `Debug` prints none of it.
 
 use std::collections::{BTreeSet, HashMap};
+use std::sync::LazyLock;
 
 use base64::Engine;
 use kube::core::DynamicObject;
+use regex::Regex;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
@@ -276,17 +278,23 @@ impl<'a> Slot<'a> {
         Slot { mode: self.mode, key: None, parent: None, top: false, root: false, item: true, secret: self.secret }
     }
 
-    /// `key`'s slot in an object; `siblings` are the objects it is in (two
-    /// when comparing, so a pair's value is masked if either name is secret).
-    fn child(self, key: &'a str, siblings: &[&Map<String, Value>]) -> Slot<'a> {
-        let secret = self.secret
-            || (self.mode == HelmValues::Secrets
-                && (secret_key(key)
-                    || (self.item
-                        && key == "value"
-                        && siblings.iter().any(|m| m.get("name").and_then(Value::as_str).is_some_and(secret_key)))));
+    /// `key`'s slot in an object; `named_secret`: whether the object (either
+    /// of the pair, when comparing) has a `name` that looks secret, so its
+    /// `value` is masked when it is a list's item (an env pair).
+    fn child(self, key: &'a str, named_secret: bool) -> Slot<'a> {
+        let secrets = self.mode == HelmValues::Secrets;
+        let secret = if secrets && names_existing(key) {
+            false
+        } else {
+            self.secret || (secrets && (secret_key(key) || (self.item && key == "value" && named_secret)))
+        };
         Slot { mode: self.mode, key: Some(key), parent: self.key, top: self.root, root: false, item: false, secret }
     }
+}
+
+/// Whether any of `maps` has a `name` that looks like a secret's.
+fn named_secret(maps: &[&Map<String, Value>]) -> bool {
+    maps.iter().any(|m| m.get("name").and_then(Value::as_str).is_some_and(secret_key))
 }
 
 /// Key names (lower-cased, without `-`, `_`, `.`) that are secrets as they are.
@@ -308,6 +316,7 @@ const SECRET_KEYS: &[&str] = &[
     "clientsecret",
     "auth",
     "authorization",
+    "basicauth",
     "dsn",
     "connectionstring",
     "cookie",
@@ -317,41 +326,262 @@ const SECRET_KEYS: &[&str] = &[
     "certificate",
     "tlskey",
     "sshkey",
+    "securejsondata",
+    "masterkey",
+    "license",
+    "licensekey",
+    "appkey",
+    "servicekey",
+    "secretkeybase",
+    "sig",
+    "signature",
 ];
 
-/// Key names' endings that make them secrets (`dbPassword`, `githubToken`).
-const SECRET_ENDINGS: &[&str] =
-    &["password", "passwd", "secret", "token", "apikey", "accesskey", "privatekey", "credentials", "connectionstring"];
+/// Key names' endings that make them secrets (`dbPassword`, `githubToken`,
+/// `webserverSecretKey`, `sentryDsn`).
+const SECRET_ENDINGS: &[&str] = &[
+    "password",
+    "passwd",
+    "secret",
+    "token",
+    "apikey",
+    "accesskey",
+    "privatekey",
+    "credentials",
+    "connectionstring",
+    "secretkey",
+    "masterkey",
+    "signingkey",
+    "licensekey",
+    "fernetkey",
+    "hmackey",
+    "encryptionkey",
+    "sshkey",
+    "tlskey",
+    "routingkey",
+    "integrationkey",
+    "consumerkey",
+    "secretkeybase",
+    "bindpw",
+    "dsn",
+];
 
-/// Whether a key's name says its value is a secret. A bare `key`, `name` or
-/// `value` is not.
-fn secret_key(key: &str) -> bool {
-    let k: String = key.chars().filter(|c| !matches!(c, '-' | '_' | '.')).flat_map(char::to_lowercase).collect();
-    SECRET_KEYS.contains(&k.as_str()) || SECRET_ENDINGS.iter().any(|e| k.ends_with(e))
+/// A key name's last word (camelCase, or after `-`, `_`, `.`) that makes it
+/// a secret (`adminPwd`, `DB_PASS`, `sasl.client.passwords`, `secrets`).
+const SECRET_LAST_WORDS: &[&str] = &[
+    "pass",
+    "pwd",
+    "pw",
+    "password",
+    "passwords",
+    "passwd",
+    "secret",
+    "secrets",
+    "token",
+    "tokens",
+    "credential",
+    "credentials",
+];
+
+/// Whether a key names an existing object (`existingSecret`,
+/// `existingSecretPasswordKey`): shown, even under a secret key.
+fn names_existing(key: &str) -> bool {
+    key.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("existing"))
 }
 
-/// Whether a string looks like a secret whatever its key: a PEM block, a
-/// JWT, a URL with a password, or a random-looking token (32 or more of
-/// `[A-Za-z0-9+/=_-]`, letters and digits mixed; a lower-case string with
-/// hyphens is a name or a UUID).
-fn secret_shaped(s: &str) -> bool {
-    let s = s.trim();
-    if s.contains("-----BEGIN") || (s.starts_with("eyJ") && s.matches('.').count() >= 2) {
-        return true;
+/// Whether a key's name says its value is a secret. A bare `key`, `name` or
+/// `value` is not, nor a name starting with `existing` (it names a Secret)
+/// or `imagePullSecrets` (Secrets' names).
+fn secret_key(key: &str) -> bool {
+    let k: String = key.chars().filter(|c| !matches!(c, '-' | '_' | '.')).flat_map(char::to_lowercase).collect();
+    if names_existing(&k) || k.ends_with("pullsecrets") {
+        return false;
     }
-    if let Some((_, rest)) = s.split_once("://") {
-        let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-        if let Some((userinfo, _)) = authority.rsplit_once('@')
-            && userinfo.split_once(':').is_some_and(|(_, pass)| !pass.is_empty())
-        {
-            return true;
+    SECRET_KEYS.contains(&k.as_str())
+        || SECRET_ENDINGS.iter().any(|e| k.ends_with(e))
+        || last_word(key).is_some_and(|w| SECRET_LAST_WORDS.contains(&w.as_str()))
+}
+
+/// A key's last word, lower-cased: after the last `-`, `_`, `.` or camelCase
+/// boundary (`adminPwd` → `pwd`, `APIToken` → `token`).
+fn last_word(key: &str) -> Option<String> {
+    let part = key.rsplit(['-', '_', '.']).find(|p| !p.is_empty())?;
+    let chars: Vec<char> = part.chars().collect();
+    let mut start = 0;
+    for i in 1..chars.len() {
+        let (prev, cur) = (chars[i - 1], chars[i]);
+        let next_lower = chars.get(i + 1).is_some_and(|c| c.is_lowercase());
+        if cur.is_uppercase() && (!prev.is_uppercase() || next_lower) {
+            start = i;
         }
     }
-    s.len() >= 32
-        && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=' | '_' | '-'))
-        && s.chars().any(|c| c.is_ascii_alphabetic())
-        && s.chars().any(|c| c.is_ascii_digit())
-        && (!s.contains('-') || s.chars().any(|c| c.is_ascii_uppercase()))
+    Some(chars[start..].iter().collect::<String>().to_lowercase())
+}
+
+/// A JWT (`eyJ…` with two dots) anywhere.
+static JWT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"eyJ[\w-]+\.[\w-]+\.").expect("regex"));
+/// An htpasswd hash: bcrypt, Apache MD5, SHA-512 crypt.
+static HTPASSWD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\$(2[aby]|apr1|6)\$").expect("regex"));
+/// A URL with a password: `scheme://user:pass@` (the user may be empty).
+static URL_PASSWORD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"://[^\s/?#@:]*:[^\s/?#@]+@").expect("regex"));
+/// An `Authorization` header's value.
+static HEADER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^(bearer|basic|token)\s+\S{8,}$").expect("regex"));
+/// A known token's prefix, whatever its length.
+static PREFIXED: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"^((glpat-|glrt-|ghp_|gho_|ghs_|xoxb-|xoxp-|xoxa-|sk-|hvs\.)[\w.~-]{6,}|AKIA[A-Z0-9]{12,}|token-[a-z0-9]+:[A-Za-z0-9]{20,})$",
+    )
+    .expect("regex")
+});
+/// `<key> = ` or `<key>: ` in a config, a flag (`--db-password=`), JSON
+/// (`"password":`), a query (`?token=`, `&password=`) or a connection
+/// string (`;Password=`): the key, up to its separator.
+static KEY_VALUE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?m)(?:^|[^A-Za-z0-9_.\-])-{0,2}["']?([A-Za-z_][A-Za-z0-9_.\-]*)["']?[ \t]*[:=]"#).expect("regex")
+});
+/// An env pair in YAML text: `- name: <key>` and `value:` on the next line.
+static ENV_PAIR: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?m)^[ \t]*-[ \t]*name:[ \t]*["']?([A-Za-z_][A-Za-z0-9_.\-]*)["']?[ \t]*\r?\n[ \t]*value:"#)
+        .expect("regex")
+});
+/// A canonical UUID.
+static UUID: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$").expect("regex"));
+/// A plain dotted host name, with a port or not.
+static HOSTNAME: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^([A-Za-z0-9-]{1,63}\.)+[A-Za-z]{2,63}(:\d{1,5})?$").expect("regex"));
+
+/// Whether a string looks like a secret whatever its key: a PEM block, a
+/// JWT, an htpasswd hash, a URL with a password, a Slack or Discord webhook,
+/// an `Authorization` header's value, a known token prefix (`ghp_`, `glpat-`,
+/// `AKIA`, `hvs.`, …), a `<secret key> = value` inside it (a config, flag,
+/// JSON, query or connection string; see [`secret_assignment`]), a URL path
+/// segment that looks random, or a random-looking token (see [`token_like`]).
+fn secret_shaped(s: &str) -> bool {
+    let s = s.trim();
+    s.contains("-----BEGIN")
+        || JWT.is_match(s)
+        || HTPASSWD.is_match(s)
+        || URL_PASSWORD.is_match(s)
+        || s.contains("hooks.slack.com/services/")
+        || s.contains("/api/webhooks/")
+        || HEADER.is_match(s)
+        || PREFIXED.is_match(s)
+        || secret_assignment(s)
+        || random_path_segment(s)
+        || wrapped_token(s)
+}
+
+/// Whether `s` assigns a value to a key that looks secret (`token = "…"`,
+/// `"password": "…"`, `--db-password=…`, `?token=…`, `;Password=…`), or
+/// holds an env pair (`- name: DB_PASSWORD` / `value: …`). A `true`,
+/// `false`, `null` or `""` assigned is not a secret, nor a block of only
+/// those (`auth:` / `  enabled: true`).
+fn secret_assignment(s: &str) -> bool {
+    if ENV_PAIR.captures_iter(s).any(|c| secret_key(&c[1])) {
+        return true;
+    }
+    KEY_VALUE.captures_iter(s).any(|c| {
+        if !secret_key(&c[1]) {
+            return false;
+        }
+        let end = c.get(0).map_or(s.len(), |m| m.end());
+        let rest = s[end..].trim_start_matches([' ', '\t']);
+        match plain_value(rest) {
+            Some(value) => !harmless(&value),
+            None if rest.is_empty() || rest.starts_with(['\n', '\r']) => {
+                let start = c.get(1).map_or(0, |m| m.start());
+                let line_start = s[..start].rfind('\n').map_or(0, |i| i + 1);
+                let after = rest.find('\n').map_or("", |i| &rest[i + 1..]);
+                !harmless_block(&s[line_start..], after)
+            }
+            None => true,
+        }
+    })
+}
+
+/// The value a key is set to on its line, unquoted; `None` when nothing is
+/// there; `Some("")` for `""`.
+fn plain_value(rest: &str) -> Option<String> {
+    let quoted = rest.starts_with(['"', '\'']);
+    let value: String = rest
+        .chars()
+        .take_while(|c| !c.is_whitespace() && !matches!(c, ',' | ';' | '&' | '}' | ']'))
+        .filter(|c| !matches!(c, '"' | '\''))
+        .collect();
+    (quoted || !value.is_empty()).then_some(value)
+}
+
+/// `true`, `false`, `null`, `~` or nothing.
+fn harmless(value: &str) -> bool {
+    matches!(value.to_ascii_lowercase().as_str(), "" | "true" | "false" | "null" | "~")
+}
+
+/// Whether the block under a key (`line` starts at the key's line, `after`
+/// is what follows it) holds only keys set to [`harmless`] values or to
+/// blocks; an empty block is not harmless (the value may be the next line).
+fn harmless_block(line: &str, after: &str) -> bool {
+    let indent = |l: &str| l.len() - l.trim_start().len();
+    let base = indent(line);
+    let block: Vec<&str> = after.lines().filter(|l| !l.trim().is_empty()).take_while(|l| indent(l) > base).collect();
+    !block.is_empty()
+        && block.iter().all(|l| {
+            let l = l.trim();
+            !l.starts_with('-')
+                && l.split_once([':', '=']).is_some_and(|(_, v)| harmless(v.trim().trim_matches(['"', '\''])))
+        })
+}
+
+/// Whether a URL's path has a segment of 20 or more letters and digits mixed
+/// (`/T0AB1CD2E/B0FG3HI4J/aBcDeF…`), not a dashed name (see [`dashed_name`]).
+fn random_path_segment(s: &str) -> bool {
+    let Some((_, rest)) = s.split_once("://") else {
+        return false;
+    };
+    let path = rest.split(['?', '#']).next().unwrap_or_default();
+    path.split('/').skip(1).any(|seg| {
+        seg.len() >= 20
+            && seg.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+            && seg.chars().any(|c| c.is_ascii_alphabetic())
+            && seg.chars().any(|c| c.is_ascii_digit())
+            && !dashed_name(seg)
+    })
+}
+
+/// Whether `s`, its whitespace removed, is [`token_like`]: wrapped base64
+/// (`MIIE…\n  MIIE…`) too. Only when every chunk but the last is 16 or more
+/// characters long, so a sentence isn't one.
+fn wrapped_token(s: &str) -> bool {
+    let chunks: Vec<&str> = s.split_whitespace().collect();
+    let Some((_, init)) = chunks.split_last() else {
+        return false;
+    };
+    init.iter().all(|c| c.len() >= 16) && token_like(&chunks.concat())
+}
+
+/// A random-looking token: 32 or more of `[A-Za-z0-9+/=_-]`, letters and
+/// digits mixed, not a dashed name (see [`dashed_name`]); `.`, `~` and `:`
+/// too when upper case, lower case and digits are all in it and it isn't a
+/// host name or an image reference (a `/` segment with a `.`).
+fn token_like(s: &str) -> bool {
+    let base = |c: char| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=' | '_' | '-');
+    let (upper, lower) = (s.chars().any(|c| c.is_ascii_uppercase()), s.chars().any(|c| c.is_ascii_lowercase()));
+    let charset = s.chars().all(base)
+        || (upper
+            && lower
+            && s.chars().all(|c| base(c) || matches!(c, '.' | '~' | ':'))
+            && !HOSTNAME.is_match(s)
+            && !(s.contains('/') && s.split('/').any(|seg| seg.contains('.'))));
+    s.len() >= 32 && charset && (upper || lower) && s.chars().any(|c| c.is_ascii_digit()) && (upper || !dashed_name(s))
+}
+
+/// A lower-case name with hyphens (`my-service-eu-west-1`) or a UUID: every
+/// `-` segment all letters or all digits.
+fn dashed_name(s: &str) -> bool {
+    s.contains('-')
+        && (UUID.is_match(s)
+            || s.split('-')
+                .all(|seg| seg.chars().all(|c| c.is_ascii_alphabetic()) || seg.chars().all(|c| c.is_ascii_digit())))
 }
 
 /// Whether a values leaf is shown while masked. `all`: none. `strings`:
@@ -359,12 +589,17 @@ fn secret_shaped(s: &str) -> bool {
 /// reference's string (`tag`, `repository`, `registry`, `digest`,
 /// `pullPolicy` under `image` or a key ending in `image`/`Image`) and the
 /// top-level `nameOverride` and `fullnameOverride`; every other string,
-/// multi-line too, is masked. `secrets`: all but what is under a secret
-/// key (or an env pair named like one) or is shaped like a secret.
+/// multi-line too, is masked. `secrets`: booleans and null; anything else
+/// unless it is under a secret key (or an env pair named like one) or is
+/// shaped like a secret.
 fn shown(v: &Value, at: Slot) -> bool {
     match at.mode {
         HelmValues::All => false,
-        HelmValues::Secrets => !at.secret && !matches!(v, Value::String(s) if secret_shaped(s)),
+        HelmValues::Secrets => match v {
+            Value::Bool(_) | Value::Null => true,
+            Value::String(s) => !at.secret && !secret_shaped(s),
+            _ => !at.secret,
+        },
         HelmValues::Strings => match v {
             Value::String(s) => {
                 let (Some(key), false) = (at.key, s.contains('\n')) else {
@@ -383,8 +618,8 @@ fn shown(v: &Value, at: Slot) -> bool {
 fn mask_values(v: &mut Value, at: Slot) {
     match v {
         Value::Object(map) => {
-            let siblings = map.clone();
-            map.iter_mut().for_each(|(k, child)| mask_values(child, at.child(k, &[&siblings])));
+            let named = named_secret(&[map]);
+            map.iter_mut().for_each(|(k, child)| mask_values(child, at.child(k, named)));
         }
         Value::Array(items) => items.iter_mut().for_each(|item| mask_values(item, at.item())),
         leaf if shown(leaf, at) => {}
@@ -418,8 +653,9 @@ fn leaf_text(v: &Value, at: Slot, reveal: bool) -> String {
 fn leaf_lines(v: &Value, path: &str, at: Slot, sign: char, reveal: bool, out: &mut Vec<String>) {
     match v {
         Value::Object(map) if !map.is_empty() => {
+            let named = named_secret(&[map]);
             for (k, child) in map {
-                leaf_lines(child, &child_path(path, k), at.child(k, &[map]), sign, reveal, out);
+                leaf_lines(child, &child_path(path, k), at.child(k, named), sign, reveal, out);
             }
         }
         Value::Array(items) if !items.is_empty() => {
@@ -438,8 +674,9 @@ fn diff_values(a: Option<&Value>, b: Option<&Value>, path: &str, at: Slot, revea
         (Some(a), Some(b)) if a == b => {}
         (Some(Value::Object(a)), Some(Value::Object(b))) => {
             let keys: BTreeSet<&String> = a.keys().chain(b.keys()).collect();
+            let named = named_secret(&[a, b]);
             for k in keys {
-                diff_values(a.get(k), b.get(k), &child_path(path, k), at.child(k, &[a, b]), reveal, out);
+                diff_values(a.get(k), b.get(k), &child_path(path, k), at.child(k, named), reveal, out);
             }
         }
         (Some(Value::Array(a)), Some(Value::Array(b))) => {
