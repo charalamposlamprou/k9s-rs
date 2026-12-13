@@ -12,9 +12,18 @@ use serde::Deserialize;
 mod past_help;
 pub use past_help::PAST_HELP;
 
-const TOP_KEYS: &[&str] =
-    &["default_namespace", "default_view", "readonly", "skin", "update_check", "aliases", "context", "guardrail"];
-const CONTEXT_KEYS: &[&str] = &["match", "readonly", "skin", "default_namespace", "alias"];
+const TOP_KEYS: &[&str] = &[
+    "default_namespace",
+    "default_view",
+    "readonly",
+    "skin",
+    "update_check",
+    "helm_values",
+    "aliases",
+    "context",
+    "guardrail",
+];
+const CONTEXT_KEYS: &[&str] = &["match", "readonly", "skin", "default_namespace", "alias", "helm_values"];
 /// Keys of the context badges, which are gone: still accepted anywhere,
 /// and ignored, so an old config loads.
 const OLD_BADGE_KEYS: &[&str] = &["badge", "badge_color"];
@@ -48,6 +57,42 @@ impl Skin {
             Skin::HighContrast => "high-contrast",
         }
     }
+}
+
+/// What a Helm values view hides until `x`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HelmValues {
+    /// What looks like a secret: by key name, by env name, by value shape.
+    #[default]
+    Secrets,
+    /// Every string; numbers, booleans and image references shown.
+    Strings,
+    /// Every value.
+    All,
+}
+
+impl HelmValues {
+    pub fn parse(name: &str) -> Option<HelmValues> {
+        Some(match name {
+            "secrets" => HelmValues::Secrets,
+            "strings" => HelmValues::Strings,
+            "all" => HelmValues::All,
+            _ => return None,
+        })
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            HelmValues::Secrets => "secrets",
+            HelmValues::Strings => "strings",
+            HelmValues::All => "all",
+        }
+    }
+}
+
+fn parse_helm_values(name: &str, place: &str) -> Result<HelmValues, String> {
+    HelmValues::parse(name)
+        .ok_or_else(|| format!("{place}: unknown helm_values \"{name}\" (expected secrets, strings or all)"))
 }
 
 /// Declares [`GuardAction`] from one list of variants and their names in the
@@ -132,6 +177,7 @@ pub struct ContextSection {
     pub default_namespace: Option<String>,
     /// A short name for the context, shown instead of its full name.
     pub alias: Option<String>,
+    pub helm_values: Option<HelmValues>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -140,6 +186,7 @@ pub struct Config {
     pub default_view: Option<String>,
     pub readonly: Option<bool>,
     pub skin: Option<Skin>,
+    pub helm_values: Option<HelmValues>,
     pub aliases: BTreeMap<String, String>,
     pub contexts: Vec<ContextSection>,
     pub guardrails: Vec<Guardrail>,
@@ -163,6 +210,7 @@ pub struct Settings {
     pub aliases: Vec<(String, String)>,
     pub guardrails: Vec<Guardrail>,
     pub alias: Option<String>,
+    pub helm_values: HelmValues,
 }
 
 /// The top level; the `[[context]]` and `[[guardrail]]` sections are
@@ -174,6 +222,7 @@ struct RawConfig {
     readonly: Option<bool>,
     skin: Option<String>,
     update_check: Option<bool>,
+    helm_values: Option<String>,
     #[serde(default)]
     aliases: BTreeMap<String, String>,
 }
@@ -186,6 +235,7 @@ struct RawContext {
     skin: Option<String>,
     default_namespace: Option<String>,
     alias: Option<String>,
+    helm_values: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -292,6 +342,7 @@ pub fn parse(text: &str) -> Result<(Config, Vec<String>), String> {
         default_view: raw.default_view,
         readonly: raw.readonly,
         skin: raw.skin.as_deref().map(|s| parse_skin(s, "skin")).transpose()?,
+        helm_values: raw.helm_values.as_deref().map(|s| parse_helm_values(s, "helm_values")).transpose()?,
         aliases: raw.aliases,
         update_check: raw.update_check,
         old_badge_keys,
@@ -305,6 +356,7 @@ pub fn parse(text: &str) -> Result<(Config, Vec<String>), String> {
             skin: c.skin.as_deref().map(|s| parse_skin(s, &place)).transpose()?,
             default_namespace: c.default_namespace,
             alias: c.alias.as_deref().and_then(alias_text),
+            helm_values: c.helm_values.as_deref().map(|s| parse_helm_values(s, &place)).transpose()?,
         });
     }
     for (i, (place, t)) in guardrails.into_iter().enumerate() {
@@ -376,6 +428,12 @@ pub const TEMPLATE: &str = r##"# k9s-rs config. Every setting below is commented
 # background; K9SRS_NO_UPDATE_CHECK also turns it off).
 # update_check = true
 
+# What Helm values views (v, and D's values) hide until x: "secrets" (what
+# looks like one: keys such as password, token, apiKey; env pairs named like
+# them; keys' whole subtrees; PEM, JWT, URLs with a password, long random
+# tokens), "strings" (every string) or "all" (every value). Per context too.
+# helm_values = "secrets"
+
 # Where to start (-n and -A still win), and what to open (a RESOURCE on the
 # command line still wins).
 # default_namespace = "default"
@@ -400,6 +458,7 @@ pub const TEMPLATE: &str = r##"# k9s-rs config. Every setting below is commented
 # readonly = true
 # skin = "light"
 # default_namespace = "payments"
+# helm_values = "all"
 
 # Stop or slow down changes. Empty or left out means any; entries are globs
 # (as above).
@@ -517,6 +576,7 @@ impl Config {
             aliases: self.aliases.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
             guardrails: self.guardrails.clone(),
             alias: matching().find_map(|c| c.alias.clone()),
+            helm_values: matching().find_map(|c| c.helm_values).or(self.helm_values).unwrap_or_default(),
         }
     }
 }
@@ -593,6 +653,13 @@ impl Config {
                 ),
             ),
             row("alias", (settings.alias.clone().unwrap_or_else(none), source(&|c| c.alias.is_some(), false))),
+            row(
+                "helm_values",
+                (
+                    settings.helm_values.name().to_string(),
+                    source(&|c| c.helm_values.is_some(), self.helm_values.is_some()),
+                ),
+            ),
             row("aliases", count(settings.aliases.len())),
             row("guardrails", count(settings.guardrails.len())),
             row(
@@ -681,6 +748,7 @@ mod tests {
             ("default_namespace", s.default_namespace.clone().unwrap_or_else(none)),
             ("default_view", s.default_view.clone().unwrap_or_else(none)),
             ("alias", s.alias.clone().unwrap_or_else(none)),
+            ("helm_values", s.helm_values.name().to_string()),
             ("aliases", s.aliases.len().to_string()),
             ("guardrails", s.guardrails.len().to_string()),
         ]
@@ -1076,16 +1144,50 @@ readonly = false
     }
 
     #[test]
+    fn helm_values_parses_per_context_and_the_first_matching_section_wins() {
+        let c = ok("helm_values = \"strings\"\n[[context]]\nmatch = \"*prod*\"\nhelm_values = \"all\"\n\
+                    [[context]]\nmatch = \"*\"\nhelm_values = \"secrets\"\n");
+        assert_eq!((c.helm_values, c.contexts[0].helm_values), (Some(HelmValues::Strings), Some(HelmValues::All)));
+        assert_eq!(c.settings_for("eu-prod", false).helm_values, HelmValues::All);
+        assert_eq!(c.settings_for("dev", false).helm_values, HelmValues::Secrets);
+        assert_eq!(ok("helm_values = \"strings\"\n").settings_for("dev", false).helm_values, HelmValues::Strings);
+        assert_eq!(ok("").settings_for("dev", false).helm_values, HelmValues::Secrets, "the default");
+        let e = err("helm_values = \"some\"\n");
+        assert!(e.contains("helm_values") && e.contains("secrets, strings or all"), "{e}");
+        assert!(err("[[context]]\nmatch = \"a\"\nhelm_values = 1\n").contains("context 1"));
+    }
+
+    #[test]
+    fn explain_says_where_helm_values_comes_from() {
+        let toml = "helm_values = \"strings\"\n[[context]]\nmatch = \"*prod*\"\nhelm_values = \"all\"\n";
+        let e = explained(toml, "eu-prod", false);
+        assert_eq!(of(&e, "helm_values").value, "all");
+        assert_eq!(of(&e, "helm_values").source, Source::Context(1, "*prod*".into()));
+        let e = explained(toml, "dev", false);
+        assert_eq!(
+            (of(&e, "helm_values").value.as_str(), &of(&e, "helm_values").source),
+            ("strings", &Source::TopLevel)
+        );
+        let e = explained("", "dev", false);
+        assert_eq!(
+            (of(&e, "helm_values").value.as_str(), &of(&e, "helm_values").source),
+            ("secrets", &Source::Default)
+        );
+    }
+
+    #[test]
     fn the_template_shows_every_key() {
         let (c, warnings) = parse(&uncommented(TEMPLATE)).unwrap();
         assert!(warnings.is_empty(), "{warnings:?}");
         assert!(c.skin.is_some() && c.readonly.is_some() && c.update_check.is_some());
         assert!(c.default_namespace.is_some() && c.default_view.is_some());
+        assert_eq!(c.helm_values, Some(HelmValues::Secrets));
         assert!(!c.aliases.is_empty());
         let ctx = c.contexts.last().unwrap();
         assert!(!ctx.pattern.is_empty());
         assert!(ctx.alias.is_some());
         assert!(ctx.readonly.is_some() && ctx.skin.is_some() && ctx.default_namespace.is_some());
+        assert_eq!(ctx.helm_values, Some(HelmValues::All));
         let g = &c.guardrails[0];
         assert!(!g.contexts.is_empty() && !g.namespaces.is_empty() && !g.resources.is_empty());
         assert!(!g.actions.is_empty() && g.reason.is_some());
@@ -1122,14 +1224,15 @@ readonly = false
     }
 
     /// (length, FNV-1a) of each [`PAST_HELP`] entry, in order.
-    const PAST_HELP_PINS: [(usize, u64); 4] = [
+    const PAST_HELP_PINS: [(usize, u64); 5] = [
         (1363, 0x2616_5b3a_cc59_96f7),
         (1509, 0x3a97_de7d_79d0_3a68),
         (1534, 0x6173_438c_4510_c9f6),
         (1495, 0x18fb_06ca_fd08_856a),
+        (1767, 0xd4d8_1355_2587_7d5f),
     ];
     /// (length, FNV-1a) of [`TEMPLATE`].
-    const TEMPLATE_PIN: (usize, u64) = (1767, 0xd4d8_1355_2587_7d5f);
+    const TEMPLATE_PIN: (usize, u64) = (2119, 0xa0c1_f11c_977f_f384);
 
     #[test]
     fn the_template_and_every_past_help_block_are_pinned() {

@@ -13,6 +13,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use super::{decode_json, release_of};
+use crate::config::HelmValues;
 use crate::model::drift::line_diff;
 
 /// What a masked value shows.
@@ -183,14 +184,14 @@ pub fn manifest_doc(d: &ReleaseDetail, reveal: bool) -> String {
 /// The user's values (`computed` false) or the chart's defaults with them
 /// merged in (as Helm does: maps merge deeply, anything else, lists too,
 /// is replaced; a user `null` removes the key), as YAML; unless `reveal`,
-/// every key kept and every string masked (see [`shown`]).
-pub fn values_doc(d: &ReleaseDetail, computed: bool, reveal: bool) -> String {
+/// every key kept and what `mode` hides masked (see [`shown`]).
+pub fn values_doc(d: &ReleaseDetail, computed: bool, reveal: bool, mode: HelmValues) -> String {
     let mut v = if computed { merged(&d.defaults, &d.values) } else { d.values.clone() };
     if v.as_object().is_some_and(Map::is_empty) {
         return NO_VALUES.to_owned();
     }
     if !reveal {
-        mask_values(&mut v, Slot::ROOT);
+        mask_values(&mut v, Slot::root(mode));
     }
     // The error may quote a value: never shown.
     serde_saphyr::to_string(&v).unwrap_or_else(|_| "(the values can't be shown as YAML)".to_owned())
@@ -200,9 +201,9 @@ pub fn values_doc(d: &ReleaseDetail, computed: bool, reveal: bool) -> String {
 /// ••••`, `+ …`) and the manifest by object (`Kind ns/name`: `added`,
 /// `removed` or a line diff of its YAML), values and Secret values masked
 /// unless `reveal`; `No differences.` when nothing did.
-pub fn compare_doc(a: &ReleaseDetail, b: &ReleaseDetail, reveal: bool) -> String {
+pub fn compare_doc(a: &ReleaseDetail, b: &ReleaseDetail, reveal: bool, mode: HelmValues) -> String {
     let mut values = Vec::new();
-    diff_values(Some(&a.values), Some(&b.values), "", Slot::ROOT, reveal, &mut values);
+    diff_values(Some(&a.values), Some(&b.values), "", Slot::root(mode), reveal, &mut values);
     let manifest = diff_manifests(&a.manifest, &b.manifest, reveal);
     let mut out = Vec::new();
     if !values.is_empty() {
@@ -252,48 +253,140 @@ fn mask_leaves(v: &mut Value) {
 }
 
 /// Where a value sits in the values: its key, its parent's key (neither for
-/// a list's item), and whether the key is at the top level.
+/// a list's item), whether the key is at the top level, whether it is a
+/// list's item, and whether its name or an ancestor's says it is a secret.
 #[derive(Clone, Copy)]
 struct Slot<'a> {
+    mode: HelmValues,
     key: Option<&'a str>,
     parent: Option<&'a str>,
     top: bool,
     root: bool,
+    item: bool,
+    secret: bool,
 }
 
 impl<'a> Slot<'a> {
-    const ROOT: Slot<'static> = Slot { key: None, parent: None, top: false, root: true };
-    const ITEM: Slot<'static> = Slot { key: None, parent: None, top: false, root: false };
+    fn root(mode: HelmValues) -> Slot<'static> {
+        Slot { mode, key: None, parent: None, top: false, root: true, item: false, secret: false }
+    }
 
-    fn child(self, key: &'a str) -> Slot<'a> {
-        Slot { key: Some(key), parent: self.key, top: self.root, root: false }
+    /// A list's item.
+    fn item(self) -> Slot<'static> {
+        Slot { mode: self.mode, key: None, parent: None, top: false, root: false, item: true, secret: self.secret }
+    }
+
+    /// `key`'s slot in an object; `siblings` are the objects it is in (two
+    /// when comparing, so a pair's value is masked if either name is secret).
+    fn child(self, key: &'a str, siblings: &[&Map<String, Value>]) -> Slot<'a> {
+        let secret = self.secret
+            || (self.mode == HelmValues::Secrets
+                && (secret_key(key)
+                    || (self.item
+                        && key == "value"
+                        && siblings.iter().any(|m| m.get("name").and_then(Value::as_str).is_some_and(secret_key)))));
+        Slot { mode: self.mode, key: Some(key), parent: self.key, top: self.root, root: false, item: false, secret }
     }
 }
 
-/// Whether a values leaf is shown while masked: numbers, booleans and null
-/// (they can't be a secret's text), an image reference's string (`tag`,
-/// `repository`, `registry`, `digest`, `pullPolicy` under `image` or a key
-/// ending in `image`/`Image`) and the top-level `nameOverride` and
-/// `fullnameOverride`; every other string, multi-line too, is masked.
-fn shown(v: &Value, at: Slot) -> bool {
-    match v {
-        Value::String(s) => {
-            let (Some(key), false) = (at.key, s.contains('\n')) else {
-                return false;
-            };
-            let image = at.parent.is_some_and(|p| p == "image" || p.ends_with("image") || p.ends_with("Image"));
-            (image && matches!(key, "tag" | "repository" | "registry" | "digest" | "pullPolicy"))
-                || (at.top && matches!(key, "nameOverride" | "fullnameOverride"))
+/// Key names (lower-cased, without `-`, `_`, `.`) that are secrets as they are.
+const SECRET_KEYS: &[&str] = &[
+    "password",
+    "passwd",
+    "pwd",
+    "pass",
+    "passphrase",
+    "secret",
+    "token",
+    "credential",
+    "credentials",
+    "apikey",
+    "accesskey",
+    "secretkey",
+    "privatekey",
+    "encryptionkey",
+    "clientsecret",
+    "auth",
+    "authorization",
+    "dsn",
+    "connectionstring",
+    "cookie",
+    "salt",
+    "jwt",
+    "cert",
+    "certificate",
+    "tlskey",
+    "sshkey",
+];
+
+/// Key names' endings that make them secrets (`dbPassword`, `githubToken`).
+const SECRET_ENDINGS: &[&str] =
+    &["password", "passwd", "secret", "token", "apikey", "accesskey", "privatekey", "credentials", "connectionstring"];
+
+/// Whether a key's name says its value is a secret. A bare `key`, `name` or
+/// `value` is not.
+fn secret_key(key: &str) -> bool {
+    let k: String = key.chars().filter(|c| !matches!(c, '-' | '_' | '.')).flat_map(char::to_lowercase).collect();
+    SECRET_KEYS.contains(&k.as_str()) || SECRET_ENDINGS.iter().any(|e| k.ends_with(e))
+}
+
+/// Whether a string looks like a secret whatever its key: a PEM block, a
+/// JWT, a URL with a password, or a random-looking token (32 or more of
+/// `[A-Za-z0-9+/=_-]`, letters and digits mixed; a lower-case string with
+/// hyphens is a name or a UUID).
+fn secret_shaped(s: &str) -> bool {
+    let s = s.trim();
+    if s.contains("-----BEGIN") || (s.starts_with("eyJ") && s.matches('.').count() >= 2) {
+        return true;
+    }
+    if let Some((_, rest)) = s.split_once("://") {
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+        if let Some((userinfo, _)) = authority.rsplit_once('@')
+            && userinfo.split_once(':').is_some_and(|(_, pass)| !pass.is_empty())
+        {
+            return true;
         }
-        _ => true,
+    }
+    s.len() >= 32
+        && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=' | '_' | '-'))
+        && s.chars().any(|c| c.is_ascii_alphabetic())
+        && s.chars().any(|c| c.is_ascii_digit())
+        && (!s.contains('-') || s.chars().any(|c| c.is_ascii_uppercase()))
+}
+
+/// Whether a values leaf is shown while masked. `all`: none. `strings`:
+/// numbers, booleans and null (they can't be a secret's text), an image
+/// reference's string (`tag`, `repository`, `registry`, `digest`,
+/// `pullPolicy` under `image` or a key ending in `image`/`Image`) and the
+/// top-level `nameOverride` and `fullnameOverride`; every other string,
+/// multi-line too, is masked. `secrets`: all but what is under a secret
+/// key (or an env pair named like one) or is shaped like a secret.
+fn shown(v: &Value, at: Slot) -> bool {
+    match at.mode {
+        HelmValues::All => false,
+        HelmValues::Secrets => !at.secret && !matches!(v, Value::String(s) if secret_shaped(s)),
+        HelmValues::Strings => match v {
+            Value::String(s) => {
+                let (Some(key), false) = (at.key, s.contains('\n')) else {
+                    return false;
+                };
+                let image = at.parent.is_some_and(|p| p == "image" || p.ends_with("image") || p.ends_with("Image"));
+                (image && matches!(key, "tag" | "repository" | "registry" | "digest" | "pullPolicy"))
+                    || (at.top && matches!(key, "nameOverride" | "fullnameOverride"))
+            }
+            _ => true,
+        },
     }
 }
 
 /// The values with every leaf [`shown`] doesn't show as [`MASK`].
 fn mask_values(v: &mut Value, at: Slot) {
     match v {
-        Value::Object(map) => map.iter_mut().for_each(|(k, child)| mask_values(child, at.child(k))),
-        Value::Array(items) => items.iter_mut().for_each(|item| mask_values(item, Slot::ITEM)),
+        Value::Object(map) => {
+            let siblings = map.clone();
+            map.iter_mut().for_each(|(k, child)| mask_values(child, at.child(k, &[&siblings])));
+        }
+        Value::Array(items) => items.iter_mut().for_each(|item| mask_values(item, at.item())),
         leaf if shown(leaf, at) => {}
         leaf => *leaf = Value::String(MASK.to_owned()),
     }
@@ -326,12 +419,12 @@ fn leaf_lines(v: &Value, path: &str, at: Slot, sign: char, reveal: bool, out: &m
     match v {
         Value::Object(map) if !map.is_empty() => {
             for (k, child) in map {
-                leaf_lines(child, &child_path(path, k), at.child(k), sign, reveal, out);
+                leaf_lines(child, &child_path(path, k), at.child(k, &[map]), sign, reveal, out);
             }
         }
         Value::Array(items) if !items.is_empty() => {
             for (i, child) in items.iter().enumerate() {
-                leaf_lines(child, &format!("{path}[{i}]"), Slot::ITEM, sign, reveal, out);
+                leaf_lines(child, &format!("{path}[{i}]"), at.item(), sign, reveal, out);
             }
         }
         leaf => out.push(format!("  {sign} {path}: {}", leaf_text(leaf, at, reveal))),
@@ -346,12 +439,12 @@ fn diff_values(a: Option<&Value>, b: Option<&Value>, path: &str, at: Slot, revea
         (Some(Value::Object(a)), Some(Value::Object(b))) => {
             let keys: BTreeSet<&String> = a.keys().chain(b.keys()).collect();
             for k in keys {
-                diff_values(a.get(k), b.get(k), &child_path(path, k), at.child(k), reveal, out);
+                diff_values(a.get(k), b.get(k), &child_path(path, k), at.child(k, &[a, b]), reveal, out);
             }
         }
         (Some(Value::Array(a)), Some(Value::Array(b))) => {
             for i in 0..a.len().max(b.len()) {
-                diff_values(a.get(i), b.get(i), &format!("{path}[{i}]"), Slot::ITEM, reveal, out);
+                diff_values(a.get(i), b.get(i), &format!("{path}[{i}]"), at.item(), reveal, out);
             }
         }
         (a, b) => {

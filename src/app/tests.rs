@@ -4016,10 +4016,10 @@ fn config_opens_a_view_with_the_file_the_context_and_each_setting() {
     assert!(lines[0].ends_with("/home/me/.config/k9s-rs/config.toml"), "{lines:?}");
     assert!(lines[1].ends_with(&app.info.context), "{lines:?}");
     let readonly = lines.iter().find(|l| l.starts_with("readonly")).unwrap();
-    assert!(
-        readonly.contains(&format!("true    (from [[context]] #1 match \"*{}*\")", app.info.context)),
-        "{readonly}"
-    );
+    let squeezed = readonly.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(squeezed.contains(&format!("true (from [[context]] #1 match \"*{}*\")", app.info.context)), "{readonly}");
+    let helm = lines.iter().find(|l| l.starts_with("helm_values")).unwrap();
+    assert!(helm.contains("secrets") && helm.contains("default"), "{helm}");
     assert!(lines.iter().any(|l| l == "  dp = deployments"), "{lines:?}");
     assert!(lines.iter().any(|l| l == "  #1 deny delete on contexts *prod*: no"), "{lines:?}");
 }

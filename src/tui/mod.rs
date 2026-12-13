@@ -2898,7 +2898,10 @@ mod tests {
         let got: Vec<(&str, i64)> = details.iter().map(|d| (d.release.as_str(), d.revision)).collect();
         assert_eq!(got, [("web", 1), ("web", 2)]);
         assert!(!format!("{details:?}").contains(HELM_SECRET));
-        assert!(helm::values_doc(&details[0], false, true).contains(HELM_SECRET), "the values are there, masked");
+        assert!(
+            helm::values_doc(&details[0], false, true, Default::default()).contains(HELM_SECRET),
+            "the values are there, masked"
+        );
         exec.run(release_records(false, "api", &[2]));
         let details = release_read(&mut rx).await.unwrap();
         assert_eq!((details[0].release.as_str(), details[0].revision), ("api", 2));

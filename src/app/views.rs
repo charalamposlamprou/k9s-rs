@@ -208,6 +208,8 @@ pub struct HelmText {
     pub reveal: bool,
     /// `a`, in values: the chart's defaults with the user's merged in.
     pub computed: bool,
+    /// What the values show masked, from the config.
+    pub mode: crate::config::HelmValues,
 }
 
 impl HelmText {
@@ -228,8 +230,8 @@ impl HelmText {
         Some(match (self.doc, &self.details[..]) {
             (HelmDoc::Manifest, [d]) => helm::manifest_doc(d, reveal),
             (HelmDoc::Notes, [d]) => helm::notes_doc(d, reveal),
-            (HelmDoc::Values, [d]) => helm::values_doc(d, self.computed, reveal),
-            (HelmDoc::Compare, [a, b]) => helm::compare_doc(a, b, reveal),
+            (HelmDoc::Values, [d]) => helm::values_doc(d, self.computed, reveal, self.mode),
+            (HelmDoc::Compare, [a, b]) => helm::compare_doc(a, b, reveal, self.mode),
             _ => return None,
         })
     }

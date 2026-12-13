@@ -459,7 +459,7 @@ On a revision in that history:
 |---|---|
 | `m` | `manifest: web rev 3`: every object Helm deployed, as it rendered them; each Secret's `data` and `stringData` values `••••` |
 | `n` | `notes: web rev 3`: the chart's notes (`(no notes)`); any value you set (a string of 6 characters or more, or its base64) that they print is `••••` |
-| `v` | `values: web rev 3 (user)`: the values set for the revision (`helm get values`), every key shown, every string `••••` except an image reference (`image.tag`, `.repository`, `.registry`, `.digest`, `.pullPolicy`, also under `redis.image` or `sidecarImage`) and the top-level `nameOverride`/`fullnameOverride`; numbers, booleans and `null` are shown (a numeric secret, such as a PIN, would be too); `a` switches to `(computed)`, the chart's defaults with yours merged in (maps merge, lists and the rest are replaced, a `null` removes the key) |
+| `v` | `values: web rev 3 (user)`: the values set for the revision (`helm get values`), every key shown; by default (`helm_values = "secrets"`) only what looks like a secret is `••••`: a key named `password`, `passwd`, `pwd`, `pass`, `secret`, `token`, `credentials`, `apiKey`, `accessKey`, `privateKey`, `clientSecret`, `auth`, `authorization`, `dsn`, `connectionString`, `cookie`, `salt`, `jwt`, `cert`, `tlsKey`, `sshKey` and the like, in any case or with `-`, `_`, `.` (also any key ending in `password`, `secret`, `token`, `apiKey`, `accessKey`, `privateKey`, `credentials` or `connectionString`: `dbPassword`, `githubToken`), with everything under it; the `value` of an env pair whose `name` looks so (`DB_PASSWORD`, `API_TOKEN`); and, whatever the key, a PEM block, a JWT, a URL with a password (`postgres://u:p@h`) or a long random-looking token. A bare `key`, `name` or `value` is not. A secret under an ordinary key name with an ordinary-looking value shows: for prod, set `helm_values = "strings"` (every string `••••` except an image reference, the top-level `nameOverride`/`fullnameOverride`, numbers, booleans and `null`) or `"all"` (every value). `a` switches to `(computed)`, the chart's defaults with yours merged in (maps merge, lists and the rest are replaced, a `null` removes the key) |
 | `D` | `compare: web rev 2 → 3`: what changed from the revision before (by number), or between the two marked with `space`: `Values (user)` by path (`- db.password: ••••`, `+ …`; `- image.tag: 1.1`, `+ image.tag: 2.0` in clear, as in `v`), then `Manifest` by object (`Deployment shop/web`: `added`, `removed`, or a line diff; `values changed (x shows them)` when only masked values did); `No differences.` when nothing did. On the first revision it says there is none before it |
 
 They are documents: `/` searches, `w` wraps, `F` is fullscreen, `esc` goes back. `x` shows the
@@ -512,6 +512,7 @@ default_view = "deployments"   # what to open (a positional RESOURCE still wins)
 readonly = false               # --readonly always wins
 skin = "auto"                  # auto | dark | light | high-contrast
 update_check = true            # look for a newer release once a day
+helm_values = "secrets"        # what a Helm values view hides until x: secrets | strings | all
 
 [aliases]                      # :web opens `pods shop app=web`; :web /x adds a filter
 dp = "deployments"
@@ -523,6 +524,7 @@ readonly = true
 skin = "light"
 default_namespace = "payments"
 alias = "payments-eu"          # a short name for a long context name
+helm_values = "all"            # stricter Helm values masking here
 ```
 
 Once a day at most, in the background, k9s-rs asks GitHub's API for the

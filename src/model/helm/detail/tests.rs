@@ -8,6 +8,7 @@ use flate2::write::GzEncoder;
 use serde_json::{Value, json};
 
 use super::*;
+use crate::config::HelmValues::{self, All, Secrets, Strings};
 use crate::model::helm::tests::{SECRET, configmap_with, gzip, helm_encoded, secret_with};
 
 /// `SECRET` as a Secret's `data` holds it.
@@ -78,7 +79,7 @@ fn a_secret_and_a_configmap_record_decode_to_the_same_detail() {
         assert_eq!((d.namespace.as_str(), d.release.as_str(), d.revision), ("shop", "web", 3));
         for reveal in [false, true] {
             assert_eq!(manifest_doc(d, reveal), manifest_doc(&from_secret, reveal));
-            assert_eq!(values_doc(d, true, reveal), values_doc(&from_secret, true, reveal));
+            assert_eq!(values_doc(d, true, reveal, Strings), values_doc(&from_secret, true, reveal, Strings));
         }
         assert_eq!(notes_doc(d, false), "Visit http://web.local");
     }
@@ -164,7 +165,7 @@ fn secrets_in_a_list_and_unreadable_documents_stay_hidden() {
 #[test]
 fn the_values_keep_their_keys_and_mask_every_string() {
     let d = detail(1, "nginx:1.1");
-    let masked = values_doc(&d, false, false);
+    let masked = values_doc(&d, false, false, Strings);
     assert_hidden(&masked);
     for key in ["image:", "tag: \"1.1\"", "db:", "password: ••••", "users:", "- ••••", "ports:", "- 8080", "x: true"]
     {
@@ -173,7 +174,7 @@ fn the_values_keep_their_keys_and_mask_every_string() {
     assert!(masked.contains("removed: null"), "{masked}");
     assert!(!masked.contains("admin"), "{masked}");
 
-    let revealed = values_doc(&d, false, true);
+    let revealed = values_doc(&d, false, true, Strings);
     assert!(revealed.contains(SECRET), "{revealed}");
     assert!(revealed.contains("admin"), "{revealed}");
 }
@@ -183,7 +184,7 @@ fn shown_values(values: Value) -> Value {
     let mut r = release(1, "x", "");
     r["config"] = values;
     let d = decode_detail(&record(&r)).unwrap();
-    serde_saphyr::from_str(&values_doc(&d, false, false)).unwrap()
+    serde_saphyr::from_str(&values_doc(&d, false, false, Strings)).unwrap()
 }
 
 #[test]
@@ -240,17 +241,17 @@ fn image_references_are_shown_and_a_tag_elsewhere_is_not() {
 fn a_planted_secret_is_masked_everywhere_until_revealed() {
     let (a, b) = changed();
     for computed in [false, true] {
-        assert_hidden(&values_doc(&b, computed, false));
-        assert!(values_doc(&b, computed, true).contains(SECRET));
+        assert_hidden(&values_doc(&b, computed, false, Strings));
+        assert!(values_doc(&b, computed, true, Strings).contains(SECRET));
     }
-    assert_hidden(&compare_doc(&a, &b, false));
-    assert!(compare_doc(&a, &b, true).contains(SECRET));
+    assert_hidden(&compare_doc(&a, &b, false, Strings));
+    assert!(compare_doc(&a, &b, true, Strings).contains(SECRET));
 }
 
 #[test]
 fn computed_values_merge_deeply_lists_replace_and_the_user_wins() {
     let d = detail(1, "nginx:1.1");
-    let computed: Value = serde_saphyr::from_str(&values_doc(&d, true, true)).unwrap();
+    let computed: Value = serde_saphyr::from_str(&values_doc(&d, true, true, Strings)).unwrap();
     assert_eq!(
         computed,
         json!({
@@ -262,7 +263,7 @@ fn computed_values_merge_deeply_lists_replace_and_the_user_wins() {
         }),
         "a user null removes the chart's key"
     );
-    let masked = values_doc(&d, true, false);
+    let masked = values_doc(&d, true, false, Strings);
     assert_hidden(&masked);
     assert!(masked.contains("repository: nginx"), "{masked}");
     assert!(masked.contains("host: ••••"), "{masked}");
@@ -282,8 +283,8 @@ fn empty_notes_and_values_say_so() {
     r.as_object_mut().unwrap().remove("info");
     let d = decode_detail(&record(&r)).unwrap();
     assert_eq!(notes_doc(&d, false), "(no notes)");
-    assert_eq!(values_doc(&d, false, false), "(no values)");
-    assert_eq!(values_doc(&d, true, true), "(no values)");
+    assert_eq!(values_doc(&d, false, false, Strings), "(no values)");
+    assert_eq!(values_doc(&d, true, true, Strings), "(no values)");
     assert_eq!(manifest_doc(&d, false), "(no manifest)");
 }
 
@@ -303,8 +304,8 @@ fn the_titles() {
 #[test]
 fn comparing_a_revision_with_itself_finds_no_differences() {
     let (a, b) = (detail(1, "nginx:1.1"), detail(2, "nginx:1.1"));
-    assert_eq!(compare_doc(&a, &b, false), "No differences.");
-    assert_eq!(compare_doc(&a, &a, true), "No differences.");
+    assert_eq!(compare_doc(&a, &b, false, Strings), "No differences.");
+    assert_eq!(compare_doc(&a, &a, true, Strings), "No differences.");
 }
 
 fn changed() -> (ReleaseDetail, ReleaseDetail) {
@@ -327,7 +328,7 @@ fn changed() -> (ReleaseDetail, ReleaseDetail) {
 #[test]
 fn a_comparison_has_values_by_path_and_objects_added_removed_or_changed() {
     let (a, b) = changed();
-    let doc = compare_doc(&a, &b, false);
+    let doc = compare_doc(&a, &b, false, Strings);
     assert_hidden(&doc);
     assert!(!doc.contains("n3w-pa55"), "{doc}");
     assert_eq!(
@@ -352,7 +353,7 @@ fn a_comparison_has_values_by_path_and_objects_added_removed_or_changed() {
         .join("\n")
     );
 
-    let revealed = compare_doc(&a, &b, true);
+    let revealed = compare_doc(&a, &b, true, Strings);
     assert!(revealed.contains(&format!("  - db.password: {SECRET}")), "{revealed}");
     assert!(revealed.contains("  + db.password: n3w-pa55"), "{revealed}");
     assert!(revealed.contains("  + image.registry: ghcr.io"), "{revealed}");
@@ -367,7 +368,7 @@ fn list_values_compare_by_index() {
     b["config"]["db"]["users"] = json!(["root"]);
     let (a, b) = (decode_detail(&record(&a)).unwrap(), decode_detail(&record(&b)).unwrap());
     assert_eq!(
-        compare_doc(&a, &b, true),
+        compare_doc(&a, &b, true, Strings),
         format!("Values (user)\n  - db.users[0]: admin\n  + db.users[0]: root\n  - db.users[1]: {SECRET}")
     );
 }
@@ -391,7 +392,7 @@ fn a_huge_manifest_renders_and_compares_quickly() {
     let (a, b) = (decode_detail(&record(&a)).unwrap(), decode_detail(&record(&b)).unwrap());
     let start = Instant::now();
     assert!(manifest_doc(&b, false).lines().count() > 25_000);
-    let doc = compare_doc(&a, &b, false);
+    let doc = compare_doc(&a, &b, false, Strings);
     assert_eq!(doc.matches("+   image: nginx:1.1").count(), 3000);
     assert!(start.elapsed() < Duration::from_secs(10), "{:?}", start.elapsed());
 }
@@ -460,10 +461,372 @@ fn objects_with_the_same_key_are_compared_each() {
         decode_detail(&record(&r)).unwrap()
     };
     let a = rel(1, cm("one") + &cm("two"));
-    assert_eq!(compare_doc(&a, &rel(2, cm("one") + &cm("two")), false), "No differences.");
+    assert_eq!(compare_doc(&a, &rel(2, cm("one") + &cm("two")), false, Strings), "No differences.");
     assert_eq!(
-        compare_doc(&a, &rel(2, cm("one") + &cm("three")), false),
+        compare_doc(&a, &rel(2, cm("one") + &cm("three")), false, Strings),
         "Manifest\n  ConfigMap same (2)\n    -   v: two\n    +   v: three"
     );
-    assert_eq!(compare_doc(&a, &rel(2, cm("one")), false), "Manifest\n  ConfigMap same (2): removed");
+    assert_eq!(compare_doc(&a, &rel(2, cm("one")), false, Strings), "Manifest\n  ConfigMap same (2): removed");
+}
+
+/// The values `doc` shows in `mode`, as JSON.
+fn shown_in(mode: HelmValues, values: Value) -> Value {
+    let mut r = release(1, "x", "");
+    r["config"] = values;
+    let d = decode_detail(&record(&r)).unwrap();
+    serde_saphyr::from_str(&values_doc(&d, false, false, mode)).unwrap()
+}
+
+/// Whether the default mode masks `value` under `key` (at the top level,
+/// and nested).
+fn masks_key(key: &str, value: Value) -> bool {
+    let got = shown_in(Secrets, json!({ key: value.clone(), "nested": { key: value } }));
+    let (top, nested) = (got[key] == json!(MASK), got["nested"][key] == json!(MASK));
+    assert_eq!(top, nested, "{key}: the same at any depth");
+    top
+}
+
+#[test]
+fn secrets_is_the_default_mode() {
+    assert_eq!(HelmValues::default(), Secrets);
+}
+
+#[test]
+fn every_secret_looking_key_is_masked_whatever_its_case_or_separators() {
+    let exact = [
+        "password",
+        "passwd",
+        "pwd",
+        "pass",
+        "passphrase",
+        "secret",
+        "token",
+        "credential",
+        "credentials",
+        "apikey",
+        "accesskey",
+        "secretkey",
+        "privatekey",
+        "encryptionkey",
+        "clientsecret",
+        "auth",
+        "authorization",
+        "dsn",
+        "connectionstring",
+        "cookie",
+        "salt",
+        "jwt",
+        "cert",
+        "certificate",
+        "tlskey",
+        "sshkey",
+    ];
+    let variants = [
+        "Password",
+        "PASSWORD",
+        "apiKey",
+        "api_key",
+        "API-KEY",
+        "client.secret",
+        "Client_Secret",
+        "tls-key",
+        "sshKey",
+        "connection_string",
+        "DB_PASSWORD",
+        "db-password",
+        "dbPassword",
+        "adminPassword",
+        "mongodbRootPassword",
+        "awsSecretAccessKey",
+        "githubToken",
+        "slackApiKey",
+        "awsAccessKey",
+        "gpgPrivateKey",
+        "dbPasswd",
+        "aws_credentials",
+        "redisConnectionString",
+        "existingSecret",
+    ];
+    for key in exact.iter().chain(&variants) {
+        assert!(masks_key(key, json!("plain")), "{key} masked");
+        assert!(masks_key(key, json!(1234)), "{key}: a number under it too");
+    }
+}
+
+#[test]
+fn ordinary_keys_and_bare_key_name_value_are_shown() {
+    for key in [
+        "key",
+        "name",
+        "value",
+        "host",
+        "port",
+        "username",
+        "user",
+        "replicas",
+        "passive",
+        "authEnabled",
+        "tokenTtl",
+        "secretName",
+        "keyRef",
+        "path",
+        "level",
+        "ingressClassName",
+        "storageClass",
+    ] {
+        assert!(!masks_key(key, json!("plain")), "{key} shown");
+    }
+}
+
+#[test]
+fn a_secret_key_masks_its_whole_subtree() {
+    let got = shown_in(
+        Secrets,
+        json!({
+            "auth": {"user": "x", "pass": "y", "enabled": true, "list": ["a", 1], "deep": {"n": 3}, "none": {}},
+            "app": {"credentials": [{"id": "a", "key": "b"}]},
+            "plain": {"user": "x"},
+        }),
+    );
+    assert_eq!(
+        got,
+        json!({
+            "auth": {"user": MASK, "pass": MASK, "enabled": MASK, "list": [MASK, MASK], "deep": {"n": MASK}, "none": {}},
+            "app": {"credentials": [{"id": MASK, "key": MASK}]},
+            "plain": {"user": "x"},
+        })
+    );
+}
+
+#[test]
+fn a_bare_key_name_or_value_is_not_masked_by_name_alone() {
+    let got = shown_in(
+        Secrets,
+        json!({
+            "tolerations": [{"key": "dedicated", "operator": "Equal", "value": "infra", "effect": "NoSchedule"}],
+            "env": [
+                {"name": "CONFIG", "valueFrom": {"configMapKeyRef": {"name": "app-config", "key": "config.yaml"}}},
+                {"name": "DB_PASSWORD", "valueFrom": {"secretKeyRef": {"name": "db", "key": "password"}}},
+            ],
+            "labels": {"name": "web", "value": "x"},
+        }),
+    );
+    assert_eq!(got["tolerations"][0]["key"], "dedicated");
+    assert_eq!(got["tolerations"][0]["value"], "infra");
+    assert_eq!(got["env"][0]["valueFrom"]["configMapKeyRef"]["key"], "config.yaml");
+    assert_eq!(got["env"][1]["valueFrom"]["secretKeyRef"], json!({"name": "db", "key": "password"}));
+    assert_eq!(got["labels"], json!({"name": "web", "value": "x"}));
+}
+
+#[test]
+fn an_env_pair_masks_its_value_when_its_name_looks_secret() {
+    let got = shown_in(
+        Secrets,
+        json!({
+            "env": [
+                {"name": "DB_PASSWORD", "value": "hunter2"},
+                {"name": "API_TOKEN", "value": SECRET},
+                {"name": "LOG_LEVEL", "value": "debug"},
+                {"name": "awsSecretAccessKey", "value": 42},
+            ],
+            "extraEnv": {"DB_PASSWORD": "hunter2", "LOG_LEVEL": "info"},
+        }),
+    );
+    assert_eq!(
+        got,
+        json!({
+            "env": [
+                {"name": "DB_PASSWORD", "value": MASK},
+                {"name": "API_TOKEN", "value": MASK},
+                {"name": "LOG_LEVEL", "value": "debug"},
+                {"name": "awsSecretAccessKey", "value": MASK},
+            ],
+            "extraEnv": {"DB_PASSWORD": MASK, "LOG_LEVEL": "info"},
+        })
+    );
+}
+
+#[test]
+fn a_secret_looking_value_is_masked_whatever_its_key() {
+    let pem = "-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA\n-----END RSA PRIVATE KEY-----\n";
+    let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJl";
+    let masked = [
+        pem,
+        "  -----BEGIN CERTIFICATE----- inline",
+        jwt,
+        "postgres://u:p@h",
+        "postgres://app:s3cr3t@db.local:5432/shop?sslmode=require",
+        "redis://:pw@redis:6379",
+        "ghp_aB3dE6gH9jK2mN5pQ8rS1tU4vW7xY0zA1bC4",
+        "AKIAIOSFODNN7EXAMPLEwJalrXUtnFEMIK7MDENGbPxRfiCY",
+        "dGhpcyBpcyBhIHNlY3JldCB2YWx1ZSAxMjM0NTY3ODkw==",
+        "0123456789abcdef0123456789abcdef01234567",
+    ];
+    let shown = [
+        "demo.example.com",
+        "512Mi",
+        "library/nginx",
+        "https://demo.example.com/path",
+        "postgres://u@h/db",
+        "http://user@host",
+        "info",
+        "abcdefghijklmnopqrstuvwxyzabcdefghijklmn",
+        "my-service-name-for-production-in-eu-west-1",
+        "550e8400-e29b-41d4-a716-446655440000",
+        "ghcr.io/org/team/image-name:v1.2.3-20240101",
+        "eyJ-not.a-jwt",
+        "s3cr3t-value",
+    ];
+    for v in masked {
+        assert_eq!(shown_in(Secrets, json!({"x": {"note": v}}))["x"]["note"], json!(MASK), "{v:?} masked");
+    }
+    for v in shown {
+        assert_eq!(shown_in(Secrets, json!({"x": {"note": v}}))["x"]["note"], json!(v), "{v:?} shown");
+    }
+}
+
+#[test]
+fn the_default_mode_shows_the_rest() {
+    let got = shown_in(
+        Secrets,
+        json!({
+            "replicas": 3, "debug": false, "none": null,
+            "ingress": {"host": "demo.example.com", "tls": true},
+            "resources": {"limits": {"memory": "512Mi", "cpu": "500m"}},
+            "image": {"repository": "library/nginx", "tag": "1.27"},
+            "db": {"host": "db.local", "user": "app", "password": SECRET},
+            "list": ["x", 1],
+        }),
+    );
+    assert_eq!(
+        got,
+        json!({
+            "replicas": 3, "debug": false, "none": null,
+            "ingress": {"host": "demo.example.com", "tls": true},
+            "resources": {"limits": {"memory": "512Mi", "cpu": "500m"}},
+            "image": {"repository": "library/nginx", "tag": "1.27"},
+            "db": {"host": "db.local", "user": "app", "password": MASK},
+            "list": ["x", 1],
+        })
+    );
+}
+
+#[test]
+fn strings_mode_is_v0_43() {
+    let got = shown_in(
+        Strings,
+        json!({
+            "replicas": 3, "host": "demo.example.com", "password": 1234,
+            "image": {"tag": "1.0"}, "nameOverride": "n",
+            "env": [{"name": "LOG_LEVEL", "value": "debug"}],
+        }),
+    );
+    assert_eq!(
+        got,
+        json!({
+            "replicas": 3, "host": MASK, "password": 1234,
+            "image": {"tag": "1.0"}, "nameOverride": "n",
+            "env": [{"name": MASK, "value": MASK}],
+        })
+    );
+}
+
+#[test]
+fn all_mode_masks_every_leaf() {
+    let got = shown_in(
+        All,
+        json!({"replicas": 3, "debug": false, "none": null, "image": {"tag": "1.0"}, "nameOverride": "n",
+               "list": ["x", 1], "empty": {}, "nothing": []}),
+    );
+    assert_eq!(
+        got,
+        json!({"replicas": MASK, "debug": MASK, "none": MASK, "image": {"tag": MASK}, "nameOverride": MASK,
+               "list": [MASK, MASK], "empty": {}, "nothing": []})
+    );
+}
+
+/// Two revisions whose user values differ by `a` and `b`.
+fn values_pair(a: Value, b: Value) -> (ReleaseDetail, ReleaseDetail) {
+    let (mut ra, mut rb) = (release(1, "x", ""), release(2, "x", ""));
+    ra["config"] = a;
+    rb["config"] = b;
+    (decode_detail(&record(&ra)).unwrap(), decode_detail(&record(&rb)).unwrap())
+}
+
+#[test]
+fn compare_masks_values_as_the_mode_does() {
+    let (a, b) = values_pair(
+        json!({"host": "a.example.com", "password": "old", "auth": {"user": "u1"}, "replicas": 1,
+               "env": [{"name": "API_TOKEN", "value": "t1"}, {"name": "LOG_LEVEL", "value": "info"}]}),
+        json!({"host": "b.example.com", "password": SECRET, "auth": {"user": "u2"}, "replicas": 2,
+               "env": [{"name": "API_TOKEN", "value": SECRET}, {"name": "LOG_LEVEL", "value": "debug"}]}),
+    );
+    let lines = |mode| {
+        compare_doc(&a, &b, false, mode).lines().filter(|l| l.starts_with("  ")).map(str::to_owned).collect::<Vec<_>>()
+    };
+    assert_eq!(
+        lines(Secrets),
+        [
+            "  - auth.user: ••••",
+            "  + auth.user: ••••",
+            "  - env[0].value: ••••",
+            "  + env[0].value: ••••",
+            "  - env[1].value: info",
+            "  + env[1].value: debug",
+            "  - host: a.example.com",
+            "  + host: b.example.com",
+            "  - password: ••••",
+            "  + password: ••••",
+            "  - replicas: 1",
+            "  + replicas: 2",
+        ]
+    );
+    assert_eq!(
+        lines(Strings),
+        [
+            "  - auth.user: ••••",
+            "  + auth.user: ••••",
+            "  - env[0].value: ••••",
+            "  + env[0].value: ••••",
+            "  - env[1].value: ••••",
+            "  + env[1].value: ••••",
+            "  - host: ••••",
+            "  + host: ••••",
+            "  - password: ••••",
+            "  + password: ••••",
+            "  - replicas: 1",
+            "  + replicas: 2",
+        ]
+    );
+    assert!(lines(All).iter().all(|l| l.ends_with(": ••••")), "{:?}", lines(All));
+    // An env value whose name became secret-looking: masked on both sides.
+    let (a, b) = values_pair(
+        json!({"env": [{"name": "LOG_LEVEL", "value": "v1"}]}),
+        json!({"env": [{"name": "DB_PASSWORD", "value": "v2"}]}),
+    );
+    let doc = compare_doc(&a, &b, false, Secrets);
+    assert!(doc.contains("  - env[0].value: ••••") && doc.contains("  + env[0].value: ••••"), "{doc}");
+    assert!(doc.contains("  + env[0].name: DB_PASSWORD"), "{doc}");
+}
+
+#[test]
+fn a_planted_secret_under_a_secret_key_or_env_stays_masked_until_revealed() {
+    let values = json!({
+        "password": SECRET,
+        "db": {"password": SECRET},
+        "env": [{"name": "API_TOKEN", "value": SECRET}],
+    });
+    let (a, b) = values_pair(json!({}), values.clone());
+    let mut r = release(1, "x", "");
+    r["config"] = values;
+    r["chart"]["values"] = json!({"env": []});
+    let d = decode_detail(&record(&r)).unwrap();
+    for mode in [Secrets, Strings, All] {
+        for computed in [false, true] {
+            assert!(!values_doc(&d, computed, false, mode).contains(SECRET), "{mode:?} {computed}");
+            assert!(values_doc(&d, computed, true, mode).contains(SECRET), "{mode:?} {computed}");
+        }
+        assert!(!compare_doc(&a, &b, false, mode).contains(SECRET), "{mode:?}");
+        assert!(compare_doc(&a, &b, true, mode).contains(SECRET), "{mode:?}");
+    }
 }
