@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.47.0 — M16 PVC browser: look inside a volume, read-only
+- PVC browser: `b` on a PersistentVolumeClaim asks first, then starts a small helper pod that mounts the volume **read-only** at `/data` and opens a shell there (it shows how full the volume is first). Leaving the shell deletes the pod.
+- The helper passes Pod Security "restricted" (non-root, no privilege escalation, all capabilities dropped, read-only root, no `fsGroup`). A volume already in use (ReadWriteOnce) is browsed from the same node; a ReadWriteOncePod volume in use, or an unbound claim, is refused with the reason.
+- Refused in read-only mode and by guardrails (new action `browse`). New settings `pvc_browser_image` (default `busybox:1.36`, e.g. a private registry at work) and `pvc_browser_root`, per context too.
+- The helper is cleaned up on every way out (exit, `esc` while starting, failure, quit); as a backstop it stops itself after an hour. k9s-rs now also cleans up on SIGTERM/SIGHUP, not only ctrl-c.
+
 ## v0.46.1 — Pulses: take a namespace (:pulses apps, :pulses all)
 - `:pulses` takes a namespace like other commands: `:pulses apps`, `:pulses all` (or `-A`); namespaces complete as you type. On Pulses itself it switches in place. Plain `:pulses` stays in the current namespace.
 
