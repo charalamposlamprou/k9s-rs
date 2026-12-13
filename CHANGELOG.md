@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.46.0 — Pulses: namespace keys, Argo CD apps by destination, newest-event warning counts
+- `:pulses`: `0`–`9` switch the namespace right there, as in tables (`0` all; `1`–`9` the namespaces beside the breadcrumb).
+- In a namespace, the Argo CD apps tile (`Argo CD apps → apps`) counts the apps that deploy into that namespace on this cluster, wherever the Application lives (usually `argocd`); `enter` opens `:apps` with exactly those apps.
+- A warning's `×N` and message now come from its newest event: an unpullable image reads `Failed ×7 … Error: ImagePullBackOff` instead of a sum across the kubelet's three wordings.
+
 ## v0.45.0 — M18 Pulses: one screen for how the cluster is doing
 - `:pulses` (or `:pulse`): one live screen for how the cluster is doing, in your current namespace scope. A headline (`All healthy`, or e.g. `3 failing · 2 progressing · 1 node not ready`), a tile per kind (Nodes with CPU/memory, Pods with restarts in the last hour, Deployments, StatefulSets, DaemonSets, Jobs, CronJobs, PVCs, and Argo CD apps and Rollouts when installed) counted in the table colours, and the last hour's warnings with repeats folded (`BackOff ×23`).
 - `enter` on a tile opens that table already filtered to its problems; `enter` on a warning opens the object it's about. Read-only; its watches run only while the screen is open.
