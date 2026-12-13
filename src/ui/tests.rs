@@ -5734,6 +5734,7 @@ mod pulses {
         let screen = render_at(&mut app, 120, 40);
         // Worst first; the tiles in order; empty, refused and loading kinds.
         assert!(screen.contains("2 failing · 3 progressing · 1 node not ready"), "{screen}");
+        assert!(screen.contains("(Rollouts still loading…)"), "the tile still loading is named: {screen}");
         let at = |s: &str| screen.find(s).unwrap_or_else(|| panic!("{s}: {screen}"));
         assert!(at("Nodes 4") < at("Pods 10") && at("Pods 10") < at("Deployments 3"));
         assert!(at("StatefulSets 0") < at("Argo CD apps no access") && at("Argo CD apps") < at("Rollouts …"));
@@ -5858,6 +5859,45 @@ mod pulses {
                 assert!(!hints.contains(gone), "{gone}: {hints}");
             }
         }
+    }
+
+    #[test]
+    fn problems_come_first_in_a_tile_so_a_cut_eats_the_benign_ones() {
+        let mut app = mixed();
+        let mut pvcs: Vec<(String, &str, Health)> =
+            (0..120).map(|i| (format!("data-{i}"), "Bound", Health::Ok)).collect();
+        pvcs.extend((0..3).map(|i| (format!("new-{i}"), "Pending", Health::Warn)));
+        pvcs.push(("gone".into(), "Lost", Health::Error));
+        let list: Vec<(&str, &str, Health)> = pvcs.iter().map(|(n, s, h)| (n.as_str(), *s, *h)).collect();
+        statuses(&mut app, TileKind::Pvcs, &list);
+        let screen = render_at(&mut app, 80, 24);
+        let line = screen.lines().find(|l| l.contains("pending 3")).unwrap_or_else(|| panic!("{screen}"));
+        assert!(line.contains("pending 3 lost 1"), "{screen}");
+        assert!(screen.contains("not ready 1 cordoned 1"), "{screen}");
+        assert!(screen.contains("pending 1 ↻1/1h"), "pods: problems before running: {screen}");
+    }
+
+    #[test]
+    fn same_prefix_objects_keep_their_distinct_endings_when_cut() {
+        let mut app = mixed();
+        let msg = "0/1 nodes are available: 1 node(s) had untolerated taint";
+        events(
+            &mut app,
+            &[
+                ("FailedScheduling", "pod/coredns-674b8bbfcf-sz5zb", "kube-system", msg, 1, 60),
+                ("FailedScheduling", "pod/coredns-674b8bbfcf-wbz4b", "kube-system", msg, 1, 60),
+                ("FailedScheduling", "pod/local-path-provisioner-7dc846544d-x9q2r", "local-path-storage", msg, 1, 60),
+            ],
+        );
+        let screen = render_at(&mut app, 80, 24);
+        for end in ["sz5zb", "wbz4b", "x9q2r"] {
+            assert!(screen.contains(end), "{end}: {screen}");
+        }
+        // The message keeps a readable share of the line.
+        assert!(screen.contains("0/1 nodes are available"), "{screen}");
+        // With room, the namespace stays.
+        let wide = render_at(&mut app, 160, 40);
+        assert!(wide.contains("pod/kube-system/coredns-674b8bbfcf-sz5zb"), "{wide}");
     }
 
     #[test]

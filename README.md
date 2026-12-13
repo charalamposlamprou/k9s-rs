@@ -441,12 +441,12 @@ current namespace (`pulses(apps)`), or every namespace when the scope is all (`p
 │                                                                              │
 │Nodes 4 ▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇  Pods 10 ▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇  Deployments 3 ▇▇▇▇▇▇▇▇▇▇  │
 │✓2 ◐1 ✗1                  ✓7 ◐1 ✗1 ●1               ✓2 ◐1                     │
-│not ready 1 cordoned 1    running 7 pending 1 ↻1/…                            │
+│not ready 1 cordoned 1    pending 1 ↻1/1h …                                   │
 │StatefulSets 0            DaemonSets 2 ▇▇▇▇▇▇▇▇▇▇▇  Jobs 2 ▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇  │
 │                          ✓2                        ✗1 ●1                     │
 │CronJobs 2 ▇▇▇▇▇▇▇▇▇▇▇▇▇  PVCs 3 ▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇  Argo CD apps no access    │
 │✓2                        ✓2 ◐1                                               │
-│active 1 suspended 1      bound 2 pending 1                                   │
+│suspended 1 active 1      pending 1 bound 2                                   │
 │Rollouts …                                                                    │
 │                                                                              │
 │Warnings (last hour)  4                                                       │
@@ -465,9 +465,10 @@ current namespace (`pulses(apps)`), or every namespace when the scope is all (`p
 - **A tile per kind**: Nodes (cluster-wide), Pods, Deployments, StatefulSets, DaemonSets,
   Jobs, CronJobs, PVCs, and Argo CD apps and Rollouts when their CRDs are served. Each has its
   total and a bar of the shares, its counts by the health the tables colour rows by (`✓` ok,
-  `◐` progressing, `✗` failing, `●` done), and its own breakdown: nodes not ready and
-  cordoned; pods running, pending and restarted in the last hour (`↻N/1h`); CronJobs active
-  and suspended; PVCs bound, pending and lost; Argo CD apps synced and out of sync. A kind
+  `◐` progressing, `✗` failing, `●` done), and its own breakdown, problems first so a
+  narrow tile drops only the benign ones: nodes not ready and cordoned; pods pending,
+  restarted in the last hour (`↻N/1h`) and running; CronJobs suspended and active; PVCs
+  pending, lost and bound; Argo CD apps out of sync and synced. A kind
   with nothing is `0`, one you may not list `no access` (left out of the headline), one
   still loading `…`; a dropped watch shows `⟳` and its age, as tables do, until it resumes.
 - **Warnings**: the Warning events of the last hour, newest first; the same reason on the

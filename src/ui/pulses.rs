@@ -23,9 +23,9 @@ const GAP: u16 = 2;
 const MIN_TILE: u16 = 24;
 /// The widest a warning's reason or object column gets.
 const REASON_MAX: usize = 28;
-const OBJECT_MAX: usize = 44;
+const OBJECT_MAX: usize = 40;
 /// Room kept for the message before the object column narrows.
-const MESSAGE_MIN: usize = 16;
+const MESSAGE_MIN: usize = 24;
 
 /// `s` cut to `w` columns, ending in `…` when cut.
 fn fit(s: &str, w: usize) -> String {
@@ -96,7 +96,14 @@ fn headline_line(states: &[(TileKind, TileState)]) -> Line<'static> {
         }
     }
     if loading {
-        spans.push(Span::styled("  (still counting…)", theme::label()));
+        let names: Vec<&str> =
+            states.iter().filter(|(_, s)| *s == TileState::Loading).map(|(k, _)| k.title()).collect();
+        let what = match names[..] {
+            [one] => one.to_owned(),
+            [a, b] => format!("{a} and {b}"),
+            _ => format!("{} kinds", names.len()),
+        };
+        spans.push(Span::styled(format!("  ({what} still loading…)"), theme::label()));
     }
     Line::from(spans)
 }
@@ -181,13 +188,22 @@ fn counts(t: &Tally) -> Vec<Span<'static>> {
     spans
 }
 
-/// The kind's own breakdown, the ones there are: `running 171 pending 4
-/// ↻7/1h`. What the title and the line above already say is left out: a
+/// Breakdown entries that need a look; the rest (running, bound, synced,
+/// active) are benign.
+const PROBLEMS: [&str; 7] = ["not ready", "cordoned", "lost", "pending", "out of sync", "suspended", "restarted 1h"];
+
+/// The kind's own breakdown, the ones there are, problems first so a cut
+/// tile loses only the benign ones: `pending 4 ↻7/1h running 171`. What the title and the line above already say is left out: a
 /// pod's failing and completed are its ✗ and ●, the nodes ready are the
 /// total less those not ready.
-fn extras(kind: TileKind, t: &Tally) -> Vec<Span<'static>> {
-    let mut spans = Vec::new();
-    for &(label, n) in &t.extra {
+///
+/// Only whole entries that fit in `width` columns; `…` when some don't.
+fn extras(kind: TileKind, t: &Tally, width: usize) -> Vec<Span<'static>> {
+    let (mut spans, mut used) = (Vec::new(), 0);
+    let mut entries: Vec<(&str, usize)> = t.extra.clone();
+    // Stable: problems keep the model's order among themselves.
+    entries.sort_by_key(|(label, _)| !PROBLEMS.contains(label));
+    for (label, n) in entries {
         let said = match kind {
             TileKind::Pods => matches!(label, "failing" | "completed"),
             TileKind::Nodes => label == "ready",
@@ -196,20 +212,30 @@ fn extras(kind: TileKind, t: &Tally) -> Vec<Span<'static>> {
         if n == 0 || said {
             continue;
         }
-        if !spans.is_empty() {
-            spans.push(Span::raw(" "));
-        }
         let style = match label {
             "not ready" | "lost" => theme::health(Health::Error),
             "cordoned" | "pending" | "out of sync" | "restarted 1h" => theme::health(Health::Warn),
             _ => theme::value(),
         };
-        if label == "restarted 1h" {
-            spans.push(Span::styled(format!("↻{n}/1h"), style));
+        let entry = if label == "restarted 1h" {
+            vec![Span::styled(format!("↻{n}/1h"), style)]
         } else {
-            spans.push(Span::styled(format!("{label} "), theme::label()));
-            spans.push(Span::styled(n.to_string(), style));
+            vec![Span::styled(format!("{label} "), theme::label()), Span::styled(n.to_string(), style)]
+        };
+        let gap = usize::from(!spans.is_empty());
+        let entry_w: usize = entry.iter().map(|s| s.content.width()).sum();
+        // An entry that does not fit is left out whole, and so are the rest.
+        if used + gap + entry_w > width {
+            if used < width {
+                spans.push(Span::styled(if gap == 1 { " …" } else { "…" }, theme::label()));
+            }
+            break;
         }
+        if gap == 1 {
+            spans.push(Span::raw(" "));
+        }
+        used += gap + entry_w;
+        spans.extend(entry);
     }
     spans
 }
@@ -219,7 +245,7 @@ fn extras(kind: TileKind, t: &Tally) -> Vec<Span<'static>> {
 fn tile_lines(kind: TileKind, state: &TileState) -> u16 {
     match state {
         TileState::Ready(t) if t.total > 0 => {
-            1 + u16::from(!counts(t).is_empty()) + u16::from(!extras(kind, t).is_empty())
+            1 + u16::from(!counts(t).is_empty()) + u16::from(!extras(kind, t, usize::MAX).is_empty())
         }
         _ => 1,
     }
@@ -255,7 +281,7 @@ fn tile(buf: &mut Buffer, area: Rect, kind: TileKind, state: &TileState, health:
         put(buf, area.x, area.y + 1, area.width, counts(t));
     }
     if area.height > 2 {
-        put(buf, area.x, area.y + 2, area.width, extras(kind, t));
+        put(buf, area.x, area.y + 2, area.width, extras(kind, t, area.width as usize));
     }
 }
 
@@ -285,6 +311,32 @@ fn object(w: &Warning, all: bool) -> String {
         Some((kind, name)) if all && !w.namespace.is_empty() => format!("{kind}/{}/{name}", w.namespace),
         _ => w.object.clone(),
     }
+}
+
+/// `object` in `w` columns. Generated names differ at the end, so when it
+/// doesn't fit the namespace goes first, then the middle of the name
+/// (`pod/coredns…cf-sz5zb`), never its end.
+fn fit_object(w: &Warning, all: bool, width: usize) -> String {
+    let full = object(w, all);
+    if full.width() <= width {
+        return full;
+    }
+    let (kind, name) = w.object.split_once('/').unwrap_or(("", w.object.as_str()));
+    let lead = if kind.is_empty() { String::new() } else { format!("{kind}/") };
+    let room = width.saturating_sub(lead.width());
+    if name.width() <= room {
+        return format!("{lead}{name}");
+    }
+    if room < 3 {
+        return fit(&full, width);
+    }
+    // A third of the room for the start, the rest for the end.
+    let chars: Vec<char> = name.chars().collect();
+    let head = (room - 1) / 3;
+    let tail = room - 1 - head;
+    let start: String = chars[..head].iter().collect();
+    let end: String = chars[chars.len() - tail..].iter().collect();
+    format!("{lead}{start}…{end}")
 }
 
 /// `BackOff ×12`, or the reason alone for one.
@@ -340,7 +392,7 @@ fn warnings(buf: &mut Buffer, area: Rect, view: &PulsesView, list: &[Warning], n
             spans.push(Span::raw(pad(reason_w - head_w)));
         }
         spans.push(Span::raw("  "));
-        let obj = fit(&objects[i], object_w);
+        let obj = fit_object(w, all, object_w);
         let obj_pad = object_w.saturating_sub(obj.width());
         spans.push(Span::styled(obj, pick(Style::new())));
         spans.push(Span::raw(pad(obj_pad + 2)));
