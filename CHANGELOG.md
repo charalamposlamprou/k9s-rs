@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.43.0 — Helm values: show numbers, booleans and image references
+- Helm values (`v`) and their changes (`D`) now show numbers, booleans and image references (`image.tag`, `image.repository`, …) in clear, so `replicas: 3` and an image bump from `1.1` to `2.0` are readable at a glance.
+- Every other string value stays masked (`••••`) until you press `x`, and Secret data in manifests stays fully masked.
+
 ## v0.42.0 — Helm inspector: manifest, notes, values and changes
 - In a Helm release's history (`:helm`, then `enter` on a release), press `m` for the manifest Helm deployed, `n` for the chart's notes, and `v` for the values it was installed with (`a` adds the chart defaults).
 - Press `D` to see what changed since the previous revision — values and every object's YAML — or mark two revisions with `space` to compare any pair.
