@@ -91,7 +91,7 @@ fn spec(pvc: &str, root: bool, placement: Placement) -> HelperSpec {
         image: "busybox:1.36".into(),
         root,
         placement,
-        suffix: "ab3x9".into(),
+        name: helper_name(pvc, "ab3x9"),
     }
 }
 
@@ -113,6 +113,8 @@ fn the_pod_is_what_the_constraints_say() {
     let s = &m["spec"];
     assert_eq!(s["restartPolicy"], "Never");
     assert_eq!(s["activeDeadlineSeconds"], 3600);
+    // `sleep` ignores SIGTERM: a delete shouldn't wait out the default 30 s.
+    assert_eq!(s["terminationGracePeriodSeconds"], 1);
     assert_eq!(s["automountServiceAccountToken"], false);
     assert!(s.get("nodeName").is_none());
     assert!(s.get("securityContext").is_none(), "no pod-level context, so no fsGroup");
@@ -184,4 +186,11 @@ fn a_cut_never_ends_the_name_or_label_on_a_separator() {
     let m = manifest(&spec(&format!("{}-", "a".repeat(62)), false, Placement::Any));
     let label = m["metadata"]["labels"]["k9s-rs.io/browse"].as_str().unwrap();
     assert_eq!(label, "a".repeat(62));
+}
+
+#[test]
+fn the_pod_takes_the_name_it_is_given() {
+    let mut s = spec("data", false, Placement::Any);
+    s.name = "k9s-rs-browse-data-zzzzz".into();
+    assert_eq!(manifest(&s)["metadata"]["name"], "k9s-rs-browse-data-zzzzz");
 }

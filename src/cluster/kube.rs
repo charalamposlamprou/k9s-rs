@@ -498,6 +498,15 @@ impl Cluster for KubeCluster {
         Ok(())
     }
 
+    async fn delete_helper(&self, namespace: &str, name: &str) -> Result<(), ClusterError> {
+        // No `writable()`: cleanup of what k9s-rs created is never refused.
+        let api: Api<Pod> = Api::namespaced(self.client.clone(), namespace);
+        match api.delete(name, &DeleteParams::background()).await {
+            Ok(_) => Ok(()),
+            Err(e) => Err(not_found(&e).unwrap_or(e.into())),
+        }
+    }
+
     async fn replace(&self, kind: &ResourceKind, obj: DynamicObject) -> Result<(), ClusterError> {
         self.writable()?;
         let name = obj.metadata.name.clone().ok_or_else(|| ClusterError::Other("the object has no name".into()))?;

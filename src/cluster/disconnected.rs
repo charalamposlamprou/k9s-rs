@@ -95,6 +95,10 @@ impl Cluster for Disconnected {
         none()
     }
 
+    async fn delete_helper(&self, _: &str, _: &str) -> Result<(), ClusterError> {
+        none()
+    }
+
     async fn replace(&self, _: &ResourceKind, _: DynamicObject) -> Result<(), ClusterError> {
         none()
     }

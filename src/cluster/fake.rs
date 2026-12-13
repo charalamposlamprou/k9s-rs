@@ -570,6 +570,25 @@ impl Cluster for FakeCluster {
         Ok(())
     }
 
+    /// As `delete` of a pod, but allowed in read-only mode, and NotFound
+    /// unless the pod is stored.
+    async fn delete_helper(&self, namespace: &str, name: &str) -> Result<(), ClusterError> {
+        if self.delete_hanging.iter().any(|n| n == name) {
+            std::future::pending::<()>().await;
+        }
+        if self.failing_deletes.iter().any(|n| n == name) {
+            return Err(ClusterError::Other(format!("{name} is protected")));
+        }
+        let key = format!("{namespace}/{name}");
+        let stored = self.objects.lock().unwrap().get("pods").is_some_and(|p| p.iter().any(|o| pod_key(o) == key));
+        if !stored {
+            return Err(ClusterError::NotFound(format!("pods {name:?} not found")));
+        }
+        self.change(format!("delete pods {key}"));
+        self.remove_pod(&key);
+        Ok(())
+    }
+
     async fn replace(&self, kind: &ResourceKind, obj: DynamicObject) -> Result<(), ClusterError> {
         self.writable()?;
         self.change(format!("replace {} {}", kind.plural, obj.metadata.name.unwrap_or_default()));

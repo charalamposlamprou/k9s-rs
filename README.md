@@ -446,23 +446,33 @@ it is, without writing a pod manifest:
   no `fsGroup` (which could change ownership on the volume). It runs as user 65534 with no
   privilege escalation, all capabilities dropped, the runtime's default seccomp profile and
   a read-only root filesystem, so a namespace that enforces Pod Security "restricted"
-  accepts it. It asks for 10m CPU and 16Mi memory (64Mi limit).
+  accepts it. It asks for 10m CPU and 16Mi memory (64Mi limit), and has a 1 s grace
+  period, so a delete takes it away at once (its `sleep` ignores the polite signal).
 - **Where:** a ReadWriteOnce claim in use is attached to one node, so the helper runs on
   the node of the pod using it; otherwise anywhere. Refused, with the reason: a claim that
   isn't Bound (`data-0 is Pending, nothing to browse`) and a ReadWriteOncePod claim in use
-  (`data-0 is ReadWriteOncePod and in use by pod web-0`).
+  (`data-0 is ReadWriteOncePod and in use by pod web-0`). While you browse a ReadWriteOnce
+  claim, the helper holds it on that node too: the app's pod can't be moved to another node
+  (rescheduled, drained) until you leave.
 - **Starting:** up to 60 s for the pod to run, with `browse: starting <pod>…` (and what it
   waits on) on the status line; `esc` cancels. An image that can't be pulled, a refusal by
   admission (Pod Security, a policy engine), a pod still unschedulable or not running after
-  60 s ends the start with the reason (the pod's own, the API's, or its last Warning event).
-- **The shell** starts in `/data` and shows `df -h .` first. Files only root can read need
-  `pvc_browser_root = true` (the pod then runs as user 0, still read-only; "restricted"
-  refuses it). To copy a file out, while the shell is open, from another terminal:
+  60 s ends the start with the cleanup first, then the reason (the pod's own, the API's, or
+  its last Warning event): `browse failed (helper pod deleted): ImagePullBackOff: …`, or
+  `browse failed (nothing created): …` when the API refused the pod.
+- **The shell** starts in `/data` and shows `df -h .` first. Files owned by root and not
+  readable by others need `pvc_browser_root = true` (the pod then runs as user 0, still
+  read-only; "restricted" refuses it). With every capability dropped, root reads only what
+  root owns (or group 0 or anyone may read): another user's private files stay unreadable. To copy a file out, while the shell is open, from another terminal:
   `kubectl cp <namespace>/<pod>:/data/<file> .` (the image needs `tar`; busybox has it).
 - **Cleanup:** the pod is deleted when you leave the shell (`✓ browse: helper pod deleted`),
   when the start is cancelled or fails, when the context is switched while it starts, and
-  when k9s-rs quits with one alive (best effort, up to 2 s). If k9s-rs is killed, the pod
-  stops by itself within the hour (`activeDeadlineSeconds: 3600`, `sleep 3600`);
+  when k9s-rs quits with one alive (best effort, up to 2 s; also on SIGTERM or SIGHUP, a
+  closed terminal, even with the shell open). Cleanup works even if the context became
+  read-only meanwhile. If it couldn't delete the pod, the message leads with that:
+  `browse: helper pod <ns>/<pod> NOT deleted: <why>`. If k9s-rs is killed (SIGKILL), the
+  pod stops by itself within the hour (`activeDeadlineSeconds: 3600`, `sleep 3600`) but
+  then stays as a finished (Failed or Succeeded) pod until deleted:
   `kubectl delete pods -l app.kubernetes.io/managed-by=k9s-rs` removes any left.
 - **Refused** by `--readonly`, a read-only context and guardrails with the action `browse`.
   A guardrail matches it on the PVC: `resources = ["pods"]` doesn't cover it,

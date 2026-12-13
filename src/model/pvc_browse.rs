@@ -66,12 +66,14 @@ pub struct HelperSpec {
     pub namespace: String,
     pub pvc: String,
     pub image: String,
-    /// Run as uid 0, for volumes whose files the unprivileged user can't read.
-    /// Root mode needs a namespace below Pod Security "restricted" (which rejects uid 0).
+    /// Run as uid 0. With every capability dropped, root reads only what
+    /// root owns (or what is readable by group 0 or by anyone), not other
+    /// users' private files. Root mode needs a namespace below Pod Security
+    /// "restricted" (which rejects uid 0).
     pub root: bool,
     pub placement: Placement,
-    /// Five characters `[a-z0-9]` that make the name unique; chosen by the caller.
-    pub suffix: String,
+    /// The pod's name: [`helper_name`] with the caller's random suffix.
+    pub name: String,
 }
 
 const PREFIX: &str = "k9s-rs-browse-";
@@ -112,7 +114,7 @@ pub fn helper_pod(spec: &HelperSpec) -> Pod {
         "apiVersion": "v1",
         "kind": "Pod",
         "metadata": {
-            "name": helper_name(&spec.pvc, &spec.suffix),
+            "name": spec.name,
             "namespace": spec.namespace,
             "labels": {
                 "app.kubernetes.io/managed-by": "k9s-rs",
@@ -122,6 +124,8 @@ pub fn helper_pod(spec: &HelperSpec) -> Pod {
         "spec": {
             "restartPolicy": "Never",
             "activeDeadlineSeconds": 3600,
+            // `sleep` as PID 1 ignores SIGTERM: don't wait out 30 s on delete.
+            "terminationGracePeriodSeconds": 1,
             "automountServiceAccountToken": false,
             "containers": [{
                 "name": "browse",

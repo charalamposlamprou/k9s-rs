@@ -304,6 +304,19 @@ async fn event_loop(
     let ticker = spawn_ticker(tx.clone());
     let taken_over = Arc::new(AtomicBool::new(false));
     let interrupts = tokio::spawn(forward_interrupts(sigint, tx.clone(), taken_over.clone()));
+    let helpers = browse::Helpers::default();
+    let terminations = {
+        use tokio::signal::unix::{SignalKind, signal};
+        match (signal(SignalKind::terminate()), signal(SignalKind::hangup())) {
+            (Ok(term), Ok(hup)) => {
+                Some(tokio::spawn(forward_terminations(term, hup, tx.clone(), taken_over.clone(), helpers.clone())))
+            }
+            (Err(e), _) | (_, Err(e)) => {
+                tracing::warn!("SIGTERM/SIGHUP not handled: {e}");
+                None
+            }
+        }
+    };
     let mut exec = Executor {
         cluster,
         connector,
@@ -318,7 +331,7 @@ async fn event_loop(
         usage_logged: Arc::default(),
         version: None,
         forwards: Forwards::default(),
-        helpers: browse::Helpers::default(),
+        helpers,
         saver: Saver::new(memory),
         dark_background,
         titles: TITLE_SAVED.load(Ordering::SeqCst),
@@ -387,10 +400,14 @@ async fn event_loop(
                             };
                             suspend::shell(&*cluster, &target, crate::model::pvc_browse::SHELL).await
                         }
-                        None => Err("browse: the helper pod is gone".into()),
+                        None => Err("the helper pod is gone".into()),
                     };
                     // Deleted off the loop: the screen comes back at once.
-                    exec.end_browse(name, shell);
+                    let ended = match shell {
+                        Ok(_) => browse::Ended::Left,
+                        Err(e) => browse::Ended::Failed(e),
+                    };
+                    exec.end_browse(name, ended);
                     AppEvent::Resumed(Ok(String::new()))
                 }
                 _ => unreachable!("only takeovers"),
@@ -416,7 +433,7 @@ async fn event_loop(
             }
             for effect in std::mem::take(&mut exec.takeovers) {
                 tracing::warn!("ignoring {effect:?} on resume");
-                exec.drop_takeover(effect, "browse: another takeover was running");
+                exec.drop_takeover(effect, "another takeover was running");
             }
         }
         if app.should_quit() {
@@ -428,6 +445,9 @@ async fn event_loop(
     }
     ticker.abort();
     interrupts.abort();
+    if let Some(t) = terminations {
+        t.abort();
+    }
     exec.stop_all();
     // Give the terminal back first: the flush can wait on another copy's
     // lock, and the screen shouldn't look frozen meanwhile.
@@ -535,6 +555,38 @@ async fn forward_interrupts(
         if tx.send(AppEvent::Interrupt).is_err() {
             return;
         }
+    }
+}
+
+/// SIGTERM and SIGHUP (a `kill`, a closed terminal) quit as SIGINT does,
+/// through the teardown that deletes helper pods. While a shell or an
+/// editor has the terminal the loop isn't reading events, so the helper
+/// pods are deleted here (2 s at most), the terminal is given back, and
+/// k9s-rs exits as the signal would have made it.
+async fn forward_terminations(
+    mut term: tokio::signal::unix::Signal,
+    mut hup: tokio::signal::unix::Signal,
+    tx: UnboundedSender<AppEvent>,
+    taken_over: Arc<AtomicBool>,
+    helpers: browse::Helpers,
+) {
+    loop {
+        let code = tokio::select! {
+            Some(()) = term.recv() => 128 + libc::SIGTERM,
+            Some(()) = hup.recv() => 128 + libc::SIGHUP,
+            else => return,
+        };
+        if !taken_over.load(Ordering::SeqCst) {
+            if tx.send(AppEvent::Interrupt).is_err() {
+                return;
+            }
+            continue;
+        }
+        tracing::warn!(code, "terminated during a takeover");
+        helpers.delete_all(browse::QUIT_BOUND).await;
+        let _ = terminal::disable_raw_mode();
+        restore_title();
+        std::process::exit(code);
     }
 }
 
@@ -944,7 +996,7 @@ impl Executor {
                     let dropped = std::mem::take(&mut self.takeovers);
                     tracing::warn!(?dropped, "dropping an edit or shell asked for on the previous context");
                     for effect in dropped {
-                        self.drop_takeover(effect, "browse: the context changed");
+                        self.drop_takeover(effect, "the context changed");
                     }
                 }
                 let (info, contexts) = (cluster.info().clone(), cluster.contexts());
@@ -1401,17 +1453,24 @@ impl Executor {
                 });
             }
             Effect::BrowsePvc { namespace, pvc, image, root, placement, name } => {
-                let spec = browse::spec(namespace, pvc, image, root, placement, &name);
-                let (helpers, context) = (self.helpers.clone(), cluster.info().context.clone());
                 let status = Status::new(format!("browse: starting {name}… (esc cancels)"));
+                let spec = browse::spec(namespace, pvc, image, root, placement, name);
+                let (helpers, context) = (self.helpers.clone(), cluster.info().context.clone());
                 let shown = status.clone();
                 self.action(status, async move {
-                    browse::start(cluster, helpers, spec, name, shown, tx, context).await;
+                    browse::start(cluster, helpers, spec, shown, tx, context).await;
                     Ok(String::new())
                 });
             }
             Effect::CancelPvcBrowse { name } => self.helpers.cancel(&name),
-            Effect::EndPvcBrowse { name } => self.end_browse(name, Err("browse: the context changed".into())),
+            Effect::EndPvcBrowse { name, cancelled } => {
+                let ended = if cancelled {
+                    browse::Ended::Cancelled
+                } else {
+                    browse::Ended::Failed("the context changed".into())
+                };
+                self.end_browse(name, ended);
+            }
             Effect::PvcShell { .. } => unreachable!("run by the event loop"),
             Effect::SaveNamespaces { context, favorites, namespace } => {
                 self.saver.save(context, Remembered { favorites, namespace: Some(namespace) });
@@ -1478,17 +1537,17 @@ impl Executor {
 
     /// Deletes the helper pod `name` after its shell ended with `shell`
     /// (or never opened), and flashes how that went.
-    fn end_browse(&self, name: String, shell: Result<String, String>) {
+    fn end_browse(&self, name: String, ended: browse::Ended) {
         let (helpers, tx) = (self.helpers.clone(), self.tx.clone());
         tokio::spawn(async move {
-            let _ = tx.send(AppEvent::Done(browse::end(&helpers, &name, shell).await));
+            let _ = tx.send(AppEvent::Done(browse::end(&helpers, &name, ended).await));
         });
     }
 
     /// A takeover that won't run: a helper pod's shell then ends at once.
     fn drop_takeover(&self, effect: Effect, why: &str) {
         if let Effect::PvcShell { name, .. } = effect {
-            self.end_browse(name, Err(why.to_owned()));
+            self.end_browse(name, browse::Ended::Failed(why.to_owned()));
         }
     }
 
@@ -4037,6 +4096,23 @@ mod tests {
         raise();
         let event = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await.unwrap();
         assert!(matches!(event, Some(AppEvent::Interrupt)), "{event:?}");
+        task.abort();
+    }
+
+    /// SIGTERM and SIGHUP quit through the same teardown as SIGINT (which
+    /// deletes helper pods), also when nothing has the terminal.
+    #[tokio::test]
+    async fn sigterm_and_sighup_quit_through_the_teardown() {
+        use tokio::signal::unix::{SignalKind, signal};
+        let (term, hup) = (signal(SignalKind::terminate()).unwrap(), signal(SignalKind::hangup()).unwrap());
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let taken_over = Arc::new(AtomicBool::new(false));
+        let task = tokio::spawn(forward_terminations(term, hup, tx, taken_over, browse::Helpers::default()));
+        for sig in [libc::SIGTERM, libc::SIGHUP] {
+            unsafe { libc::kill(libc::getpid(), sig) };
+            let event = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await.unwrap();
+            assert!(matches!(event, Some(AppEvent::Interrupt)), "{sig}: {event:?}");
+        }
         task.abort();
     }
 

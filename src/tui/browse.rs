@@ -72,17 +72,16 @@ pub(super) async fn plan(cluster: &dyn Cluster, namespace: &str, pvc: &str) -> R
     placement(&claim, &pods)
 }
 
-/// The spec `Effect::BrowsePvc` asks for; the suffix is the end of `name`.
+/// The spec `Effect::BrowsePvc` asks for, under the name the plan gave.
 pub(super) fn spec(
     namespace: String,
     pvc: String,
     image: String,
     root: bool,
     placement: Placement,
-    name: &str,
+    name: String,
 ) -> HelperSpec {
-    let suffix = name.rsplit_once('-').map_or(name, |(_, s)| s).to_owned();
-    HelperSpec { namespace, pvc, image, root, placement, suffix }
+    HelperSpec { namespace, pvc, image, root, placement, name }
 }
 
 /// The helper pods alive, or being created, by name: each with its
@@ -95,16 +94,40 @@ struct Helper {
     cluster: Arc<dyn Cluster>,
     namespace: String,
     cancel: Option<oneshot::Sender<()>>,
+    /// Its create may not have landed yet: a delete that finds nothing is
+    /// tried again.
+    creating: bool,
 }
+
+/// How the helper's use ended, for the message after its cleanup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Ended {
+    /// The shell was left.
+    Left,
+    /// `esc` while it started.
+    Cancelled,
+    /// It didn't start, or the shell failed, or it wasn't opened: why.
+    Failed(String),
+}
+
+/// How often quitting tries again to delete a helper whose create was in flight.
+const CREATING_RETRY: Duration = Duration::from_millis(200);
 
 impl Helpers {
     /// Registers `name` before it is created, so that quitting at any
     /// point after deletes it; the receiver hears a cancel.
     pub(super) fn add(&self, name: &str, namespace: &str, cluster: Arc<dyn Cluster>) -> oneshot::Receiver<()> {
         let (tx, rx) = oneshot::channel();
-        let helper = Helper { cluster, namespace: namespace.to_owned(), cancel: Some(tx) };
+        let helper = Helper { cluster, namespace: namespace.to_owned(), cancel: Some(tx), creating: true };
         self.lock().insert(name.to_owned(), helper);
         rx
+    }
+
+    /// `name`'s create went through.
+    pub(super) fn created(&self, name: &str) {
+        if let Some(h) = self.lock().get_mut(name) {
+            h.creating = false;
+        }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Helper>> {
@@ -148,59 +171,98 @@ impl Helpers {
     }
 
     /// Quitting: deletes every helper left, all at once, giving up after
-    /// `within` (each stops by itself within the hour anyway).
+    /// `within` (each stops by itself within the hour anyway). One whose
+    /// create was still in flight is tried again until it lands.
     pub(super) async fn delete_all(&self, within: Duration) {
-        let all: Vec<_> = self.lock().drain().map(|(name, h)| (name, h.cluster, h.namespace)).collect();
+        let all: Vec<_> = self.lock().drain().map(|(name, h)| (name, h.cluster, h.namespace, h.creating)).collect();
         if all.is_empty() {
             return;
         }
-        let deletes = all.iter().map(|(name, cluster, ns)| async move {
-            match delete(&**cluster, ns, name, within).await {
-                Ok(()) => tracing::info!(namespace = %ns, pod = %name, "browse: helper pod deleted on quit"),
-                Err(e) => tracing::warn!(namespace = %ns, pod = %name, "browse: deleting helper pod on quit: {e}"),
+        let deletes = all.iter().map(|(name, cluster, ns, creating)| async move {
+            loop {
+                match delete(&**cluster, ns, name, within).await {
+                    Err(Gone) if *creating => tokio::time::sleep(CREATING_RETRY).await,
+                    Ok(()) | Err(Gone) => {
+                        tracing::info!(namespace = %ns, pod = %name, "browse: helper pod deleted on quit");
+                        return;
+                    }
+                    Err(e) => {
+                        tracing::warn!(namespace = %ns, pod = %name, "browse: deleting helper pod on quit: {e}");
+                        return;
+                    }
+                }
             }
         });
-        let _ = tokio::time::timeout(within, futures::future::join_all(deletes)).await;
+        if tokio::time::timeout(within, futures::future::join_all(deletes)).await.is_err() {
+            tracing::warn!("browse: gave up deleting helper pods on quit after {within:?}");
+        }
     }
 }
 
-/// Deletes a helper pod; one already gone counts as deleted.
-async fn delete(cluster: &dyn Cluster, namespace: &str, name: &str, within: Duration) -> Result<(), String> {
-    match tokio::time::timeout(within, cluster.delete(&kind("po"), Some(namespace), name, false)).await {
-        Ok(Ok(())) | Ok(Err(ClusterError::NotFound(_))) => Ok(()),
-        Ok(Err(e)) => Err(e.to_string()),
-        Err(_) => Err("timed out".into()),
+/// Why a helper delete didn't go through: it found nothing (`Gone`), or
+/// another error.
+#[derive(Debug)]
+enum DeleteError {
+    Gone,
+    Failed(String),
+}
+use DeleteError::Gone;
+
+impl std::fmt::Display for DeleteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Gone => f.write_str("not found"),
+            DeleteError::Failed(e) => f.write_str(e),
+        }
     }
 }
 
-/// Deletes `name` and forgets it, then says so after `what` happened.
-async fn delete_after(helpers: &Helpers, name: &str, what: Result<String, String>) -> Result<String, String> {
-    let Some((cluster, ns)) = helpers.cluster_of(name) else {
-        return what.map(|_| "browse: helper pod deleted".into()).map_err(|e| format!("{e}; helper pod deleted"));
+/// Deletes a helper pod, read-only mode or not.
+async fn delete(cluster: &dyn Cluster, namespace: &str, name: &str, within: Duration) -> Result<(), DeleteError> {
+    match tokio::time::timeout(within, cluster.delete_helper(namespace, name)).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(e)) if super::is_not_found(&e) => Err(Gone),
+        Ok(Err(e)) => Err(DeleteError::Failed(e.to_string())),
+        Err(_) => Err(DeleteError::Failed("timed out".into())),
+    }
+}
+
+/// Deletes `name` (one already gone counts) and forgets it, then says how
+/// the cleanup went first, and what ended it.
+async fn delete_after(helpers: &Helpers, name: &str, ended: Ended) -> Result<String, String> {
+    let deleted = match helpers.cluster_of(name) {
+        Some((cluster, ns)) => {
+            let res = match delete(&*cluster, &ns, name, DELETE_TIMEOUT).await {
+                Ok(()) | Err(Gone) => Ok(()),
+                Err(DeleteError::Failed(e)) => Err(format!("browse: helper pod {ns}/{name} NOT deleted: {e}")),
+            };
+            match &res {
+                Ok(()) => tracing::info!(namespace = %ns, pod = %name, "browse: helper pod deleted"),
+                Err(e) => tracing::warn!(namespace = %ns, pod = %name, "{e}"),
+            }
+            helpers.remove(name);
+            res
+        }
+        None => Ok(()),
     };
-    let deleted = delete(&*cluster, &ns, name, DELETE_TIMEOUT).await;
-    helpers.remove(name);
-    match (what, deleted) {
-        (Ok(_), Ok(())) => {
-            tracing::info!(namespace = %ns, pod = %name, "browse: helper pod deleted");
-            Ok("browse: helper pod deleted".into())
-        }
-        (Err(e), Ok(())) => {
-            tracing::info!(namespace = %ns, pod = %name, "browse: helper pod deleted");
-            Err(format!("{e}; helper pod deleted"))
-        }
-        (what, Err(e)) => {
-            tracing::warn!(namespace = %ns, pod = %name, "browse: deleting the helper pod: {e}");
-            let first = what.err().map(|w| format!("{w}; ")).unwrap_or_default();
-            Err(format!("{first}browse: deleting helper pod {ns}/{name}: {e} (it stops by itself within the hour)"))
+    match (deleted, ended) {
+        (Ok(()), Ended::Left) => Ok("browse: helper pod deleted".into()),
+        (Ok(()), Ended::Cancelled) => Ok("browse cancelled: helper pod deleted".into()),
+        (Ok(()), Ended::Failed(why)) => Err(format!("browse failed (helper pod deleted): {why}")),
+        (Err(e), ended) => {
+            let then = match ended {
+                Ended::Failed(why) => format!("; failed: {why}"),
+                Ended::Left | Ended::Cancelled => String::new(),
+            };
+            Err(format!("{e} (it stops by itself within the hour){then}"))
         }
     }
 }
 
-/// Deletes the helper pod `name` once its shell has ended with `shell`
-/// (left, or failed), and says how that went.
-pub(super) async fn end(helpers: &Helpers, name: &str, shell: Result<String, String>) -> Result<String, String> {
-    delete_after(helpers, name, shell).await
+/// Deletes the helper pod `name` once its use has `ended`, and says how
+/// that went.
+pub(super) async fn end(helpers: &Helpers, name: &str, ended: Ended) -> Result<String, String> {
+    delete_after(helpers, name, ended).await
 }
 
 /// How waiting for the pod went.
@@ -212,52 +274,43 @@ enum Wait {
 /// Creates the helper pod for `spec` on `cluster`, waits for it to run
 /// (saying so in `status`) and tells the app how that ended. One that
 /// won't run, or is cancelled, is deleted.
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn start(
     cluster: Arc<dyn Cluster>,
     helpers: Helpers,
     spec: HelperSpec,
-    name: String,
     status: Status,
     tx: UnboundedSender<AppEvent>,
     context: String,
 ) {
-    let (namespace, pvc) = (spec.namespace.clone(), spec.pvc.clone());
-    let started = run_start(cluster, &helpers, &spec, &name, &status).await;
+    let started = run_start(cluster, &helpers, &spec, &status).await;
+    let HelperSpec { namespace, pvc, name, .. } = spec;
     let _ = tx.send(AppEvent::PvcBrowseStarted { context, namespace, pvc, name, start: started });
 }
 
-async fn run_start(
-    cluster: Arc<dyn Cluster>,
-    helpers: &Helpers,
-    spec: &HelperSpec,
-    name: &str,
-    status: &Status,
-) -> BrowseStart {
-    let ns = spec.namespace.as_str();
+async fn run_start(cluster: Arc<dyn Cluster>, helpers: &Helpers, spec: &HelperSpec, status: &Status) -> BrowseStart {
+    let (ns, name) = (spec.namespace.as_str(), spec.name.as_str());
     let mut cancel = helpers.add(name, ns, cluster.clone());
     let pod: DynamicObject = match serde_json::to_value(helper_pod(spec)).and_then(serde_json::from_value) {
         Ok(pod) => pod,
         Err(e) => {
             helpers.remove(name);
-            return BrowseStart::Over(Err(format!("browse: {e}")));
+            return BrowseStart::Over(Err(format!("browse failed (nothing created): {e}")));
         }
     };
     tracing::info!(namespace = %ns, pvc = %spec.pvc, pod = %name, "browse: creating the helper pod");
     match tokio::time::timeout(REQUEST_TIMEOUT, cluster.create(&kind("po"), pod)).await {
-        Ok(Ok(())) => {}
+        Ok(Ok(())) => helpers.created(name),
         Ok(Err(e)) => {
             // Refused: there is nothing to delete.
             helpers.remove(name);
             let why = server_message(e);
             tracing::warn!(namespace = %ns, pod = %name, "browse: creating the helper pod: {why}");
-            return BrowseStart::Over(Err(format!("browse: {why}")));
+            return BrowseStart::Over(Err(format!("browse failed (nothing created): {why}")));
         }
         Err(_) => {
             // It may have landed all the same.
-            return BrowseStart::Over(
-                delete_after(helpers, name, Err("browse: creating the helper pod timed out".into())).await,
-            );
+            let ended = Ended::Failed("creating the helper pod timed out".into());
+            return BrowseStart::Over(delete_after(helpers, name, ended).await);
         }
     }
     let last = Mutex::new(None::<String>);
@@ -265,34 +318,26 @@ async fn run_start(
         Ok(()) = &mut cancel => None,
         w = tokio::time::timeout(START_TIMEOUT, wait_running(&*cluster, ns, name, status, &last)) => Some(w),
     };
-    match waited {
+    let ended = match waited {
         None => {
             tracing::info!(namespace = %ns, pod = %name, "browse: start cancelled");
-            BrowseStart::Over(
-                delete_after(helpers, name, Ok(String::new()))
-                    .await
-                    .map(|_| "browse cancelled: helper pod deleted".into()),
-            )
+            Ended::Cancelled
         }
         Some(Ok(Wait::Running)) => {
             tracing::info!(namespace = %ns, pod = %name, "browse: helper pod running");
-            BrowseStart::Ready
+            return BrowseStart::Ready;
         }
-        Some(Ok(Wait::Failed(why))) => {
-            BrowseStart::Over(delete_after(helpers, name, Err(format!("browse: {why}"))).await)
-        }
+        Some(Ok(Wait::Failed(why))) => Ended::Failed(why),
         Some(Err(_)) => {
             let seen = last.lock().unwrap_or_else(|e| e.into_inner()).clone();
             let why = match seen {
                 Some(why) => why,
                 None => last_warning(&*cluster, ns, name).await.unwrap_or_else(|| "no reason given".into()),
             };
-            let secs = START_TIMEOUT.as_secs();
-            BrowseStart::Over(
-                delete_after(helpers, name, Err(format!("browse: not running after {secs}s: {why}"))).await,
-            )
+            Ended::Failed(format!("not running after {}s: {why}", START_TIMEOUT.as_secs()))
         }
-    }
+    };
+    BrowseStart::Over(delete_after(helpers, name, ended).await)
 }
 
 /// Looks at the pod until it runs or can't; `last` keeps the latest
@@ -377,7 +422,7 @@ fn judge(pod: &Pod, name: &str, status: &Status, last: &Mutex<Option<String>>) -
 
 /// The pod's newest Warning event, as "reason: message".
 async fn last_warning(cluster: &dyn Cluster, ns: &str, name: &str) -> Option<String> {
-    let pod = cluster.get(&kind("po"), Some(ns), name).await.ok()?;
+    let pod = tokio::time::timeout(REQUEST_TIMEOUT, cluster.get(&kind("po"), Some(ns), name)).await.ok()?.ok()?;
     let uid = pod.metadata.uid?;
     let events = tokio::time::timeout(REQUEST_TIMEOUT, cluster.events_for(Some(ns), &uid)).await.ok()?.ok()?;
     events

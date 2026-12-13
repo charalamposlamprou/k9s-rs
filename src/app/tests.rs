@@ -10154,5 +10154,23 @@ fn a_start_that_ended_is_flashed_and_esc_is_esc_again() {
 fn a_helper_ready_on_a_context_since_left_is_deleted_not_opened() {
     let mut app = browsing();
     let effects = app.update(helper_started("prod", BrowseStart::Ready));
-    assert!(matches!(&effects[..], [Effect::EndPvcBrowse { name }] if name == HELPER), "{effects:?}");
+    assert!(matches!(&effects[..], [Effect::EndPvcBrowse { name, cancelled: false }] if name == HELPER), "{effects:?}");
+}
+
+#[test]
+fn a_helper_ready_just_after_esc_is_deleted_not_opened() {
+    let mut app = browsing();
+    assert!(cancels(&app.update(key(KeyCode::Esc))));
+    // The pod ran before the cancel reached it.
+    let effects = app.update(helper_started("kind-dev", BrowseStart::Ready));
+    assert!(matches!(&effects[..], [Effect::EndPvcBrowse { name, cancelled: true }] if name == HELPER), "{effects:?}");
+    // Only that once: the next browse opens its shell.
+    let mut app = browsing();
+    app.update(key(KeyCode::Esc));
+    app.update(helper_started("kind-dev", BrowseStart::Over(Ok("browse cancelled: helper pod deleted".into()))));
+    type_str(&mut app, "b");
+    app.update(plan(Ok(Placement::Any)));
+    confirm_yes(&mut app);
+    let effects = app.update(helper_started("kind-dev", BrowseStart::Ready));
+    assert!(matches!(&effects[..], [Effect::PvcShell { .. }]), "{effects:?}");
 }

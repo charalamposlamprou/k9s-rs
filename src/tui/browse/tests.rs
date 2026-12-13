@@ -73,6 +73,23 @@ fn changes(fake: &FakeCluster) -> Vec<String> {
     fake.changes.lock().unwrap().clone()
 }
 
+/// A pod `name` in shop, as a created helper is.
+fn store(fake: &FakeCluster, name: &str) {
+    fake.insert(
+        "pods",
+        obj(json!({"apiVersion": "v1", "kind": "Pod", "metadata": {"name": name, "namespace": "shop"}})),
+    );
+}
+
+/// Helpers with `name` running on `fake`.
+fn running_helper(fake: &Arc<FakeCluster>, name: &str) -> Helpers {
+    store(fake, name);
+    let helpers = Helpers::default();
+    helpers.add(name, "shop", fake.clone());
+    helpers.created(name);
+    helpers
+}
+
 fn created_and_deleted() -> Vec<String> {
     vec![format!("create pods shop/{NAME}"), format!("delete pods shop/{NAME}")]
 }
@@ -137,7 +154,7 @@ async fn browse_creates_the_model_pod_waits_for_running_then_hands_over() {
         image: "busybox:1.36".into(),
         root: false,
         placement: Placement::Node("n1".into()),
-        suffix: "abcde".into(),
+        name: NAME.into(),
     };
     let created = fake.created.lock().unwrap().clone();
     assert_eq!(created.len(), 1);
@@ -171,8 +188,8 @@ async fn a_helper_not_running_after_a_minute_is_deleted_with_the_reason() {
     assert!(began.elapsed() >= Duration::from_secs(60), "{:?}", began.elapsed());
     assert_eq!(
         start,
-        BrowseStart::Over(Err("browse: not running after 60s: 0/3 nodes are available: 3 node(s) had untolerated \
-                               taint.; helper pod deleted"
+        BrowseStart::Over(Err("browse failed (helper pod deleted): not running after 60s: 0/3 nodes are available: \
+                               3 node(s) had untolerated taint."
             .into()))
     );
     assert_eq!(changes(&fake), created_and_deleted());
@@ -198,8 +215,8 @@ async fn with_nothing_else_to_go_on_a_timeout_names_the_last_warning_event() {
     let (_, start) = until_started(&mut rx).await;
     assert_eq!(
         start,
-        BrowseStart::Over(Err("browse: not running after 60s: FailedMount: MountVolume.SetUp failed for volume \
-                               \"pvc-1\"; helper pod deleted"
+        BrowseStart::Over(Err("browse failed (helper pod deleted): not running after 60s: FailedMount: \
+                               MountVolume.SetUp failed for volume \"pvc-1\""
             .into()))
     );
     assert_eq!(changes(&fake), created_and_deleted());
@@ -216,9 +233,9 @@ async fn an_image_pull_error_ends_the_start_at_once() {
     assert!(began.elapsed() < Duration::from_secs(5), "{:?}", began.elapsed());
     assert_eq!(
         start,
-        BrowseStart::Over(
-            Err("browse: ImagePullBackOff: Back-off pulling image \"nope:1\"; helper pod deleted".into())
-        )
+        BrowseStart::Over(Err(
+            "browse failed (helper pod deleted): ImagePullBackOff: Back-off pulling image \"nope:1\"".into()
+        ))
     );
     assert_eq!(changes(&fake), created_and_deleted());
 }
@@ -234,8 +251,8 @@ async fn a_pod_that_fails_ends_the_start_with_its_reason() {
     let (_, start) = until_started(&mut rx).await;
     assert_eq!(
         start,
-        BrowseStart::Over(Err("browse: DeadlineExceeded: Pod was active on the node longer than the specified \
-                               deadline; helper pod deleted"
+        BrowseStart::Over(Err("browse failed (helper pod deleted): DeadlineExceeded: Pod was active on the node \
+                               longer than the specified deadline"
             .into()))
     );
     assert_eq!(changes(&fake), created_and_deleted());
@@ -250,7 +267,7 @@ async fn a_rejected_create_is_surfaced_and_nothing_is_deleted() {
     let (mut exec, mut rx) = executor(fake.clone());
     exec.run(browse_effect());
     let (_, start) = until_started(&mut rx).await;
-    assert_eq!(start, BrowseStart::Over(Err(format!("browse: {refusal}"))));
+    assert_eq!(start, BrowseStart::Over(Err(format!("browse failed (nothing created): {refusal}"))));
     assert!(changes(&fake).is_empty(), "{:?}", changes(&fake));
     assert!(!exec.helpers.contains(NAME));
 }
@@ -272,10 +289,8 @@ async fn esc_during_the_start_deletes_the_helper() {
 #[tokio::test]
 async fn leaving_the_shell_deletes_the_helper_and_says_so() {
     let fake = Arc::new(FakeCluster::new());
-    let helpers = Helpers::default();
-    helpers.add(NAME, "shop", fake.clone());
-    let done = end(&helpers, NAME, Ok(format!("left the shell in shop/{NAME}"))).await;
-    assert_eq!(done, Ok("browse: helper pod deleted".into()));
+    let helpers = running_helper(&fake, NAME);
+    assert_eq!(end(&helpers, NAME, Ended::Left).await, Ok("browse: helper pod deleted".into()));
     assert_eq!(changes(&fake), [format!("delete pods shop/{NAME}")]);
     assert!(!helpers.contains(NAME));
 }
@@ -283,32 +298,30 @@ async fn leaving_the_shell_deletes_the_helper_and_says_so() {
 #[tokio::test]
 async fn a_shell_that_failed_still_deletes_the_helper() {
     let fake = Arc::new(FakeCluster::new());
-    let helpers = Helpers::default();
-    helpers.add(NAME, "shop", fake.clone());
-    let done = end(&helpers, NAME, Err(format!("shell in shop/{NAME}: connection reset"))).await;
-    assert_eq!(done, Err(format!("shell in shop/{NAME}: connection reset; helper pod deleted")));
+    let helpers = running_helper(&fake, NAME);
+    let done = end(&helpers, NAME, Ended::Failed(format!("shell in shop/{NAME}: connection reset"))).await;
+    assert_eq!(done, Err(format!("browse failed (helper pod deleted): shell in shop/{NAME}: connection reset")));
     assert_eq!(changes(&fake), [format!("delete pods shop/{NAME}")]);
 }
 
 #[tokio::test]
-async fn a_helper_that_cant_be_deleted_says_it_stops_within_the_hour() {
+async fn a_helper_that_cant_be_deleted_says_so_first() {
     let mut fake = FakeCluster::new();
     fake.failing_deletes = vec![NAME.into()];
     let fake = Arc::new(fake);
-    let helpers = Helpers::default();
-    helpers.add(NAME, "shop", fake.clone());
-    let done = end(&helpers, NAME, Ok(String::new())).await;
-    assert_eq!(
-        done,
-        Err(format!(
-            "browse: deleting helper pod shop/{NAME}: {NAME} is protected (it stops by itself within the hour)"
-        ))
-    );
+    let not_deleted =
+        format!("browse: helper pod shop/{NAME} NOT deleted: {NAME} is protected (it stops by itself within the hour)");
+    let helpers = running_helper(&fake, NAME);
+    assert_eq!(end(&helpers, NAME, Ended::Left).await, Err(not_deleted.clone()));
+    // The cleanup comes first, then what went wrong before it.
+    let helpers = running_helper(&fake, NAME);
+    let done = end(&helpers, NAME, Ended::Failed("ImagePullBackOff".into())).await;
+    assert_eq!(done, Err(format!("{not_deleted}; failed: ImagePullBackOff")));
     // An already deleted one is fine.
-    let mut fake = FakeCluster::new();
-    fake.delete_not_found = vec![NAME.into()];
-    helpers.add(NAME, "shop", Arc::new(fake));
-    assert_eq!(end(&helpers, NAME, Ok(String::new())).await, Ok("browse: helper pod deleted".into()));
+    let helpers = Helpers::default();
+    helpers.add(NAME, "shop", Arc::new(FakeCluster::new()));
+    helpers.created(NAME);
+    assert_eq!(end(&helpers, NAME, Ended::Left).await, Ok("browse: helper pod deleted".into()));
 }
 
 #[tokio::test(start_paused = true)]
@@ -316,9 +329,10 @@ async fn quitting_deletes_every_live_helper_within_two_seconds() {
     let mut hanging = FakeCluster::new();
     hanging.delete_hanging = vec!["stuck".into()];
     let (hanging, fake) = (Arc::new(hanging), Arc::new(FakeCluster::new()));
-    let helpers = Helpers::default();
-    helpers.add("stuck", "shop", hanging);
+    let helpers = running_helper(&hanging, "stuck");
+    store(&fake, NAME);
     helpers.add(NAME, "shop", fake.clone());
+    helpers.created(NAME);
     let began = tokio::time::Instant::now();
     helpers.delete_all(QUIT_BOUND).await;
     assert!(began.elapsed() <= QUIT_BOUND + Duration::from_millis(10), "{:?}", began.elapsed());
@@ -352,7 +366,9 @@ async fn a_context_switch_cancels_a_start_and_deletes_a_helper_whose_shell_was_d
     exec.run(browse_effect());
     tokio::time::sleep(Duration::from_secs(2)).await;
     // A second helper, running, whose shell was asked for in the same batch as the switch.
+    store(&fake, "ready-one");
     exec.helpers.add("ready-one", "shop", fake.clone());
+    exec.helpers.created("ready-one");
     let start = crate::app::StartView::default();
     let mut app = crate::app::App::connected(
         FakeCluster::info(),
@@ -383,5 +399,76 @@ async fn a_context_switch_cancels_a_start_and_deletes_a_helper_whose_shell_was_d
         changed,
         [format!("create pods shop/{NAME}"), format!("delete pods shop/{NAME}"), "delete pods shop/ready-one".into()]
     );
-    assert_eq!(flashed, [Err("browse: the context changed; helper pod deleted".to_owned())]);
+    assert_eq!(flashed, [Err("browse failed (helper pod deleted): the context changed".to_owned())]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_context_turned_read_only_still_has_its_helpers_deleted() {
+    let fake = Arc::new(FakeCluster::new());
+    fake.pod_statuses.lock().unwrap().push_back(running());
+    let (mut exec, mut rx) = executor(fake.clone());
+    exec.run(browse_effect());
+    assert_eq!(until_started(&mut rx).await.1, BrowseStart::Ready);
+    // `:config` made the context read-only while the shell was open.
+    crate::cluster::Cluster::set_readonly(&*fake, true);
+    assert_eq!(end(&exec.helpers, NAME, Ended::Left).await, Ok("browse: helper pod deleted".into()));
+    assert_eq!(changes(&fake), created_and_deleted());
+    // And on quit.
+    let helpers = running_helper(&fake, "other");
+    helpers.delete_all(QUIT_BOUND).await;
+    assert_eq!(changes(&fake).last().map(String::as_str), Some("delete pods shop/other"));
+    // A cancelled start too.
+    let fake = Arc::new(FakeCluster::new());
+    fake.pod_statuses.lock().unwrap().push_back(waiting("ContainerCreating", ""));
+    let (mut exec, mut rx) = executor(fake.clone());
+    exec.run(browse_effect());
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    crate::cluster::Cluster::set_readonly(&*fake, true);
+    exec.run(Effect::CancelPvcBrowse { name: NAME.into() });
+    assert_eq!(until_started(&mut rx).await.1, BrowseStart::Over(Ok("browse cancelled: helper pod deleted".into())));
+    assert_eq!(changes(&fake), created_and_deleted());
+}
+
+#[tokio::test(start_paused = true)]
+async fn quitting_while_the_create_is_in_flight_deletes_the_pod_once_it_lands() {
+    let fake = Arc::new(FakeCluster::new());
+    let helpers = Helpers::default();
+    helpers.add(NAME, "shop", fake.clone());
+    let late = fake.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        store(&late, NAME);
+    });
+    let began = tokio::time::Instant::now();
+    helpers.delete_all(QUIT_BOUND).await;
+    assert!(began.elapsed() <= QUIT_BOUND + Duration::from_millis(10), "{:?}", began.elapsed());
+    assert_eq!(changes(&fake), [format!("delete pods shop/{NAME}")]);
+    // One that never lands is given up on at the bound.
+    let helpers = Helpers::default();
+    helpers.add("never", "shop", fake.clone());
+    let began = tokio::time::Instant::now();
+    helpers.delete_all(QUIT_BOUND).await;
+    assert!(began.elapsed() <= QUIT_BOUND + Duration::from_millis(10), "{:?}", began.elapsed());
+    // A created one that is already gone is not waited for.
+    let helpers = Helpers::default();
+    helpers.add("gone", "shop", fake.clone());
+    helpers.created("gone");
+    let began = tokio::time::Instant::now();
+    helpers.delete_all(QUIT_BOUND).await;
+    assert!(began.elapsed() < Duration::from_millis(100), "{:?}", began.elapsed());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pod_that_cant_be_read_at_the_timeout_still_ends_the_start() {
+    let mut fake = FakeCluster::new();
+    fake.get_hanging = vec![NAME.into()];
+    let fake = Arc::new(fake);
+    let (mut exec, mut rx) = executor(fake.clone());
+    exec.run(browse_effect());
+    let (_, start) = until_started(&mut rx).await;
+    assert_eq!(
+        start,
+        BrowseStart::Over(Err("browse failed (helper pod deleted): not running after 60s: no reason given".into()))
+    );
+    assert_eq!(changes(&fake), created_and_deleted());
 }

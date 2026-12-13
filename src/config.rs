@@ -491,9 +491,10 @@ pub const TEMPLATE: &str = r##"# k9s-rs config. Every setting below is commented
 # helm_values = "secrets"
 
 # The PVC browser (b on a PVC): the helper pod's image, and whether it runs
-# as root, for files only root can read (a namespace that enforces Pod
-# Security "restricted" refuses that). The volume stays read-only either
-# way. Per context too.
+# as root, for files owned by root and unreadable by others (with every
+# capability dropped, root can't read other users' private files; a
+# namespace that enforces Pod Security "restricted" refuses root). The
+# volume stays read-only either way. Per context too.
 # pvc_browser_image = "busybox:1.36"
 # pvc_browser_root = false
 
@@ -1385,7 +1386,7 @@ readonly = false
         (2119, 0xa0c1_f11c_977f_f384),
     ];
     /// (length, FNV-1a) of [`TEMPLATE`].
-    const TEMPLATE_PIN: (usize, u64) = (2493, 0x7fee_2edf_a0f4_9424);
+    const TEMPLATE_PIN: (usize, u64) = (2590, 0x2219_355d_89d9_e50e);
 
     #[test]
     fn the_template_and_every_past_help_block_are_pinned() {

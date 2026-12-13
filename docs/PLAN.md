@@ -667,10 +667,12 @@ snapshots and a kind run pasted into its PR.
   a timeout names the pod's last waiting reason, its scheduling message or its last
   Warning event), opens `cd /data && df -h . && exec sh` in it with the shell executor
   (`Cluster::shell` now takes the command), and deletes it on every way out: shell exit,
-  cancel, failure, a context switch, a dropped takeover, quit (2 s, all at once), and a
-  failed resume. The pod's own `activeDeadlineSeconds: 3600` is the backstop if k9s-rs
-  dies. Guardrail action `browse`, matched on the PVC. Config `pvc_browser_image`
-  (default `busybox:1.36`) and `pvc_browser_root`.
+  cancel, failure, a context switch, a dropped takeover, quit (2 s, all at once; a create
+  still in flight is retried), a failed resume and SIGTERM/SIGHUP, also with the context
+  turned read-only (`Cluster::delete_helper`). A 1 s grace period makes the delete quick.
+  The pod's own `activeDeadlineSeconds: 3600` is the backstop if k9s-rs is killed.
+  Guardrail action `browse`, matched on the PVC. Config `pvc_browser_image` (default
+  `busybox:1.36`) and `pvc_browser_root`.
 - **Attach** (`a`) to a running container's main process (stdin/tty when the container has
   them), detach with a key that is never sent to the container; a guarded action like shell.
 - Dropped by the user (2026-12-13): attach (same as shell for them); wide columns and an
@@ -680,7 +682,7 @@ snapshots and a kind run pasted into its PR.
 - **PVC browser** (`b` on a PVC): starts a small helper pod in the PVC's namespace that
   mounts the claim read-only, opens a shell in it, and deletes the pod on exit. It creates
   a pod, so it confirms, is refused in read-only and goes through guardrails (new action
-  `browse`). Refuses a ReadWriteOnce claim already mounted on another node, with the reason.
+  `browse`).
 
 ### M17: Xray
 - Done. Spec: `docs/superpowers/specs/2026-12-12-xray-design.md`; plan:

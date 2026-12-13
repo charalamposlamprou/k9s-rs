@@ -241,6 +241,13 @@ pub trait Cluster: Send + Sync + 'static {
         force: bool,
     ) -> Result<(), ClusterError>;
 
+    /// Deletes a PVC browser helper pod k9s-rs created, with a normal grace
+    /// period. Unlike [`Cluster::delete`] it is allowed in read-only mode:
+    /// the context may have turned read-only after the pod was made, and
+    /// cleaning up must never be refused. Used only by that cleanup. A pod
+    /// that isn't there is [`ClusterError::NotFound`].
+    async fn delete_helper(&self, namespace: &str, name: &str) -> Result<(), ClusterError>;
+
     /// Replaces an object with an edited copy; its resourceVersion makes a
     /// concurrent change fail instead of being overwritten.
     async fn replace(&self, kind: &ResourceKind, obj: DynamicObject) -> Result<(), ClusterError>;

@@ -697,9 +697,11 @@ pub enum Effect {
         name: String,
     },
     /// Deletes the running helper pod `name` without opening its shell:
-    /// it came up on a context since left.
+    /// it came up just after `esc` cancelled it (`cancelled`), or on a
+    /// context since left.
     EndPvcBrowse {
         name: String,
+        cancelled: bool,
     },
     /// The shell in the running helper pod `name`, which is deleted when
     /// the shell ends (a takeover, like [`Effect::Shell`]).
@@ -962,6 +964,9 @@ pub struct App {
     /// The PVC browser's helper pod being started, if one is: `esc`
     /// cancels it.
     pub browse_starting: Option<String>,
+    /// The helper pod `esc` cancelled, until its start is heard of: one
+    /// that ran before the cancel reached it is deleted, not opened.
+    browse_cancelled: Option<String>,
     /// The local-port input of the forward just asked for, and the port
     /// typed: reopened, with the error, if the bind fails.
     pending_forward: Option<(Input, u16)>,
@@ -1049,6 +1054,7 @@ impl App {
             forwards: Vec::new(),
             in_flight: Vec::new(),
             browse_starting: None,
+            browse_cancelled: None,
             pending_forward: None,
             history: Vec::new(),
             history_pos: 0,
@@ -1352,6 +1358,7 @@ impl App {
                     && key.modifiers.is_empty()
                     && let Some(name) = self.browse_starting.take()
                 {
+                    self.browse_cancelled = Some(name.clone());
                     return vec![Effect::CancelPvcBrowse { name }];
                 }
                 return self.view_key(key);
@@ -1746,10 +1753,17 @@ impl App {
                 if self.browse_starting.as_ref() == Some(&name) {
                     self.browse_starting = None;
                 }
+                let cancelled = self.browse_cancelled.as_ref() == Some(&name);
+                if cancelled {
+                    self.browse_cancelled = None;
+                }
                 match start {
+                    BrowseStart::Ready if cancelled => {
+                        return vec![Effect::EndPvcBrowse { name, cancelled: true }];
+                    }
                     // Opened on another cluster than the one shown: never.
                     BrowseStart::Ready if context != self.info.context => {
-                        return vec![Effect::EndPvcBrowse { name }];
+                        return vec![Effect::EndPvcBrowse { name, cancelled: false }];
                     }
                     BrowseStart::Ready => return vec![Effect::PvcShell { namespace, pvc, name }],
                     BrowseStart::Over(Ok(msg)) => self.flash_info(msg),
