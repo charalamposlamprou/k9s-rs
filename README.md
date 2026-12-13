@@ -20,6 +20,9 @@ Inspired by [k9s](https://github.com/derailed/k9s). This is an independent rewri
 - Xray (`x`, `:xray`): how objects relate, as a tree: a workload down to its ReplicaSets
   (with their Rollout roles), pods, containers and what they use; a Secret or ConfigMap up to
   every workload that uses it (scaled to 0 too); an Argo CD app down to its resources
+- Pulses (`:pulses`): the cluster's health on one screen: each kind counted by health in
+  the tables' colours, node readiness and use, pods restarted in the last hour, and the last
+  hour's warnings; `enter` lands on the faults
 - Bulk and node operations: marks, bulk delete and kill, cordon and drain, CronJob
   trigger, Deployment rollback
 - Background port-forwards (`shift-f`, `:pf`)
@@ -198,6 +201,7 @@ doesn't fit, it is a single line. `?` lists every key.
 | `:can-i` | what you're allowed to do with the kind on top: a table of VERB, RESOURCE, ALLOWED (`yes`, `no`, or `unknown` when the review failed or took over 2 s) and REASON, for get, list, watch, create, update, patch and delete, and the subresources k9s-rs uses: `exec`, `log`, `portforward` and `eviction` on pods, `scale` on Deployments, StatefulSets, ReplicaSets and Rollouts, `status` on Rollouts. In the namespace shown (`all` namespaces too); a cluster-scoped kind (nodes) is asked cluster-wide. `:can-i delete pods [<namespace>\|all]` answers one question on the status line: `yes: you can delete pods in shop` or `no: you can't delete pods in shop` (`pods/exec` works too). Asks the API server for access reviews, which are answered and not stored, so it works with `--readonly` |
 | `:whatsnew` | what changed in each version, newest first, from the notes compiled into this build (the running version is marked `(current)`); also `:changelog`. After an upgrade a one-time notice says `updated to vX.Y.Z — :whatsnew shows what changed` (not on a first start or a downgrade). A document view: `/` searches, `w` wraps, `F` is fullscreen. Older notes: [CHANGELOG.md](CHANGELOG.md) and the releases page |
 | `:xray` | `:xray <kind> [<namespace>\|all]`: one Xray tree per object of the kind (`:xray rollouts apps`, `:xray secrets`), in the current namespace when none is given (see [Xray](#xray)) |
+| `:pulses` | the cluster's health on one screen, in the current namespace (all namespaces when the scope is all); also `:pulse` (see [Pulses](#pulses)) |
 | `:pf` | the port-forwards: target, local address, remote port, open connections, state (`listening` or `error: …`). Outside it, the header counts them (`⇄ 2`) and pod and service rows with one are marked ` ⇄` (` ⇄!` when it fails). `ctrl-d` stops the selected one (no confirmation: nothing in the cluster changes); `esc` goes back |
 | `ctrl-z` | faults only: hide rows that are not warning or failing; again to show all. Combines with `/` |
 | `space` / `ctrl-space` / `ctrl-\` | mark the row and move down / mark a range from the last mark to the cursor / clear all marks. Marks follow the rows across sorting, filtering and updates; only marked rows that are shown count. In a Helm release's history, two marked revisions are what `D` compares |
@@ -424,6 +428,58 @@ Rollout web  2/2 Paused, step 1/4, 20%
   A list that is refused shows as `can't list rollouts: forbidden` above the tree, built from
   the rest. Secrets are only ever listed by name (metadata only, annotations dropped): their
   values never reach k9s-rs. Works with `--readonly`.
+
+### Pulses
+
+`:pulses` (or `:pulse`) answers "is anything wrong here, and where?" on one screen, for the
+current namespace (`pulses(apps)`), or every namespace when the scope is all (`pulses(all)`):
+
+```
+╭ pulses(all) ─────────────────────────────────────────────────────────────────╮
+│2 failing · 3 progressing · 1 node not ready                                  │
+│CPU 42% MEM 54% · busiest CPU node-a 90% · MEM node-b 88%                     │
+│                                                                              │
+│Nodes 4 ▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇  Pods 10 ▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇  Deployments 3 ▇▇▇▇▇▇▇▇▇▇  │
+│✓2 ◐1 ✗1                  ✓7 ◐1 ✗1 ●1               ✓2 ◐1                     │
+│not ready 1 cordoned 1    running 7 pending 1 ↻1/…                            │
+│StatefulSets 0            DaemonSets 2 ▇▇▇▇▇▇▇▇▇▇▇  Jobs 2 ▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇  │
+│                          ✓2                        ✗1 ●1                     │
+│CronJobs 2 ▇▇▇▇▇▇▇▇▇▇▇▇▇  PVCs 3 ▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇  Argo CD apps no access    │
+│✓2                        ✓2 ◐1                                               │
+│active 1 suspended 1      bound 2 pending 1                                   │
+│Rollouts …                                                                    │
+│                                                                              │
+│Warnings (last hour)  4                                                       │
+│BackOff ×12           pod/apps/api-crash   Back-off restarting failed con…  2m│
+│FailedScheduling ×3   pod/apps/worker-new  0/4 nodes are available: 1 nod…  9m│
+│BackoffLimitExceeded  job/apps/migrate     Job has reached the specified … 25m│
+│NodeNotReady          node/node-d          Node node-d status is now: Nod… 40m│
+╰──────────────────────────────────────────────────────────────────────────────╯
+```
+
+- **The headline** counts what the tiles count: `All healthy`, or the failing, progressing
+  and not-ready nodes, worst first, each in its colour.
+- **Node use**, with metrics-server: the cluster's CPU and memory (summed use over summed
+  allocatable, over the nodes sampled) and the busiest node of each, every 15 s as the tables
+  poll; `no metrics-server` without it.
+- **A tile per kind**: Nodes (cluster-wide), Pods, Deployments, StatefulSets, DaemonSets,
+  Jobs, CronJobs, PVCs, and Argo CD apps and Rollouts when their CRDs are served. Each has its
+  total and a bar of the shares, its counts by the health the tables colour rows by (`✓` ok,
+  `◐` progressing, `✗` failing, `●` done), and its own breakdown: nodes not ready and
+  cordoned; pods running, pending and restarted in the last hour (`↻N/1h`); CronJobs active
+  and suspended; PVCs bound, pending and lost; Argo CD apps synced and out of sync. A kind
+  with nothing is `0`, one you may not list `no access` (left out of the headline), one
+  still loading `…`; a dropped watch shows `⟳` and its age, as tables do, until it resumes.
+- **Warnings**: the Warning events of the last hour, newest first; the same reason on the
+  same object is one line with how often (`×12`); as many as fit.
+- **Keys**: arrows or `h` `j` `k` `l` move across the tiles and down into the warnings; `enter`
+  on a tile opens that kind's table in the same scope, with faults only (`ctrl-z`) on when the
+  tile has failing or progressing rows; `enter` on a warning opens its object's table,
+  filtered to it, in its namespace; `r` reads everything again; `esc` goes back. No key
+  changes anything; works with `--readonly`.
+- It is live: one watch per kind (and one for Warning events) while the screen is open, all
+  stopped when it closes. Secrets are never watched. 5,000 pods and 1,000 warnings draw in
+  under half a millisecond a frame (release build).
 
 ### Workload and Helm history
 

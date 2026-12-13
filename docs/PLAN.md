@@ -30,7 +30,7 @@ clean-room rewrite: no k9s code, config formats or visuals are copied.
 | 15 | Polish: the remaining gaps, leftovers, benchmarks | done | #28 |
 | 16 | Pod tools: PVC browser left (attach, wide and IMAGE columns dropped by the user) | not started | |
 | 17 | Xray: a workload's object tree | done (v0.41.0) | |
-| 18 | Pulses: a cluster summary dashboard | not started | |
+| 18 | Pulses: a cluster summary dashboard | done | |
 | 19 | Helm inspector: a revision's manifest, notes, values and changes (read-only: no rollback or uninstall) | done | |
 | 20 | Argo CD and Argo Rollouts: tables, managed resources, explain, refresh/sync/terminate | done | |
 | 21 | Plugins, hotkeys, session timeline | not started | |
@@ -685,10 +685,23 @@ snapshots and a kind run pasted into its PR.
   apps are fetched on `space`; folds survive `r`. No write keys in the tree.
 
 ### M18: Pulses
+- Done. Spec: `docs/superpowers/specs/2026-12-13-pulses-design.md`; plan:
+  `docs/superpowers/plans/2026-12-13-pulses.md`.
 - `:pulses`: one screen for the current context: per kind counts with ready/failing, node
   readiness, pods by phase, restarts in the last hour, recent Warning events, and CPU/memory
   from metrics-server when it is installed (says so when it isn't). Updates live from the
   existing watches; `enter` on a tile opens that view filtered to the faults.
+- Notes (done): `:pulses` / `:pulse`, pushed on top (`esc` returns), `pulses(<ns>|all)`.
+  A pure model (`model/pulses.rs`) counts each tile's rows by the tables' `Health` plus the
+  kind's breakdown, makes the headline (worst first; forbidden and loading tiles left out)
+  and folds Warning events by reason, namespace and object (summing their counts).
+  `app/pulses.rs` gives each tile and the events its own watch id (events with
+  `type=Warning`), routes rows, columns, health and the nodes' usage to them, and stops every
+  one on `esc`, another `:` command or a context switch (which reopens Pulses on the new
+  context). `ui/pulses.rs` wraps tiles by width (24 columns at least; up and down move by
+  the tiles drawn in a row), sizes each row of tiles by what it has to show, and cuts
+  warnings with `…`. `enter` on a warning opens its object's table filtered to `^name$`.
+  5k pods + 1k warnings: 0.43 ms a 200x60 frame in release (`tests/perf.rs`).
 
 ### M19: Helm inspector
 - Done, read-only. `:helm [ns]` lists releases (read from Helm's release Secrets, and

@@ -366,7 +366,20 @@ fn view_section(app: &App) -> Section {
             ]);
             "Xray".to_owned()
         }
-        Some(View::Pulses(_)) => "Pulses".to_owned(),
+        Some(View::Pulses(_)) => {
+            keys.extend([
+                ("← → ↑ ↓ h j k l", "move between the tiles, and from the last row down into the warnings"),
+                ("g G", "the first tile, the last warning"),
+                ("enter", "a tile: its table, faults only when any fail or progress; a warning: its object's table"),
+                ("r", "read every tile and the warnings again"),
+                ("esc", "back"),
+                ("✓ ◐ ✗ ●", "ok, progressing, failing, done: the health the tables colour rows by"),
+                ("↻N/1h", "pods with a container that restarted in the last hour"),
+                ("⟳", "the tile's watch dropped: its counts may be stale until it resumes"),
+                ("no access", "you may not list the kind; the headline leaves it out"),
+            ]);
+            "Pulses".to_owned()
+        }
         None => "Resources".to_owned(),
     };
     // Only while it does something, as the key grid.
@@ -440,6 +453,7 @@ pub fn sections(app: &App) -> Vec<Section> {
                 (":explain", "explain the selected row, as X does"),
                 (":diff", "an Argo CD app's resource's drift, as D does"),
                 (":xray", "one relations tree per object: :xray deploy [ns|all] (x: a row's)"),
+                (":pulses", "the cluster's health on one screen (also :pulse)"),
                 (":skin", "a color skin; :skin name sets it"),
                 (":config", "the settings in effect, and where each comes from"),
                 (":whatsnew", "what changed in each version (also :changelog)"),

@@ -5,6 +5,7 @@ pub mod explain;
 pub mod help;
 pub mod logs;
 pub mod overlay;
+pub mod pulses;
 pub mod table;
 pub mod text;
 pub mod theme;
@@ -51,6 +52,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     if prompt_h > 0 {
         draw_prompt(frame, prompt, app);
     }
+    let metrics = app.metrics_served();
     let (now, clock, forwards, scoped) = (app.now, app.clock, &app.forwards, app.namespace.as_deref());
     match app.views.last_mut() {
         Some(View::Table(t)) => {
@@ -61,8 +63,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         Some(View::Logs(l)) => logs::draw(frame.buffer_mut(), body, l),
         Some(View::Explain(e)) => explain::draw(frame.buffer_mut(), body, e),
         Some(View::Xray(x)) => xray::draw(frame.buffer_mut(), body, x),
-        // Drawn in its own module (M18 task 3); blank until then.
-        Some(View::Pulses(_)) => {}
+        Some(View::Pulses(p)) => pulses::draw(frame.buffer_mut(), body, p, now, metrics),
         None => {
             if let Some(name) = app.waiting_for() {
                 let line = Line::styled(crate::app::waiting_text(name), theme::label());
@@ -1079,7 +1080,14 @@ fn key_grid(app: &App) -> KeyGrid {
                 col(MEDIUM, [hint("r", "refresh", MEDIUM)]),
             ]);
         }
-        Some(View::Pulses(_)) | None => mv.push(col(ALWAYS, [command])),
+        Some(View::Pulses(_)) => {
+            mv.extend([
+                col(ALWAYS, [h("enter", "open"), command]),
+                col(ALWAYS, [h("←→↑↓", "move"), hint("esc", "back", ALWAYS)]),
+            ]);
+            look.push(col(HIGH, [hint("r", "refresh", HIGH)]));
+        }
+        None => mv.push(col(ALWAYS, [command])),
     }
     let writes = |c: &Vec<Col>| c.iter().flat_map(|c| &c.cells).filter(|h| h.write).count();
     let all = change.iter().map(|c| c.cells.len()).sum::<usize>();

@@ -1840,6 +1840,12 @@ impl App {
         id
     }
 
+    /// Whether the cluster serves usage: discovery found the metrics API,
+    /// or a probe got an answer since.
+    pub fn metrics_served(&self) -> bool {
+        self.registry.has_metrics() || self.probed
+    }
+
     /// The poll for the table on top, when it lists pods or nodes: every 15 s
     /// while metrics are served (and at once for a table that was not the one
     /// polled last), else a probe every 60 s in case they are installed
