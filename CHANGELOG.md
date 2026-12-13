@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.42.0 — Helm inspector: manifest, notes, values and changes
+- In a Helm release's history (`:helm`, then `enter` on a release), press `m` for the manifest Helm deployed, `n` for the chart's notes, and `v` for the values it was installed with (`a` adds the chart defaults).
+- Press `D` to see what changed since the previous revision — values and every object's YAML — or mark two revisions with `space` to compare any pair.
+- Values and Secret data stay masked (`••••`) until you press `x` in that view; leaving the view masks them again. Nothing is ever logged.
+- In every history view the deployed or current revision is now marked `◆`, so it can't be confused with a marked row (`●`).
+
 ## v0.41.0 — Xray: relations as a tree, both ways
 - Press `x` on a workload, Service, Argo CD app, Secret, ConfigMap, PVC or ServiceAccount (also from an Argo app's resources) to see its relations as a tree: Rollout/Deployment → ReplicaSets (stable, canary, active, preview, old) → pods → containers → the ConfigMaps, Secrets, PVCs and ServiceAccount they use, with the Services that select them.
 - On a Secret, ConfigMap, PVC or ServiceAccount, `x` shows who uses it — including workloads scaled to 0 and suspended CronJobs — so you can tell whether it's safe to change or delete.
