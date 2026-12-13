@@ -659,6 +659,8 @@ snapshots and a kind run pasted into its PR.
 ### M16: Pod tools
 - **Attach** (`a`) to a running container's main process (stdin/tty when the container has
   them), detach with a key that is never sent to the container; a guarded action like shell.
+- Dropped by the user (2026-12-13): attach (same as shell for them); wide columns and an
+  IMAGE column (not needed; spec `docs/superpowers/specs/2026-12-13-image-column-design.md`).
 - **Wide columns** (`ctrl-w`): the extra columns `kubectl get -o wide` shows (node, IPs,
   nominated node, images, selectors), per kind; remembered per view.
 - **PVC browser** (`b` on a PVC): starts a small helper pod in the PVC's namespace that

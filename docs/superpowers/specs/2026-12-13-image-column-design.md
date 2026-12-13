@@ -1,6 +1,6 @@
 # IMAGE column: which image and version is running
 
-Status: design (small change), chosen by the user on 2026-12-13 (M16 "wide columns" reworked:
+Status: **dropped** by the user on 2026-12-13 ("also this not needed"), before planning. Was: design (small change), chosen by the user on 2026-12-13 (M16 "wide columns" reworked:
 "mostly the image and which version is running"; option 1, an IMAGE column by default).
 
 ## Why
