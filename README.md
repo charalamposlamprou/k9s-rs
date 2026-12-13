@@ -32,7 +32,7 @@ Inspired by [k9s](https://github.com/derailed/k9s). This is an independent rewri
 - History: `h` on a Rollout, Deployment, StatefulSet or DaemonSet shows which images ran in
   each revision; `:helm` lists Helm releases and their revisions (without the `helm` binary),
   and on a revision `m`, `n`, `v` and `D` show its manifest, notes, values and what changed,
-  every value masked until you ask
+  values and Secret data masked until you ask
 - Snappy with thousands of pods: in a head-to-head with k9s and sofka it starts fastest,
   uses the least memory and filters fastest, and ties sofka on idle CPU
   ([benchmarks](docs/benchmarks/2026-12-11b-k9s-rs-vs-k9s-vs-sofka.md))
@@ -192,7 +192,7 @@ doesn't fit, it is a single line. `?` lists every key.
 | `E` | events of the selected object (a container row: of its pod), newest first, without the event's generated NAME (OBJECT says what each is about). Not on an events table |
 | `J` | jump to the controller that owns the selected object (pod to replicaset, replicaset to deployment), filtered to it; `esc` comes back. Not on namespaces, nodes or events |
 | `c` | copy the selected name to the clipboard (`pbcopy`, `wl-copy`, `xclip` or `xsel`; else the terminal's OSC 52, and the name is in the message either way). In an app's history: the deploy's compare link; in a workload's history: the revision's images, one per line; in a Helm release's history: the revision number |
-| `h` | history. On an Argo CD Application, in its table, its resources (the selected child app's, else the app's) or its explain: its deploy history, newest first, live; `●` marks the newest deploy when it is the revision the app is synced to. There `c` copies the compare link (what changed since the previous different revision) and `C` the commit link; nothing else acts on a deploy. On a Rollout, Deployment, StatefulSet or DaemonSet (in its table, its explain or its row among an app's resources): its revisions, and `c` copies a revision's images; on a Helm release (`:helm`): its revisions (see [Workload and Helm history](#workload-and-helm-history)). Works with `--readonly` |
+| `h` | history. On an Argo CD Application, in its table, its resources (the selected child app's, else the app's) or its explain: its deploy history, newest first, live; `◆` marks the newest deploy when it is the revision the app is synced to. There `c` copies the compare link (what changed since the previous different revision) and `C` the commit link; nothing else acts on a deploy. On a Rollout, Deployment, StatefulSet or DaemonSet (in its table, its explain or its row among an app's resources): its revisions, and `c` copies a revision's images; on a Helm release (`:helm`): its revisions (see [Workload and Helm history](#workload-and-helm-history)). Works with `--readonly` |
 | `F` (shift) | in YAML, describe, logs, explain and events: fullscreen, the view alone with no header, breadcrumb or key grid; `esc` or `F` again restores it. In other tables: port-forward the selected pod or service: pick one of its TCP ports (skipped when there is one; a pod declaring none asks for the port), then the local port (pre-filled with the same number, or the number + 8000 below 1024). A service forwards to a ready pod behind it |
 | `:config` | the settings in effect for the current context and where each comes from (`--readonly`, a `[[context]]` section by number and match, the top level of the file, or the default), the config file's path (or `not created yet`), and the aliases and guardrails. A document view: `/` searches, `w` wraps, `F` is fullscreen; `e` edits the file (see [Config file](#config-file)) |
 | `:can-i` | what you're allowed to do with the kind on top: a table of VERB, RESOURCE, ALLOWED (`yes`, `no`, or `unknown` when the review failed or took over 2 s) and REASON, for get, list, watch, create, update, patch and delete, and the subresources k9s-rs uses: `exec`, `log`, `portforward` and `eviction` on pods, `scale` on Deployments, StatefulSets, ReplicaSets and Rollouts, `status` on Rollouts. In the namespace shown (`all` namespaces too); a cluster-scoped kind (nodes) is asked cluster-wide. `:can-i delete pods [<namespace>\|all]` answers one question on the status line: `yes: you can delete pods in shop` or `no: you can't delete pods in shop` (`pods/exec` works too). Asks the API server for access reviews, which are answered and not stored, so it works with `--readonly` |
@@ -310,7 +310,7 @@ Everything is read from the Kubernetes objects: k9s-rs never calls Argo CD's API
   default; failed ones aren't recorded): DEPLOYED (when the sync finished, not when the
   workloads became healthy), REVISION (a commit's first 7, a tag or chart version as is; a
   multi-source app's first source, then `+N`), BY (`automated` or the user), TOOK, and SOURCE
-  (`<path or chart> @ <targetRevision>`). `●` marks the newest deploy when it is the
+  (`<path or chart> @ <targetRevision>`). `◆` marks the newest deploy when it is the
   revision the app is synced to (`status.sync.revision`); otherwise nothing is marked. It
   follows the app: a new deploy appears on top.
   `c` copies the compare link between the selected deploy and the previous one with a
@@ -433,7 +433,7 @@ among an Argo CD app's resources) lists its revisions, newest first, live
 Deployment's ReplicaSets, a StatefulSet's or DaemonSet's ControllerRevisions (only those it
 owns). REVISION, CREATED, IMAGES (the containers' images, the first then `+N`), PODS
 (`ready/replicas`, for ReplicaSets) and STATE: `stable`, `canary`, `aborted` or `old` for a
-canary Rollout (`active`, `preview` for a blue-green one), `current` or `old` otherwise; `●`
+canary Rollout (`active`, `preview` for a blue-green one), `current` or `old` otherwise; `◆`
 marks the one running. After a rollback the reused ReplicaSet keeps its own creation time, so
 CREATED can be older than the row below it. `c` copies the selected revision's images, one per
 line. Nothing else acts on a revision (rollback is Deployment's `ctrl-l`, as before).
@@ -445,7 +445,7 @@ in its explain (`rolled back` in place of the age after a rollback).
 `0`-`9` switch, as in a resource list): NAME, NAMESPACE, REVISION, STATUS, CHART, APP VERSION
 and UPDATED, the latest revision of each, live, as `helm list` has them (uninstalled ones kept
 with `--keep-history` are hidden). `enter` or `h` opens a release's revisions: REVISION,
-UPDATED, STATUS, CHART, APP VERSION and Helm's DESCRIPTION, `●` on the deployed one; `c` copies
+UPDATED, STATUS, CHART, APP VERSION and Helm's DESCRIPTION, `◆` on the deployed one; `c` copies
 the revision (for `helm rollback`). They are read from Helm's own records, the Secrets (and
 ConfigMaps, when you may read them) labelled `owner=helm`: no `helm` binary is run. A record
 holds the release's values, which may be secrets; for these lists k9s-rs decodes only the

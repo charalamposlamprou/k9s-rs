@@ -24,7 +24,9 @@ impl App {
     pub(super) fn open_helm_doc(&mut self, doc: HelmDoc) -> Vec<Effect> {
         let Some((t, row)) = self.selected() else { return Vec::new() };
         let TableMode::ReleaseHistory { namespace, name } = t.mode.clone() else { return Vec::new() };
-        if row.record.is_none() {
+        // Two marked compare those: each is checked for its record below.
+        let two_marked = doc == HelmDoc::Compare && t.model.marked_count() == 2;
+        if row.record.is_none() && !two_marked {
             self.flash_info(format!("revision {}'s record isn't known yet", row.name));
             return Vec::new();
         }

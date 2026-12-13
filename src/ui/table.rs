@@ -259,11 +259,12 @@ pub fn draw(
             let mark = if selected { dim(theme::cursor_tint(theme::marker())) } else { theme::marker() };
             buf.set_string(inner.x, y, "●", mark);
         }
-        // The current context (picker), namespace or deploy: marked in the lead, and bold.
+        // The current context (picker), namespace or deploy: marked in the lead, and bold. A
+        // history's is `◆`, so it never reads as a mark (`●`, in the gutter).
         if ((picker || history) && row.current) || (namespaces && scoped == Some(row.name.as_str())) {
             if inner.width > gutter + 1 {
                 let mark = if selected { dim(theme::cursor_tint(theme::marker())) } else { theme::marker() };
-                buf.set_string(body.x - LEAD + 1, y, "●", mark);
+                buf.set_string(body.x - LEAD + 1, y, if history { "◆" } else { "●" }, mark);
             }
             style = style.add_modifier(Modifier::BOLD);
         }

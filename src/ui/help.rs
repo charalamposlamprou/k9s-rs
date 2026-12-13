@@ -160,7 +160,7 @@ fn view_section(app: &App) -> Section {
             }
             TableMode::Releases => {
                 keys.extend([
-                    ("enter h", "history of the release: its revisions, newest first, ● on the deployed one"),
+                    ("enter h", "history of the release: its revisions, newest first, ◆ on the deployed one"),
                     ("c", "copy the release's name"),
                 ]);
                 "Helm releases (:helm)".to_owned()

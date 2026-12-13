@@ -9021,3 +9021,17 @@ fn a_revision_without_a_record_says_so() {
         assert_eq!(flashed(&app), "revision 3's record isn't known yet", "{k}");
     }
 }
+
+#[test]
+fn d_on_two_marked_revisions_needs_only_their_records() {
+    let mut app = helm_history(false, true);
+    let mut rows = helm_revisions(true);
+    Arc::make_mut(&mut rows[1]).record = None;
+    rows_arrive(&mut app, rows, true);
+    // 3 and 1 marked; the cursor on 2, whose record isn't known.
+    type_str(&mut app, "g j ");
+    type_str(&mut app, "k");
+    assert_eq!(top_table(&app).model.selected().unwrap().name, "2");
+    let (_, records) = release_fetch(&type_str(&mut app, "D"));
+    assert_eq!(records, ["secrets/sh.helm.release.v1.web.v1", "secrets/sh.helm.release.v1.web.v3"]);
+}

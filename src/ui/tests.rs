@@ -5087,12 +5087,12 @@ fn the_current_deploy_is_marked_only_when_it_is_the_synced_revision() {
     let mut app = argo_table("applications", std::slice::from_ref(&obj));
     keys(&mut app, "h");
     watched(&mut app, &obj);
-    assert!(!lead(&mut app).contains('●'), "{}", render_at(&mut app, 120, 8));
+    assert!(!lead(&mut app).contains('◆'), "{}", render_at(&mut app, 120, 8));
     obj["status"]["sync"]["revision"] = serde_json::json!("75e500a45dccde4f55b79a64e222e0eda9cf155e");
     watched(&mut app, &obj);
-    assert!(lead(&mut app).contains('●'), "{}", render_at(&mut app, 120, 8));
+    assert!(lead(&mut app).contains('◆'), "{}", render_at(&mut app, 120, 8));
     let second = render_at(&mut app, 120, 8).lines().nth(4).unwrap().chars().take(4).collect::<String>();
-    assert!(!second.contains('●'), "only the newest");
+    assert!(!second.contains('◆'), "only the newest");
 }
 
 // ---- a workload's and a Helm release's history -------------------------------
@@ -5296,6 +5296,13 @@ fn a_releases_history_offers_m_n_v_d_and_marks() {
     keys(&mut app, " j ");
     let screen = render_at(&mut app, 120, 10);
     assert!(screen.contains("[2 marked]"), "{screen}");
+    // The deployed revision's lead is `◆`; a mark is `●`, in the gutter.
+    let row = |rev: &str| {
+        screen.lines().find(|l| l.contains(&format!("  {rev}  "))).unwrap().trim_start_matches('"').to_owned()
+    };
+    assert!(row("3").starts_with("│●") && !row("3").contains('◆'), "{screen}");
+    assert!(row("2").starts_with("│  ◆") && !row("2").contains('●'), "{screen}");
+    assert!(row("1").starts_with("▌●"), "{screen}");
     insta::assert_snapshot!("helm_release_history_marked", screen);
 }
 

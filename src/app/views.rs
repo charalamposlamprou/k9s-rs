@@ -57,7 +57,7 @@ pub enum TableMode {
 
 impl TableMode {
     /// A history: rows are revisions (or deploys), newest first, the one
-    /// running led by `●`.
+    /// running led by `◆`.
     pub fn is_history(&self) -> bool {
         matches!(self, Self::AppHistory { .. } | Self::WorkloadHistory { .. } | Self::ReleaseHistory { .. })
     }
