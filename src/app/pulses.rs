@@ -10,7 +10,7 @@ use super::{App, Effect, View, ViewId};
 use crate::cluster::WatchParams;
 use crate::feed::WatchHealth;
 use crate::model::columns::ColumnSet;
-use crate::model::pulses::{TileKind, TileState, Warning, tally, warnings};
+use crate::model::pulses::{TileKind, TileState, Warning, deploying_into, tally, warnings};
 use crate::model::registry::{Registry, ResourceKind};
 use crate::model::table::TableModel;
 
@@ -66,9 +66,30 @@ pub struct PulseTile {
     /// The id of its watch (the same as its feed's).
     pub watch: ViewId,
     pub feed: TileFeed,
+    /// Argo CD apps in a namespace scope: the namespace whose apps it
+    /// counts, by where they deploy (its watch is across namespaces).
+    /// `None` counts every row the watch lists.
+    pub into: Option<String>,
 }
 
 impl PulseTile {
+    /// "Argo CD apps → shop" when it counts by destination, else the kind's.
+    pub fn title(&self) -> String {
+        match &self.into {
+            Some(ns) => format!("{} → {ns}", self.kind.title()),
+            None => self.kind.title().to_owned(),
+        }
+    }
+
+    /// The rows it counts.
+    fn rows(&self) -> Vec<crate::model::row::RowRef> {
+        let rows = self.feed.model.rows();
+        match &self.into {
+            Some(ns) => deploying_into(rows, ns),
+            None => rows.to_vec(),
+        }
+    }
+
     /// Where the tile stands as of `now` (Unix seconds).
     pub fn state(&self, now: i64) -> TileState {
         let f = &self.feed;
@@ -77,7 +98,7 @@ impl PulseTile {
         } else if !f.model.loaded() {
             TileState::Loading
         } else {
-            TileState::Ready(tally(self.kind, &f.model.columns, f.model.rows(), f.model.usage(), now))
+            TileState::Ready(tally(self.kind, &f.model.columns, &self.rows(), f.model.usage(), now))
         }
     }
 }
@@ -203,6 +224,16 @@ fn tile_resource(registry: &Registry, kind: TileKind) -> Option<ResourceKind> {
     registry.lookup_kind(group, name).cloned()
 }
 
+/// A tile of `kind` in `scope`, watched under `watch`, and the watch: the
+/// Argo CD apps tile, in a namespace, watches Applications in all of them
+/// and counts those deploying into it.
+fn start_tile(watch: ViewId, kind: TileKind, resource: ResourceKind, scope: Option<&String>) -> (PulseTile, Effect) {
+    let into = scope.filter(|_| kind == TileKind::ArgoApps).cloned();
+    let watch_scope = if into.is_some() { None } else { scope };
+    let (feed, effect) = TileFeed::start(watch, resource, watch_scope, None);
+    (PulseTile { kind, watch: feed.watch, feed, into }, effect)
+}
+
 impl App {
     /// `:pulses`: the view on top of what is open, its watches started; on
     /// a pulses view, that one read again (never a second copy).
@@ -232,9 +263,9 @@ impl App {
         let mut tiles = Vec::new();
         for kind in TileKind::ORDER {
             let Some(resource) = tile_resource(&self.registry, kind) else { continue };
-            let (feed, watch) = TileFeed::start(self.next_id(), resource, scope, None);
+            let (tile, watch) = start_tile(self.next_id(), kind, resource, scope);
             effects.push(watch);
-            tiles.push(PulseTile { kind, watch: feed.watch, feed });
+            tiles.push(tile);
         }
         let events = (self.registry.lookup_kind("", "Event").cloned())
             .unwrap_or_else(|| Registry::builtin().lookup("events").cloned().expect("builtin"));
@@ -271,9 +302,9 @@ impl App {
             let scope = p.scope.clone();
             let mut added = Vec::new();
             for (kind, resource) in missing {
-                let (feed, watch) = TileFeed::start(self.next_id(), resource, scope.as_ref(), None);
+                let (tile, watch) = start_tile(self.next_id(), kind, resource, scope.as_ref());
                 effects.push(watch);
-                added.push(PulseTile { kind, watch: feed.watch, feed });
+                added.push(tile);
             }
             let View::Pulses(p) = &mut self.views[i] else { continue };
             if added.is_empty() && p.tiles.len() == wanted.len() {
@@ -310,9 +341,49 @@ impl App {
             }
             Action::Enter => return self.pulses_enter(),
             Action::Refresh => return self.pulses_refresh(),
+            Action::Namespace(n) => return self.pulses_namespace(n),
             _ => {}
         }
         Vec::new()
+    }
+
+    /// The pulses watch `id` was refused. An Argo CD apps tile counting by
+    /// destination falls back to the Applications in its namespace, under a
+    /// new id (a late answer to the old watch lands nowhere); `None` if
+    /// `id` is no such tile, which then shows `no access`.
+    pub(super) fn pulses_refused(&mut self, id: ViewId) -> Option<Vec<Effect>> {
+        let (i, tile) = self.views.iter().enumerate().find_map(|(i, v)| match v {
+            View::Pulses(p) => p.tiles.iter().find(|t| t.watch == id && t.into.is_some()).map(|t| (i, t)),
+            _ => None,
+        })?;
+        let (kind, resource, scope) = (tile.kind, tile.feed.resource.clone(), tile.into.clone());
+        let watch = self.next_id();
+        let (feed, effect) = TileFeed::start(watch, resource, scope.as_ref(), None);
+        let View::Pulses(p) = &mut self.views[i] else { return None };
+        let tile = p.tiles.iter_mut().find(|t| t.watch == id)?;
+        *tile = PulseTile { kind, watch, feed, into: None };
+        self.dirty = true;
+        Some(vec![Effect::Unwatch(id), effect])
+    }
+
+    /// `0`-`9`: the namespace scope switched as tables switch it (`0` all,
+    /// `1`-`9` the namespaces beside the breadcrumb), and the pulses read
+    /// again in it, in place; the focus stays on its tile.
+    fn pulses_namespace(&mut self, n: u8) -> Vec<Effect> {
+        let ns = match n {
+            0 => None,
+            n => match self.favorites.get(n as usize - 1) {
+                Some(ns) => Some(ns.clone()),
+                None => return Vec::new(),
+            },
+        };
+        self.namespace = ns.clone();
+        let Some(View::Pulses(p)) = self.views.last_mut() else { return Vec::new() };
+        if p.scope == ns {
+            return Vec::new();
+        }
+        p.scope = ns;
+        self.pulses_refresh()
     }
 
     /// `r`: every watch stopped and started again under a new id (so a late
@@ -324,9 +395,15 @@ impl App {
         let (tiles, events, started) = self.pulse_feeds(scope.as_ref());
         effects.extend(started);
         if let Some(View::Pulses(p)) = self.views.last_mut() {
+            let focused = match p.focus {
+                PulseFocus::Tile(i) => p.tiles.get(i).map(|t| t.kind),
+                PulseFocus::Warning(_) => None,
+            };
             p.tiles = tiles;
             p.events = events;
-            if let PulseFocus::Tile(i) = p.focus {
+            if let Some(i) = focused.and_then(|k| p.tiles.iter().position(|t| t.kind == k)) {
+                p.focus = PulseFocus::Tile(i);
+            } else if let PulseFocus::Tile(i) = p.focus {
                 p.focus = PulseFocus::Tile(i.min(p.tiles.len().saturating_sub(1)));
             }
         }
@@ -335,8 +412,9 @@ impl App {
     }
 
     /// `enter`: on a tile, its kind's table in the same scope, faults only
-    /// when the tile has failing or progressing rows; on a warning, its
-    /// object's table, filtered to it.
+    /// when the tile has failing or progressing rows (the Argo CD apps
+    /// tile counting by destination: `:apps` in all namespaces, filtered to
+    /// the apps it counts); on a warning, its object's table, filtered to it.
     fn pulses_enter(&mut self) -> Vec<Effect> {
         let now = self.now;
         let Some(View::Pulses(p)) = self.views.last_mut() else { return Vec::new() };
@@ -347,9 +425,23 @@ impl App {
                 let Some(tile) = p.tiles.get(i) else { return Vec::new() };
                 let faults = matches!(tile.state(now), TileState::Ready(t) if t.warn + t.error > 0);
                 let (resource, scope) = (tile.feed.resource.clone(), p.scope.clone());
+                // Exactly the apps counted, by name, as a warning's filter.
+                let filter = (tile.into.is_some() && tile.feed.model.loaded()).then(|| {
+                    let mut names: Vec<String> = tile.rows().iter().map(|r| regex::escape(&r.name)).collect();
+                    names.sort();
+                    names.dedup();
+                    match &names[..] {
+                        [one] => format!("^{one}$"),
+                        _ => format!("^({})$", names.join("|")),
+                    }
+                });
+                let scope = if tile.into.is_some() { None } else { scope };
                 let effect = self.push_table(resource, scope, None, None);
                 if let Some(t) = self.top_table() {
                     t.model.set_faults_only(faults);
+                    if let Some(f) = &filter {
+                        t.model.set_filter(f);
+                    }
                 }
                 vec![effect]
             }

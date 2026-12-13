@@ -9577,7 +9577,8 @@ mod pulses_view {
             started,
             [(tile_id(&app, TileKind::ArgoApps), "applications"), (tile_id(&app, TileKind::Rollouts), "rollouts")]
         );
-        assert_eq!(w[0].2.as_deref(), Some("infra"));
+        assert_eq!(w[0].2, None, "Argo CD apps by destination: across namespaces");
+        assert_eq!(w[1].2.as_deref(), Some("infra"));
         assert_eq!(view(&app).focus, PulseFocus::Tile(1), "the focus stays on its tile");
         // Discovered again, the same: nothing new.
         let effects = app.update(AppEvent::Discovered { kinds: kinds_found, fresh: true });
@@ -9610,5 +9611,171 @@ mod pulses_view {
         let mut started: Vec<ViewId> = watches(&effects).into_iter().map(|(id, ..)| id).collect();
         started.sort_unstable();
         assert_eq!(started, tile_ids(&app));
+    }
+
+    // ---- scope ----
+
+    fn with_argo(ns: &str) -> App {
+        let (mut app, _) = pulses_in(ns, vec![argo_kind("Application", "applications")], false);
+        app.favorites = vec!["apps".into(), "shop".into()];
+        app
+    }
+
+    fn argo_tile(app: &App) -> &PulseTile {
+        view(app).tiles.iter().find(|t| t.kind == TileKind::ArgoApps).expect("argo tile")
+    }
+
+    /// An Argo CD Application in `argocd` deploying into `dest`.
+    fn argo_app(name: &str, dest: &str, health: Health) -> RowRef {
+        row_with(name, "argocd", |r| {
+            r.destination = Some(dest.into());
+            r.health = health;
+        })
+    }
+
+    #[test]
+    fn a_digit_rescopes_pulses_in_place() {
+        let mut app = with_argo("apps");
+        let old = tile_ids(&app);
+        let old_pods = tile_id(&app, TileKind::Pods);
+        tile_rows(&mut app, TileKind::Pods, vec![pod("a", Health::Ok)]);
+        type_str(&mut app, "l");
+        let depth = app.views.len();
+        let effects = type_str(&mut app, "2");
+        assert_eq!(app.views.len(), depth, "in place");
+        assert_eq!(unwatched(&effects), old, "every old tile and the events stopped");
+        assert_eq!(view(&app).title(), "pulses(shop)");
+        assert_eq!(app.namespace.as_deref(), Some("shop"), "the app's scope, as a table switch makes it");
+        let new = tile_ids(&app);
+        assert!(new.iter().all(|id| !old.contains(id)), "new ids: {new:?} vs {old:?}");
+        let w = watches(&effects);
+        let mut started: Vec<ViewId> = w.iter().map(|(id, ..)| *id).collect();
+        started.sort_unstable();
+        assert_eq!(started, new);
+        let scoped: Vec<_> = w.iter().filter(|(_, p, ..)| p != "nodes" && p != "applications").collect();
+        assert!(scoped.iter().all(|(_, _, ns, _)| ns.as_deref() == Some("shop")), "{w:?}");
+        assert_eq!(view(&app).focus, PulseFocus::Tile(1), "focus kept on the pods tile");
+        assert_eq!(view(&app).tiles[1].kind, TileKind::Pods);
+        assert_eq!(state(&app, TileKind::Pods), TileState::Loading, "loads again");
+        // A late answer to the old pods watch lands nowhere.
+        rows_to(&mut app, old_pods, vec![pod("ghost", Health::Error)]);
+        assert_eq!(state(&app, TileKind::Pods), TileState::Loading);
+        // The same namespace again: nothing to do.
+        assert!(type_str(&mut app, "2").is_empty());
+        // A key with no favorite: nothing.
+        assert!(type_str(&mut app, "7").is_empty());
+        assert_eq!(view(&app).title(), "pulses(shop)");
+        // 0: all namespaces.
+        let old = tile_ids(&app);
+        let effects = type_str(&mut app, "0");
+        assert_eq!(unwatched(&effects), old);
+        assert_eq!(view(&app).title(), "pulses(all)");
+        assert_eq!(app.namespace, None);
+        assert!(watches(&effects).iter().all(|(_, _, ns, _)| ns.is_none()));
+    }
+
+    #[test]
+    fn the_argo_tile_counts_apps_by_destination_in_a_namespace_scope() {
+        let mut app = with_argo("apps");
+        let w = watches(&type_str(&mut app, "r"));
+        let apps: Vec<_> = w.iter().filter(|(_, p, ..)| p == "applications").collect();
+        assert_eq!(apps.len(), 1);
+        assert_eq!(apps[0].2, None, "Applications watched in every namespace");
+        assert_eq!(argo_tile(&app).title(), "Argo CD apps → apps");
+        let rows = vec![
+            argo_app("web", "apps", Health::Ok),
+            argo_app("api", "apps", Health::Warn),
+            argo_app("infra", "kube-system", Health::Error),
+        ];
+        tile_rows(&mut app, TileKind::ArgoApps, rows.clone());
+        let TileState::Ready(t) = state(&app, TileKind::ArgoApps) else { panic!() };
+        assert_eq!((t.total, t.ok, t.warn, t.error), (2, 1, 1, 0));
+        // The rest stay by their own namespace.
+        assert!(w.iter().filter(|(_, p, ..)| p == "pods").all(|(_, _, ns, _)| ns.as_deref() == Some("apps")));
+        // All namespaces: every app, the plain title.
+        type_str(&mut app, "0");
+        assert_eq!(argo_tile(&app).title(), "Argo CD apps");
+        tile_rows(&mut app, TileKind::ArgoApps, rows);
+        let TileState::Ready(t) = state(&app, TileKind::ArgoApps) else { panic!() };
+        assert_eq!(t.total, 3);
+    }
+
+    #[test]
+    fn no_extra_watch_in_the_all_scope() {
+        let mut app = with_argo("apps");
+        type_str(&mut app, "0");
+        let w = watches(&type_str(&mut app, "r"));
+        assert_eq!(w.len(), view(&app).tiles.len() + 1, "{w:?}");
+        assert_eq!(w.iter().filter(|(_, p, ..)| p == "applications").count(), 1);
+    }
+
+    #[test]
+    fn a_refused_cluster_wide_list_falls_back_to_the_scope_namespace() {
+        let mut app = with_argo("apps");
+        let wide = tile_id(&app, TileKind::ArgoApps);
+        let forbidden = || WatchHealth::Forbidden { message: "no".into() };
+        let effects = app.update(AppEvent::WatchHealth { view: wide, health: forbidden() });
+        assert_eq!(unwatched(&effects), [wide]);
+        let w = watches(&effects);
+        assert_eq!(w.len(), 1, "{effects:?}");
+        assert_eq!((w[0].1.as_str(), w[0].2.as_deref()), ("applications", Some("apps")));
+        let narrow = tile_id(&app, TileKind::ArgoApps);
+        assert_eq!(w[0].0, narrow);
+        assert_ne!(narrow, wide);
+        assert_eq!(state(&app, TileKind::ArgoApps), TileState::Loading);
+        assert_eq!(argo_tile(&app).title(), "Argo CD apps", "its own namespace's apps, as before");
+        // Late rows for the refused watch: dropped.
+        rows_to(&mut app, wide, vec![argo_app("x", "apps", Health::Ok)]);
+        assert_eq!(state(&app, TileKind::ArgoApps), TileState::Loading);
+        // The apps in `apps`, whatever their destination.
+        let rows = vec![row_with("local", "apps", |r| r.destination = Some("elsewhere".into()))];
+        rows_to(&mut app, narrow, rows);
+        let TileState::Ready(t) = state(&app, TileKind::ArgoApps) else { panic!() };
+        assert_eq!(t.total, 1);
+        // Refused too: no access, and no more tries.
+        let effects = app.update(AppEvent::WatchHealth { view: narrow, health: forbidden() });
+        assert!(watches(&effects).is_empty() && unwatched(&effects).is_empty(), "{effects:?}");
+        assert_eq!(state(&app, TileKind::ArgoApps), TileState::Forbidden);
+    }
+
+    #[test]
+    fn enter_on_the_argo_tile_opens_those_apps_across_namespaces() {
+        let mut app = with_argo("apps");
+        tile_rows(
+            &mut app,
+            TileKind::ArgoApps,
+            vec![
+                argo_app("web", "apps", Health::Ok),
+                argo_app("api", "apps", Health::Warn),
+                argo_app("infra", "kube-system", Health::Error),
+            ],
+        );
+        let i = view(&app).tiles.iter().position(|t| t.kind == TileKind::ArgoApps).unwrap();
+        view_mut(&mut app).focus = PulseFocus::Tile(i);
+        let effects = app.update(key(KeyCode::Enter));
+        let w = watches(&effects);
+        assert_eq!((w[0].1.as_str(), w[0].2.as_deref()), ("applications", None), "{effects:?}");
+        let t = top_table(&app);
+        let filter = t.model.filter().map(|f| f.raw.clone()).unwrap();
+        assert_eq!(filter, "^(api|web)$");
+        assert!(t.model.faults_only(), "api progresses");
+        // Healthy apps only: faults off.
+        while !matches!(top(&app), View::Pulses(_)) {
+            app.update(key(KeyCode::Esc));
+        }
+        tile_rows(&mut app, TileKind::ArgoApps, vec![argo_app("web", "apps", Health::Ok)]);
+        app.update(key(KeyCode::Enter));
+        let t = top_table(&app);
+        assert_eq!(t.model.filter().map(|f| f.raw.as_str()), Some("^web$"));
+        assert!(!t.model.faults_only());
+        // In the all scope: as any tile, the table in that scope, unfiltered.
+        while !matches!(top(&app), View::Pulses(_)) {
+            app.update(key(KeyCode::Esc));
+        }
+        type_str(&mut app, "0");
+        tile_rows(&mut app, TileKind::ArgoApps, vec![argo_app("web", "apps", Health::Ok)]);
+        app.update(key(KeyCode::Enter));
+        assert!(top_table(&app).model.filter().is_none());
+        assert_eq!(top_table(&app).title(), "applications(all)");
     }
 }

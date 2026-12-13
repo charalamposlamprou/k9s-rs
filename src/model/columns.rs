@@ -406,6 +406,12 @@ impl ColumnSet {
             Projector::Builtin(Builtin::Event) => event_occurrences(obj),
             _ => None,
         };
+        let destination = match &self.projector {
+            Projector::Builtin(Builtin::Application) => {
+                obj.data.pointer("/spec/destination/namespace").and_then(|v| v.as_str()).map(str::to_owned)
+            }
+            _ => None,
+        };
         Row {
             key,
             namespace,
@@ -429,6 +435,7 @@ impl ColumnSet {
             tracked_app: crate::model::argo::managed::tracked_app_name(obj),
             record: None,
             occurrences,
+            destination,
         }
     }
 }

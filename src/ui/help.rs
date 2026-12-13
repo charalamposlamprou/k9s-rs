@@ -371,6 +371,8 @@ fn view_section(app: &App) -> Section {
                 ("← → ↑ ↓ h j k l", "move between the tiles, and from the last row down into the warnings"),
                 ("g G", "the first tile, the last warning"),
                 ("enter", "a tile: its table, faults only when any fail or progress; a warning: its object's table"),
+                ("0 1-9", "all namespaces, a namespace shown beside the breadcrumb: the pulses read again there"),
+                ("→ ns", "Argo CD apps deploying into ns (wherever they live); enter: just those, in :apps"),
                 ("r", "read every tile and the warnings again"),
                 ("esc", "back"),
                 ("✓ ◐ ✗ ●", "ok, progressing, failing, done: the health the tables colour rows by"),

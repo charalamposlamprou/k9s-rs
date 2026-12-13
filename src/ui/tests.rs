@@ -5916,13 +5916,45 @@ mod pulses {
     }
 
     #[test]
+    fn the_argo_tile_says_its_apps_deploy_into_the_namespace() {
+        let mut app = app("apps", false);
+        let mut kinds = crate::model::registry::Registry::builtin().kinds().to_vec();
+        kinds.push(argo("Application", "applications"));
+        app.update(AppEvent::Discovered { kinds, fresh: true });
+        keys(&mut app, ":pulses\n");
+        for kind in TileKind::ORDER {
+            if kind != TileKind::ArgoApps && kind != TileKind::Rollouts {
+                send(&mut app, kind, Vec::new());
+            }
+        }
+        let c = columns(&mut app, Some(TileKind::ArgoApps));
+        let argo_app = |name: &str, sync: &str, dest: &str, h: Health| {
+            let mut r = row(&c, "argocd", name, &[("SYNC", sync)], h);
+            r.destination = Some(dest.into());
+            r
+        };
+        let rows = vec![
+            argo_app("web", "Synced", "apps", Health::Ok),
+            argo_app("api", "OutOfSync", "apps", Health::Warn),
+            argo_app("infra", "Synced", "kube-system", Health::Ok),
+        ];
+        send(&mut app, TileKind::ArgoApps, rows);
+        events(&mut app, &[]);
+        let screen = render_at(&mut app, 120, 30);
+        assert!(screen.contains("Argo CD apps → apps 2"), "{screen}");
+        // The namespace keys, as over a table.
+        assert!(screen.contains("<0> all"), "{screen}");
+        insta::assert_snapshot!(screen);
+    }
+
+    #[test]
     fn help_has_a_pulses_section() {
         let mut app = mixed();
         keys(&mut app, "?");
         let screen = help_screen(&mut app);
         assert!(screen.lines().nth(1).is_some_and(|l| l.contains("Pulses")), "{screen}");
         let help = crate::ui::help_for(&app);
-        for k in ["enter", "r", "✓ ◐ ✗ ●", "↻", "⟳"] {
+        for k in ["enter", "r", "0 1-9", "→ ns", "✓ ◐ ✗ ●", "↻", "⟳"] {
             assert!(help.iter().any(|(key, _)| key.contains(k)), "{k}: {help:?}");
         }
         assert!(help.iter().any(|(k, w)| *k == ":pulses" && w.contains("health")), "{help:?}");

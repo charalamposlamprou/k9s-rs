@@ -159,6 +159,12 @@ pub fn tally(kind: TileKind, columns: &ColumnSet, rows: &[RowRef], usage: Option
     t
 }
 
+/// The Argo CD Applications among `rows` that deploy into `namespace`,
+/// wherever they live.
+pub fn deploying_into(rows: &[RowRef], namespace: &str) -> Vec<RowRef> {
+    rows.iter().filter(|r| r.destination.as_deref() == Some(namespace)).cloned().collect()
+}
+
 /// Whole percent of `total` that `used` is, rounded, capped at `u8::MAX`.
 fn pct(used: u128, total: u128) -> u8 {
     ((used * 100 + total / 2) / total).min(u8::MAX as u128) as u8

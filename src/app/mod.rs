@@ -1434,6 +1434,11 @@ impl App {
                 }
             }
             AppEvent::WatchHealth { view, health } => {
+                if matches!(health, WatchHealth::Forbidden { .. })
+                    && let Some(effects) = self.pulses_refused(view)
+                {
+                    return effects;
+                }
                 if let Some(feed) = self.tile_feed(view) {
                     feed.health = health;
                     self.dirty = true;
