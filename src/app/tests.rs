@@ -7462,7 +7462,7 @@ fn a_revision_or_release_is_not_an_object_so_object_keys_only_say_so() {
                 type_str(app, "\n");
                 rows_arrive(app, three_revisions(), true);
             },
-            "a revision isn't an object: c copies its number",
+            "a revision isn't an object: m, n, v and D show it, c copies its number",
         ),
     ];
     for (plural, open, said) in open {
@@ -7470,7 +7470,11 @@ fn a_revision_or_release_is_not_an_object_so_object_keys_only_say_so() {
             let mut app = workloads(plural, &[workload("apps", "Deployment", "web")], readonly);
             open(&mut app);
             let depth = app.views.len();
-            let mut object_keys = vec!["y", "d", "X", "E", "l", "p", "e", "s", "r", "R", "t", "J", "F", "a", " "];
+            let mut object_keys = vec!["y", "d", "X", "E", "l", "p", "e", "s", "r", "R", "t", "J", "F", "a"];
+            // A release's revisions are marked, to compare two.
+            if !said.contains("D show it") {
+                object_keys.push(" ");
+            }
             if plural == "deployments" || depth == 2 {
                 object_keys.push("\n");
             }
@@ -8748,5 +8752,272 @@ mod xray_view {
         assert!(type_str(&mut app, "x").is_empty());
         assert_eq!(flash(&app), "Deployment/web is in cluster https://prod.example.com:6443, not this one");
         assert!(matches!(app.top(), Some(View::Table(_))));
+    }
+}
+
+// ---- Helm inspector (m, n, v, D on a release's revision) ------------------------
+
+const HELM_SECRET: &str = "s3cr3t-value";
+
+/// Release web's revisions 3, 2 and 1, newest first, as the history's
+/// feed sends them: records in Secrets (`secret`) or ConfigMaps.
+fn helm_revisions(secret: bool) -> Vec<RowRef> {
+    [3, 2, 1]
+        .into_iter()
+        .map(|v: i64| {
+            Arc::new(Row {
+                key: v.to_string(),
+                namespace: "shop".into(),
+                name: v.to_string(),
+                cells: vec![v.to_string(), "-".into(), "superseded".into(), "web-1.0.0".into(), "1".into(), "-".into()]
+                    .into(),
+                record: Some(Box::new(helm::RecordRef { secret, name: format!("sh.helm.release.v1.web.v{v}") })),
+                ..Row::default()
+            })
+        })
+        .collect()
+}
+
+/// `:helm`, enter on web: its history, three revisions.
+fn helm_history(readonly: bool, secret: bool) -> App {
+    let mut app = workloads("pods", &[], readonly);
+    type_str(&mut app, ":helm\n");
+    rows_arrive(&mut app, helm_rows(), true);
+    type_str(&mut app, "j\n");
+    rows_arrive(&mut app, helm_revisions(secret), true);
+    app
+}
+
+/// Web's `revision`, as decoding its record gives it: the secret in the
+/// user's values, the manifest's Secret and the notes.
+fn release_detail(revision: i64, tag: &str) -> helm::ReleaseDetail {
+    use base64::Engine;
+    let release = serde_json::json!({
+        "name": "web", "namespace": "shop", "version": revision,
+        "info": {"status": "deployed", "notes": format!("Password: {HELM_SECRET}")},
+        "chart": {"values": {"image": {"repository": "nginx", "tag": "1.0"}, "password": ""}},
+        "config": {"image": {"tag": tag}, "password": HELM_SECRET},
+        "manifest": format!(
+            "---\napiVersion: v1\nkind: Secret\nmetadata:\n  name: db\n  namespace: shop\nstringData:\n  password: {HELM_SECRET}\n\
+             ---\napiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: web\n  namespace: shop\ndata:\n  tag: \"{tag}\"\n"
+        ),
+    });
+    let record: kube::core::DynamicObject = serde_json::from_value(serde_json::json!({
+        "apiVersion": "v1", "kind": "ConfigMap",
+        "metadata": {"name": format!("sh.helm.release.v1.web.v{revision}"), "namespace": "shop",
+            "labels": {"owner": "helm", "name": "web", "version": revision.to_string(), "status": "deployed"}},
+        "data": {"release": base64::engine::general_purpose::STANDARD.encode(release.to_string())},
+    }))
+    .unwrap();
+    helm::decode_detail(&record).unwrap()
+}
+
+/// The view and the records a `FetchRelease` asks for, as `kind/name`.
+fn release_fetch(effects: &[Effect]) -> (ViewId, Vec<String>) {
+    let [Effect::FetchRelease { view, records }] = effects else { panic!("{effects:?}") };
+    for r in records {
+        assert_eq!(r.namespace.as_deref(), Some("shop"));
+    }
+    (*view, records.iter().map(|r| format!("{}/{}", r.kind.plural, r.name)).collect())
+}
+
+fn helm_doc(app: &App) -> String {
+    text_view(app).lines.join("\n")
+}
+
+#[test]
+fn m_n_and_v_open_the_selected_revisions_documents_masked() {
+    let docs = [
+        ("m", "manifest: web rev 3", "  password: ••••"),
+        ("n", "notes: web rev 3", "Password: ••••"),
+        ("v", "values: web rev 3 (user)", "password: ••••"),
+    ];
+    for (k, title, masked) in docs {
+        for readonly in [false, true] {
+            let mut app = helm_history(readonly, true);
+            let (view, records) = release_fetch(&type_str(&mut app, k));
+            assert_eq!(records, ["secrets/sh.helm.release.v1.web.v3"], "{k}");
+            assert!(text_view(&app).loading);
+            assert_eq!(text_view(&app).title(), title, "titled while it loads");
+            app.update(AppEvent::Release { view, details: Ok(vec![release_detail(3, "1.1")]) });
+            let t = text_view(&app);
+            assert!(!t.loading);
+            assert_eq!(t.title(), title);
+            assert_eq!(crumbs(&app).last().unwrap(), title);
+            assert!(helm_doc(&app).contains(masked), "{k}: {}", helm_doc(&app));
+            assert!(!helm_doc(&app).contains(HELM_SECRET), "{k}: {}", helm_doc(&app));
+            // A document: / searches, w wraps; nothing to edit.
+            assert!(type_str(&mut app, "e").is_empty());
+            type_str(&mut app, "w");
+            assert!(text_view(&app).wrap);
+            app.update(key(KeyCode::Esc));
+            assert!(matches!(top_table(&app).mode, TableMode::ReleaseHistory { .. }), "{k}");
+        }
+    }
+    // On another revision: that one's.
+    let mut app = helm_history(false, true);
+    type_str(&mut app, "j");
+    assert_eq!(release_fetch(&type_str(&mut app, "m")).1, ["secrets/sh.helm.release.v1.web.v2"]);
+}
+
+#[test]
+fn a_configmap_stored_release_is_read_from_its_configmaps() {
+    let mut app = helm_history(false, false);
+    let (view, records) = release_fetch(&type_str(&mut app, "v"));
+    assert_eq!(records, ["configmaps/sh.helm.release.v1.web.v3"]);
+    app.update(AppEvent::Release { view, details: Ok(vec![release_detail(3, "1.1")]) });
+    assert!(helm_doc(&app).contains("password: ••••"));
+    app.update(key(KeyCode::Esc));
+    let (_, records) = release_fetch(&type_str(&mut app, "D"));
+    assert_eq!(records, ["configmaps/sh.helm.release.v1.web.v2", "configmaps/sh.helm.release.v1.web.v3"]);
+}
+
+#[test]
+fn x_reveals_after_asking_x_again_masks_and_leaving_masks() {
+    let mut app = helm_history(false, true);
+    let (view, _) = release_fetch(&type_str(&mut app, "v"));
+    app.update(AppEvent::Release { view, details: Ok(vec![release_detail(3, "1.1")]) });
+    assert!(type_str(&mut app, "x").is_empty());
+    let Some(Overlay::Confirm(c)) = &app.overlay else { panic!("asks first") };
+    assert!(!c.lines.join(" ").contains(HELM_SECRET));
+    assert!(confirm_yes(&mut app).is_empty(), "nothing fetched: it is here");
+    assert!(helm_doc(&app).contains(&format!("password: {HELM_SECRET}")), "{}", helm_doc(&app));
+    assert_eq!(text_view(&app).title(), "values: web rev 3 (user)", "the title never shows a value");
+    assert!(app.flash.as_ref().is_none_or(|f| !f.text.contains(HELM_SECRET)));
+    // x again: masked, without asking.
+    assert!(type_str(&mut app, "x").is_empty());
+    assert!(app.overlay.is_none());
+    assert!(!helm_doc(&app).contains(HELM_SECRET));
+    // Revealed, then left for another view: masked when back.
+    type_str(&mut app, "x");
+    confirm_yes(&mut app);
+    assert!(helm_doc(&app).contains(HELM_SECRET));
+    type_str(&mut app, ":whatsnew\n");
+    assert!(!matches!(app.top(), Some(View::Text(t)) if t.helm.is_some()));
+    for v in &app.views {
+        if let View::Text(t) = v {
+            assert!(!t.lines.join("\n").contains(HELM_SECRET), "{}", t.title());
+        }
+    }
+    app.update(key(KeyCode::Esc));
+    assert_eq!(text_view(&app).title(), "values: web rev 3 (user)");
+    assert!(!helm_doc(&app).contains(HELM_SECRET));
+    // Closed: the revision is gone with its view.
+    app.update(key(KeyCode::Esc));
+    assert!(app.views.iter().all(|v| !matches!(v, View::Text(_))));
+}
+
+#[test]
+fn a_toggles_user_and_computed_values_and_only_there() {
+    let mut app = helm_history(false, true);
+    let (view, _) = release_fetch(&type_str(&mut app, "v"));
+    app.update(AppEvent::Release { view, details: Ok(vec![release_detail(3, "1.1")]) });
+    assert!(!helm_doc(&app).contains("repository"));
+    assert!(type_str(&mut app, "a").is_empty(), "nothing fetched");
+    assert_eq!(text_view(&app).title(), "values: web rev 3 (computed)");
+    assert!(helm_doc(&app).contains("repository: ••••"), "{}", helm_doc(&app));
+    assert!(!helm_doc(&app).contains(HELM_SECRET));
+    // Revealed, both stay as they were set.
+    type_str(&mut app, "x");
+    confirm_yes(&mut app);
+    assert!(helm_doc(&app).contains("repository: nginx"), "{}", helm_doc(&app));
+    type_str(&mut app, "a");
+    assert_eq!(text_view(&app).title(), "values: web rev 3 (user)");
+    assert!(helm_doc(&app).contains(HELM_SECRET));
+    assert!(!helm_doc(&app).contains("repository"));
+    // Elsewhere a says what it is for.
+    app.update(key(KeyCode::Esc));
+    let (view, _) = release_fetch(&type_str(&mut app, "m"));
+    app.update(AppEvent::Release { view, details: Ok(vec![release_detail(3, "1.1")]) });
+    let before = helm_doc(&app);
+    assert!(type_str(&mut app, "a").is_empty());
+    assert_eq!(flashed(&app), "a works in values only: the user's values, or computed with the chart's");
+    assert_eq!(helm_doc(&app), before);
+}
+
+#[test]
+fn r_reads_the_records_again_keeping_what_is_shown_how() {
+    let mut app = helm_history(false, true);
+    type_str(&mut app, "j");
+    let (view, records) = release_fetch(&type_str(&mut app, "D"));
+    let details = || Ok(vec![release_detail(1, "1.0"), release_detail(2, "1.1")]);
+    // The previous revision first.
+    assert_eq!(records, ["secrets/sh.helm.release.v1.web.v1", "secrets/sh.helm.release.v1.web.v2"]);
+    app.update(AppEvent::Release { view, details: details() });
+    type_str(&mut app, "x");
+    confirm_yes(&mut app);
+    let (again, records2) = release_fetch(&type_str(&mut app, "r"));
+    assert_eq!((again, &records2), (view, &records));
+    assert!(text_view(&app).loading);
+    app.update(AppEvent::Release { view, details: details() });
+    assert!(!text_view(&app).loading);
+    assert!(helm_doc(&app).contains("+ image.tag: 1.1"), "still revealed: {}", helm_doc(&app));
+    // A failed read says why, and keeps nothing.
+    type_str(&mut app, "r");
+    app.update(AppEvent::Release { view, details: Err("timed out".into()) });
+    assert_eq!(text_view(&app).error.as_deref(), Some("timed out"));
+    assert!(text_view(&app).helm.as_ref().unwrap().details.is_empty());
+}
+
+#[test]
+fn d_compares_with_the_previous_revision_masked() {
+    for readonly in [false, true] {
+        let mut app = helm_history(readonly, true);
+        let (view, records) = release_fetch(&type_str(&mut app, "D"));
+        assert_eq!(records, ["secrets/sh.helm.release.v1.web.v2", "secrets/sh.helm.release.v1.web.v3"]);
+        assert_eq!(text_view(&app).title(), "compare: web rev 2 → 3");
+        app.update(AppEvent::Release { view, details: Ok(vec![release_detail(2, "1.0"), release_detail(3, "1.1")]) });
+        let doc = helm_doc(&app);
+        assert!(doc.starts_with("Values (user)\n  - image.tag: ••••\n  + image.tag: ••••"), "{doc}");
+        assert!(doc.contains("ConfigMap shop/web"), "{doc}");
+        assert!(!doc.contains(HELM_SECRET), "{doc}");
+        // a is for values.
+        type_str(&mut app, "a");
+        assert_eq!(text_view(&app).title(), "compare: web rev 2 → 3");
+    }
+}
+
+#[test]
+fn d_with_two_marked_revisions_compares_those_older_first() {
+    let mut app = helm_history(false, true);
+    // space marks and moves down: 3, then 1.
+    type_str(&mut app, " j ");
+    assert_eq!(top_table(&app).model.marked_count(), 2);
+    let (_, records) = release_fetch(&type_str(&mut app, "D"));
+    assert_eq!(records, ["secrets/sh.helm.release.v1.web.v1", "secrets/sh.helm.release.v1.web.v3"]);
+    assert_eq!(text_view(&app).title(), "compare: web rev 1 → 3");
+    app.update(key(KeyCode::Esc));
+    // One, or three: not two to compare.
+    for (marks, n) in [("k ", 3), ("g ", 1)] {
+        if n == 1 {
+            app.update(ctrl('\\'));
+        }
+        type_str(&mut app, marks);
+        app.flash = None;
+        assert!(type_str(&mut app, "D").is_empty());
+        assert_eq!(flashed(&app), format!("space marks two revisions to compare: {n} marked"));
+        assert_eq!(app.views.len(), 2);
+    }
+}
+
+#[test]
+fn d_on_the_first_revision_says_there_is_none_before_it() {
+    let mut app = helm_history(false, true);
+    type_str(&mut app, "G");
+    assert!(type_str(&mut app, "D").is_empty());
+    assert_eq!(flashed(&app), "web rev 1 has no earlier revision to compare it with (space marks two to compare).");
+    assert_eq!(app.views.len(), 2);
+    // m, n and v on it work.
+    assert_eq!(release_fetch(&type_str(&mut app, "n")).1, ["secrets/sh.helm.release.v1.web.v1"]);
+}
+
+#[test]
+fn a_revision_without_a_record_says_so() {
+    let mut app = helm_history(false, true);
+    rows_arrive(&mut app, three_revisions(), true);
+    for k in ["m", "n", "v", "D"] {
+        app.flash = None;
+        assert!(type_str(&mut app, k).is_empty(), "{k}");
+        assert_eq!(flashed(&app), "revision 3's record isn't known yet", "{k}");
     }
 }

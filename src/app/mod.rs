@@ -5,6 +5,7 @@
 pub mod command;
 mod config_view;
 mod explain;
+mod helm_docs;
 pub mod keymap;
 pub mod overlay;
 pub mod prompt;
@@ -47,8 +48,8 @@ use keymap::Action;
 use overlay::{Confirm, ForwardChoice, ForwardStart, HelpState, Input, InputFor, Overlay, Pending, PickFor, Picker};
 use prompt::{Args, Prompt, PromptKind};
 pub use views::{
-    ExplainView, LogLine, LogView, ObjectRef, TableMode, TableView, TextKind, TextView, View, XrayView,
-    combined_selector, explain_title,
+    ExplainView, HelmDoc, HelmText, LogLine, LogView, ObjectRef, TableMode, TableView, TextKind, TextView, View,
+    XrayView, combined_selector, explain_title,
 };
 
 pub type ViewId = u64;
@@ -219,6 +220,12 @@ pub enum AppEvent {
         view: ViewId,
         generation: u64,
         rows: Result<Vec<Usage>, String>,
+    },
+    /// The records a Helm document view asked for, decoded, in its order
+    /// (or why not). Their `Debug` prints none of their content.
+    Release {
+        view: ViewId,
+        details: Result<Vec<helm::ReleaseDetail>, String>,
     },
     /// YAML or describe output.
     Text {
@@ -694,6 +701,12 @@ pub enum Effect {
         view: ViewId,
         app: Box<ObjectRef>,
         target: Box<ObjectRef>,
+    },
+    /// Gets a Helm revision's record (`D`: two, older first) for the
+    /// document view `view`; the answer is [`AppEvent::Release`].
+    FetchRelease {
+        view: ViewId,
+        records: Vec<ObjectRef>,
     },
     /// Asks the access reviews of a `:can-i` table, for the text view
     /// `view`; the answer is [`AppEvent::Text`].
@@ -1212,6 +1225,7 @@ impl App {
     pub fn update(&mut self, event: AppEvent) -> Vec<Effect> {
         let before = self.view_kind();
         let mut effects = self.handle(event);
+        self.mask_left_helm_docs();
         // Fullscreen holds only while you stay in that kind of view.
         if self.view_kind() != before {
             self.fullscreen = false;
@@ -1443,19 +1457,12 @@ impl App {
                     }
                 }
             }
+            AppEvent::Release { view, details } => self.release_read(view, details),
             AppEvent::Text { view, text } => {
                 if let Some(View::Text(t)) = self.views.iter_mut().find(|v| v.id() == view) {
                     t.loading = false;
                     match text {
-                        Ok(s) => {
-                            t.lines = s.lines().map(str::to_owned).collect();
-                            t.error = None;
-                            let raw = t.search.as_ref().map(|s| s.raw.clone());
-                            if let Some(raw) = raw {
-                                t.set_search(&raw);
-                            }
-                            t.scroll(0);
-                        }
+                        Ok(s) => t.set_text(&s),
                         Err(e) => t.error = Some(e),
                     }
                     self.dirty = true;
@@ -2007,6 +2014,9 @@ impl App {
         }
         let page = self.page.max(1) as isize;
         let resource_table = self.top_table().is_none_or(|t| t.mode == TableMode::Resource);
+        // A release's revisions too: two marked are compared.
+        let markable =
+            resource_table || self.top_table().is_some_and(|t| matches!(t.mode, TableMode::ReleaseHistory { .. }));
         let refused = self.top_table().is_some_and(|t| matches!(t.health, WatchHealth::Forbidden { .. }));
         let model = self.top_table().map(|t| &mut t.model);
         match action {
@@ -2098,8 +2108,9 @@ impl App {
             }
             // Not a change to the cluster: allowed read-only.
             Action::PortForward => return self.plan_forward(),
-            // Marks are for resource lists, not contexts or containers.
-            Action::Mark | Action::MarkRange | Action::ClearMarks if !resource_table => {}
+            // Marks are for resource lists (and a release's revisions), not
+            // contexts or containers.
+            Action::Mark | Action::MarkRange | Action::ClearMarks if !markable => {}
             // A refused table's rows are out of sight.
             Action::Mark | Action::MarkRange if refused => {}
             Action::Mark => model.into_iter().for_each(TableModel::toggle_mark),
@@ -2614,6 +2625,9 @@ impl App {
     }
 
     fn text_action(&mut self, action: Action) -> Vec<Effect> {
+        if let Some(effects) = self.helm_doc_key(action) {
+            return effects;
+        }
         let Some(View::Text(t)) = self.views.last_mut() else { return Vec::new() };
         let page = t.height.max(1) as isize;
         match action {
@@ -2906,6 +2920,9 @@ impl App {
             Pending::Edit(target) => vec![self.edit_effect(target)],
             Pending::Shell { namespace, pod, containers } => self.shell(namespace, pod, containers),
             Pending::Reveal { view } => {
+                if self.helm_revealed(view) {
+                    return Vec::new();
+                }
                 if let Some(View::Text(t)) = self.views.last_mut()
                     && t.id == view
                 {
@@ -4010,13 +4027,19 @@ impl App {
         }
     }
 
-    /// A key in a release's history: `c` copies the revision (for `helm
-    /// rollback`); a key about an object says a revision isn't one.
+    /// A key in a release's history: `m`, `n`, `v` show the revision's
+    /// manifest, notes and values, `D` what changed; `c` copies the
+    /// revision (for `helm rollback`); a key about an object says a
+    /// revision isn't one.
     fn release_revision_key(&mut self, action: Action) -> Option<Vec<Effect>> {
         match action {
+            Action::Manifest => Some(self.open_helm_doc(HelmDoc::Manifest)),
+            Action::Notes => Some(self.open_helm_doc(HelmDoc::Notes)),
+            Action::Values => Some(self.open_helm_doc(HelmDoc::Values)),
+            Action::Drift => Some(self.open_helm_doc(HelmDoc::Compare)),
             Action::History => Some(Vec::new()),
             a if object_key(a) => {
-                self.flash_info("a revision isn't an object: c copies its number");
+                self.flash_info("a revision isn't an object: m, n, v and D show it, c copies its number");
                 Some(Vec::new())
             }
             _ => None,
@@ -4119,6 +4142,7 @@ impl App {
             wrap: false,
             search: None,
             reveal_match: false,
+            helm: None,
         }));
         vec![Effect::Fetch { view: id, target: Box::new(target), what }]
     }
@@ -4178,6 +4202,7 @@ impl App {
             wrap: false,
             search: None,
             reveal_match: false,
+            helm: None,
         }));
         Some(vec![Effect::FetchDrift { view: id, app: Box::new(app), target: Box::new(target) }])
     }

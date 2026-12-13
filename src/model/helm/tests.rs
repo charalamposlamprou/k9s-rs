@@ -493,3 +493,23 @@ fn the_store_never_prints_a_record_waiting_to_be_decoded() {
     store.relisted(false);
     assert!(!format!("{store:?}").contains(SECRET));
 }
+
+#[test]
+fn a_revision_row_names_its_record_the_secret_before_a_configmap() {
+    let records = vec![
+        secret("shop", "web", 2, "1.1.0", "deployed"),
+        configmap("shop", "web", 2, "1.1.0", "deployed"),
+        configmap("shop", "web", 1, "1.0.0", "superseded"),
+    ];
+    let history = release_history_rows(&records, "shop", "web");
+    let refs: Vec<_> = history.iter().map(|r| r.record.as_deref().cloned()).collect();
+    assert_eq!(
+        refs,
+        [
+            Some(RecordRef { secret: true, name: "sh.helm.release.v1.web.v2".into() }),
+            Some(RecordRef { secret: false, name: "web.v1".into() }),
+        ]
+    );
+    // The release list's rows are releases: no record.
+    assert!(release_rows(&records).iter().all(|r| r.record.is_none()));
+}

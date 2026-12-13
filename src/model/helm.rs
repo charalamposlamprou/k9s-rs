@@ -29,6 +29,14 @@ pub use detail::{
     notes_title, values_doc, values_title,
 };
 
+/// Where a revision's record is: a Secret (Helm's default) or a ConfigMap,
+/// by name in the release's namespace.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordRef {
+    pub secret: bool,
+    pub name: String,
+}
+
 /// The most of a gzipped record decoded: far more than any release (a
 /// Secret holds at most 1 MiB), so a hostile one can't fill memory.
 const MAX_RECORD: u64 = 64 << 20;
@@ -178,6 +186,8 @@ struct Kept {
     release: String,
     version: i64,
     secret: bool,
+    /// The record's own name.
+    object: String,
     /// The `status` label.
     status: String,
     created: Option<i64>,
@@ -196,6 +206,7 @@ impl Kept {
             release: release.to_owned(),
             version,
             secret: is_secret(obj),
+            object: obj.metadata.name.clone().unwrap_or_default(),
             status: label(obj, "status").unwrap_or_default().to_owned(),
             created: obj.metadata.creation_timestamp.as_ref().map(|t| t.0.as_second()),
             info: None,
@@ -448,6 +459,7 @@ impl Releases {
                     created: r.created,
                     health: health(&info.status),
                     current: info.status == "deployed",
+                    record: Some(Box::new(RecordRef { secret: r.secret, name: r.object.clone() })),
                     ..Row::default()
                 })
             })

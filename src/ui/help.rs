@@ -3,7 +3,7 @@
 //! (see [`KindKeys`]), so the two can't drift apart; a test checks that
 //! every key the grid offers is listed here.
 
-use crate::app::{App, TableMode, TextKind, View};
+use crate::app::{App, HelmDoc, TableMode, TextKind, View};
 use crate::model::registry::ResourceKind;
 use crate::model::revisions::WorkloadKind;
 
@@ -166,7 +166,14 @@ fn view_section(app: &App) -> Section {
                 "Helm releases (:helm)".to_owned()
             }
             TableMode::ReleaseHistory { name, .. } => {
-                keys.push(("c", "copy the revision's number (as helm rollback takes it)"));
+                keys.extend([
+                    ("m", "manifest: every object Helm deployed for the revision, Secret values masked"),
+                    ("n", "notes: the chart's notes, the values set masked"),
+                    ("v", "values: the values set for the revision, keys shown, every value masked"),
+                    ("D", "compare the revision with the one before it, or the two marked: values by path, objects by line"),
+                    ("space", "mark the revision and move down: with two marked, D compares those"),
+                    ("c", "copy the revision's number (as helm rollback takes it)"),
+                ]);
                 format!("History of release {name}")
             }
             TableMode::Containers { .. } => {
@@ -264,7 +271,18 @@ fn view_section(app: &App) -> Section {
             if t.target.kind.is("", "secrets") && matches!(t.what, TextKind::Yaml { .. }) {
                 keys.push(("x", "reveal or mask the Secret's values"));
             }
-            if t.what == TextKind::Config {
+            if let Some(h) = &t.helm {
+                keys.extend([
+                    ("x", "reveal (asks first) or mask the values, in this view only; leaving it masks them"),
+                    ("r", "re-read the revision's record from the cluster"),
+                ]);
+                if h.doc == HelmDoc::Values {
+                    keys.push((
+                        "a",
+                        "computed: the chart's defaults with the values set merged in, or the user's alone",
+                    ));
+                }
+            } else if t.what == TextKind::Config {
                 keys.push(("e", "edit the config file; applied when saved, never saved broken"));
             } else if t.what == TextKind::Drift {
                 keys.push(("r", "compare again: the app and the object fetched again"));
@@ -281,6 +299,7 @@ fn view_section(app: &App) -> Section {
                 TextKind::WhatsNew => "What's new".to_owned(),
                 TextKind::Drift => "Drift".to_owned(),
                 TextKind::CanI => "Can I".to_owned(),
+                TextKind::Helm(_) => "Helm revision".to_owned(),
             }
         }
         Some(View::Logs(l)) => {

@@ -108,28 +108,29 @@ pub fn decode_detail(record: &DynamicObject) -> Option<ReleaseDetail> {
 }
 
 /// `manifest: web rev 3`.
-pub fn manifest_title(d: &ReleaseDetail) -> String {
-    format!("manifest: {} rev {}", d.release, d.revision)
+pub fn manifest_title(release: &str, revision: i64) -> String {
+    format!("manifest: {release} rev {revision}")
 }
 
 /// `notes: web rev 3`.
-pub fn notes_title(d: &ReleaseDetail) -> String {
-    format!("notes: {} rev {}", d.release, d.revision)
+pub fn notes_title(release: &str, revision: i64) -> String {
+    format!("notes: {release} rev {revision}")
 }
 
 /// `values: web rev 3 (user)`, or `(computed)`.
-pub fn values_title(d: &ReleaseDetail, computed: bool) -> String {
-    format!("values: {} rev {} ({})", d.release, d.revision, if computed { "computed" } else { "user" })
+pub fn values_title(release: &str, revision: i64, computed: bool) -> String {
+    format!("values: {release} rev {revision} ({})", if computed { "computed" } else { "user" })
 }
 
 /// `compare: web rev 2 → 3`.
-pub fn compare_title(a: &ReleaseDetail, b: &ReleaseDetail) -> String {
-    format!("compare: {} rev {} → {}", a.release, a.revision, b.revision)
+pub fn compare_title(release: &str, a: i64, b: i64) -> String {
+    format!("compare: {release} rev {a} → {b}")
 }
 
-/// What comparing `d` with the revision before it says when there is none.
-pub fn no_previous(d: &ReleaseDetail) -> String {
-    format!("{} rev {} has no earlier revision to compare it with (space marks two to compare).", d.release, d.revision)
+/// What comparing `release`'s `revision` with the one before it says when
+/// there is none.
+pub fn no_previous(release: &str, revision: i64) -> String {
+    format!("{release} rev {revision} has no earlier revision to compare it with (space marks two to compare).")
 }
 
 /// The chart's rendered notes, or `(no notes)`; unless `reveal`, every

@@ -30,8 +30,9 @@ Inspired by [k9s](https://github.com/derailed/k9s). This is an independent rewri
   outside git (`D`), an explain that says why it is broken, refresh, sync and terminate, and
   promote, full promote, abort and retry on a Rollout
 - History: `h` on a Rollout, Deployment, StatefulSet or DaemonSet shows which images ran in
-  each revision; `:helm` lists Helm releases and their revisions (without the `helm` binary,
-  and without ever showing their values)
+  each revision; `:helm` lists Helm releases and their revisions (without the `helm` binary),
+  and on a revision `m`, `n`, `v` and `D` show its manifest, notes, values and what changed,
+  every value masked until you ask
 - Snappy with thousands of pods: in a head-to-head with k9s and sofka it starts fastest,
   uses the least memory and filters fastest, and ties sofka on idle CPU
   ([benchmarks](docs/benchmarks/2026-12-11b-k9s-rs-vs-k9s-vs-sofka.md))
@@ -186,7 +187,7 @@ doesn't fit, it is a single line. `?` lists every key.
 | `x` | in a table of workloads, pods, Services, Argo CD Applications, Secrets, ConfigMaps, PVCs or ServiceAccounts, or on such a resource among an Argo CD app's resources (a child app: its tree): Xray, how the object relates, as a tree (see [Xray](#xray)). In a Secret's YAML: reveal the decoded values (asks first); again to mask |
 | `l` / `p` | logs / previous logs of a pod or container. On a pod with several containers, `l` opens all of them in one view (init containers and sidecars too; the `kubectl.kubernetes.io/default-container` annotation only puts its container first): each line starts with its container's name, padded and coloured, earlier lines merged in time order, and an `— install exited (Completed, code 0) —` line when one ends. There, `c` cycles all → one container → the next, and `/` matches the container name too. One container is always reachable from the pod's containers view (`enter`, then `l`). `p` opens the container that restarted (init containers and sidecars count), asks among them (latest to end first, with how each ended) when several did, and says so when none has. In logs: `f` follow (scrolling up pauses, the title counts the new lines; `G` or `f` follows again), `t` timestamps, `w` wrap, `/` filter, `!` only warnings and errors (with `/` too), `1`-`5` the last 1m, 5m, 15m, 1h, 6h, `0` the tail again, plain lines are coloured amber (warnings) or red (errors) by the same rules as `!`, where a logfmt `level=` or a JSON `level` decides when present, `J` pretty-print JSON lines (`LEVEL message key=value`, the level coloured; the filter and `!` still match the raw line) |
 | `X` | explain (not on events): what is wrong with the object, worst first (pods; deployments, statefulsets, daemonsets, replicasets; jobs, cronjobs; PVCs; nodes; recent Warning events for anything else). A headline gives the status and readiness, findings are grouped (containers, scheduling, owner/rollout, volumes, other) with a count in the title, and the last hour's Warning events follow as recent evidence (UTC times, at most 20, then `… N more`). Among the findings: a crash loop or failing init container with its last exit code and restarts, a container that restarted in the last 10 minutes (an older restart shows as an info line, `last restarted 72m ago (Error, exit code 20)`, not counted as a finding, for at most three pods of a workload), and a pod's claims that aren't Bound with the claim's own problem (`ProvisioningFailed: …`); an init container still running after 30 s (`init container wait-for-db still running for 12m; app waits for it`; not a native sidecar), and a run that failed without a restart (a Job's pod); a crashed, failing, stopped or restarted run (crash loops first, older restarts last; three at most) adds its last lines as `last output:`. Exit 137 says what kills (`killed by its liveness probe` with the probe's `checks:` line, as one finding, when its liveness probe is failing; else `killed (SIGKILL) — a failed liveness probe, the node out of memory, or a kill from inside`), exit 143 `stopped (SIGTERM)`; a pod that has ended has no ready count in its headline (`Pod/x is Completed on node`). A pod that can't be scheduled says why in numbers and names (`requests cpu 64, memory 512Gi; largest node allows cpu 8, memory 7.6Gi`, a `nodeSelector` label no node has, `node <n>: taint …:NoSchedule not tolerated`, `node <n>: cordoned`); a failing probe shows what it checks (`checks: GET :8080/healthz every 5s, fails after 3`, `nothing accepts connections on 10.244.1.15:8080 — the app may listen on another port, or only on localhost`, then the ports the container declares); out of memory shows the memory limit and request. A recent-evidence entry a finding already quotes is one line, `(see above)`. `enter` describes what a finding points at (on a restart it opens the previous logs; on a recent-evidence row, the events), `l` the logs, `E` the events, `r` refreshes, `w` wraps |
-| `D` | drift, on a resource among an Argo CD app's resources or an app's explain finding about one: the fields Argo CD set that differ live now, against what it last applied (see [Argo CD and Argo Rollouts](#argo-cd-and-argo-rollouts)). `:diff` does the same. Works with `--readonly` |
+| `D` | drift, on a resource among an Argo CD app's resources or an app's explain finding about one: the fields Argo CD set that differ live now, against what it last applied (see [Argo CD and Argo Rollouts](#argo-cd-and-argo-rollouts)). `:diff` does the same. In a Helm release's history: what changed between two revisions; there `m`, `n` and `v` show a revision's manifest, notes and values (see [Workload and Helm history](#workload-and-helm-history)). Works with `--readonly` |
 | `[` / `]` / `-` | back / forward through the resource commands you typed at `:` (up to 50, repeats stored once); `-` jumps to the view you were on before your last move, and again to return |
 | `E` | events of the selected object (a container row: of its pod), newest first, without the event's generated NAME (OBJECT says what each is about). Not on an events table |
 | `J` | jump to the controller that owns the selected object (pod to replicaset, replicaset to deployment), filtered to it; `esc` comes back. Not on namespaces, nodes or events |
@@ -199,7 +200,7 @@ doesn't fit, it is a single line. `?` lists every key.
 | `:xray` | `:xray <kind> [<namespace>\|all]`: one Xray tree per object of the kind (`:xray rollouts apps`, `:xray secrets`), in the current namespace when none is given (see [Xray](#xray)) |
 | `:pf` | the port-forwards: target, local address, remote port, open connections, state (`listening` or `error: …`). Outside it, the header counts them (`⇄ 2`) and pod and service rows with one are marked ` ⇄` (` ⇄!` when it fails). `ctrl-d` stops the selected one (no confirmation: nothing in the cluster changes); `esc` goes back |
 | `ctrl-z` | faults only: hide rows that are not warning or failing; again to show all. Combines with `/` |
-| `space` / `ctrl-space` / `ctrl-\` | mark the row and move down / mark a range from the last mark to the cursor / clear all marks. Marks follow the rows across sorting, filtering and updates; only marked rows that are shown count |
+| `space` / `ctrl-space` / `ctrl-\` | mark the row and move down / mark a range from the last mark to the cursor / clear all marks. Marks follow the rows across sorting, filtering and updates; only marked rows that are shown count. In a Helm release's history, two marked revisions are what `D` compares |
 | `ctrl-d` | delete the marked rows, or the selected one (asks first, naming the count and the first five; the dialog starts on Cancel) |
 | `ctrl-k` | kill, on pods only: delete with a grace period of 0 (same confirmation) |
 | `e` | edit in `$KUBE_EDITOR` / `$EDITOR` / `vi`; a rejected change reopens the editor with the error, as `kubectl edit` does |
@@ -447,11 +448,26 @@ with `--keep-history` are hidden). `enter` or `h` opens a release's revisions: R
 UPDATED, STATUS, CHART, APP VERSION and Helm's DESCRIPTION, `●` on the deployed one; `c` copies
 the revision (for `helm rollback`). They are read from Helm's own records, the Secrets (and
 ConfigMaps, when you may read them) labelled `owner=helm`: no `helm` binary is run. A record
-holds the release's values, which may be secrets; k9s-rs decodes only the chart's name and
-versions and the revision's status, description and time, and shows, keeps or logs nothing
-else (a record that doesn't decode shows `-`). Without access to Secrets, `:helm` says so,
-with the server's reason. Helm keeps 10 revisions by default (`--history-max`). All of it works
-with `--readonly`; no watch runs unless one of these views is open.
+holds the release's values, which may be secrets; for these lists k9s-rs decodes only the
+chart's name and versions and the revision's status, description and time, and shows, keeps or
+logs nothing else (a record that doesn't decode shows `-`). Without access to Secrets, `:helm`
+says so, with the server's reason. Helm keeps 10 revisions by default (`--history-max`).
+
+On a revision in that history:
+
+| Key | Shows |
+|---|---|
+| `m` | `manifest: web rev 3`: every object Helm deployed, as it rendered them; each Secret's `data` and `stringData` values `••••` |
+| `n` | `notes: web rev 3`: the chart's notes (`(no notes)`); any value you set (a string of 6 characters or more, or its base64) that they print is `••••` |
+| `v` | `values: web rev 3 (user)`: the values set for the revision (`helm get values`), every key shown and every value `••••`; `a` switches to `(computed)`, the chart's defaults with yours merged in (maps merge, lists and the rest are replaced, a `null` removes the key) |
+| `D` | `compare: web rev 2 → 3`: what changed from the revision before (by number), or between the two marked with `space`: `Values (user)` by path (`- db.password: ••••`, `+ …`), then `Manifest` by object (`Deployment shop/web`: `added`, `removed`, or a line diff; `values changed (x shows them)` when only masked values did); `No differences.` when nothing did. On the first revision it says there is none before it |
+
+They are documents: `/` searches, `w` wraps, `F` is fullscreen, `esc` goes back. `x` shows the
+values as they are, after asking, in that view only; `x` again, or leaving the view, masks
+them. `r` reads the record again. The record (two for `D`) is read when the view opens, one get
+each with a 5 s limit, kept only while the view is open and never logged. Nothing here changes
+anything: there is no rollback or uninstall (use `helm`). All of it works with `--readonly`; no
+watch runs unless one of these views is open.
 
 ### Config file
 

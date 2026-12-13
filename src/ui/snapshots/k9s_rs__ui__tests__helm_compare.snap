@@ -1,0 +1,24 @@
+---
+source: src/ui/tests.rs
+expression: screen
+---
+" dev   all                                                                                    ● live"
+"╭ compare: web rev 2 → 3 ──────────────────────────────────────────────────────────────────────────╮"
+"│Values (user)                                                                                     │"
+"│  - image.tag: ••••                                                                               │"
+"│  + image.tag: ••••                                                                               │"
+"│                                                                                                  │"
+"│Manifest                                                                                          │"
+"│  ConfigMap shop/web                                                                              │"
+"│    -   tag: "1.0"                                                                                │"
+"│    +   tag: "1.1"                                                                                │"
+"│                                                                                                  │"
+"│                                                                                                  │"
+"│                                                                                                  │"
+"│                                                                                                  │"
+"│                                                                                                  │"
+"│                                                                                                  │"
+"╰──────────────────────────────────────────────────────────────────────────────────────────────────╯"
+" helm(all) › web › history › compare: web rev 2 → 3                                                 "
+" <:> command  </> search │ <w> wrap        <x> reveal  │ <?> all keys                               "
+" <esc> back              │ <F> fullscreen  <r> re-read │ <q> quit                          v10.10.10"

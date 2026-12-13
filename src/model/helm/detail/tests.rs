@@ -221,14 +221,13 @@ fn empty_notes_and_values_say_so() {
 
 #[test]
 fn the_titles() {
-    let (a, b) = (detail(2, "x"), detail(3, "y"));
-    assert_eq!(manifest_title(&b), "manifest: web rev 3");
-    assert_eq!(notes_title(&b), "notes: web rev 3");
-    assert_eq!(values_title(&b, false), "values: web rev 3 (user)");
-    assert_eq!(values_title(&b, true), "values: web rev 3 (computed)");
-    assert_eq!(compare_title(&a, &b), "compare: web rev 2 → 3");
+    assert_eq!(manifest_title("web", 3), "manifest: web rev 3");
+    assert_eq!(notes_title("web", 3), "notes: web rev 3");
+    assert_eq!(values_title("web", 3, false), "values: web rev 3 (user)");
+    assert_eq!(values_title("web", 3, true), "values: web rev 3 (computed)");
+    assert_eq!(compare_title("web", 2, 3), "compare: web rev 2 → 3");
     assert_eq!(
-        no_previous(&detail(1, "x")),
+        no_previous("web", 1),
         "web rev 1 has no earlier revision to compare it with (space marks two to compare)."
     );
 }

@@ -63,6 +63,9 @@ pub struct Row {
     /// (Helm sets the same label): whether that app manages it is asked
     /// before a change.
     pub tracked_app: Option<String>,
+    /// For a revision in a Helm release's history: its record, which `m`,
+    /// `n`, `v` and `D` read.
+    pub record: Option<Box<crate::model::helm::RecordRef>>,
 }
 
 /// An `ownerReferences` entry with `controller: true`.

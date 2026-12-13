@@ -19,7 +19,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::app::overlay::Overlay;
 use crate::app::prompt::PromptKind;
-use crate::app::{App, Flash, FlashLevel, ProgressLine, ServerVersion, TableMode, TextKind, View};
+use crate::app::{App, Flash, FlashLevel, HelmDoc, ProgressLine, ServerVersion, TableMode, TextKind, View};
 use crate::feed::WatchHealth;
 
 /// Top to bottom: header, prompt, the view, the breadcrumb, progress
@@ -874,6 +874,10 @@ fn key_grid(app: &App) -> KeyGrid {
                 }
                 rest.push(hint("space", "mark", LOWEST));
             }
+            // Two revisions marked are compared.
+            if matches!(t.mode, TableMode::ReleaseHistory { .. }) && !refused {
+                rest.push(hint("space", "mark", MEDIUM));
+            }
             match enter {
                 Some(e) => mv.push(col(ALWAYS, [h("enter", e), command])),
                 None => rest.insert(0, command),
@@ -911,7 +915,12 @@ fn key_grid(app: &App) -> KeyGrid {
                 }
                 // A row is a revision: its images, nothing else.
                 TableMode::WorkloadHistory { .. } => look.push(col(ALWAYS, [h("c", "copy images")])),
-                TableMode::ReleaseHistory { .. } => look.push(col(ALWAYS, [h("c", "copy revision")])),
+                // A row is a revision: its documents, and its number.
+                TableMode::ReleaseHistory { .. } => look.extend([
+                    col(ALWAYS, [h("m", "manifest"), h("v", "values")]),
+                    col(HIGH, [h("n", "notes"), h("D", "compare")]),
+                    col(MEDIUM, [hint("c", "copy revision", MEDIUM)]),
+                ]),
                 // A row is a release: its history.
                 TableMode::Releases => look.push(col(ALWAYS, [h("h", "history"), hint("c", "copy", LOW)])),
                 TableMode::Containers { .. } => {
@@ -965,7 +974,13 @@ fn key_grid(app: &App) -> KeyGrid {
             }
             mv.push(col(HIGH, find));
             look.push(col(ALWAYS, [h("w", "wrap"), hint("F", "fullscreen", LOWEST)]));
-            if t.what == TextKind::Drift {
+            if let Some(hd) = &t.helm {
+                // Read-only: nothing to edit; x and a only change how it shows.
+                look.push(col(ALWAYS, [h("x", if hd.reveal { "mask" } else { "reveal" }), h("r", "re-read")]));
+                if hd.doc == HelmDoc::Values {
+                    look.push(col(HIGH, [h("a", if hd.computed { "user" } else { "computed" })]));
+                }
+            } else if t.what == TextKind::Drift {
                 // Nothing to change: it is fetched again.
                 look.push(col(ALWAYS, [h("r", "refresh")]));
             } else if !matches!(t.what, TextKind::WhatsNew | TextKind::CanI) {
