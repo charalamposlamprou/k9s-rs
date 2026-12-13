@@ -389,6 +389,8 @@ fn fields_match(obj: &DynamicObject, selector: &str) -> bool {
         }
         Some(("spec.nodeName", node)) => obj.data.pointer("/spec/nodeName").and_then(|v| v.as_str()) == Some(node),
         Some(("metadata.name", name)) => obj.metadata.name.as_deref() == Some(name),
+        // An event's type (`type=Warning`), as Pulses watches them.
+        Some(("type", t)) => obj.data.pointer("/type").and_then(|v| v.as_str()) == Some(t),
         _ => true,
     })
 }
@@ -468,7 +470,7 @@ impl Cluster for FakeCluster {
 
     /// Filters by namespace and an equality-only label selector
     /// (`k=v,k2=v2`; anything else matches nothing). Of the field selectors
-    /// only `involvedObject.uid=`, `spec.nodeName=` and `metadata.name=` are understood.
+    /// only `involvedObject.uid=`, `spec.nodeName=`, `metadata.name=` and `type=` are understood.
     async fn list(
         &self,
         kind: &ResourceKind,
@@ -838,6 +840,28 @@ mod tests {
         assert!(matches!(fake.usage(UsageKind::Nodes, None, None).await, Err(ClusterError::MetricsNotServed)));
         *fake.node_usage.lock().unwrap() = Some(vec![usage("", "n1", 100)]);
         assert_eq!(fake.usage(UsageKind::Nodes, Some("ignored"), None).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_type_field_selector_keeps_only_events_of_that_type() {
+        let fake = FakeCluster::new();
+        let ev = Registry::builtin().lookup("events").unwrap().clone();
+        for (name, type_) in [("a", "Warning"), ("b", "Normal"), ("c", "Warning")] {
+            let mut obj = DynamicObject::new(name, &ev.api_resource());
+            obj.metadata.namespace = Some("shop".into());
+            obj.data = serde_json::json!({ "type": type_, "reason": "R" });
+            fake.insert("events", obj);
+        }
+        let names = |list: Vec<DynamicObject>| list.into_iter().filter_map(|o| o.metadata.name).collect::<Vec<_>>();
+        let warnings = fake.list(&ev, Some("shop"), None, Some("type=Warning")).await.unwrap();
+        assert_eq!(names(warnings), ["a", "c"]);
+        let params = WatchParams { namespace: None, label_selector: None, field_selector: Some("type=Normal".into()) };
+        let normal: Vec<String> = fake.objects.lock().unwrap()["events"]
+            .iter()
+            .filter(|o| in_scope(o, &params))
+            .filter_map(|o| o.metadata.name.clone())
+            .collect();
+        assert_eq!(normal, ["b"], "watches filter the same way");
     }
 
     #[tokio::test]

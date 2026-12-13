@@ -39,6 +39,8 @@ pub enum Command {
         kind: String,
         namespace: Option<NsArg>,
     },
+    /// `:pulses` (or `:pulse`): how the cluster is doing, on one screen.
+    Pulses,
     /// `:helm [namespace|all|-A] [/filter]`: the Helm releases.
     Helm {
         namespace: Option<NsArg>,
@@ -72,6 +74,8 @@ pub const KEYWORDS: &[&str] = &[
     "whatsnew",
     "changelog",
     "xray",
+    "pulses",
+    "pulse",
 ];
 
 /// Whether `word` is one of the commands above (not a resource name).
@@ -96,6 +100,8 @@ pub fn is_command_word(word: &str) -> bool {
             | "whatsnew"
             | "changelog"
             | "xray"
+            | "pulses"
+            | "pulse"
     )
 }
 
@@ -239,6 +245,10 @@ pub fn parse(input: &str) -> Result<Option<Command>, String> {
         "whatsnew" | "changelog" => {
             unexpected(rest)?;
             Command::WhatsNew
+        }
+        "pulses" | "pulse" => {
+            unexpected(rest)?;
+            Command::Pulses
         }
         "pf" | "portforward" | "portforwards" => {
             unexpected(rest)?;
@@ -419,6 +429,15 @@ mod tests {
         assert!(parse("can-i delete").unwrap_err().contains("usage: :can-i"));
         assert!(parse("can-i a b c d").unwrap_err().contains("usage: :can-i"));
         assert!(KEYWORDS.contains(&"can-i") && is_command_word("can-i"));
+    }
+
+    #[test]
+    fn pulses_and_pulse_take_nothing() {
+        assert_eq!(parse("pulses"), Ok(Some(Command::Pulses)));
+        assert_eq!(parse("Pulse"), Ok(Some(Command::Pulses)));
+        assert!(parse("pulses x").is_err());
+        assert!(KEYWORDS.contains(&"pulses") && KEYWORDS.contains(&"pulse"));
+        assert!(is_command_word("pulses") && is_command_word("pulse"));
     }
 
     #[test]

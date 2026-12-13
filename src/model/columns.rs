@@ -402,6 +402,10 @@ impl ColumnSet {
             Projector::Builtin(Builtin::Node) => node_allocatable(obj),
             _ => None,
         };
+        let occurrences = match &self.projector {
+            Projector::Builtin(Builtin::Event) => event_occurrences(obj),
+            _ => None,
+        };
         Row {
             key,
             namespace,
@@ -424,8 +428,15 @@ impl ColumnSet {
             images: Box::default(),
             tracked_app: crate::model::argo::managed::tracked_app_name(obj),
             record: None,
+            occurrences,
         }
     }
+}
+
+/// How often an event happened: its series' count, else its own.
+fn event_occurrences(obj: &DynamicObject) -> Option<u32> {
+    let count = |path: &str| obj.data.pointer(path)?.as_u64().and_then(|n| u32::try_from(n).ok());
+    count("/series/count").or_else(|| count("/count"))
 }
 
 /// A node's allocatable CPU (millicores) and memory (bytes), for %CPU and %MEM.
@@ -908,10 +919,10 @@ fn builtin_cells(b: Builtin, obj: &DynamicObject) -> (Vec<String>, Health) {
         }
         Builtin::Event => {
             let Some(ev) = typed::<Event>(obj) else { return (Vec::new(), Health::Ok) };
-            let last = ev
-                .last_timestamp
-                .as_ref()
-                .map(|t| t.0.as_second())
+            // A recurring event (the scheduler's) sets eventTime once and
+            // moves its series on: the series' last observation is newest.
+            let last = (ev.series.as_ref().and_then(|s| s.last_observed_time.as_ref()).map(|t| t.0.as_second()))
+                .or_else(|| ev.last_timestamp.as_ref().map(|t| t.0.as_second()))
                 .or_else(|| ev.event_time.as_ref().map(|t| t.0.as_second()))
                 .or_else(|| ev.metadata.creation_timestamp.as_ref().map(|t| t.0.as_second()));
             let type_ = ev.type_.unwrap_or_default();

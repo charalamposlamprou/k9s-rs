@@ -161,6 +161,11 @@ impl TableModel {
         }
     }
 
+    /// The usage, by namespace then name, when known.
+    pub fn usage(&self) -> Option<&UsageMap> {
+        self.usage.as_deref()
+    }
+
     /// Whether usage is known, so the metric columns are drawn.
     pub fn has_usage(&self) -> bool {
         self.usage.is_some()

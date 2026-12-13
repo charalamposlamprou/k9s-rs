@@ -5502,3 +5502,430 @@ fn screen_text(buf: &ratatui::buffer::Buffer) -> String {
         .collect::<Vec<_>>()
         .join("\n")
 }
+
+mod pulses {
+    use super::*;
+    use crate::app::{PulseFocus, PulsesView};
+    use crate::cluster::Usage;
+    use crate::model::columns::ColumnSet;
+    use crate::model::container_choice::{ContainerInfo, ContainerKind};
+    use crate::model::pod_status::LastTermination;
+    use crate::model::pulses::TileKind;
+    use crate::model::registry::ResourceKind;
+    use crate::model::row::RowRef;
+
+    const NOW: i64 = T0 + 25 * 3600;
+
+    fn argo(kind: &str, plural: &str) -> ResourceKind {
+        ResourceKind {
+            group: "argoproj.io".into(),
+            version: "v1alpha1".into(),
+            kind: kind.into(),
+            plural: plural.into(),
+            singular: kind.to_lowercase(),
+            short_names: Vec::new(),
+            namespaced: true,
+            verbs: vec!["get".into(), "list".into(), "watch".into()],
+        }
+    }
+
+    /// `:pulses` in `ns` ("all" for all namespaces), Argo CD served.
+    fn opened(ns: &str) -> App {
+        let mut app = app("shop", false);
+        let mut kinds = crate::model::registry::Registry::builtin().kinds().to_vec();
+        kinds.extend([argo("Application", "applications"), argo("Rollout", "rollouts")]);
+        app.update(AppEvent::Discovered { kinds, fresh: true });
+        if ns == "all" {
+            keys(&mut app, "0");
+        }
+        keys(&mut app, ":pulses\n");
+        app
+    }
+
+    fn view(app: &mut App) -> &mut PulsesView {
+        match app.views.last_mut() {
+            Some(View::Pulses(p)) => p,
+            _ => panic!("no pulses on top"),
+        }
+    }
+
+    fn tile_id(app: &mut App, kind: TileKind) -> crate::app::ViewId {
+        view(app).tiles.iter().find(|t| t.kind == kind).map(|t| t.watch).expect("tile")
+    }
+
+    fn columns(app: &mut App, kind: Option<TileKind>) -> Arc<ColumnSet> {
+        let v = view(app);
+        match kind {
+            Some(k) => v.tiles.iter().find(|t| t.kind == k).unwrap().feed.model.columns.clone(),
+            None => v.events.model.columns.clone(),
+        }
+    }
+
+    /// A row with the named cells set, as the kind's projector would.
+    fn row(columns: &ColumnSet, ns: &str, name: &str, cells: &[(&str, &str)], health: Health) -> Row {
+        let mut out = vec![String::new(); columns.columns.len()];
+        for (col, value) in cells {
+            let i = columns.columns.iter().position(|c| c.name == *col).unwrap_or_else(|| panic!("{col}"));
+            out[i] = (*value).to_owned();
+        }
+        Row {
+            key: format!("{ns}/{name}"),
+            namespace: ns.into(),
+            name: name.into(),
+            cells: out.into(),
+            created: Some(NOW - 3600),
+            health,
+            ..Row::default()
+        }
+    }
+
+    fn send(app: &mut App, kind: TileKind, rows: Vec<Row>) {
+        let id = tile_id(app, kind);
+        let rows: Vec<RowRef> = rows.into_iter().map(Arc::new).collect();
+        app.update(AppEvent::Rows { view: id, rows, relist: true, at: std::time::Instant::now() });
+    }
+
+    fn statuses(app: &mut App, kind: TileKind, list: &[(&str, &str, Health)]) {
+        let c = columns(app, Some(kind));
+        let rows = list.iter().map(|(name, status, h)| row(&c, "apps", name, &[("STATUS", status)], *h)).collect();
+        send(app, kind, rows);
+    }
+
+    /// Warning events: (reason, object, namespace, message, count, seconds ago).
+    fn events(app: &mut App, list: &[(&str, &str, &str, &str, u32, i64)]) {
+        let c = columns(app, None);
+        let rows: Vec<RowRef> = list
+            .iter()
+            .enumerate()
+            .map(|(i, (reason, object, ns, message, count, ago))| {
+                let seen = (NOW - ago).to_string();
+                let cells = [
+                    ("LAST SEEN", seen.as_str()),
+                    ("TYPE", "Warning"),
+                    ("REASON", reason),
+                    ("OBJECT", object),
+                    ("MESSAGE", message),
+                ];
+                let mut r = row(&c, ns, &format!("ev-{i}"), &cells, Health::Warn);
+                r.occurrences = Some(*count);
+                Arc::new(r)
+            })
+            .collect();
+        let id = view(app).events.watch;
+        app.update(AppEvent::Rows { view: id, rows, relist: true, at: std::time::Instant::now() });
+    }
+
+    /// A cluster with something of everything: a node down and one
+    /// cordoned, a crash loop, pending pods, an empty kind, a refused one
+    /// and one still loading, and warnings folded.
+    fn mixed() -> App {
+        let mut app = opened("all");
+        let c = columns(&mut app, Some(TileKind::Nodes));
+        let node = |name: &str, status: &str, h: Health| {
+            let mut r = row(&c, "", name, &[("STATUS", status)], h);
+            r.allocatable = Some((4000, 16 << 30));
+            r
+        };
+        send(
+            &mut app,
+            TileKind::Nodes,
+            vec![
+                node("node-a", "Ready", Health::Ok),
+                node("node-b", "Ready", Health::Ok),
+                node("node-c", "Ready,SchedulingDisabled", Health::Warn),
+                node("node-d", "NotReady", Health::Error),
+            ],
+        );
+        let usage = |name: &str, cpu: u64, gib: u64| Usage {
+            namespace: String::new(),
+            name: name.into(),
+            cpu_milli: cpu,
+            mem_bytes: gib << 30,
+        };
+        let samples = [usage("node-a", 3600, 8), usage("node-b", 1000, 14), usage("node-c", 400, 4)];
+        let nodes = TileKind::Nodes;
+        view(&mut app).tiles.iter_mut().find(|t| t.kind == nodes).unwrap().feed.model.set_usage(Some(&samples));
+        let c = columns(&mut app, Some(TileKind::Pods));
+        let mut pods: Vec<Row> =
+            (0..6).map(|i| row(&c, "apps", &format!("web-{i}"), &[("STATUS", "Running")], Health::Ok)).collect();
+        pods.push(row(&c, "apps", "api-crash", &[("STATUS", "CrashLoopBackOff")], Health::Error));
+        pods.push(row(&c, "apps", "worker-new", &[("STATUS", "Pending")], Health::Warn));
+        pods.push(row(&c, "batch", "report-1", &[("STATUS", "Completed")], Health::Done));
+        let mut restarted = row(&c, "apps", "web-9", &[("STATUS", "Running")], Health::Ok);
+        let last = LastTermination {
+            exit_code: 1,
+            signal: None,
+            reason: None,
+            finished_at: Some(k8s_openapi::jiff::Timestamp::from_second(NOW - 600).unwrap()),
+        };
+        restarted.container_info =
+            vec![ContainerInfo { name: "app".into(), kind: ContainerKind::Regular, restarts: 2, last: Some(last) }]
+                .into();
+        pods.push(restarted);
+        send(&mut app, TileKind::Pods, pods);
+        statuses(
+            &mut app,
+            TileKind::Deployments,
+            &[("web", "", Health::Ok), ("api", "", Health::Ok), ("worker", "", Health::Warn)],
+        );
+        send(&mut app, TileKind::StatefulSets, Vec::new());
+        statuses(&mut app, TileKind::DaemonSets, &[("fluent", "", Health::Ok), ("proxy", "", Health::Ok)]);
+        statuses(&mut app, TileKind::Jobs, &[("report", "", Health::Done), ("migrate", "", Health::Error)]);
+        let c = columns(&mut app, Some(TileKind::CronJobs));
+        let cron = vec![
+            row(&c, "batch", "report", &[("ACTIVE", "1"), ("SUSPEND", "false")], Health::Ok),
+            row(&c, "batch", "cleanup", &[("ACTIVE", "0"), ("SUSPEND", "true")], Health::Ok),
+        ];
+        send(&mut app, TileKind::CronJobs, cron);
+        statuses(
+            &mut app,
+            TileKind::Pvcs,
+            &[("data-0", "Bound", Health::Ok), ("data-1", "Bound", Health::Ok), ("data-2", "Pending", Health::Warn)],
+        );
+        let argo_apps = tile_id(&mut app, TileKind::ArgoApps);
+        app.update(AppEvent::WatchHealth { view: argo_apps, health: WatchHealth::Forbidden { message: "no".into() } });
+        events(
+            &mut app,
+            &[
+                (
+                    "BackOff",
+                    "pod/api-crash",
+                    "apps",
+                    "Back-off restarting failed container api in pod api-crash",
+                    12,
+                    120,
+                ),
+                (
+                    "FailedScheduling",
+                    "pod/worker-new",
+                    "apps",
+                    "0/4 nodes are available: 1 node(s) were unschedulable, 3 Insufficient cpu",
+                    3,
+                    540,
+                ),
+                ("BackoffLimitExceeded", "job/migrate", "apps", "Job has reached the specified backoff limit", 1, 1500),
+                // Node events land in `default`; a node has no namespace.
+                ("NodeNotReady", "node/node-d", "default", "Node node-d status is now: NodeNotReady", 1, 2400),
+            ],
+        );
+        app
+    }
+
+    /// The buffer of `app` drawn at a size.
+    fn buffer(app: &mut App, w: u16, h: u16) -> ratatui::buffer::Buffer {
+        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+        term.draw(|f| draw(f, app)).unwrap();
+        term.backend().buffer().clone()
+    }
+
+    /// Where `text` first shows: (x, y), in cells.
+    fn find(buf: &ratatui::buffer::Buffer, text: &str) -> (u16, u16) {
+        for y in 0..buf.area.height {
+            let line: String = (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect();
+            if let Some(b) = line.find(text) {
+                return (line[..b].chars().count() as u16, y);
+            }
+        }
+        panic!("no {text:?} in\n{}", screen_text(buf))
+    }
+
+    #[test]
+    fn a_mixed_cluster_at_120_by_40() {
+        let mut app = mixed();
+        let screen = render_at(&mut app, 120, 40);
+        // Worst first; the tiles in order; empty, refused and loading kinds.
+        assert!(screen.contains("2 failing · 3 progressing · 1 node not ready"), "{screen}");
+        assert!(screen.contains("(Rollouts still loading…)"), "the tile still loading is named: {screen}");
+        let at = |s: &str| screen.find(s).unwrap_or_else(|| panic!("{s}: {screen}"));
+        assert!(at("Nodes 4") < at("Pods 10") && at("Pods 10") < at("Deployments 3"));
+        assert!(at("StatefulSets 0") < at("Argo CD apps no access") && at("Argo CD apps") < at("Rollouts …"));
+        assert!(screen.contains("CPU 42% MEM 54%"), "{screen}");
+        assert!(screen.contains("busiest CPU node-a 90% · MEM node-b 88%"), "{screen}");
+        assert!(screen.contains("BackOff ×12") && screen.contains("pod/apps/api-crash"), "{screen}");
+        assert!(!screen.contains("×1 ") && screen.contains("node/node-d"), "{screen}");
+        assert!(!screen.contains("node/default"), "a cluster-scoped object has no namespace: {screen}");
+        insta::assert_snapshot!(screen);
+    }
+
+    #[test]
+    fn the_colours_carry_the_meaning() {
+        let mut app = mixed();
+        let buf = buffer(&mut app, 120, 40);
+        let (x, y) = find(&buf, "2 failing");
+        assert_eq!(buf[(x, y)].fg, theme::health(Health::Error).fg.unwrap());
+        let (x, y) = find(&buf, "3 progressing");
+        assert_eq!(buf[(x, y)].fg, theme::health(Health::Warn).fg.unwrap());
+        let (x, y) = find(&buf, "no access");
+        assert_eq!(buf[(x, y)].fg, theme::label().fg.unwrap());
+        let (x, y) = find(&buf, "StatefulSets 0");
+        assert_eq!(buf[(x + 13, y)].fg, theme::label().fg.unwrap(), "a 0 is dim");
+        let (x, y) = find(&buf, "✗1");
+        assert_eq!(buf[(x, y)].fg, theme::health(Health::Error).fg.unwrap());
+        let (x, y) = find(&buf, "BackOff");
+        assert_eq!(buf[(x, y)].fg, theme::warn_text().fg.unwrap());
+        let (x, y) = find(&buf, "suspended 1");
+        assert_eq!(buf[(x + 10, y)].fg, theme::health(Health::Warn).fg.unwrap(), "a problem entry, as the others");
+    }
+
+    #[test]
+    fn a_narrow_screen_wraps_the_tiles_and_cuts_the_warnings() {
+        let mut app = mixed();
+        let screen = render_at(&mut app, 80, 24);
+        assert!(screen.contains("BackOff ×12"), "{screen}");
+        assert!(screen.lines().any(|l| l.contains("Back-off") && l.contains('…')), "{screen}");
+        assert_eq!(view(&mut app).per_row, 3, "three tiles a row at 80 wide");
+        insta::assert_snapshot!(screen);
+        render_at(&mut app, 120, 40);
+        assert_eq!(view(&mut app).per_row, 4);
+    }
+
+    #[test]
+    fn all_healthy() {
+        let mut app = opened("apps");
+        for kind in TileKind::ORDER {
+            if kind == TileKind::Nodes {
+                continue;
+            }
+            send(&mut app, kind, Vec::new());
+        }
+        statuses(&mut app, TileKind::Nodes, &[("node-a", "Ready", Health::Ok)]);
+        statuses(&mut app, TileKind::Pods, &[("web-1", "Running", Health::Ok), ("web-2", "Running", Health::Ok)]);
+        events(&mut app, &[]);
+        let buf = buffer(&mut app, 120, 30);
+        let (x, y) = find(&buf, "All healthy");
+        assert_eq!(buf[(x, y)].fg, theme::ok().fg.unwrap());
+        let screen = render_at(&mut app, 120, 30);
+        assert!(screen.contains("no metrics-server"), "{screen}");
+        assert!(screen.contains("Warnings (last hour)") && screen.contains("none"), "{screen}");
+        insta::assert_snapshot!(screen);
+    }
+
+    #[test]
+    fn loading_says_so_rather_than_all_healthy() {
+        let mut app = opened("apps");
+        let screen = render_at(&mut app, 120, 30);
+        assert!(!screen.contains("All healthy") && screen.contains("loading…"), "{screen}");
+        assert!(screen.contains("Pods …"), "{screen}");
+    }
+
+    #[test]
+    fn a_dropped_watch_shows_the_stale_marker_on_its_tile() {
+        let mut app = mixed();
+        let pods = tile_id(&mut app, TileKind::Pods);
+        let health = WatchHealth::Reconnecting { since: NOW - 30, error: "eof".into(), unreachable: true };
+        app.update(AppEvent::WatchHealth { view: pods, health });
+        let screen = render_at(&mut app, 120, 40);
+        assert!(screen.contains("Pods 10 ⟳ 30s"), "{screen}");
+    }
+
+    #[test]
+    fn focus_on_a_tile_and_on_a_warning() {
+        let mut app = mixed();
+        render_at(&mut app, 120, 40);
+        keys(&mut app, "l");
+        assert_eq!(view(&mut app).focus, PulseFocus::Tile(1));
+        let buf = buffer(&mut app, 120, 40);
+        let (x, y) = find(&buf, "Pods 10");
+        assert_eq!(buf[(x - 1, y)].symbol(), "▌", "the bar left of the focused tile");
+        let (nx, ny) = find(&buf, "Nodes 4");
+        assert_ne!(buf[(nx - 1, ny)].symbol(), "▌");
+        insta::assert_snapshot!("focus_on_a_tile", render_at(&mut app, 120, 40));
+        keys(&mut app, "G");
+        assert_eq!(view(&mut app).focus, PulseFocus::Warning(3));
+        let buf = buffer(&mut app, 120, 40);
+        let (x, y) = find(&buf, "NodeNotReady");
+        assert_eq!(buf[(x - 1, y)].symbol(), "▌");
+        assert_eq!(buf[(x, y)].fg, theme::cursor(Health::Warn).fg.unwrap());
+        let (px, py) = find(&buf, "Pods 10");
+        assert_ne!(buf[(px - 1, py)].symbol(), "▌", "one focus");
+        insta::assert_snapshot!("focus_on_a_warning", render_at(&mut app, 120, 40));
+    }
+
+    #[test]
+    fn up_and_down_move_by_the_tiles_drawn_in_a_row() {
+        let mut app = mixed();
+        render_at(&mut app, 80, 24);
+        keys(&mut app, "j");
+        assert_eq!(view(&mut app).focus, PulseFocus::Tile(3));
+    }
+
+    #[test]
+    fn the_key_grid_offers_moving_opening_and_refreshing_and_no_changes() {
+        for readonly in [false, true] {
+            let mut app = mixed();
+            app.readonly = readonly;
+            let hints = grid(&render_at(&mut app, 160, 30));
+            for k in ["<enter> open", "<:> command", "<esc> back", "<r> refresh", "<?> all keys"] {
+                assert!(hints.contains(k), "{k}: {hints}");
+            }
+            assert!(hints.contains("move"), "{hints}");
+            for gone in ["edit", "delete", "filter", "faults", "read-only"] {
+                assert!(!hints.contains(gone), "{gone}: {hints}");
+            }
+        }
+    }
+
+    #[test]
+    fn problems_come_first_in_a_tile_so_a_cut_eats_the_benign_ones() {
+        let mut app = mixed();
+        let mut pvcs: Vec<(String, &str, Health)> =
+            (0..120).map(|i| (format!("data-{i}"), "Bound", Health::Ok)).collect();
+        pvcs.extend((0..3).map(|i| (format!("new-{i}"), "Pending", Health::Warn)));
+        pvcs.push(("gone".into(), "Lost", Health::Error));
+        let list: Vec<(&str, &str, Health)> = pvcs.iter().map(|(n, s, h)| (n.as_str(), *s, *h)).collect();
+        statuses(&mut app, TileKind::Pvcs, &list);
+        let screen = render_at(&mut app, 80, 24);
+        let line = screen.lines().find(|l| l.contains("pending 3")).unwrap_or_else(|| panic!("{screen}"));
+        assert!(line.contains("pending 3 lost 1"), "{screen}");
+        assert!(screen.contains("not ready 1 cordoned 1"), "{screen}");
+        assert!(screen.contains("pending 1 ↻1/1h"), "pods: problems before running: {screen}");
+    }
+
+    #[test]
+    fn same_prefix_objects_keep_their_distinct_endings_when_cut() {
+        let mut app = mixed();
+        let msg = "0/1 nodes are available: 1 node(s) had untolerated taint";
+        events(
+            &mut app,
+            &[
+                ("FailedScheduling", "pod/coredns-674b8bbfcf-sz5zb", "kube-system", msg, 1, 60),
+                ("FailedScheduling", "pod/coredns-674b8bbfcf-wbz4b", "kube-system", msg, 1, 60),
+                ("FailedScheduling", "pod/local-path-provisioner-7dc846544d-x9q2r", "local-path-storage", msg, 1, 60),
+            ],
+        );
+        let screen = render_at(&mut app, 80, 24);
+        for end in ["sz5zb", "wbz4b", "x9q2r"] {
+            assert!(screen.contains(end), "{end}: {screen}");
+        }
+        // The message keeps a readable share of the line.
+        assert!(screen.contains("0/1 nodes are available"), "{screen}");
+        // Wide characters are cut by width, never past it.
+        events(&mut app, &[("Failed", "pod/日本語日本語日本語日本語日本語-abc", "apps", msg, 1, 60)]);
+        let screen = render_at(&mut app, 80, 24);
+        assert!(screen.contains("…") && screen.contains("-abc"), "{screen}");
+        events(
+            &mut app,
+            &[
+                ("FailedScheduling", "pod/coredns-674b8bbfcf-sz5zb", "kube-system", msg, 1, 60),
+                ("FailedScheduling", "pod/coredns-674b8bbfcf-wbz4b", "kube-system", msg, 1, 60),
+            ],
+        );
+        // With room, the namespace stays.
+        let wide = render_at(&mut app, 160, 40);
+        assert!(wide.contains("pod/kube-system/coredns-674b8bbfcf-sz5zb"), "{wide}");
+    }
+
+    #[test]
+    fn help_has_a_pulses_section() {
+        let mut app = mixed();
+        keys(&mut app, "?");
+        let screen = help_screen(&mut app);
+        assert!(screen.lines().nth(1).is_some_and(|l| l.contains("Pulses")), "{screen}");
+        let help = crate::ui::help_for(&app);
+        for k in ["enter", "r", "✓ ◐ ✗ ●", "↻", "⟳"] {
+            assert!(help.iter().any(|(key, _)| key.contains(k)), "{k}: {help:?}");
+        }
+        assert!(help.iter().any(|(k, w)| *k == ":pulses" && w.contains("health")), "{help:?}");
+        insta::assert_snapshot!(screen);
+    }
+}

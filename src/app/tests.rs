@@ -9046,3 +9046,569 @@ fn a_config_edit_to_helm_values_applies_to_an_open_values_view() {
     assert!(helm_doc(&app).contains("tag: ••••"), "{}", helm_doc(&app));
     assert!(!helm_doc(&app).contains(HELM_SECRET));
 }
+
+// ---- Pulses ----
+
+mod pulses_view {
+    use super::*;
+    use crate::model::pulses::{TileKind, TileState, headline};
+
+    /// An app in `ns` (with `extra` kinds discovered) showing `:pulses`, and
+    /// the effects of opening it.
+    fn pulses_in(ns: &str, extra: Vec<ResourceKind>, readonly: bool) -> (App, Vec<Effect>) {
+        let mut app = App::new(FakeCluster::info(), ns.into(), readonly);
+        app.start();
+        let mut kinds = Registry::builtin().kinds().to_vec();
+        kinds.extend(extra);
+        app.update(AppEvent::Discovered { kinds, fresh: true });
+        let effects = type_str(&mut app, ":pulses\n");
+        (app, effects)
+    }
+
+    fn pulses() -> (App, Vec<Effect>) {
+        pulses_in("apps", Vec::new(), false)
+    }
+
+    fn view(app: &App) -> &PulsesView {
+        match app.top() {
+            Some(View::Pulses(p)) => p,
+            other => panic!("no pulses on top: {:?}", other.map(View::title)),
+        }
+    }
+
+    fn view_mut(app: &mut App) -> &mut PulsesView {
+        match app.views.last_mut() {
+            Some(View::Pulses(p)) => p,
+            _ => panic!("no pulses on top"),
+        }
+    }
+
+    /// The watches started: (id, plural, namespace, field selector).
+    fn watches(effects: &[Effect]) -> Vec<(ViewId, String, Option<String>, Option<String>)> {
+        effects
+            .iter()
+            .filter_map(|e| match e {
+                Effect::Watch { view, kind, params, .. } => {
+                    Some((*view, kind.plural.clone(), params.namespace.clone(), params.field_selector.clone()))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn unwatched(effects: &[Effect]) -> Vec<ViewId> {
+        let mut ids: Vec<ViewId> =
+            effects.iter().filter_map(|e| if let Effect::Unwatch(id) = e { Some(*id) } else { None }).collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    /// Every watch id the view runs: its tiles' and its events'.
+    fn tile_ids(app: &App) -> Vec<ViewId> {
+        let p = view(app);
+        let mut ids: Vec<ViewId> = p.tiles.iter().map(|t| t.watch).chain([p.events.watch]).collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    fn tile_id(app: &App, kind: TileKind) -> ViewId {
+        view(app).tiles.iter().find(|t| t.kind == kind).map(|t| t.watch).expect("tile")
+    }
+
+    fn kinds(app: &App) -> Vec<TileKind> {
+        view(app).tiles.iter().map(|t| t.kind).collect()
+    }
+
+    fn state(app: &App, kind: TileKind) -> TileState {
+        let p = view(app);
+        p.states(app.now).into_iter().find(|(k, _)| *k == kind).map(|(_, s)| s).expect("tile")
+    }
+
+    fn rows_to(app: &mut App, id: ViewId, rows: Vec<RowRef>) {
+        app.update(AppEvent::Rows { view: id, rows, relist: true, at: Instant::now() });
+    }
+
+    fn tile_rows(app: &mut App, kind: TileKind, rows: Vec<RowRef>) {
+        let id = tile_id(app, kind);
+        rows_to(app, id, rows);
+    }
+
+    fn pod(name: &str, health: Health) -> RowRef {
+        row_with(name, "apps", |r| r.health = health)
+    }
+
+    /// A Warning event row in `apps`, as the events table projects it.
+    fn warning_event(app: &App, reason: &str, object: &str, seen: i64) -> RowRef {
+        let columns = view(app).events.model.columns.clone();
+        let mut cells = vec![String::new(); columns.columns.len()];
+        for (name, value) in [
+            ("LAST SEEN", seen.to_string()),
+            ("TYPE", "Warning".to_owned()),
+            ("REASON", reason.to_owned()),
+            ("OBJECT", object.to_owned()),
+            ("MESSAGE", "Back-off restarting failed container".to_owned()),
+        ] {
+            let i = columns.columns.iter().position(|c| c.name == name).expect(name);
+            cells[i] = value;
+        }
+        row_with(&format!("{reason}-{seen}"), "apps", |r| {
+            r.cells = cells.into();
+            r.health = Health::Warn;
+        })
+    }
+
+    #[test]
+    fn colon_pulses_and_pulse_open_in_the_current_scope() {
+        let (app, _) = pulses();
+        assert_eq!(view(&app).title(), "pulses(apps)");
+        assert_eq!(view(&app).scope.as_deref(), Some("apps"));
+        let mut app = super::app();
+        type_str(&mut app, ":po all\n");
+        type_str(&mut app, ":pulse\n");
+        assert_eq!(view(&app).title(), "pulses(all)");
+        assert_eq!(view(&app).scope, None);
+        // On top of what was open: esc goes back to it.
+        assert_eq!(app.views.len(), 2);
+    }
+
+    #[test]
+    fn one_watch_per_tile_kind_and_one_for_warnings_never_secrets() {
+        let (app, effects) = pulses();
+        let w = watches(&effects);
+        let plurals: Vec<&str> = w.iter().map(|(_, p, _, _)| p.as_str()).collect();
+        assert_eq!(
+            plurals,
+            [
+                "nodes",
+                "pods",
+                "deployments",
+                "statefulsets",
+                "daemonsets",
+                "jobs",
+                "cronjobs",
+                "persistentvolumeclaims",
+                "events"
+            ]
+        );
+        assert!(!plurals.contains(&"secrets"));
+        let mut ids: Vec<ViewId> = w.iter().map(|(id, ..)| *id).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), w.len(), "a distinct id each");
+        assert_eq!(ids, tile_ids(&app));
+        assert!(!ids.contains(&view(&app).id), "the view's own id is not a watch");
+        // Nodes cluster-wide, the rest in scope; events: warnings only.
+        assert_eq!(w[0].2, None);
+        assert!(w[1..].iter().all(|(_, _, ns, _)| ns.as_deref() == Some("apps")));
+        assert_eq!(w[8].3.as_deref(), Some("type=Warning"));
+        assert_eq!(
+            kinds(&app),
+            [
+                TileKind::Nodes,
+                TileKind::Pods,
+                TileKind::Deployments,
+                TileKind::StatefulSets,
+                TileKind::DaemonSets,
+                TileKind::Jobs,
+                TileKind::CronJobs,
+                TileKind::Pvcs
+            ]
+        );
+        assert!(view(&app).states(app.now).iter().all(|(_, s)| *s == TileState::Loading));
+    }
+
+    #[test]
+    fn argo_tiles_only_when_their_crds_are_served() {
+        let (app, effects) =
+            pulses_in("apps", vec![argo_kind("Application", "applications"), argo_kind("Rollout", "rollouts")], false);
+        assert_eq!(kinds(&app)[8..], [TileKind::ArgoApps, TileKind::Rollouts]);
+        let plurals: Vec<String> = watches(&effects).into_iter().map(|(_, p, ..)| p).collect();
+        assert!(plurals.contains(&"applications".to_owned()) && plurals.contains(&"rollouts".to_owned()));
+        let (app, _) = pulses_in("apps", vec![argo_kind("Rollout", "rollouts")], false);
+        assert_eq!(kinds(&app).last(), Some(&TileKind::Rollouts));
+        assert!(!kinds(&app).contains(&TileKind::ArgoApps));
+    }
+
+    #[test]
+    fn rows_for_a_tile_update_that_tile_alone() {
+        let (mut app, _) = pulses();
+        let pods = tile_id(&app, TileKind::Pods);
+        rows_to(&mut app, pods, vec![pod("a", Health::Ok), pod("b", Health::Error)]);
+        let TileState::Ready(t) = state(&app, TileKind::Pods) else { panic!() };
+        assert_eq!((t.total, t.ok, t.error), (2, 1, 1));
+        assert_eq!(state(&app, TileKind::Deployments), TileState::Loading);
+        // An empty list is a tile of 0, not one still loading.
+        tile_rows(&mut app, TileKind::Jobs, Vec::new());
+        let TileState::Ready(t) = state(&app, TileKind::Jobs) else { panic!() };
+        assert_eq!(t.total, 0);
+    }
+
+    #[test]
+    fn a_forbidden_watch_makes_its_tile_forbidden_and_the_rest_still_count() {
+        let (mut app, _) = pulses();
+        let (nodes, pods) = (tile_id(&app, TileKind::Nodes), tile_id(&app, TileKind::Pods));
+        app.update(AppEvent::WatchHealth { view: nodes, health: WatchHealth::Forbidden { message: "no".into() } });
+        rows_to(&mut app, pods, vec![pod("a", Health::Error), pod("b", Health::Warn)]);
+        assert_eq!(state(&app, TileKind::Nodes), TileState::Forbidden);
+        let states = view(&app).states(app.now);
+        assert_eq!(headline(&states).0, "1 failing · 1 progressing");
+    }
+
+    #[test]
+    fn a_dropped_watch_keeps_its_rows_and_its_stale_state_for_drawing() {
+        let (mut app, _) = pulses();
+        let pods = tile_id(&app, TileKind::Pods);
+        rows_to(&mut app, pods, vec![pod("a", Health::Ok)]);
+        let health = WatchHealth::Reconnecting { since: 100, error: "eof".into(), unreachable: true };
+        app.update(AppEvent::WatchHealth { view: pods, health: health.clone() });
+        let tile = view(&app).tiles.iter().find(|t| t.kind == TileKind::Pods).unwrap();
+        assert_eq!(tile.feed.health, health);
+        let TileState::Ready(t) = state(&app, TileKind::Pods) else { panic!() };
+        assert_eq!(t.total, 1);
+    }
+
+    #[test]
+    fn columns_for_a_tile_replace_its_model() {
+        let (mut app, _) = pulses_in("apps", vec![argo_kind("Application", "applications")], false);
+        let apps = tile_id(&app, TileKind::ArgoApps);
+        let columns = Arc::new(ColumnSet::for_kind(&argo_kind("Rollout", "rollouts")));
+        app.update(AppEvent::Columns { view: apps, columns: columns.clone() });
+        let tile = view(&app).tiles.iter().find(|t| t.kind == TileKind::ArgoApps).unwrap();
+        assert!(Arc::ptr_eq(&tile.feed.model.columns, &columns));
+    }
+
+    #[test]
+    fn arrows_and_hjkl_move_across_tiles_and_into_the_warnings() {
+        let (mut app, _) = pulses();
+        let now = app.now;
+        let events = view(&app).events.watch;
+        let rows =
+            vec![warning_event(&app, "BackOff", "pod/web-1", now - 60), warning_event(&app, "Failed", "pod/x", now)];
+        rows_to(&mut app, events, rows);
+        view_mut(&mut app).per_row = 4;
+        assert_eq!(view(&app).focus, PulseFocus::Tile(0));
+        type_str(&mut app, "l");
+        assert_eq!(view(&app).focus, PulseFocus::Tile(1));
+        app.update(key(KeyCode::Right));
+        assert_eq!(view(&app).focus, PulseFocus::Tile(2));
+        type_str(&mut app, "h");
+        assert_eq!(view(&app).focus, PulseFocus::Tile(1));
+        type_str(&mut app, "j");
+        assert_eq!(view(&app).focus, PulseFocus::Tile(5));
+        // Past the last row of tiles: the warnings.
+        type_str(&mut app, "j");
+        assert_eq!(view(&app).focus, PulseFocus::Warning(0));
+        app.update(key(KeyCode::Down));
+        assert_eq!(view(&app).focus, PulseFocus::Warning(1));
+        type_str(&mut app, "j");
+        assert_eq!(view(&app).focus, PulseFocus::Warning(1), "stops at the last");
+        type_str(&mut app, "kk");
+        assert_eq!(view(&app).focus, PulseFocus::Tile(7), "up from the warnings: the last tile");
+        type_str(&mut app, "k");
+        assert_eq!(view(&app).focus, PulseFocus::Tile(3));
+        type_str(&mut app, "hhhh");
+        assert_eq!(view(&app).focus, PulseFocus::Tile(0), "stops at the first");
+        type_str(&mut app, "G");
+        assert_eq!(view(&app).focus, PulseFocus::Warning(1));
+        type_str(&mut app, "g");
+        assert_eq!(view(&app).focus, PulseFocus::Tile(0));
+    }
+
+    #[test]
+    fn without_warnings_down_stops_on_the_tiles() {
+        let (mut app, _) = pulses();
+        view_mut(&mut app).per_row = 4;
+        type_str(&mut app, "jjj");
+        assert_eq!(view(&app).focus, PulseFocus::Tile(4));
+        // A short last row: down from above its end lands on its last tile.
+        view_mut(&mut app).per_row = 3;
+        view_mut(&mut app).focus = PulseFocus::Tile(5);
+        type_str(&mut app, "j");
+        assert_eq!(view(&app).focus, PulseFocus::Tile(7));
+    }
+
+    #[test]
+    fn enter_on_a_tile_opens_its_table_in_scope_with_faults_on_iff_it_has_faults() {
+        let (mut app, _) = pulses();
+        let pods = tile_id(&app, TileKind::Pods);
+        rows_to(&mut app, pods, vec![pod("a", Health::Ok), pod("b", Health::Error)]);
+        type_str(&mut app, "l");
+        let effects = app.update(key(KeyCode::Enter));
+        let w = watches(&effects);
+        assert_eq!(w.len(), 1, "{effects:?}");
+        assert_eq!((w[0].1.as_str(), w[0].2.as_deref()), ("pods", Some("apps")));
+        assert_eq!(top_table(&app).title(), "pods(apps)");
+        assert!(top_table(&app).model.faults_only());
+        // Back: the pulses again, still watching.
+        while !matches!(top(&app), View::Pulses(_)) {
+            app.update(key(KeyCode::Esc));
+        }
+        // A clean tile: faults off.
+        rows_to(&mut app, pods, vec![pod("a", Health::Ok), pod("c", Health::Done)]);
+        app.update(key(KeyCode::Enter));
+        assert_eq!(top_table(&app).kind.plural, "pods");
+        assert!(!top_table(&app).model.faults_only());
+    }
+
+    #[test]
+    fn enter_on_the_nodes_tile_opens_nodes_cluster_wide() {
+        let (mut app, _) = pulses();
+        let effects = app.update(key(KeyCode::Enter));
+        let w = watches(&effects);
+        assert_eq!((w[0].1.as_str(), w[0].2.as_deref()), ("nodes", None));
+        assert!(!top_table(&app).model.faults_only(), "still loading: nothing to filter to");
+    }
+
+    #[test]
+    fn enter_on_a_warning_opens_its_object() {
+        let (mut app, _) = pulses();
+        let now = app.now;
+        let events = view(&app).events.watch;
+        let rows = vec![warning_event(&app, "BackOff", "pod/web-1", now - 30)];
+        rows_to(&mut app, events, rows);
+        view_mut(&mut app).focus = PulseFocus::Warning(0);
+        let effects = app.update(key(KeyCode::Enter));
+        let w = watches(&effects);
+        assert_eq!((w[0].1.as_str(), w[0].2.as_deref()), ("pods", Some("apps")), "{effects:?}");
+        let t = top_table(&app);
+        assert_eq!(t.model.filter().map(|f| f.raw.as_str()), Some("^web\\-1$"));
+        // An object of a kind the cluster doesn't serve: said so.
+        let (mut app, _) = pulses();
+        let events = view(&app).events.watch;
+        let rows = vec![warning_event(&app, "Odd", "widget/w", now)];
+        rows_to(&mut app, events, rows);
+        view_mut(&mut app).focus = PulseFocus::Warning(0);
+        assert!(app.update(key(KeyCode::Enter)).is_empty());
+        assert!(matches!(top(&app), View::Pulses(_)));
+        assert!(app.flash.is_some());
+    }
+
+    #[test]
+    fn esc_stops_every_tile_watch() {
+        let (mut app, _) = pulses();
+        let ids = tile_ids(&app);
+        let effects = app.update(key(KeyCode::Esc));
+        assert_eq!(unwatched(&effects), ids);
+        assert_eq!(top_table(&app).title(), "pods(apps)");
+    }
+
+    #[test]
+    fn another_command_stops_every_tile_watch() {
+        let (mut app, _) = pulses();
+        let ids = tile_ids(&app);
+        let effects = type_str(&mut app, ":deploy\n");
+        let stopped = unwatched(&effects);
+        assert!(ids.iter().all(|id| stopped.contains(id)), "{stopped:?} vs {ids:?}");
+        assert_eq!(stopped.len(), ids.len() + 1, "the tiles' and the pods table's below");
+    }
+
+    #[test]
+    fn a_context_switch_reopens_pulses_on_the_new_context_with_fresh_tiles() {
+        let (mut app, _) = pulses();
+        let old = tile_ids(&app);
+        tile_rows(&mut app, TileKind::Pods, vec![pod("a", Health::Error)]);
+        let other = ClusterInfo { context: "kind-other".into(), namespace: "infra".into(), ..FakeCluster::info() };
+        let effects = app.update(AppEvent::ContextSwitched {
+            info: other,
+            contexts: Vec::new(),
+            settings: Box::default(),
+            remembered: Remembered::default(),
+        });
+        let stopped = unwatched(&effects);
+        assert!(old.iter().all(|id| stopped.contains(id)), "{stopped:?}");
+        assert_eq!(view(&app).title(), "pulses(infra)");
+        let new = tile_ids(&app);
+        assert!(new.iter().all(|id| *id > *old.iter().max().unwrap()), "{new:?} vs {old:?}");
+        let started: Vec<ViewId> = watches(&effects).into_iter().map(|(id, ..)| id).collect();
+        assert!(new.iter().all(|id| started.contains(id)));
+        assert_eq!(state(&app, TileKind::Pods), TileState::Loading, "no counts from the old cluster");
+        // esc: the new context's start view below.
+        app.update(key(KeyCode::Esc));
+        assert_eq!(top_table(&app).title(), "pods(infra)");
+    }
+
+    #[test]
+    fn late_rows_for_a_closed_tile_are_dropped() {
+        let (mut app, _) = pulses();
+        let pods = tile_id(&app, TileKind::Pods);
+        app.update(key(KeyCode::Esc));
+        rows_to(&mut app, pods, vec![pod("ghost", Health::Error)]);
+        app.update(AppEvent::WatchHealth { view: pods, health: WatchHealth::Live });
+        app.update(AppEvent::Columns {
+            view: pods,
+            columns: Arc::new(ColumnSet::for_kind(&argo_kind("Rollout", "rollouts"))),
+        });
+        let generation = app.usage_generation;
+        app.update(AppEvent::Usage { view: pods, generation, rows: Ok(Vec::new()) });
+        assert_eq!(top_table(&app).model.len(), 0);
+    }
+
+    #[test]
+    fn readonly_opens_it_and_no_write_key_does_anything() {
+        let (mut app, _) = pulses_in("apps", Vec::new(), true);
+        assert_eq!(view(&app).title(), "pulses(apps)");
+        tile_rows(&mut app, TileKind::Pods, vec![pod("a", Health::Error)]);
+        type_str(&mut app, "l");
+        for k in [ctrl('d'), ctrl('k'), ctrl('l'), ctrl('p')] {
+            assert!(app.update(k).is_empty());
+        }
+        for s in ["e", "s", "u", "t", "R", "a", "p", "x", "X", "y", "d", " ", "F", "D", "/"] {
+            assert!(type_str(&mut app, s).is_empty(), "{s}");
+            assert!(matches!(top(&app), View::Pulses(_)), "{s}");
+            assert!(app.prompt.is_none(), "{s}");
+        }
+        assert!(app.overlay.is_none());
+    }
+
+    #[test]
+    fn r_reads_every_tile_again() {
+        let (mut app, _) = pulses();
+        let old = tile_ids(&app);
+        tile_rows(&mut app, TileKind::Pods, vec![pod("a", Health::Ok)]);
+        let effects = type_str(&mut app, "r");
+        assert_eq!(unwatched(&effects), old);
+        let new = tile_ids(&app);
+        let mut started: Vec<ViewId> = watches(&effects).into_iter().map(|(id, ..)| id).collect();
+        started.sort_unstable();
+        assert_eq!(started, new);
+        assert!(new.iter().all(|id| !old.contains(id)), "fresh ids: a late answer can't land");
+        assert!(view(&app).states(app.now).iter().all(|(_, s)| *s == TileState::Loading));
+    }
+
+    #[test]
+    fn question_mark_opens_help() {
+        let (mut app, _) = pulses();
+        type_str(&mut app, "?");
+        assert_eq!(app.overlay, Some(Overlay::Help));
+    }
+
+    #[test]
+    fn node_usage_is_polled_for_the_nodes_tile_and_reaches_it() {
+        let (mut app, _) = pulses_in("apps", metrics_kinds()[Registry::builtin().kinds().len()..].to_vec(), false);
+        assert!(app.registry.has_metrics());
+        let nodes = tile_id(&app, TileKind::Nodes);
+        let node = row_with("n1", "", |r| r.allocatable = Some((1000, 1 << 30)));
+        let loaded = app.update(AppEvent::Rows { view: nodes, rows: vec![node], relist: true, at: Instant::now() });
+        let p = polls(&loaded);
+        assert_eq!(p.iter().map(|p| (p.0, p.1, p.2)).collect::<Vec<_>>(), vec![(nodes, UsageKind::Nodes, None)]);
+        let generation = p[0].3;
+        app.update(AppEvent::Usage { view: nodes, generation, rows: Ok(vec![usage("", "n1", 500, 512)]) });
+        let TileState::Ready(t) = state(&app, TileKind::Nodes) else { panic!() };
+        assert_eq!(t.usage.map(|u| (u.cpu_pct, u.mem_pct)), Some((50, 50)));
+        // Every 15 s after, as the tables.
+        let t0 = app.clock.unwrap();
+        assert!(polls(&app.update(AppEvent::Tick(t0 + Duration::from_secs(1)))).is_empty());
+        let again = app.update(AppEvent::Tick(t0 + USAGE_EVERY));
+        assert_eq!(polls(&again).iter().map(|p| p.0).collect::<Vec<_>>(), vec![nodes]);
+    }
+
+    #[test]
+    fn without_a_nodes_tile_nothing_polls() {
+        let (mut app, _) = pulses_in("apps", metrics_kinds()[Registry::builtin().kinds().len()..].to_vec(), false);
+        let nodes = tile_id(&app, TileKind::Nodes);
+        app.update(AppEvent::WatchHealth { view: nodes, health: WatchHealth::Forbidden { message: "no".into() } });
+        let t0 = Instant::now();
+        assert!(polls(&app.update(AppEvent::Tick(t0))).is_empty(), "nodes not loaded: no poll");
+    }
+
+    fn warning_in(app: &App, ns: &str, object: &str, seen: i64) -> RowRef {
+        let mut r = (*warning_event(app, "BackOff", object, seen)).clone();
+        r.namespace = ns.into();
+        r.key = format!("{ns}/{seen}");
+        Arc::new(r)
+    }
+
+    #[test]
+    fn warnings_of_same_named_objects_in_two_namespaces_stay_apart_and_open_their_own() {
+        let mut app = super::app();
+        type_str(&mut app, ":po all\n");
+        type_str(&mut app, ":pulses\n");
+        let now = app.now;
+        let events = view(&app).events.watch;
+        let rows = vec![warning_in(&app, "a", "pod/web-1", now - 10), warning_in(&app, "b", "pod/web-1", now - 20)];
+        rows_to(&mut app, events, rows);
+        let w = view(&app).warnings(now);
+        assert_eq!(w.iter().map(|w| w.namespace.as_str()).collect::<Vec<_>>(), ["a", "b"]);
+        for (i, ns) in ["a", "b"].into_iter().enumerate() {
+            view_mut(&mut app).focus = PulseFocus::Warning(i);
+            let effects = app.update(key(KeyCode::Enter));
+            assert_eq!(watches(&effects)[0].2.as_deref(), Some(ns));
+            while !matches!(top(&app), View::Pulses(_)) {
+                app.update(key(KeyCode::Esc));
+            }
+        }
+    }
+
+    #[test]
+    fn enter_on_a_warning_past_the_list_opens_the_last() {
+        let (mut app, _) = pulses();
+        let now = app.now;
+        let events = view(&app).events.watch;
+        let rows = vec![warning_event(&app, "BackOff", "pod/web-1", now - 30)];
+        rows_to(&mut app, events, rows);
+        view_mut(&mut app).focus = PulseFocus::Warning(5);
+        let effects = app.update(key(KeyCode::Enter));
+        assert_eq!(watches(&effects)[0].1, "pods", "{effects:?}");
+    }
+
+    fn switch(app: &mut App) -> Vec<Effect> {
+        let other = ClusterInfo { context: "kind-other".into(), namespace: "infra".into(), ..FakeCluster::info() };
+        app.update(AppEvent::ContextSwitched {
+            info: other,
+            contexts: Vec::new(),
+            settings: Box::default(),
+            remembered: Remembered::default(),
+        })
+    }
+
+    #[test]
+    fn discovery_after_a_context_switch_adds_the_tiles_it_finds() {
+        let (mut app, _) = pulses();
+        switch(&mut app);
+        assert!(!kinds(&app).contains(&TileKind::ArgoApps), "the builtin registry before discovery");
+        view_mut(&mut app).focus = PulseFocus::Tile(1);
+        let mut kinds_found = Registry::builtin().kinds().to_vec();
+        kinds_found.extend([argo_kind("Application", "applications"), argo_kind("Rollout", "rollouts")]);
+        let effects = app.update(AppEvent::Discovered { kinds: kinds_found.clone(), fresh: true });
+        assert_eq!(kinds(&app)[8..], [TileKind::ArgoApps, TileKind::Rollouts]);
+        let w = watches(&effects);
+        let started: Vec<(ViewId, &str)> = w.iter().map(|(id, p, ..)| (*id, p.as_str())).collect();
+        assert_eq!(
+            started,
+            [(tile_id(&app, TileKind::ArgoApps), "applications"), (tile_id(&app, TileKind::Rollouts), "rollouts")]
+        );
+        assert_eq!(w[0].2.as_deref(), Some("infra"));
+        assert_eq!(view(&app).focus, PulseFocus::Tile(1), "the focus stays on its tile");
+        // Discovered again, the same: nothing new.
+        let effects = app.update(AppEvent::Discovered { kinds: kinds_found, fresh: true });
+        assert!(watches(&effects).is_empty());
+        // Argo gone: its tiles stop.
+        let (apps, rollouts) = (tile_id(&app, TileKind::ArgoApps), tile_id(&app, TileKind::Rollouts));
+        let effects = app.update(AppEvent::Discovered { kinds: Registry::builtin().kinds().to_vec(), fresh: true });
+        assert_eq!(unwatched(&effects), [apps, rollouts]);
+        assert_eq!(kinds(&app).len(), 8);
+    }
+
+    #[test]
+    fn a_context_picked_from_ctx_over_pulses_reopens_pulses() {
+        let (mut app, _) = pulses();
+        app.contexts = FakeCluster::new().contexts_list();
+        type_str(&mut app, ":ctx\n");
+        assert_eq!(top_table(&app).title(), "contexts");
+        let effects = switch(&mut app);
+        assert_eq!(view(&app).title(), "pulses(infra)");
+        assert!(watches(&effects).iter().any(|(_, p, ..)| p == "events"));
+    }
+
+    #[test]
+    fn colon_pulses_on_pulses_reads_again_instead_of_opening_another() {
+        let (mut app, _) = pulses();
+        let (old, depth) = (tile_ids(&app), app.views.len());
+        let effects = type_str(&mut app, ":pulses\n");
+        assert_eq!(app.views.len(), depth);
+        assert_eq!(unwatched(&effects), old);
+        let mut started: Vec<ViewId> = watches(&effects).into_iter().map(|(id, ..)| id).collect();
+        started.sort_unstable();
+        assert_eq!(started, tile_ids(&app));
+    }
+}

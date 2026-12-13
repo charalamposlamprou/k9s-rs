@@ -129,7 +129,7 @@ Legend: ✓ has it · **partial** (what is missing) · ✗ doesn't have it · *(
 |---|---|---|---|---|
 | CPU/MEM pods, %CPU/%MEM nodes | ✓ | ✓ (+ % of request and limit) | ✓ (+ % of request and limit per container, QoS) | |
 | Threshold colouring (configurable) | ✗ | partial | ✓ | |
-| Pulses / cluster dashboard | ✗ (planned M18) | ✓ `:pulses` | ✓ `:pulse` | |
+| Pulses / cluster dashboard | ✓ `:pulses` (`:pulse`) | ✓ `:pulses` | ✓ `:pulse` | |
 | Trend sparklines | ✗ | ✗ | ✓ (container, node) | |
 | Right-sizing from Prometheus | ✗ | partial (krr plugin) | ✓ `:rightsize` (patch preview only) | |
 | GPU columns | ✗ | ✓ | ✗ | |
