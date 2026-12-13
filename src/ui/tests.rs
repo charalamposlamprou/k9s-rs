@@ -5957,7 +5957,7 @@ mod pulses {
         for k in ["enter", "r", "0 1-9", "→ ns", "✓ ◐ ✗ ●", "↻", "⟳"] {
             assert!(help.iter().any(|(key, _)| key.contains(k)), "{k}: {help:?}");
         }
-        assert!(help.iter().any(|(k, w)| *k == ":pulses" && w.contains("health")), "{help:?}");
+        assert!(help.iter().any(|(k, w)| *k == ":pulses [ns|all]" && w.contains("health")), "{help:?}");
         insta::assert_snapshot!(screen);
     }
 }

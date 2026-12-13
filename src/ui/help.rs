@@ -455,7 +455,7 @@ pub fn sections(app: &App) -> Vec<Section> {
                 (":explain", "explain the selected row, as X does"),
                 (":diff", "an Argo CD app's resource's drift, as D does"),
                 (":xray", "one relations tree per object: :xray deploy [ns|all] (x: a row's)"),
-                (":pulses", "the cluster's health on one screen (also :pulse)"),
+                (":pulses [ns|all]", "the cluster's health on one screen (also :pulse)"),
                 (":skin", "a color skin; :skin name sets it"),
                 (":config", "the settings in effect, and where each comes from"),
                 (":whatsnew", "what changed in each version (also :changelog)"),
