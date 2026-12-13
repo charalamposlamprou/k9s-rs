@@ -201,7 +201,7 @@ doesn't fit, it is a single line. `?` lists every key.
 | `:can-i` | what you're allowed to do with the kind on top: a table of VERB, RESOURCE, ALLOWED (`yes`, `no`, or `unknown` when the review failed or took over 2 s) and REASON, for get, list, watch, create, update, patch and delete, and the subresources k9s-rs uses: `exec`, `log`, `portforward` and `eviction` on pods, `scale` on Deployments, StatefulSets, ReplicaSets and Rollouts, `status` on Rollouts. In the namespace shown (`all` namespaces too); a cluster-scoped kind (nodes) is asked cluster-wide. `:can-i delete pods [<namespace>\|all]` answers one question on the status line: `yes: you can delete pods in shop` or `no: you can't delete pods in shop` (`pods/exec` works too). Asks the API server for access reviews, which are answered and not stored, so it works with `--readonly` |
 | `:whatsnew` | what changed in each version, newest first, from the notes compiled into this build (the running version is marked `(current)`); also `:changelog`. After an upgrade a one-time notice says `updated to vX.Y.Z — :whatsnew shows what changed` (not on a first start or a downgrade). A document view: `/` searches, `w` wraps, `F` is fullscreen. Older notes: [CHANGELOG.md](CHANGELOG.md) and the releases page |
 | `:xray` | `:xray <kind> [<namespace>\|all]`: one Xray tree per object of the kind (`:xray rollouts apps`, `:xray secrets`), in the current namespace when none is given (see [Xray](#xray)) |
-| `:pulses` | the cluster's health on one screen, in the current namespace (all namespaces when the scope is all); also `:pulse` (see [Pulses](#pulses)) |
+| `:pulses [namespace\|all\|-A]` | the cluster's health on one screen, in the namespace given (it becomes the scope, as for a kind) or the current one (all namespaces when the scope is all); also `:pulse` (see [Pulses](#pulses)) |
 | `:pf` | the port-forwards: target, local address, remote port, open connections, state (`listening` or `error: …`). Outside it, the header counts them (`⇄ 2`) and pod and service rows with one are marked ` ⇄` (` ⇄!` when it fails). `ctrl-d` stops the selected one (no confirmation: nothing in the cluster changes); `esc` goes back |
 | `ctrl-z` | faults only: hide rows that are not warning or failing; again to show all. Combines with `/` |
 | `space` / `ctrl-space` / `ctrl-\` | mark the row and move down / mark a range from the last mark to the cursor / clear all marks. Marks follow the rows across sorting, filtering and updates; only marked rows that are shown count. In a Helm release's history, two marked revisions are what `D` compares |
@@ -431,7 +431,7 @@ Rollout web  2/2 Paused, step 1/4, 20%
 
 ### Pulses
 
-`:pulses` (or `:pulse`) answers "is anything wrong here, and where?" on one screen, for the
+`:pulses [namespace|all]` (or `:pulse`) answers "is anything wrong here, and where?" on one screen, for the
 current namespace (`pulses(apps)`), or every namespace when the scope is all (`pulses(all)`):
 
 ```

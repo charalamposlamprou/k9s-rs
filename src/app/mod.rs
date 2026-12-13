@@ -3493,11 +3493,18 @@ impl App {
                 (Vec::new(), false)
             }
             Ok(Some(Command::Xray { kind, namespace })) => (self.xray_command(&kind, namespace), false),
-            Ok(Some(Command::Pulses)) if self.server_version == ServerVersion::NoContext => {
+            Ok(Some(Command::Pulses(_))) if self.server_version == ServerVersion::NoContext => {
                 self.flash_error("pick a context first");
                 (Vec::new(), false)
             }
-            Ok(Some(Command::Pulses)) => (self.open_pulses(), false),
+            Ok(Some(Command::Pulses(namespace))) => {
+                let missing = namespace.and_then(|ns| self.scope_to(ns, true));
+                let effects = self.open_pulses();
+                if let Some(text) = missing {
+                    self.flash_warn(text);
+                }
+                (effects, false)
+            }
             Ok(Some(Command::Helm { .. })) if self.server_version == ServerVersion::NoContext => {
                 self.flash_error("pick a context first");
                 (Vec::new(), false)
@@ -3564,24 +3571,7 @@ impl App {
         labels: Option<String>,
     ) -> Result<Vec<Effect>, String> {
         let kind = self.registry.lookup(name).cloned().ok_or_else(|| format!("unknown resource {name:?}"))?;
-        let mut missing = None;
-        match namespace {
-            Some(NsArg::All) => self.namespace = None,
-            Some(NsArg::Named(ns)) => {
-                if kind.namespaced
-                    && let Some(listed) = &self.namespace_cache.listed
-                    && !listed.contains(&ns)
-                {
-                    missing = Some(match prompt::closest(listed, &ns) {
-                        Some(near) => format!("{ns:?} isn't a known namespace — did you mean {near}?"),
-                        None => format!("{ns:?} isn't a known namespace"),
-                    });
-                }
-                self.remember_namespace(&ns);
-                self.namespace = Some(ns);
-            }
-            None => {}
-        }
+        let missing = namespace.and_then(|ns| self.scope_to(ns, kind.namespaced));
         let mut effects = self.stop_all();
         let ns = self.namespace.clone();
         effects.push(self.push_table(kind, ns, labels.clone(), None));
@@ -3595,6 +3585,33 @@ impl App {
             self.flash_warn(text);
         }
         Ok(effects)
+    }
+
+    /// The namespace scope set to `ns`, as a kind's command sets it; the
+    /// warning when `ns` (of a namespaced kind) isn't in the cluster's list.
+    fn scope_to(&mut self, ns: NsArg, namespaced: bool) -> Option<String> {
+        match ns {
+            NsArg::All => {
+                self.namespace = None;
+                None
+            }
+            NsArg::Named(ns) => {
+                let missing = if namespaced
+                    && let Some(listed) = &self.namespace_cache.listed
+                    && !listed.contains(&ns)
+                {
+                    Some(match prompt::closest(listed, &ns) {
+                        Some(near) => format!("{ns:?} isn't a known namespace — did you mean {near}?"),
+                        None => format!("{ns:?} isn't a known namespace"),
+                    })
+                } else {
+                    None
+                };
+                self.remember_namespace(&ns);
+                self.namespace = Some(ns);
+                missing
+            }
+        }
     }
 
     /// Pushes a watched table of `kind`.

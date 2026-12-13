@@ -9613,6 +9613,46 @@ mod pulses_view {
         assert_eq!(started, tile_ids(&app));
     }
 
+    #[test]
+    fn colon_pulses_with_a_namespace_scopes_the_app_and_opens_there() {
+        let mut app = App::new(FakeCluster::info(), "default".into(), false);
+        app.start();
+        app.update(AppEvent::Discovered { kinds: Registry::builtin().kinds().to_vec(), fresh: true });
+        let effects = type_str(&mut app, ":pulses apps\n");
+        assert_eq!(view(&app).title(), "pulses(apps)");
+        assert_eq!(app.namespace.as_deref(), Some("apps"));
+        let w = watches(&effects);
+        assert!(
+            !w.is_empty() && w.iter().all(|(_, kind, ns, _)| kind == "nodes" || ns.as_deref() == Some("apps")),
+            "{w:?}"
+        );
+    }
+
+    #[test]
+    fn colon_pulses_with_a_namespace_on_pulses_rescopes_in_place() {
+        let (mut app, _) = pulses();
+        let (old, depth) = (tile_ids(&app), app.views.len());
+        let effects = type_str(&mut app, ":pulses all\n");
+        assert_eq!(app.views.len(), depth);
+        assert_eq!(view(&app).title(), "pulses(all)");
+        assert_eq!(app.namespace, None);
+        assert_eq!(unwatched(&effects), old);
+        let w = watches(&effects);
+        assert!(!w.is_empty() && w.iter().all(|(_, _, ns, _)| ns.is_none()), "{w:?}");
+        let mut started: Vec<ViewId> = w.into_iter().map(|(id, ..)| id).collect();
+        started.sort_unstable();
+        assert_eq!(started, tile_ids(&app));
+    }
+
+    #[test]
+    fn colon_pulses_with_an_unknown_namespace_warns_as_a_kind_does() {
+        let (mut app, _) = pulses();
+        ns_listed(&mut app, &["kube-system", "shop"]);
+        type_str(&mut app, ":pulses kube\n");
+        assert_eq!(app.flash.as_ref().unwrap().text, "\"kube\" isn't a known namespace — did you mean kube-system?");
+        assert_eq!(view(&app).title(), "pulses(kube)");
+    }
+
     // ---- scope ----
 
     fn with_argo(ns: &str) -> App {

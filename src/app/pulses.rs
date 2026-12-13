@@ -243,6 +243,10 @@ impl App {
     /// a pulses view, that one read again (never a second copy).
     pub(super) fn open_pulses(&mut self) -> Vec<Effect> {
         if matches!(self.views.last(), Some(View::Pulses(_))) {
+            let scope = self.namespace.clone();
+            if let Some(View::Pulses(p)) = self.views.last_mut() {
+                p.scope = scope;
+            }
             return self.pulses_refresh();
         }
         let id = self.next_id();

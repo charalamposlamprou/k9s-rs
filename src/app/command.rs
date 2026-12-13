@@ -39,8 +39,8 @@ pub enum Command {
         kind: String,
         namespace: Option<NsArg>,
     },
-    /// `:pulses` (or `:pulse`): how the cluster is doing, on one screen.
-    Pulses,
+    /// `:pulses [namespace|all|-A]` (or `:pulse`): how the cluster is doing, on one screen.
+    Pulses(Option<NsArg>),
     /// `:helm [namespace|all|-A] [/filter]`: the Helm releases.
     Helm {
         namespace: Option<NsArg>,
@@ -247,8 +247,11 @@ pub fn parse(input: &str) -> Result<Option<Command>, String> {
             Command::WhatsNew
         }
         "pulses" | "pulse" => {
-            unexpected(rest)?;
-            Command::Pulses
+            unexpected(rest.get(1..).unwrap_or_default())?;
+            Command::Pulses(rest.first().map(|ns| match ns.as_str() {
+                "all" | "-A" | "*" => NsArg::All,
+                _ => NsArg::Named(ns.clone()),
+            }))
         }
         "pf" | "portforward" | "portforwards" => {
             unexpected(rest)?;
@@ -432,10 +435,14 @@ mod tests {
     }
 
     #[test]
-    fn pulses_and_pulse_take_nothing() {
-        assert_eq!(parse("pulses"), Ok(Some(Command::Pulses)));
-        assert_eq!(parse("Pulse"), Ok(Some(Command::Pulses)));
-        assert!(parse("pulses x").is_err());
+    fn pulses_and_pulse_take_a_namespace() {
+        let named = |n: &str| Ok(Some(Command::Pulses(Some(NsArg::Named(n.into())))));
+        assert_eq!(parse("pulses apps"), named("apps"));
+        assert_eq!(parse("pulse all"), Ok(Some(Command::Pulses(Some(NsArg::All)))));
+        assert_eq!(parse("pulses -A"), Ok(Some(Command::Pulses(Some(NsArg::All)))));
+        assert!(parse("pulses a b").is_err());
+        assert_eq!(parse("pulses"), Ok(Some(Command::Pulses(None))));
+        assert_eq!(parse("Pulse"), Ok(Some(Command::Pulses(None))));
         assert!(KEYWORDS.contains(&"pulses") && KEYWORDS.contains(&"pulse"));
         assert!(is_command_word("pulses") && is_command_word("pulse"));
     }
