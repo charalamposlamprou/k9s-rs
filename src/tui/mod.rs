@@ -584,6 +584,10 @@ async fn forward_terminations(
         }
         tracing::warn!(code, "terminated during a takeover");
         helpers.delete_all(browse::QUIT_BOUND).await;
+        // Leaves the alternate screen too if the signal came just as the
+        // takeover began or ended, and shows a cursor a shell hid.
+        let _ = leave_tui();
+        let _ = execute!(io::stdout(), cursor::Show);
         let _ = terminal::disable_raw_mode();
         restore_title();
         std::process::exit(code);
