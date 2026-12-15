@@ -81,7 +81,7 @@ pub fn sso_fix(exec: Option<&ExecConfig>, message: &str) -> Option<String> {
 }
 
 /// `aws sso login` for an `aws eks get-token` plugin: with the plugin's
-/// profile (its env's `AWS_PROFILE`, else `--profile` in its args) and env.
+/// profile (`--profile` in its args, else its env's `AWS_PROFILE`) and env.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SsoLogin {
     /// The plugin's own command (`aws`, or a path to it).
@@ -104,7 +104,8 @@ impl SsoLogin {
             Some(rest) => rest.strip_prefix('=').map(str::to_owned),
             None => None,
         });
-        let profile = from_env.filter(|p| !p.is_empty()).or(from_args).filter(|p| !p.is_empty());
+        // `--profile` wins over `AWS_PROFILE`, as in the AWS CLI.
+        let profile = from_args.filter(|p| !p.is_empty()).or(from_env).filter(|p| !p.is_empty());
         Some(Self { command, profile, env })
     }
 
@@ -620,7 +621,8 @@ impl StdoutFilter {
 
 /// The startup connect: quiet first. When that fails because the plugin
 /// ran and failed, and it may be interactive, `login` runs it once with
-/// the terminal, then quiet again. Anything else fails as it is: a plugin
+/// the terminal (for an expired AWS SSO session, `aws sso login`), then
+/// quiet again; an SSO failure left names its fix. Anything else fails as it is: a plugin
 /// that can't start isn't retried.
 pub fn login_then_retry<T>(
     mut quiet: impl FnMut() -> anyhow::Result<T>,
@@ -630,12 +632,21 @@ pub fn login_then_retry<T>(
         Ok(t) => return Ok(t),
         Err(e) => e,
     };
-    // Running `aws eks get-token` again can't renew an SSO session.
-    let Some(failed) = err.downcast_ref::<ExecFailure>().filter(|f| f.ran && f.interactive && f.sso.is_none()) else {
-        return Err(name_the_fix(err));
+    // An expired AWS SSO session is renewed by `aws sso login` (`login`
+    // runs that), not by the plugin: allowed whatever the plugin's mode.
+    let Some(failed) = (err.downcast_ref::<ExecFailure>()).filter(|f| f.ran && (f.interactive || f.sso.is_some()))
+    else {
+        return Err(err);
     };
-    login(failed).map_err(|why| anyhow::anyhow!("{}; logging in: {why}", failed.message))?;
-    quiet()
+    let fix = |e: anyhow::Error| match &failed.sso {
+        Some(fix) => anyhow::anyhow!("{e:#}; {SSO_EXPIRED}: run {fix}"),
+        None => e,
+    };
+    login(failed).map_err(|why| fix(anyhow::anyhow!("{}; logging in: {why}", failed.message)))?;
+    quiet().map_err(|e| match e.downcast_ref::<ExecFailure>().and_then(|f| f.sso.clone()) {
+        Some(fix) => anyhow::anyhow!("{e:#}; {SSO_EXPIRED}: run {fix}"),
+        None => e,
+    })
 }
 
 /// How long an open [`Breaker`] fails requests before it lets one through
@@ -1456,23 +1467,24 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_sso_profile_comes_from_the_env_else_the_args_else_none() {
+    fn the_sso_profile_comes_from_the_args_else_the_env_else_none() {
         let get_token = ["eks", "get-token", "--cluster-name", "demo", "--profile", "from-args"];
         let env = [("AWS_PROFILE", "from-env"), ("AWS_REGION", "eu-central-1")];
+        // `--profile` wins, as it does for the AWS CLI.
         let login = SsoLogin::of(&aws_exec("aws", &get_token, &env)).unwrap();
-        assert_eq!(login.profile.as_deref(), Some("from-env"));
-        assert_eq!(login.command_line(), "aws sso login --profile from-env");
-        let login = SsoLogin::of(&aws_exec("/usr/local/bin/aws", &get_token, &[("AWS_REGION", "x")])).unwrap();
         assert_eq!(login.profile.as_deref(), Some("from-args"));
         assert_eq!(login.command_line(), "aws sso login --profile from-args");
+        let login = SsoLogin::of(&aws_exec("/usr/local/bin/aws", &get_token[..4], &env)).unwrap();
+        assert_eq!(login.profile.as_deref(), Some("from-env"));
+        assert_eq!(login.command_line(), "aws sso login --profile from-env");
         let login = SsoLogin::of(&aws_exec("aws", &["eks", "get-token", "--profile=eq"], &[])).unwrap();
         assert_eq!(login.profile.as_deref(), Some("eq"));
         let login = SsoLogin::of(&aws_exec("aws", &["eks", "get-token", "--cluster-name", "demo"], &[])).unwrap();
         assert_eq!(login.profile, None);
         assert_eq!(login.command_line(), "aws sso login");
         // An empty AWS_PROFILE names none.
-        let login = SsoLogin::of(&aws_exec("aws", &["--profile", "p"], &[("AWS_PROFILE", "")])).unwrap();
-        assert_eq!(login.profile.as_deref(), Some("p"));
+        let login = SsoLogin::of(&aws_exec("aws", &[], &[("AWS_PROFILE", "")])).unwrap();
+        assert_eq!(login.profile, None);
     }
 
     #[test]
@@ -1547,28 +1559,42 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn startup_names_the_sso_fix_instead_of_running_the_plugin_again() {
+    fn startup_runs_the_sso_login_then_retries_once_and_names_the_fix_if_that_fails() {
+        let sso_failure = || {
+            let f = ExecFailure {
+                context: "eks".into(),
+                message: "aws: Token has expired and refresh failed".into(),
+                interactive: false,
+                ran: true,
+                sso: Some("aws sso login --profile p".into()),
+            };
+            anyhow::Error::new(f).context("connecting")
+        };
+        // Logged in: connected (even for a plugin that may not have the terminal).
         let calls = RefCell::new(Vec::new());
-        let res: anyhow::Result<()> = login_then_retry(
+        let res = login_then_retry(
             || {
                 calls.borrow_mut().push("quiet");
-                let f = ExecFailure {
-                    context: "eks".into(),
-                    message: "aws: Token has expired and refresh failed".into(),
-                    interactive: true,
-                    ran: true,
-                    sso: Some("aws sso login --profile p".into()),
-                };
-                Err(anyhow::Error::new(f).context("connecting"))
+                if calls.borrow().len() == 1 { Err(sso_failure()) } else { Ok(7) }
             },
-            |_| {
+            |f| {
+                assert_eq!(f.sso.as_deref(), Some("aws sso login --profile p"));
                 calls.borrow_mut().push("login");
                 Ok(())
             },
         );
+        assert_eq!(res.unwrap(), 7);
+        assert_eq!(*calls.borrow(), ["quiet", "login", "quiet"]);
+        // The login failed: the fix is named.
+        let res: anyhow::Result<()> =
+            login_then_retry(|| Err(sso_failure()), |_| Err("aws sso login failed (exit 1)".into()));
         let msg = format!("{:#}", res.unwrap_err());
-        assert!(msg.contains("AWS SSO session expired: run aws sso login --profile p"), "{msg}");
-        assert_eq!(*calls.borrow(), ["quiet"]);
+        assert!(msg.contains("aws sso login failed (exit 1)"), "{msg}");
+        assert!(msg.ends_with("AWS SSO session expired: run aws sso login --profile p"), "{msg}");
+        // Still expired after it: named too.
+        let res: anyhow::Result<()> = login_then_retry(|| Err(sso_failure()), |_| Ok(()));
+        let msg = format!("{:#}", res.unwrap_err());
+        assert!(msg.ends_with("AWS SSO session expired: run aws sso login --profile p"), "{msg}");
         // `explain` names it too.
         let f = ExecFailure {
             context: "eks".into(),

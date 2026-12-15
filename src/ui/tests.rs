@@ -6071,6 +6071,11 @@ fn ctrl_d_deletes_from_the_kubeconfig_in_the_picker_but_not_read_only() {
     assert!(screen.contains("<^d> delete"), "{screen}");
     let help = help_for(&picker);
     assert!(help.iter().any(|(k, w)| *k == "^d" && *w == "delete from the kubeconfig (asks; backs it up first)"));
+    // An empty picker: nothing to delete.
+    let mut empty = App::picker(Vec::new(), false, Some("none".into()), Default::default());
+    empty.start();
+    assert!(!render_at(&mut empty, 160, 12).contains("^d"));
+    assert!(!help_for(&empty).iter().any(|(k, _)| *k == "^d"));
     // `--readonly`: neither.
     let mut ro = App::picker(FakeCluster::new().contexts_list(), true, None, Default::default());
     ro.start();

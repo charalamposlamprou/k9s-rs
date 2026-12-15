@@ -1657,9 +1657,11 @@ impl Executor {
                 let source = self.kubeconfig.clone();
                 tokio::spawn(async move {
                     let planned = name.clone();
-                    let result = tokio::task::spawn_blocking(move || kubeconfig_edit::plan(&source.read()?, &planned))
-                        .await
-                        .unwrap_or_else(|e| Err(e.to_string()));
+                    let plan = move || {
+                        let removal = kubeconfig_edit::plan(&source.read()?, &planned)?;
+                        source.check(&removal).map(|()| removal)
+                    };
+                    let result = tokio::task::spawn_blocking(plan).await.unwrap_or_else(|e| Err(e.to_string()));
                     let _ = tx.send(AppEvent::ContextDeletePlanned { name, result });
                 });
             }
@@ -1674,7 +1676,7 @@ impl Executor {
                         (result, contexts)
                     })
                     .await
-                    .unwrap_or_else(|e| (Err(e.to_string()), None));
+                    .unwrap_or_else(|e| (Err(e.to_string().into()), None));
                     let _ = tx.send(AppEvent::ContextDeleted { result, contexts });
                 });
             }
@@ -4732,7 +4734,7 @@ mod tests {
         crate::cluster::exec::tests::script(
             &bin,
             "kubectl",
-            &format!("echo \"$*\" >> '{}'; cp '{}' \"$5\"", calls.display(), dir.join("after").display()),
+            &format!("echo \"$*\" >> '{}'; cp '{}' \"$4\"", calls.display(), dir.join("after").display()),
         );
         let (mut exec, mut rx) = executor(Arc::new(FakeCluster::new()));
         exec.kubeconfig = Arc::new(KubeconfigSource {
@@ -4741,6 +4743,7 @@ mod tests {
             home: None,
             kubectl: "kubectl".into(),
             search_path: Some(std::env::join_paths([bin, "/usr/bin".into(), "/bin".into()]).unwrap()),
+            timeout: None,
         });
         exec.run(Effect::PlanContextDelete { name: "kind-local".into() });
         let planned = tokio::time::timeout(Duration::from_secs(5), async {
@@ -4774,8 +4777,8 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(&calls).unwrap(),
             format!(
-                "config delete-context kind-local --kubeconfig {f}\nconfig delete-cluster kind-local --kubeconfig {f}\n\
-                 config delete-user kind-local --kubeconfig {f}\n"
+                "config delete-context --kubeconfig {f} -- kind-local\nconfig delete-cluster --kubeconfig {f} -- kind-local\n\
+                 config delete-user --kubeconfig {f} -- kind-local\n"
             )
         );
         // What remains: the two clusters with users of their names, as pairs.
@@ -4821,7 +4824,8 @@ mod tests {
         assert_eq!(
             lines,
             [
-                "sso login --profile dev-admin",
+                // `--profile` wins; the env is passed on as it is.
+                "sso login --profile from-args",
                 "dev-admin",
                 "eu-central-1",
                 "sso login --profile from-args",

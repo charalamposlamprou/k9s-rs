@@ -232,7 +232,7 @@ pub enum AppEvent {
     /// The delete is over: what it says (done, or the kubectl error), and
     /// the kubeconfig's contexts now, if it could be read.
     ContextDeleted {
-        result: Result<String, String>,
+        result: Result<String, crate::cluster::kubeconfig_edit::Failed>,
         contexts: Option<Vec<ClusterInfo>>,
     },
     /// Connecting with the kubeconfig's new details for the context failed
@@ -1517,7 +1517,9 @@ impl App {
             AppEvent::ContextDeleted { result, contexts } => {
                 match result {
                     Ok(done) => self.flash_info(done),
-                    Err(e) => self.flash_warn(e),
+                    // Some of it is gone: the rest isn't, which needs fixing.
+                    Err(e) if e.partial => self.flash_error(e.message),
+                    Err(e) => self.flash_warn(e.message),
                 }
                 if let Some(contexts) = contexts {
                     self.contexts = contexts;
@@ -4846,6 +4848,11 @@ impl App {
                 return Vec::new();
             }
         };
+        // Only over the picker it was asked from, and nothing else asking.
+        let picker = self.top_table().is_some_and(|t| t.mode == TableMode::Contexts);
+        if !picker || self.overlay.is_some() {
+            return Vec::new();
+        }
         // Asked again: the config may have been reloaded meanwhile.
         let Some(typed) = self.guard_context_delete(&name) else { return Vec::new() };
         let mut lines = vec!["Delete from the kubeconfig (backed up first):".to_owned()];

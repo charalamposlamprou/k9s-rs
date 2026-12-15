@@ -118,6 +118,10 @@ impl Prepared {
             || self.client(&breaker),
             |failed| {
                 eprintln!("k9s-rs: {}: {}", failed.context, failed.message);
+                if let Some(fix) = &failed.sso {
+                    eprintln!("k9s-rs: running {fix}…");
+                    return self.sso_login();
+                }
                 eprintln!("k9s-rs: running the credential plugin so you can log in…");
                 self.login()
             },
@@ -1674,17 +1678,25 @@ users:
     const NEEDS_LOGIN: &str = "echo 'interactive login required' >&2; exit 1";
 
     #[tokio::test]
-    async fn an_expired_aws_sso_session_is_not_rerun_at_startup_and_its_fix_is_named() {
-        let (dir, path) =
-            exec_kubeconfig("startup-sso", &format!("echo run >> \"$(dirname \"$0\")/runs\"; {EXPIRED}"), None);
-        let prepared = KubeCluster::prepare(opts(&path)).await.unwrap();
-        let err = prepared.connect_or_login().err().expect("still expired");
-        let msg = format!("{err:#}");
-        assert!(
-            msg.contains("Token has expired") && msg.ends_with("AWS SSO session expired: run aws sso login"),
-            "{msg}"
+    async fn an_expired_aws_sso_session_logs_in_at_startup_then_connects() {
+        // `aws`: `sso login` logs in; `eks get-token` fails until then.
+        let body = format!(
+            "d=\"$(dirname \"$0\")\"; echo \"$*\" >> \"$d/runs\"\n\
+             [ \"$1\" = sso ] && {{ [ -f \"$d/refuse\" ] && exit 2; touch \"$d/logged-in\"; exit 0; }}\n\
+             [ -f \"$d/logged-in\" ] || {{ {EXPIRED}; }}\n{CREDENTIAL}"
         );
-        assert_eq!(runs(&dir), 1, "only the quiet run");
+        let (dir, path) = exec_kubeconfig("startup-sso", &body, Some("Never"));
+        let prepared = KubeCluster::prepare(opts(&path)).await.unwrap();
+        prepared.connect_or_login().expect("connected after aws sso login");
+        let runs = std::fs::read_to_string(dir.join("runs")).unwrap();
+        assert_eq!(runs.lines().collect::<Vec<_>>(), ["", "sso login", ""], "quiet, the login, quiet again");
+        // The login fails: the fix is named.
+        std::fs::remove_file(dir.join("logged-in")).unwrap();
+        std::fs::write(dir.join("refuse"), "").unwrap();
+        let prepared = KubeCluster::prepare(opts(&path)).await.unwrap();
+        let msg = format!("{:#}", prepared.connect_or_login().err().expect("still expired"));
+        assert!(msg.contains("aws sso login failed (exit 2)"), "{msg}");
+        assert!(msg.ends_with("AWS SSO session expired: run aws sso login"), "{msg}");
         // A quiet connect's failure carries the fix too, for `L`.
         let err = KubeCluster::connect(opts(&path)).await.err().unwrap();
         assert_eq!(err.downcast_ref::<ExecFailure>().unwrap().sso.as_deref(), Some("aws sso login"));

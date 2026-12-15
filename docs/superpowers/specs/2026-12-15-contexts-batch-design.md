@@ -28,9 +28,9 @@ an expired SSO session that can't help: it fails again with "run aws sso login".
   session associated with this profile has expired or is otherwise invalid", "Error loading
   SSO Token", "Token has expired and refresh failed", "aws sso login"). Then:
   - the error line reads `AWS SSO session expired — L runs aws sso login[ --profile P]`;
-  - `L` runs `aws sso login` with `--profile P` when the exec config sets `AWS_PROFILE` in
-    `env` (else the `--profile` value in its args, else none), with the exec config's other
-    `env` entries, taking the terminal like the shell (the browser opens as the CLI does);
+  - `L` runs `aws sso login` with `--profile P` from the `--profile` value in the exec
+    config's args (else `AWS_PROFILE` in its `env`, else none; `--profile` wins, as in the AWS
+    CLI), with the exec config's `env` entries, taking the terminal like the shell (the browser opens as the CLI does);
   - when it exits 0, k9s-rs retries the connection at once **to the same context, keeping the
     views** when it was a reconnect or a failed kubeconfig follow (v0.49), or connecting as the
     `:ctx` it came from; when it fails, flash `aws sso login failed (exit N)`.

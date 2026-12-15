@@ -53,16 +53,64 @@ impl Removal {
         self.lines().join(", ")
     }
 
-    /// The `kubectl config` commands that remove it, in order.
-    pub fn commands(&self) -> Vec<[String; 3]> {
+    /// The `kubectl config` commands that remove it, in order: each a
+    /// verb and a name.
+    pub fn commands(&self) -> Vec<(&'static str, String)> {
         let mut out = Vec::new();
-        let config = || "config".to_owned();
         if self.context {
-            out.push([config(), "delete-context".into(), self.name.clone()]);
+            out.push(("delete-context", self.name.clone()));
         }
-        out.extend(self.cluster.iter().map(|c| [config(), "delete-cluster".into(), c.clone()]));
-        out.extend(self.user.iter().map(|u| [config(), "delete-user".into(), u.clone()]));
+        out.extend(self.cluster.iter().map(|c| ("delete-cluster", c.clone())));
+        out.extend(self.user.iter().map(|u| ("delete-user", u.clone())));
         out
+    }
+
+    /// The entries it removes, as what the kubeconfig names them under.
+    fn entries(&self) -> Vec<(Entry, &str)> {
+        let mut out = Vec::new();
+        if self.context {
+            out.push((Entry::Context, self.name.as_str()));
+        }
+        out.extend(self.cluster.iter().map(|c| (Entry::Cluster, c.as_str())));
+        out.extend(self.user.iter().map(|u| (Entry::User, u.as_str())));
+        out
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Entry {
+    Context,
+    Cluster,
+    User,
+}
+
+impl Entry {
+    fn in_file(self, k: &Kubeconfig, name: &str) -> bool {
+        match self {
+            Entry::Context => k.contexts.iter().any(|c| c.name == name),
+            Entry::Cluster => k.clusters.iter().any(|c| c.name == name),
+            Entry::User => k.auth_infos.iter().any(|u| u.name == name),
+        }
+    }
+}
+
+/// Why a delete didn't (wholly) happen: the flash. `partial`: some entries
+/// are gone already.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Failed {
+    pub message: String,
+    pub partial: bool,
+}
+
+impl From<String> for Failed {
+    fn from(message: String) -> Self {
+        Self { message, partial: false }
+    }
+}
+
+impl From<&str> for Failed {
+    fn from(message: &str) -> Self {
+        Self { message: message.into(), partial: false }
     }
 }
 
@@ -130,6 +178,8 @@ pub struct Source {
     /// unless it has a `/`.
     pub kubectl: OsString,
     pub search_path: Option<OsString>,
+    /// Each kubectl's limit: [`KUBECTL_TIMEOUT`] unless set (tests).
+    pub timeout: Option<Duration>,
 }
 
 impl Source {
@@ -141,7 +191,33 @@ impl Source {
             home: std::env::var_os("HOME").map(PathBuf::from),
             kubectl: "kubectl".into(),
             search_path: None,
+            timeout: None,
         }
+    }
+
+    /// With several files, each entry `removal` removes must be in one
+    /// only: kubectl deletes the first file's, and another file's of the
+    /// same name would take its place.
+    pub fn check(&self, removal: &Removal) -> Result<(), String> {
+        let files = self.files();
+        if files.len() < 2 {
+            return Ok(());
+        }
+        let read: Vec<(PathBuf, Kubeconfig)> = (files.into_iter())
+            .map(|f| {
+                Kubeconfig::read_from(&f).map(|k| (f.clone(), k)).map_err(|e| format!("reading {}: {e}", f.display()))
+            })
+            .collect::<Result<_, _>>()?;
+        for (entry, name) in removal.entries() {
+            let mut holding = read.iter().filter(|(_, k)| entry.in_file(k, name));
+            if let (Some(_), Some((second, _))) = (holding.next(), holding.next()) {
+                return Err(format!(
+                    "{name} is also in {}: kubectl removes only the first; nothing changed",
+                    second.display()
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Every kubeconfig file in use that exists.
@@ -184,12 +260,15 @@ impl Source {
         std::env::split_paths(&search).map(|d| d.join(program)).find(|p| executable(p))
     }
 
-    fn command(&self, kubectl: &Path, args: &[String; 3]) -> Command {
+    /// `kubectl config <verb> [--kubeconfig P] -- <name>`: after `--`, a
+    /// name like `-h` is a name, not an option.
+    fn command(&self, kubectl: &Path, verb: &str, name: &str) -> Command {
         let mut cmd = Command::new(kubectl);
-        cmd.args(args);
+        cmd.args(["config", verb]);
         if let Some(p) = &self.path {
             cmd.arg("--kubeconfig").arg(p);
         }
+        cmd.arg("--").arg(name);
         match &self.env {
             Some(env) => cmd.env("KUBECONFIG", env),
             None => cmd.env_remove("KUBECONFIG"),
@@ -213,37 +292,67 @@ fn executable(p: &Path) -> bool {
 /// backs up every file in use (`<name>.k9s-rs-<stamp>.bak`, mode 0600),
 /// then runs `kubectl config delete-*` for each entry, stopping at the
 /// first failure. What it says is the flash: `Ok` (`deleted … (backup:
-/// …)`) or `Err` (`kubectl …: …`, or why nothing changed).
-pub fn delete(source: &Source, confirmed: &Removal, stamp: &str) -> Result<String, String> {
+/// …)`) or [`Failed`] (`kubectl …: …`, with what was done already, or why
+/// nothing changed).
+pub fn delete(source: &Source, confirmed: &Removal, stamp: &str) -> Result<String, Failed> {
     let now = plan(&source.read()?, &confirmed.name)?;
     if now != *confirmed {
-        return Err(format!("the kubeconfig changed since the confirm ({}): nothing changed", now.what()));
+        return Err(format!("the kubeconfig changed since the confirm ({}): nothing changed", now.what()).into());
     }
+    source.check(confirmed)?;
     let Some(kubectl) = source.kubectl() else { return Err("kubectl not found: nothing changed".into()) };
     let mut backups = Vec::new();
     for f in source.files() {
-        backups.push(backup(&f, stamp).map_err(|e| format!("backing up {}: {e}: nothing changed", f.display()))?);
+        match backup(&f, stamp) {
+            Ok(b) => backups.push(b),
+            Err(e) => {
+                // Nothing changed: no backups of it either.
+                backups.iter().for_each(|b| _ = std::fs::remove_file(b));
+                return Err(format!("backing up {}: {e}: nothing changed", f.display()).into());
+            }
+        }
     }
-    for args in confirmed.commands() {
-        run(source.command(&kubectl, &args), &args)?;
+    let backups = backups.iter().map(|b| b.display().to_string()).collect::<Vec<_>>().join(", ");
+    let timeout = source.timeout.unwrap_or(KUBECTL_TIMEOUT);
+    let mut done: Vec<String> = Vec::new();
+    for ((verb, name), line) in confirmed.commands().into_iter().zip(confirmed.lines()) {
+        if let Err(e) = run(source.command(&kubectl, verb, &name), &format!("kubectl config {verb} {name}"), timeout) {
+            return Err(match done.is_empty() {
+                true => e.into(),
+                false => {
+                    Failed { message: format!("{e} (done: {}; backup: {backups})", done.join(", ")), partial: true }
+                }
+            });
+        }
+        done.push(line);
     }
-    let backups: Vec<String> = backups.iter().map(|b| b.display().to_string()).collect();
-    Ok(format!("deleted {} (backup: {})", confirmed.what(), backups.join(", ")))
+    Ok(format!("deleted {} (backup: {backups})", confirmed.what()))
 }
 
-/// `kubectl config <args>`, within [`KUBECTL_TIMEOUT`]; its error is its
-/// stderr's first line.
-fn run(mut cmd: Command, args: &[String; 3]) -> Result<(), String> {
-    let what = format!("kubectl {}", args.join(" "));
+/// One `kubectl config …` (`what`), within `timeout`; its error is its
+/// stderr's first line, read as it comes (a full pipe never blocks it).
+fn run(mut cmd: Command, what: &str, timeout: Duration) -> Result<(), String> {
     let mut child = cmd.spawn().map_err(|e| format!("{what}: {e}"))?;
-    let deadline = Instant::now() + KUBECTL_TIMEOUT;
+    let mut pipe = child.stderr.take();
+    let reader = std::thread::spawn(move || {
+        let mut stderr = String::new();
+        if let Some(e) = pipe.as_mut() {
+            let _ = e.read_to_string(&mut stderr);
+        }
+        stderr
+    });
+    let deadline = Instant::now() + timeout;
     let status = loop {
         match child.try_wait().map_err(|e| format!("{what}: {e}"))? {
             Some(status) => break status,
             None if Instant::now() >= deadline => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(format!("{what}: timed out after {} s", KUBECTL_TIMEOUT.as_secs()));
+                let after = match timeout.as_secs() {
+                    0 => format!("{} ms", timeout.as_millis()),
+                    s => format!("{s} s"),
+                };
+                return Err(format!("{what}: timed out after {after}"));
             }
             None => std::thread::sleep(Duration::from_millis(20)),
         }
@@ -251,10 +360,7 @@ fn run(mut cmd: Command, args: &[String; 3]) -> Result<(), String> {
     if status.success() {
         return Ok(());
     }
-    let mut stderr = String::new();
-    if let Some(mut e) = child.stderr.take() {
-        let _ = e.read_to_string(&mut stderr);
-    }
+    let stderr = reader.join().unwrap_or_default();
     let line = stderr.lines().map(str::trim).find(|l| !l.is_empty()).map(str::to_owned);
     Err(format!("{what}: {}", line.unwrap_or_else(|| format!("exited with {status}"))))
 }
@@ -272,10 +378,17 @@ fn backup(file: &Path, stamp: &str) -> std::io::Result<PathBuf> {
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             other => other?,
         };
-        out.write_all(&data)?;
-        out.sync_all()?;
-        // Whatever the umask made of it.
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+        let written = (|| {
+            out.write_all(&data)?;
+            out.sync_all()?;
+            // Whatever the umask made of it.
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+        })();
+        if let Err(e) = written {
+            // Not a backup: don't leave it looking like one.
+            let _ = std::fs::remove_file(&path);
+            return Err(e);
+        }
         return Ok(path);
     }
     unreachable!()

@@ -10612,11 +10612,37 @@ mod context_delete {
         assert!(app.contexts.iter().all(|c| c.context != name));
         // A kubectl failure: its words, as a warning.
         app.update(AppEvent::ContextDeleted {
-            result: Err("kubectl config delete-cluster c: error: boom".into()),
+            result: Err("kubectl config delete-context c: error: boom".into()),
             contexts: None,
         });
         let flash = app.flash.as_ref().unwrap();
         assert_eq!(flash.level, FlashLevel::Warn);
         assert_eq!(top_table(&app).model.len(), before - 1);
+        // Half done: an error.
+        let message = "kubectl config delete-cluster c: error: boom (done: context c; backup: /k.bak)".to_owned();
+        let failed = crate::cluster::kubeconfig_edit::Failed { message: message.clone(), partial: true };
+        app.update(AppEvent::ContextDeleted { result: Err(failed), contexts: None });
+        let flash = app.flash.as_ref().unwrap();
+        assert_eq!((flash.text.as_str(), flash.level), (message.as_str(), FlashLevel::Error));
+    }
+
+    #[test]
+    fn a_plan_that_comes_back_late_asks_only_over_the_picker() {
+        let name = other_context();
+        let planned = || AppEvent::ContextDeletePlanned { name: name.clone(), result: Ok(removal(&name, true, false)) };
+        // Something else is asking already.
+        let mut busy = picker_on(&name);
+        busy.update(ctrl('d'));
+        busy.overlay = Some(Overlay::Help);
+        busy.update(planned());
+        assert!(matches!(busy.overlay, Some(Overlay::Help)), "{:?}", busy.overlay);
+        // The picker was left.
+        let mut app = app();
+        app.contexts = FakeCluster::new().contexts_list();
+        type_str(&mut app, ":ctx\n");
+        app.update(ctrl('d'));
+        type_str(&mut app, ":deploy\n");
+        app.update(planned());
+        assert!(app.overlay.is_none());
     }
 }

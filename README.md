@@ -122,14 +122,23 @@ kubeconfig file in use (`--kubeconfig`, else each file of `KUBECONFIG`, else
 `<name>.k9s-rs-<YYYYMMDD-HHMMSS>.bak` (mode 0600); then `kubectl config
 delete-context`, `delete-cluster` and `delete-user` run as needed (10 s each,
 with the same `KUBECONFIG`/`--kubeconfig`, so kubectl edits the file that
-holds each entry), stopping at the first failure. The flash says `✓ deleted
-<what> (backup: <path>)`, or `! kubectl …: <its error>`; without kubectl,
-`! kubectl not found: nothing changed`. If the kubeconfig changed since the
-confirm, nothing is done. The picker then shows what remains, pairs included.
+holds each entry), stopping at the first failure; a name is passed after `--`,
+so one starting with `-` is a name. The flash says `✓ deleted <what> (backup:
+<path>)`, or `! kubectl …: <its error>`; when some of it was already removed,
+an error that says what was done and where the backup is (`… (done: context
+x; backup: …)`); without kubectl, `! kubectl not found: nothing changed`. If
+the kubeconfig changed since the confirm, nothing is done. With several
+`KUBECONFIG` files, an entry to remove that is in more than one of them is
+refused (`<name> is also in <file>: kubectl removes only the first; nothing
+changed`): kubectl would delete the first and the other would take its place.
+Backups pile up next to the kubeconfig: remove old ones yourself, and mind
+shell setups that build `KUBECONFIG` from `ls ~/.kube/*` (they'd pick the
+backups up). The picker then shows what remains, pairs included.
 `--readonly` refuses it (`read-only mode: changes are disabled`); a context
 marked read-only in the config doesn't (the kubeconfig isn't the cluster). A
-guardrail with `actions = ["delete"]` and `resources = ["contexts"]` blocks it
-(its `contexts` globs match the context being deleted).
+guardrail with `actions = ["delete"]` and `resources = ["contexts"]` blocks it,
+and so does one covering `delete` without `resources` (any resource); its
+`contexts` globs match the context being deleted.
 
 ### Explain from the command line
 
@@ -195,14 +204,17 @@ own exec support, quiet too.
   invalid", "Error loading SSO Token", or one naming `aws sso login`), running
   it again can't help. The error line then reads `AWS SSO session expired — L
   runs aws sso login --profile P`, and `L` runs `aws sso login` (with
-  `--profile` from the plugin's `AWS_PROFILE` env, else its `--profile` arg,
-  else none, and the plugin's other env) with the terminal, as the AWS CLI
+  `--profile` from the plugin's `--profile` arg, else its `AWS_PROFILE` env,
+  else none, and the plugin's env) with the terminal, as the AWS CLI
   does: it opens the browser and prints its code. When it exits 0, k9s-rs
   retries at once: the views stay after a refresh failure or a failed
   reconnect, and a failed `:ctx` connects. If it fails: `aws sso login failed
-  (exit N)`. At startup and in `k9s-rs explain`, the error ends with
-  `AWS SSO session expired: run aws sso login --profile P`, and the plugin
-  isn't run again with the terminal. Other plugins keep the `L` above.
+  (exit N)`. At startup (before the TUI, like a plugin's login), k9s-rs prints
+  `running aws sso login --profile P…`, runs it with the terminal and connects
+  quietly once more; only if that fails does it exit, the error ending with
+  `AWS SSO session expired: run aws sso login --profile P`. `k9s-rs explain`
+  does the same on a terminal, and when piped names the fix. Other plugins
+  keep the `L` above.
 
 When the server stops answering at the connection level (refused, unreachable,
 DNS, TLS), k9s-rs reads the kubeconfig again, from the second failure in a row
@@ -808,8 +820,9 @@ namespaces' `delete` rules don't apply (an eviction still respects
 PodDisruptionBudgets). Deleting a namespace is matched by its own name, so
 `namespaces = ["payments"]` protects deleting `payments` as well as what is in
 it. `resources = ["contexts"]` with `delete` is about `ctrl-d` in `:ctx`,
-which deletes from the kubeconfig: `contexts` then matches the context being
-deleted, and `confirm = "type-name"` wants its name typed. `confirm = "type-name"` makes the dialog's button wait until the object's
+which deletes from the kubeconfig; a rule without `resources` that covers
+`delete` applies to it too. `contexts` then matches the context being deleted,
+and `confirm = "type-name"` wants its name typed. `confirm = "type-name"` makes the dialog's button wait until the object's
 name is typed (for marked rows, their count); edit and shell, which otherwise
 don't ask, get that dialog too. Rules only add caution: with none matching,
 everything works as above, and read-only mode still refuses first.

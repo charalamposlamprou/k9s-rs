@@ -85,8 +85,8 @@ fn an_entry_the_file_does_not_have_is_never_listed() {
 #[test]
 fn the_commands_are_context_then_cluster_then_user() {
     let r = removal("kind-local", true, Some("c"), Some("u"), false);
-    let cmds: Vec<String> = r.commands().iter().map(|a| a.join(" ")).collect();
-    assert_eq!(cmds, ["config delete-context kind-local", "config delete-cluster c", "config delete-user u"]);
+    let cmds: Vec<String> = r.commands().iter().map(|(verb, name)| format!("{verb} {name}")).collect();
+    assert_eq!(cmds, ["delete-context kind-local", "delete-cluster c", "delete-user u"]);
 }
 
 /// A temp dir with the kubeconfig, and a fake `kubectl` first on the PATH
@@ -106,7 +106,8 @@ fn setup(name: &str, fail: Option<&str>) -> (PathBuf, PathBuf, Source) {
         "kubectl",
         &format!(
             "{{ echo \"$*\"; echo \"KUBECONFIG=$KUBECONFIG\"; ls '{dir}' | grep -c '\\.bak$'; }} >> '{dir}/calls'\n{}\
-             f=\"${{KUBECONFIG:-$5}}\"; echo \"# $2 $3\" >> \"${{f%%:*}}\"",
+             [ \"$3\" = --kubeconfig ] && f=\"$4\" || f=\"$KUBECONFIG\"; eval last=\\${{$#}}; \
+             echo \"# $2 $last\" >> \"${{f%%:*}}\"",
             fail.unwrap_or_default(),
             dir = dir.display()
         ),
@@ -117,6 +118,7 @@ fn setup(name: &str, fail: Option<&str>) -> (PathBuf, PathBuf, Source) {
         home: Some(dir.join("no-home")),
         kubectl: "kubectl".into(),
         search_path: Some(std::env::join_paths([bin.clone(), "/usr/bin".into(), "/bin".into()]).unwrap()),
+        timeout: None,
     };
     (dir, file, source)
 }
@@ -149,13 +151,13 @@ fn delete_backs_up_first_then_runs_kubectl_with_the_same_kubeconfig() {
     assert_eq!(
         calls(&dir),
         [
-            format!("config delete-context kind-local --kubeconfig {f}"),
+            format!("config delete-context --kubeconfig {f} -- kind-local"),
             "KUBECONFIG=".into(),
             "1".into(),
-            format!("config delete-cluster kind-local --kubeconfig {f}"),
+            format!("config delete-cluster --kubeconfig {f} -- kind-local"),
             "KUBECONFIG=".into(),
             "1".into(),
-            format!("config delete-user kind-local --kubeconfig {f}"),
+            format!("config delete-user --kubeconfig {f} -- kind-local"),
             "KUBECONFIG=".into(),
             "1".into(),
         ],
@@ -173,15 +175,69 @@ fn delete_backs_up_first_then_runs_kubectl_with_the_same_kubeconfig() {
 }
 
 #[test]
-fn a_kubectl_failure_stops_there_and_says_why() {
-    let (dir, file, source) = setup("fail", Some("cluster"));
+fn a_kubectl_failure_stops_there_and_says_what_was_done() {
+    let (dir, _, source) = setup("fail", Some("cluster"));
     let r = plan(&source.read().unwrap(), "kind-local").unwrap();
     let err = delete(&source, &r, "20261215-101500").unwrap_err();
-    assert_eq!(err, "kubectl config delete-cluster kind-local: error: boom");
+    let backup = dir.join("config.k9s-rs-20261215-101500.bak");
+    assert_eq!(
+        err.message,
+        format!(
+            "kubectl config delete-cluster kind-local: error: boom (done: context kind-local; backup: {})",
+            backup.display()
+        )
+    );
+    assert!(err.partial, "the context is gone");
     let ran: Vec<String> = calls(&dir).into_iter().filter(|c| c.starts_with("config")).collect();
     assert_eq!(ran.len(), 2, "nothing after the failure: {ran:?}");
     assert_eq!(backups(&dir).len(), 1);
-    let _ = file;
+    std::fs::remove_dir_all(dir).unwrap();
+    // The first one failing: nothing changed.
+    let (dir, _, source) = setup("fail-first", Some("context"));
+    let r = plan(&source.read().unwrap(), "kind-local").unwrap();
+    let err = delete(&source, &r, "20261215-101500").unwrap_err();
+    assert_eq!(err.message, "kubectl config delete-context kind-local: error: boom");
+    assert!(!err.partial);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_kubectl_that_hangs_is_stopped() {
+    let (dir, _, mut source) = setup("hang", None);
+    let bin = dir.join("bin");
+    script(&bin, "kubectl", "sleep 5");
+    source.timeout = Some(Duration::from_millis(300));
+    let r = plan(&source.read().unwrap(), "eks-a").unwrap();
+    let started = Instant::now();
+    let err = delete(&source, &r, "s").unwrap_err();
+    assert_eq!(err.message, "kubectl config delete-cluster eks-a: timed out after 300 ms");
+    assert!(started.elapsed() < Duration::from_secs(3));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn an_entry_in_two_files_is_refused_as_kubectl_removes_only_the_first() {
+    let (dir, file, mut source) = setup("dup", None);
+    let other = dir.join("b.yaml");
+    std::fs::write(
+        &other,
+        "apiVersion: v1\nkind: Config\nclusters:\n  - name: eks-a\n    cluster: { server: \"https://other.example\" }\n",
+    )
+    .unwrap();
+    source.path = None;
+    source.env = Some(std::env::join_paths([file.clone(), other.clone()]).unwrap());
+    let r = plan(&source.read().unwrap(), "eks-a").unwrap();
+    let err = delete(&source, &r, "s").unwrap_err();
+    assert_eq!(
+        err.message,
+        format!("eks-a is also in {}: kubectl removes only the first; nothing changed", other.display())
+    );
+    assert!(calls(&dir).is_empty() && backups(&dir).is_empty());
+    // Told before the confirm too.
+    assert_eq!(source.check(&r).unwrap_err(), err.message);
+    // One file: nothing to check.
+    source.env = Some(file.clone().into_os_string());
+    assert!(source.check(&r).is_ok());
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -190,7 +246,7 @@ fn without_kubectl_or_with_a_changed_file_nothing_is_done() {
     let (dir, file, mut source) = setup("missing", None);
     let r = plan(&source.read().unwrap(), "kind-local").unwrap();
     source.search_path = Some(dir.join("nowhere").into_os_string());
-    assert_eq!(delete(&source, &r, "s").unwrap_err(), "kubectl not found: nothing changed");
+    assert_eq!(delete(&source, &r, "s").unwrap_err().message, "kubectl not found: nothing changed");
     assert!(backups(&dir).is_empty(), "no backup either");
     // Back on the PATH, but another context uses the cluster now.
     let (dir2, file2, source2) = setup("changed", None);
@@ -200,7 +256,7 @@ fn without_kubectl_or_with_a_changed_file_nothing_is_done() {
         KUBECONFIG.replace("  - name: odd\n", "  - name: also\n    context: { cluster: kind-local }\n  - name: odd\n"),
     )
     .unwrap();
-    let err = delete(&source2, &r, "s").unwrap_err();
+    let err = delete(&source2, &r, "s").unwrap_err().message;
     assert!(err.starts_with("the kubeconfig changed since the confirm") && err.ends_with("nothing changed"), "{err}");
     assert!(calls(&dir2).is_empty() && backups(&dir2).is_empty());
     let _ = file;
@@ -222,7 +278,7 @@ fn with_kubeconfig_every_file_is_backed_up_and_passed_on() {
     let (b1, b2) = (dir.join("config.k9s-rs-20261215-101500.bak"), dir.join("eks.yaml.k9s-rs-20261215-101500.bak"));
     assert!(flash.ends_with(&format!("(backup: {}, {})", b1.display(), b2.display())), "{flash}");
     let calls = calls(&dir);
-    assert_eq!(calls[0], "config delete-cluster eks-a");
+    assert_eq!(calls[0], "config delete-cluster -- eks-a");
     assert_eq!(calls[1], format!("KUBECONFIG={}", env.to_string_lossy()));
     assert_eq!(calls[2], "2");
     std::fs::remove_dir_all(dir).unwrap();
@@ -265,5 +321,90 @@ fn the_real_kubectl_leaves_the_file_as_planned() {
     let backup = dir.join("config.k9s-rs-20261215-101500.bak");
     assert_eq!(std::fs::read_to_string(&backup).unwrap(), KUBECONFIG);
     assert_eq!(std::fs::metadata(&backup).unwrap().permissions().mode() & 0o777, 0o600);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A temp HOME with `files` (name, YAML), for the real kubectl.
+fn real(name: &str, files: &[(&str, &str)]) -> Option<(PathBuf, Vec<PathBuf>, Source)> {
+    let dir = std::env::temp_dir().join(format!("k9srs-kcreal-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("home")).unwrap();
+    let paths: Vec<PathBuf> = files
+        .iter()
+        .map(|(n, y)| {
+            let p = dir.join(n);
+            std::fs::write(&p, y).unwrap();
+            p
+        })
+        .collect();
+    let source = Source {
+        path: None,
+        env: Some(std::env::join_paths(&paths).unwrap()),
+        home: Some(dir.join("home")),
+        kubectl: "kubectl".into(),
+        search_path: None,
+        timeout: None,
+    };
+    if source.kubectl().is_none() {
+        eprintln!("kubectl isn't installed: skipped");
+        std::fs::remove_dir_all(dir).unwrap();
+        return None;
+    }
+    Some((dir, paths, source))
+}
+
+/// The real kubectl with `KUBECONFIG=a:b`: an entry in both is refused
+/// (kubectl would remove a's and leave b's in its place); one in b alone
+/// (`other`: a YAML 1.1 `y` is a boolean to kubectl)
+/// is removed from b, a untouched.
+#[test]
+fn the_real_kubectl_across_two_files() {
+    let a = "apiVersion: v1\nkind: Config\ncurrent-context: x\ncontexts:\n  - name: x\n    context: { cluster: c, user: u }\n\
+             clusters:\n  - name: c\n    cluster: { server: \"https://a.example\" }\nusers:\n  - name: u\n    user: { token: a }\n";
+    let b = "apiVersion: v1\nkind: Config\ncontexts:\n  - name: other\n    context: { cluster: d, user: v }\n\
+             clusters:\n  - name: c\n    cluster: { server: \"https://b.example\" }\n  - name: d\n    cluster: { server: \"https://d.example\" }\n\
+             users:\n  - name: v\n    user: { token: b }\n";
+    let Some((dir, paths, source)) = real("two", &[("a.yaml", a), ("b.yaml", b)]) else { return };
+    let r = plan(&source.read().unwrap(), "x").unwrap();
+    assert_eq!(r.cluster.as_deref(), Some("c"));
+    let err = delete(&source, &r, "20261215-101500").unwrap_err();
+    assert_eq!(
+        err.message,
+        format!("c is also in {}: kubectl removes only the first; nothing changed", paths[1].display())
+    );
+    assert_eq!(std::fs::read_to_string(&paths[0]).unwrap(), a);
+    assert_eq!(std::fs::read_to_string(&paths[1]).unwrap(), b);
+    let r = plan(&source.read().unwrap(), "other").unwrap();
+    let done = delete(&source, &r, "20261215-101500").unwrap();
+    assert!(done.starts_with("deleted context other, cluster d, user v (backup: "), "{done}");
+    assert!(
+        dir.join("a.yaml.k9s-rs-20261215-101500.bak").exists()
+            && dir.join("b.yaml.k9s-rs-20261215-101500.bak").exists()
+    );
+    assert_eq!(std::fs::read_to_string(&paths[0]).unwrap(), a, "a untouched");
+    let b_now = Kubeconfig::read_from(&paths[1]).unwrap();
+    assert!(b_now.contexts.is_empty() && b_now.auth_infos.is_empty(), "{b_now:?}");
+    assert_eq!(b_now.clusters.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["c"]);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Names that look like options are names: `kubectl config delete-context
+/// -h` would print its help, exit 0 and change nothing.
+#[test]
+fn the_real_kubectl_with_a_name_like_an_option() {
+    let y = "apiVersion: v1\nkind: Config\ncontexts:\n  - name: \"-weird\"\n    context: { cluster: \"-weird-c\", user: \"-h\" }\n\
+             \x20 - name: keep\n    context: { cluster: k, user: k }\n\
+             clusters:\n  - name: \"-weird-c\"\n    cluster: { server: \"https://w.example\" }\n  - name: k\n    cluster: { server: \"https://k.example\" }\n\
+             users:\n  - name: \"-h\"\n    user: { token: w }\n  - name: k\n    user: { token: k }\n";
+    let Some((dir, paths, mut source)) = real("weird", &[("config", y)]) else { return };
+    source.env = None;
+    source.path = Some(paths[0].clone());
+    let r = plan(&source.read().unwrap(), "-weird").unwrap();
+    assert_eq!(r.what(), "context -weird, cluster -weird-c, user -h");
+    delete(&source, &r, "20261215-101500").unwrap();
+    let after = Kubeconfig::read_from(&paths[0]).unwrap();
+    assert_eq!(after.contexts.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["keep"]);
+    assert_eq!(after.clusters.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["k"]);
+    assert_eq!(after.auth_infos.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["k"]);
     std::fs::remove_dir_all(dir).unwrap();
 }
