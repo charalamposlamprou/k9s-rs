@@ -92,6 +92,18 @@ context that can't be used (an empty entry, say) is reported with its error.
 If connecting to one fails, the picker stays up so you can try another. Until
 one is picked, resource commands are refused.
 
+A kubeconfig with no contexts at all (only clusters and users, as left by some
+tools) doesn't stop k9s-rs: it starts on the picker, listing each cluster that
+has a user of exactly the same name, named after the cluster (as `aws eks
+update-kubeconfig` names its contexts) and marked `cluster + user`. These pairs
+exist only in k9s-rs's memory, and the kubeconfig is never written; they
+connect like any context: credential plugins, `--readonly`, `[[context]]`
+sections (matched on the cluster name), `:ctx` and `--context <cluster name>`
+all work. With no such pair, the picker is empty and says how to add a context
+(`kubectl config set-context NAME --cluster CLUSTER --user USER`); `q` quits.
+A kubeconfig with contexts is used as it is: nothing is paired. `k9s-rs
+explain` has no picker: it names what `--context` can be.
+
 ### Explain from the command line
 
 `k9s-rs explain` prints the explain view's report (`X`) as text and exits,

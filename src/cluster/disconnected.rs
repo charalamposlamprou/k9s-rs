@@ -33,6 +33,7 @@ pub fn placeholder_info() -> ClusterInfo {
         user: String::new(),
         namespace: "default".into(),
         server: String::new(),
+        paired: false,
     }
 }
 

@@ -99,6 +99,9 @@ pub struct TableView {
     pub rollout_namespaces: std::collections::BTreeSet<String>,
     /// An app's Rollouts as last read.
     pub rollouts: argo::Rollouts,
+    /// Why the table is empty, shown in its place: the picker's, when
+    /// there's nothing to pick.
+    pub note: Option<String>,
 }
 
 impl TableView {

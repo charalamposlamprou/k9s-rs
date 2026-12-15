@@ -59,6 +59,9 @@ pub use pulses::{PulseFocus, PulseTile, PulsesView, TileFeed};
 pub type ViewId = u64;
 
 const FLASH_FOR: Duration = Duration::from_secs(5);
+/// In the picker, what marks a cluster and the user of the same name,
+/// paired because the kubeconfig has no contexts.
+const PAIRED: &str = "cluster + user";
 /// Namespaces reachable with 1-9.
 const MAX_FAVORITES: usize = 9;
 const MAX_HISTORY: usize = 50;
@@ -1179,10 +1182,16 @@ impl App {
         app.cli_readonly = readonly;
         app.server_version = ServerVersion::NoContext;
         app.first_context = true;
+        let empty = contexts.is_empty();
         app.contexts = contexts;
         app.open_contexts();
-        // Why there's no context yet: something to fix, not a success.
-        if let Some(reason) = reason {
+        if empty {
+            // Nothing to pick: the table says why, and how to add a context.
+            if let Some(View::Table(t)) = app.views.last_mut() {
+                t.note = reason;
+            }
+        } else if let Some(reason) = reason {
+            // Why there's no context yet: something to fix, not a success.
             app.flash_warn(reason);
         }
         app
@@ -3351,6 +3360,7 @@ impl App {
             managed: Vec::new(),
             rollout_namespaces: Default::default(),
             rollouts: Default::default(),
+            note: None,
         }));
         Vec::new()
     }
@@ -3845,6 +3855,7 @@ impl App {
             managed: Vec::new(),
             rollout_namespaces: Default::default(),
             rollouts: Default::default(),
+            note: None,
         }));
         effect
     }
@@ -4161,6 +4172,7 @@ impl App {
             managed: Vec::new(),
             rollout_namespaces: Default::default(),
             rollouts: Default::default(),
+            note: None,
         }));
         Effect::WatchHistory { view: id, source: Box::new(source) }
     }
@@ -4594,12 +4606,14 @@ impl App {
                         && identity::short_name(&c.context).eq_ignore_ascii_case(&alias));
                 let full = if same { String::new() } else { c.context.clone() };
                 let namespace = if c.namespace.is_empty() { "default".to_owned() } else { c.namespace.clone() };
+                let from = if c.paired { PAIRED.to_owned() } else { String::new() };
                 Arc::new(Row {
                     alias: Some(alias),
                     current: c.context == self.info.context,
                     key: c.context.clone(),
                     name: c.context.clone(),
-                    cells: vec![namespace, identity::short_name(&c.cluster), full].into(),
+                    // A pair isn't a context of the kubeconfig: say what it is.
+                    cells: vec![namespace, identity::short_name(&c.cluster), from, full].into(),
                     ..Row::default()
                 })
             })
@@ -4619,7 +4633,7 @@ impl App {
         };
         // The user and server stay out: the header and the details say who
         // and where, and the picker is for telling contexts apart.
-        let columns = Arc::new(ColumnSet::fixed(&["NAMESPACE", "CLUSTER", "FULL NAME"]));
+        let columns = Arc::new(ColumnSet::fixed(&["NAMESPACE", "CLUSTER", "FROM", "FULL NAME"]));
         let rows = self.context_rows();
         let mut model = TableModel::new(columns);
         model.set_rows(rows);
@@ -4646,6 +4660,7 @@ impl App {
             managed: Vec::new(),
             rollout_namespaces: Default::default(),
             rollouts: Default::default(),
+            note: None,
         }));
         Vec::new()
     }

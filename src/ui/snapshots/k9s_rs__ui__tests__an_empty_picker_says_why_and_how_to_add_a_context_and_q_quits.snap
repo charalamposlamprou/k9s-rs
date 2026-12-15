@@ -1,0 +1,16 @@
+---
+source: src/ui/tests.rs
+expression: screen
+---
+" —   default                                                                                                ○ no context"
+"╭ contexts[0] ─────────────────────────────────────────────────────────────────────────────────────────────────────────╮"
+"│   CONTEXT↑                                                                                                           │"
+"│   the kubeconfig has no contexts, and no cluster has a user of the same name                                         │"
+"│   add one with: kubectl config set-context NAME --cluster CLUSTER --user USER                                        │"
+"│                                                                                                                      │"
+"│                                                                                                                      │"
+"│                                                                                                                      │"
+"╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯"
+" contexts                                                                                                               "
+" <enter> switch  </> filter  │ <?> all keys                                                                             "
+" <:> command     <^z> faults │ <q> quit                                                                        v10.10.10"

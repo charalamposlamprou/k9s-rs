@@ -184,7 +184,15 @@ fn explain_command(args: &Args, explain: &ExplainArgs) -> Result<i32> {
     let contexts = load_contexts(&opts).context("loading kubeconfig")?;
     let name = match startup(&contexts, args.context.as_deref(), false)? {
         Startup::Connect(name) => name,
-        Startup::Pick { reason } => bail!("{}", reason.unwrap_or_else(|| "no context to connect to".into())),
+        // No picker here: say what --context can name, or how to add one.
+        Startup::Pick { reason } => {
+            let why = reason.unwrap_or_else(|| "no context to connect to".into());
+            let names: Vec<&str> = contexts.all.iter().map(|c| c.context.as_str()).collect();
+            match names.is_empty() {
+                true => bail!("{why}\nadd one with: {}", k9s_rs::cluster::kube::ADD_CONTEXT),
+                false => bail!("{why}\npass --context with one of: {}", names.join(", ")),
+            }
+        }
     };
     // Read-only, whatever the config says: explain never writes.
     let (opts, _) = connect_opts(&config, args.kubeconfig.clone(), &name, true);

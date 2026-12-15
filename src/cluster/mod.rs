@@ -26,6 +26,9 @@ pub struct ClusterInfo {
     /// The context's namespace, or "default".
     pub namespace: String,
     pub server: String,
+    /// Not a context of the kubeconfig, which has none: a cluster and the
+    /// user of the same name, paired in memory.
+    pub paired: bool,
 }
 
 #[derive(Debug, thiserror::Error)]

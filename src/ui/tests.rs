@@ -3048,6 +3048,75 @@ fn the_ctx_picker_at_120_columns() {
     insta::assert_snapshot!(screen);
 }
 
+/// A picker start on a kubeconfig without contexts: its cluster+user pairs.
+fn pairs_picker() -> App {
+    let pair = |name: &str| crate::cluster::ClusterInfo {
+        context: name.into(),
+        cluster: name.into(),
+        user: name.into(),
+        paired: true,
+        ..FakeCluster::info()
+    };
+    let contexts = vec![
+        pair("arn:aws:eks:eu-central-1:123456789012:cluster/demo-eks"),
+        pair("arn:aws:eks:eu-central-1:123456789012:cluster/payments-prod"),
+        pair("docker-desktop"),
+    ];
+    let reason = crate::cluster::kube::PAIRS_REASON.to_owned();
+    let mut app = App::picker(contexts, false, Some(reason), Default::default());
+    app.start();
+    app
+}
+
+#[test]
+fn a_picker_of_cluster_user_pairs_marks_them_dim() {
+    let mut app = pairs_picker();
+    let dark = theme::Palette::dark();
+    let buf = buffer_at(&mut app, dark, 160, 12);
+    let screen: Vec<String> = (0..buf.area.height).map(|y| buf_line(&buf, y)).collect();
+    let all = screen.join("\n");
+    assert!(all.contains("contexts[3]"), "{all}");
+    for name in ["demo-eks", "payments-prod", "docker-desktop"] {
+        let line = line_of(&all, &format!(" {name} "));
+        assert!(line.contains("cluster + user"), "{name}\n{all}");
+    }
+    // Off the cursor row, the marker is dim.
+    let (_, y) = find(&buf, "docker-desktop");
+    let line = buf_line(&buf, y);
+    assert!(!line.contains('▌'), "{all}");
+    let x = line[..line.find("cluster + user").unwrap()].chars().count() as u16;
+    assert!(buf[(x, y)].modifier.contains(Modifier::DIM), "{all}");
+    // The reason says why these aren't contexts.
+    assert!(all.contains("the kubeconfig has no contexts: these are its clusters"), "{all}");
+    insta::assert_snapshot!(render_at(&mut app, 160, 12));
+}
+
+#[test]
+fn a_picker_of_contexts_has_no_pair_marker() {
+    let mut app = picker_app();
+    let screen = render_at(&mut app, 170, 12);
+    assert!(!screen.contains("cluster + user") && !screen.contains("FROM"), "{screen}");
+}
+
+#[test]
+fn an_empty_picker_says_why_and_how_to_add_a_context_and_q_quits() {
+    let reason = crate::cluster::kube::NO_PAIRS_REASON.to_owned();
+    let mut app = App::picker(Vec::new(), false, Some(reason), Default::default());
+    app.start();
+    let screen = render_at(&mut app, 120, 12);
+    assert!(screen.contains("contexts[0]"), "{screen}");
+    let reason = line_of(&screen, "no cluster has a user");
+    assert!(reason.contains("the kubeconfig has no contexts, and no cluster has a user of the same name"), "{screen}");
+    let how = line_of(&screen, "set-context");
+    assert!(how.contains("kubectl config set-context NAME --cluster CLUSTER --user USER"), "{screen}");
+    insta::assert_snapshot!(screen);
+    // Nothing to pick: enter does nothing, q quits.
+    keys(&mut app, "\n");
+    assert!(!app.should_quit());
+    keys(&mut app, "q");
+    assert!(app.should_quit());
+}
+
 #[test]
 fn the_ctx_filter_matches_an_alias_and_a_full_name() {
     let filtered = |f: &str| {
