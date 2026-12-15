@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.50.0 — Contexts: pairs beside real contexts, AWS SSO login, delete what you pick
+- `:ctx` lists every cluster that has a user of the same name as a `cluster + user` entry beside your real contexts (not only when the kubeconfig has none), so `make cluster-up` no longer hides your EKS clusters. In memory only.
+- An expired AWS SSO session is recognised: the error says `AWS SSO session expired — L runs aws sso login`, and `L` runs it (with the profile from the kubeconfig user) and reconnects, keeping your views. At startup k9s-rs runs `aws sso login` itself and connects; it only exits if the login fails.
+- `ctrl-d` in `:ctx` deletes the context you pick from the kubeconfig, after a confirm that lists exactly what goes (never a cluster or user another context still uses) and a backup of every kubeconfig file next to it (`<file>.k9s-rs-<time>.bak`). Refused in `--readonly`; a guardrail can block it. Uses `kubectl config delete-…`.
+
 ## v0.49.0 — Reconnect when the kubeconfig moves the cluster
 - When the API server keeps refusing, k9s-rs re-reads the kubeconfig (at most every 5 s). If the context now points somewhere else — a kind cluster re-created on a new port, say — it reconnects by itself and keeps your views, namespace, filters and marks: `✓ kubeconfig changed: reconnected to <context> (<server>)`. A context that disappeared from the kubeconfig is said once.
 - A watch that loses the server mid-session now notices it (the version check resumes), so the header and badges tell you, and the reconnect above can happen.
