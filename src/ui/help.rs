@@ -126,6 +126,7 @@ fn view_section(app: &App) -> Section {
         Some(View::Table(t)) => match &t.mode {
             TableMode::Contexts => {
                 keys.push(("enter", "switch to the selected context"));
+                keys.push(("r", "read the kubeconfig's contexts again (also when :ctx opens)"));
                 // `--readonly` refuses it; an empty picker has nothing to delete.
                 if !app.cli_readonly && !t.model.is_empty() {
                     keys.push(("^d", "delete from the kubeconfig (asks; backs it up first)"));

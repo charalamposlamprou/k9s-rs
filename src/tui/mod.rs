@@ -1665,6 +1665,15 @@ impl Executor {
                     let _ = tx.send(AppEvent::ContextDeletePlanned { name, result });
                 });
             }
+            Effect::ReadContexts => {
+                let source = self.kubeconfig.clone();
+                tokio::spawn(async move {
+                    // The same source and pairing as the delete's re-read.
+                    let read = move || source.read().map(|k| crate::cluster::kube::contexts_of(k).all);
+                    let result = tokio::task::spawn_blocking(read).await.unwrap_or_else(|e| Err(e.to_string()));
+                    let _ = tx.send(AppEvent::ContextsRead(result));
+                });
+            }
             Effect::DeleteContext(removal) => {
                 let source = self.kubeconfig.clone();
                 tokio::spawn(async move {
@@ -4700,6 +4709,58 @@ mod tests {
         let err = kube_login(Some(path.clone()))("eks".into(), false).await.unwrap_err();
         assert!(err.contains("non-interactive"), "{err}");
         assert!(!flag.exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// `:ctx` reads the kubeconfig again: a temp file that gains a context
+    /// between two reads shows it the second time.
+    #[tokio::test]
+    async fn reading_the_contexts_again_sees_a_context_added_in_between() {
+        let dir = std::env::temp_dir().join(format!("k9srs-ctx-reread-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let entry = |n: &str| format!("  - name: {n}\n    context: {{ cluster: {n}, user: {n} }}\n");
+        let config = |names: &[&str]| {
+            let contexts: String = names.iter().map(|n| entry(n)).collect();
+            let clusters: String = names
+                .iter()
+                .map(|n| format!("  - name: {n}\n    cluster: {{ server: \"https://{n}.example\" }}\n"))
+                .collect();
+            let users: String = names.iter().map(|n| format!("  - name: {n}\n    user: {{ token: t }}\n")).collect();
+            format!("apiVersion: v1\nkind: Config\ncontexts:\n{contexts}clusters:\n{clusters}users:\n{users}")
+        };
+        let file = dir.join("config");
+        std::fs::write(&file, config(&["kind-a"])).unwrap();
+        let (mut exec, mut rx) = executor(Arc::new(FakeCluster::new()));
+        exec.kubeconfig = Arc::new(KubeconfigSource {
+            path: Some(file.clone()),
+            env: None,
+            home: None,
+            kubectl: "kubectl".into(),
+            search_path: None,
+            timeout: None,
+        });
+        let mut read = async |exec: &mut Executor| {
+            exec.run(Effect::ReadContexts);
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if let Some(AppEvent::ContextsRead(r)) = rx.recv().await {
+                        return r;
+                    }
+                }
+            })
+            .await
+            .unwrap()
+        };
+        let names = |r: Result<Vec<crate::cluster::ClusterInfo>, String>| {
+            r.unwrap().into_iter().map(|c| c.context).collect::<Vec<_>>()
+        };
+        assert_eq!(names(read(&mut exec).await), ["kind-a"]);
+        std::fs::write(&file, config(&["kind-a", "kind-local-k8s-cluster"])).unwrap();
+        assert_eq!(names(read(&mut exec).await), ["kind-a", "kind-local-k8s-cluster"]);
+        // Unreadable: the error, for the app to warn about.
+        std::fs::remove_file(&file).unwrap();
+        assert!(read(&mut exec).await.is_err());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

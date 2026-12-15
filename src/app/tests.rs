@@ -454,7 +454,8 @@ fn log_lines_follow_and_scrolling_up_stops_following() {
 fn ctx_lists_contexts_and_enter_switches() {
     let mut app = app();
     app.contexts = FakeCluster::new().contexts_list();
-    assert!(type_str(&mut app, ":ctx\n").is_empty());
+    let effects = type_str(&mut app, ":ctx\n");
+    assert!(matches!(&effects[..], [Effect::ReadContexts]), "{effects:?}");
     assert_eq!(top_table(&app).title(), "contexts");
     assert_eq!(top_table(&app).model.len(), 2);
     type_str(&mut app, "j");
@@ -10644,5 +10645,81 @@ mod context_delete {
         type_str(&mut app, ":deploy\n");
         app.update(planned());
         assert!(app.overlay.is_none());
+    }
+}
+
+mod ctx_reread {
+    use super::*;
+
+    fn info_named(name: &str) -> ClusterInfo {
+        ClusterInfo { context: name.into(), cluster: name.into(), ..FakeCluster::info() }
+    }
+
+    fn listed(app: &App) -> Vec<String> {
+        let t = top_table(app);
+        (0..t.model.len()).filter_map(|i| t.model.row(i)).map(|r| r.key.clone()).collect()
+    }
+
+    fn picker() -> App {
+        let mut app = App::picker(FakeCluster::new().contexts_list(), false, None, Default::default());
+        app.start();
+        app
+    }
+
+    fn reads(effects: &[Effect]) -> usize {
+        effects.iter().filter(|e| matches!(e, Effect::ReadContexts)).count()
+    }
+
+    #[test]
+    fn opening_ctx_shows_the_cached_list_and_asks_for_a_re_read() {
+        let mut app = app();
+        app.contexts = FakeCluster::new().contexts_list();
+        let effects = type_str(&mut app, ":ctx\n");
+        assert_eq!(reads(&effects), 1, "{effects:?}");
+        assert_eq!(top_table(&app).model.len(), FakeCluster::new().contexts_list().len());
+    }
+
+    #[test]
+    fn an_added_context_shows_and_the_cursor_stays() {
+        let mut app = picker();
+        let before = listed(&app);
+        let on = before.last().unwrap().clone();
+        app.select_context(&on);
+        let mut now = FakeCluster::new().contexts_list();
+        now.insert(0, info_named("aaa-new"));
+        app.update(AppEvent::ContextsRead(Ok(now)));
+        let after = listed(&app);
+        assert!(after.contains(&"aaa-new".to_owned()), "{after:?}");
+        assert_eq!(after.len(), before.len() + 1);
+        assert_eq!(top_table(&app).model.selected().unwrap().key, on);
+    }
+
+    #[test]
+    fn a_removed_context_disappears() {
+        let mut app = picker();
+        let gone = listed(&app).into_iter().next().unwrap();
+        app.select_context(&gone);
+        let now: Vec<_> = FakeCluster::new().contexts_list().into_iter().filter(|c| c.context != gone).collect();
+        app.update(AppEvent::ContextsRead(Ok(now)));
+        assert!(!listed(&app).contains(&gone));
+        assert!(app.contexts.iter().all(|c| c.context != gone));
+    }
+
+    #[test]
+    fn a_read_error_warns_and_keeps_the_list() {
+        let mut app = picker();
+        let before = listed(&app);
+        app.update(AppEvent::ContextsRead(Err("no kubeconfig file found".into())));
+        let flash = app.flash.as_ref().unwrap();
+        assert_eq!(flash.level, FlashLevel::Warn);
+        assert!(flash.text.contains("no kubeconfig file found"), "{}", flash.text);
+        assert_eq!(listed(&app), before);
+    }
+
+    #[test]
+    fn r_in_the_picker_reads_again() {
+        let mut app = picker();
+        let effects = app.update(key(KeyCode::Char('r')));
+        assert!(matches!(&effects[..], [Effect::ReadContexts]), "{effects:?}");
     }
 }

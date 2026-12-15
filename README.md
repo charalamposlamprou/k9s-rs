@@ -104,6 +104,12 @@ in k9s-rs's memory (nothing is written for them); they connect like any
 context: credential plugins, `--readonly`, `[[context]]` sections (matched on
 the cluster name), `:ctx` and `--context <cluster name>` all work.
 
+The list is read from the kubeconfig again each time `:ctx` opens (and on `r`
+in the picker, `k9s-rs ctx`'s included), so a context added while k9s-rs runs
+— `kind create cluster`, say — shows without a restart. The list from connect
+shows at once; the cursor stays on the same context. If the file can't be
+read, a warning is flashed and the list stays as it was.
+
 A kubeconfig with no contexts at all (only clusters and users, as left by some
 tools) doesn't stop k9s-rs: it starts on the picker of those pairs. With no
 such pair, the picker is empty and says how to add a context (`kubectl config
