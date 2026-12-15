@@ -113,24 +113,21 @@ impl Prepared {
         let breaker = self.breaker();
         let client = match self.client(&breaker) {
             Ok(client) => client,
-            Err(e) => match e.downcast::<ExecFailure>() {
-                Ok(failed) => {
-                    breaker.open(failed);
-                    // No request runs the plugin while the breaker is open;
-                    // once a connect anew resets it, the next one does (its
-                    // token is due from the start).
-                    let mut config = self.config.clone();
-                    match config.auth_info.exec.take() {
-                        Some(exec) => {
-                            let due = Some(k8s_openapi::jiff::Timestamp::UNIX_EPOCH);
-                            let auth = exec::ExecAuth::new(exec, String::new(), due, breaker.clone());
-                            ClientBuilder::try_from(config)?.with_layer(&auth).with_layer(&breaker).build()
-                        }
-                        None => ClientBuilder::try_from(config)?.with_layer(&breaker).build(),
+            Err(e) => {
+                breaker.open(e.downcast::<ExecFailure>()?);
+                // No request runs the plugin while the breaker is open;
+                // once a connect anew resets it, the next one does (its
+                // token is due from the start).
+                let mut config = self.config.clone();
+                match config.auth_info.exec.take() {
+                    Some(exec) => {
+                        let due = Some(k8s_openapi::jiff::Timestamp::UNIX_EPOCH);
+                        let auth = exec::ExecAuth::new(exec, String::new(), due, breaker.clone());
+                        ClientBuilder::try_from(config)?.with_layer(&auth).with_layer(&breaker).build()
                     }
+                    None => ClientBuilder::try_from(config)?.with_layer(&breaker).build(),
                 }
-                Err(e) => return Err(e),
-            },
+            }
         };
         let readonly = AtomicBool::new(self.readonly);
         let (info, contexts, cli_readonly) = (self.info, self.contexts, self.cli_readonly);
