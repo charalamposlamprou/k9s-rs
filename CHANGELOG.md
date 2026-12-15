@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.51.1 — Exit when the terminal goes away; signals quit even without one
+- Closing the terminal tab (or losing an ssh/tmux pane) while k9s-rs runs now makes it exit at once. Before, it could keep running in the background at 100% CPU forever, ignoring SIGHUP and SIGTERM.
+- SIGTERM and SIGHUP quit k9s-rs within a fraction of a second even when the terminal is already gone (exit 143 / 129; `:q` still exits 0).
+
 ## v0.51.0 — Credentials: no login from k9s-rs; the TUI always opens and retries
 - k9s-rs no longer logs in for you: `L` and the automatic `aws sso login` are gone, and a credential plugin never gets the terminal.
 - Expired or missing credentials no longer stop k9s-rs at startup: the TUI opens on the context with `✗ can't connect` and a line saying what to run — for an AWS SSO profile `AWS credentials expired or missing: run aws sso login --profile P`, else the plugin's own message (now also recognising "error retrieving credentials", "Unable to locate credentials", expired tokens).
