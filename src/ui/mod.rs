@@ -900,6 +900,8 @@ fn key_grid(app: &App) -> KeyGrid {
                 .is_some_and(|n| n > 0);
             match &t.mode {
                 _ if refused => {}
+                // The kubeconfig, not the cluster: only `--readonly` refuses it.
+                TableMode::Contexts if !app.cli_readonly => change.push(col(ALWAYS, [h("^d", "delete")])),
                 TableMode::Contexts => {}
                 // Nothing in the cluster changes: read-only keeps it.
                 TableMode::Forwards => change.push(col(ALWAYS, [h("^d", "stop")])),

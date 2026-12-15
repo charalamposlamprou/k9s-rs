@@ -38,6 +38,7 @@ use crate::app::views::ObjectRef;
 use crate::app::{App, AppEvent, Effect, FlashLevel, LoginAfter, TextKind, ViewId};
 use crate::cluster::exec::ExecFailure;
 use crate::cluster::kube::{ConnectOpts, KubeCluster, connect_opts};
+use crate::cluster::kubeconfig_edit::{self, Source as KubeconfigSource};
 use crate::cluster::{Cluster, ClusterError, KubeconfigNow, WatchParams, cache};
 use crate::config::{Settings, SharedConfig};
 use crate::explain_gather::{drift_view, gather, lookup_managed};
@@ -256,6 +257,7 @@ pub fn run(
     cluster: Arc<dyn Cluster>,
     connector: Connector,
     login: Login,
+    kubeconfig: KubeconfigSource,
     app: App,
     memory: Memory,
     dark_background: bool,
@@ -282,7 +284,8 @@ pub fn run(
     save_title();
     let _guard = TuiGuard;
     let mut term = Terminal::new(CrosstermBackend::new(io::stdout()))?;
-    rt.block_on(event_loop(&mut term, cluster, connector, login, sigint, app, memory, dark_background, config))
+    let hooks = (login, Arc::new(kubeconfig));
+    rt.block_on(event_loop(&mut term, cluster, connector, hooks, sigint, app, memory, dark_background, config))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -290,7 +293,7 @@ async fn event_loop(
     term: &mut Term,
     cluster: Arc<dyn Cluster>,
     connector: Connector,
-    login: Login,
+    (login, kubeconfig): (Login, Arc<KubeconfigSource>),
     sigint: tokio::signal::unix::Signal,
     mut app: App,
     mut memory: Memory,
@@ -324,6 +327,7 @@ async fn event_loop(
         cluster,
         connector,
         login,
+        kubeconfig,
         exec_reported: false,
         switch_gen: 0,
         takeovers: Vec::new(),
@@ -667,6 +671,8 @@ struct Executor {
     connector: Connector,
     /// Runs a credential plugin with the terminal, for `L`.
     login: Login,
+    /// The kubeconfig files `ctrl-d` in `:ctx` backs up and edits.
+    kubeconfig: Arc<KubeconfigSource>,
     /// The current cluster's plugin failure was told to the app: once per
     /// cluster, however often the plugin fails again.
     exec_reported: bool,
@@ -1646,6 +1652,31 @@ impl Executor {
                         }
                     }
                 }));
+            }
+            Effect::PlanContextDelete { name } => {
+                let source = self.kubeconfig.clone();
+                tokio::spawn(async move {
+                    let planned = name.clone();
+                    let result = tokio::task::spawn_blocking(move || kubeconfig_edit::plan(&source.read()?, &planned))
+                        .await
+                        .unwrap_or_else(|e| Err(e.to_string()));
+                    let _ = tx.send(AppEvent::ContextDeletePlanned { name, result });
+                });
+            }
+            Effect::DeleteContext(removal) => {
+                let source = self.kubeconfig.clone();
+                tokio::spawn(async move {
+                    let (result, contexts) = tokio::task::spawn_blocking(move || {
+                        let result = kubeconfig_edit::delete(&source, &removal, &kubeconfig_edit::stamp_now());
+                        tracing::info!(?removal, ?result, "kubeconfig: delete");
+                        // What remains, pairs and all.
+                        let contexts = source.read().ok().map(|k| crate::cluster::kube::contexts_of(k).all);
+                        (result, contexts)
+                    })
+                    .await
+                    .unwrap_or_else(|e| (Err(e.to_string()), None));
+                    let _ = tx.send(AppEvent::ContextDeleted { result, contexts });
+                });
             }
             Effect::SwitchContext(name) => {
                 self.switch_gen += 1;
@@ -3348,6 +3379,7 @@ mod tests {
             cluster,
             connector,
             login,
+            kubeconfig: Arc::new(KubeconfigSource::default()),
             exec_reported: false,
             switch_gen: 0,
             takeovers: Vec::new(),
@@ -4666,6 +4698,89 @@ mod tests {
         let err = kube_login(Some(path.clone()))("eks".into(), false).await.unwrap_err();
         assert!(err.contains("non-interactive"), "{err}");
         assert!(!flag.exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// `ctrl-d` in `:ctx`, through the runtime: the plan read from the temp
+    /// kubeconfig, then the delete by a fake `kubectl` first on the PATH
+    /// (it records its args and writes the file as kubectl would), then
+    /// what remains, pairs and all.
+    #[tokio::test]
+    async fn a_context_delete_plans_runs_kubectl_and_reads_what_remains() {
+        let dir = std::env::temp_dir().join(format!("k9srs-ctx-delete-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let entries = |contexts: &str| {
+            format!(
+                "apiVersion: v1\nkind: Config\ncurrent-context: kind-local\ncontexts:\n{contexts}\
+                 clusters:\n  - name: kind-local\n    cluster: {{ server: \"https://127.0.0.1:6443\" }}\n\
+                 \x20 - name: eks-a\n    cluster: {{ server: \"https://a.example\" }}\n\
+                 users:\n  - name: kind-local\n    user: {{ token: k }}\n  - name: eks-a\n    user: {{ token: a }}\n"
+            )
+        };
+        let file = dir.join("config");
+        std::fs::write(
+            &file,
+            entries("  - name: kind-local\n    context: { cluster: kind-local, user: kind-local }\n"),
+        )
+        .unwrap();
+        // What the fake kubectl leaves: no context; the clusters and users
+        // stay, so both are pairs after.
+        std::fs::write(dir.join("after"), entries("")).unwrap();
+        let calls = dir.join("calls");
+        crate::cluster::exec::tests::script(
+            &bin,
+            "kubectl",
+            &format!("echo \"$*\" >> '{}'; cp '{}' \"$5\"", calls.display(), dir.join("after").display()),
+        );
+        let (mut exec, mut rx) = executor(Arc::new(FakeCluster::new()));
+        exec.kubeconfig = Arc::new(KubeconfigSource {
+            path: Some(file.clone()),
+            env: None,
+            home: None,
+            kubectl: "kubectl".into(),
+            search_path: Some(std::env::join_paths([bin, "/usr/bin".into(), "/bin".into()]).unwrap()),
+        });
+        exec.run(Effect::PlanContextDelete { name: "kind-local".into() });
+        let planned = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(AppEvent::ContextDeletePlanned { name, result }) = rx.recv().await {
+                    return (name, result);
+                }
+            }
+        })
+        .await
+        .unwrap();
+        let removal = planned.1.unwrap();
+        assert_eq!(removal.lines(), ["context kind-local", "cluster kind-local", "user kind-local"]);
+        assert!(removal.current);
+        exec.run(Effect::DeleteContext(Box::new(removal)));
+        let (result, contexts) = tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                if let Some(AppEvent::ContextDeleted { result, contexts }) = rx.recv().await {
+                    return (result, contexts);
+                }
+            }
+        })
+        .await
+        .unwrap();
+        let done = result.unwrap();
+        assert!(
+            done.starts_with("deleted context kind-local, cluster kind-local, user kind-local (backup: "),
+            "{done}"
+        );
+        let f = file.display();
+        assert_eq!(
+            std::fs::read_to_string(&calls).unwrap(),
+            format!(
+                "config delete-context kind-local --kubeconfig {f}\nconfig delete-cluster kind-local --kubeconfig {f}\n\
+                 config delete-user kind-local --kubeconfig {f}\n"
+            )
+        );
+        // What remains: the two clusters with users of their names, as pairs.
+        let names: Vec<_> = contexts.unwrap().into_iter().map(|c| (c.context, c.paired)).collect();
+        assert_eq!(names, [("kind-local".to_owned(), true), ("eks-a".to_owned(), true)]);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

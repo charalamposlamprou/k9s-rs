@@ -224,6 +224,17 @@ pub enum AppEvent {
     KubeconfigContextGone {
         context: String,
     },
+    /// What deleting the picker's row `name` would remove, or why nothing.
+    ContextDeletePlanned {
+        name: String,
+        result: Result<crate::cluster::kubeconfig_edit::Removal, String>,
+    },
+    /// The delete is over: what it says (done, or the kubectl error), and
+    /// the kubeconfig's contexts now, if it could be read.
+    ContextDeleted {
+        result: Result<String, String>,
+        contexts: Option<Vec<ClusterInfo>>,
+    },
     /// Connecting with the kubeconfig's new details for the context failed
     /// (not its credential plugin: that offers a login).
     FollowFailed {
@@ -657,6 +668,14 @@ pub enum Effect {
         targets: Vec<ObjectRef>,
         force: bool,
     },
+    /// Reads the kubeconfig and plans what deleting the picker's row
+    /// `name` removes: [`AppEvent::ContextDeletePlanned`].
+    PlanContextDelete {
+        name: String,
+    },
+    /// Backs the kubeconfig up, then removes what the confirm listed with
+    /// `kubectl config delete-*`: [`AppEvent::ContextDeleted`].
+    DeleteContext(Box<crate::cluster::kubeconfig_edit::Removal>),
     Scale(Box<ObjectRef>, i32),
     Restart(Box<ObjectRef>),
     /// Creates a Job from a CronJob, as a manual run.
@@ -1494,6 +1513,17 @@ impl App {
                     self.flash_error(format!("reconnecting to {context} as the kubeconfig now has it: {error}"));
                 }
             }
+            AppEvent::ContextDeletePlanned { name, result } => return self.context_delete_planned(name, result),
+            AppEvent::ContextDeleted { result, contexts } => {
+                match result {
+                    Ok(done) => self.flash_info(done),
+                    Err(e) => self.flash_warn(e),
+                }
+                if let Some(contexts) = contexts {
+                    self.contexts = contexts;
+                    self.refresh_context_rows();
+                }
+            }
             AppEvent::KubeconfigContextGone { context } => {
                 if context == self.info.context && !std::mem::replace(&mut self.context_gone_told, true) {
                     self.flash_warn(format!("{context} is no longer in the kubeconfig: :ctx to pick another"));
@@ -2288,6 +2318,9 @@ impl App {
         };
         if let Some(effects) = keyed {
             return effects;
+        }
+        if action == Action::Delete && self.top_table().is_some_and(|t| t.mode == TableMode::Contexts) {
+            return self.delete_context();
         }
         if self.top_table().is_some_and(|t| t.mode == TableMode::Forwards) {
             match action {
@@ -3285,6 +3318,10 @@ impl App {
                 vec![Effect::RolloutAction { target: Box::new(target), action, confirmed, explain }]
             }
             Pending::Edit(target) => vec![self.edit_effect(target)],
+            Pending::DeleteContext(removal) => {
+                self.flash_info(format!("deleting {} from the kubeconfig…", removal.what()));
+                vec![Effect::DeleteContext(Box::new(removal))]
+            }
             Pending::Shell { namespace, pod, containers } => self.shell(namespace, pod, containers),
             Pending::BrowsePvc { namespace, pvc, image, root, placement, name } => {
                 self.browse_starting = Some(name.clone());
@@ -4750,6 +4787,77 @@ impl App {
                 })
             })
             .collect()
+    }
+
+    /// The `:ctx` tables' rows, from the contexts as they are now.
+    fn refresh_context_rows(&mut self) {
+        let rows = self.context_rows();
+        for view in &mut self.views {
+            if let View::Table(t) = view
+                && t.mode == TableMode::Contexts
+            {
+                t.model.set_rows(rows.clone());
+            }
+        }
+        self.dirty = true;
+    }
+
+    /// The guardrails' word on deleting the context `name` from the
+    /// kubeconfig (`delete` on `contexts`): `None` if denied (flashed),
+    /// else whether its name must be typed.
+    fn guard_context_delete(&mut self, name: &str) -> Option<bool> {
+        let names = ["contexts", "context", "ctx"];
+        match evaluate(&self.config.guardrails, name, None, &names, GuardAction::Delete) {
+            Verdict::Allow => Some(false),
+            Verdict::TypeName => Some(true),
+            Verdict::Deny(reason) => {
+                self.flash_warn(format!("blocked by guardrail: {reason}"));
+                None
+            }
+        }
+    }
+
+    /// `ctrl-d` in `:ctx`: what goes is read from the kubeconfig first,
+    /// then confirmed. Never with `--readonly` (a read-only context in the
+    /// config doesn't stop it: the kubeconfig isn't the cluster).
+    fn delete_context(&mut self) -> Vec<Effect> {
+        if self.cli_readonly {
+            self.flash_warn("read-only mode: changes are disabled");
+            return Vec::new();
+        }
+        let Some((_, row)) = self.selected() else { return Vec::new() };
+        if self.guard_context_delete(&row.name).is_none() {
+            return Vec::new();
+        }
+        vec![Effect::PlanContextDelete { name: row.name.clone() }]
+    }
+
+    /// The confirm for deleting `name`, listing exactly what goes; Cancel
+    /// first.
+    fn context_delete_planned(
+        &mut self,
+        name: String,
+        result: Result<crate::cluster::kubeconfig_edit::Removal, String>,
+    ) -> Vec<Effect> {
+        let removal = match result {
+            Ok(r) => r,
+            Err(e) => {
+                self.flash_warn(e);
+                return Vec::new();
+            }
+        };
+        // Asked again: the config may have been reloaded meanwhile.
+        let Some(typed) = self.guard_context_delete(&name) else { return Vec::new() };
+        let mut lines = vec!["Delete from the kubeconfig (backed up first):".to_owned()];
+        lines.extend(removal.lines().into_iter().map(|l| format!("  {l}")));
+        let connected = self.server_version != ServerVersion::NoContext && self.info.context == name;
+        if removal.current || connected {
+            lines.push(crate::cluster::kubeconfig_edit::CURRENT_NOTE.into());
+        }
+        let typed = typed.then(|| name.clone());
+        let confirm = confirmation("Delete", lines, "Delete", typed, Pending::DeleteContext(removal));
+        self.overlay = Some(Overlay::Confirm(confirm));
+        Vec::new()
     }
 
     fn open_contexts(&mut self) -> Vec<Effect> {

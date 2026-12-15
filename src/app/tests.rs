@@ -10449,3 +10449,174 @@ mod kubeconfig_follow {
         assert!(other.flash.is_none());
     }
 }
+
+// ---- ctrl-d in :ctx: delete from the kubeconfig ------------------------------
+
+mod context_delete {
+    use super::*;
+    use crate::cluster::kubeconfig_edit::Removal;
+    use crate::config::{GuardRule, Guardrail};
+
+    /// The `:ctx` picker on the fake's contexts, the cursor on `name`.
+    fn picker_on(name: &str) -> App {
+        let mut app = App::picker(FakeCluster::new().contexts_list(), false, None, Default::default());
+        app.start();
+        app.select_context(name);
+        app
+    }
+
+    fn removal(name: &str, context: bool, current: bool) -> Removal {
+        Removal {
+            name: name.into(),
+            context,
+            cluster: Some(format!("{name}-cluster")),
+            user: Some(format!("{name}-user")),
+            current,
+        }
+    }
+
+    fn other_context() -> String {
+        let info = FakeCluster::info();
+        FakeCluster::new().contexts_list().into_iter().find(|c| c.context != info.context).unwrap().context
+    }
+
+    #[test]
+    fn ctrl_d_reads_the_kubeconfig_first_then_asks_listing_exactly_what_goes() {
+        let name = other_context();
+        let mut app = picker_on(&name);
+        let effects = app.update(ctrl('d'));
+        assert!(matches!(&effects[..], [Effect::PlanContextDelete { name: n }] if *n == name), "{effects:?}");
+        assert!(app.overlay.is_none(), "nothing asked before the plan");
+        app.update(AppEvent::ContextDeletePlanned { name: name.clone(), result: Ok(removal(&name, true, false)) });
+        let Some(Overlay::Confirm(c)) = &app.overlay else { panic!("{:?}", app.overlay) };
+        assert_eq!(
+            c.lines,
+            [
+                "Delete from the kubeconfig (backed up first):".to_owned(),
+                format!("  context {name}"),
+                format!("  cluster {name}-cluster"),
+                format!("  user {name}-user"),
+            ]
+        );
+        assert_eq!((c.title.as_str(), c.yes.as_str(), c.typed.as_ref()), ("Delete", "Delete", None));
+        // Enter right away is Cancel.
+        assert!(app.update(key(KeyCode::Enter)).is_empty());
+        assert!(app.overlay.is_none());
+        app.update(ctrl('d'));
+        app.update(AppEvent::ContextDeletePlanned { name: name.clone(), result: Ok(removal(&name, true, false)) });
+        let effects = confirm_yes(&mut app);
+        assert!(
+            matches!(&effects[..], [Effect::DeleteContext(r)] if **r == removal(&name, true, false)),
+            "{effects:?}"
+        );
+    }
+
+    #[test]
+    fn the_current_context_says_it_stays_connected() {
+        let mut app = app();
+        app.contexts = FakeCluster::new().contexts_list();
+        type_str(&mut app, ":ctx\n");
+        let current = app.info.context.clone();
+        app.select_context(&current);
+        let effects = app.update(ctrl('d'));
+        assert!(matches!(&effects[..], [Effect::PlanContextDelete { name }] if *name == current), "{effects:?}");
+        // Connected to it, though the kubeconfig's current context is another.
+        app.update(AppEvent::ContextDeletePlanned {
+            name: current.clone(),
+            result: Ok(removal(&current, true, false)),
+        });
+        let Some(Overlay::Confirm(c)) = &app.overlay else { panic!() };
+        assert_eq!(c.lines.last().unwrap(), "this is the current context; k9s-rs stays connected until you switch");
+        // The kubeconfig's current one, in the picker (nothing connected).
+        let name = other_context();
+        let mut app = picker_on(&name);
+        app.update(ctrl('d'));
+        app.update(AppEvent::ContextDeletePlanned { name: name.clone(), result: Ok(removal(&name, false, true)) });
+        let Some(Overlay::Confirm(c)) = &app.overlay else { panic!() };
+        assert_eq!(c.lines[1..3], [format!("  cluster {name}-cluster"), format!("  user {name}-user")]);
+        assert_eq!(c.lines.last().unwrap(), "this is the current context; k9s-rs stays connected until you switch");
+    }
+
+    #[test]
+    fn a_plan_that_fails_says_why_and_asks_nothing() {
+        let mut app = picker_on(&other_context());
+        app.update(AppEvent::ContextDeletePlanned {
+            name: "gone".into(),
+            result: Err("gone is no longer in the kubeconfig: nothing changed".into()),
+        });
+        assert!(app.overlay.is_none());
+        let flash = app.flash.as_ref().unwrap();
+        assert_eq!(
+            (flash.text.as_str(), flash.level),
+            ("gone is no longer in the kubeconfig: nothing changed", FlashLevel::Warn)
+        );
+    }
+
+    #[test]
+    fn readonly_refuses_it_but_a_read_only_context_does_not() {
+        let mut ro = App::picker(FakeCluster::new().contexts_list(), true, None, Default::default());
+        ro.start();
+        assert!(ro.update(ctrl('d')).is_empty());
+        let flash = ro.flash.as_ref().unwrap();
+        assert_eq!((flash.text.as_str(), flash.level), ("read-only mode: changes are disabled", FlashLevel::Warn));
+        // Read-only from the config: the kubeconfig isn't the cluster.
+        let mut app = app();
+        app.contexts = FakeCluster::new().contexts_list();
+        app.readonly = true;
+        type_str(&mut app, ":ctx\n");
+        assert!(matches!(&app.update(ctrl('d'))[..], [Effect::PlanContextDelete { .. }]));
+    }
+
+    fn guarded(resources: &[&str], rule: GuardRule) -> App {
+        let mut app = picker_on(&other_context());
+        app.config.guardrails = vec![Guardrail {
+            contexts: Vec::new(),
+            namespaces: Vec::new(),
+            resources: resources.iter().map(|r| r.to_string()).collect(),
+            actions: vec![crate::config::GuardAction::Delete],
+            rule,
+            reason: Some("keep the kubeconfig".into()),
+        }];
+        app
+    }
+
+    #[test]
+    fn a_guardrail_on_deleting_contexts_blocks_it_or_wants_the_name() {
+        let mut app = guarded(&["contexts"], GuardRule::Deny);
+        assert!(app.update(ctrl('d')).is_empty());
+        assert_eq!(app.flash.as_ref().unwrap().text, "blocked by guardrail: keep the kubeconfig");
+        // One about other kinds doesn't apply.
+        let mut app = guarded(&["deployments"], GuardRule::Deny);
+        assert!(matches!(&app.update(ctrl('d'))[..], [Effect::PlanContextDelete { .. }]));
+        let mut app = guarded(&["contexts"], GuardRule::TypeName);
+        let name = other_context();
+        let effects = app.update(ctrl('d'));
+        assert!(matches!(&effects[..], [Effect::PlanContextDelete { .. }]), "{effects:?}");
+        app.update(AppEvent::ContextDeletePlanned { name: name.clone(), result: Ok(removal(&name, true, false)) });
+        let Some(Overlay::Confirm(c)) = &app.overlay else { panic!() };
+        assert_eq!(c.typed.as_deref(), Some(name.as_str()));
+    }
+
+    #[test]
+    fn after_a_delete_the_picker_shows_what_remains() {
+        let name = other_context();
+        let mut app = picker_on(&name);
+        let before = top_table(&app).model.len();
+        let remaining: Vec<ClusterInfo> =
+            FakeCluster::new().contexts_list().into_iter().filter(|c| c.context != name).collect();
+        let done = format!("deleted context {name} (backup: /tmp/k/config.k9s-rs-20261215-101500.bak)");
+        app.update(AppEvent::ContextDeleted { result: Ok(done.clone()), contexts: Some(remaining) });
+        let flash = app.flash.as_ref().unwrap();
+        assert_eq!((flash.text.as_str(), flash.level), (done.as_str(), FlashLevel::Info));
+        assert_eq!(top_table(&app).model.len(), before - 1);
+        assert!(app.contexts.iter().all(|c| c.context != name));
+        // A kubectl failure: its words, as a warning.
+        app.update(AppEvent::ContextDeleted {
+            result: Err("kubectl config delete-cluster c: error: boom".into()),
+            contexts: None,
+        });
+        let flash = app.flash.as_ref().unwrap();
+        assert_eq!(flash.level, FlashLevel::Warn);
+        assert_eq!(top_table(&app).model.len(), before - 1);
+    }
+}

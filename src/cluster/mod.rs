@@ -6,6 +6,7 @@ pub mod disconnected;
 pub mod exec;
 pub mod fake;
 pub mod kube;
+pub mod kubeconfig_edit;
 
 use ::kube::core::DynamicObject;
 use async_trait::async_trait;
@@ -26,8 +27,8 @@ pub struct ClusterInfo {
     /// The context's namespace, or "default".
     pub namespace: String,
     pub server: String,
-    /// Not a context of the kubeconfig, which has none: a cluster and the
-    /// user of the same name, paired in memory.
+    /// Not a context of the kubeconfig: a cluster and the user of the same
+    /// name that no context uses, paired in memory.
     pub paired: bool,
 }
 

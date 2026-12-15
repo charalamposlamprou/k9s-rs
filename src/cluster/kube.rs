@@ -342,6 +342,11 @@ pub fn load_contexts(opts: &ConnectOpts) -> Result<Contexts> {
     Ok(contexts_from(&read_kubeconfig(opts)?))
 }
 
+/// [`load_contexts`] of a kubeconfig already read.
+pub fn contexts_of(kubeconfig: Kubeconfig) -> Contexts {
+    contexts_from(&Loaded::new(kubeconfig))
+}
+
 fn contexts_from(loaded: &Loaded) -> Contexts {
     let kubeconfig = &loaded.kubeconfig;
     let mut all = Vec::new();

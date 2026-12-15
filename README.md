@@ -111,6 +111,26 @@ set-context NAME --cluster CLUSTER --user USER`); `q` quits. With a usable
 current context, startup connects to it as always. `k9s-rs explain` has no
 picker: it names what `--context` can be.
 
+`ctrl-d` on a row of `:ctx` deletes it from the kubeconfig — the only thing
+k9s-rs ever writes there, and only what you pick. A confirm (Cancel first)
+lists exactly what goes: a context, with its cluster and its user only if no
+other context (nor a pair) uses them; a pair, its cluster and its user (unless
+a context uses that user). For the current context it says `this is the
+current context; k9s-rs stays connected until you switch`. On Delete, every
+kubeconfig file in use (`--kubeconfig`, else each file of `KUBECONFIG`, else
+`~/.kube/config`) is first copied next to itself as
+`<name>.k9s-rs-<YYYYMMDD-HHMMSS>.bak` (mode 0600); then `kubectl config
+delete-context`, `delete-cluster` and `delete-user` run as needed (10 s each,
+with the same `KUBECONFIG`/`--kubeconfig`, so kubectl edits the file that
+holds each entry), stopping at the first failure. The flash says `✓ deleted
+<what> (backup: <path>)`, or `! kubectl …: <its error>`; without kubectl,
+`! kubectl not found: nothing changed`. If the kubeconfig changed since the
+confirm, nothing is done. The picker then shows what remains, pairs included.
+`--readonly` refuses it (`read-only mode: changes are disabled`); a context
+marked read-only in the config doesn't (the kubeconfig isn't the cluster). A
+guardrail with `actions = ["delete"]` and `resources = ["contexts"]` blocks it
+(its `contexts` globs match the context being deleted).
+
 ### Explain from the command line
 
 `k9s-rs explain` prints the explain view's report (`X`) as text and exits,
@@ -769,7 +789,7 @@ any dialog opens:
 [[guardrail]]
 contexts = ["*prod*"]         # globs; omitted = any
 namespaces = ["*"]            # a node or other cluster-scoped object matches only "*" or omitted
-resources = ["deployments"]   # any name of the kind (deploy, dp, Deployment, deployments.apps); case is ignored
+resources = ["deployments"]   # any name of the kind (deploy, dp, Deployment, deployments.apps); case is ignored; "contexts": ctrl-d in :ctx
 actions = ["delete", "kill"]  # delete kill edit shell scale restart cordon drain trigger rollback refresh sync terminate promote abort retry browse
 deny = true                   # or: confirm = "type-name"
 reason = "never delete in prod"
@@ -787,7 +807,9 @@ matched on the PVC, not on the helper pod it creates. A drain is checked against
 namespaces' `delete` rules don't apply (an eviction still respects
 PodDisruptionBudgets). Deleting a namespace is matched by its own name, so
 `namespaces = ["payments"]` protects deleting `payments` as well as what is in
-it. `confirm = "type-name"` makes the dialog's button wait until the object's
+it. `resources = ["contexts"]` with `delete` is about `ctrl-d` in `:ctx`,
+which deletes from the kubeconfig: `contexts` then matches the context being
+deleted, and `confirm = "type-name"` wants its name typed. `confirm = "type-name"` makes the dialog's button wait until the object's
 name is typed (for marked rows, their count); edit and shell, which otherwise
 don't ask, get that dialog too. Rules only add caution: with none matching,
 everything works as above, and read-only mode still refuses first.

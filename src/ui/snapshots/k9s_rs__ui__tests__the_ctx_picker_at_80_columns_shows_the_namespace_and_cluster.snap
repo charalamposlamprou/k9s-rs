@@ -12,5 +12,5 @@ expression: screen
 "│   staging-eu-1                  default    staging-eu-1                      │"
 "╰──────────────────────────────────────────────────────────────────────────────╯"
 " pods(shop) › contexts                                                          "
-" <enter> switch  </> filter  <^z> faults │ <?> all keys                         "
-" <:> command     <esc> back              │ <q> quit                    v10.10.10"
+" <enter> switch  </> filter  <^z> faults │ <^d> delete │ <?> all keys           "
+" <:> command     <esc> back              │             │ <q> quit      v10.10.10"
