@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.48.0 — A kubeconfig without contexts opens the picker with its clusters
+- A kubeconfig without contexts no longer stops k9s-rs with an error. It opens the context picker with each cluster that has a user of the same name (as `aws eks update-kubeconfig` writes them), marked `cluster + user`; `enter` connects. The pair exists only in memory: the kubeconfig is never written.
+- With no such pairs, the picker opens empty and says how to add a context; `q` quits.
+- `k9s-rs explain` names the `--context` values it can use when there's no context to connect to.
+
 ## v0.47.0 — M16 PVC browser: look inside a volume, read-only
 - PVC browser: `b` on a PersistentVolumeClaim asks first, then starts a small helper pod that mounts the volume **read-only** at `/data` and opens a shell there (it shows how full the volume is first). Leaving the shell deletes the pod.
 - The helper passes Pod Security "restricted" (non-root, no privilege escalation, all capabilities dropped, read-only root, no `fsGroup`). A volume already in use (ReadWriteOnce) is browsed from the same node; a ReadWriteOncePod volume in use, or an unbound claim, is refused with the reason.
