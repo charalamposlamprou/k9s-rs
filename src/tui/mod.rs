@@ -391,9 +391,18 @@ async fn event_loop(
             }
         }
         let Some(event) = rx.recv().await else { break };
+        let mut ticked = matches!(event, AppEvent::Tick(_));
         exec.handle(&mut app, event);
         while let Ok(event) = rx.try_recv() {
+            ticked |= matches!(event, AppEvent::Tick(_));
             exec.handle(&mut app, event);
+        }
+        // The input thread can miss the terminal going away: if it goes
+        // between its own wait and crossterm's, crossterm spins and never
+        // returns. Each tick checks too (one poll, no wait).
+        if ticked && quit_if_gone(terminal_gone(), &ending) {
+            tracing::warn!("the terminal is gone: quitting");
+            exec.handle(&mut app, AppEvent::Interrupt);
         }
         for effect in std::mem::take(&mut exec.takeovers) {
             // Stop reading keys first, so none meant for the editor or the
@@ -500,8 +509,17 @@ fn gone_or(e: io::Error, ending: &AtomicI32) -> Result<()> {
         return Err(e.into());
     }
     tracing::warn!("the terminal is gone ({e}): quitting");
-    let _ = ending.compare_exchange(0, TERMINAL_GONE, Ordering::SeqCst, Ordering::SeqCst);
+    quit_if_gone(true, ending);
     Ok(())
+}
+
+/// Whether to quit, the terminal being `gone`: if so, with
+/// [`TERMINAL_GONE`] unless something else already set why.
+fn quit_if_gone(gone: bool, ending: &AtomicI32) -> bool {
+    if gone {
+        let _ = ending.compare_exchange(0, TERMINAL_GONE, Ordering::SeqCst, Ordering::SeqCst);
+    }
+    gone
 }
 
 /// Issues the startup effects (the first requests), and only then queues
@@ -4793,6 +4811,21 @@ mod tests {
             libc::close(master);
             libc::close(slave);
         }
+    }
+
+    /// Each tick asks whether the terminal is gone (the input thread can
+    /// miss it, stuck in crossterm): if so it quits with a hangup's status,
+    /// unless a signal came first.
+    #[test]
+    fn a_tick_quits_once_the_terminal_is_gone() {
+        let ending = AtomicI32::new(0);
+        assert!(!quit_if_gone(false, &ending));
+        assert_eq!(ending.load(Ordering::SeqCst), 0);
+        assert!(quit_if_gone(true, &ending));
+        assert_eq!(ending.load(Ordering::SeqCst), TERMINAL_GONE);
+        let ending = AtomicI32::new(128 + libc::SIGTERM);
+        assert!(quit_if_gone(true, &ending));
+        assert_eq!(ending.load(Ordering::SeqCst), 128 + libc::SIGTERM, "the first reason is kept");
     }
 
     /// Stopping a stuck input thread gives up after its bound.

@@ -9,8 +9,8 @@ use std::os::fd::{FromRawFd, OwnedFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -21,11 +21,18 @@ const CPU_BOUND: Duration = Duration::from_secs(1);
 
 const ALT_SCREEN: &[u8] = b"\x1b[?1049h";
 
+/// Held from `openpty` until the child is spawned: until the fds are
+/// close-on-exec, another test's child would inherit this pty's master,
+/// and closing ours wouldn't hang the terminal up.
+static SPAWNING: Mutex<()> = Mutex::new(());
+
 struct Tui {
     child: Child,
     master: Option<OwnedFd>,
     reader: Option<(Arc<AtomicBool>, JoinHandle<Vec<u8>>)>,
     dir: PathBuf,
+    /// Waited for already: its pid may be another process's by now.
+    reaped: bool,
 }
 
 fn set_cloexec(fd: RawFd) {
@@ -49,6 +56,7 @@ fn start(name: &str) -> Tui {
     let config = dir.join("config.toml");
     std::fs::write(&config, "update_check = false\n").unwrap();
 
+    let spawning = SPAWNING.lock().unwrap_or_else(|e| e.into_inner());
     let (mut master, mut slave) = (-1, -1);
     let mut size = libc::winsize { ws_row: 40, ws_col: 120, ws_xpixel: 0, ws_ypixel: 0 };
     // SAFETY: two out-params and a valid winsize.
@@ -85,6 +93,7 @@ fn start(name: &str) -> Tui {
     }
     let child = cmd.spawn().unwrap();
     drop(cmd);
+    drop(spawning);
 
     // Read everything it writes, so it never blocks on a full pty.
     let stop = Arc::new(AtomicBool::new(false));
@@ -111,7 +120,7 @@ fn start(name: &str) -> Tui {
         }
         out
     });
-    let mut tui = Tui { child, master: Some(master), reader: Some((stop, reader)), dir };
+    let mut tui = Tui { child, master: Some(master), reader: Some((stop, reader)), dir, reaped: false };
     tui.wait_for_screen();
     tui
 }
@@ -164,6 +173,7 @@ impl Tui {
             // SAFETY: valid out-params for our own child.
             let got = unsafe { libc::wait4(pid, &mut status, libc::WNOHANG, &mut usage) };
             if got == pid {
+                self.reaped = true;
                 let tv =
                     |t: libc::timeval| Duration::from_secs(t.tv_sec as u64) + Duration::from_micros(t.tv_usec as u64);
                 let cpu = tv(usage.ru_utime) + tv(usage.ru_stime);
@@ -175,6 +185,7 @@ impl Tui {
                 self.signal(libc::SIGKILL);
                 // SAFETY: as above.
                 unsafe { libc::waitpid(pid, &mut status, 0) };
+                self.reaped = true;
                 panic!("still running {QUIT_BOUND:?} on; log:\n{}", self.log());
             }
             std::thread::sleep(Duration::from_millis(20));
@@ -197,8 +208,10 @@ impl Tui {
 impl Drop for Tui {
     /// A failed test leaves no k9s-rs behind.
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.try_wait();
+        if !self.reaped {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
     }
 }
 
