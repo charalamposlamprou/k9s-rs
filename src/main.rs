@@ -83,17 +83,16 @@ fn main() -> Result<()> {
     }
     // Before the TUI, so the reply never reaches the key reader; once, as
     // the background doesn't change with the context. The kubeconfig is
-    // read meanwhile; the credentials only after, as a plugin that asks
-    // for them (`exec`) gets the terminal, which must be back to normal.
+    // read meanwhile; the credentials only after.
     let detect = || if config.may_use_auto_skin() { tui::background::detect() } else { None };
     let (start, dark_background) = match start {
         Startup::Connect(name) => {
             let (opts, settings) = connect_opts(&config, args.kubeconfig.clone(), &name, args.readonly);
             let (prepared, dark) = tui::prepare_while_detecting(&rt, KubeCluster::prepare(opts), detect);
             let _runtime = rt.enter();
-            // Cooked mode, before the TUI: a plugin that needs a login
-            // may have the terminal here (and only here and on `L`).
-            let cluster = prepared.and_then(|p| p.connect_or_login()).context("connecting")?;
+            // The plugin runs quietly; if it fails, the TUI opens anyway,
+            // shows why, and tries it again by itself. Never a login.
+            let cluster = prepared.and_then(|p| p.connect_lenient()).context("connecting")?;
             (Begin::Connected(Box::new(cluster), settings), dark)
         }
         Startup::Pick { reason } => (Begin::Pick(reason), detect()),
@@ -115,6 +114,7 @@ fn main() -> Result<()> {
             app.contexts = cluster.contexts();
             app.config = config.clone();
             app.cli_readonly = args.readonly;
+            tui::startup_credentials(&mut app, &*cluster);
             (Arc::new(*cluster), app)
         }
         Begin::Pick(reason) => {
@@ -153,9 +153,8 @@ fn main() -> Result<()> {
         app.flash_upgrade_notice(note);
     }
     let memory = tui::Memory { path: state_path, state, update: update.due(now), record_version: seen.record };
-    let login = tui::kube_login(args.kubeconfig.clone());
     let kubeconfig = k9s_rs::cluster::kubeconfig_edit::Source::from_env(args.kubeconfig.clone());
-    let res = tui::run(&rt, cluster, connector, login, kubeconfig, app, memory, dark_background, shared);
+    let res = tui::run(&rt, cluster, connector, kubeconfig, app, memory, dark_background, shared);
     // Don't wait on a hung API request on the way out.
     rt.shutdown_timeout(Duration::from_millis(200));
     tracing::info!("exiting");
@@ -164,8 +163,8 @@ fn main() -> Result<()> {
 
 /// `k9s-rs explain`: connects as the TUI would, read-only, and prints the
 /// reports; the exit status says whether there were findings. A credential
-/// plugin may have the terminal for a login only when both stdin and stdout
-/// are one; otherwise it runs quietly.
+/// plugin runs quietly, and never logs in: its failure is told as the TUI
+/// tells it, with exit status 2.
 fn explain_command(args: &Args, explain: &ExplainArgs) -> Result<i32> {
     if args.all_namespaces {
         bail!("explain works in one namespace: name it with -n");
@@ -200,15 +199,17 @@ fn explain_command(args: &Args, explain: &ExplainArgs) -> Result<i32> {
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     let prepared = rt.block_on(KubeCluster::prepare(opts)).context("connecting")?;
     let tty = io::stdout().is_terminal();
-    let cluster = {
+    let connected = {
         let _runtime = rt.enter();
-        match tty && io::stdin().is_terminal() {
-            true => prepared.connect_or_login(),
-            // Named here too: an expired AWS SSO session says `aws sso login`.
-            false => prepared.connect().map_err(k9s_rs::cluster::exec::name_the_fix),
-        }
-    }
-    .context("connecting")?;
+        prepared.connect()
+    };
+    let cluster = match connected {
+        Ok(cluster) => cluster,
+        Err(e) => match e.downcast_ref::<k9s_rs::cluster::exec::ExecFailure>() {
+            Some(failed) => bail!("{}", failed.line),
+            None => return Err(e.context("connecting")),
+        },
+    };
     let width = if tty { crossterm::terminal::size().ok().map(|(w, _)| usize::from(w)) } else { None };
     let no_color = std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty());
     let req = Request {

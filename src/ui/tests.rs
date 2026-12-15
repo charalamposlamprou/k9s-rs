@@ -4723,71 +4723,62 @@ fn every_wrapped_row_of_an_error_line_is_red() {
 }
 
 #[test]
-fn the_key_grid_offers_l_while_a_login_is_pending() {
+fn no_key_logs_in_whatever_fails() {
     let mut a = app("default", false);
-    assert!(!render(&mut a).contains("log in"));
-    let login = |interactive| crate::app::ExecLogin {
-        context: "kind-dev".into(),
-        message: "aws: Token has expired".into(),
-        interactive,
-        after: crate::app::LoginAfter::Refresh,
-        sso: None,
-    };
-    // A non-interactive plugin can't be run from here: no key for it.
-    a.exec_login = Some(login(false));
-    assert!(!render(&mut a).contains("log in"));
-    a.exec_login = Some(login(true));
-    a.flash = None;
-    let screen = render(&mut a);
-    assert!(screen.contains("<L> log in"), "{screen}");
-    assert!(screen.contains("<?> all keys") && screen.contains("<q> quit"), "{screen}");
-    // Narrow: it still shows.
-    let screen = render_at(&mut a, 60, 10);
-    assert!(screen.contains("<L> log in"), "{screen}");
-    assert!(help_for(&a).iter().any(|(k, w)| *k == "L" && w.contains("credential plugin")));
+    let context = a.info.context.clone();
+    a.update(AppEvent::CredentialsFailed {
+        context,
+        line: "AWS credentials expired or missing: run aws sso login --profile dev".into(),
+    });
+    for width in [100, 60] {
+        let screen = render_at(&mut a, width, 10);
+        assert!(!screen.contains("<L>") && !screen.contains("log in"), "{screen}");
+    }
+    assert!(help_for(&a).iter().all(|(k, w)| *k != "L" && !w.contains("log in")));
 }
 
 #[test]
-fn an_expired_login_is_marked_in_the_header_until_it_clears() {
+fn a_credential_failure_shows_its_line_and_the_header_cant_connect_until_it_works() {
     let mut a = app("default", false);
     a.server_version = ServerVersion::Known("v1.35.0".into());
     let context = a.info.context.clone();
-    a.update(AppEvent::ExecLoginNeeded {
-        context: context.clone(),
-        message: "aws: Token has expired and refresh failed".into(),
-        interactive: true,
-        after: crate::app::LoginAfter::Refresh,
-        sso: None,
-    });
-    // After the flash has gone.
-    a.flash = None;
+    let line = "AWS credentials expired or missing: run aws sso login --profile dev-admin";
+    a.update(AppEvent::CredentialsFailed { context: context.clone(), line: line.into() });
     let screen = render(&mut a);
     insta::assert_snapshot!(screen);
     let header = screen.lines().next().unwrap().to_owned();
-    assert!(header.contains("login expired · L"), "{header}");
-    // In the warn colour.
+    assert!(header.contains("✗ can't connect"), "{header}");
+    let row = screen.lines().position(|l| l.contains(line)).expect("the line shows");
+    assert!(screen.lines().nth(row).unwrap().contains(&format!("✗ {line}")), "{screen}");
+    // In the error colour.
     let mut term = Terminal::new(TestBackend::new(100, 10)).unwrap();
     term.draw(|f| draw(f, &mut a)).unwrap();
     let buf = term.backend().buffer().clone();
-    let x = (0..100)
-        .find(|&x| buf[(x, 0)].symbol() == "l" && buf[(x + 1, 0)].symbol() == "o" && buf[(x + 2, 0)].symbol() == "g")
-        .unwrap();
-    assert_eq!(buf[(x, 0)].fg, theme::warn().fg.unwrap());
-    // Narrow: it shrinks, but stays.
+    let x = (0..100).find(|&x| buf[(x, row as u16)].symbol() == "A").unwrap();
+    assert_eq!(buf[(x, row as u16)].fg, theme::error().fg.unwrap());
+    // A flash doesn't hide it.
+    a.flash_info("copied");
+    let screen = render(&mut a);
+    assert!(screen.contains(line) && screen.contains("copied"), "{screen}");
+    // Every watch failing with it reads as nothing else.
+    let id = match a.top() {
+        Some(View::Table(t)) => t.id,
+        _ => panic!(),
+    };
+    let health = WatchHealth::Reconnecting { since: a.now - 3, error: "aws: expired".into(), unreachable: true };
+    a.update(AppEvent::WatchHealth { view: id, health });
+    assert!(render(&mut a).lines().next().unwrap().contains("✗ can't connect"));
+    // Narrow: the header shrinks, but says so.
     let narrow = render_at(&mut a, 34, 10);
-    assert!(narrow.lines().next().unwrap().contains("⚠ L"), "{narrow}");
-    // A failed :ctx to another context isn't this one's.
-    a.update(AppEvent::ExecLoginCleared);
-    assert!(!render(&mut a).lines().next().unwrap().contains("login"));
-    a.update(AppEvent::ExecLoginNeeded {
-        context: "eks".into(),
-        message: "aws: expired".into(),
-        interactive: true,
-        after: crate::app::LoginAfter::Switch,
-        sso: None,
-    });
-    a.flash = None;
-    assert!(!render(&mut a).lines().next().unwrap().contains("login"));
+    assert!(narrow.lines().next().unwrap().contains('✗'), "{narrow}");
+    // It works: the line goes, and it says so.
+    a.update(AppEvent::CredentialsWork);
+    let screen = render(&mut a);
+    assert!(!screen.contains(line) && !screen.lines().next().unwrap().contains("can't connect"), "{screen}");
+    assert!(screen.contains(&format!("✓ connected to {context}")), "{screen}");
+    // Another context's failure isn't this one's.
+    a.update(AppEvent::CredentialsFailed { context: "eks".into(), line: "credentials: aws: expired".into() });
+    assert!(!render(&mut a).contains("credentials: aws: expired"));
 }
 
 /// An app on the `argo` kinds, showing `:<name>` with `objects` projected by

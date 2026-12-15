@@ -395,17 +395,6 @@ fn view_section(app: &App) -> Section {
         }
         None => "Resources".to_owned(),
     };
-    // Only while it does something, as the key grid.
-    if let Some(login) = app.exec_login.as_ref().filter(|l| l.offered())
-        && matches!(app.top(), Some(View::Table(_)) | None)
-    {
-        keys.push(match login.sso {
-            Some(_) => {
-                ("L", "log in: the AWS SSO session expired; run aws sso login with the terminal, then reconnect")
-            }
-            None => ("L", "log in: the credential plugin failed; run it with the terminal, then reconnect"),
-        });
-    }
     Section { title, keys }
 }
 

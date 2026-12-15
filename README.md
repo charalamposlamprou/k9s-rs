@@ -167,9 +167,8 @@ each is ready, in name order, and a pod deleted since the list is skipped. The o
 headings with `✗ ! i` marks, details indented, then the recent evidence. On a
 terminal the details wrap to its width and are coloured; piped, each detail
 line stays one line, uncoloured (`--color auto|always|never`; `NO_COLOR` turns
-`auto` off). A credential plugin may have the terminal for a login only when
-stdin and stdout are both a terminal; otherwise it runs quietly and a failure is
-an error. Exit status: `0` nothing found, `1` findings, `2` an error (no
+`auto` off). A credential plugin runs quietly and explain never logs in: a
+failure exits `2` with the same line the TUI shows (below). Exit status: `0` nothing found, `1` findings, `2` an error (no
 kubeconfig, unknown kind, `pod/x not found in namespace y`).
 
 ### Credential plugins
@@ -186,41 +185,30 @@ is stopped.
 Plugins that hand out a client certificate (with its key) are left to kube's
 own exec support, quiet too.
 
-- At startup, before the TUI, a plugin that fails (an expired SSO session, say)
-  runs once more with the terminal so you can log in, then k9s-rs connects
-  quietly with what it cached. One that can't start (not installed) is
-  reported, not retried.
-- In the TUI, a failure on `:ctx` or on a token refresh flashes the plugin's own
-  first error line, e.g. `aws: Token has expired and refresh failed (L log in)`,
-  and the key grid shows `L log in`. While the login is out, the header says
-  `login expired · L` (in the warn colour). After a refresh failure, requests fail at
-  once with that message instead of running the plugin again for each one; once
-  a minute one request tries it again, and the first that gets through clears
-  the failure and the `L` (a login in another terminal counts too).
-- `L` (in a table) suspends the TUI and runs the plugin with the terminal: its
-  prompts and URLs show (not the credential it prints), and ctrl-c stops the
-  plugin, not k9s-rs. After a refresh failure the views stay and their watches
-  pick up again; after a failed `:ctx`, the context is connected. A failed
-  login waits for enter so you can read why. Nothing is retried by itself.
-- A plugin the kubeconfig marks `interactiveMode: Never` is never run with the
-  terminal, at startup or on `L`; log in outside k9s-rs, then `:ctx` again.
-- **AWS SSO.** When the plugin is `aws` (`aws eks get-token`) and its message
-  says the SSO session ran out ("Token has expired and refresh failed", "The
-  SSO session associated with this profile has expired or is otherwise
-  invalid", "Error loading SSO Token", or one naming `aws sso login`), running
-  it again can't help. The error line then reads `AWS SSO session expired — L
-  runs aws sso login --profile P`, and `L` runs `aws sso login` (with
-  `--profile` from the plugin's `--profile` arg, else its `AWS_PROFILE` env,
-  else none, and the plugin's env) with the terminal, as the AWS CLI
-  does: it opens the browser and prints its code. When it exits 0, k9s-rs
-  retries at once: the views stay after a refresh failure or a failed
-  reconnect, and a failed `:ctx` connects. If it fails: `aws sso login failed
-  (exit N)`. At startup (before the TUI, like a plugin's login), k9s-rs prints
-  `running aws sso login --profile P…`, runs it with the terminal and connects
-  quietly once more; only if that fails does it exit, the error ending with
-  `AWS SSO session expired: run aws sso login --profile P`. `k9s-rs explain`
-  does the same on a terminal, and when piped names the fix. Other plugins
-  keep the `L` above.
+k9s-rs never logs in: it never runs a login command (no `aws sso login`),
+never gives a plugin the terminal, and never prompts. A plugin that fails, at
+startup, on `:ctx` or when its token is due, doesn't stop k9s-rs: the TUI opens
+(or stays) on the context, the header says `✗ can't connect`, and an error line
+above the flash says what to run, until it works:
+
+- `AWS credentials expired or missing: run aws sso login --profile P` when the
+  plugin is `aws` and its profile is an SSO one. The profile is the plugin's
+  `--profile` arg, else `AWS_PROFILE` in its env, else in k9s-rs's, else
+  `default` (then plain `aws sso login`); it is an SSO profile when its section
+  of `~/.aws/config` (or `AWS_CONFIG_FILE`), `[default]` or `[profile P]`, has
+  `sso_start_url` or `sso_session`. Only that file is read, never credentials
+  or the SSO cache.
+- `AWS credentials expired or missing: <the plugin's first line>` for other AWS
+  credential failures ("error retrieving credentials", "Unable to locate
+  credentials", "ExpiredToken", "Token has expired", "SSO session", "Error
+  loading SSO Token", "The security token included in the request is
+  expired", "Could not load credentials").
+- `credentials: <the plugin's first line>` for anything else.
+
+Log in in another terminal: k9s-rs runs the plugin again, quietly, every 10
+seconds (never more often), and once it works connects by itself, keeping the
+views, with `✓ connected to <context>`. Meanwhile requests fail at once with the
+plugin's failure instead of running it for each one.
 
 When the server stops answering at the connection level (refused, unreachable,
 DNS, TLS), k9s-rs reads the kubeconfig again, from the second failure in a row
@@ -231,10 +219,9 @@ namespace, filters and marks: `✓ kubeconfig changed: reconnected to <context>
 (<server>)`. If the context is gone, it says so once (`:ctx` to pick another)
 and keeps retrying. Refusals (401, 403) and plugin failures don't trigger this.
 If connecting with the new details fails, that is flashed once (a credential
-plugin's failure reads `reconnecting to <context>: …` and offers `L`, whose
-login is followed by the reconnect, keeping the views), and it isn't tried
-again until the kubeconfig changes once more (a later change is followed
-whether or not you logged in). Running port-forwards stay on the old address: start them
+plugin's failure shows its error line and is tried again every 10 seconds, as
+above), and the new details aren't followed again until the kubeconfig changes
+once more. Running port-forwards stay on the old address: start them
 again. A CA is compared by its data or file path, not by the file's contents.
 
 Completions, for `zsh`, `bash`, `fish`, `elvish` or `powershell`:

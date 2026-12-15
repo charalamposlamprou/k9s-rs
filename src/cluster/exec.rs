@@ -5,13 +5,13 @@
 //! kubeconfig says `interactiveMode: Never`, on connect and again on every
 //! token refresh. k9s-rs always tells it so, in memory ([`quiet`]): kube
 //! then closes the plugin's stdin and captures its stderr, and the TUI is
-//! never written over. A plugin that needs a login gets the terminal from
-//! k9s-rs itself ([`run_interactive`]), only when that's safe: before the
-//! TUI starts, or with the TUI suspended (`L`).
+//! never written over. k9s-rs never logs in and never runs anything but
+//! the plugin: a failure says what to run ([`ExecFailure::line`]), and the
+//! TUI tries the plugin again by itself.
 
 use std::error::Error as StdError;
 use std::future::Future;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
@@ -30,129 +30,167 @@ pub struct ExecFailure {
     /// The plugin's own first error line, after its name, such as
     /// `aws: Token has expired and refresh failed`.
     pub message: String,
-    /// The kubeconfig lets the plugin be interactive (no
-    /// `interactiveMode: Never`): `L` may run it with the terminal.
-    pub interactive: bool,
-    /// It ran and failed, so a login may fix it; false when it couldn't
-    /// start (not installed) or printed no credential.
+    /// It ran and failed; false when it couldn't start (not installed) or
+    /// printed no credential.
     pub ran: bool,
-    /// The plugin is `aws` and its session ran out: the command that logs
-    /// in again (`aws sso login --profile P`), which `L` runs instead of
-    /// the plugin. In a [`Breaker`]'s template: the command, should the
-    /// message say so ([`ExecFailure::with`]).
-    pub sso: Option<String>,
+    /// What the user is told, until the plugin works again
+    /// ([`credential_line`]).
+    pub line: String,
 }
 
-impl ExecFailure {
-    /// This failure (a template) with `message`: the SSO login stays only
-    /// if the message says the session ran out.
-    pub fn with(&self, message: String, ran: bool) -> Self {
-        let sso = self.sso.clone().filter(|_| sso_expired(&message));
-        Self { message, ran, sso, ..self.clone() }
+/// What a context's plugin failures are reported as: the context, and the
+/// plugin as the kubeconfig has it (for its name and its AWS profile).
+#[derive(Debug, Clone)]
+pub struct Plugin {
+    pub context: String,
+    pub exec: Option<Arc<ExecConfig>>,
+}
+
+impl Plugin {
+    pub fn new(context: impl Into<String>, exec: Option<ExecConfig>) -> Self {
+        Self { context: context.into(), exec: exec.map(Arc::new) }
+    }
+
+    /// Its failure with `message` (from [`describe`] or [`run_quiet`]).
+    /// Reads the AWS config (only that file) for the hint.
+    pub fn failure(&self, message: String, ran: bool) -> ExecFailure {
+        let line = credential_line(self.exec.as_deref(), &message, ran, &process_env);
+        ExecFailure { context: self.context.clone(), message, ran, line }
+    }
+
+    /// Its failure, if `err` is one (anywhere in its chain).
+    pub fn failure_of(&self, err: &(dyn StdError + 'static)) -> Option<ExecFailure> {
+        let (message, ran) = describe(err, self.command())?;
+        Some(self.failure(message, ran))
+    }
+
+    fn command(&self) -> Option<&str> {
+        self.exec.as_deref().and_then(|e| e.command.as_deref())
     }
 }
 
-/// What the AWS CLI says when its SSO session ran out, lower-cased.
-const SSO_TEXTS: &[&str] = &[
-    "sso session associated with this profile has expired or is otherwise invalid",
+/// k9s-rs's environment, as the line reads it. A unit test never sees the
+/// user's, so never reads their `~/.aws/config`.
+fn process_env(name: &str) -> Option<String> {
+    if cfg!(test) {
+        return None;
+    }
+    std::env::var(name).ok()
+}
+
+/// What the AWS CLI and SDKs say when the credentials ran out or are
+/// missing, lower-cased.
+const AWS_CREDENTIAL_TEXTS: &[&str] = &[
+    "error retrieving credentials",
+    "unable to locate credentials",
+    "expiredtoken",
+    "token has expired",
+    "sso session",
     "error loading sso token",
-    "token has expired and refresh failed",
-    "aws sso login",
+    "the security token included in the request is expired",
+    "could not load credentials",
 ];
 
-/// The error line's lead for an [`ExecFailure::sso`].
-pub const SSO_EXPIRED: &str = "AWS SSO session expired";
+/// The lead of the line for AWS credentials that ran out or are missing.
+pub const AWS_EXPIRED: &str = "AWS credentials expired or missing";
 
-/// Whether a plugin's message says its AWS SSO session ran out.
-pub fn sso_expired(message: &str) -> bool {
+/// Whether a plugin's message says its AWS credentials ran out or are missing.
+pub fn aws_credentials_failed(message: &str) -> bool {
     let message = message.to_lowercase();
-    SSO_TEXTS.iter().any(|t| message.contains(t))
+    AWS_CREDENTIAL_TEXTS.iter().any(|t| message.contains(t))
 }
 
-/// The SSO login command for an `aws` plugin, whatever it said.
-pub fn sso_candidate(exec: Option<&ExecConfig>) -> Option<String> {
-    exec.and_then(SsoLogin::of).map(|l| l.command_line())
-}
-
-/// The SSO login command, when `exec` is `aws` and `message` says its
-/// session ran out.
-pub fn sso_fix(exec: Option<&ExecConfig>, message: &str) -> Option<String> {
-    sso_candidate(exec).filter(|_| sso_expired(message))
-}
-
-/// `aws sso login` for an `aws eks get-token` plugin: with the plugin's
-/// profile (`--profile` in its args, else its env's `AWS_PROFILE`) and env.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SsoLogin {
-    /// The plugin's own command (`aws`, or a path to it).
-    pub command: String,
-    pub profile: Option<String>,
-    pub env: Vec<(String, String)>,
-}
-
-impl SsoLogin {
-    /// `None` unless the plugin's command is `aws`.
-    pub fn of(exec: &ExecConfig) -> Option<Self> {
-        let command = exec.command.clone().filter(|c| name(Some(c)) == "aws")?;
-        let env: Vec<(String, String)> = (exec.env.iter().flatten())
-            .filter_map(|e| Some((e.get("name")?.clone(), e.get("value")?.clone())))
-            .collect();
-        let from_env = env.iter().rev().find(|(n, _)| n == "AWS_PROFILE").map(|(_, v)| v.clone());
-        let args: Vec<&String> = exec.args.iter().flatten().collect();
-        let from_args = args.iter().enumerate().find_map(|(i, a)| match a.strip_prefix("--profile") {
-            Some("") => args.get(i + 1).map(|v| v.to_string()),
-            Some(rest) => rest.strip_prefix('=').map(str::to_owned),
-            None => None,
-        });
-        // `--profile` wins over `AWS_PROFILE`, as in the AWS CLI.
-        let profile = from_args.filter(|p| !p.is_empty()).or(from_env).filter(|p| !p.is_empty());
-        Some(Self { command, profile, env })
+/// The line a plugin's failure is shown as. `env` reads k9s-rs's own
+/// environment (`AWS_PROFILE`, `AWS_CONFIG_FILE`, `HOME`).
+/// - an `aws` plugin that ran, whose profile is an SSO one: what logs in
+///   again, `AWS credentials expired or missing: run aws sso login[ --profile P]`;
+/// - a message that says AWS credentials ran out or are missing:
+///   `AWS credentials expired or missing: <the plugin's line>`;
+/// - anything else: `credentials: <message>`.
+pub fn credential_line(
+    exec: Option<&ExecConfig>,
+    message: &str,
+    ran: bool,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> String {
+    let name = name(exec.and_then(|e| e.command.as_deref()));
+    if ran && let Some(profile) = exec.filter(|_| name == "aws").and_then(|e| sso_profile(e, env)) {
+        return match profile.as_str() {
+            "default" => format!("{AWS_EXPIRED}: run aws sso login"),
+            p => format!("{AWS_EXPIRED}: run aws sso login --profile {p}"),
+        };
     }
+    if aws_credentials_failed(message) {
+        // Its own words: the name before them says nothing more here.
+        let own = message.strip_prefix(&format!("{name}: ")).unwrap_or(message);
+        return format!("{AWS_EXPIRED}: {own}");
+    }
+    format!("credentials: {message}")
+}
 
-    /// What it runs, as told to the user.
-    pub fn command_line(&self) -> String {
-        match &self.profile {
-            Some(p) => format!("aws sso login --profile {p}"),
-            None => "aws sso login".into(),
+/// The AWS profile an `aws` plugin runs with: `--profile` in its args, else
+/// `AWS_PROFILE` in its env, else in k9s-rs's (`env`), else `default`.
+pub fn aws_profile(exec: &ExecConfig, env: &dyn Fn(&str) -> Option<String>) -> String {
+    let args: Vec<&String> = exec.args.iter().flatten().collect();
+    let from_args = args.iter().enumerate().find_map(|(i, a)| match a.strip_prefix("--profile") {
+        Some("") => args.get(i + 1).map(|v| v.to_string()),
+        Some(rest) => rest.strip_prefix('=').map(str::to_owned),
+        None => None,
+    });
+    [from_args, plugin_env(exec, "AWS_PROFILE"), env("AWS_PROFILE")]
+        .into_iter()
+        .flatten()
+        .find(|p| !p.is_empty())
+        .unwrap_or_else(|| "default".into())
+}
+
+/// A variable the kubeconfig sets for the plugin (the last one wins).
+fn plugin_env(exec: &ExecConfig, wanted: &str) -> Option<String> {
+    (exec.env.iter().flatten()).rev().find(|e| e.get("name").is_some_and(|n| n == wanted))?.get("value").cloned()
+}
+
+/// The plugin's AWS profile, when the AWS config file (`AWS_CONFIG_FILE`,
+/// the plugin's else k9s-rs's, else `~/.aws/config`) has `sso_start_url`
+/// or `sso_session` in its section. Only that file is read.
+pub fn sso_profile(exec: &ExecConfig, env: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+    let profile = aws_profile(exec, env);
+    let path = (plugin_env(exec, "AWS_CONFIG_FILE").or_else(|| env("AWS_CONFIG_FILE")))
+        .filter(|p| !p.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| env("HOME").filter(|h| !h.is_empty()).map(|h| std::path::Path::new(&h).join(".aws/config")))?;
+    let text = std::fs::read_to_string(path).ok()?;
+    is_sso_profile(&text, &profile).then_some(profile)
+}
+
+/// Whether `profile`'s section of an AWS config file (`[default]` or
+/// `[profile X]`) has `sso_start_url` or `sso_session`.
+pub fn is_sso_profile(config: &str, profile: &str) -> bool {
+    let mut inside = false;
+    for line in config.lines().map(str::trim) {
+        if let Some(section) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+            let words: Vec<&str> = section.split_whitespace().collect();
+            inside = match words[..] {
+                ["profile", name] => name == profile,
+                [name] => name == "default" && profile == "default",
+                _ => false,
+            };
+            continue;
+        }
+        let key = line.split('=').next().unwrap_or("").trim();
+        if inside && line.contains('=') && matches!(key, "sso_start_url" | "sso_session") {
+            return true;
         }
     }
-
-    /// Runs it with the terminal (the AWS CLI opens the browser and
-    /// prints its code). Blocks until it exits.
-    pub fn run(&self) -> Result<(), String> {
-        let mut cmd = Command::new(&self.command);
-        cmd.args(["sso", "login"]);
-        if let Some(p) = &self.profile {
-            cmd.args(["--profile", p]);
-        }
-        cmd.envs(self.env.iter().map(|(n, v)| (n, v)));
-        let status = (cmd.stdin(Stdio::inherit()).stdout(Stdio::inherit()).stderr(Stdio::inherit()).status())
-            .map_err(|e| format!("aws sso login failed: {e}"))?;
-        match status.code() {
-            Some(0) => Ok(()),
-            Some(code) => Err(format!("aws sso login failed (exit {code})")),
-            None => Err(format!("aws sso login failed ({status})")),
-        }
-    }
-}
-
-/// An error whose plugin's AWS SSO session ran out, with what fixes it
-/// (`aws sso login …`) said after it, as text; any other error as it is.
-pub fn name_the_fix(err: anyhow::Error) -> anyhow::Error {
-    match err.downcast_ref::<ExecFailure>().and_then(|f| f.sso.clone()) {
-        Some(fix) => anyhow::anyhow!("{err:#}; {SSO_EXPIRED}: run {fix}"),
-        None => err,
-    }
+    false
 }
 
 /// Makes kube run the context's plugin, if it has one, without the
-/// terminal: input closed, output captured. Says whether the kubeconfig
-/// itself lets it be interactive. Only `config` changes, never a file.
-pub fn quiet(config: &mut Config) -> bool {
-    let Some(exec) = config.auth_info.exec.as_mut() else { return false };
-    let interactive = exec.interactive_mode != Some(ExecInteractiveMode::Never);
-    exec.interactive_mode = Some(ExecInteractiveMode::Never);
-    interactive
+/// terminal: input closed, output captured. Only `config` changes, never
+/// a file.
+pub fn quiet(config: &mut Config) {
+    if let Some(exec) = config.auth_info.exec.as_mut() {
+        exec.interactive_mode = Some(ExecInteractiveMode::Never);
+    }
 }
 
 /// What a plugin failure says, if `err` is one (anywhere in its chain):
@@ -185,62 +223,10 @@ fn name(command: Option<&str>) -> &str {
     command.map(|c| c.rsplit('/').next().unwrap_or(c)).filter(|n| !n.is_empty()).unwrap_or("credential plugin")
 }
 
-/// The context's [`ExecFailure`], if `err` is a failure of its plugin.
-pub fn failure(
-    err: &(dyn StdError + 'static),
-    context: &str,
-    exec: Option<&ExecConfig>,
-    interactive: bool,
-) -> Option<ExecFailure> {
-    let (message, ran) = describe(err, exec.and_then(|e| e.command.as_deref()))?;
-    let sso = sso_fix(exec, &message);
-    Some(ExecFailure { context: context.to_owned(), message, interactive, ran, sso })
-}
-
-/// Runs the plugin as kube would (command, args, env, `KUBERNETES_EXEC_INFO`),
-/// but with the terminal, so the user can log in: stdin and stderr are the
-/// terminal's, and stdout is passed through as it comes (a device-code URL,
-/// a prompt), all but the credential it ends with ([`StdoutFilter`]): the
-/// plugin caches that, and the next quiet run picks it up.
-pub fn run_interactive(exec: &ExecConfig) -> Result<(), String> {
-    let (mut cmd, name) = command(exec, true)?;
-    let mut child = cmd
-        .stdin(Stdio::inherit())
-        .stderr(Stdio::inherit())
-        .stdout(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("starting {name}: {e}"))?;
-    let mut stdout = child.stdout.take().expect("piped");
-    // Shut when the plugin has exited and its output had time to show: a
-    // child it left behind (a browser opener) may hold the pipe open for
-    // long after, and the reader is left to it, writing nothing more.
-    let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let (done_tx, done) = std::sync::mpsc::channel::<()>();
-    let shut = closed.clone();
-    std::thread::spawn(move || {
-        let (mut filter, mut term, mut buf) = (StdoutFilter::default(), std::io::stdout(), [0u8; 4096]);
-        while let Ok(n @ 1..) = stdout.read(&mut buf) {
-            if shut.load(std::sync::atomic::Ordering::SeqCst) {
-                return;
-            }
-            filter.feed(&buf[..n], &mut term);
-        }
-        filter.finish(&mut term);
-        let _ = done_tx.send(());
-    });
-    let status = child.wait().map_err(|e| format!("waiting for {name}: {e}"))?;
-    let _ = done.recv_timeout(OUTPUT_GRACE);
-    closed.store(true, std::sync::atomic::Ordering::SeqCst);
-    if !status.success() {
-        return Err(format!("{name} exited with {status}"));
-    }
-    Ok(())
-}
-
-/// The plugin's command as kube builds it: command, args, env (less
-/// `drop_env`), and `KUBERNETES_EXEC_INFO` saying whether it may be
-/// interactive. With the plugin's name, for messages.
-fn command(exec: &ExecConfig, interactive: bool) -> Result<(Command, &str), String> {
+/// The plugin's command as kube builds it with `interactiveMode: Never`:
+/// command, args, env (less `drop_env`), and `KUBERNETES_EXEC_INFO`
+/// saying it may not be interactive. With the plugin's name, for messages.
+fn command(exec: &ExecConfig) -> Result<(Command, &str), String> {
     let command = exec.command.as_deref().ok_or("the credential plugin has no command")?;
     let mut cmd = Command::new(command);
     cmd.args(exec.args.iter().flatten());
@@ -249,7 +235,7 @@ fn command(exec: &ExecConfig, interactive: bool) -> Result<(Command, &str), Stri
             cmd.env(name, value);
         }
     }
-    let mut spec = serde_json::json!({ "interactive": interactive });
+    let mut spec = serde_json::json!({ "interactive": false });
     if exec.provide_cluster_info {
         let cluster = exec.cluster.as_ref().ok_or("the kubeconfig gives the plugin no cluster info")?;
         spec["cluster"] = serde_json::to_value(cluster).map_err(|e| e.to_string())?;
@@ -344,7 +330,7 @@ pub fn run_quiet(exec: &ExecConfig) -> Result<Credential, (String, bool)> {
 
 /// [`run_quiet`], stopping the plugin after `timeout`.
 fn run_quiet_within(exec: &ExecConfig, timeout: Duration) -> Result<Credential, (String, bool)> {
-    let (mut cmd, name) = command(exec, false).map_err(|e| (e, false))?;
+    let (mut cmd, name) = command(exec).map_err(|e| (e, false))?;
     let spawned = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn();
     let mut child = match spawned {
         Ok(child) => child,
@@ -470,7 +456,7 @@ pub struct ExecAuthService<S> {
 
 impl<S> ExecAuthService<S> {
     fn fail(&self, (message, ran): (String, bool)) -> ExecFailure {
-        self.auth.breaker.template().with(message, ran)
+        self.auth.breaker.plugin().failure(message, ran)
     }
 }
 
@@ -552,147 +538,36 @@ where
     }
 }
 
-/// A plugin's stdout on its way to the terminal: everything from the first
-/// `{` (JSON), or the first line that starts YAML (`apiVersion:`, `kind:`,
-/// `status:`, `---`), on is dropped, so a token never lands in the
-/// scrollback.
-#[derive(Default)]
-struct StdoutFilter {
-    /// The start of the current line, held until it shows whether it is a
-    /// credential; `None` once it was let through.
-    held: Option<Vec<u8>>,
-    dropping: bool,
-    started: bool,
-}
-
-const CREDENTIAL_STARTS: [&[u8]; 5] = [b"{", b"apiVersion:", b"kind:", b"status:", b"---"];
-
-impl StdoutFilter {
-    fn feed(&mut self, chunk: &[u8], out: &mut impl Write) {
-        if !self.started {
-            (self.started, self.held) = (true, Some(Vec::new()));
-        }
-        for &b in chunk {
-            // JSON may start anywhere on a line.
-            if b == b'{' {
-                if let Some(held) = self.held.take().filter(|h| h.iter().any(|c| !c.is_ascii_whitespace())) {
-                    let _ = out.write_all(&held);
-                }
-                self.dropping = true;
-            }
-            if self.dropping {
-                break;
-            }
-            match &mut self.held {
-                Some(held) => {
-                    held.push(b);
-                    let start = held.iter().position(|c| !matches!(c, b' ' | b'\t')).map_or(&[][..], |i| &held[i..]);
-                    if b == b'\n' {
-                        let _ = out.write_all(held);
-                        held.clear();
-                    } else if CREDENTIAL_STARTS.iter().any(|k| start.starts_with(k)) {
-                        self.dropping = true;
-                    } else if start.is_empty() || CREDENTIAL_STARTS.iter().any(|k| k.starts_with(start)) {
-                        // Can't tell yet.
-                    } else {
-                        let _ = out.write_all(held);
-                        self.held = None;
-                    }
-                }
-                None => {
-                    let _ = out.write_all(&[b]);
-                    if b == b'\n' {
-                        self.held = Some(Vec::new());
-                    }
-                }
-            }
-        }
-        let _ = out.flush();
-    }
-
-    /// The output ended: a held line start that wasn't a credential shows.
-    fn finish(&mut self, out: &mut impl Write) {
-        if let (Some(held), false) = (self.held.take(), self.dropping) {
-            let _ = out.write_all(&held);
-            let _ = out.flush();
-        }
-    }
-}
-
-/// The startup connect: quiet first. When that fails because the plugin
-/// ran and failed, and it may be interactive, `login` runs it once with
-/// the terminal (for an expired AWS SSO session, `aws sso login`), then
-/// quiet again; an SSO failure left names its fix. Anything else fails as it is: a plugin
-/// that can't start isn't retried.
-pub fn login_then_retry<T>(
-    mut quiet: impl FnMut() -> anyhow::Result<T>,
-    login: impl FnOnce(&ExecFailure) -> Result<(), String>,
-) -> anyhow::Result<T> {
-    let err = match quiet() {
-        Ok(t) => return Ok(t),
-        Err(e) => e,
-    };
-    // An expired AWS SSO session is renewed by `aws sso login` (`login`
-    // runs that), not by the plugin: allowed whatever the plugin's mode.
-    let Some(failed) = (err.downcast_ref::<ExecFailure>()).filter(|f| f.ran && (f.interactive || f.sso.is_some()))
-    else {
-        return Err(err);
-    };
-    let fix = |e: anyhow::Error| match &failed.sso {
-        Some(fix) => anyhow::anyhow!("{e:#}; {SSO_EXPIRED}: run {fix}"),
-        None => e,
-    };
-    login(failed).map_err(|why| fix(anyhow::anyhow!("{}; logging in: {why}", failed.message)))?;
-    quiet().map_err(|e| match e.downcast_ref::<ExecFailure>().and_then(|f| f.sso.clone()) {
-        Some(fix) => anyhow::anyhow!("{e:#}; {SSO_EXPIRED}: run {fix}"),
-        None => e,
-    })
-}
-
-/// How long an open [`Breaker`] fails requests before it lets one through
-/// to try the plugin again.
-pub const COOLDOWN: Duration = Duration::from_secs(60);
-
-/// A circuit breaker on a cluster's client, around kube's auth. kube runs
+/// A circuit breaker on a cluster's client, around its auth. kube runs
 /// the plugin again for every request while its token is expired; once
 /// one fails because the plugin did, the breaker opens: requests fail at
-/// once with that failure, and no plugin runs. It closes on `L`'s login
-/// ([`Breaker::close`]), on any response, or when, after [`COOLDOWN`], the
-/// one request it lets through gets past the plugin. The failure, while
-/// open, is what the TUI offers a login for.
+/// once with that failure, and no plugin runs. It doesn't try the plugin
+/// again by itself: the TUI does, every few seconds, by connecting anew.
+/// It closes only on a response to a request sent before it opened. The
+/// failure, while open, is what the TUI shows.
 #[derive(Clone)]
 pub struct Breaker {
     state: Arc<Mutex<BreakerState>>,
-    /// What a failure is reported as, but for its message and `ran`.
-    template: ExecFailure,
-    /// The plugin's command, to name it.
-    command: Option<String>,
-    cooldown: Duration,
+    /// What a failure is reported as.
+    plugin: Plugin,
 }
 
 struct BreakerState {
     failure: Option<ExecFailure>,
-    opened: Instant,
-    /// The request let through after the cooldown hasn't come back yet.
-    probing: bool,
-    /// Counts openings: only a request admitted since the last one (the
-    /// probe) can close it, not one sent before it opened.
+    /// Counts openings: only a request admitted since the last one can
+    /// close it, and none is while it is open.
     generation: u64,
 }
 
 impl Breaker {
-    pub fn new(template: ExecFailure, command: Option<String>) -> Self {
-        let state = BreakerState { failure: None, opened: Instant::now(), probing: false, generation: 0 };
-        Self { state: Arc::new(Mutex::new(state)), template, command, cooldown: COOLDOWN }
+    pub fn new(plugin: Plugin) -> Self {
+        let state = BreakerState { failure: None, generation: 0 };
+        Self { state: Arc::new(Mutex::new(state)), plugin }
     }
 
-    /// What its failures are reported as, but for their message.
-    pub fn template(&self) -> &ExecFailure {
-        &self.template
-    }
-
-    pub fn with_cooldown(self, cooldown: Duration) -> Self {
-        Self { cooldown, ..self }
+    /// What its failures are reported as.
+    pub fn plugin(&self) -> &Plugin {
+        &self.plugin
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, BreakerState> {
@@ -704,23 +579,12 @@ impl Breaker {
         self.state().failure.clone()
     }
 
-    /// The user logged in: requests go through again.
-    pub fn close(&self) {
-        let mut state = self.state();
-        (state.failure, state.probing) = (None, false);
-    }
-
-    /// Whether a request may go on (`Some(true)`: as the probe), or the
-    /// failure it fails with.
-    fn admit(&self) -> Result<Admitted, ExecFailure> {
-        let mut state = self.state();
-        let generation = state.generation;
+    /// Whether a request may go on (with the generation it went in), or
+    /// the failure it fails with.
+    fn admit(&self) -> Result<u64, ExecFailure> {
+        let state = self.state();
         match &state.failure {
-            None => Ok(Admitted { guard: ProbeGuard(None), generation }),
-            Some(_) if !state.probing && state.opened.elapsed() >= self.cooldown => {
-                state.probing = true;
-                Ok(Admitted { guard: ProbeGuard(Some(self.clone())), generation })
-            }
+            None => Ok(state.generation),
             Some(f) => Err(f.clone()),
         }
     }
@@ -733,69 +597,34 @@ impl Breaker {
     /// Logged once per opening.
     fn open_in(state: &mut BreakerState, failure: ExecFailure) {
         if state.failure.is_none() {
-            tracing::warn!(context = %failure.context, "credential plugin: {}; requests fail until a login", failure.message);
+            tracing::warn!(context = %failure.context, "credential plugin: {}; requests fail until it works", failure.message);
             state.generation += 1;
         } else {
             tracing::debug!(context = %failure.context, "credential plugin still failing: {}", failure.message);
         }
         state.failure = Some(failure);
-        state.opened = Instant::now();
     }
 
     /// A request came back: a plugin failure opens the breaker (logged
-    /// once per opening) and is put into words; a response closes it, and
-    /// so does any other error of the probe (it got past the plugin).
-    fn observe<T>(&self, res: Result<T, BoxError>, probe: bool, generation: u64) -> Result<T, BoxError> {
+    /// once per opening) and is put into words; a response to a request
+    /// sent since the last opening closes it.
+    fn observe<T>(&self, res: Result<T, BoxError>, generation: u64) -> Result<T, BoxError> {
         let mut state = self.state();
-        if probe {
-            state.probing = false;
-        }
-        // Sent since the last opening: it went through the plugin as it is now.
-        let current = generation == state.generation;
         match res {
             Ok(t) => {
-                if current {
+                if generation == state.generation {
                     state.failure = None;
                 }
                 Ok(t)
             }
-            Err(e) => match describe(&*e, self.command.as_deref()) {
+            Err(e) => match describe(&*e, self.plugin.command()) {
                 Some((message, ran)) => {
-                    let failure = self.template.with(message, ran);
+                    let failure = self.plugin.failure(message, ran);
                     Self::open_in(&mut state, failure.clone());
                     Err(Box::new(failure))
                 }
-                None => {
-                    if probe && current {
-                        state.failure = None;
-                    }
-                    Err(e)
-                }
+                None => Err(e),
             },
-        }
-    }
-}
-
-/// What `admit` lets through: its generation, and the probe's guard.
-struct Admitted {
-    guard: ProbeGuard,
-    generation: u64,
-}
-
-/// Clears a dropped probe, so the next request probes instead.
-struct ProbeGuard(Option<Breaker>);
-
-impl ProbeGuard {
-    /// The probe came back: [`Breaker::observe`] settles it.
-    fn disarm(&mut self) {
-        self.0 = None;
-    }
-}
-
-impl Drop for ProbeGuard {
-    fn drop(&mut self) {
-        if let Some(b) = self.0.take() {
-            b.state().probing = false;
         }
     }
 }
@@ -815,7 +644,7 @@ pub struct BreakerService<S> {
     inner: S,
     breaker: Breaker,
     /// `poll_ready`'s decision for the next `call`.
-    admitted: Option<Result<Admitted, ExecFailure>>,
+    admitted: Option<Result<u64, ExecFailure>>,
 }
 
 impl<S, R> Service<R> for BreakerService<S>
@@ -838,18 +667,15 @@ where
     }
 
     fn call(&mut self, req: R) -> Self::Future {
-        let Admitted { mut guard, generation } = match self.admitted.take().unwrap_or_else(|| self.breaker.admit()) {
-            Ok(admitted) => admitted,
+        let generation = match self.admitted.take().unwrap_or_else(|| self.breaker.admit()) {
+            Ok(generation) => generation,
             Err(failure) => return Box::pin(futures::future::ready(Err(Box::new(failure) as BoxError))),
         };
-        let probe = guard.0.is_some();
         let fut = self.inner.call(req);
         let breaker = self.breaker.clone();
-        // Moved into the future, so dropping it unpolled frees the probe too.
         Box::pin(async move {
             let res = fut.await.map_err(Into::into);
-            guard.disarm();
-            breaker.observe(res, probe, generation)
+            breaker.observe(res, generation)
         })
     }
 }
@@ -857,7 +683,6 @@ where
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use std::cell::RefCell;
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
 
@@ -899,21 +724,21 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn quiet_sets_never_and_says_whether_the_kubeconfig_allowed_a_terminal() {
+    fn quiet_sets_never_whatever_the_kubeconfig_says() {
         let plugin = Path::new("/bin/true");
-        for (mode, interactive) in [
-            (None, true),
-            (Some(ExecInteractiveMode::IfAvailable), true),
-            (Some(ExecInteractiveMode::Always), true),
-            (Some(ExecInteractiveMode::Never), false),
+        for mode in [
+            None,
+            Some(ExecInteractiveMode::IfAvailable),
+            Some(ExecInteractiveMode::Always),
+            Some(ExecInteractiveMode::Never),
         ] {
             let mut config = config_with(Some(exec_config(plugin, mode.clone())));
-            assert_eq!(quiet(&mut config), interactive, "{mode:?}");
+            quiet(&mut config);
             assert_eq!(config.auth_info.exec.unwrap().interactive_mode, Some(ExecInteractiveMode::Never), "{mode:?}");
         }
         // No plugin: nothing to change.
         let mut config = config_with(None);
-        assert!(!quiet(&mut config));
+        quiet(&mut config);
         assert!(config.auth_info.exec.is_none());
     }
 
@@ -937,14 +762,15 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_plugin_that_cannot_start_is_not_a_login_problem() {
+    fn a_plugin_that_cannot_start_says_so() {
         let missing = Path::new("/nonexistent/k9srs/aws");
         let mut config = config_with(Some(exec_config(missing, None)));
         quiet(&mut config);
         let err = kube::Client::try_from(config).err().expect("the plugin can't start");
-        let f = failure(&err, "eks", Some(&exec_config(missing, None)), true).expect("a plugin failure");
+        let f = Plugin::new("eks", Some(exec_config(missing, None))).failure_of(&err).expect("a plugin failure");
         assert_eq!(f.message, "aws: command not found");
-        assert!(!f.ran && f.interactive);
+        assert_eq!(f.line, "credentials: aws: command not found");
+        assert!(!f.ran);
         assert_eq!(f.context, "eks");
     }
 
@@ -962,34 +788,6 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(d).unwrap();
     }
 
-    #[test]
-    fn the_interactive_run_is_the_same_command_args_and_env_as_kubes() {
-        let d = dir("interactive");
-        let out = d.join("out");
-        let plugin = script(
-            &d,
-            "aws",
-            &format!(
-                "printf '%s\\n' \"$*\" \"$FOO\" \"$KUBERNETES_EXEC_INFO\" > '{}'; echo '{{\"secret\":1}}'",
-                out.display()
-            ),
-        );
-        run_interactive(&exec_config(&plugin, None)).unwrap();
-        let seen = std::fs::read_to_string(&out).unwrap();
-        let lines: Vec<&str> = seen.lines().collect();
-        assert_eq!(lines[0], "eks get-token");
-        assert_eq!(lines[1], "bar");
-        let info: serde_json::Value = serde_json::from_str(lines[2]).unwrap();
-        assert_eq!(info["kind"], "ExecCredential");
-        assert_eq!(info["apiVersion"], "client.authentication.k8s.io/v1beta1");
-        assert_eq!(info["spec"]["interactive"], true);
-        // A failure says how it exited.
-        let failing = script(&d, "fails", "exit 2");
-        let err = run_interactive(&exec_config(&failing, None)).unwrap_err();
-        assert!(err.contains("fails") && err.contains('2'), "{err}");
-        std::fs::remove_dir_all(d).unwrap();
-    }
-
     /// What kube's auth layer fails a request with when the plugin does.
     fn auth_failure() -> BoxError {
         use std::os::unix::process::ExitStatusExt;
@@ -1001,8 +799,9 @@ pub(crate) mod tests {
         Box::new(AuthError::AuthExecRun { cmd: "aws".into(), out: Box::new(out) })
     }
 
-    fn template() -> ExecFailure {
-        ExecFailure { context: "eks".into(), message: String::new(), interactive: true, ran: true, sso: None }
+    /// The context `eks`'s plugin, `command` (none: no plugin).
+    fn plugin_of(command: Option<&str>) -> Plugin {
+        Plugin::new("eks", command.map(|c| aws_exec(c, &[], &[])))
     }
 
     /// A service behind `breaker` whose answers are scripted, and how often
@@ -1029,7 +828,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn the_breaker_opens_on_a_plugin_failure_and_then_fails_fast_without_running_it() {
-        let breaker = Breaker::new(template(), Some("/usr/bin/aws".into()));
+        let breaker = Breaker::new(plugin_of(Some("/usr/bin/aws")));
         let (mut svc, calls) = guarded(&breaker, vec![Ok(1), Err(auth_failure())]);
         assert_eq!(send(&mut svc).await, Ok(1));
         assert_eq!(breaker.failure(), None);
@@ -1039,51 +838,14 @@ pub(crate) mod tests {
             assert_eq!(send(&mut svc).await.unwrap_err(), "aws: Token has expired and refresh failed");
         }
         assert_eq!(*calls.lock().unwrap(), 2, "no request reached the plugin while open");
-        // A login closes it.
-        breaker.close();
-        assert_eq!(breaker.failure(), None);
-        assert_eq!(send(&mut svc).await, Ok(0));
-        assert_eq!(*calls.lock().unwrap(), 3);
-    }
-
-    #[tokio::test]
-    async fn after_the_cooldown_one_probe_goes_through_and_its_answer_decides() {
-        let breaker = Breaker::new(template(), Some("aws".into())).with_cooldown(Duration::from_millis(30));
-        let (mut svc, calls) = guarded(&breaker, vec![Err(auth_failure()), Err(auth_failure()), Ok(7)]);
-        assert!(send(&mut svc).await.is_err());
-        assert!(send(&mut svc).await.is_err());
-        assert_eq!(*calls.lock().unwrap(), 1);
-        tokio::time::sleep(Duration::from_millis(40)).await;
-        // The probe fails: open again, for another cooldown.
-        assert!(send(&mut svc).await.is_err());
+        // It never lets one through to try again: the TUI connects anew.
         assert_eq!(*calls.lock().unwrap(), 2);
-        assert!(send(&mut svc).await.is_err());
-        assert_eq!(*calls.lock().unwrap(), 2);
-        tokio::time::sleep(Duration::from_millis(40)).await;
-        // This one gets a token: closed.
-        assert_eq!(send(&mut svc).await, Ok(7));
-        assert_eq!(breaker.failure(), None);
-        assert_eq!(send(&mut svc).await, Ok(0));
-    }
-
-    #[tokio::test]
-    async fn only_one_probe_at_a_time_and_a_dropped_probe_frees_the_slot() {
-        let breaker = Breaker::new(template(), None).with_cooldown(Duration::from_millis(10));
-        let (mut svc, calls) = guarded(&breaker, vec![Err(auth_failure())]);
-        assert!(send(&mut svc).await.is_err());
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        std::future::poll_fn(|cx| svc.poll_ready(cx)).await.unwrap();
-        let probe = svc.call(());
-        // While the probe is out, others still fail fast.
-        assert!(send(&mut svc).await.is_err());
-        assert_eq!(*calls.lock().unwrap(), 2, "the probe and the first request only");
-        drop(probe);
-        assert_eq!(send(&mut svc).await, Ok(0), "the next request probes and closes it");
+        assert!(breaker.failure().is_some());
     }
 
     #[tokio::test]
     async fn other_errors_neither_open_the_breaker_nor_read_as_plugin_failures() {
-        let breaker = Breaker::new(template(), None);
+        let breaker = Breaker::new(plugin_of(None));
         let (mut svc, _) = guarded(&breaker, vec![Err("connection refused".into())]);
         assert_eq!(send(&mut svc).await.unwrap_err(), "connection refused");
         assert_eq!(breaker.failure(), None);
@@ -1187,7 +949,7 @@ pub(crate) mod tests {
         let plugin = token_plugin(&d, "aws");
         let exec = exec_config(&plugin, None);
         let Credential::Token { token, expires } = run_quiet(&exec).unwrap() else { panic!() };
-        let breaker = Breaker::new(template(), None);
+        let breaker = Breaker::new(plugin_of(None));
         let seen = Arc::new(Mutex::new(Vec::new()));
         let mut svc = ExecAuth::new(exec, token, expires, breaker).layer(answering(401, seen.clone()));
         for _ in 0..4 {
@@ -1207,7 +969,7 @@ pub(crate) mod tests {
         let exec = exec_config(&plugin, None);
         // A token already due: the first request refreshes, and fails.
         let past = Timestamp::from_second(Timestamp::now().as_second() - 10).unwrap();
-        let breaker = Breaker::new(template(), Some("aws".into()));
+        let breaker = Breaker::new(plugin_of(Some("aws")));
         let seen = Arc::new(Mutex::new(Vec::new()));
         let auth = ExecAuth::new(exec, "old".into(), Some(past), breaker.clone());
         // As in the client: the breaker outside, behind one queue.
@@ -1225,8 +987,8 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn only_a_request_sent_since_the_breaker_opened_can_close_it() {
-        let breaker = Breaker::new(template(), None).with_cooldown(Duration::from_millis(10));
+    async fn a_request_from_before_the_breaker_opened_cannot_close_it() {
+        let breaker = Breaker::new(plugin_of(None));
         // An older request is slow; one sent after it fails on the plugin.
         let (tx, rx) = tokio::sync::oneshot::channel::<()>();
         let rx = Arc::new(tokio::sync::Mutex::new(Some(rx)));
@@ -1260,10 +1022,9 @@ pub(crate) mod tests {
         tx.send(()).unwrap();
         assert_eq!(old.await.unwrap(), 1);
         assert!(breaker.failure().is_some(), "a request from before the opening closed it");
-        // The probe, sent since, does.
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        assert_eq!(send(&mut svc).await, Ok(3));
-        assert_eq!(breaker.failure(), None);
+        // And none goes through since: it stays open.
+        assert!(send(&mut svc).await.is_err());
+        assert_eq!(*calls.lock().unwrap(), 2);
     }
 
     #[test]
@@ -1296,12 +1057,12 @@ pub(crate) mod tests {
         let (message, ran) = run_quiet_within(&exec_config(&plugin, None), Duration::from_millis(300)).unwrap_err();
         assert!(start.elapsed() < Duration::from_secs(3), "{:?}", start.elapsed());
         assert!(message.starts_with("kubelogin: no credential within"), "{message}");
-        assert!(ran, "a login may help");
+        assert!(ran);
         std::fs::remove_dir_all(d).unwrap();
     }
 
     /// A child the plugin leaves behind (a browser opener) holds its
-    /// stdout open: neither run waits for it.
+    /// stdout open: the run doesn't wait for it.
     #[test]
     fn a_child_left_holding_stdout_doesnt_hang_a_run() {
         let d = dir("leftover");
@@ -1309,7 +1070,6 @@ pub(crate) mod tests {
         let plugin = script(&d, "kubelogin", body);
         let start = Instant::now();
         assert_eq!(run_quiet(&exec_config(&plugin, None)), Ok(Credential::Token { token: "t".into(), expires: None }));
-        run_interactive(&exec_config(&plugin, None)).unwrap();
         assert!(start.elapsed() < Duration::from_secs(3), "{:?}", start.elapsed());
         std::fs::remove_dir_all(d).unwrap();
     }
@@ -1321,137 +1081,7 @@ pub(crate) mod tests {
         assert!(!debug.contains("s3cret") && debug.contains("redacted"), "{debug}");
     }
 
-    fn filtered(chunks: &[&str]) -> String {
-        let (mut filter, mut out) = (StdoutFilter::default(), Vec::new());
-        for c in chunks {
-            filter.feed(c.as_bytes(), &mut out);
-        }
-        filter.finish(&mut out);
-        String::from_utf8(out).unwrap()
-    }
-
-    #[test]
-    fn the_plugins_stdout_shows_but_its_credential_does_not() {
-        let cred = r#"{"kind":"ExecCredential","status":{"token":"secret"}}"#;
-        assert_eq!(
-            filtered(&["Open https://device.example/ and enter ABCD\n", cred, "\n"]),
-            "Open https://device.example/ and enter ABCD\n"
-        );
-        // A prompt with no newline shows at once, split anywhere.
-        assert_eq!(filtered(&["Pass", "word: "]), "Password: ");
-        assert_eq!(filtered(&["ki", "ck off\n"]), "kick off\n");
-        // An indented or YAML credential is dropped too, split anywhere.
-        assert_eq!(filtered(&["line\n  {", "\"token\":\"secret\"}\n"]), "line\n");
-        assert_eq!(
-            filtered(&[
-                "apiVer",
-                "sion: client.authentication.k8s.io/v1\nkind: ExecCredential\nstatus:\n  token: secret\n"
-            ]),
-            ""
-        );
-        assert_eq!(filtered(&["ok\n", "kind: ExecCredential\n"]), "ok\n");
-        assert_eq!(filtered(&["ok\n", "status:\n  token: secret\n"]), "ok\n");
-        assert_eq!(filtered(&["ok\n---\n", "kind: ExecCredential\n"]), "ok\n");
-        // JSON anywhere on a line.
-        assert_eq!(filtered(&["done: {\"status\":{\"token\":\"secret\"}}\n"]), "done: ");
-        assert_eq!(filtered(&[]), "");
-    }
-
-    fn failed(ran: bool, interactive: bool) -> anyhow::Error {
-        anyhow::Error::new(ExecFailure {
-            context: "eks".into(),
-            message: "aws: expired".into(),
-            interactive,
-            ran,
-            sso: None,
-        })
-        .context("connecting")
-    }
-
-    #[test]
-    fn startup_tries_quiet_then_logs_in_once_then_quiet_again() {
-        let calls = RefCell::new(Vec::new());
-        let res = login_then_retry(
-            || {
-                calls.borrow_mut().push("quiet");
-                if calls.borrow().len() == 1 { Err(failed(true, true)) } else { Ok(7) }
-            },
-            |f| {
-                assert_eq!(f.message, "aws: expired");
-                calls.borrow_mut().push("login");
-                Ok(())
-            },
-        );
-        assert_eq!(res.unwrap(), 7);
-        assert_eq!(*calls.borrow(), ["quiet", "login", "quiet"]);
-    }
-
-    #[test]
-    fn startup_logs_in_only_when_it_may_help() {
-        for (err, why) in [
-            (failed(true, false), "interactiveMode: Never"),
-            (failed(false, true), "the plugin can't start"),
-            (anyhow::anyhow!("connection refused"), "not a plugin failure"),
-        ] {
-            let calls = RefCell::new(Vec::new());
-            let mut err = Some(err);
-            let res: anyhow::Result<()> = login_then_retry(
-                || {
-                    calls.borrow_mut().push("quiet");
-                    Err(err.take().unwrap_or_else(|| anyhow::anyhow!("again")))
-                },
-                |_| {
-                    calls.borrow_mut().push("login");
-                    Ok(())
-                },
-            );
-            assert!(res.is_err(), "{why}");
-            assert_eq!(*calls.borrow(), ["quiet"], "{why}");
-        }
-    }
-
-    #[test]
-    fn a_failed_login_is_one_error_with_no_second_try() {
-        let calls = RefCell::new(Vec::new());
-        let res: anyhow::Result<()> = login_then_retry(
-            || {
-                calls.borrow_mut().push("quiet");
-                Err(failed(true, true))
-            },
-            |_| {
-                calls.borrow_mut().push("login");
-                Err("aws exited with exit status: 1".into())
-            },
-        );
-        let msg = format!("{:#}", res.unwrap_err());
-        assert!(msg.contains("aws: expired") && msg.contains("exit status: 1"), "{msg}");
-        assert_eq!(*calls.borrow(), ["quiet", "login"]);
-    }
-
-    // ---- AWS SSO --------------------------------------------------------------
-
-    #[test]
-    fn an_expired_aws_sso_session_is_told_by_the_aws_clis_texts() {
-        for (message, expired) in [
-            ("aws: Token has expired and refresh failed", true),
-            ("aws: Error when retrieving token from sso: Token has expired and refresh failed", true),
-            (
-                "aws: The SSO session associated with this profile has expired or is otherwise invalid. To refresh \
-                 this SSO session run aws sso login with the corresponding profile.",
-                true,
-            ),
-            ("aws: Error loading SSO Token: Token for my-sso does not exist", true),
-            ("aws: run `aws sso login` to refresh", true),
-            ("aws: TOKEN HAS EXPIRED AND REFRESH FAILED", true),
-            ("aws: An error occurred (AccessDenied) when calling the AssumeRole operation", false),
-            ("aws: Unable to locate credentials. You can configure credentials by running \"aws configure\".", false),
-            ("aws: command not found", false),
-            ("aws: exited with exit status: 255", false),
-            ("", false),
-        ] {
-            assert_eq!(sso_expired(message), expired, "{message}");
-        }
-    }
+    // ---- the line shown ---------------------------------------------------------
 
     fn aws_exec(command: &str, args: &[&str], env: &[(&str, &str)]) -> ExecConfig {
         ExecConfig {
@@ -1466,146 +1096,168 @@ pub(crate) mod tests {
         }
     }
 
+    /// k9s-rs's environment, as given: never the real one.
+    fn env_of(vars: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let vars: Vec<(String, String)> = vars.iter().map(|(n, v)| (n.to_string(), v.to_string())).collect();
+        move |n| vars.iter().find(|(k, _)| k == n).map(|(_, v)| v.clone())
+    }
+
+    const AWS_CONFIG: &str = "[default]\nregion = eu-west-1\nsso_session = corp\n\n\
+        [profile dev-admin]\nsso_start_url = https://corp.awsapps.com/start\nsso_region = eu-west-1\n\n\
+        [profile static]\nregion = eu-west-1\ncredential_process = /bin/false\n\n\
+        [profile with-session]\n  sso_session=corp\n\n\
+        [sso-session corp]\nsso_start_url = https://corp.awsapps.com/start\n\n\
+        [plain]\nsso_start_url = https://not-a-profile\n";
+
     #[test]
-    fn the_sso_profile_comes_from_the_args_else_the_env_else_none() {
+    fn aws_credential_failures_are_told_by_their_texts_whatever_the_case() {
+        for (message, aws) in [
+            ("aws: error retrieving credentials", true),
+            ("aws-iam-authenticator: could not get token: Error retrieving credentials: NoCredentialProviders", true),
+            ("aws: Unable to locate credentials. You can configure credentials by running \"aws configure\".", true),
+            ("aws: An error occurred (ExpiredToken) when calling the GetCallerIdentity operation", true),
+            ("aws: Error when retrieving token from sso: Token has expired and refresh failed", true),
+            ("aws: The SSO session associated with this profile has expired or is otherwise invalid.", true),
+            ("aws: Error loading SSO Token: Token for my-sso does not exist", true),
+            ("aws: The security token included in the request is expired", true),
+            ("aws: Could not load credentials from any providers", true),
+            ("aws: TOKEN HAS EXPIRED AND REFRESH FAILED", true),
+            ("aws: An error occurred (AccessDenied) when calling the AssumeRole operation", false),
+            ("aws: command not found", false),
+            ("kubelogin: interactive login required", false),
+            ("", false),
+        ] {
+            assert_eq!(aws_credentials_failed(message), aws, "{message}");
+        }
+    }
+
+    #[test]
+    fn the_line_names_aws_credentials_or_says_what_the_plugin_said() {
+        let none = env_of(&[]);
+        let aws = aws_exec("aws", &["eks", "get-token"], &[]);
+        let line = |exec: Option<&ExecConfig>, message: &str, ran: bool| credential_line(exec, message, ran, &none);
+        // The corporate laptop: expired credentials, no SSO profile.
+        assert_eq!(
+            line(Some(&aws), "aws: error retrieving credentials: operation error STS: GetCallerIdentity", true),
+            "AWS credentials expired or missing: error retrieving credentials: operation error STS: GetCallerIdentity"
+        );
+        // A plugin other than aws saying so too.
+        let other = aws_exec("/opt/bin/aws-iam-authenticator", &[], &[]);
+        assert_eq!(
+            line(Some(&other), "aws-iam-authenticator: Error retrieving credentials", true),
+            "AWS credentials expired or missing: Error retrieving credentials"
+        );
+        // Anything else: as the plugin said it.
+        let kubelogin = aws_exec("kubelogin", &[], &[]);
+        assert_eq!(
+            line(Some(&kubelogin), "kubelogin: interactive login required", true),
+            "credentials: kubelogin: interactive login required"
+        );
+        assert_eq!(line(Some(&aws), "aws: command not found", false), "credentials: aws: command not found");
+        assert_eq!(
+            line(None, "credential plugin: exited with 1", true),
+            "credentials: credential plugin: exited with 1"
+        );
+    }
+
+    #[test]
+    fn an_sso_profile_is_found_in_its_section_of_the_aws_config() {
+        for (profile, sso) in [
+            ("default", true),
+            ("dev-admin", true),
+            ("with-session", true),
+            ("static", false),
+            ("plain", false),
+            ("corp", false),
+            ("missing", false),
+        ] {
+            assert_eq!(is_sso_profile(AWS_CONFIG, profile), sso, "{profile}");
+        }
+        assert!(!is_sso_profile("[profile default]\nregion = x\n[default]\nregion = y\n", "default"));
+        assert!(!is_sso_profile("", "default"));
+    }
+
+    #[test]
+    fn the_profile_comes_from_the_args_else_the_plugins_env_else_k9s_rss_else_default() {
         let get_token = ["eks", "get-token", "--cluster-name", "demo", "--profile", "from-args"];
         let env = [("AWS_PROFILE", "from-env"), ("AWS_REGION", "eu-central-1")];
+        let process = env_of(&[("AWS_PROFILE", "from-process")]);
         // `--profile` wins, as it does for the AWS CLI.
-        let login = SsoLogin::of(&aws_exec("aws", &get_token, &env)).unwrap();
-        assert_eq!(login.profile.as_deref(), Some("from-args"));
-        assert_eq!(login.command_line(), "aws sso login --profile from-args");
-        let login = SsoLogin::of(&aws_exec("/usr/local/bin/aws", &get_token[..4], &env)).unwrap();
-        assert_eq!(login.profile.as_deref(), Some("from-env"));
-        assert_eq!(login.command_line(), "aws sso login --profile from-env");
-        let login = SsoLogin::of(&aws_exec("aws", &["eks", "get-token", "--profile=eq"], &[])).unwrap();
-        assert_eq!(login.profile.as_deref(), Some("eq"));
-        let login = SsoLogin::of(&aws_exec("aws", &["eks", "get-token", "--cluster-name", "demo"], &[])).unwrap();
-        assert_eq!(login.profile, None);
-        assert_eq!(login.command_line(), "aws sso login");
-        // An empty AWS_PROFILE names none.
-        let login = SsoLogin::of(&aws_exec("aws", &[], &[("AWS_PROFILE", "")])).unwrap();
-        assert_eq!(login.profile, None);
+        assert_eq!(aws_profile(&aws_exec("aws", &get_token, &env), &process), "from-args");
+        assert_eq!(aws_profile(&aws_exec("aws", &["--profile=eq"], &env), &process), "eq");
+        assert_eq!(aws_profile(&aws_exec("/usr/local/bin/aws", &get_token[..4], &env), &process), "from-env");
+        assert_eq!(aws_profile(&aws_exec("aws", &get_token[..4], &[]), &process), "from-process");
+        assert_eq!(aws_profile(&aws_exec("aws", &get_token[..4], &[("AWS_PROFILE", "")]), &process), "from-process");
+        assert_eq!(aws_profile(&aws_exec("aws", &get_token[..4], &[]), &env_of(&[])), "default");
     }
 
     #[test]
-    fn other_plugins_have_no_sso_login_whatever_they_say() {
-        for command in ["kubelogin", "gke-gcloud-auth-plugin", "/opt/bin/aws-iam-authenticator", "awscli"] {
-            let exec = aws_exec(command, &["get-token"], &[("AWS_PROFILE", "p")]);
-            assert_eq!(SsoLogin::of(&exec), None, "{command}");
-            assert_eq!(sso_fix(Some(&exec), "x: Token has expired and refresh failed"), None, "{command}");
-        }
-        let aws = aws_exec("aws", &[], &[("AWS_PROFILE", "p")]);
+    fn an_sso_profiles_failure_says_to_run_aws_sso_login_with_it() {
+        let d = dir("sso-config");
+        let config = d.join("config");
+        std::fs::write(&config, AWS_CONFIG).unwrap();
+        let file = config.display().to_string();
+        let message = "aws: Error when retrieving token from sso: Token has expired and refresh failed";
+        let args = ["eks", "get-token", "--cluster-name", "demo"];
+        let line = |exec: &ExecConfig, env: &[(&str, &str)]| credential_line(Some(exec), message, true, &env_of(env));
+        let in_config = [("AWS_CONFIG_FILE", file.as_str())];
+        // From the args, the plugin's env, k9s-rs's env, or the default.
+        let exec = aws_exec("aws", &["eks", "get-token", "--profile", "dev-admin"], &[]);
         assert_eq!(
-            sso_fix(Some(&aws), "aws: Token has expired and refresh failed").as_deref(),
-            Some("aws sso login --profile p")
+            line(&exec, &in_config),
+            "AWS credentials expired or missing: run aws sso login --profile dev-admin"
         );
-        assert_eq!(sso_fix(Some(&aws), "aws: AccessDenied"), None);
-        assert_eq!(sso_fix(None, "aws: Token has expired and refresh failed"), None);
-    }
-
-    /// A fake `aws`, first on the PATH the exec env sets: it records its
-    /// args and env, and exits with `code`.
-    fn fake_aws(d: &Path, code: u8) -> (PathBuf, ExecConfig) {
-        let seen = d.join("seen");
-        script(
-            d,
-            "aws",
-            &format!("printf '%s\\n' \"$*\" \"$AWS_PROFILE\" \"$AWS_REGION\" > '{}'; exit {code}", seen.display()),
+        let exec = aws_exec("/usr/local/bin/aws", &args, &[("AWS_PROFILE", "with-session")]);
+        assert_eq!(
+            line(&exec, &in_config),
+            "AWS credentials expired or missing: run aws sso login --profile with-session"
         );
-        let path = format!("{}:/usr/bin:/bin", d.display());
-        let env = [("PATH", path.as_str()), ("AWS_PROFILE", "dev-admin"), ("AWS_REGION", "eu-central-1")];
-        (seen, aws_exec("aws", &["eks", "get-token", "--cluster-name", "demo"], &env))
-    }
-
-    #[test]
-    fn sso_login_runs_aws_sso_login_with_the_plugins_env() {
-        let d = dir("sso-ok");
-        let (seen, exec) = fake_aws(&d, 0);
-        SsoLogin::of(&exec).unwrap().run().unwrap();
-        let seen = std::fs::read_to_string(&seen).unwrap();
-        assert_eq!(seen.lines().collect::<Vec<_>>(), ["sso login --profile dev-admin", "dev-admin", "eu-central-1"]);
+        let exec = aws_exec("aws", &args, &[]);
+        assert_eq!(
+            line(&exec, &[("AWS_CONFIG_FILE", &file), ("AWS_PROFILE", "dev-admin")]),
+            "AWS credentials expired or missing: run aws sso login --profile dev-admin"
+        );
+        assert_eq!(line(&exec, &in_config), "AWS credentials expired or missing: run aws sso login");
+        // The plugin's own AWS_CONFIG_FILE wins.
+        let exec = aws_exec("aws", &args, &[("AWS_CONFIG_FILE", &file), ("AWS_PROFILE", "dev-admin")]);
+        assert_eq!(
+            line(&exec, &[("AWS_CONFIG_FILE", "/nonexistent/k9srs")]),
+            "AWS credentials expired or missing: run aws sso login --profile dev-admin"
+        );
+        // ~/.aws/config, under HOME.
+        std::fs::create_dir_all(d.join(".aws")).unwrap();
+        std::fs::copy(&config, d.join(".aws/config")).unwrap();
+        let home = d.display().to_string();
+        let exec = aws_exec("aws", &args, &[("AWS_PROFILE", "dev-admin")]);
+        assert_eq!(
+            line(&exec, &[("HOME", &home)]),
+            "AWS credentials expired or missing: run aws sso login --profile dev-admin"
+        );
+        // Not an SSO profile, no config, or not aws: the plugin's words.
+        let exec = aws_exec("aws", &args, &[("AWS_PROFILE", "static")]);
+        assert_eq!(
+            line(&exec, &in_config),
+            "AWS credentials expired or missing: Error when retrieving token from sso: Token has expired and refresh failed"
+        );
+        let exec = aws_exec("aws", &args, &[("AWS_PROFILE", "dev-admin")]);
+        assert!(line(&exec, &[]).ends_with("Token has expired and refresh failed"));
+        let exec = aws_exec("kubelogin", &args, &[("AWS_PROFILE", "dev-admin")]);
+        assert!(line(&exec, &in_config).ends_with("Token has expired and refresh failed"));
+        // It couldn't start: no login would help.
+        let exec = aws_exec("aws", &args, &[("AWS_PROFILE", "dev-admin")]);
+        assert_eq!(
+            credential_line(Some(&exec), "aws: command not found", false, &env_of(&in_config)),
+            "credentials: aws: command not found"
+        );
         std::fs::remove_dir_all(d).unwrap();
     }
 
     #[test]
-    fn a_failed_sso_login_says_how_it_exited() {
-        let d = dir("sso-fail");
-        let (seen, exec) = fake_aws(&d, 3);
-        assert_eq!(SsoLogin::of(&exec).unwrap().run().unwrap_err(), "aws sso login failed (exit 3)");
-        assert!(seen.exists(), "it ran");
-        let missing = aws_exec("/nonexistent/k9srs/aws", &[], &[]);
-        let err = SsoLogin::of(&missing).unwrap().run().unwrap_err();
-        assert!(err.starts_with("aws sso login failed: "), "{err}");
-        std::fs::remove_dir_all(d).unwrap();
-    }
-
-    #[test]
-    fn a_plugin_failure_carries_the_sso_fix_only_for_an_expired_aws_session() {
-        let aws = aws_exec("aws", &["--profile", "p"], &[]);
-        let template = ExecFailure {
-            context: "eks".into(),
-            message: String::new(),
-            interactive: true,
-            ran: true,
-            sso: sso_candidate(Some(&aws)),
-        };
-        let f = template.with("aws: Token has expired and refresh failed".into(), true);
-        assert_eq!(f.sso.as_deref(), Some("aws sso login --profile p"));
-        assert_eq!(template.with("aws: AccessDenied".into(), true).sso, None);
-        let breaker = Breaker::new(template, Some("aws".into()));
-        let err = breaker.observe::<()>(Err(auth_failure()), false, 0).unwrap_err();
+    fn a_breakers_failure_carries_the_line() {
+        let breaker = Breaker::new(Plugin::new("eks", Some(aws_exec("aws", &[], &[]))));
+        let err = breaker.observe::<()>(Err(auth_failure()), 0).unwrap_err();
         let f = err.downcast_ref::<ExecFailure>().unwrap();
-        assert_eq!(f.sso.as_deref(), Some("aws sso login --profile p"));
-    }
-
-    #[test]
-    fn startup_runs_the_sso_login_then_retries_once_and_names_the_fix_if_that_fails() {
-        let sso_failure = || {
-            let f = ExecFailure {
-                context: "eks".into(),
-                message: "aws: Token has expired and refresh failed".into(),
-                interactive: false,
-                ran: true,
-                sso: Some("aws sso login --profile p".into()),
-            };
-            anyhow::Error::new(f).context("connecting")
-        };
-        // Logged in: connected (even for a plugin that may not have the terminal).
-        let calls = RefCell::new(Vec::new());
-        let res = login_then_retry(
-            || {
-                calls.borrow_mut().push("quiet");
-                if calls.borrow().len() == 1 { Err(sso_failure()) } else { Ok(7) }
-            },
-            |f| {
-                assert_eq!(f.sso.as_deref(), Some("aws sso login --profile p"));
-                calls.borrow_mut().push("login");
-                Ok(())
-            },
-        );
-        assert_eq!(res.unwrap(), 7);
-        assert_eq!(*calls.borrow(), ["quiet", "login", "quiet"]);
-        // The login failed: the fix is named.
-        let res: anyhow::Result<()> =
-            login_then_retry(|| Err(sso_failure()), |_| Err("aws sso login failed (exit 1)".into()));
-        let msg = format!("{:#}", res.unwrap_err());
-        assert!(msg.contains("aws sso login failed (exit 1)"), "{msg}");
-        assert!(msg.ends_with("AWS SSO session expired: run aws sso login --profile p"), "{msg}");
-        // Still expired after it: named too.
-        let res: anyhow::Result<()> = login_then_retry(|| Err(sso_failure()), |_| Ok(()));
-        let msg = format!("{:#}", res.unwrap_err());
-        assert!(msg.ends_with("AWS SSO session expired: run aws sso login --profile p"), "{msg}");
-        // `explain` names it too.
-        let f = ExecFailure {
-            context: "eks".into(),
-            message: "aws: Token has expired and refresh failed".into(),
-            interactive: true,
-            ran: true,
-            sso: Some("aws sso login".into()),
-        };
-        let msg = format!("{:#}", name_the_fix(anyhow::Error::new(f).context("connecting")));
-        assert!(msg.ends_with("AWS SSO session expired: run aws sso login"), "{msg}");
-        let msg = format!("{:#}", name_the_fix(anyhow::anyhow!("refused")));
-        assert_eq!(msg, "refused");
+        assert_eq!(f.line, "AWS credentials expired or missing: Token has expired and refresh failed");
+        assert_eq!(breaker.failure().map(|f| f.line), Some(f.line.clone()));
     }
 }

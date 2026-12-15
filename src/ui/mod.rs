@@ -34,14 +34,17 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     let crumbs_h = u16::from(!fullscreen);
     let progress_h = u16::from(!app.in_flight.is_empty());
     let flash_h = u16::from(app.flash.is_some());
+    // The credential plugin's failure: stays until it works.
+    let credentials_h = u16::from(credential_line(app).is_some());
     // The key grid: two rows, one on a narrow terminal.
     let keys_h = if chrome > 0 { grid_rows(app, frame.area().width) } else { 0 };
-    let [header, prompt, body, crumbs, progress_area, flash, keys] = Layout::vertical([
+    let [header, prompt, body, crumbs, progress_area, credentials, flash, keys] = Layout::vertical([
         Constraint::Length(chrome),
         Constraint::Length(prompt_h),
         Constraint::Min(0),
         Constraint::Length(crumbs_h),
         Constraint::Length(progress_h),
+        Constraint::Length(credentials_h),
         Constraint::Length(flash_h),
         Constraint::Length(keys_h),
     ])
@@ -78,6 +81,10 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     if let Some(p) = app.progress() {
         draw_progress(frame, progress_area, &p);
     }
+    if let Some(line) = credential_line(app) {
+        let text = format!(" {} {line}", FlashLevel::Error.marker());
+        frame.render_widget(Line::styled(text, theme::error()), credentials);
+    }
     if let Some(f) = &app.flash {
         draw_flash(frame, flash, f);
     }
@@ -104,6 +111,9 @@ enum Connection {
     Connecting,
     /// The `:ctx` picker, before any context.
     NoContext,
+    /// The credential plugin fails: nothing is asked of the cluster until
+    /// it works.
+    NoCredentials,
 }
 
 /// The connection as the watches see it. The server version only speaks
@@ -118,6 +128,11 @@ fn connection(app: &App) -> Connection {
             _ => None,
         })
     };
+    // The credential plugin fails: every request fails with it, whatever
+    // the watches make of that.
+    if credential_line(app).is_some() {
+        return Connection::NoCredentials;
+    }
     // Every watch retrying means the cluster is gone, even if the version
     // answered once.
     let all_reconnecting = watched().next().is_some()
@@ -288,21 +303,12 @@ fn header_line(app: &App, width: usize) -> Line<'static> {
                 Span::styled(format!("⟳{word}{sep}{age}"), theme::warn())
             }
             (Connection::Unreachable, true) => Span::styled("✗ unreachable", theme::error()),
-            (Connection::Unreachable, false) => Span::styled("✗", theme::error()),
+            (Connection::Unreachable, false) | (Connection::NoCredentials, false) => Span::styled("✗", theme::error()),
+            (Connection::NoCredentials, true) => Span::styled("✗ can't connect", theme::error()),
             (Connection::Connecting, true) => Span::styled("○ connecting", theme::label()),
             (Connection::NoContext, true) => Span::styled("○ no context", theme::label()),
             (Connection::Connecting | Connection::NoContext, false) => Span::styled("○", theme::label()),
         }]);
-        // The plugin's login ran out: stays while it does, after the flash.
-        if let Some(login) = app.exec_login.as_ref().filter(|l| l.context == app.info.context) {
-            let text = match (s.words, login.offered()) {
-                (true, true) => "login expired · L",
-                (true, false) => "login expired",
-                (false, true) => "⚠ L",
-                (false, false) => "⚠",
-            };
-            items.push(vec![Span::styled(text, theme::warn())]);
-        }
         if app.readonly {
             items.push(vec![Span::styled("READONLY", theme::warn())]);
         }
@@ -568,6 +574,12 @@ fn cut_left(line: Line<'static>, width: usize) -> Line<'static> {
     Line::from(out)
 }
 
+/// The current context's credential plugin failure, while it lasts: what
+/// to run (`aws sso login …`) or what the plugin said.
+fn credential_line(app: &App) -> Option<&str> {
+    app.credentials.as_ref().filter(|c| c.context == app.info.context).map(|c| c.line.as_str())
+}
+
 /// "✓ deleted 5 pods", "! read-only mode…", "✗ forbidden": the marker says
 /// the level, so it never rests on colour alone.
 fn draw_flash(frame: &mut Frame, area: Rect, f: &Flash) {
@@ -830,13 +842,6 @@ fn key_grid(app: &App) -> KeyGrid {
     }
     let [mv, look, change, help] = &mut g.groups;
     help.push(col(ALWAYS, [hint("?", "all keys", ALWAYS), hint("q", "quit", ALWAYS)]));
-    // A credential plugin failed: `L` logs in (in a table, the only views
-    // it works in), until a login or a new connection clears it. It comes
-    // first, so it shows however narrow; `?` and `q` follow if they fit.
-    let tables = matches!(app.top(), Some(View::Table(_)) | None);
-    if tables && app.exec_login.as_ref().is_some_and(|l| l.offered()) {
-        help.insert(0, col(ALWAYS, [hint("L", "log in", ALWAYS)]));
-    }
     let command = hint(":", "command", ALWAYS);
     match app.top() {
         Some(View::Table(t)) => {
@@ -1185,7 +1190,7 @@ fn place(g: &KeyGrid, width: usize, version: &Line) -> Placed {
         // (priority, after the ALWAYS columns, group); `None`: the version.
         let next = (0..4)
             .filter(|&i| !closed[i] && p.shown[i] > 0 && p.shown[i] < g.groups[i].len())
-            // Help shows its first column only, but for one that must show (`L`).
+            // Help shows its first column only, but for one that must show.
             .filter(|&i| i != HELP || g.groups[i][p.shown[i]].priority == ALWAYS)
             .map(|i| ((g.groups[i][p.shown[i]].priority, 0, i), Some(i)))
             .chain((!version_tried).then_some(((ALWAYS, 1, 0), None)))
