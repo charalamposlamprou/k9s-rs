@@ -114,11 +114,32 @@ pub struct ExecLogin {
     pub message: String,
     /// The kubeconfig lets it be interactive.
     pub interactive: bool,
-    /// It failed a `:ctx` connect, so there's no client yet: a login is
-    /// followed by the connect. Otherwise it failed the connected
-    /// cluster's token refresh, whose client just lets requests through
-    /// again after a login.
-    pub switch: bool,
+    /// What it failed, so what follows a login.
+    pub after: LoginAfter,
+    /// Its AWS SSO session ran out: `L` runs this (`aws sso login
+    /// --profile P`) rather than the plugin.
+    pub sso: Option<String>,
+}
+
+impl ExecLogin {
+    /// `L` can do something: run the plugin (the kubeconfig lets it have
+    /// the terminal), or `aws sso login`, a command of its own.
+    pub fn offered(&self) -> bool {
+        self.interactive || self.sso.is_some()
+    }
+}
+
+/// What a credential plugin failed, so what a login is followed by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoginAfter {
+    /// The connected cluster's token refresh: its client just lets
+    /// requests through again; the views stay.
+    Refresh,
+    /// A `:ctx` connect, so there's no client yet: the connect follows.
+    Switch,
+    /// Reconnecting to the same context as the kubeconfig now has it: the
+    /// reconnect follows, keeping the views.
+    Follow,
 }
 
 /// Why the server version couldn't be read. `unreachable`: nothing
@@ -202,6 +223,17 @@ pub enum AppEvent {
     /// The current context isn't in the kubeconfig any more.
     KubeconfigContextGone {
         context: String,
+    },
+    /// What deleting the picker's row `name` would remove, or why nothing.
+    ContextDeletePlanned {
+        name: String,
+        result: Result<crate::cluster::kubeconfig_edit::Removal, String>,
+    },
+    /// The delete is over: what it says (done, or the kubectl error), and
+    /// the kubeconfig's contexts now, if it could be read.
+    ContextDeleted {
+        result: Result<String, crate::cluster::kubeconfig_edit::Failed>,
+        contexts: Option<Vec<ClusterInfo>>,
     },
     /// Connecting with the kubeconfig's new details for the context failed
     /// (not its credential plugin: that offers a login).
@@ -333,13 +365,15 @@ pub enum AppEvent {
     /// A context's credential plugin failed, quietly: on a `:ctx` connect,
     /// or on a token refresh mid-session. `message` is its own first error
     /// line; `interactive`: the kubeconfig lets it have the terminal, so
-    /// `L` can run it for a login. `switching`: it failed the `:ctx`
-    /// connect (from the runtime's adopt), not a refresh (from a tick).
+    /// `L` can run it for a login. `after`: what it failed (a `:ctx`
+    /// connect or a reconnect, from the runtime's adopt; a refresh, from a
+    /// tick). `sso`: the `aws sso login` that fixes it, if that's why.
     ExecLoginNeeded {
         context: String,
         message: String,
         interactive: bool,
-        switching: bool,
+        after: LoginAfter,
+        sso: Option<String>,
     },
     /// The connected cluster's plugin works again (a request got through,
     /// e.g. after a login outside k9s-rs): `L` isn't needed any more.
@@ -634,6 +668,14 @@ pub enum Effect {
         targets: Vec<ObjectRef>,
         force: bool,
     },
+    /// Reads the kubeconfig and plans what deleting the picker's row
+    /// `name` removes: [`AppEvent::ContextDeletePlanned`].
+    PlanContextDelete {
+        name: String,
+    },
+    /// Backs the kubeconfig up, then removes what the confirm listed with
+    /// `kubectl config delete-*`: [`AppEvent::ContextDeleted`].
+    DeleteContext(Box<crate::cluster::kubeconfig_edit::Removal>),
     Scale(Box<ObjectRef>, i32),
     Restart(Box<ObjectRef>),
     /// Creates a Job from a CronJob, as a manual run.
@@ -769,6 +811,14 @@ pub enum Effect {
     /// suspended) so the user can log in; comes back as
     /// [`AppEvent::LoggedIn`].
     ExecLogin {
+        context: String,
+        /// `aws sso login …` to run instead of the plugin.
+        sso: Option<String>,
+    },
+    /// After a login following a failed kubeconfig follow: connects to
+    /// `context` again as the kubeconfig now has it, keeping the views
+    /// (answered as [`AppEvent::Reconnected`] or a failure).
+    Reconnect {
         context: String,
     },
     /// After a login: the current cluster's client lets requests reach the
@@ -1463,6 +1513,19 @@ impl App {
                     self.flash_error(format!("reconnecting to {context} as the kubeconfig now has it: {error}"));
                 }
             }
+            AppEvent::ContextDeletePlanned { name, result } => return self.context_delete_planned(name, result),
+            AppEvent::ContextDeleted { result, contexts } => {
+                match result {
+                    Ok(done) => self.flash_info(done),
+                    // Some of it is gone: the rest isn't, which needs fixing.
+                    Err(e) if e.partial => self.flash_error(e.message),
+                    Err(e) => self.flash_warn(e.message),
+                }
+                if let Some(contexts) = contexts {
+                    self.contexts = contexts;
+                    self.refresh_context_rows();
+                }
+            }
             AppEvent::KubeconfigContextGone { context } => {
                 if context == self.info.context && !std::mem::replace(&mut self.context_gone_told, true) {
                     self.flash_warn(format!("{context} is no longer in the kubeconfig: :ctx to pick another"));
@@ -1754,43 +1817,61 @@ impl App {
                 (self.switch_pending, self.reloaded_mid_switch) = (false, false);
                 self.flash_error(format!("switching context: {e}"));
             }
-            AppEvent::ExecLoginNeeded { context, message, interactive, switching } => {
-                let mut text = message.clone();
-                // Only the switch's own answer ends it: a refresh failure
-                // of the cluster in use can arrive while a `:ctx` is out.
-                if switching {
-                    (self.switch_pending, self.reloaded_mid_switch) = (false, false);
-                    text = format!("switching to {context}: {text}");
-                }
-                if interactive {
-                    text.push_str(" (L log in)");
+            AppEvent::ExecLoginNeeded { context, message, interactive, after, sso } => {
+                let mut text = match &sso {
+                    Some(fix) => format!("{} — L runs {fix}", crate::cluster::exec::SSO_EXPIRED),
+                    None if interactive => format!("{message} (L log in)"),
+                    None => message.clone(),
+                };
+                match after {
+                    LoginAfter::Refresh => {}
+                    // Only the switch's own answer ends it: a refresh failure
+                    // of the cluster in use can arrive while a `:ctx` is out.
+                    LoginAfter::Switch => {
+                        (self.switch_pending, self.reloaded_mid_switch) = (false, false);
+                        text = format!("switching to {context}: {text}");
+                    }
+                    LoginAfter::Follow => text = format!("reconnecting to {context}: {text}"),
                 }
                 self.flash_error(text);
-                self.exec_login = Some(ExecLogin { context, message, interactive, switch: switching });
+                self.exec_login = Some(ExecLogin { context, message, interactive, after, sso });
             }
             AppEvent::Interrupt => {
                 self.quit = true;
                 return Vec::new();
             }
             AppEvent::ExecLoginCleared => {
-                if self.exec_login.as_ref().is_some_and(|l| !l.switch && l.context == self.info.context) {
+                if self
+                    .exec_login
+                    .as_ref()
+                    .is_some_and(|l| l.after == LoginAfter::Refresh && l.context == self.info.context)
+                {
                     self.exec_login = None;
                     self.dirty = true;
                 }
             }
-            AppEvent::LoggedIn { context, result } => match result {
-                Ok(()) => {
-                    let switch = context != self.info.context
-                        || self.exec_login.as_ref().is_some_and(|l| l.context == context && l.switch);
-                    self.exec_login = None;
-                    if switch {
-                        return self.switch_context(&context);
+            AppEvent::LoggedIn { context, result } => {
+                let pending = self.exec_login.as_ref().filter(|l| l.context == context);
+                let after = pending.map_or(LoginAfter::Refresh, |l| l.after);
+                let sso = pending.is_some_and(|l| l.sso.is_some());
+                match result {
+                    Ok(()) => {
+                        self.exec_login = None;
+                        if context != self.info.context || after == LoginAfter::Switch {
+                            return self.switch_context(&context);
+                        }
+                        if after == LoginAfter::Follow {
+                            self.flash_info(format!("logged in: reconnecting to {context}…"));
+                            return vec![Effect::Reconnect { context }];
+                        }
+                        self.flash_info(format!("logged in to {context}"));
+                        return vec![Effect::ClearExecFailure];
                     }
-                    self.flash_info(format!("logged in to {context}"));
-                    return vec![Effect::ClearExecFailure];
+                    // Its own words: `aws sso login failed (exit N)`.
+                    Err(e) if sso => self.flash_error(e),
+                    Err(e) => self.flash_error(format!("logging in to {context}: {e} (L to try again)")),
                 }
-                Err(e) => self.flash_error(format!("logging in to {context}: {e} (L to try again)")),
-            },
+            }
             AppEvent::ConfigReloaded { config, warnings, help_updated } => {
                 return self.reload_config(config, warnings, help_updated);
             }
@@ -2239,6 +2320,9 @@ impl App {
         };
         if let Some(effects) = keyed {
             return effects;
+        }
+        if action == Action::Delete && self.top_table().is_some_and(|t| t.mode == TableMode::Contexts) {
+            return self.delete_context();
         }
         if self.top_table().is_some_and(|t| t.mode == TableMode::Forwards) {
             match action {
@@ -3236,6 +3320,10 @@ impl App {
                 vec![Effect::RolloutAction { target: Box::new(target), action, confirmed, explain }]
             }
             Pending::Edit(target) => vec![self.edit_effect(target)],
+            Pending::DeleteContext(removal) => {
+                self.flash_info(format!("deleting {} from the kubeconfig…", removal.what()));
+                vec![Effect::DeleteContext(Box::new(removal))]
+            }
             Pending::Shell { namespace, pod, containers } => self.shell(namespace, pod, containers),
             Pending::BrowsePvc { namespace, pvc, image, root, placement, name } => {
                 self.browse_starting = Some(name.clone());
@@ -4703,6 +4791,82 @@ impl App {
             .collect()
     }
 
+    /// The `:ctx` tables' rows, from the contexts as they are now.
+    fn refresh_context_rows(&mut self) {
+        let rows = self.context_rows();
+        for view in &mut self.views {
+            if let View::Table(t) = view
+                && t.mode == TableMode::Contexts
+            {
+                t.model.set_rows(rows.clone());
+            }
+        }
+        self.dirty = true;
+    }
+
+    /// The guardrails' word on deleting the context `name` from the
+    /// kubeconfig (`delete` on `contexts`): `None` if denied (flashed),
+    /// else whether its name must be typed.
+    fn guard_context_delete(&mut self, name: &str) -> Option<bool> {
+        let names = ["contexts", "context", "ctx"];
+        match evaluate(&self.config.guardrails, name, None, &names, GuardAction::Delete) {
+            Verdict::Allow => Some(false),
+            Verdict::TypeName => Some(true),
+            Verdict::Deny(reason) => {
+                self.flash_warn(format!("blocked by guardrail: {reason}"));
+                None
+            }
+        }
+    }
+
+    /// `ctrl-d` in `:ctx`: what goes is read from the kubeconfig first,
+    /// then confirmed. Never with `--readonly` (a read-only context in the
+    /// config doesn't stop it: the kubeconfig isn't the cluster).
+    fn delete_context(&mut self) -> Vec<Effect> {
+        if self.cli_readonly {
+            self.flash_warn("read-only mode: changes are disabled");
+            return Vec::new();
+        }
+        let Some((_, row)) = self.selected() else { return Vec::new() };
+        if self.guard_context_delete(&row.name).is_none() {
+            return Vec::new();
+        }
+        vec![Effect::PlanContextDelete { name: row.name.clone() }]
+    }
+
+    /// The confirm for deleting `name`, listing exactly what goes; Cancel
+    /// first.
+    fn context_delete_planned(
+        &mut self,
+        name: String,
+        result: Result<crate::cluster::kubeconfig_edit::Removal, String>,
+    ) -> Vec<Effect> {
+        let removal = match result {
+            Ok(r) => r,
+            Err(e) => {
+                self.flash_warn(e);
+                return Vec::new();
+            }
+        };
+        // Only over the picker it was asked from, and nothing else asking.
+        let picker = self.top_table().is_some_and(|t| t.mode == TableMode::Contexts);
+        if !picker || self.overlay.is_some() {
+            return Vec::new();
+        }
+        // Asked again: the config may have been reloaded meanwhile.
+        let Some(typed) = self.guard_context_delete(&name) else { return Vec::new() };
+        let mut lines = vec!["Delete from the kubeconfig (backed up first):".to_owned()];
+        lines.extend(removal.lines().into_iter().map(|l| format!("  {l}")));
+        let connected = self.server_version != ServerVersion::NoContext && self.info.context == name;
+        if removal.current || connected {
+            lines.push(crate::cluster::kubeconfig_edit::CURRENT_NOTE.into());
+        }
+        let typed = typed.then(|| name.clone());
+        let confirm = confirmation("Delete", lines, "Delete", typed, Pending::DeleteContext(removal));
+        self.overlay = Some(Overlay::Confirm(confirm));
+        Vec::new()
+    }
+
     fn open_contexts(&mut self) -> Vec<Effect> {
         let kind = ResourceKind {
             group: String::new(),
@@ -4753,14 +4917,14 @@ impl App {
     fn exec_login(&mut self) -> Vec<Effect> {
         match &self.exec_login {
             None => self.flash_info("no login needed"),
-            Some(l) if !l.interactive => {
+            Some(l) if !l.offered() => {
                 let text = format!(
                     "{}'s credential plugin is non-interactive (interactiveMode: Never): log in outside k9s-rs, then :ctx {}",
                     l.context, l.context
                 );
                 self.flash_warn(text);
             }
-            Some(l) => return vec![Effect::ExecLogin { context: l.context.clone() }],
+            Some(l) => return vec![Effect::ExecLogin { context: l.context.clone(), sso: l.sso.clone() }],
         }
         Vec::new()
     }
@@ -4793,11 +4957,15 @@ impl App {
     /// After a failed connect: reads the kubeconfig again, in case the
     /// cluster moved, from the second failure in a row on, at most every
     /// [`FOLLOW_EVERY`] (as of the ticks: the App never reads the clock).
-    /// Not while a `:ctx` or a plugin login is pending.
+    /// Not while a `:ctx` or a plugin login is pending (but for one after
+    /// a failed follow).
     fn follow_kubeconfig(&mut self) -> Vec<Effect> {
         let Some(now) = self.clock else { return Vec::new() };
         let due = self.kubeconfig_checked.is_none_or(|last| now.saturating_duration_since(last) >= FOLLOW_EVERY);
-        if self.unreachable_streak < FOLLOW_AFTER || !due || self.switch_pending || self.exec_login.is_some() {
+        // A login for a failed follow doesn't stop the next change being
+        // followed (the same details aren't tried again).
+        let login = self.exec_login.as_ref().is_some_and(|l| l.after != LoginAfter::Follow);
+        if self.unreachable_streak < FOLLOW_AFTER || !due || self.switch_pending || login {
             return Vec::new();
         }
         self.kubeconfig_checked = Some(now);
@@ -4815,6 +4983,9 @@ impl App {
         self.info = info;
         self.contexts = contexts;
         (self.unreachable_streak, self.kubeconfig_checked, self.context_gone_told) = (0, None, false);
+        if self.exec_login.as_ref().is_some_and(|l| l.after == LoginAfter::Follow) {
+            self.exec_login = None;
+        }
         self.server_version = ServerVersion::Loading;
         self.version_asked = true;
         // Their feeds start over there, and report only a failure.

@@ -4730,7 +4730,8 @@ fn the_key_grid_offers_l_while_a_login_is_pending() {
         context: "kind-dev".into(),
         message: "aws: Token has expired".into(),
         interactive,
-        switch: false,
+        after: crate::app::LoginAfter::Refresh,
+        sso: None,
     };
     // A non-interactive plugin can't be run from here: no key for it.
     a.exec_login = Some(login(false));
@@ -4755,7 +4756,8 @@ fn an_expired_login_is_marked_in_the_header_until_it_clears() {
         context: context.clone(),
         message: "aws: Token has expired and refresh failed".into(),
         interactive: true,
-        switching: false,
+        after: crate::app::LoginAfter::Refresh,
+        sso: None,
     });
     // After the flash has gone.
     a.flash = None;
@@ -4781,7 +4783,8 @@ fn an_expired_login_is_marked_in_the_header_until_it_clears() {
         context: "eks".into(),
         message: "aws: expired".into(),
         interactive: true,
-        switching: true,
+        after: crate::app::LoginAfter::Switch,
+        sso: None,
     });
     a.flash = None;
     assert!(!render(&mut a).lines().next().unwrap().contains("login"));
@@ -6059,4 +6062,23 @@ fn b_browse_is_in_the_grid_and_help_of_pvcs_only() {
     open_with_cells(&mut ro, ":pvc\n", &[("data-0", vec!["Bound"; 6])]);
     assert!(!browse(&ro), "read-only: {}", hint_text(&ro));
     assert!(!help_line(&ro), "read-only help");
+}
+
+#[test]
+fn ctrl_d_deletes_from_the_kubeconfig_in_the_picker_but_not_read_only() {
+    let mut picker = pairs_picker();
+    let screen = render_at(&mut picker, 160, 12);
+    assert!(screen.contains("<^d> delete"), "{screen}");
+    let help = help_for(&picker);
+    assert!(help.iter().any(|(k, w)| *k == "^d" && *w == "delete from the kubeconfig (asks; backs it up first)"));
+    // An empty picker: nothing to delete.
+    let mut empty = App::picker(Vec::new(), false, Some("none".into()), Default::default());
+    empty.start();
+    assert!(!render_at(&mut empty, 160, 12).contains("^d"));
+    assert!(!help_for(&empty).iter().any(|(k, _)| *k == "^d"));
+    // `--readonly`: neither.
+    let mut ro = App::picker(FakeCluster::new().contexts_list(), true, None, Default::default());
+    ro.start();
+    assert!(!render_at(&mut ro, 160, 12).contains("^d"));
+    assert!(!help_for(&ro).iter().any(|(k, _)| *k == "^d"));
 }

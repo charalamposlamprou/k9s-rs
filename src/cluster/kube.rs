@@ -118,6 +118,10 @@ impl Prepared {
             || self.client(&breaker),
             |failed| {
                 eprintln!("k9s-rs: {}: {}", failed.context, failed.message);
+                if let Some(fix) = &failed.sso {
+                    eprintln!("k9s-rs: running {fix}…");
+                    return self.sso_login();
+                }
                 eprintln!("k9s-rs: running the credential plugin so you can log in…");
                 self.login()
             },
@@ -139,6 +143,13 @@ impl Prepared {
         exec::run_interactive(exec)
     }
 
+    /// Runs `aws sso login` for this context's `aws` plugin, with the
+    /// terminal ([`exec::SsoLogin`]). Blocks until it exits.
+    pub fn sso_login(&self) -> Result<(), String> {
+        let exec = self.config.auth_info.exec.as_ref().ok_or("this context has no credential plugin")?;
+        exec::SsoLogin::of(exec).ok_or("this context's credential plugin isn't aws")?.run()
+    }
+
     /// The breaker for this context's client.
     fn breaker(&self) -> Breaker {
         let template = ExecFailure {
@@ -146,6 +157,7 @@ impl Prepared {
             message: String::new(),
             interactive: self.interactive,
             ran: true,
+            sso: exec::sso_candidate(self.config.auth_info.exec.as_ref()),
         };
         Breaker::new(template, self.config.auth_info.exec.as_ref().and_then(|e| e.command.clone()))
     }
@@ -168,8 +180,9 @@ impl Prepared {
             return Ok(ClientBuilder::try_from(config)?.with_layer(breaker).build());
         };
         let failed = |(message, ran): (String, bool)| {
+            let sso = exec::sso_fix(Some(&exec), &message);
             let failed =
-                ExecFailure { context: self.info.context.clone(), message, interactive: self.interactive, ran };
+                ExecFailure { context: self.info.context.clone(), message, interactive: self.interactive, ran, sso };
             tracing::warn!(context = %failed.context, "credential plugin: {}", failed.message);
             anyhow::Error::new(failed)
         };
@@ -228,8 +241,9 @@ pub struct Contexts {
     pub current: Option<String>,
     /// Contexts that exist but can't be used, with why.
     pub broken: Vec<(String, String)>,
-    /// The kubeconfig has no contexts at all: `all` are its cluster+user
-    /// pairs ([`ClusterInfo::paired`]), made in memory.
+    /// The kubeconfig has no contexts at all: `all` are only its
+    /// cluster+user pairs ([`ClusterInfo::paired`]), made in memory. With
+    /// contexts, pairs may follow them in `all` too.
     pub without_contexts: bool,
 }
 
@@ -254,39 +268,42 @@ pub const ADD_CONTEXT: &str = "kubectl config set-context NAME --cluster CLUSTER
 /// the two agree.
 struct Loaded {
     kubeconfig: Kubeconfig,
-    /// The file has no contexts at all: one was added here, in memory only,
-    /// for each cluster that has a user of exactly the same name, named
-    /// after it (as `aws eks update-kubeconfig` names them). These names.
-    paired: Option<Vec<String>>,
+    /// Contexts added here, in memory only, one for each cluster that has a
+    /// user of exactly the same name, named after it (as `aws eks
+    /// update-kubeconfig` names them), unless a real context uses that
+    /// cluster or has that name. These names, after the real contexts.
+    paired: Vec<String>,
+    /// The file has no contexts of its own.
+    without_contexts: bool,
 }
 
 impl Loaded {
-    /// `kubeconfig` with its pairs, when it has no contexts. Never written
-    /// back: the file stays as it is.
+    /// `kubeconfig` with its pairs. Never written back: the file stays as
+    /// it is.
     fn new(mut kubeconfig: Kubeconfig) -> Self {
-        if !kubeconfig.contexts.is_empty() {
-            return Self { kubeconfig, paired: None };
-        }
+        let without_contexts = kubeconfig.contexts.is_empty();
+        let taken = |name: &str| {
+            kubeconfig.contexts.iter().any(|c| c.name == name || c.context.as_ref().is_some_and(|c| c.cluster == name))
+        };
         let names: Vec<String> = (kubeconfig.clusters.iter())
             .filter(|c| kubeconfig.auth_infos.iter().any(|u| u.name == c.name))
+            .filter(|c| !taken(&c.name))
             .map(|c| c.name.clone())
             .collect();
-        kubeconfig.contexts = (names.iter())
-            .map(|name| NamedContext {
-                name: name.clone(),
-                context: Some(kube::config::Context {
-                    cluster: name.clone(),
-                    user: Some(name.clone()),
-                    ..Default::default()
-                }),
-                other: Default::default(),
-            })
-            .collect();
-        Self { kubeconfig, paired: Some(names) }
+        kubeconfig.contexts.extend(names.iter().map(|name| NamedContext {
+            name: name.clone(),
+            context: Some(kube::config::Context {
+                cluster: name.clone(),
+                user: Some(name.clone()),
+                ..Default::default()
+            }),
+            other: Default::default(),
+        }));
+        Self { kubeconfig, paired: names, without_contexts }
     }
 
     fn is_paired(&self, context: &str) -> bool {
-        self.paired.as_ref().is_some_and(|p| p.iter().any(|n| n == context))
+        self.paired.iter().any(|n| n == context)
     }
 
     /// [`resolve_info`], marking a pair as one.
@@ -329,6 +346,11 @@ pub fn load_contexts(opts: &ConnectOpts) -> Result<Contexts> {
     Ok(contexts_from(&read_kubeconfig(opts)?))
 }
 
+/// [`load_contexts`] of a kubeconfig already read.
+pub fn contexts_of(kubeconfig: Kubeconfig) -> Contexts {
+    contexts_from(&Loaded::new(kubeconfig))
+}
+
 fn contexts_from(loaded: &Loaded) -> Contexts {
     let kubeconfig = &loaded.kubeconfig;
     let mut all = Vec::new();
@@ -348,7 +370,7 @@ fn contexts_from(loaded: &Loaded) -> Contexts {
             Err(e) => broken.push((c.name.clone(), e.to_string())),
         }
     }
-    let without_contexts = loaded.paired.is_some();
+    let without_contexts = loaded.without_contexts;
     // A current context names a context the file doesn't have.
     let current = kubeconfig.current_context.clone().filter(|_| !without_contexts);
     Contexts { all, current, broken, without_contexts }
@@ -1269,20 +1291,111 @@ users:
         }
     }
 
+    /// `make cluster-up` next to `aws eks update-kubeconfig`'s leftovers:
+    /// one real context, plus EKS clusters and users of the same names.
+    fn with_a_real_context() -> Kubeconfig {
+        let mut kc = without_contexts();
+        kc.current_context = Some("kind-local".into());
+        kc.clusters.push(
+            Kubeconfig::from_yaml(
+                "clusters:\n  - name: kind-local\n    cluster: { server: \"https://127.0.0.1:6443\" }\n",
+            )
+            .unwrap()
+            .clusters
+            .remove(0),
+        );
+        kc.auth_infos.push(
+            Kubeconfig::from_yaml("users:\n  - name: kind-local\n    user: { token: k }\n")
+                .unwrap()
+                .auth_infos
+                .remove(0),
+        );
+        kc.contexts = Kubeconfig::from_yaml(
+            "contexts:\n  - name: kind-local\n    context: { cluster: kind-local, user: kind-local }\n",
+        )
+        .unwrap()
+        .contexts;
+        kc
+    }
+
     #[test]
-    fn with_any_context_nothing_is_paired() {
+    fn pairs_are_listed_after_the_real_contexts() {
+        let c = contexts_of(with_a_real_context());
+        assert!(!c.without_contexts && c.broken.is_empty(), "{c:?}");
+        assert_eq!(c.current.as_deref(), Some("kind-local"));
+        let listed: Vec<_> = c.all.iter().map(|i| (i.context.as_str(), i.paired)).collect();
+        // The real context first, then the pairs in the file's cluster
+        // order; `kind-local` is used by a context, so it isn't a pair too.
+        assert_eq!(listed, [("kind-local", false), (DEMO_EKS, true), ("docker-desktop", true)]);
+        let pair = c.all.iter().find(|i| i.context == DEMO_EKS).unwrap();
+        assert_eq!(
+            (pair.cluster.as_str(), pair.user.as_str(), pair.server.as_str()),
+            (DEMO_EKS, DEMO_EKS, "https://demo.eks.example")
+        );
+    }
+
+    #[test]
+    fn no_pair_for_a_cluster_a_context_uses_or_a_name_a_context_has() {
+        let mut kc = with_a_real_context();
+        let mut more = Kubeconfig::from_yaml(&format!(
+            "contexts:\n\
+             \x20 - name: eks\n    context: {{ cluster: \"{DEMO_EKS}\", user: someone-else }}\n\
+             \x20 - name: docker-desktop\n    context: {{ cluster: kind-local, user: kind-local }}\n"
+        ))
+        .unwrap();
+        kc.contexts.append(&mut more.contexts);
+        let c = contexts_of(kc);
+        let listed: Vec<_> = c.all.iter().map(|i| (i.context.as_str(), i.paired)).collect();
+        // DEMO_EKS is used by `eks`; `docker-desktop` is a context's name.
+        assert_eq!(listed, [("kind-local", false), ("eks", false), ("docker-desktop", false)]);
+        let dd = c.all.iter().find(|i| i.context == "docker-desktop").unwrap();
+        assert_eq!(dd.cluster, "kind-local", "the real context wins: {dd:?}");
+    }
+
+    #[test]
+    fn a_cluster_a_context_uses_is_not_paired() {
         let mut kc = kubeconfig();
-        // A cluster with a user of its name, next to real contexts.
+        // A cluster with a user of its name, but a context uses the cluster.
         kc.auth_infos[0].name = "cluster-a".into();
         let c = contexts_of(kc.clone());
         assert!(!c.without_contexts);
         let names: Vec<_> = c.all.iter().map(|i| (i.context.as_str(), i.paired)).collect();
         assert_eq!(names, [("a", false), ("b", false)]);
-        // Even when the only context is broken.
+        // A broken context uses no cluster: `cluster-a` is a pair then.
         kc.contexts.truncate(1);
         kc.contexts[0].context = None;
         let c = contexts_of(kc);
-        assert!(c.all.is_empty() && !c.without_contexts && c.broken.len() == 1, "{c:?}");
+        let names: Vec<_> = c.all.iter().map(|i| (i.context.as_str(), i.paired)).collect();
+        assert_eq!(names, [("cluster-a", true)]);
+        assert!(!c.without_contexts && c.broken.len() == 1, "{c:?}");
+    }
+
+    #[test]
+    fn startup_with_a_real_context_and_pairs_connects_as_before() {
+        let c = contexts_of(with_a_real_context());
+        assert_eq!(startup(&c, None, false).unwrap(), Startup::Connect("kind-local".into()));
+        assert_eq!(startup(&c, Some(DEMO_EKS), false).unwrap(), Startup::Connect(DEMO_EKS.into()));
+        assert_eq!(startup(&c, None, true).unwrap(), Startup::Pick { reason: None });
+    }
+
+    #[tokio::test]
+    async fn a_pair_beside_a_real_context_connects_and_nothing_is_written() {
+        let dir = std::env::temp_dir().join(format!("k9srs-pair-ctx-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("kubeconfig");
+        std::fs::write(&path, serde_json::to_string(&with_a_real_context()).unwrap()).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let opts = ConnectOpts { kubeconfig: Some(path.clone()), context: Some(DEMO_EKS.into()), ..Default::default() };
+        let prepared = KubeCluster::prepare(opts).await.unwrap();
+        assert!(prepared.info.paired);
+        let names: Vec<_> = prepared.contexts.iter().map(|c| (c.context.as_str(), c.paired)).collect();
+        assert_eq!(names, [("kind-local", false), (DEMO_EKS, true), ("docker-desktop", true)]);
+        let opts = ConnectOpts { kubeconfig: Some(path.clone()), ..Default::default() };
+        let prepared = KubeCluster::prepare(opts).await.unwrap();
+        assert!(!prepared.info.paired && prepared.info.context == "kind-local");
+        assert_eq!(std::fs::read(&path).unwrap(), before, "the kubeconfig on disk is untouched");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1556,9 +1669,47 @@ users:
         let body = format!(
             "echo run >> \"$(dirname \"$0\")/runs\"\n\
              case \"$KUBERNETES_EXEC_INFO\" in *'\"interactive\":true'*) touch \"$(dirname \"$0\")/logged-in\"; exit 0;; esac\n\
-             [ -f \"$(dirname \"$0\")/logged-in\" ] || {{ {EXPIRED}; }}\n{CREDENTIAL}"
+             [ -f \"$(dirname \"$0\")/logged-in\" ] || {{ {NEEDS_LOGIN}; }}\n{CREDENTIAL}"
         );
         exec_kubeconfig(dir_name, &body, mode)
+    }
+
+    /// A plugin failure a run with the terminal can fix (not an SSO one).
+    const NEEDS_LOGIN: &str = "echo 'interactive login required' >&2; exit 1";
+
+    #[tokio::test]
+    async fn an_expired_aws_sso_session_logs_in_at_startup_then_connects() {
+        // `aws`: `sso login` logs in; `eks get-token` fails until then.
+        let body = format!(
+            "d=\"$(dirname \"$0\")\"; echo \"$*\" >> \"$d/runs\"\n\
+             [ \"$1\" = sso ] && {{ [ -f \"$d/refuse\" ] && exit 2; touch \"$d/logged-in\"; exit 0; }}\n\
+             [ -f \"$d/logged-in\" ] || {{ {EXPIRED}; }}\n{CREDENTIAL}"
+        );
+        let (dir, path) = exec_kubeconfig("startup-sso", &body, Some("Never"));
+        let prepared = KubeCluster::prepare(opts(&path)).await.unwrap();
+        prepared.connect_or_login().expect("connected after aws sso login");
+        let runs = std::fs::read_to_string(dir.join("runs")).unwrap();
+        assert_eq!(runs.lines().collect::<Vec<_>>(), ["", "sso login", ""], "quiet, the login, quiet again");
+        // The login fails: the fix is named.
+        std::fs::remove_file(dir.join("logged-in")).unwrap();
+        std::fs::write(dir.join("refuse"), "").unwrap();
+        let prepared = KubeCluster::prepare(opts(&path)).await.unwrap();
+        let msg = format!("{:#}", prepared.connect_or_login().err().expect("still expired"));
+        assert!(msg.contains("aws sso login failed (exit 2)"), "{msg}");
+        assert!(msg.ends_with("AWS SSO session expired: run aws sso login"), "{msg}");
+        // A quiet connect's failure carries the fix too, for `L`.
+        let err = KubeCluster::connect(opts(&path)).await.err().unwrap();
+        assert_eq!(err.downcast_ref::<ExecFailure>().unwrap().sso.as_deref(), Some("aws sso login"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn sso_login_runs_the_plugins_aws_with_sso_login() {
+        let (dir, path) = exec_kubeconfig("sso-login", "echo \"$*\" >> \"$(dirname \"$0\")/args\"", None);
+        let prepared = KubeCluster::prepare(opts(&path)).await.unwrap();
+        prepared.sso_login().unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("args")).unwrap(), "sso login\n");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
@@ -1575,7 +1726,7 @@ users:
         let (dir, path) = login_plugin("startup-never", Some("Never"));
         let prepared = KubeCluster::prepare(opts(&path)).await.unwrap();
         let err = prepared.connect_or_login().err().expect("no login, so no credential");
-        assert!(format!("{err:#}").contains("Token has expired"), "{err:#}");
+        assert!(format!("{err:#}").contains("interactive login required"), "{err:#}");
         assert!(!dir.join("logged-in").exists(), "a Never plugin ran interactively");
         // And `L` refuses it too.
         let prepared = KubeCluster::prepare(opts(&path)).await.unwrap();

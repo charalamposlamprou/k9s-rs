@@ -61,6 +61,9 @@ pub enum Pending {
     },
     /// Edit and shell ask only when a guardrail says so.
     Edit(ObjectRef),
+    /// `ctrl-d` in `:ctx`: what goes from the kubeconfig, as the confirm
+    /// listed it.
+    DeleteContext(crate::cluster::kubeconfig_edit::Removal),
     /// A shell in `pod`: the one container, else a pick of `containers`.
     Shell {
         namespace: String,

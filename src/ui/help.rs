@@ -126,6 +126,10 @@ fn view_section(app: &App) -> Section {
         Some(View::Table(t)) => match &t.mode {
             TableMode::Contexts => {
                 keys.push(("enter", "switch to the selected context"));
+                // `--readonly` refuses it; an empty picker has nothing to delete.
+                if !app.cli_readonly && !t.model.is_empty() {
+                    keys.push(("^d", "delete from the kubeconfig (asks; backs it up first)"));
+                }
                 "Contexts".to_owned()
             }
             TableMode::Forwards => {
@@ -391,8 +395,15 @@ fn view_section(app: &App) -> Section {
         None => "Resources".to_owned(),
     };
     // Only while it does something, as the key grid.
-    if matches!(app.top(), Some(View::Table(_)) | None) && app.exec_login.as_ref().is_some_and(|l| l.interactive) {
-        keys.push(("L", "log in: the credential plugin failed; run it with the terminal, then reconnect"));
+    if let Some(login) = app.exec_login.as_ref().filter(|l| l.offered())
+        && matches!(app.top(), Some(View::Table(_)) | None)
+    {
+        keys.push(match login.sso {
+            Some(_) => {
+                ("L", "log in: the AWS SSO session expired; run aws sso login with the terminal, then reconnect")
+            }
+            None => ("L", "log in: the credential plugin failed; run it with the terminal, then reconnect"),
+        });
     }
     Section { title, keys }
 }

@@ -154,7 +154,8 @@ fn main() -> Result<()> {
     }
     let memory = tui::Memory { path: state_path, state, update: update.due(now), record_version: seen.record };
     let login = tui::kube_login(args.kubeconfig.clone());
-    let res = tui::run(&rt, cluster, connector, login, app, memory, dark_background, shared);
+    let kubeconfig = k9s_rs::cluster::kubeconfig_edit::Source::from_env(args.kubeconfig.clone());
+    let res = tui::run(&rt, cluster, connector, login, kubeconfig, app, memory, dark_background, shared);
     // Don't wait on a hung API request on the way out.
     rt.shutdown_timeout(Duration::from_millis(200));
     tracing::info!("exiting");
@@ -203,7 +204,8 @@ fn explain_command(args: &Args, explain: &ExplainArgs) -> Result<i32> {
         let _runtime = rt.enter();
         match tty && io::stdin().is_terminal() {
             true => prepared.connect_or_login(),
-            false => prepared.connect(),
+            // Named here too: an expired AWS SSO session says `aws sso login`.
+            false => prepared.connect().map_err(k9s_rs::cluster::exec::name_the_fix),
         }
     }
     .context("connecting")?;

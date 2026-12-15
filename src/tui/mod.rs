@@ -35,9 +35,10 @@ use tokio::task::JoinHandle;
 
 use crate::app::overlay::ForwardChoice;
 use crate::app::views::ObjectRef;
-use crate::app::{App, AppEvent, Effect, FlashLevel, TextKind, ViewId};
+use crate::app::{App, AppEvent, Effect, FlashLevel, LoginAfter, TextKind, ViewId};
 use crate::cluster::exec::ExecFailure;
 use crate::cluster::kube::{ConnectOpts, KubeCluster, connect_opts};
+use crate::cluster::kubeconfig_edit::{self, Source as KubeconfigSource};
 use crate::cluster::{Cluster, ClusterError, KubeconfigNow, WatchParams, cache};
 use crate::config::{Settings, SharedConfig};
 use crate::explain_gather::{drift_view, gather, lookup_managed};
@@ -90,18 +91,21 @@ pub fn kube_connector(config: SharedConfig, kubeconfig: Option<PathBuf>, cli_rea
 }
 
 /// Runs a context's credential plugin with the terminal, for `L`: the TUI
-/// is suspended meanwhile. The error says why the login failed.
-pub type Login = Arc<dyn Fn(String) -> BoxFuture<'static, Result<(), String>> + Send + Sync>;
+/// is suspended meanwhile. With `sso` (true), `aws sso login` for the
+/// context's `aws` plugin instead. The error says why the login failed.
+pub type Login = Arc<dyn Fn(String, bool) -> BoxFuture<'static, Result<(), String>> + Send + Sync>;
 
 /// The `L` login for real clusters: the context's plugin, as the
 /// kubeconfig has it now, run with the terminal; never one that says
-/// `interactiveMode: Never`.
+/// `interactiveMode: Never`. Or `aws sso login` with the plugin's profile
+/// and env, when its SSO session ran out.
 pub fn kube_login(kubeconfig: Option<PathBuf>) -> Login {
-    Arc::new(move |context| {
+    Arc::new(move |context, sso| {
         let opts = ConnectOpts { kubeconfig: kubeconfig.clone(), context: Some(context), ..Default::default() };
         Box::pin(async move {
             let prepared = KubeCluster::prepare(opts).await.map_err(|e| format!("{e:#}"))?;
-            tokio::task::spawn_blocking(move || prepared.login()).await.map_err(|e| e.to_string())?
+            let login = move || if sso { prepared.sso_login() } else { prepared.login() };
+            tokio::task::spawn_blocking(login).await.map_err(|e| e.to_string())?
         })
     })
 }
@@ -253,6 +257,7 @@ pub fn run(
     cluster: Arc<dyn Cluster>,
     connector: Connector,
     login: Login,
+    kubeconfig: KubeconfigSource,
     app: App,
     memory: Memory,
     dark_background: bool,
@@ -279,7 +284,8 @@ pub fn run(
     save_title();
     let _guard = TuiGuard;
     let mut term = Terminal::new(CrosstermBackend::new(io::stdout()))?;
-    rt.block_on(event_loop(&mut term, cluster, connector, login, sigint, app, memory, dark_background, config))
+    let hooks = (login, Arc::new(kubeconfig));
+    rt.block_on(event_loop(&mut term, cluster, connector, hooks, sigint, app, memory, dark_background, config))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -287,7 +293,7 @@ async fn event_loop(
     term: &mut Term,
     cluster: Arc<dyn Cluster>,
     connector: Connector,
-    login: Login,
+    (login, kubeconfig): (Login, Arc<KubeconfigSource>),
     sigint: tokio::signal::unix::Signal,
     mut app: App,
     mut memory: Memory,
@@ -321,6 +327,7 @@ async fn event_loop(
         cluster,
         connector,
         login,
+        kubeconfig,
         exec_reported: false,
         switch_gen: 0,
         takeovers: Vec::new(),
@@ -389,8 +396,8 @@ async fn event_loop(
                     AppEvent::Resumed(suspend::shell(&*cluster, &target, crate::cluster::SHELL).await)
                 }
                 Effect::EditConfig { path } => config_edited(&config, &path, suspend::edit_config(&path).await),
-                Effect::ExecLogin { context } => {
-                    let result = suspend::exec_login(&exec.login, &context).await;
+                Effect::ExecLogin { context, sso } => {
+                    let result = suspend::exec_login(&exec.login, &context, sso.as_deref()).await;
                     AppEvent::LoggedIn { context, result }
                 }
                 Effect::PvcShell { namespace, pvc, name } => {
@@ -475,9 +482,9 @@ fn begin(exec: &mut Executor, effects: Vec<Effect>) {
 }
 
 /// A credential plugin failed: the app offers `L`.
-fn login_needed(failed: ExecFailure, switching: bool) -> AppEvent {
-    let ExecFailure { context, message, interactive, .. } = failed;
-    AppEvent::ExecLoginNeeded { context, message, interactive, switching }
+fn login_needed(failed: ExecFailure, after: LoginAfter) -> AppEvent {
+    let ExecFailure { context, message, interactive, sso, .. } = failed;
+    AppEvent::ExecLoginNeeded { context, message, interactive, after, sso }
 }
 
 /// What a config edit tells the app. A saved config goes to the connector
@@ -664,6 +671,8 @@ struct Executor {
     connector: Connector,
     /// Runs a credential plugin with the terminal, for `L`.
     login: Login,
+    /// The kubeconfig files `ctrl-d` in `:ctx` backs up and edits.
+    kubeconfig: Arc<KubeconfigSource>,
     /// The current cluster's plugin failure was told to the app: once per
     /// cluster, however often the plugin fails again.
     exec_reported: bool,
@@ -966,13 +975,13 @@ impl Executor {
         match self.cluster.exec_failure() {
             Some(failed) if !self.exec_reported => {
                 self.exec_reported = true;
-                self.deliver(app, login_needed(failed, false));
+                self.deliver(app, login_needed(failed, LoginAfter::Refresh));
             }
             Some(_) => {}
             None => {
                 self.exec_reported = false;
                 let context = &self.cluster.info().context;
-                if app.exec_login.as_ref().is_some_and(|l| !l.switch && l.context == *context) {
+                if app.exec_login.as_ref().is_some_and(|l| l.after == LoginAfter::Refresh && l.context == *context) {
                     self.deliver(app, AppEvent::ExecLoginCleared);
                 }
             }
@@ -1010,8 +1019,8 @@ impl Executor {
                     let context = self.cluster.info().context.clone();
                     tracing::warn!("reconnecting to {context} as the kubeconfig now has it: {error}");
                     Some(match exec_failure {
-                        // `L` logs in and connects, as after a failed `:ctx`.
-                        Some(failed) => login_needed(failed, true),
+                        // `L` logs in and reconnects, keeping the views.
+                        Some(failed) => login_needed(failed, LoginAfter::Follow),
                         None => AppEvent::FollowFailed { context, error },
                     })
                 }
@@ -1041,7 +1050,7 @@ impl Executor {
                 AppEvent::ContextSwitched { info, contexts, settings: Box::new(settings), remembered }
             }
             Err(e) => match exec_failure {
-                Some(failed) => login_needed(failed, true),
+                Some(failed) => login_needed(failed, LoginAfter::Switch),
                 None => AppEvent::ContextFailed(e),
             },
         })
@@ -1608,6 +1617,68 @@ impl Executor {
                         }
                     }
                 }));
+            }
+            Effect::Reconnect { context } => {
+                // Asked of a cluster since left behind.
+                if cluster.info().context != context {
+                    return;
+                }
+                // After a login: what refused the last details may now work.
+                self.follow_refused = None;
+                if let Some(h) = self.follow.take() {
+                    h.abort();
+                }
+                let (connector, generation) = (self.connector.clone(), self.switch_gen);
+                self.follow = Some(tokio::spawn(async move {
+                    match cluster.kubeconfig_now().await {
+                        // Back as connected: the login was for this client.
+                        KubeconfigNow::Unchanged => {
+                            cluster.clear_exec_failure();
+                            let _ = tx.send(AppEvent::Done(Ok(format!("logged in to {context}"))));
+                        }
+                        KubeconfigNow::Gone => _ = tx.send(AppEvent::KubeconfigContextGone { context }),
+                        KubeconfigNow::Changed(now) => {
+                            let result = connector(context).await;
+                            let exec_failure =
+                                result.as_ref().err().and_then(|e| e.downcast_ref::<ExecFailure>()).cloned();
+                            let connected = crate::app::Connected {
+                                generation,
+                                result: result.map_err(|e| format!("{e:#}")),
+                                remembered: Remembered::default(),
+                                exec_failure,
+                                follow: Some(now),
+                            };
+                            let _ = tx.send(AppEvent::Connected(Box::new(connected)));
+                        }
+                    }
+                }));
+            }
+            Effect::PlanContextDelete { name } => {
+                let source = self.kubeconfig.clone();
+                tokio::spawn(async move {
+                    let planned = name.clone();
+                    let plan = move || {
+                        let removal = kubeconfig_edit::plan(&source.read()?, &planned)?;
+                        source.check(&removal).map(|()| removal)
+                    };
+                    let result = tokio::task::spawn_blocking(plan).await.unwrap_or_else(|e| Err(e.to_string()));
+                    let _ = tx.send(AppEvent::ContextDeletePlanned { name, result });
+                });
+            }
+            Effect::DeleteContext(removal) => {
+                let source = self.kubeconfig.clone();
+                tokio::spawn(async move {
+                    let (result, contexts) = tokio::task::spawn_blocking(move || {
+                        let result = kubeconfig_edit::delete(&source, &removal, &kubeconfig_edit::stamp_now());
+                        tracing::info!(?removal, ?result, "kubeconfig: delete");
+                        // What remains, pairs and all.
+                        let contexts = source.read().ok().map(|k| crate::cluster::kube::contexts_of(k).all);
+                        (result, contexts)
+                    })
+                    .await
+                    .unwrap_or_else(|e| (Err(e.to_string().into()), None));
+                    let _ = tx.send(AppEvent::ContextDeleted { result, contexts });
+                });
             }
             Effect::SwitchContext(name) => {
                 self.switch_gen += 1;
@@ -3305,11 +3376,12 @@ mod tests {
             update: None,
             record_version: None,
         };
-        let login: Login = Arc::new(|_| Box::pin(async { Err("no".to_owned()) }));
+        let login: Login = Arc::new(|_, _| Box::pin(async { Err("no".to_owned()) }));
         let exec = Executor {
             cluster,
             connector,
             login,
+            kubeconfig: Arc::new(KubeconfigSource::default()),
             exec_reported: false,
             switch_gen: 0,
             takeovers: Vec::new(),
@@ -4157,6 +4229,7 @@ mod tests {
             message: "aws: Token has expired and refresh failed".into(),
             interactive,
             ran: true,
+            sso: None,
         }
     }
 
@@ -4412,6 +4485,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_login_after_a_failed_follow_reconnects_at_once_keeping_the_views() {
+        let cluster = Arc::new(FakeCluster::new());
+        *cluster.kubeconfig_now.lock().unwrap() = crate::cluster::KubeconfigNow::Changed(1);
+        let (mut exec, mut rx) = executor(cluster);
+        let connects = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let logged_in = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut moved = FakeCluster::new();
+        moved.info.server = "https://127.0.0.1:57049/".into();
+        let moved = Arc::new(moved);
+        exec.connector = {
+            let (logged_in, moved) = (logged_in.clone(), moved.clone());
+            counting_connector(
+                connects.clone(),
+                move || match logged_in.load(Ordering::SeqCst) {
+                    true => Ok((moved.clone() as Arc<dyn Cluster>, Settings::default())),
+                    false => Err(anyhow::Error::new(plugin_failure("kind-dev", true)).context("connecting")),
+                },
+                Duration::ZERO,
+            )
+        };
+        let mut app = started(&mut exec);
+        let views: Vec<ViewId> = app.views.iter().map(|v| v.id()).collect();
+        exec.run(Effect::FollowKubeconfig { context: "kind-dev".into() });
+        let event = next_event(&mut rx).await.expect("told");
+        exec.handle(&mut app, event);
+        assert_eq!(
+            app.flash.as_ref().unwrap().text,
+            "reconnecting to kind-dev: aws: Token has expired and refresh failed (L log in)"
+        );
+        // `L` and the login (as the event loop would run them).
+        let effects =
+            app.update(crate::app::AppEvent::Input(crossterm::event::Event::Key(crossterm::event::KeyEvent::new(
+                crossterm::event::KeyCode::Char('L'),
+                crossterm::event::KeyModifiers::SHIFT,
+            ))));
+        assert!(matches!(&effects[..], [Effect::ExecLogin { .. }]), "{effects:?}");
+        logged_in.store(true, Ordering::SeqCst);
+        exec.handle(&mut app, AppEvent::LoggedIn { context: "kind-dev".into(), result: Ok(()) });
+        // At once, though the same details were refused before the login.
+        let event = next_event(&mut rx).await.expect("reconnected");
+        exec.handle(&mut app, event);
+        assert_eq!(connects.load(Ordering::SeqCst), 2);
+        assert_eq!(app.info.server, "https://127.0.0.1:57049/");
+        assert_eq!(app.views.iter().map(|v| v.id()).collect::<Vec<_>>(), views, "the views stay");
+        assert!(app.exec_login.is_none());
+    }
+
+    #[tokio::test]
     async fn one_follow_at_a_time() {
         let cluster = Arc::new(FakeCluster::new());
         *cluster.kubeconfig_now.lock().unwrap() = crate::cluster::KubeconfigNow::Changed(1);
@@ -4572,13 +4693,149 @@ mod tests {
         };
         let path = dir.join("kubeconfig");
         std::fs::write(&path, kubeconfig("")).unwrap();
-        kube_login(Some(path.clone()))("eks".into()).await.unwrap();
+        kube_login(Some(path.clone()))("eks".into(), false).await.unwrap();
         assert!(flag.exists(), "the plugin ran interactively");
         std::fs::remove_file(&flag).unwrap();
         std::fs::write(&path, kubeconfig("        interactiveMode: Never\n")).unwrap();
-        let err = kube_login(Some(path))("eks".into()).await.unwrap_err();
+        let err = kube_login(Some(path.clone()))("eks".into(), false).await.unwrap_err();
         assert!(err.contains("non-interactive"), "{err}");
         assert!(!flag.exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// `ctrl-d` in `:ctx`, through the runtime: the plan read from the temp
+    /// kubeconfig, then the delete by a fake `kubectl` first on the PATH
+    /// (it records its args and writes the file as kubectl would), then
+    /// what remains, pairs and all.
+    #[tokio::test]
+    async fn a_context_delete_plans_runs_kubectl_and_reads_what_remains() {
+        let dir = std::env::temp_dir().join(format!("k9srs-ctx-delete-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let entries = |contexts: &str| {
+            format!(
+                "apiVersion: v1\nkind: Config\ncurrent-context: kind-local\ncontexts:\n{contexts}\
+                 clusters:\n  - name: kind-local\n    cluster: {{ server: \"https://127.0.0.1:6443\" }}\n\
+                 \x20 - name: eks-a\n    cluster: {{ server: \"https://a.example\" }}\n\
+                 users:\n  - name: kind-local\n    user: {{ token: k }}\n  - name: eks-a\n    user: {{ token: a }}\n"
+            )
+        };
+        let file = dir.join("config");
+        std::fs::write(
+            &file,
+            entries("  - name: kind-local\n    context: { cluster: kind-local, user: kind-local }\n"),
+        )
+        .unwrap();
+        // What the fake kubectl leaves: no context; the clusters and users
+        // stay, so both are pairs after.
+        std::fs::write(dir.join("after"), entries("")).unwrap();
+        let calls = dir.join("calls");
+        crate::cluster::exec::tests::script(
+            &bin,
+            "kubectl",
+            &format!("echo \"$*\" >> '{}'; cp '{}' \"$4\"", calls.display(), dir.join("after").display()),
+        );
+        let (mut exec, mut rx) = executor(Arc::new(FakeCluster::new()));
+        exec.kubeconfig = Arc::new(KubeconfigSource {
+            path: Some(file.clone()),
+            env: None,
+            home: None,
+            kubectl: "kubectl".into(),
+            search_path: Some(std::env::join_paths([bin, "/usr/bin".into(), "/bin".into()]).unwrap()),
+            timeout: None,
+        });
+        exec.run(Effect::PlanContextDelete { name: "kind-local".into() });
+        let planned = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(AppEvent::ContextDeletePlanned { name, result }) = rx.recv().await {
+                    return (name, result);
+                }
+            }
+        })
+        .await
+        .unwrap();
+        let removal = planned.1.unwrap();
+        assert_eq!(removal.lines(), ["context kind-local", "cluster kind-local", "user kind-local"]);
+        assert!(removal.current);
+        exec.run(Effect::DeleteContext(Box::new(removal)));
+        let (result, contexts) = tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                if let Some(AppEvent::ContextDeleted { result, contexts }) = rx.recv().await {
+                    return (result, contexts);
+                }
+            }
+        })
+        .await
+        .unwrap();
+        let done = result.unwrap();
+        assert!(
+            done.starts_with("deleted context kind-local, cluster kind-local, user kind-local (backup: "),
+            "{done}"
+        );
+        let f = file.display();
+        assert_eq!(
+            std::fs::read_to_string(&calls).unwrap(),
+            format!(
+                "config delete-context --kubeconfig {f} -- kind-local\nconfig delete-cluster --kubeconfig {f} -- kind-local\n\
+                 config delete-user --kubeconfig {f} -- kind-local\n"
+            )
+        );
+        // What remains: the two clusters with users of their names, as pairs.
+        let names: Vec<_> = contexts.unwrap().into_iter().map(|c| (c.context, c.paired)).collect();
+        assert_eq!(names, [("kind-local".to_owned(), true), ("eks-a".to_owned(), true)]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// `L` for an expired AWS SSO session: `aws sso login` (a fake `aws`
+    /// first on the PATH the plugin's env sets), with the plugin's profile
+    /// and env, even for a plugin that may not have the terminal.
+    #[tokio::test]
+    async fn kube_login_runs_aws_sso_login_with_the_plugins_profile_and_env() {
+        let dir = std::env::temp_dir().join(format!("k9srs-kube-sso-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let seen = dir.join("seen");
+        let code = dir.join("code");
+        let body = format!(
+            "printf '%s\\n' \"$*\" \"$AWS_PROFILE\" \"$AWS_REGION\" >> '{}'; exit \"$(cat '{}' 2>/dev/null || echo 0)\"",
+            seen.display(),
+            code.display()
+        );
+        crate::cluster::exec::tests::script(&dir, "aws", &body);
+        let kubeconfig = |env_profile: bool| {
+            let profile = if env_profile { "\n          - { name: AWS_PROFILE, value: dev-admin }" } else { "" };
+            format!(
+                "apiVersion: v1\nkind: Config\ncontexts:\n  - name: eks\n    context: {{ cluster: c, user: u }}\n\
+                 clusters:\n  - name: c\n    cluster: {{ server: \"https://127.0.0.1:1\" }}\nusers:\n  - name: u\n    user:\n      exec:\n\
+                 \x20       apiVersion: client.authentication.k8s.io/v1beta1\n        command: aws\n\
+                 \x20       args: [eks, get-token, --cluster-name, demo, --profile, from-args]\n\
+                 \x20       interactiveMode: Never\n\
+                 \x20       env:\n          - {{ name: PATH, value: \"{}:/usr/bin:/bin\" }}\n          - {{ name: AWS_REGION, value: eu-central-1 }}{profile}\n",
+                dir.display()
+            )
+        };
+        let path = dir.join("kubeconfig");
+        std::fs::write(&path, kubeconfig(true)).unwrap();
+        kube_login(Some(path.clone()))("eks".into(), true).await.unwrap();
+        std::fs::write(&path, kubeconfig(false)).unwrap();
+        kube_login(Some(path.clone()))("eks".into(), true).await.unwrap();
+        let lines: Vec<String> = std::fs::read_to_string(&seen).unwrap().lines().map(str::to_owned).collect();
+        assert_eq!(
+            lines,
+            [
+                // `--profile` wins; the env is passed on as it is.
+                "sso login --profile from-args",
+                "dev-admin",
+                "eu-central-1",
+                "sso login --profile from-args",
+                "",
+                "eu-central-1"
+            ]
+        );
+        std::fs::write(&code, "4").unwrap();
+        let err = kube_login(Some(path))("eks".into(), true).await.unwrap_err();
+        assert_eq!(err, "aws sso login failed (exit 4)");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

@@ -92,17 +92,53 @@ context that can't be used (an empty entry, say) is reported with its error.
 If connecting to one fails, the picker stays up so you can try another. Until
 one is picked, resource commands are refused.
 
+### Contexts
+
+`:ctx` (and `k9s-rs ctx`) lists the kubeconfig's contexts, then, after them,
+each cluster that has a user of exactly the same name, named after the cluster
+(as `aws eks update-kubeconfig` names its contexts) and marked `cluster +
+user` — unless a context already uses that cluster or already has that name.
+So the EKS clusters `aws eks update-kubeconfig` left behind still show after
+`kind` or `make cluster-up` adds a context of its own. These pairs exist only
+in k9s-rs's memory (nothing is written for them); they connect like any
+context: credential plugins, `--readonly`, `[[context]]` sections (matched on
+the cluster name), `:ctx` and `--context <cluster name>` all work.
+
 A kubeconfig with no contexts at all (only clusters and users, as left by some
-tools) doesn't stop k9s-rs: it starts on the picker, listing each cluster that
-has a user of exactly the same name, named after the cluster (as `aws eks
-update-kubeconfig` names its contexts) and marked `cluster + user`. These pairs
-exist only in k9s-rs's memory, and the kubeconfig is never written; they
-connect like any context: credential plugins, `--readonly`, `[[context]]`
-sections (matched on the cluster name), `:ctx` and `--context <cluster name>`
-all work. With no such pair, the picker is empty and says how to add a context
-(`kubectl config set-context NAME --cluster CLUSTER --user USER`); `q` quits.
-A kubeconfig with contexts is used as it is: nothing is paired. `k9s-rs
-explain` has no picker: it names what `--context` can be.
+tools) doesn't stop k9s-rs: it starts on the picker of those pairs. With no
+such pair, the picker is empty and says how to add a context (`kubectl config
+set-context NAME --cluster CLUSTER --user USER`); `q` quits. With a usable
+current context, startup connects to it as always. `k9s-rs explain` has no
+picker: it names what `--context` can be.
+
+`ctrl-d` on a row of `:ctx` deletes it from the kubeconfig — the only thing
+k9s-rs ever writes there, and only what you pick. A confirm (Cancel first)
+lists exactly what goes: a context, with its cluster and its user only if no
+other context (nor a pair) uses them; a pair, its cluster and its user (unless
+a context uses that user). For the current context it says `this is the
+current context; k9s-rs stays connected until you switch`. On Delete, every
+kubeconfig file in use (`--kubeconfig`, else each file of `KUBECONFIG`, else
+`~/.kube/config`) is first copied next to itself as
+`<name>.k9s-rs-<YYYYMMDD-HHMMSS>.bak` (mode 0600); then `kubectl config
+delete-context`, `delete-cluster` and `delete-user` run as needed (10 s each,
+with the same `KUBECONFIG`/`--kubeconfig`, so kubectl edits the file that
+holds each entry), stopping at the first failure; a name is passed after `--`,
+so one starting with `-` is a name. The flash says `✓ deleted <what> (backup:
+<path>)`, or `! kubectl …: <its error>`; when some of it was already removed,
+an error that says what was done and where the backup is (`… (done: context
+x; backup: …)`); without kubectl, `! kubectl not found: nothing changed`. If
+the kubeconfig changed since the confirm, nothing is done. With several
+`KUBECONFIG` files, an entry to remove that is in more than one of them is
+refused (`<name> is also in <file>: kubectl removes only the first; nothing
+changed`): kubectl would delete the first and the other would take its place.
+Backups pile up next to the kubeconfig: remove old ones yourself, and mind
+shell setups that build `KUBECONFIG` from `ls ~/.kube/*` (they'd pick the
+backups up). The picker then shows what remains, pairs included.
+`--readonly` refuses it (`read-only mode: changes are disabled`); a context
+marked read-only in the config doesn't (the kubeconfig isn't the cluster). A
+guardrail with `actions = ["delete"]` and `resources = ["contexts"]` blocks it,
+and so does one covering `delete` without `resources` (any resource); its
+`contexts` globs match the context being deleted.
 
 ### Explain from the command line
 
@@ -162,6 +198,23 @@ own exec support, quiet too.
   login waits for enter so you can read why. Nothing is retried by itself.
 - A plugin the kubeconfig marks `interactiveMode: Never` is never run with the
   terminal, at startup or on `L`; log in outside k9s-rs, then `:ctx` again.
+- **AWS SSO.** When the plugin is `aws` (`aws eks get-token`) and its message
+  says the SSO session ran out ("Token has expired and refresh failed", "The
+  SSO session associated with this profile has expired or is otherwise
+  invalid", "Error loading SSO Token", or one naming `aws sso login`), running
+  it again can't help. The error line then reads `AWS SSO session expired — L
+  runs aws sso login --profile P`, and `L` runs `aws sso login` (with
+  `--profile` from the plugin's `--profile` arg, else its `AWS_PROFILE` env,
+  else none, and the plugin's env) with the terminal, as the AWS CLI
+  does: it opens the browser and prints its code. When it exits 0, k9s-rs
+  retries at once: the views stay after a refresh failure or a failed
+  reconnect, and a failed `:ctx` connects. If it fails: `aws sso login failed
+  (exit N)`. At startup (before the TUI, like a plugin's login), k9s-rs prints
+  `running aws sso login --profile P…`, runs it with the terminal and connects
+  quietly once more; only if that fails does it exit, the error ending with
+  `AWS SSO session expired: run aws sso login --profile P`. `k9s-rs explain`
+  does the same on a terminal, and when piped names the fix. Other plugins
+  keep the `L` above.
 
 When the server stops answering at the connection level (refused, unreachable,
 DNS, TLS), k9s-rs reads the kubeconfig again, from the second failure in a row
@@ -172,8 +225,10 @@ namespace, filters and marks: `✓ kubeconfig changed: reconnected to <context>
 (<server>)`. If the context is gone, it says so once (`:ctx` to pick another)
 and keeps retrying. Refusals (401, 403) and plugin failures don't trigger this.
 If connecting with the new details fails, that is flashed once (a credential
-plugin's failure offers `L`), and it isn't tried again until the kubeconfig
-changes once more. Running port-forwards stay on the old address: start them
+plugin's failure reads `reconnecting to <context>: …` and offers `L`, whose
+login is followed by the reconnect, keeping the views), and it isn't tried
+again until the kubeconfig changes once more (a later change is followed
+whether or not you logged in). Running port-forwards stay on the old address: start them
 again. A CA is compared by its data or file path, not by the file's contents.
 
 Completions, for `zsh`, `bash`, `fish`, `elvish` or `powershell`:
@@ -746,7 +801,7 @@ any dialog opens:
 [[guardrail]]
 contexts = ["*prod*"]         # globs; omitted = any
 namespaces = ["*"]            # a node or other cluster-scoped object matches only "*" or omitted
-resources = ["deployments"]   # any name of the kind (deploy, dp, Deployment, deployments.apps); case is ignored
+resources = ["deployments"]   # any name of the kind (deploy, dp, Deployment, deployments.apps); case is ignored; "contexts": ctrl-d in :ctx
 actions = ["delete", "kill"]  # delete kill edit shell scale restart cordon drain trigger rollback refresh sync terminate promote abort retry browse
 deny = true                   # or: confirm = "type-name"
 reason = "never delete in prod"
@@ -764,7 +819,10 @@ matched on the PVC, not on the helper pod it creates. A drain is checked against
 namespaces' `delete` rules don't apply (an eviction still respects
 PodDisruptionBudgets). Deleting a namespace is matched by its own name, so
 `namespaces = ["payments"]` protects deleting `payments` as well as what is in
-it. `confirm = "type-name"` makes the dialog's button wait until the object's
+it. `resources = ["contexts"]` with `delete` is about `ctrl-d` in `:ctx`,
+which deletes from the kubeconfig; a rule without `resources` that covers
+`delete` applies to it too. `contexts` then matches the context being deleted,
+and `confirm = "type-name"` wants its name typed. `confirm = "type-name"` makes the dialog's button wait until the object's
 name is typed (for marked rows, their count); edit and shell, which otherwise
 don't ask, get that dialog too. Rules only add caution: with none matching,
 everything works as above, and read-only mode still refuses first.
