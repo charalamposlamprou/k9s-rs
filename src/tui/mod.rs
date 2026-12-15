@@ -853,9 +853,21 @@ struct Forwards {
     tasks: HashMap<u64, JoinHandle<()>>,
     /// What each reports, shared with those tasks.
     infos: Arc<Mutex<BTreeMap<u64, ForwardInfo>>>,
+    /// The cluster each runs on: the one in use when it started, kept
+    /// across retries and kubeconfig follows.
+    clusters: HashMap<u64, Arc<dyn Cluster>>,
 }
 
 impl Forwards {
+    /// The credential plugin of `context` works again: every forward's
+    /// cluster of it (each may be an older one, failing on its own) runs it
+    /// again on its next request.
+    fn reset_exec_failures(&self, context: &str) {
+        for cluster in self.clusters.values().filter(|c| c.info().context == context) {
+            cluster.reset_exec_failure();
+        }
+    }
+
     /// Tells the app the forwards, sorted by id.
     fn publish(infos: &Mutex<BTreeMap<u64, ForwardInfo>>, tx: &UnboundedSender<AppEvent>) {
         let list = infos.lock().expect("not poisoned").values().cloned().collect();
@@ -896,9 +908,11 @@ impl Forwards {
                 Self::publish(&infos, &report_tx);
             }
         };
+        let cluster_for_reset = cluster.clone();
         let handle =
             tokio::spawn(forward::serve(listener, cluster, namespace, pod, remote, id, (target_label, kind), report));
         self.tasks.insert(id, handle);
+        self.clusters.insert(id, cluster_for_reset);
         Self::publish(&self.infos, &tx);
     }
 
@@ -908,6 +922,7 @@ impl Forwards {
     fn stop(&mut self, id: u64, tx: &UnboundedSender<AppEvent>) {
         self.infos.lock().expect("not poisoned").remove(&id);
         let task = self.tasks.remove(&id);
+        self.clusters.remove(&id);
         let (infos, tx) = (self.infos.clone(), tx.clone());
         tokio::spawn(async move {
             if let Some(h) = task {
@@ -921,6 +936,7 @@ impl Forwards {
     /// Stops them all (a context switch or exit), for good.
     fn stop_all(&mut self, tx: &UnboundedSender<AppEvent>) {
         self.infos.lock().expect("not poisoned").clear();
+        self.clusters.clear();
         if self.tasks.is_empty() {
             return;
         }
@@ -1025,9 +1041,11 @@ impl Executor {
             return match result {
                 Ok((cluster, _)) => {
                     self.follow_refused = None;
-                    // The plugin works again: what stays on the old client
-                    // (port-forwards) runs it again on its next request.
+                    // The plugin works again: what stays on an old client
+                    // (port-forwards, on whichever cluster they started)
+                    // runs it again on its next request.
                     self.cluster.reset_exec_failure();
+                    self.forwards.reset_exec_failures(&self.cluster.info().context);
                     self.refeed(cluster)
                 }
                 Err(error) => {
@@ -4419,6 +4437,45 @@ mod tests {
         assert!(app.credentials.is_none());
         assert_eq!(*a.exec_failure.lock().unwrap(), None);
         assert!(forward_echoes(port).await, "a new connection on the forward works");
+    }
+
+    #[tokio::test]
+    async fn every_forward_of_the_context_recovers_after_each_retry() {
+        let a = Arc::new(FakeCluster::new());
+        let (mut exec, mut rx) = executor(a.clone());
+        // Each connect hands out a new cluster, kept here to fail it later.
+        let made: Arc<Mutex<Vec<Arc<FakeCluster>>>> = Arc::default();
+        exec.connector = {
+            let made = made.clone();
+            Arc::new(move |_| {
+                let cluster = Arc::new(FakeCluster::new());
+                made.lock().unwrap().push(cluster.clone());
+                Box::pin(async move { Ok((cluster as Arc<dyn Cluster>, Settings::default())) })
+            })
+        };
+        let mut app = started(&mut exec);
+        exec.run(start_forward(0));
+        let port = loop {
+            if let Some(AppEvent::Forwards(f)) = rx.recv().await {
+                break f[0].local;
+            }
+        };
+        assert!(forward_echoes(port).await);
+        for outage in 0..2 {
+            // A's own token runs out (and, after the first retry, the
+            // cluster in use's too).
+            *a.exec_failure.lock().unwrap() = Some(plugin_failure("kind-dev"));
+            if let Some(current) = made.lock().unwrap().last() {
+                *current.exec_failure.lock().unwrap() = Some(plugin_failure("kind-dev"));
+            }
+            assert!(!forward_echoes(port).await, "outage {outage}");
+            exec.handle(&mut app, AppEvent::Tick(std::time::Instant::now()));
+            exec.run(Effect::RetryCredentials { context: "kind-dev".into() });
+            let event = next_event(&mut rx).await.expect("tried again");
+            exec.handle(&mut app, event);
+            assert_eq!(made.lock().unwrap().len(), outage + 1);
+            assert!(forward_echoes(port).await, "A's forward after outage {outage}");
+        }
     }
 
     #[tokio::test]
