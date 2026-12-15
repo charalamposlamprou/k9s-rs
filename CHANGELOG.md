@@ -1,5 +1,8 @@
 # Changelog
 
+## v0.50.1 — :ctx reads the kubeconfig again when it opens
+- `:ctx` reads the kubeconfig again each time it opens (and on `r` in the picker), so a context added while k9s-rs runs — say by `kind create cluster` / `make cluster-up` — shows up without a restart. The kubeconfig is only read.
+
 ## v0.50.0 — Contexts: pairs beside real contexts, AWS SSO login, delete what you pick
 - `:ctx` lists every cluster that has a user of the same name as a `cluster + user` entry beside your real contexts (not only when the kubeconfig has none), so `make cluster-up` no longer hides your EKS clusters. In memory only.
 - An expired AWS SSO session is recognised: the error says `AWS SSO session expired — L runs aws sso login`, and `L` runs it (with the profile from the kubeconfig user) and reconnects, keeping your views. At startup k9s-rs runs `aws sso login` itself and connects; it only exits if the login fails.
