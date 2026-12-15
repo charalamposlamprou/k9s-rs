@@ -192,7 +192,7 @@ Legend: ✓ has it · **partial** (what is missing) · ✗ doesn't have it · *(
 | Context switch, per-context settings | ✓ (glob `[[context]]`) | ✓ | ✓ (per cluster and per context files) | |
 | Context aliases / EKS ARN shortening | ✓ | ✗ | partial (rename context) | |
 | Fleet summary across contexts | ✗ | ✗ | ✓ `:fleet` (nodes, unhealthy pods, Flux, Argo OutOfSync) | |
-| Exec credential plugins, quiet + login on demand | ✓ (`L`, refresh timing, `interactiveMode`) | partial *(unverified: no documented handling)* | partial (connects; login handling *unverified*) | EKS + SSO |
+| Exec credential plugins, quiet, never a login | ✓ (refresh timing, opens anyway with what to run, retries by itself) | partial *(unverified: no documented handling)* | partial (connects; login handling *unverified*) | EKS + SSO |
 
 ### Config / aliases / hotkeys / plugins
 
@@ -256,7 +256,7 @@ Legend: ✓ has it · **partial** (what is missing) · ✗ doesn't have it · *(
    - promote, full promote, abort and retry, each re-read and version-checked;
    - a revision history with the stable, canary and preview revisions.
 2. **Argo CD history and drift.** Only k9s-rs has deploy history with GitHub/GitLab compare and commit links. Its `D` drift is field-level: it compares only fields Argo set, ignores defaulting and quantity forms, and honours `ignoreDifferences`. sofka's `:diff` is a raw unified diff. k9s has neither. App explain notes the last deploy and the one before it, and app-of-apps children health is included.
-3. **Exec credential plugins.** The plugin runs quietly with a timed refresh (and refreshes after sleep). The `L` login hands over the terminal, `login expired · L` shows in the header, `interactiveMode: Never` is honoured, and a failed refresh isn't retried on every request. This is the EKS + SSO day at work. Neither other tool documents anything comparable.
+3. **Exec credential plugins.** The plugin runs quietly with a timed refresh (and refreshes after sleep). k9s-rs never logs in: a failing plugin doesn't stop the TUI, the header says `✗ can't connect`, an error line says what to run (`aws sso login --profile P` for an SSO profile), the plugin is retried quietly every 10 s, and it connects by itself once that works. A failed refresh isn't retried on every request. This is the EKS + SSO day at work. Neither other tool documents anything comparable.
 4. **Explain depth, and in CLI form.** Explain gives:
    - scheduling failures in numbers (largest node's allocatable, taints, missing nodeSelector labels);
    - what a failing probe checks, and "nothing listens on that port";

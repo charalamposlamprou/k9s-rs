@@ -148,7 +148,7 @@ pub struct FakeCluster {
     terminating: Mutex<HashMap<String, usize>>,
     /// By plural.
     objects: Mutex<HashMap<String, Vec<DynamicObject>>>,
-    /// What `exec_failure` reports: a credential plugin failing on refresh.
+    /// What `exec_failure` reports: a credential plugin failing.
     pub exec_failure: Mutex<Option<super::exec::ExecFailure>>,
     live: broadcast::Sender<(String, WatchEvent)>,
 }
@@ -444,7 +444,7 @@ impl Cluster for FakeCluster {
         self.exec_failure.lock().unwrap().clone()
     }
 
-    fn clear_exec_failure(&self) {
+    fn reset_exec_failure(&self) {
         *self.exec_failure.lock().unwrap() = None;
     }
 
@@ -774,6 +774,10 @@ impl Cluster for FakeCluster {
     ) -> Result<Box<dyn AsyncReadWrite>, ClusterError> {
         if self.port_forward_hanging {
             std::future::pending::<()>().await;
+        }
+        // Its credential plugin fails: every request fails with it.
+        if let Some(failed) = self.exec_failure.lock().unwrap().clone() {
+            return Err(ClusterError::Other(failed.message));
         }
         if let Some(msg) = self.port_forward_stream_error.lock().unwrap().clone() {
             return Ok(Box::new(BrokenStream(msg)));

@@ -225,14 +225,17 @@ pub trait Cluster: Send + Sync + 'static {
     /// The API server's version, e.g. "v1.35.0".
     async fn server_version(&self) -> Result<String, ClusterError>;
 
-    /// The credential plugin's last failure on a token refresh, if any:
-    /// the TUI offers a login (`L`). Only a real cluster has a plugin.
+    /// The credential plugin's failure (on connect or on a token
+    /// refresh), while its requests fail with it: the TUI shows its line
+    /// and connects anew until the plugin works. Only a real cluster has a
+    /// plugin.
     fn exec_failure(&self) -> Option<exec::ExecFailure> {
         None
     }
 
-    /// The user logged in (`L`): requests go through to the plugin again.
-    fn clear_exec_failure(&self) {}
+    /// The plugin works again (the TUI connected anew): what still uses
+    /// this client (port-forwards) runs it again on its next request.
+    fn reset_exec_failure(&self) {}
 
     /// Reads the kubeconfig again (the same source) and compares this
     /// context's connection details with the ones connected with. Only a

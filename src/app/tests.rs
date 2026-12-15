@@ -5593,220 +5593,148 @@ fn a_time_window_reopens_every_container() {
     assert_eq!(top_logs(&app).ended, None);
 }
 
-// ---- credential plugin login (L) --------------------------------------------
+// ---- a failing credential plugin: no login, tried again ----------------------
 
-/// The plugin failed: `switching` on a `:ctx` connect, else on a refresh.
-fn login_needed(context: &str, interactive: bool, switching: bool) -> AppEvent {
-    let after = if switching { crate::app::LoginAfter::Switch } else { crate::app::LoginAfter::Refresh };
-    login_needed_after(context, interactive, after, None)
+const LINE: &str = "AWS credentials expired or missing: run aws sso login --profile dev";
+
+fn credentials_failed(context: &str) -> AppEvent {
+    AppEvent::CredentialsFailed { context: context.into(), line: LINE.into(), timed_out: false }
 }
 
-fn login_needed_after(context: &str, interactive: bool, after: crate::app::LoginAfter, sso: Option<&str>) -> AppEvent {
-    AppEvent::ExecLoginNeeded {
+fn retries(effects: &[Effect]) -> usize {
+    effects.iter().filter(|e| matches!(e, Effect::RetryCredentials { .. })).count()
+}
+
+#[test]
+fn a_failing_plugin_shows_its_line_and_runs_nothing_by_itself() {
+    let mut app = app();
+    let context = app.info.context.clone();
+    assert!(app.update(credentials_failed(&context)).is_empty(), "nothing runs at once");
+    let c = app.credentials.as_ref().unwrap();
+    assert_eq!((c.context.as_str(), c.line.as_str()), (context.as_str(), LINE));
+}
+
+#[test]
+fn l_does_nothing_failing_or_not() {
+    let mut app = app();
+    let context = app.info.context.clone();
+    assert!(type_str(&mut app, "L").is_empty());
+    assert!(app.flash.is_none(), "{:?}", app.flash);
+    app.update(credentials_failed(&context));
+    type_str(&mut app, ":deploy\n");
+    let views = app.views.len();
+    let flash = app.flash.clone();
+    assert!(type_str(&mut app, "L").is_empty());
+    assert_eq!((app.views.len(), &app.flash), (views, &flash));
+    assert!(app.credentials.is_some());
+}
+
+#[test]
+fn the_plugin_is_tried_again_every_10_s_on_the_apps_clock_never_sooner() {
+    let mut app = app();
+    let context = app.info.context.clone();
+    let t0 = Instant::now();
+    app.update(AppEvent::Tick(t0));
+    app.update(credentials_failed(&context));
+    let at = |app: &mut App, ms: u64| retries(&app.update(AppEvent::Tick(t0 + Duration::from_millis(ms))));
+    // Ticks as often as they come: still once per 10 s.
+    let mut tried = Vec::new();
+    for ms in (0..=35_000).step_by(250) {
+        if at(&mut app, ms) > 0 {
+            tried.push(ms);
+        }
+    }
+    assert_eq!(tried, [10_000, 20_000, 30_000]);
+    let [Effect::RetryCredentials { context: c }] = &app.update(AppEvent::Tick(t0 + Duration::from_secs(40)))[..]
+    else {
+        panic!()
+    };
+    assert_eq!(*c, context);
+    // A failed try keeps the clock: not tried again at once.
+    app.update(credentials_failed(&context));
+    assert_eq!(at(&mut app, 40_500), 0);
+    assert_eq!(at(&mut app, 49_999), 0);
+    assert_eq!(at(&mut app, 50_000), 1);
+    // Not while a :ctx is on its way.
+    app.switch_pending = true;
+    assert_eq!(at(&mut app, 70_000), 0);
+}
+
+#[test]
+fn a_plugin_that_timed_out_is_tried_again_after_60_s_doubling_to_10_minutes() {
+    let mut app = app();
+    let context = app.info.context.clone();
+    let t0 = Instant::now();
+    let timed_out = |context: &str| AppEvent::CredentialsFailed {
         context: context.into(),
-        message: "aws: Token has expired and refresh failed".into(),
-        interactive,
-        after,
-        sso: sso.map(str::to_owned),
+        line: "credentials: aws: no credential within 60 s; stopped it".into(),
+        timed_out: true,
+    };
+    // Each try comes back (after its own 60 s) timed out: the waits since.
+    let (mut now, mut waits) = (0u64, Vec::new());
+    app.update(AppEvent::Tick(t0));
+    app.update(timed_out(&context));
+    for _ in 0..7 {
+        let from = now;
+        loop {
+            now += 1;
+            if retries(&app.update(AppEvent::Tick(t0 + Duration::from_secs(now)))) > 0 {
+                break;
+            }
+        }
+        waits.push(now - from);
+        // The try itself takes a minute.
+        now += 60;
+        app.update(AppEvent::Tick(t0 + Duration::from_secs(now)));
+        app.update(timed_out(&context));
+    }
+    assert_eq!(waits, [60, 120, 240, 480, 600, 600, 600]);
+    // Another failure: back to every 10 s.
+    app.update(credentials_failed(&context));
+    assert_eq!(retries(&app.update(AppEvent::Tick(t0 + Duration::from_secs(now + 9)))), 0);
+    assert_eq!(retries(&app.update(AppEvent::Tick(t0 + Duration::from_secs(now + 10)))), 1);
+}
+
+#[test]
+fn a_startup_failure_is_tried_10_s_after_the_first_tick() {
+    let mut app = app();
+    let context = app.info.context.clone();
+    // Before any tick: the app has no clock yet.
+    app.update(credentials_failed(&context));
+    let t0 = Instant::now();
+    assert_eq!(retries(&app.update(AppEvent::Tick(t0))), 0);
+    assert_eq!(retries(&app.update(AppEvent::Tick(t0 + Duration::from_secs(9)))), 0);
+    assert_eq!(retries(&app.update(AppEvent::Tick(t0 + Duration::from_secs(10)))), 1);
+}
+
+#[test]
+fn connected_anew_the_line_goes_with_a_flash_and_the_views_stay() {
+    let mut app = app();
+    let context = app.info.context.clone();
+    type_str(&mut app, ":deploy\n");
+    let views = app.views.len();
+    app.update(credentials_failed(&context));
+    let info = app.info.clone();
+    app.update(AppEvent::Reconnected { info, contexts: Vec::new() });
+    assert!(app.credentials.is_none());
+    let flash = app.flash.as_ref().unwrap();
+    assert!(!flash.is_error() && flash.text == format!("connected to {context}"), "{flash:?}");
+    assert_eq!(app.views.len(), views);
+    assert_eq!(top_table(&app).kind.plural, "deployments");
+    // Nothing more is tried.
+    let t0 = Instant::now();
+    for s in 0..30 {
+        assert_eq!(retries(&app.update(AppEvent::Tick(t0 + Duration::from_secs(s)))), 0);
     }
 }
 
 #[test]
-fn an_expired_aws_sso_session_offers_aws_sso_login_on_l() {
-    use crate::app::LoginAfter;
+fn another_contexts_failure_is_not_this_ones() {
     let mut app = app();
-    let context = app.info.context.clone();
-    type_str(&mut app, ":deploy\n");
-    let views = app.views.len();
-    app.update(login_needed_after(&context, true, LoginAfter::Refresh, Some("aws sso login --profile dev")));
-    let flash = app.flash.as_ref().unwrap();
-    assert!(flash.is_error(), "{flash:?}");
-    assert_eq!(flash.text, "AWS SSO session expired — L runs aws sso login --profile dev");
-    let effects = type_str(&mut app, "L");
-    let [Effect::ExecLogin { context: c, sso: Some(fix) }] = &effects[..] else { panic!("{effects:?}") };
-    assert_eq!((c.as_str(), fix.as_str()), (context.as_str(), "aws sso login --profile dev"));
-    // Failed: its own words.
-    app.update(AppEvent::LoggedIn { context: context.clone(), result: Err("aws sso login failed (exit 1)".into()) });
-    let flash = app.flash.as_ref().unwrap();
-    assert!(flash.is_error() && flash.text == "aws sso login failed (exit 1)", "{flash:?}");
-    assert!(app.exec_login.is_some(), "still pending");
-    // Logged in: the same client lets requests through again; the views stay.
-    let effects = app.update(AppEvent::LoggedIn { context: context.clone(), result: Ok(()) });
-    assert!(matches!(&effects[..], [Effect::ClearExecFailure]), "{effects:?}");
-    assert_eq!(app.views.len(), views);
-}
-
-#[test]
-fn an_sso_login_runs_even_when_the_plugin_may_not_have_the_terminal() {
-    use crate::app::LoginAfter;
-    let mut app = app();
-    let context = app.info.context.clone();
-    app.update(login_needed_after(&context, false, LoginAfter::Refresh, Some("aws sso login")));
-    assert_eq!(app.flash.as_ref().unwrap().text, "AWS SSO session expired — L runs aws sso login");
-    let effects = type_str(&mut app, "L");
-    assert!(matches!(&effects[..], [Effect::ExecLogin { sso: Some(_), .. }]), "{effects:?}");
-}
-
-#[test]
-fn an_sso_login_after_a_failed_ctx_connects_as_that_ctx() {
-    use crate::app::LoginAfter;
-    let mut app = App::picker(FakeCluster::new().contexts_list(), false, None, Default::default());
-    app.start();
-    let effects = app.update(key(KeyCode::Enter));
-    let [Effect::SwitchContext(name)] = &effects[..] else { panic!("{effects:?}") };
-    let name = name.clone();
-    app.update(login_needed_after(&name, true, LoginAfter::Switch, Some("aws sso login")));
-    assert_eq!(
-        app.flash.as_ref().unwrap().text,
-        format!("switching to {name}: AWS SSO session expired — L runs aws sso login")
-    );
-    let effects = type_str(&mut app, "L");
-    assert!(matches!(&effects[..], [Effect::ExecLogin { sso: Some(_), .. }]), "{effects:?}");
-    let effects = app.update(AppEvent::LoggedIn { context: name.clone(), result: Ok(()) });
-    assert!(matches!(&effects[..], [Effect::SwitchContext(c)] if *c == name), "{effects:?}");
-}
-
-#[test]
-fn a_login_after_a_failed_kubeconfig_follow_reconnects_keeping_the_views() {
-    use crate::app::LoginAfter;
-    let mut app = app();
-    let context = app.info.context.clone();
-    type_str(&mut app, ":deploy\n");
-    let views = app.views.len();
-    app.update(login_needed_after(&context, true, LoginAfter::Follow, None));
-    assert_eq!(
-        app.flash.as_ref().unwrap().text,
-        format!("reconnecting to {context}: aws: Token has expired and refresh failed (L log in)")
-    );
-    // The connected cluster's own breaker says nothing of it.
-    app.update(AppEvent::ExecLoginCleared);
-    assert!(app.exec_login.is_some());
-    let effects = type_str(&mut app, "L");
-    assert!(matches!(&effects[..], [Effect::ExecLogin { sso: None, .. }]), "{effects:?}");
-    let effects = app.update(AppEvent::LoggedIn { context: context.clone(), result: Ok(()) });
-    assert!(matches!(&effects[..], [Effect::Reconnect { context: c }] if *c == context), "{effects:?}");
-    assert_eq!(app.views.len(), views);
-    assert_eq!(top_table(&app).kind.plural, "deployments");
-    // And with SSO.
-    app.update(login_needed_after(&context, true, LoginAfter::Follow, Some("aws sso login")));
-    assert_eq!(
-        app.flash.as_ref().unwrap().text,
-        format!("reconnecting to {context}: AWS SSO session expired — L runs aws sso login")
-    );
-    let effects = app.update(AppEvent::LoggedIn { context: context.clone(), result: Ok(()) });
-    assert!(matches!(&effects[..], [Effect::Reconnect { .. }]), "{effects:?}");
-    assert_eq!(app.views.len(), views);
-}
-
-#[test]
-fn a_failed_credential_plugin_flashes_its_message_and_offers_l() {
-    let mut app = app();
-    let context = app.info.context.clone();
-    assert!(app.update(login_needed(&context, true, false)).is_empty(), "nothing runs by itself");
-    let flash = app.flash.as_ref().unwrap();
-    assert!(flash.is_error(), "{flash:?}");
-    assert_eq!(flash.text, "aws: Token has expired and refresh failed (L log in)");
-    assert_eq!(app.exec_login.as_ref().map(|l| l.context.as_str()), Some(context.as_str()));
-}
-
-#[test]
-fn l_suspends_and_logs_in_while_a_login_is_pending() {
-    let mut app = app();
-    let context = app.info.context.clone();
-    app.update(login_needed(&context, true, false));
-    let effects = type_str(&mut app, "L");
-    assert!(matches!(&effects[..], [Effect::ExecLogin { context: c, sso: None }] if *c == context), "{effects:?}");
-    assert!(effects[0].takes_terminal(), "the TUI is suspended for it");
-}
-
-#[test]
-fn l_without_a_pending_login_does_nothing_but_say_so() {
-    let mut app = app();
-    assert!(type_str(&mut app, "L").is_empty());
-    assert_eq!(app.flash.as_ref().unwrap().text, "no login needed");
-}
-
-#[test]
-fn l_never_runs_a_non_interactive_plugin() {
-    let mut app = app();
-    let context = app.info.context.clone();
-    app.update(login_needed(&context, false, false));
-    assert!(!app.flash.as_ref().unwrap().text.contains("L log in"), "L isn't offered");
-    assert!(type_str(&mut app, "L").is_empty());
-    let flash = app.flash.as_ref().unwrap();
-    assert!(flash.text.contains("non-interactive"), "{flash:?}");
-}
-
-#[test]
-fn a_login_after_a_refresh_failure_keeps_the_views_and_a_failed_one_waits_for_l() {
-    let mut app = app();
-    let context = app.info.context.clone();
-    type_str(&mut app, ":deploy\n");
-    let views = app.views.len();
-    app.update(login_needed(&context, true, false));
-    // Failed: one error, nothing retried until L is pressed again.
-    let effects = app.update(AppEvent::LoggedIn { context: context.clone(), result: Err("aws exited with 1".into()) });
-    assert!(effects.is_empty(), "{effects:?}");
-    assert!(app.flash.as_ref().unwrap().is_error());
-    assert!(app.flash.as_ref().unwrap().text.contains("aws exited with 1"));
-    assert!(app.exec_login.is_some(), "still pending");
-    assert!(app.update(AppEvent::Tick(Instant::now())).iter().all(|e| !matches!(e, Effect::ExecLogin { .. })));
-    let effects = type_str(&mut app, "L");
-    assert!(matches!(&effects[..], [Effect::ExecLogin { .. }]), "{effects:?}");
-    // Logged in: the client lets requests through again; no reconnect, the
-    // views stay and their watches recover by themselves.
-    let effects = app.update(AppEvent::LoggedIn { context: context.clone(), result: Ok(()) });
-    assert!(matches!(&effects[..], [Effect::ClearExecFailure]), "{effects:?}");
-    assert!(app.exec_login.is_none());
-    assert_eq!(app.views.len(), views);
-    assert_eq!(top_table(&app).kind.plural, "deployments");
-}
-
-#[test]
-fn a_ctx_switch_whose_plugin_fails_offers_a_login_to_that_context() {
-    let mut app = App::picker(FakeCluster::new().contexts_list(), false, None, Default::default());
-    app.start();
-    let effects = app.update(key(KeyCode::Enter));
-    let [Effect::SwitchContext(name)] = &effects[..] else { panic!("{effects:?}") };
-    let name = name.clone();
-    app.update(login_needed(&name, true, true));
-    assert!(!app.switch_pending);
-    let flash = app.flash.as_ref().unwrap();
-    assert!(flash.text.starts_with(&format!("switching to {name}: aws: Token has expired")), "{flash:?}");
-    assert_eq!(top_table(&app).title(), "contexts", "the picker stays");
-    let effects = type_str(&mut app, "L");
-    assert!(matches!(&effects[..], [Effect::ExecLogin { context, .. }] if *context == name), "{effects:?}");
-    // No client yet: the login is followed by the connect.
-    let effects = app.update(AppEvent::LoggedIn { context: name.clone(), result: Ok(()) });
-    assert!(matches!(&effects[..], [Effect::SwitchContext(c)] if *c == name), "{effects:?}");
-}
-
-#[test]
-fn a_refresh_failure_during_a_ctx_switch_leaves_the_switch_alone() {
-    let mut app = app();
-    app.contexts = FakeCluster::new().contexts_list();
-    let other = app.contexts.iter().find(|c| c.context != app.info.context).unwrap().context.clone();
-    let effects = type_str(&mut app, &format!(":ctx {other}\n"));
-    assert!(effects.iter().any(|e| matches!(e, Effect::SwitchContext(_))), "{effects:?}");
-    assert!(app.switch_pending);
-    app.reloaded_mid_switch = true;
-    let current = app.info.context.clone();
-    app.update(login_needed(&current, true, false));
-    assert!(app.switch_pending && app.reloaded_mid_switch, "the switch in flight is untouched");
-    let flash = app.flash.as_ref().unwrap();
-    assert_eq!(flash.text, "aws: Token has expired and refresh failed (L log in)");
-}
-
-#[test]
-fn a_cleared_failure_takes_the_l_hint_away_but_not_a_failed_switchs() {
-    let mut app = app();
-    let context = app.info.context.clone();
-    app.update(login_needed(&context, true, false));
-    app.update(AppEvent::ExecLoginCleared);
-    assert!(app.exec_login.is_none());
-    app.update(login_needed("eks", true, true));
-    app.update(AppEvent::ExecLoginCleared);
-    assert!(app.exec_login.is_some(), "a failed :ctx has no client to recover");
+    app.update(credentials_failed("eks"));
+    assert!(app.credentials.is_none());
+    app.update(AppEvent::CredentialsWork);
+    assert!(app.flash.is_none(), "{:?}", app.flash);
 }
 
 #[test]
@@ -10318,46 +10246,13 @@ mod kubeconfig_follow {
         let auth = VersionError { message: "Unauthorized".into(), unreachable: false };
         app.update(AppEvent::ServerVersion(Err(auth)));
         assert_eq!(follows(&app.update(refused())), 0);
-        // Nor while a plugin login is pending.
-        let login = |after| ExecLogin {
+        // Nor while the credential plugin fails: it is tried again anyway.
+        app.update(AppEvent::CredentialsFailed {
             context: "kind-dev".into(),
-            message: "expired".into(),
-            interactive: true,
-            after,
-            sso: None,
-        };
-        app.exec_login = Some(login(crate::app::LoginAfter::Refresh));
+            line: "credentials: x".into(),
+            timed_out: false,
+        });
         assert_eq!(follows(&app.update(refused())), 0);
-    }
-
-    #[test]
-    fn a_login_offered_after_a_failed_follow_does_not_stop_later_follows() {
-        let mut app = app();
-        let t0 = Instant::now();
-        app.update(AppEvent::Tick(t0));
-        app.update(refused());
-        assert_eq!(follows(&app.update(refused())), 1);
-        app.update(AppEvent::ExecLoginNeeded {
-            context: "kind-dev".into(),
-            message: "aws: Token has expired and refresh failed".into(),
-            interactive: true,
-            after: crate::app::LoginAfter::Follow,
-            sso: Some("aws sso login".into()),
-        });
-        assert!(app.exec_login.is_some());
-        app.update(AppEvent::Tick(t0 + Duration::from_secs(5)));
-        assert_eq!(follows(&app.update(refused())), 1, "the next change is still followed");
-        // A failed login doesn't stop it either.
-        app.update(AppEvent::LoggedIn {
-            context: "kind-dev".into(),
-            result: Err("aws sso login failed (exit 1)".into()),
-        });
-        app.update(AppEvent::Tick(t0 + Duration::from_secs(10)));
-        assert_eq!(follows(&app.update(refused())), 1);
-        // A reconnect (by a later follow) ends the login.
-        let info = app.info.clone();
-        app.update(AppEvent::Reconnected { info, contexts: Vec::new() });
-        assert!(app.exec_login.is_none());
     }
 
     #[test]

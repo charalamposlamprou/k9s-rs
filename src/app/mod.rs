@@ -106,41 +106,27 @@ fn usage_kind(t: &TableView) -> Option<UsageKind> {
     }
 }
 
-/// A credential plugin that failed, for `L` to run with the terminal.
+/// The current context's credential plugin fails: the line shown until
+/// it works, and when it was last tried (on the app's clock). k9s-rs
+/// never logs in: it tries the plugin again, quietly, every
+/// [`CREDENTIALS_RETRY`] (less often after a timeout), by connecting anew.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ExecLogin {
+pub struct CredentialFailure {
     pub context: String,
-    /// Its own first error line.
-    pub message: String,
-    /// The kubeconfig lets it be interactive.
-    pub interactive: bool,
-    /// What it failed, so what follows a login.
-    pub after: LoginAfter,
-    /// Its AWS SSO session ran out: `L` runs this (`aws sso login
-    /// --profile P`) rather than the plugin.
-    pub sso: Option<String>,
+    /// [`crate::cluster::exec::ExecFailure::line`].
+    pub line: String,
+    /// `None` until the first tick after it failed.
+    pub tried: Option<Instant>,
+    /// How long after `tried` it is tried again.
+    pub wait: Duration,
 }
 
-impl ExecLogin {
-    /// `L` can do something: run the plugin (the kubeconfig lets it have
-    /// the terminal), or `aws sso login`, a command of its own.
-    pub fn offered(&self) -> bool {
-        self.interactive || self.sso.is_some()
-    }
-}
-
-/// What a credential plugin failed, so what a login is followed by.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LoginAfter {
-    /// The connected cluster's token refresh: its client just lets
-    /// requests through again; the views stay.
-    Refresh,
-    /// A `:ctx` connect, so there's no client yet: the connect follows.
-    Switch,
-    /// Reconnecting to the same context as the kubeconfig now has it: the
-    /// reconnect follows, keeping the views.
-    Follow,
-}
+/// How often a failing credential plugin is tried again, at most.
+pub const CREDENTIALS_RETRY: Duration = Duration::from_secs(10);
+/// After a try that ran out of time (a plugin waiting for a browser
+/// login): the first wait, doubled after each such try up to the most.
+pub const SLOW_RETRY: Duration = Duration::from_secs(60);
+pub const SLOW_RETRY_MAX: Duration = Duration::from_secs(600);
 
 /// Why the server version couldn't be read. `unreachable`: nothing
 /// answered (refused, unreachable, DNS, TLS), as opposed to a refusal or a
@@ -163,13 +149,17 @@ pub struct Connected {
     pub generation: u64,
     pub result: Result<(Arc<dyn Cluster>, Settings), String>,
     pub remembered: Remembered,
-    /// The connect failed because the context's credential plugin did: a
-    /// login (`L`) is offered instead of a plain failure.
+    /// The context's credential plugin failed: the connect's own error,
+    /// or the failure the (lenient) cluster's requests fail with.
     pub exec_failure: Option<crate::cluster::exec::ExecFailure>,
     /// Not a `:ctx`: the same context, reconnected because the kubeconfig
     /// moved it ([`Effect::FollowKubeconfig`]) to these details (their
     /// fingerprint); the views are kept.
     pub follow: Option<u64>,
+    /// Not a `:ctx`: the same context, connected anew to try its failing
+    /// credential plugin again ([`Effect::RetryCredentials`]); the views
+    /// are kept.
+    pub retry: bool,
 }
 
 impl std::fmt::Debug for Connected {
@@ -239,7 +229,7 @@ pub enum AppEvent {
     /// they couldn't be).
     ContextsRead(Result<Vec<ClusterInfo>, String>),
     /// Connecting with the kubeconfig's new details for the context failed
-    /// (not its credential plugin: that offers a login).
+    /// (not its credential plugin: that is [`AppEvent::CredentialsFailed`]).
     FollowFailed {
         context: String,
         error: String,
@@ -365,29 +355,19 @@ pub enum AppEvent {
         remembered: Remembered,
     },
     ContextFailed(String),
-    /// A context's credential plugin failed, quietly: on a `:ctx` connect,
-    /// or on a token refresh mid-session. `message` is its own first error
-    /// line; `interactive`: the kubeconfig lets it have the terminal, so
-    /// `L` can run it for a login. `after`: what it failed (a `:ctx`
-    /// connect or a reconnect, from the runtime's adopt; a refresh, from a
-    /// tick). `sso`: the `aws sso login` that fixes it, if that's why.
-    ExecLoginNeeded {
+    /// The current context's credential plugin fails (on connect, on a
+    /// token refresh, or tried again): `line` shows until it works.
+    CredentialsFailed {
         context: String,
-        message: String,
-        interactive: bool,
-        after: LoginAfter,
-        sso: Option<String>,
+        line: String,
+        /// The plugin ran out of time (a login it waits for): tried again
+        /// less often.
+        timed_out: bool,
     },
-    /// The connected cluster's plugin works again (a request got through,
-    /// e.g. after a login outside k9s-rs): `L` isn't needed any more.
-    ExecLoginCleared,
+    /// The connected cluster's plugin works again (a request got through).
+    CredentialsWork,
     /// SIGINT while the TUI is up (not during a takeover): quit, as `q`.
     Interrupt,
-    /// Back from running a credential plugin with the terminal (`L`).
-    LoggedIn {
-        context: String,
-        result: Result<(), String>,
-    },
     /// A `:ctx` connect came back. For the runtime only: it adopts the
     /// cluster if this is still the newest switch, and tells the app with
     /// `ContextSwitched` or `ContextFailed`.
@@ -813,23 +793,12 @@ pub enum Effect {
     EditConfig {
         path: std::path::PathBuf,
     },
-    /// Runs the context's credential plugin with the terminal (the TUI
-    /// suspended) so the user can log in; comes back as
-    /// [`AppEvent::LoggedIn`].
-    ExecLogin {
-        context: String,
-        /// `aws sso login …` to run instead of the plugin.
-        sso: Option<String>,
-    },
-    /// After a login following a failed kubeconfig follow: connects to
-    /// `context` again as the kubeconfig now has it, keeping the views
-    /// (answered as [`AppEvent::Reconnected`] or a failure).
-    Reconnect {
+    /// Connects to `context` anew, to try its failing credential plugin
+    /// again, quietly; the views are kept (answered as
+    /// [`AppEvent::Reconnected`] or [`AppEvent::CredentialsFailed`]).
+    RetryCredentials {
         context: String,
     },
-    /// After a login: the current cluster's client lets requests reach the
-    /// plugin again (its breaker closes); watches recover by themselves.
-    ClearExecFailure,
     /// Puts text on the clipboard; reports the result as [`AppEvent::Done`],
     /// `note` after it (why a revision was copied rather than a link).
     Copy {
@@ -897,14 +866,7 @@ pub enum Effect {
 impl Effect {
     /// Runs with the TUI suspended, on the UI thread.
     pub fn takes_terminal(&self) -> bool {
-        matches!(
-            self,
-            Effect::Edit(..)
-                | Effect::Shell(_)
-                | Effect::PvcShell { .. }
-                | Effect::EditConfig { .. }
-                | Effect::ExecLogin { .. }
-        )
+        matches!(self, Effect::Edit(..) | Effect::Shell(_) | Effect::PvcShell { .. } | Effect::EditConfig { .. })
     }
 }
 
@@ -1050,9 +1012,8 @@ pub struct App {
     context_gone_told: bool,
     /// The server version is being asked for (until it answers).
     version_asked: bool,
-    /// A credential plugin failed and a login may fix it: `L` runs it.
-    /// Cleared by a login or a new connection.
-    pub exec_login: Option<ExecLogin>,
+    /// The current context's credential plugin fails: shown until it works.
+    pub credentials: Option<CredentialFailure>,
     /// The config as it applies to this context.
     pub settings: Settings,
     pub server_version: ServerVersion,
@@ -1154,7 +1115,7 @@ impl App {
             kubeconfig_checked: None,
             context_gone_told: false,
             version_asked: false,
-            exec_login: None,
+            credentials: None,
             settings: Settings { readonly, ..Settings::default() },
             server_version: ServerVersion::Loading,
             registry: Registry::builtin(),
@@ -1497,7 +1458,9 @@ impl App {
                 }
                 // Ages moved on.
                 self.dirty = true;
-                return self.poll_usage(clock);
+                let mut effects = self.poll_usage(clock);
+                effects.extend(self.retry_credentials(clock));
+                return effects;
             }
             AppEvent::ServerVersion(res) => {
                 self.dirty = true;
@@ -1831,59 +1794,29 @@ impl App {
                 (self.switch_pending, self.reloaded_mid_switch) = (false, false);
                 self.flash_error(format!("switching context: {e}"));
             }
-            AppEvent::ExecLoginNeeded { context, message, interactive, after, sso } => {
-                let mut text = match &sso {
-                    Some(fix) => format!("{} — L runs {fix}", crate::cluster::exec::SSO_EXPIRED),
-                    None if interactive => format!("{message} (L log in)"),
-                    None => message.clone(),
-                };
-                match after {
-                    LoginAfter::Refresh => {}
-                    // Only the switch's own answer ends it: a refresh failure
-                    // of the cluster in use can arrive while a `:ctx` is out.
-                    LoginAfter::Switch => {
-                        (self.switch_pending, self.reloaded_mid_switch) = (false, false);
-                        text = format!("switching to {context}: {text}");
-                    }
-                    LoginAfter::Follow => text = format!("reconnecting to {context}: {text}"),
+            AppEvent::CredentialsFailed { context, line, timed_out } => {
+                // A failure of a context since left says nothing now.
+                if context == self.info.context {
+                    let before = self.credentials.as_ref().filter(|c| c.context == context);
+                    // Counted from now: a try that took a minute waits its
+                    // full time again.
+                    let tried = self.clock.or(before.and_then(|c| c.tried));
+                    let wait = match (timed_out, before.map(|c| c.wait)) {
+                        (false, _) => CREDENTIALS_RETRY,
+                        (true, Some(w)) if w >= SLOW_RETRY => (w * 2).min(SLOW_RETRY_MAX),
+                        (true, _) => SLOW_RETRY,
+                    };
+                    self.credentials = Some(CredentialFailure { context, line, tried, wait });
+                    self.dirty = true;
                 }
-                self.flash_error(text);
-                self.exec_login = Some(ExecLogin { context, message, interactive, after, sso });
             }
             AppEvent::Interrupt => {
                 self.quit = true;
                 return Vec::new();
             }
-            AppEvent::ExecLoginCleared => {
-                if self
-                    .exec_login
-                    .as_ref()
-                    .is_some_and(|l| l.after == LoginAfter::Refresh && l.context == self.info.context)
-                {
-                    self.exec_login = None;
-                    self.dirty = true;
-                }
-            }
-            AppEvent::LoggedIn { context, result } => {
-                let pending = self.exec_login.as_ref().filter(|l| l.context == context);
-                let after = pending.map_or(LoginAfter::Refresh, |l| l.after);
-                let sso = pending.is_some_and(|l| l.sso.is_some());
-                match result {
-                    Ok(()) => {
-                        self.exec_login = None;
-                        if context != self.info.context || after == LoginAfter::Switch {
-                            return self.switch_context(&context);
-                        }
-                        if after == LoginAfter::Follow {
-                            self.flash_info(format!("logged in: reconnecting to {context}…"));
-                            return vec![Effect::Reconnect { context }];
-                        }
-                        self.flash_info(format!("logged in to {context}"));
-                        return vec![Effect::ClearExecFailure];
-                    }
-                    // Its own words: `aws sso login failed (exit N)`.
-                    Err(e) if sso => self.flash_error(e),
-                    Err(e) => self.flash_error(format!("logging in to {context}: {e} (L to try again)")),
+            AppEvent::CredentialsWork => {
+                if self.credentials.take().is_some() {
+                    self.flash_info(format!("connected to {}", self.info.context));
                 }
             }
             AppEvent::ConfigReloaded { config, warnings, help_updated } => {
@@ -2321,9 +2254,6 @@ impl App {
     }
 
     fn table_action(&mut self, action: Action) -> Vec<Effect> {
-        if action == Action::Login {
-            return self.exec_login();
-        }
         let mode = self.top_table().map(|t| t.mode.clone());
         let keyed = match mode {
             Some(TableMode::AppHistory { .. }) => self.history_key(action),
@@ -4942,21 +4872,25 @@ impl App {
         vec![Effect::ReadContexts]
     }
 
-    /// `L`: runs the failed credential plugin with the terminal, once per
-    /// press, and only when the kubeconfig lets it be interactive.
-    fn exec_login(&mut self) -> Vec<Effect> {
-        match &self.exec_login {
-            None => self.flash_info("no login needed"),
-            Some(l) if !l.offered() => {
-                let text = format!(
-                    "{}'s credential plugin is non-interactive (interactiveMode: Never): log in outside k9s-rs, then :ctx {}",
-                    l.context, l.context
-                );
-                self.flash_warn(text);
+    /// The current context's credential plugin fails: it is tried again
+    /// (by connecting anew) every [`CREDENTIALS_RETRY`] on the app's
+    /// clock, never more often; not while a `:ctx` is on its way.
+    fn retry_credentials(&mut self, now: Instant) -> Vec<Effect> {
+        let Some(failure) = self.credentials.as_mut().filter(|c| c.context == self.info.context) else {
+            return Vec::new();
+        };
+        match failure.tried {
+            Some(last) if now.saturating_duration_since(last) < failure.wait => Vec::new(),
+            None => {
+                failure.tried = Some(now);
+                Vec::new()
             }
-            Some(l) => return vec![Effect::ExecLogin { context: l.context.clone(), sso: l.sso.clone() }],
+            Some(_) if self.switch_pending => Vec::new(),
+            Some(_) => {
+                failure.tried = Some(now);
+                vec![Effect::RetryCredentials { context: failure.context.clone() }]
+            }
         }
-        Vec::new()
     }
 
     fn switch_context(&mut self, name: &str) -> Vec<Effect> {
@@ -4987,15 +4921,14 @@ impl App {
     /// After a failed connect: reads the kubeconfig again, in case the
     /// cluster moved, from the second failure in a row on, at most every
     /// [`FOLLOW_EVERY`] (as of the ticks: the App never reads the clock).
-    /// Not while a `:ctx` or a plugin login is pending (but for one after
-    /// a failed follow).
+    /// Not while a `:ctx` is pending, nor while the credential plugin
+    /// fails: that is tried again by connecting anew, which reads the
+    /// kubeconfig too.
     fn follow_kubeconfig(&mut self) -> Vec<Effect> {
         let Some(now) = self.clock else { return Vec::new() };
         let due = self.kubeconfig_checked.is_none_or(|last| now.saturating_duration_since(last) >= FOLLOW_EVERY);
-        // A login for a failed follow doesn't stop the next change being
-        // followed (the same details aren't tried again).
-        let login = self.exec_login.as_ref().is_some_and(|l| l.after != LoginAfter::Follow);
-        if self.unreachable_streak < FOLLOW_AFTER || !due || self.switch_pending || login {
+        let failing = self.credentials.is_some();
+        if self.unreachable_streak < FOLLOW_AFTER || !due || self.switch_pending || failing {
             return Vec::new();
         }
         self.kubeconfig_checked = Some(now);
@@ -5013,9 +4946,8 @@ impl App {
         self.info = info;
         self.contexts = contexts;
         (self.unreachable_streak, self.kubeconfig_checked, self.context_gone_told) = (0, None, false);
-        if self.exec_login.as_ref().is_some_and(|l| l.after == LoginAfter::Follow) {
-            self.exec_login = None;
-        }
+        // Connected anew: the plugin worked.
+        let credentials = self.credentials.take().is_some();
         self.server_version = ServerVersion::Loading;
         self.version_asked = true;
         // Their feeds start over there, and report only a failure.
@@ -5031,7 +4963,10 @@ impl App {
                 _ => {}
             }
         }
-        self.flash_info(format!("kubeconfig changed: reconnected to {} ({server})", self.info.context));
+        match credentials {
+            true => self.flash_info(format!("connected to {}", self.info.context)),
+            false => self.flash_info(format!("kubeconfig changed: reconnected to {} ({server})", self.info.context)),
+        }
         let mut effects = vec![
             Effect::FetchServerVersion,
             Effect::Discover,
