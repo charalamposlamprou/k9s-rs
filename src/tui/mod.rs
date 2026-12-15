@@ -17,9 +17,9 @@ mod suspend;
 use std::collections::{BTreeMap, HashMap};
 use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use crossterm::event;
@@ -246,6 +246,11 @@ pub fn prepare_while_detecting<T: Send + 'static>(
 /// `dark_background` is what [`background::detect`] found (dark if it
 /// found nothing), for the `auto` skin on every `:ctx`. `config` is the
 /// connector's: a config saved from `:config` is put there.
+///
+/// Returns the exit status to end with, if not 0: 128 + the signal's
+/// number after a SIGTERM or SIGHUP, [`TERMINAL_GONE`] when the terminal
+/// went away. Either way the teardown ran first (helper pods deleted,
+/// state saved).
 #[allow(clippy::too_many_arguments)]
 pub fn run(
     rt: &Runtime,
@@ -256,7 +261,7 @@ pub fn run(
     memory: Memory,
     dark_background: bool,
     config: SharedConfig,
-) -> Result<()> {
+) -> Result<Option<i32>> {
     // Restore the terminal before the panic message prints, or it lands in
     // the alternate screen in raw mode and the shell is left unusable.
     let prev = std::panic::take_hook();
@@ -279,7 +284,26 @@ pub fn run(
     let _guard = TuiGuard;
     let mut term = Terminal::new(CrosstermBackend::new(io::stdout()))?;
     let kubeconfig = Arc::new(kubeconfig);
-    rt.block_on(event_loop(&mut term, cluster, connector, kubeconfig, sigint, app, memory, dark_background, config))
+    let ending = Arc::new(AtomicI32::new(0));
+    let res = rt.block_on(event_loop(
+        &mut term,
+        cluster,
+        connector,
+        kubeconfig,
+        sigint,
+        app,
+        memory,
+        dark_background,
+        config,
+        ending.clone(),
+    ));
+    // ratatui's drop shows the cursor, and on failing `eprintln!`s, which
+    // panics when stderr is a terminal that is gone. `leave_tui` showed
+    // it already, if it could.
+    if terminal_gone() {
+        std::mem::forget(term);
+    }
+    res.map(|()| Some(ending.load(Ordering::SeqCst)).filter(|&c| c != 0))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -293,6 +317,7 @@ async fn event_loop(
     mut memory: Memory,
     dark_background: bool,
     config: SharedConfig,
+    ending: Arc<AtomicI32>,
 ) -> Result<()> {
     let (tx, mut rx) = mpsc::unbounded_channel();
     // Never waited on: it ends by itself within seconds, and says nothing
@@ -300,7 +325,7 @@ async fn event_loop(
     if let Some(due) = memory.update.take() {
         tokio::spawn(crate::update::check(due, env!("CARGO_PKG_VERSION"), tx.clone()));
     }
-    let mut input = Some(InputThread::start(tx.clone()));
+    let mut input = Some(InputThread::start(tx.clone(), ending.clone()));
     let ticker = spawn_ticker(tx.clone());
     let taken_over = Arc::new(AtomicBool::new(false));
     let interrupts = tokio::spawn(forward_interrupts(sigint, tx.clone(), taken_over.clone()));
@@ -308,9 +333,14 @@ async fn event_loop(
     let terminations = {
         use tokio::signal::unix::{SignalKind, signal};
         match (signal(SignalKind::terminate()), signal(SignalKind::hangup())) {
-            (Ok(term), Ok(hup)) => {
-                Some(tokio::spawn(forward_terminations(term, hup, tx.clone(), taken_over.clone(), helpers.clone())))
-            }
+            (Ok(term), Ok(hup)) => Some(tokio::spawn(forward_terminations(
+                term,
+                hup,
+                tx.clone(),
+                taken_over.clone(),
+                helpers.clone(),
+                ending.clone(),
+            ))),
             (Err(e), _) | (_, Err(e)) => {
                 tracing::warn!("SIGTERM/SIGHUP not handled: {e}");
                 None
@@ -353,7 +383,7 @@ async fn event_loop(
     'events: loop {
         if app.take_dirty() {
             if let Err(e) = term.draw(|f| ui::draw(f, &mut app)) {
-                res = Err(e.into());
+                res = gone_or(e, &ending);
                 break;
             }
             if panic_after_draw {
@@ -417,15 +447,17 @@ async fn event_loop(
                 tracing::warn!("{e}");
             }
             if let Err(e) = resume(term) {
-                tracing::error!("restoring the TUI: {e}");
                 // Out through the cleanup below: helper pods are deleted.
-                res = Err(e.into());
+                res = gone_or(e, &ending);
+                if let Err(e) = &res {
+                    tracing::error!("restoring the TUI: {e}");
+                }
                 break 'events;
             }
             if let Err(e) = title_from_takeover(&mut io::stdout(), saved, exec.title.as_deref()) {
                 tracing::warn!("setting the terminal title: {e}");
             }
-            input = Some(InputThread::start(tx.clone()));
+            input = Some(InputThread::start(tx.clone(), ending.clone()));
             taken_over.store(false, Ordering::SeqCst);
             exec.handle(&mut app, event);
             if let Some(path) = edited_config {
@@ -459,6 +491,17 @@ async fn event_loop(
     // The last namespace change should make it to disk.
     exec.saver.flush().await;
     res
+}
+
+/// A failed write to the terminal: an error, unless the terminal is gone,
+/// which quits as [`TERMINAL_GONE`].
+fn gone_or(e: io::Error, ending: &AtomicI32) -> Result<()> {
+    if !terminal_gone() {
+        return Err(e.into());
+    }
+    tracing::warn!("the terminal is gone ({e}): quitting");
+    let _ = ending.compare_exchange(0, TERMINAL_GONE, Ordering::SeqCst, Ordering::SeqCst);
+    Ok(())
 }
 
 /// Issues the startup effects (the first requests), and only then queues
@@ -506,36 +549,98 @@ fn config_edited(shared: &SharedConfig, path: &std::path::Path, res: Result<susp
     }
 }
 
+/// The exit status when the terminal goes away (its window or tab closed):
+/// a hangup's, as the SIGHUP that usually comes with it would give. The
+/// same whichever of the two k9s-rs notices first.
+pub const TERMINAL_GONE: i32 = 128 + libc::SIGHUP;
+
+/// What the terminal on an fd has, as `poll` tells it.
+#[derive(Debug, PartialEq, Eq)]
+enum Tty {
+    /// Nothing within the wait (or a signal ended it early).
+    Idle,
+    Input,
+    /// Hung up (the other side of the pty closed: POLLHUP) or revoked
+    /// (macOS, when a tab closes: POLLNVAL). Reads give 0 bytes from now on.
+    Gone,
+}
+
+/// Waits up to `ms` for input on `fd`; never reads.
+fn wait_tty(fd: libc::c_int, ms: i32) -> Tty {
+    let mut fds = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+    // SAFETY: one valid pollfd, for the length given.
+    let ready = unsafe { libc::poll(&mut fds, 1, ms) };
+    if ready <= 0 {
+        return Tty::Idle;
+    }
+    if fds.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+        Tty::Gone
+    } else if fds.revents & libc::POLLIN != 0 {
+        Tty::Input
+    } else {
+        Tty::Idle
+    }
+}
+
+/// Whether the terminal on stdin (the one crossterm reads keys from) is gone.
+fn terminal_gone() -> bool {
+    wait_tty(libc::STDIN_FILENO, 0) == Tty::Gone
+}
+
+/// How long [`InputThread::stop`] waits for the thread to end.
+const INPUT_STOP_BOUND: Duration = Duration::from_millis(500);
+
 /// Reads terminal input on a thread, polling so it can be stopped between
 /// keys. (crossterm's async EventStream can't be: its reader keeps waiting
 /// for one more key after it's dropped.)
+///
+/// It waits on stdin itself and only asks crossterm for what is already
+/// there: crossterm, once its poll says the terminal is readable, reads
+/// until a read would block, and a closed terminal's reads give 0 bytes
+/// forever, so it would spin there at full CPU and never return. Here a
+/// terminal that is gone is noticed within a wait, and quits as SIGHUP
+/// does, with [`TERMINAL_GONE`] in `ending`.
 struct InputThread {
     stop: Arc<AtomicBool>,
     handle: std::thread::JoinHandle<()>,
 }
 
 impl InputThread {
-    fn start(tx: UnboundedSender<AppEvent>) -> Self {
+    fn start(tx: UnboundedSender<AppEvent>, ending: Arc<AtomicI32>) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let flag = stop.clone();
         let handle = std::thread::spawn(move || {
+            let gone = || {
+                tracing::warn!("the terminal is gone: quitting");
+                let _ = ending.compare_exchange(0, TERMINAL_GONE, Ordering::SeqCst, Ordering::SeqCst);
+                let _ = tx.send(AppEvent::Interrupt);
+            };
             while !flag.load(Ordering::SeqCst) {
-                match event::poll(Duration::from_millis(50)) {
-                    Ok(false) => {}
-                    Ok(true) => match event::read() {
-                        Ok(ev) => {
-                            if tx.send(AppEvent::Input(ev)).is_err() {
-                                break;
+                if wait_tty(libc::STDIN_FILENO, 50) == Tty::Gone {
+                    return gone();
+                }
+                // What crossterm has now: keys, or a resize (its signal),
+                // which can come without input.
+                loop {
+                    match event::poll(Duration::ZERO) {
+                        Ok(false) => break,
+                        Ok(true) => match event::read() {
+                            Ok(ev) => {
+                                if tx.send(AppEvent::Input(ev)).is_err() {
+                                    return;
+                                }
                             }
-                        }
+                            Err(_) if terminal_gone() => return gone(),
+                            Err(e) => {
+                                tracing::error!("reading terminal input: {e}");
+                                return;
+                            }
+                        },
+                        Err(_) if terminal_gone() => return gone(),
                         Err(e) => {
-                            tracing::error!("reading terminal input: {e}");
-                            break;
+                            tracing::error!("polling terminal input: {e}");
+                            return;
                         }
-                    },
-                    Err(e) => {
-                        tracing::error!("polling terminal input: {e}");
-                        break;
                     }
                 }
             }
@@ -543,8 +648,19 @@ impl InputThread {
         Self { stop, handle }
     }
 
+    /// Stops the thread, waiting for it at most [`INPUT_STOP_BOUND`]: one
+    /// stuck in crossterm (the terminal went away just as it read) is left
+    /// behind, and goes with the process.
     fn stop(self) {
         self.stop.store(true, Ordering::SeqCst);
+        let deadline = Instant::now() + INPUT_STOP_BOUND;
+        while !self.handle.is_finished() {
+            if Instant::now() >= deadline {
+                tracing::warn!("the terminal input thread didn't stop: left behind");
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
         let _ = self.handle.join();
     }
 }
@@ -568,16 +684,18 @@ async fn forward_interrupts(
 }
 
 /// SIGTERM and SIGHUP (a `kill`, a closed terminal) quit as SIGINT does,
-/// through the teardown that deletes helper pods. While a shell or an
-/// editor has the terminal the loop isn't reading events, so the helper
-/// pods are deleted here (2 s at most), the terminal is given back, and
-/// k9s-rs exits as the signal would have made it.
+/// through the teardown that deletes helper pods, and k9s-rs then exits as
+/// the signal would have made it (128 + its number, put in `ending`; the
+/// first reason to quit is kept). While a shell or an editor has the
+/// terminal the loop isn't reading events, so the helper pods are deleted
+/// here (2 s at most), the terminal is given back, and k9s-rs exits.
 async fn forward_terminations(
     mut term: tokio::signal::unix::Signal,
     mut hup: tokio::signal::unix::Signal,
     tx: UnboundedSender<AppEvent>,
     taken_over: Arc<AtomicBool>,
     helpers: browse::Helpers,
+    ending: Arc<AtomicI32>,
 ) {
     loop {
         let code = tokio::select! {
@@ -586,6 +704,7 @@ async fn forward_terminations(
             else => return,
         };
         if !taken_over.load(Ordering::SeqCst) {
+            let _ = ending.compare_exchange(0, code, Ordering::SeqCst, Ordering::SeqCst);
             if tx.send(AppEvent::Interrupt).is_err() {
                 return;
             }
@@ -4608,20 +4727,102 @@ mod tests {
     }
 
     /// SIGTERM and SIGHUP quit through the same teardown as SIGINT (which
-    /// deletes helper pods), also when nothing has the terminal.
+    /// deletes helper pods), also when nothing has the terminal; the exit
+    /// status is the first signal's.
     #[tokio::test]
     async fn sigterm_and_sighup_quit_through_the_teardown() {
         use tokio::signal::unix::{SignalKind, signal};
         let (term, hup) = (signal(SignalKind::terminate()).unwrap(), signal(SignalKind::hangup()).unwrap());
         let (tx, mut rx) = mpsc::unbounded_channel();
         let taken_over = Arc::new(AtomicBool::new(false));
-        let task = tokio::spawn(forward_terminations(term, hup, tx, taken_over, browse::Helpers::default()));
+        let ending = Arc::new(AtomicI32::new(0));
+        let task =
+            tokio::spawn(forward_terminations(term, hup, tx, taken_over, browse::Helpers::default(), ending.clone()));
         for sig in [libc::SIGTERM, libc::SIGHUP] {
             unsafe { libc::kill(libc::getpid(), sig) };
             let event = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await.unwrap();
             assert!(matches!(event, Some(AppEvent::Interrupt)), "{sig}: {event:?}");
         }
+        assert_eq!(ending.load(Ordering::SeqCst), 128 + libc::SIGTERM);
         task.abort();
+    }
+
+    /// A pty pair: (master, slave).
+    fn pty() -> (libc::c_int, libc::c_int) {
+        let (mut master, mut slave) = (-1, -1);
+        // SAFETY: two out-params; no name, termios or size asked for.
+        let rc = unsafe {
+            libc::openpty(&mut master, &mut slave, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut())
+        };
+        assert_eq!(rc, 0, "openpty: {}", io::Error::last_os_error());
+        (master, slave)
+    }
+
+    /// A terminal is gone once the other side of its pty closes (a closed
+    /// window); until then it's idle, or has input. Waiting never reads.
+    #[test]
+    fn a_terminal_is_gone_once_its_other_side_closes() {
+        let (master, slave) = pty();
+        assert_eq!(wait_tty(slave, 0), Tty::Idle);
+        // A line: the pty is in canonical mode. SAFETY: writes two bytes
+        // from a valid buffer to an open fd.
+        assert_eq!(unsafe { libc::write(master, b"q\n".as_ptr().cast(), 2) }, 2);
+        assert_eq!(wait_tty(slave, 1000), Tty::Input);
+        assert_eq!(wait_tty(slave, 0), Tty::Input, "not read");
+        let start = Instant::now();
+        // SAFETY: closes an fd this test opened.
+        unsafe { libc::close(master) };
+        assert_eq!(wait_tty(slave, 1000), Tty::Gone);
+        assert!(start.elapsed() < Duration::from_millis(500));
+        unsafe { libc::close(slave) };
+    }
+
+    /// A revoked terminal (macOS closes a tab so) is gone too.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_revoked_terminal_is_gone() {
+        unsafe extern "C" {
+            fn revoke(path: *const libc::c_char) -> libc::c_int;
+        }
+        let (master, slave) = pty();
+        // SAFETY: ttyname of an open pty slave; revoke of that path, ours.
+        let rc = unsafe { revoke(libc::ttyname(slave)) };
+        assert_eq!(rc, 0, "revoke: {}", io::Error::last_os_error());
+        assert_eq!(wait_tty(slave, 0), Tty::Gone);
+        unsafe {
+            libc::close(master);
+            libc::close(slave);
+        }
+    }
+
+    /// Stopping a stuck input thread gives up after its bound.
+    #[test]
+    fn stopping_a_stuck_input_thread_is_bounded() {
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let stuck = InputThread {
+            stop: Arc::default(),
+            handle: std::thread::spawn(move || {
+                let _ = wait.recv();
+            }),
+        };
+        let start = Instant::now();
+        stuck.stop();
+        let took = start.elapsed();
+        assert!((INPUT_STOP_BOUND..INPUT_STOP_BOUND * 3).contains(&took), "{took:?}");
+        drop(release);
+    }
+
+    /// Writing to a terminal that is gone fails: an error unless stdin's
+    /// terminal is gone, which quits with a hangup's status.
+    #[test]
+    fn a_failed_frame_is_an_error_while_the_terminal_is_there() {
+        let ending = AtomicI32::new(0);
+        // The tests' stdin isn't a closed terminal.
+        if terminal_gone() {
+            return;
+        }
+        assert!(gone_or(io::Error::other("boom"), &ending).is_err());
+        assert_eq!(ending.load(Ordering::SeqCst), 0);
     }
 
     /// An app on `exec`'s cluster with its start views running there.

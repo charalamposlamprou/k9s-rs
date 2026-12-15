@@ -388,6 +388,7 @@ async fn pump(proc: &mut kube::api::AttachedProcess) -> Result<(), String> {
     let _stdin = StdinPump::start(tx);
     let mut out = tokio::io::stdout();
     let mut buf = vec![0u8; 16 * 1024];
+    let mut keys_open = true;
     loop {
         tokio::select! {
             n = remote_out.read(&mut buf) => match n {
@@ -398,11 +399,17 @@ async fn pump(proc: &mut kube::api::AttachedProcess) -> Result<(), String> {
                 }
                 Err(e) => return Err(error_chain(&e)),
             },
-            Some(bytes) = keys.recv() => {
-                if remote_in.write_all(&bytes).await.is_err() {
-                    return Ok(());
+            bytes = keys.recv(), if keys_open => match bytes {
+                Some(bytes) => {
+                    if remote_in.write_all(&bytes).await.is_err() {
+                        return Ok(());
+                    }
                 }
-            }
+                // Stdin ended: the shell can't be typed into any more, and
+                // if the terminal is gone it ends here, not with the pod's.
+                None if super::terminal_gone() => return Err("the terminal is gone".into()),
+                None => keys_open = false,
+            },
             _ = winch.recv() => {
                 if let (Some(tx), Ok((w, h))) = (resize.as_mut(), terminal::size()) {
                     let _ = tx.send(TerminalSize { width: w, height: h }).await;

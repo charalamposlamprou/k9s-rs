@@ -157,8 +157,16 @@ fn main() -> Result<()> {
     let res = tui::run(&rt, cluster, connector, kubeconfig, app, memory, dark_background, shared);
     // Don't wait on a hung API request on the way out.
     rt.shutdown_timeout(Duration::from_millis(200));
-    tracing::info!("exiting");
-    res
+    tracing::info!(code = res.as_ref().ok().copied().flatten(), "exiting");
+    match res? {
+        // A signal, or the terminal gone: the log is flushed first, as
+        // `exit` skips its guard's drop.
+        Some(code) => {
+            drop(log);
+            std::process::exit(code)
+        }
+        None => Ok(()),
+    }
 }
 
 /// `k9s-rs explain`: connects as the TUI would, read-only, and prints the
