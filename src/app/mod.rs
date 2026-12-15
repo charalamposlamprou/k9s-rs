@@ -235,6 +235,9 @@ pub enum AppEvent {
         result: Result<String, crate::cluster::kubeconfig_edit::Failed>,
         contexts: Option<Vec<ClusterInfo>>,
     },
+    /// The kubeconfig's contexts as read again for the `:ctx` picker (or why
+    /// they couldn't be).
+    ContextsRead(Result<Vec<ClusterInfo>, String>),
     /// Connecting with the kubeconfig's new details for the context failed
     /// (not its credential plugin: that offers a login).
     FollowFailed {
@@ -673,6 +676,9 @@ pub enum Effect {
     PlanContextDelete {
         name: String,
     },
+    /// Reads the kubeconfig's contexts again (it is only read), pairs and
+    /// all: [`AppEvent::ContextsRead`].
+    ReadContexts,
     /// Backs the kubeconfig up, then removes what the confirm listed with
     /// `kubectl config delete-*`: [`AppEvent::ContextDeleted`].
     DeleteContext(Box<crate::cluster::kubeconfig_edit::Removal>),
@@ -1514,6 +1520,14 @@ impl App {
                 }
             }
             AppEvent::ContextDeletePlanned { name, result } => return self.context_delete_planned(name, result),
+            AppEvent::ContextsRead(result) => match result {
+                Ok(contexts) => {
+                    self.contexts = contexts;
+                    self.refresh_context_rows();
+                }
+                // The list shown stays: it may still be right.
+                Err(e) => self.flash_warn(format!("reading the kubeconfig's contexts again: {e}")),
+            },
             AppEvent::ContextDeleted { result, contexts } => {
                 match result {
                     Ok(done) => self.flash_info(done),
@@ -2323,6 +2337,10 @@ impl App {
         }
         if action == Action::Delete && self.top_table().is_some_and(|t| t.mode == TableMode::Contexts) {
             return self.delete_context();
+        }
+        // `r` (a restart elsewhere) reads the kubeconfig's contexts again.
+        if action == Action::Restart && self.top_table().is_some_and(|t| t.mode == TableMode::Contexts) {
+            return vec![Effect::ReadContexts];
         }
         if self.top_table().is_some_and(|t| t.mode == TableMode::Forwards) {
             match action {
@@ -4798,7 +4816,18 @@ impl App {
             if let View::Table(t) = view
                 && t.mode == TableMode::Contexts
             {
+                // The cursor stays on the same context while it's listed.
+                let on = t.model.selected().map(|r| r.key.clone());
                 t.model.set_rows(rows.clone());
+                if let Some(pos) =
+                    on.and_then(|k| (0..t.model.len()).find(|&i| t.model.row(i).is_some_and(|r| r.key == k)))
+                {
+                    t.model.move_to(pos);
+                }
+                // An empty picker's note (nothing to pick) is stale once there is.
+                if !t.model.is_empty() {
+                    t.note = None;
+                }
             }
         }
         self.dirty = true;
@@ -4909,7 +4938,8 @@ impl App {
             rollouts: Default::default(),
             note: None,
         }));
-        Vec::new()
+        // The list shown at once is the one read at connect: read it again.
+        vec![Effect::ReadContexts]
     }
 
     /// `L`: runs the failed credential plugin with the terminal, once per
