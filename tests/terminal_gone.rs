@@ -60,7 +60,7 @@ fn start(name: &str) -> Tui {
     let (mut master, mut slave) = (-1, -1);
     let mut size = libc::winsize { ws_row: 40, ws_col: 120, ws_xpixel: 0, ws_ypixel: 0 };
     // SAFETY: two out-params and a valid winsize.
-    let rc = unsafe { libc::openpty(&mut master, &mut slave, std::ptr::null_mut(), std::ptr::null_mut(), &mut size) };
+    let rc = unsafe { libc::openpty(&mut master, &mut slave, std::ptr::null_mut(), std::ptr::null_mut(), &raw mut size) };
     assert_eq!(rc, 0, "openpty: {}", std::io::Error::last_os_error());
     // Only the child's stdio holds the slave, and only we the master: else
     // closing it wouldn't hang the terminal up.
