@@ -96,8 +96,9 @@ impl ClusterError {
 pub enum KubeconfigNow {
     /// The same connection details (or the file couldn't be read).
     Unchanged,
-    /// The server, CA, credentials or the cluster or user it names changed.
-    Changed,
+    /// The server, CA, credentials or the cluster or user it names changed:
+    /// to these (a fingerprint of the context's entries).
+    Changed(u64),
     /// The context isn't in the kubeconfig any more.
     Gone,
 }

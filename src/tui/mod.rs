@@ -332,6 +332,8 @@ async fn event_loop(
         version: None,
         feeds: HashMap::new(),
         rollout_feeds: HashMap::new(),
+        follow: None,
+        follow_refused: None,
         forwards: Forwards::default(),
         helpers,
         saver: Saver::new(memory),
@@ -688,6 +690,11 @@ struct Executor {
     /// so the views carry on there.
     feeds: HashMap<ViewId, Effect>,
     rollout_feeds: HashMap<ViewId, Effect>,
+    /// The kubeconfig check in flight, if any: one at a time.
+    follow: Option<JoinHandle<()>>,
+    /// The details a reconnect failed with: not tried again (nor the
+    /// plugin run again) until the kubeconfig changes once more.
+    follow_refused: Option<u64>,
     forwards: Forwards,
     /// The PVC browser's helper pods alive.
     helpers: browse::Helpers,
@@ -992,9 +999,23 @@ impl Executor {
             tracing::info!(generation, newest = self.switch_gen, "dropping a superseded context switch");
             return None;
         }
-        if follow {
-            let (cluster, _) = result.ok()?;
-            return self.refeed(cluster);
+        if let Some(fingerprint) = follow {
+            return match result {
+                Ok((cluster, _)) => {
+                    self.follow_refused = None;
+                    self.refeed(cluster)
+                }
+                Err(error) => {
+                    self.follow_refused = Some(fingerprint);
+                    let context = self.cluster.info().context.clone();
+                    tracing::warn!("reconnecting to {context} as the kubeconfig now has it: {error}");
+                    Some(match exec_failure {
+                        // `L` logs in and connects, as after a failed `:ctx`.
+                        Some(failed) => login_needed(failed, true),
+                        None => AppEvent::FollowFailed { context, error },
+                    })
+                }
+            };
         }
         Some(match result {
             Ok((cluster, settings)) => {
@@ -1044,7 +1065,17 @@ impl Executor {
         self.cluster = cluster;
         self.exec_reported = false;
         let feeds: Vec<Effect> = self.feeds.drain().chain(self.rollout_feeds.drain()).map(|(_, e)| e).collect();
+        let server = info.server.trim_end_matches('/').to_owned();
         for effect in feeds {
+            match &effect {
+                // A previous container's logs, or a read that ended: as read.
+                Effect::Logs { opts, .. } | Effect::AllLogs { opts, .. } if opts.previous || !opts.follow => continue,
+                Effect::Logs { view, .. } | Effect::AllLogs { view, .. } => {
+                    let text = format!("reconnected to {server}");
+                    let _ = self.tx.send(AppEvent::LogNotice { view: *view, text });
+                }
+                _ => {}
+            }
             self.run(effect);
         }
         Some(AppEvent::Reconnected { info, contexts })
@@ -1552,31 +1583,31 @@ impl Executor {
                 self.title = Some(title);
             }
             Effect::FollowKubeconfig { context } => {
-                // Asked of a cluster since left behind.
-                if cluster.info().context != context {
+                // Asked of a cluster since left behind, or while one runs.
+                if cluster.info().context != context || self.follow.as_ref().is_some_and(|h| !h.is_finished()) {
                     return;
                 }
-                let (connector, generation) = (self.connector.clone(), self.switch_gen);
-                tokio::spawn(async move {
+                let (connector, generation, refused) = (self.connector.clone(), self.switch_gen, self.follow_refused);
+                self.follow = Some(tokio::spawn(async move {
                     match cluster.kubeconfig_now().await {
                         KubeconfigNow::Unchanged => {}
                         KubeconfigNow::Gone => _ = tx.send(AppEvent::KubeconfigContextGone { context }),
-                        KubeconfigNow::Changed => match connector(context.clone()).await {
-                            Ok(connected) => {
-                                let connected = crate::app::Connected {
-                                    generation,
-                                    result: Ok(connected),
-                                    remembered: Remembered::default(),
-                                    exec_failure: None,
-                                    follow: true,
-                                };
-                                let _ = tx.send(AppEvent::Connected(Box::new(connected)));
-                            }
-                            // Tried again on a later failure.
-                            Err(e) => tracing::warn!("reconnecting to {context} as the kubeconfig now has it: {e:#}"),
-                        },
+                        KubeconfigNow::Changed(now) if Some(now) == refused => {}
+                        KubeconfigNow::Changed(now) => {
+                            let result = connector(context).await;
+                            let exec_failure =
+                                result.as_ref().err().and_then(|e| e.downcast_ref::<ExecFailure>()).cloned();
+                            let connected = crate::app::Connected {
+                                generation,
+                                result: result.map_err(|e| format!("{e:#}")),
+                                remembered: Remembered::default(),
+                                exec_failure,
+                                follow: Some(now),
+                            };
+                            let _ = tx.send(AppEvent::Connected(Box::new(connected)));
+                        }
                     }
-                });
+                }));
             }
             Effect::SwitchContext(name) => {
                 self.switch_gen += 1;
@@ -1587,7 +1618,7 @@ impl Executor {
                     let exec_failure = result.as_ref().err().and_then(|e| e.downcast_ref::<ExecFailure>()).cloned();
                     let result = result.map_err(|e| format!("{e:#}"));
                     let connected =
-                        crate::app::Connected { generation, result, remembered, exec_failure, follow: false };
+                        crate::app::Connected { generation, result, remembered, exec_failure, follow: None };
                     let _ = tx.send(AppEvent::Connected(Box::new(connected)));
                 });
             }
@@ -1666,6 +1697,10 @@ impl Executor {
         }
         self.feeds.clear();
         self.rollout_feeds.clear();
+        if let Some(h) = self.follow.take() {
+            h.abort();
+        }
+        self.follow_refused = None;
         self.forwards.stop_all(&self.tx);
     }
 }
@@ -3286,6 +3321,8 @@ mod tests {
             version: None,
             feeds: HashMap::new(),
             rollout_feeds: HashMap::new(),
+            follow: None,
+            follow_refused: None,
             forwards: Forwards::default(),
             helpers: browse::Helpers::default(),
             saver: Saver::new(memory),
@@ -3452,7 +3489,7 @@ mod tests {
             result: Ok((Arc::new(FakeCluster::new()) as Arc<dyn Cluster>, Settings::default())),
             remembered: Remembered::default(),
             exec_failure: None,
-            follow: false,
+            follow: None,
         };
         exec.handle(&mut app, AppEvent::Connected(Box::new(connected)));
         assert!(app.in_flight.is_empty());
@@ -4243,7 +4280,7 @@ mod tests {
     #[tokio::test]
     async fn a_moved_cluster_is_reconnected_once_keeping_the_views() {
         let old = Arc::new(FakeCluster::new());
-        *old.kubeconfig_now.lock().unwrap() = crate::cluster::KubeconfigNow::Changed;
+        *old.kubeconfig_now.lock().unwrap() = crate::cluster::KubeconfigNow::Changed(1);
         let (mut exec, mut rx) = executor(old.clone());
         let mut moved = FakeCluster::new();
         moved.info.server = "https://127.0.0.1:57049/".into();
@@ -4292,8 +4329,8 @@ mod tests {
         let mut app = started(&mut exec);
         for _ in 0..3 {
             exec.run(Effect::FollowKubeconfig { context: "kind-dev".into() });
+            assert!(next_event(&mut rx).await.is_none());
         }
-        assert!(next_event(&mut rx).await.is_none());
         assert_eq!(*cluster.kubeconfig_reads.lock().unwrap(), 3);
         *cluster.kubeconfig_now.lock().unwrap() = crate::cluster::KubeconfigNow::Gone;
         exec.run(Effect::FollowKubeconfig { context: "kind-dev".into() });
@@ -4306,10 +4343,140 @@ mod tests {
         assert_eq!(*cluster.kubeconfig_reads.lock().unwrap(), 4);
     }
 
+    fn counting_connector(
+        connects: Arc<std::sync::atomic::AtomicUsize>,
+        result: impl Fn() -> anyhow::Result<(Arc<dyn Cluster>, Settings)> + Send + Sync + 'static,
+        delay: Duration,
+    ) -> Connector {
+        let result = Arc::new(result);
+        Arc::new(move |_| {
+            connects.fetch_add(1, Ordering::SeqCst);
+            let result = result.clone();
+            Box::pin(async move {
+                tokio::time::sleep(delay).await;
+                result()
+            })
+        })
+    }
+
+    #[tokio::test]
+    async fn a_failed_reconnect_is_told_once_until_the_kubeconfig_changes_again() {
+        let cluster = Arc::new(FakeCluster::new());
+        *cluster.kubeconfig_now.lock().unwrap() = crate::cluster::KubeconfigNow::Changed(1);
+        let (mut exec, mut rx) = executor(cluster.clone());
+        let connects = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        exec.connector =
+            counting_connector(connects.clone(), || Err(anyhow::anyhow!("tls: bad certificate")), Duration::ZERO);
+        let mut app = started(&mut exec);
+        exec.run(Effect::FollowKubeconfig { context: "kind-dev".into() });
+        let event = next_event(&mut rx).await.expect("told");
+        exec.handle(&mut app, event);
+        assert_eq!(
+            app.flash.take().unwrap().text,
+            "reconnecting to kind-dev as the kubeconfig now has it: tls: bad certificate"
+        );
+        // The same details: not tried (nor told) again.
+        for _ in 0..3 {
+            exec.run(Effect::FollowKubeconfig { context: "kind-dev".into() });
+            assert!(next_event(&mut rx).await.is_none());
+        }
+        assert_eq!(connects.load(Ordering::SeqCst), 1);
+        // Changed again: tried again.
+        *cluster.kubeconfig_now.lock().unwrap() = crate::cluster::KubeconfigNow::Changed(2);
+        exec.run(Effect::FollowKubeconfig { context: "kind-dev".into() });
+        assert!(next_event(&mut rx).await.is_some());
+        assert_eq!(connects.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn a_reconnect_whose_plugin_fails_offers_a_login() {
+        let cluster = Arc::new(FakeCluster::new());
+        *cluster.kubeconfig_now.lock().unwrap() = crate::cluster::KubeconfigNow::Changed(1);
+        let (mut exec, mut rx) = executor(cluster);
+        let connects = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        exec.connector = counting_connector(
+            connects.clone(),
+            || Err(anyhow::Error::new(plugin_failure("kind-dev", true)).context("connecting")),
+            Duration::ZERO,
+        );
+        let mut app = started(&mut exec);
+        exec.run(Effect::FollowKubeconfig { context: "kind-dev".into() });
+        let event = next_event(&mut rx).await.expect("told");
+        exec.handle(&mut app, event);
+        let login = app.exec_login.as_ref().expect("a login is offered");
+        assert_eq!(login.context, "kind-dev");
+        assert!(app.flash.as_ref().unwrap().text.ends_with("(L log in)"), "{:?}", app.flash);
+        exec.run(Effect::FollowKubeconfig { context: "kind-dev".into() });
+        assert!(next_event(&mut rx).await.is_none());
+        assert_eq!(connects.load(Ordering::SeqCst), 1, "the plugin isn't run again for the same details");
+    }
+
+    #[tokio::test]
+    async fn one_follow_at_a_time() {
+        let cluster = Arc::new(FakeCluster::new());
+        *cluster.kubeconfig_now.lock().unwrap() = crate::cluster::KubeconfigNow::Changed(1);
+        let (mut exec, mut rx) = executor(cluster.clone());
+        let connects = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        exec.connector = counting_connector(
+            connects.clone(),
+            || Ok((Arc::new(FakeCluster::new()) as Arc<dyn Cluster>, Settings::default())),
+            Duration::from_millis(100),
+        );
+        let _app = started(&mut exec);
+        for _ in 0..3 {
+            exec.run(Effect::FollowKubeconfig { context: "kind-dev".into() });
+        }
+        assert!(next_event(&mut rx).await.is_some());
+        assert!(next_event(&mut rx).await.is_none());
+        assert_eq!(*cluster.kubeconfig_reads.lock().unwrap(), 1);
+        assert_eq!(connects.load(Ordering::SeqCst), 1);
+        // A context switch drops one in flight.
+        exec.run(Effect::FollowKubeconfig { context: "kind-dev".into() });
+        exec.stop_all();
+        assert!(next_event(&mut rx).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_reconnect_marks_followed_logs_and_leaves_finished_ones() {
+        let old = Arc::new(FakeCluster::new());
+        *old.kubeconfig_now.lock().unwrap() = crate::cluster::KubeconfigNow::Changed(1);
+        let (mut exec, mut rx) = executor(old);
+        let mut moved = FakeCluster::new();
+        moved.info.server = "https://127.0.0.1:57049/".into();
+        let moved = Arc::new(moved);
+        exec.connector = {
+            let moved = moved.clone();
+            Arc::new(move |_| {
+                let cluster = moved.clone() as Arc<dyn Cluster>;
+                Box::pin(async move { Ok((cluster, Settings::default())) })
+            })
+        };
+        let mut app = started(&mut exec);
+        let target = crate::cluster::LogTarget { namespace: "shop".into(), pod: "web".into(), container: None };
+        let follow = crate::app::log_opts(false, None);
+        let previous = crate::app::log_opts(true, None);
+        exec.run(Effect::Logs { view: 900, target: target.clone(), opts: follow });
+        exec.run(Effect::Logs { view: 901, target, opts: previous });
+        exec.run(Effect::FollowKubeconfig { context: "kind-dev".into() });
+        let event = next_event(&mut rx).await.expect("a reconnect");
+        moved.log_calls.lock().unwrap().clear();
+        exec.handle(&mut app, event);
+        let mut notices = Vec::new();
+        while let Ok(Some(e)) = tokio::time::timeout(Duration::from_millis(100), rx.recv()).await {
+            if let AppEvent::LogNotice { view, text } = e {
+                notices.push((view, text));
+            }
+        }
+        assert_eq!(notices, [(900, "reconnected to https://127.0.0.1:57049".to_owned())]);
+        let calls = moved.log_calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert!(calls[0].follow && !calls[0].previous);
+    }
+
     #[tokio::test]
     async fn a_ctx_after_a_follow_wins() {
         let old = Arc::new(FakeCluster::new());
-        *old.kubeconfig_now.lock().unwrap() = crate::cluster::KubeconfigNow::Changed;
+        *old.kubeconfig_now.lock().unwrap() = crate::cluster::KubeconfigNow::Changed(1);
         let (mut exec, mut rx) = executor(old);
         exec.connector = Arc::new(|_| {
             Box::pin(async { Ok((Arc::new(FakeCluster::new()) as Arc<dyn Cluster>, Settings::default())) })

@@ -81,7 +81,7 @@ pub const PROBE_EVERY: Duration = Duration::from_secs(60);
 const LOG_WINDOWS: [i64; 5] = [60, 5 * 60, 15 * 60, 3600, 6 * 3600];
 
 /// How a log stream is opened: the tail, or everything in a time window.
-fn log_opts(previous: bool, window: Option<i64>) -> LogOpts {
+pub(crate) fn log_opts(previous: bool, window: Option<i64>) -> LogOpts {
     LogOpts {
         follow: !previous,
         tail_lines: if window.is_some() { None } else { Some(LOG_TAIL) },
@@ -146,8 +146,9 @@ pub struct Connected {
     /// login (`L`) is offered instead of a plain failure.
     pub exec_failure: Option<crate::cluster::exec::ExecFailure>,
     /// Not a `:ctx`: the same context, reconnected because the kubeconfig
-    /// moved it ([`Effect::FollowKubeconfig`]); the views are kept.
-    pub follow: bool,
+    /// moved it ([`Effect::FollowKubeconfig`]) to these details (their
+    /// fingerprint); the views are kept.
+    pub follow: Option<u64>,
 }
 
 impl std::fmt::Debug for Connected {
@@ -201,6 +202,12 @@ pub enum AppEvent {
     /// The current context isn't in the kubeconfig any more.
     KubeconfigContextGone {
         context: String,
+    },
+    /// Connecting with the kubeconfig's new details for the context failed
+    /// (not its credential plugin: that offers a login).
+    FollowFailed {
+        context: String,
+        error: String,
     },
     /// The names of the namespaces (or why not), from a `context` that may
     /// not be the current one by now.
@@ -1451,6 +1458,11 @@ impl App {
                 }
             }
             AppEvent::Reconnected { info, contexts } => return self.reconnected(info, contexts),
+            AppEvent::FollowFailed { context, error } => {
+                if context == self.info.context {
+                    self.flash_error(format!("reconnecting to {context} as the kubeconfig now has it: {error}"));
+                }
+            }
             AppEvent::KubeconfigContextGone { context } => {
                 if context == self.info.context && !std::mem::replace(&mut self.context_gone_told, true) {
                     self.flash_warn(format!("{context} is no longer in the kubeconfig: :ctx to pick another"));

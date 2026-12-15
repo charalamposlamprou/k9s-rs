@@ -306,8 +306,10 @@ fn fingerprint(loaded: &Loaded, context: &str) -> Option<u64> {
     let ctx = named.context.as_ref();
     let cluster = ctx.and_then(|c| kubeconfig.clusters.iter().find(|n| n.name == c.cluster));
     let user = ctx.and_then(|c| c.user.as_ref()).and_then(|u| kubeconfig.auth_infos.iter().find(|n| n.name == *u));
-    // Serialized in memory only, then hashed: the secrets aren't kept.
-    let text = serde_json::to_string(&(named, cluster, user)).unwrap_or_default();
+    // Serialized in memory only, then hashed: the secrets aren't kept. As
+    // a `Value` first: its maps are sorted, kube's (an exec env, say) are
+    // in a different order on every read.
+    let text = serde_json::to_value((named, cluster, user)).map(|v| v.to_string()).unwrap_or_default();
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     text.hash(&mut hasher);
     Some(hasher.finish())
@@ -471,7 +473,7 @@ impl Cluster for KubeCluster {
         match read.await {
             Ok(Ok(None)) => KubeconfigNow::Gone,
             Ok(Ok(now)) if now == self.fingerprint => KubeconfigNow::Unchanged,
-            Ok(Ok(_)) => KubeconfigNow::Changed,
+            Ok(Ok(Some(now))) => KubeconfigNow::Changed(now),
             // Half-written, or moved away for a moment: try again later.
             Ok(Err(e)) => {
                 tracing::warn!("reading the kubeconfig again: {e:#}");
@@ -1813,7 +1815,7 @@ users:
             ("token: x", "token: y"),
         ] {
             std::fs::write(&path, reformatted.replace(from, to)).unwrap();
-            assert_eq!(c.kubeconfig_now().await, KubeconfigNow::Changed, "{to}");
+            assert!(matches!(c.kubeconfig_now().await, KubeconfigNow::Changed(_)), "{to}");
         }
         std::fs::write(&path, reformatted.replace("name: dev", "name: renamed")).unwrap();
         assert_eq!(c.kubeconfig_now().await, KubeconfigNow::Gone);
@@ -1844,7 +1846,29 @@ users:
         assert!(c.info().paired);
         assert_eq!(c.kubeconfig_now().await, KubeconfigNow::Unchanged);
         std::fs::write(&path, file(2)).unwrap();
-        assert_eq!(c.kubeconfig_now().await, KubeconfigNow::Changed);
+        assert!(matches!(c.kubeconfig_now().await, KubeconfigNow::Changed(_)));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_fingerprint_is_the_same_on_every_read() {
+        let dir = std::env::temp_dir().join(format!("k9srs-follow-stable-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("kubeconfig");
+        // As `aws eks update-kubeconfig` writes it: an exec env (a map in kube).
+        std::fs::write(
+            &path,
+            "apiVersion: v1\nkind: Config\ncurrent-context: eks\ncontexts:\n  - name: eks\n    context: { cluster: c, user: u }\n\
+             clusters:\n  - name: c\n    cluster: { server: \"https://127.0.0.1:1\" }\nusers:\n  - name: u\n    user:\n      exec:\n\
+             \x20       apiVersion: client.authentication.k8s.io/v1beta1\n        command: aws\n        args: [eks, get-token]\n\
+             \x20       env:\n          - { name: AWS_PROFILE, value: prod }\n          - { name: AWS_REGION, value: eu-west-1 }\n",
+        )
+        .unwrap();
+        let opts = ConnectOpts { kubeconfig: Some(path), ..Default::default() };
+        let first = fingerprint(&read_kubeconfig(&opts).unwrap(), "eks").unwrap();
+        for _ in 0..50 {
+            assert_eq!(fingerprint(&read_kubeconfig(&opts).unwrap(), "eks"), Some(first));
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

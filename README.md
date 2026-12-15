@@ -171,6 +171,10 @@ server and CA), it reconnects to the same context and keeps the views,
 namespace, filters and marks: `✓ kubeconfig changed: reconnected to <context>
 (<server>)`. If the context is gone, it says so once (`:ctx` to pick another)
 and keeps retrying. Refusals (401, 403) and plugin failures don't trigger this.
+If connecting with the new details fails, that is flashed once (a credential
+plugin's failure offers `L`), and it isn't tried again until the kubeconfig
+changes once more. Running port-forwards stay on the old address: start them
+again. A CA is compared by its data or file path, not by the file's contents.
 
 Completions, for `zsh`, `bash`, `fish`, `elvish` or `powershell`:
 
