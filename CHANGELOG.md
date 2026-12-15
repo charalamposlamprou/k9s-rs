@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.51.0 — Credentials: no login from k9s-rs; the TUI always opens and retries
+- k9s-rs no longer logs in for you: `L` and the automatic `aws sso login` are gone, and a credential plugin never gets the terminal.
+- Expired or missing credentials no longer stop k9s-rs at startup: the TUI opens on the context with `✗ can't connect` and a line saying what to run — for an AWS SSO profile `AWS credentials expired or missing: run aws sso login --profile P`, else the plugin's own message (now also recognising "error retrieving credentials", "Unable to locate credentials", expired tokens).
+- k9s-rs tries again quietly every 10 s, so after you log in in another terminal it connects by itself and keeps your views; port-forwards recover too. A plugin that times out (a browser flow) is retried less often, up to every 10 minutes.
+
 ## v0.50.1 — :ctx reads the kubeconfig again when it opens
 - `:ctx` reads the kubeconfig again each time it opens (and on `r` in the picker), so a context added while k9s-rs runs — say by `kind create cluster` / `make cluster-up` — shows up without a restart. The kubeconfig is only read.
 
