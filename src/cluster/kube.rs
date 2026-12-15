@@ -116,10 +116,18 @@ impl Prepared {
             Err(e) => match e.downcast::<ExecFailure>() {
                 Ok(failed) => {
                     breaker.open(failed);
-                    // The plugin never runs for it: the breaker is open for good.
+                    // No request runs the plugin while the breaker is open;
+                    // once a connect anew resets it, the next one does (its
+                    // token is due from the start).
                     let mut config = self.config.clone();
-                    config.auth_info.exec = None;
-                    ClientBuilder::try_from(config)?.with_layer(&breaker).build()
+                    match config.auth_info.exec.take() {
+                        Some(exec) => {
+                            let due = Some(k8s_openapi::jiff::Timestamp::UNIX_EPOCH);
+                            let auth = exec::ExecAuth::new(exec, String::new(), due, breaker.clone());
+                            ClientBuilder::try_from(config)?.with_layer(&auth).with_layer(&breaker).build()
+                        }
+                        None => ClientBuilder::try_from(config)?.with_layer(&breaker).build(),
+                    }
                 }
                 Err(e) => return Err(e),
             },
@@ -457,6 +465,10 @@ impl Cluster for KubeCluster {
 
     fn exec_failure(&self) -> Option<ExecFailure> {
         self.breaker.failure()
+    }
+
+    fn reset_exec_failure(&self) {
+        self.breaker.reset();
     }
 
     async fn kubeconfig_now(&self) -> KubeconfigNow {
@@ -1677,8 +1689,15 @@ users:
         assert_eq!(runs_of(&dir), ["eks get-token --cluster-name demo"; 2], "one run per connect, nothing else");
         // It works now: the next connect has no failure.
         std::fs::write(dir.join("works"), "").unwrap();
-        let cluster = KubeCluster::connect_lenient(opts(&path)).await.unwrap();
-        assert_eq!(cluster.exec_failure(), None);
+        let fresh = KubeCluster::connect_lenient(opts(&path)).await.unwrap();
+        assert_eq!(fresh.exec_failure(), None);
+        assert_eq!(runs_of(&dir).len(), 3);
+        // Reset, the first client's next request runs the plugin once and
+        // gets past it (to the closed port).
+        cluster.reset_exec_failure();
+        let err = cluster.server_version().await.unwrap_err().to_string();
+        assert!(!err.contains("credentials"), "{err}");
+        assert_eq!(runs_of(&dir).len(), 4);
         assert!(runs_of(&dir).iter().all(|r| r == "eks get-token --cluster-name demo"), "never `sso login`");
         std::fs::remove_dir_all(dir).unwrap();
     }

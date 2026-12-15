@@ -444,6 +444,10 @@ impl Cluster for FakeCluster {
         self.exec_failure.lock().unwrap().clone()
     }
 
+    fn reset_exec_failure(&self) {
+        *self.exec_failure.lock().unwrap() = None;
+    }
+
     async fn discover(&self) -> Result<Vec<ResourceKind>, ClusterError> {
         Ok(self.kinds.clone())
     }
@@ -770,6 +774,10 @@ impl Cluster for FakeCluster {
     ) -> Result<Box<dyn AsyncReadWrite>, ClusterError> {
         if self.port_forward_hanging {
             std::future::pending::<()>().await;
+        }
+        // Its credential plugin fails: every request fails with it.
+        if let Some(failed) = self.exec_failure.lock().unwrap().clone() {
+            return Err(ClusterError::Other(failed.message));
         }
         if let Some(msg) = self.port_forward_stream_error.lock().unwrap().clone() {
             return Ok(Box::new(BrokenStream(msg)));

@@ -88,7 +88,12 @@ pub fn kube_connector(config: SharedConfig, kubeconfig: Option<PathBuf>, cli_rea
             let config = config.read().unwrap_or_else(|e| e.into_inner());
             connect_opts(&config, kubeconfig.clone(), &context, cli_readonly)
         };
-        Box::pin(async move { Ok((Arc::new(KubeCluster::connect_lenient(opts).await?) as Arc<dyn Cluster>, settings)) })
+        Box::pin(async move {
+            let prepared = KubeCluster::prepare(opts).await?;
+            // The plugin runs (up to a minute) off the runtime's threads.
+            let cluster = tokio::task::spawn_blocking(move || prepared.connect_lenient()).await??;
+            Ok((Arc::new(cluster) as Arc<dyn Cluster>, settings))
+        })
     })
 }
 
@@ -328,6 +333,7 @@ async fn event_loop(
         feeds: HashMap::new(),
         rollout_feeds: HashMap::new(),
         follow: None,
+        connecting: Arc::default(),
         follow_refused: None,
         forwards: Forwards::default(),
         helpers,
@@ -467,7 +473,7 @@ fn begin(exec: &mut Executor, effects: Vec<Effect>) {
 
 /// A credential plugin failed: the app shows its line, and tries again.
 fn credentials_failed(failed: ExecFailure) -> AppEvent {
-    AppEvent::CredentialsFailed { context: failed.context, line: failed.line }
+    AppEvent::CredentialsFailed { context: failed.context, line: failed.line, timed_out: failed.timed_out }
 }
 
 /// The plugin's failure a connect came back with: its own error, or the
@@ -691,6 +697,9 @@ struct Executor {
     rollout_feeds: HashMap<ViewId, Effect>,
     /// The kubeconfig check in flight, if any: one at a time.
     follow: Option<JoinHandle<()>>,
+    /// Held while the context in use is connected anew (a retry, a follow,
+    /// a `:ctx` to it): one run of its plugin at a time.
+    connecting: Arc<tokio::sync::Mutex<()>>,
     /// The details a reconnect failed with: not tried again (nor the
     /// plugin run again) until the kubeconfig changes once more.
     follow_refused: Option<u64>,
@@ -1016,6 +1025,9 @@ impl Executor {
             return match result {
                 Ok((cluster, _)) => {
                     self.follow_refused = None;
+                    // The plugin works again: what stays on the old client
+                    // (port-forwards) runs it again on its next request.
+                    self.cluster.reset_exec_failure();
                     self.refeed(cluster)
                 }
                 Err(error) => {
@@ -1595,12 +1607,14 @@ impl Executor {
                     return;
                 }
                 let (connector, generation, refused) = (self.connector.clone(), self.switch_gen, self.follow_refused);
+                let lock = self.connecting.clone();
                 self.follow = Some(tokio::spawn(async move {
                     match cluster.kubeconfig_now().await {
                         KubeconfigNow::Unchanged => {}
                         KubeconfigNow::Gone => _ = tx.send(AppEvent::KubeconfigContextGone { context }),
                         KubeconfigNow::Changed(now) if Some(now) == refused => {}
                         KubeconfigNow::Changed(now) => {
+                            let _connecting = lock.lock().await;
                             let result = connector(context).await;
                             let exec_failure = exec_failure_of(&result);
                             let connected = crate::app::Connected {
@@ -1626,9 +1640,16 @@ impl Executor {
                 if self.follow.as_ref().is_some_and(|h| !h.is_finished()) {
                     return;
                 }
-                let (connector, generation) = (self.connector.clone(), self.switch_gen);
+                let (connector, generation, lock) = (self.connector.clone(), self.switch_gen, self.connecting.clone());
                 self.follow = Some(tokio::spawn(async move {
+                    // Gone from the kubeconfig: said (once, by the app), and
+                    // no plugin runs.
+                    if matches!(cluster.kubeconfig_now().await, KubeconfigNow::Gone) {
+                        let _ = tx.send(AppEvent::KubeconfigContextGone { context });
+                        return;
+                    }
                     // The plugin runs here, quietly, as the kubeconfig now has it.
+                    let _connecting = lock.lock().await;
                     let result = connector(context).await;
                     let exec_failure = exec_failure_of(&result);
                     let connected = crate::app::Connected {
@@ -1682,7 +1703,14 @@ impl Executor {
                 self.switch_gen += 1;
                 let (connector, generation) = (self.connector.clone(), self.switch_gen);
                 let remembered = self.saver.remembered(&name);
+                // To the context in use: after a retry of it in flight, so
+                // its plugin never runs twice at once.
+                let lock = (name == cluster.info().context).then(|| self.connecting.clone());
                 tokio::spawn(async move {
+                    let _connecting = match &lock {
+                        Some(lock) => Some(lock.lock().await),
+                        None => None,
+                    };
                     let result = connector(name).await;
                     let exec_failure = exec_failure_of(&result);
                     let result = result.map_err(|e| format!("{e:#}"));
@@ -3396,6 +3424,7 @@ mod tests {
             feeds: HashMap::new(),
             rollout_feeds: HashMap::new(),
             follow: None,
+            connecting: Arc::default(),
             follow_refused: None,
             forwards: Forwards::default(),
             helpers: browse::Helpers::default(),
@@ -4234,6 +4263,7 @@ mod tests {
             message: "aws: error retrieving credentials".into(),
             ran: true,
             line: LINE.into(),
+            timed_out: false,
         }
     }
 
@@ -4350,6 +4380,135 @@ mod tests {
         }
         assert!(next_event(&mut rx).await.is_none());
         assert_eq!(connects.load(Ordering::SeqCst), 2);
+    }
+
+    /// Echoes `hi` through the forward on `port`: whether it came back.
+    async fn forward_echoes(port: u16) -> bool {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let Ok(mut conn) = tokio::net::TcpStream::connect(("127.0.0.1", port)).await else { return false };
+        if conn.write_all(b"hi").await.is_err() {
+            return false;
+        }
+        let mut buf = [0u8; 2];
+        matches!(tokio::time::timeout(Duration::from_secs(2), conn.read_exact(&mut buf)).await, Ok(Ok(_)))
+            && &buf == b"hi"
+    }
+
+    #[tokio::test]
+    async fn a_forward_started_before_the_plugin_failed_works_again_once_a_retry_connects() {
+        let a = Arc::new(FakeCluster::new());
+        let (mut exec, mut rx) = executor(a.clone());
+        let (connects, works) = (Arc::new(std::sync::atomic::AtomicUsize::new(0)), Arc::new(AtomicBool::new(true)));
+        exec.connector = lenient_connector(connects.clone(), works);
+        let mut app = started(&mut exec);
+        exec.run(start_forward(0));
+        let port = loop {
+            if let Some(AppEvent::Forwards(f)) = rx.recv().await {
+                break f[0].local;
+            }
+        };
+        assert!(forward_echoes(port).await);
+        // The token runs out mid-session: the forward's cluster fails too.
+        *a.exec_failure.lock().unwrap() = Some(plugin_failure("kind-dev"));
+        assert!(!forward_echoes(port).await);
+        exec.handle(&mut app, AppEvent::Tick(std::time::Instant::now()));
+        // Tried again, and it works: the old cluster's breaker is reset too.
+        exec.run(Effect::RetryCredentials { context: "kind-dev".into() });
+        let event = next_event(&mut rx).await.expect("tried again");
+        exec.handle(&mut app, event);
+        assert!(app.credentials.is_none());
+        assert_eq!(*a.exec_failure.lock().unwrap(), None);
+        assert!(forward_echoes(port).await, "a new connection on the forward works");
+    }
+
+    #[tokio::test]
+    async fn a_retry_for_a_context_gone_from_the_kubeconfig_says_so_and_runs_nothing() {
+        let cluster = Arc::new(FakeCluster::new());
+        *cluster.exec_failure.lock().unwrap() = Some(plugin_failure("kind-dev"));
+        *cluster.kubeconfig_now.lock().unwrap() = crate::cluster::KubeconfigNow::Gone;
+        let (mut exec, mut rx) = executor(cluster);
+        let connects = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        exec.connector = lenient_connector(connects.clone(), Arc::new(AtomicBool::new(true)));
+        let mut app = started(&mut exec);
+        for i in 0..3 {
+            app.flash = None;
+            exec.run(Effect::RetryCredentials { context: "kind-dev".into() });
+            let event = next_event(&mut rx).await.expect("told");
+            assert!(matches!(event, AppEvent::KubeconfigContextGone { .. }), "{event:?}");
+            exec.handle(&mut app, event);
+            // Told once.
+            assert_eq!(app.flash.is_some(), i == 0, "{:?}", app.flash);
+        }
+        assert_eq!(connects.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn a_ctx_to_the_same_context_waits_for_a_retry_in_flight() {
+        let cluster = Arc::new(FakeCluster::new());
+        *cluster.exec_failure.lock().unwrap() = Some(plugin_failure("kind-dev"));
+        let (mut exec, mut rx) = executor(cluster);
+        let (running, most) =
+            (Arc::new(std::sync::atomic::AtomicUsize::new(0)), Arc::new(std::sync::atomic::AtomicUsize::new(0)));
+        exec.connector = {
+            let (running, most) = (running.clone(), most.clone());
+            Arc::new(move |_| {
+                let (running, most) = (running.clone(), most.clone());
+                Box::pin(async move {
+                    let now = running.fetch_add(1, Ordering::SeqCst) + 1;
+                    most.fetch_max(now, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    running.fetch_sub(1, Ordering::SeqCst);
+                    Ok((Arc::new(FakeCluster::new()) as Arc<dyn Cluster>, Settings::default()))
+                })
+            })
+        };
+        let _app = started(&mut exec);
+        exec.run(Effect::RetryCredentials { context: "kind-dev".into() });
+        exec.run(Effect::SwitchContext("kind-dev".into()));
+        assert!(next_event(&mut rx).await.is_some());
+        assert!(next_event(&mut rx).await.is_some());
+        assert_eq!(most.load(Ordering::SeqCst), 1, "never two connects of the context at once");
+    }
+
+    /// A plugin that takes a while runs off the runtime's threads: on a
+    /// one-thread runtime, timers still fire meanwhile.
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_kube_connector_runs_the_plugin_off_the_runtime() {
+        let dir = std::env::temp_dir().join(format!("k9srs-connector-blocking-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let aws = crate::cluster::exec::tests::script(
+            &dir,
+            "aws",
+            "sleep 1; echo 'error retrieving credentials' >&2; exit 1",
+        );
+        let path = dir.join("kubeconfig");
+        std::fs::write(
+            &path,
+            format!(
+                "apiVersion: v1\nkind: Config\ncurrent-context: eks\ncontexts:\n  - name: eks\n    context: {{ cluster: c, user: u }}\n\
+                 clusters:\n  - name: c\n    cluster: {{ server: \"https://127.0.0.1:1\" }}\nusers:\n  - name: u\n    user:\n      exec:\n\
+                 \x20       apiVersion: client.authentication.k8s.io/v1beta1\n        command: {}\n",
+                aws.display()
+            ),
+        )
+        .unwrap();
+        let connector = kube_connector(Arc::default(), Some(path), false);
+        let ticks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ticker = {
+            let ticks = ticks.clone();
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    ticks.fetch_add(1, Ordering::SeqCst);
+                }
+            })
+        };
+        let (cluster, _) = connector("eks".into()).await.unwrap();
+        ticker.abort();
+        assert!(cluster.exec_failure().is_some());
+        assert!(ticks.load(Ordering::SeqCst) >= 10, "the runtime was blocked: {}", ticks.load(Ordering::SeqCst));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

@@ -5598,7 +5598,7 @@ fn a_time_window_reopens_every_container() {
 const LINE: &str = "AWS credentials expired or missing: run aws sso login --profile dev";
 
 fn credentials_failed(context: &str) -> AppEvent {
-    AppEvent::CredentialsFailed { context: context.into(), line: LINE.into() }
+    AppEvent::CredentialsFailed { context: context.into(), line: LINE.into(), timed_out: false }
 }
 
 fn retries(effects: &[Effect]) -> usize {
@@ -5658,6 +5658,41 @@ fn the_plugin_is_tried_again_every_10_s_on_the_apps_clock_never_sooner() {
     // Not while a :ctx is on its way.
     app.switch_pending = true;
     assert_eq!(at(&mut app, 70_000), 0);
+}
+
+#[test]
+fn a_plugin_that_timed_out_is_tried_again_after_60_s_doubling_to_10_minutes() {
+    let mut app = app();
+    let context = app.info.context.clone();
+    let t0 = Instant::now();
+    let timed_out = |context: &str| AppEvent::CredentialsFailed {
+        context: context.into(),
+        line: "credentials: aws: no credential within 60 s; stopped it".into(),
+        timed_out: true,
+    };
+    // Each try comes back (after its own 60 s) timed out: the waits since.
+    let (mut now, mut waits) = (0u64, Vec::new());
+    app.update(AppEvent::Tick(t0));
+    app.update(timed_out(&context));
+    for _ in 0..7 {
+        let from = now;
+        loop {
+            now += 1;
+            if retries(&app.update(AppEvent::Tick(t0 + Duration::from_secs(now)))) > 0 {
+                break;
+            }
+        }
+        waits.push(now - from);
+        // The try itself takes a minute.
+        now += 60;
+        app.update(AppEvent::Tick(t0 + Duration::from_secs(now)));
+        app.update(timed_out(&context));
+    }
+    assert_eq!(waits, [60, 120, 240, 480, 600, 600, 600]);
+    // Another failure: back to every 10 s.
+    app.update(credentials_failed(&context));
+    assert_eq!(retries(&app.update(AppEvent::Tick(t0 + Duration::from_secs(now + 9)))), 0);
+    assert_eq!(retries(&app.update(AppEvent::Tick(t0 + Duration::from_secs(now + 10)))), 1);
 }
 
 #[test]
@@ -10212,7 +10247,11 @@ mod kubeconfig_follow {
         app.update(AppEvent::ServerVersion(Err(auth)));
         assert_eq!(follows(&app.update(refused())), 0);
         // Nor while the credential plugin fails: it is tried again anyway.
-        app.update(AppEvent::CredentialsFailed { context: "kind-dev".into(), line: "credentials: x".into() });
+        app.update(AppEvent::CredentialsFailed {
+            context: "kind-dev".into(),
+            line: "credentials: x".into(),
+            timed_out: false,
+        });
         assert_eq!(follows(&app.update(refused())), 0);
     }
 

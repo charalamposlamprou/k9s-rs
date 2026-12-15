@@ -233,6 +233,10 @@ pub trait Cluster: Send + Sync + 'static {
         None
     }
 
+    /// The plugin works again (the TUI connected anew): what still uses
+    /// this client (port-forwards) runs it again on its next request.
+    fn reset_exec_failure(&self) {}
+
     /// Reads the kubeconfig again (the same source) and compares this
     /// context's connection details with the ones connected with. Only a
     /// real cluster has a kubeconfig.

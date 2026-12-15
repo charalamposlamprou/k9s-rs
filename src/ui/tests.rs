@@ -4729,6 +4729,7 @@ fn no_key_logs_in_whatever_fails() {
     a.update(AppEvent::CredentialsFailed {
         context,
         line: "AWS credentials expired or missing: run aws sso login --profile dev".into(),
+        timed_out: false,
     });
     for width in [100, 60] {
         let screen = render_at(&mut a, width, 10);
@@ -4743,7 +4744,7 @@ fn a_credential_failure_shows_its_line_and_the_header_cant_connect_until_it_work
     a.server_version = ServerVersion::Known("v1.35.0".into());
     let context = a.info.context.clone();
     let line = "AWS credentials expired or missing: run aws sso login --profile dev-admin";
-    a.update(AppEvent::CredentialsFailed { context: context.clone(), line: line.into() });
+    a.update(AppEvent::CredentialsFailed { context: context.clone(), line: line.into(), timed_out: false });
     let screen = render(&mut a);
     insta::assert_snapshot!(screen);
     let header = screen.lines().next().unwrap().to_owned();
@@ -4777,7 +4778,11 @@ fn a_credential_failure_shows_its_line_and_the_header_cant_connect_until_it_work
     assert!(!screen.contains(line) && !screen.lines().next().unwrap().contains("can't connect"), "{screen}");
     assert!(screen.contains(&format!("✓ connected to {context}")), "{screen}");
     // Another context's failure isn't this one's.
-    a.update(AppEvent::CredentialsFailed { context: "eks".into(), line: "credentials: aws: expired".into() });
+    a.update(AppEvent::CredentialsFailed {
+        context: "eks".into(),
+        line: "credentials: aws: expired".into(),
+        timed_out: false,
+    });
     assert!(!render(&mut a).contains("credentials: aws: expired"));
 }
 

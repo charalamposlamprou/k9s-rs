@@ -36,6 +36,9 @@ pub struct ExecFailure {
     /// What the user is told, until the plugin works again
     /// ([`credential_line`]).
     pub line: String,
+    /// It ran past [`QUIET_TIMEOUT`] and was stopped (waiting for a browser
+    /// login, say): it is tried again less often.
+    pub timed_out: bool,
 }
 
 /// What a context's plugin failures are reported as: the context, and the
@@ -55,7 +58,8 @@ impl Plugin {
     /// Reads the AWS config (only that file) for the hint.
     pub fn failure(&self, message: String, ran: bool) -> ExecFailure {
         let line = credential_line(self.exec.as_deref(), &message, ran, &process_env);
-        ExecFailure { context: self.context.clone(), message, ran, line }
+        let timed_out = message.contains(TIMED_OUT);
+        ExecFailure { context: self.context.clone(), message, ran, line, timed_out }
     }
 
     /// Its failure, if `err` is one (anywhere in its chain).
@@ -91,6 +95,9 @@ const AWS_CREDENTIAL_TEXTS: &[&str] = &[
     "could not load credentials",
 ];
 
+/// What a quiet run that ran out of time says, after the plugin's name.
+const TIMED_OUT: &str = ": no credential within ";
+
 /// The lead of the line for AWS credentials that ran out or are missing.
 pub const AWS_EXPIRED: &str = "AWS credentials expired or missing";
 
@@ -102,8 +109,9 @@ pub fn aws_credentials_failed(message: &str) -> bool {
 
 /// The line a plugin's failure is shown as. `env` reads k9s-rs's own
 /// environment (`AWS_PROFILE`, `AWS_CONFIG_FILE`, `HOME`).
-/// - an `aws` plugin that ran, whose profile is an SSO one: what logs in
-///   again, `AWS credentials expired or missing: run aws sso login[ --profile P]`;
+/// - an `aws` plugin that ran, whose profile is an SSO one, and said its
+///   credentials ran out (or nothing at all): what logs in again,
+///   `AWS credentials expired or missing: run aws sso login[ --profile P]`;
 /// - a message that says AWS credentials ran out or are missing:
 ///   `AWS credentials expired or missing: <the plugin's line>`;
 /// - anything else: `credentials: <message>`.
@@ -114,7 +122,13 @@ pub fn credential_line(
     env: &dyn Fn(&str) -> Option<String>,
 ) -> String {
     let name = name(exec.and_then(|e| e.command.as_deref()));
-    if ran && let Some(profile) = exec.filter(|_| name == "aws").and_then(|e| sso_profile(e, env)) {
+    let own = message.strip_prefix(&format!("{name}: ")).unwrap_or(message);
+    // A timeout or a network error says nothing of the session.
+    let about_credentials = aws_credentials_failed(message) || own.starts_with(SILENT);
+    if ran
+        && about_credentials
+        && let Some(profile) = exec.filter(|_| name == "aws").and_then(|e| sso_profile(e, env))
+    {
         return match profile.as_str() {
             "default" => format!("{AWS_EXPIRED}: run aws sso login"),
             p => format!("{AWS_EXPIRED}: run aws sso login --profile {p}"),
@@ -122,14 +136,14 @@ pub fn credential_line(
     }
     if aws_credentials_failed(message) {
         // Its own words: the name before them says nothing more here.
-        let own = message.strip_prefix(&format!("{name}: ")).unwrap_or(message);
         return format!("{AWS_EXPIRED}: {own}");
     }
     format!("credentials: {message}")
 }
 
 /// The AWS profile an `aws` plugin runs with: `--profile` in its args, else
-/// `AWS_PROFILE` in its env, else in k9s-rs's (`env`), else `default`.
+/// `AWS_PROFILE`, else `AWS_DEFAULT_PROFILE` (each the plugin's env's, else
+/// k9s-rs's, `env`), else `default`.
 pub fn aws_profile(exec: &ExecConfig, env: &dyn Fn(&str) -> Option<String>) -> String {
     let args: Vec<&String> = exec.args.iter().flatten().collect();
     let from_args = args.iter().enumerate().find_map(|(i, a)| match a.strip_prefix("--profile") {
@@ -137,10 +151,13 @@ pub fn aws_profile(exec: &ExecConfig, env: &dyn Fn(&str) -> Option<String>) -> S
         Some(rest) => rest.strip_prefix('=').map(str::to_owned),
         None => None,
     });
-    [from_args, plugin_env(exec, "AWS_PROFILE"), env("AWS_PROFILE")]
-        .into_iter()
-        .flatten()
-        .find(|p| !p.is_empty())
+    // What the plugin sees: its own env over k9s-rs's.
+    let set = |p: &String| !p.is_empty();
+    let seen = |name: &str| plugin_env(exec, name).filter(set).or_else(|| env(name).filter(set));
+    from_args
+        .filter(|p| !p.is_empty())
+        .or_else(|| seen("AWS_PROFILE"))
+        .or_else(|| seen("AWS_DEFAULT_PROFILE"))
         .unwrap_or_else(|| "default".into())
 }
 
@@ -162,8 +179,8 @@ pub fn sso_profile(exec: &ExecConfig, env: &dyn Fn(&str) -> Option<String>) -> O
     is_sso_profile(&text, &profile).then_some(profile)
 }
 
-/// Whether `profile`'s section of an AWS config file (`[default]` or
-/// `[profile X]`) has `sso_start_url` or `sso_session`.
+/// Whether `profile`'s section of an AWS config file (`[profile X]`, and for
+/// `default` `[default]` too) has `sso_start_url` or `sso_session`.
 pub fn is_sso_profile(config: &str, profile: &str) -> bool {
     let mut inside = false;
     for line in config.lines().map(str::trim) {
@@ -171,7 +188,7 @@ pub fn is_sso_profile(config: &str, profile: &str) -> bool {
             let words: Vec<&str> = section.split_whitespace().collect();
             inside = match words[..] {
                 ["profile", name] => name == profile,
-                [name] => name == "default" && profile == "default",
+                ["default"] => profile == "default",
                 _ => false,
             };
             continue;
@@ -208,7 +225,7 @@ pub fn describe(err: &(dyn StdError + 'static), command: Option<&str>) -> Option
             // stderr only: stdout is where a credential would be.
             let line =
                 String::from_utf8_lossy(&out.stderr).lines().map(str::trim).find(|l| !l.is_empty()).map(str::to_owned);
-            (line.unwrap_or_else(|| format!("exited with {}", out.status)), true)
+            (line.unwrap_or_else(|| format!("{SILENT}{}", out.status)), true)
         }
         AuthError::AuthExecStart(e) if e.kind() == std::io::ErrorKind::NotFound => ("command not found".into(), false),
         AuthError::AuthExecStart(e) => (format!("couldn't start: {e}"), false),
@@ -217,6 +234,9 @@ pub fn describe(err: &(dyn StdError + 'static), command: Option<&str>) -> Option
     };
     Some((format!("{}: {what}", name(command)), ran))
 }
+
+/// What a plugin that failed without a word says: how it exited.
+const SILENT: &str = "exited with ";
 
 /// What a plugin is called in messages: its command's file name.
 fn name(command: Option<&str>) -> &str {
@@ -349,7 +369,7 @@ fn run_quiet_within(exec: &ExecConfig, timeout: Duration) -> Result<Credential, 
             Ok(None) if Instant::now() >= deadline => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err((format!("{name}: no credential within {} s; stopped it", timeout.as_secs()), true));
+                return Err((format!("{name}{TIMED_OUT}{} s; stopped it", timeout.as_secs()), true));
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(20)),
             Err(e) => return Err((format!("{name}: {e}"), false)),
@@ -358,7 +378,7 @@ fn run_quiet_within(exec: &ExecConfig, timeout: Duration) -> Result<Credential, 
     let (stdout, stderr) = (stdout.take(OUTPUT_GRACE), stderr.take(OUTPUT_GRACE));
     if !status.success() {
         let line = String::from_utf8_lossy(&stderr).lines().map(str::trim).find(|l| !l.is_empty()).map(str::to_owned);
-        return Err((format!("{name}: {}", line.unwrap_or_else(|| format!("exited with {status}"))), true));
+        return Err((format!("{name}: {}", line.unwrap_or_else(|| format!("{SILENT}{status}"))), true));
     }
     let no_credential = |why: String| (format!("{name}: printed no credential: {why}"), false);
     let parsed: ExecCredentialOut = serde_saphyr::from_slice(&stdout).map_err(|e| no_credential(e.to_string()))?;
@@ -542,9 +562,11 @@ where
 /// the plugin again for every request while its token is expired; once
 /// one fails because the plugin did, the breaker opens: requests fail at
 /// once with that failure, and no plugin runs. It doesn't try the plugin
-/// again by itself: the TUI does, every few seconds, by connecting anew.
-/// It closes only on a response to a request sent before it opened. The
-/// failure, while open, is what the TUI shows.
+/// again by itself: the TUI does, every few seconds, by connecting anew,
+/// and once that works it resets this one ([`Breaker::reset`]), for what
+/// still uses this client (port-forwards). A response to a request sent
+/// before it opened doesn't close it. The failure, while open, is what the
+/// TUI shows.
 #[derive(Clone)]
 pub struct Breaker {
     state: Arc<Mutex<BreakerState>>,
@@ -577,6 +599,15 @@ impl Breaker {
     /// The plugin's failure, while open.
     pub fn failure(&self) -> Option<ExecFailure> {
         self.state().failure.clone()
+    }
+
+    /// The plugin works again (a new connect got a credential): requests go
+    /// on, and the next one runs the plugin (its token is due).
+    pub fn reset(&self) {
+        let mut state = self.state();
+        if state.failure.take().is_some() {
+            state.generation += 1;
+        }
     }
 
     /// Whether a request may go on (with the generation it went in), or
@@ -1173,6 +1204,8 @@ pub(crate) mod tests {
         ] {
             assert_eq!(is_sso_profile(AWS_CONFIG, profile), sso, "{profile}");
         }
+        // `[profile default]` is the default profile too.
+        assert!(is_sso_profile("[profile default]\nsso_session = corp\n", "default"));
         assert!(!is_sso_profile("[profile default]\nregion = x\n[default]\nregion = y\n", "default"));
         assert!(!is_sso_profile("", "default"));
     }
@@ -1189,6 +1222,15 @@ pub(crate) mod tests {
         assert_eq!(aws_profile(&aws_exec("aws", &get_token[..4], &[]), &process), "from-process");
         assert_eq!(aws_profile(&aws_exec("aws", &get_token[..4], &[("AWS_PROFILE", "")]), &process), "from-process");
         assert_eq!(aws_profile(&aws_exec("aws", &get_token[..4], &[]), &env_of(&[])), "default");
+        // AWS_DEFAULT_PROFILE after AWS_PROFILE, as the AWS CLI reads them:
+        // the plugin's env over k9s-rs's for each.
+        let fallback = [("AWS_DEFAULT_PROFILE", "from-default")];
+        assert_eq!(aws_profile(&aws_exec("aws", &[], &fallback), &process), "from-process");
+        assert_eq!(aws_profile(&aws_exec("aws", &[], &fallback), &env_of(&[])), "from-default");
+        assert_eq!(aws_profile(&aws_exec("aws", &[], &env), &env_of(&fallback)), "from-env");
+        assert_eq!(aws_profile(&aws_exec("aws", &[], &[]), &env_of(&fallback)), "from-default");
+        let both = env_of(&[("AWS_DEFAULT_PROFILE", "d"), ("AWS_PROFILE", "p")]);
+        assert_eq!(aws_profile(&aws_exec("aws", &[], &[]), &both), "p");
     }
 
     #[test]
@@ -1243,6 +1285,22 @@ pub(crate) mod tests {
         assert!(line(&exec, &[]).ends_with("Token has expired and refresh failed"));
         let exec = aws_exec("kubelogin", &args, &[("AWS_PROFILE", "dev-admin")]);
         assert!(line(&exec, &in_config).ends_with("Token has expired and refresh failed"));
+        // A timeout or a network error isn't the credentials: the plugin's words.
+        let exec = aws_exec("aws", &args, &[("AWS_PROFILE", "dev-admin")]);
+        for (message, ran) in [
+            ("aws: no credential within 60 s; stopped it", true),
+            ("aws: Could not connect to the endpoint URL: \"https://sts.amazonaws.com/\"", true),
+        ] {
+            assert_eq!(
+                credential_line(Some(&exec), message, ran, &env_of(&in_config)),
+                format!("credentials: {message}")
+            );
+        }
+        // Nothing said, only how it exited: the hint.
+        assert_eq!(
+            credential_line(Some(&exec), "aws: exited with exit status: 255", true, &env_of(&in_config)),
+            "AWS credentials expired or missing: run aws sso login --profile dev-admin"
+        );
         // It couldn't start: no login would help.
         let exec = aws_exec("aws", &args, &[("AWS_PROFILE", "dev-admin")]);
         assert_eq!(
@@ -1250,6 +1308,26 @@ pub(crate) mod tests {
             "credentials: aws: command not found"
         );
         std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn a_timeout_is_marked_as_one() {
+        let p = plugin_of(Some("aws"));
+        assert!(p.failure("aws: no credential within 60 s; stopped it".into(), true).timed_out);
+        assert!(!p.failure("aws: error retrieving credentials".into(), true).timed_out);
+    }
+
+    #[tokio::test]
+    async fn a_reset_breaker_lets_the_next_request_through() {
+        let breaker = Breaker::new(plugin_of(Some("aws")));
+        let (mut svc, calls) = guarded(&breaker, vec![Err(auth_failure()), Ok(5)]);
+        assert!(send(&mut svc).await.is_err());
+        assert!(send(&mut svc).await.is_err());
+        assert_eq!(*calls.lock().unwrap(), 1);
+        breaker.reset();
+        assert_eq!(breaker.failure(), None);
+        assert_eq!(send(&mut svc).await, Ok(5));
+        assert_eq!(*calls.lock().unwrap(), 2);
     }
 
     #[test]

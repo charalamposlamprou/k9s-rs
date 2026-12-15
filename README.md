@@ -168,8 +168,9 @@ headings with `✗ ! i` marks, details indented, then the recent evidence. On a
 terminal the details wrap to its width and are coloured; piped, each detail
 line stays one line, uncoloured (`--color auto|always|never`; `NO_COLOR` turns
 `auto` off). A credential plugin runs quietly and explain never logs in: a
-failure exits `2` with the same line the TUI shows (below). Exit status: `0` nothing found, `1` findings, `2` an error (no
-kubeconfig, unknown kind, `pod/x not found in namespace y`).
+failure exits `2` with the same line the TUI shows (below). Exit status: `0`
+nothing found, `1` findings, `2` an error (no kubeconfig, unknown kind,
+`pod/x not found in namespace y`).
 
 ### Credential plugins
 
@@ -194,10 +195,12 @@ above the flash says what to run, until it works:
 - `AWS credentials expired or missing: run aws sso login --profile P` when the
   plugin is `aws` and its profile is an SSO one. The profile is the plugin's
   `--profile` arg, else `AWS_PROFILE` in its env, else in k9s-rs's, else
-  `default` (then plain `aws sso login`); it is an SSO profile when its section
-  of `~/.aws/config` (or `AWS_CONFIG_FILE`), `[default]` or `[profile P]`, has
-  `sso_start_url` or `sso_session`. Only that file is read, never credentials
-  or the SSO cache.
+  `default` (then plain `aws sso login`); `AWS_DEFAULT_PROFILE` counts after
+  `AWS_PROFILE`. It is an SSO profile when its section of `~/.aws/config` (or
+  `AWS_CONFIG_FILE`), `[profile P]` (or `[default]`), has `sso_start_url` or
+  `sso_session`, and the hint shows when the plugin's message is one of the
+  credential texts below or empty (not for a timeout or a network error).
+  Only that file is read, never credentials or the SSO cache.
 - `AWS credentials expired or missing: <the plugin's first line>` for other AWS
   credential failures ("error retrieving credentials", "Unable to locate
   credentials", "ExpiredToken", "Token has expired", "SSO session", "Error
@@ -205,10 +208,14 @@ above the flash says what to run, until it works:
   expired", "Could not load credentials").
 - `credentials: <the plugin's first line>` for anything else.
 
-Log in in another terminal: k9s-rs runs the plugin again, quietly, every 10
-seconds (never more often), and once it works connects by itself, keeping the
-views, with `✓ connected to <context>`. Meanwhile requests fail at once with the
-plugin's failure instead of running it for each one.
+Log in in another terminal: k9s-rs runs the plugin again, quietly and off the
+UI, every 10 seconds (never more often; after a run stopped for taking over a
+minute, after 60 seconds, doubling up to 10 minutes), and once it works
+connects by itself, keeping the views, with `✓ connected to <context>`;
+port-forwards started before pick up again too. Meanwhile requests fail at once
+with the plugin's failure instead of running it for each one. A `:ctx` to the
+same context waits for a run in flight; a context gone from the kubeconfig is
+said once, and the plugin isn't run for it.
 
 When the server stops answering at the connection level (refused, unreachable,
 DNS, TLS), k9s-rs reads the kubeconfig again, from the second failure in a row

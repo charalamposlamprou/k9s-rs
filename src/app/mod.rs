@@ -109,7 +109,7 @@ fn usage_kind(t: &TableView) -> Option<UsageKind> {
 /// The current context's credential plugin fails: the line shown until
 /// it works, and when it was last tried (on the app's clock). k9s-rs
 /// never logs in: it tries the plugin again, quietly, every
-/// [`CREDENTIALS_RETRY`], by connecting anew.
+/// [`CREDENTIALS_RETRY`] (less often after a timeout), by connecting anew.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CredentialFailure {
     pub context: String,
@@ -117,10 +117,16 @@ pub struct CredentialFailure {
     pub line: String,
     /// `None` until the first tick after it failed.
     pub tried: Option<Instant>,
+    /// How long after `tried` it is tried again.
+    pub wait: Duration,
 }
 
 /// How often a failing credential plugin is tried again, at most.
 pub const CREDENTIALS_RETRY: Duration = Duration::from_secs(10);
+/// After a try that ran out of time (a plugin waiting for a browser
+/// login): the first wait, doubled after each such try up to the most.
+pub const SLOW_RETRY: Duration = Duration::from_secs(60);
+pub const SLOW_RETRY_MAX: Duration = Duration::from_secs(600);
 
 /// Why the server version couldn't be read. `unreachable`: nothing
 /// answered (refused, unreachable, DNS, TLS), as opposed to a refusal or a
@@ -354,6 +360,9 @@ pub enum AppEvent {
     CredentialsFailed {
         context: String,
         line: String,
+        /// The plugin ran out of time (a login it waits for): tried again
+        /// less often.
+        timed_out: bool,
     },
     /// The connected cluster's plugin works again (a request got through).
     CredentialsWork,
@@ -1785,11 +1794,19 @@ impl App {
                 (self.switch_pending, self.reloaded_mid_switch) = (false, false);
                 self.flash_error(format!("switching context: {e}"));
             }
-            AppEvent::CredentialsFailed { context, line } => {
+            AppEvent::CredentialsFailed { context, line, timed_out } => {
                 // A failure of a context since left says nothing now.
                 if context == self.info.context {
-                    let tried = self.credentials.as_ref().filter(|c| c.context == context).and_then(|c| c.tried);
-                    self.credentials = Some(CredentialFailure { context, line, tried: tried.or(self.clock) });
+                    let before = self.credentials.as_ref().filter(|c| c.context == context);
+                    // Counted from now: a try that took a minute waits its
+                    // full time again.
+                    let tried = self.clock.or(before.and_then(|c| c.tried));
+                    let wait = match (timed_out, before.map(|c| c.wait)) {
+                        (false, _) => CREDENTIALS_RETRY,
+                        (true, Some(w)) if w >= SLOW_RETRY => (w * 2).min(SLOW_RETRY_MAX),
+                        (true, _) => SLOW_RETRY,
+                    };
+                    self.credentials = Some(CredentialFailure { context, line, tried, wait });
                     self.dirty = true;
                 }
             }
@@ -4863,7 +4880,7 @@ impl App {
             return Vec::new();
         };
         match failure.tried {
-            Some(last) if now.saturating_duration_since(last) < CREDENTIALS_RETRY => Vec::new(),
+            Some(last) if now.saturating_duration_since(last) < failure.wait => Vec::new(),
             None => {
                 failure.tried = Some(now);
                 Vec::new()
