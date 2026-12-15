@@ -214,6 +214,14 @@ pub fn draw(
         let x = body.x + (body.width - w) / 2;
         let y = body.y + 1 + (rows - 1) / 2;
         buf.set_stringn(x, y, text, w as usize, theme::label().add_modifier(Modifier::DIM));
+    } else if picker && model.is_empty() && model.filter().is_none() && body.height > 1 {
+        // Nothing to pick from: why, and how to add a context.
+        let why = view.note.as_deref().unwrap_or("no contexts");
+        buf.set_stringn(body.x, body.y + 1, why, body.width as usize, theme::warn());
+        if body.height > 2 {
+            let how = format!("add one with: {}", crate::cluster::kube::ADD_CONTEXT);
+            buf.set_stringn(body.x, body.y + 2, how, body.width as usize, theme::label().add_modifier(Modifier::DIM));
+        }
     } else if model.loaded() && model.is_empty() && body.height > 1 {
         let what = match (model.filter().is_some() || view.label_filter.is_some(), model.faults_only()) {
             (true, _) => "nothing matches the filter".to_owned(),
@@ -335,6 +343,8 @@ pub fn draw(
             let start = if kind.right() { x + w.saturating_sub(text.chars().count() as u16) } else { x };
             let style = if i == flash_col { name_style } else { style };
             if picker {
+                // A pair's marker is a note, not data: dim, like FULL NAME.
+                let style = if *name == "FROM" { style.add_modifier(Modifier::DIM) } else { style };
                 picker_cell(buf, (x, y, w), row, *cell, i + 1 == layout.len(), style);
                 x += w + GAP;
                 continue;
@@ -514,7 +524,7 @@ fn fit_columns<'a>(
 }
 
 /// The picker's columns: CONTEXT (the alias), then
-/// NAMESPACE, CLUSTER and FULL NAME, as wide as their content; a column
+/// NAMESPACE, CLUSTER, FROM (a pair's marker) and FULL NAME, as wide as their content; a column
 /// with nothing in it (no context needs its full name) is left out. Too
 /// wide, FULL NAME gives way first (cut, then gone), then CLUSTER and
 /// NAMESPACE (cut down to their header, then gone), and CONTEXT last.

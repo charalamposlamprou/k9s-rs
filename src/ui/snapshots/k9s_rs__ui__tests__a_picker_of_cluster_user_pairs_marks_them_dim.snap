@@ -1,0 +1,16 @@
+---
+source: src/ui/tests.rs
+expression: "render_at(&mut app, 160, 12)"
+---
+" —   default                                                                                                                                        ○ no context"
+"╭ contexts[3] ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮"
+"│   CONTEXT↑        NAMESPACE  CLUSTER         FROM            FULL NAME                                                                                       │"
+"▌   demo-eks        default    demo-eks        cluster + user  arn:aws:eks:eu-central-1:123456789012:cluster/demo-eks                                          │"
+"│   docker-desktop  default    docker-desktop  cluster + user                                                                                                  │"
+"│   payments-prod   default    payments-prod   cluster + user  arn:aws:eks:eu-central-1:123456789012:cluster/payments-prod                                     │"
+"│                                                                                                                                                              │"
+"╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯"
+" contexts                                                                                                                                                       "
+" ! the kubeconfig has no contexts: these are its clusters, each with the user of the same name (nothing is written to the kubeconfig)                           "
+" <enter> switch  </> filter  │ <?> all keys                                                                                                                     "
+" <:> command     <^z> faults │ <q> quit                                                                                                                v10.10.10"
