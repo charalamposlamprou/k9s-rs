@@ -156,11 +156,12 @@ async fn edit_loop(
 }
 
 /// `L`: runs the context's credential plugin with the terminal, so the
-/// user can log in (its prompts show, and what is typed reaches it). A
+/// user can log in (its prompts show, and what is typed reaches it), or
+/// `sso` (`aws sso login …`) when the plugin's AWS SSO session ran out. A
 /// failure waits for enter, so its message can be read before the TUI
 /// comes back over it.
-pub async fn exec_login(login: &super::Login, context: &str) -> Result<(), String> {
-    exec_login_with(login, context, &mut io::stdout(), || {
+pub async fn exec_login(login: &super::Login, context: &str, sso: Option<&str>) -> Result<(), String> {
+    exec_login_with(login, context, sso, &mut io::stdout(), || {
         let _ = io::stdin().read_line(&mut String::new());
     })
     .await
@@ -177,12 +178,13 @@ pub async fn exec_login(login: &super::Login, context: &str) -> Result<(), Strin
 async fn exec_login_with(
     login: &super::Login,
     context: &str,
+    sso: Option<&str>,
     out: &mut impl Write,
     wait_enter: impl FnOnce(),
 ) -> Result<(), String> {
-    let _ = writeln!(out, "{}", login_banner(context));
+    let _ = writeln!(out, "{}", login_banner(context, sso));
     let _ = out.flush();
-    let res = login(context.to_owned()).await;
+    let res = login(context.to_owned(), sso.is_some()).await;
     if let Err(e) = &res {
         let _ = write!(out, "{}", login_failed(e));
         let _ = out.flush();
@@ -191,8 +193,13 @@ async fn exec_login_with(
     res
 }
 
-fn login_banner(context: &str) -> String {
-    format!("k9s-rs: logging in to {context} with its credential plugin; k9s-rs comes back when it exits.")
+fn login_banner(context: &str, sso: Option<&str>) -> String {
+    match sso {
+        Some(fix) => {
+            format!("k9s-rs: {context}'s AWS SSO session expired: running {fix}; k9s-rs comes back when it exits.")
+        }
+        None => format!("k9s-rs: logging in to {context} with its credential plugin; k9s-rs comes back when it exits."),
+    }
 }
 
 fn login_failed(err: &str) -> String {
@@ -465,7 +472,7 @@ mod tests {
 
     /// A `Login` that runs `script` with sh, as the plugin would be run.
     fn login_running(script: &'static str) -> crate::tui::Login {
-        std::sync::Arc::new(move |_| {
+        std::sync::Arc::new(move |_, _| {
             Box::pin(async move {
                 tokio::task::spawn_blocking(move || {
                     let status = Command::new("/bin/sh").arg("-c").arg(script).status().map_err(|e| e.to_string())?;
@@ -487,7 +494,7 @@ mod tests {
         let _sigint = signal(SignalKind::interrupt()).unwrap();
         let login = login_running("kill -INT $PPID; sleep 0.2; exit 130");
         let (mut out, mut waited) = (Vec::new(), false);
-        let res = exec_login_with(&login, "eks", &mut out, || waited = true).await;
+        let res = exec_login_with(&login, "eks", None, &mut out, || waited = true).await;
         assert!(res.unwrap_err().contains("130"));
         assert!(waited, "the failure waits for enter");
         let out = String::from_utf8(out).unwrap();
@@ -498,8 +505,12 @@ mod tests {
     async fn a_successful_login_returns_at_once() {
         let login = login_running("exit 0");
         let (mut out, mut waited) = (Vec::new(), false);
-        exec_login_with(&login, "eks", &mut out, || waited = true).await.unwrap();
+        exec_login_with(&login, "eks", None, &mut out, || waited = true).await.unwrap();
         assert!(!waited);
+        let mut out = Vec::new();
+        exec_login_with(&login, "eks", Some("aws sso login --profile p"), &mut out, || waited = true).await.unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.contains("eks's AWS SSO session expired: running aws sso login --profile p"), "{out}");
     }
 
     #[test]

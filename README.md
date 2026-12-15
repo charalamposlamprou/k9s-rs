@@ -169,6 +169,20 @@ own exec support, quiet too.
   login waits for enter so you can read why. Nothing is retried by itself.
 - A plugin the kubeconfig marks `interactiveMode: Never` is never run with the
   terminal, at startup or on `L`; log in outside k9s-rs, then `:ctx` again.
+- **AWS SSO.** When the plugin is `aws` (`aws eks get-token`) and its message
+  says the SSO session ran out ("Token has expired and refresh failed", "The
+  SSO session associated with this profile has expired or is otherwise
+  invalid", "Error loading SSO Token", or one naming `aws sso login`), running
+  it again can't help. The error line then reads `AWS SSO session expired — L
+  runs aws sso login --profile P`, and `L` runs `aws sso login` (with
+  `--profile` from the plugin's `AWS_PROFILE` env, else its `--profile` arg,
+  else none, and the plugin's other env) with the terminal, as the AWS CLI
+  does: it opens the browser and prints its code. When it exits 0, k9s-rs
+  retries at once: the views stay after a refresh failure or a failed
+  reconnect, and a failed `:ctx` connects. If it fails: `aws sso login failed
+  (exit N)`. At startup and in `k9s-rs explain`, the error ends with
+  `AWS SSO session expired: run aws sso login --profile P`, and the plugin
+  isn't run again with the terminal. Other plugins keep the `L` above.
 
 When the server stops answering at the connection level (refused, unreachable,
 DNS, TLS), k9s-rs reads the kubeconfig again, from the second failure in a row
@@ -179,8 +193,10 @@ namespace, filters and marks: `✓ kubeconfig changed: reconnected to <context>
 (<server>)`. If the context is gone, it says so once (`:ctx` to pick another)
 and keeps retrying. Refusals (401, 403) and plugin failures don't trigger this.
 If connecting with the new details fails, that is flashed once (a credential
-plugin's failure offers `L`), and it isn't tried again until the kubeconfig
-changes once more. Running port-forwards stay on the old address: start them
+plugin's failure reads `reconnecting to <context>: …` and offers `L`, whose
+login is followed by the reconnect, keeping the views), and it isn't tried
+again until the kubeconfig changes once more (a later change is followed
+whether or not you logged in). Running port-forwards stay on the old address: start them
 again. A CA is compared by its data or file path, not by the file's contents.
 
 Completions, for `zsh`, `bash`, `fish`, `elvish` or `powershell`:

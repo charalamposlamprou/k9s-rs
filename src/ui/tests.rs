@@ -4730,7 +4730,8 @@ fn the_key_grid_offers_l_while_a_login_is_pending() {
         context: "kind-dev".into(),
         message: "aws: Token has expired".into(),
         interactive,
-        switch: false,
+        after: crate::app::LoginAfter::Refresh,
+        sso: None,
     };
     // A non-interactive plugin can't be run from here: no key for it.
     a.exec_login = Some(login(false));
@@ -4755,7 +4756,8 @@ fn an_expired_login_is_marked_in_the_header_until_it_clears() {
         context: context.clone(),
         message: "aws: Token has expired and refresh failed".into(),
         interactive: true,
-        switching: false,
+        after: crate::app::LoginAfter::Refresh,
+        sso: None,
     });
     // After the flash has gone.
     a.flash = None;
@@ -4781,7 +4783,8 @@ fn an_expired_login_is_marked_in_the_header_until_it_clears() {
         context: "eks".into(),
         message: "aws: expired".into(),
         interactive: true,
-        switching: true,
+        after: crate::app::LoginAfter::Switch,
+        sso: None,
     });
     a.flash = None;
     assert!(!render(&mut a).lines().next().unwrap().contains("login"));

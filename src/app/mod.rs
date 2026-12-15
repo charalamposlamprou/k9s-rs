@@ -114,11 +114,32 @@ pub struct ExecLogin {
     pub message: String,
     /// The kubeconfig lets it be interactive.
     pub interactive: bool,
-    /// It failed a `:ctx` connect, so there's no client yet: a login is
-    /// followed by the connect. Otherwise it failed the connected
-    /// cluster's token refresh, whose client just lets requests through
-    /// again after a login.
-    pub switch: bool,
+    /// What it failed, so what follows a login.
+    pub after: LoginAfter,
+    /// Its AWS SSO session ran out: `L` runs this (`aws sso login
+    /// --profile P`) rather than the plugin.
+    pub sso: Option<String>,
+}
+
+impl ExecLogin {
+    /// `L` can do something: run the plugin (the kubeconfig lets it have
+    /// the terminal), or `aws sso login`, a command of its own.
+    pub fn offered(&self) -> bool {
+        self.interactive || self.sso.is_some()
+    }
+}
+
+/// What a credential plugin failed, so what a login is followed by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoginAfter {
+    /// The connected cluster's token refresh: its client just lets
+    /// requests through again; the views stay.
+    Refresh,
+    /// A `:ctx` connect, so there's no client yet: the connect follows.
+    Switch,
+    /// Reconnecting to the same context as the kubeconfig now has it: the
+    /// reconnect follows, keeping the views.
+    Follow,
 }
 
 /// Why the server version couldn't be read. `unreachable`: nothing
@@ -333,13 +354,15 @@ pub enum AppEvent {
     /// A context's credential plugin failed, quietly: on a `:ctx` connect,
     /// or on a token refresh mid-session. `message` is its own first error
     /// line; `interactive`: the kubeconfig lets it have the terminal, so
-    /// `L` can run it for a login. `switching`: it failed the `:ctx`
-    /// connect (from the runtime's adopt), not a refresh (from a tick).
+    /// `L` can run it for a login. `after`: what it failed (a `:ctx`
+    /// connect or a reconnect, from the runtime's adopt; a refresh, from a
+    /// tick). `sso`: the `aws sso login` that fixes it, if that's why.
     ExecLoginNeeded {
         context: String,
         message: String,
         interactive: bool,
-        switching: bool,
+        after: LoginAfter,
+        sso: Option<String>,
     },
     /// The connected cluster's plugin works again (a request got through,
     /// e.g. after a login outside k9s-rs): `L` isn't needed any more.
@@ -769,6 +792,14 @@ pub enum Effect {
     /// suspended) so the user can log in; comes back as
     /// [`AppEvent::LoggedIn`].
     ExecLogin {
+        context: String,
+        /// `aws sso login …` to run instead of the plugin.
+        sso: Option<String>,
+    },
+    /// After a login following a failed kubeconfig follow: connects to
+    /// `context` again as the kubeconfig now has it, keeping the views
+    /// (answered as [`AppEvent::Reconnected`] or a failure).
+    Reconnect {
         context: String,
     },
     /// After a login: the current cluster's client lets requests reach the
@@ -1754,43 +1785,61 @@ impl App {
                 (self.switch_pending, self.reloaded_mid_switch) = (false, false);
                 self.flash_error(format!("switching context: {e}"));
             }
-            AppEvent::ExecLoginNeeded { context, message, interactive, switching } => {
-                let mut text = message.clone();
-                // Only the switch's own answer ends it: a refresh failure
-                // of the cluster in use can arrive while a `:ctx` is out.
-                if switching {
-                    (self.switch_pending, self.reloaded_mid_switch) = (false, false);
-                    text = format!("switching to {context}: {text}");
-                }
-                if interactive {
-                    text.push_str(" (L log in)");
+            AppEvent::ExecLoginNeeded { context, message, interactive, after, sso } => {
+                let mut text = match &sso {
+                    Some(fix) => format!("{} — L runs {fix}", crate::cluster::exec::SSO_EXPIRED),
+                    None if interactive => format!("{message} (L log in)"),
+                    None => message.clone(),
+                };
+                match after {
+                    LoginAfter::Refresh => {}
+                    // Only the switch's own answer ends it: a refresh failure
+                    // of the cluster in use can arrive while a `:ctx` is out.
+                    LoginAfter::Switch => {
+                        (self.switch_pending, self.reloaded_mid_switch) = (false, false);
+                        text = format!("switching to {context}: {text}");
+                    }
+                    LoginAfter::Follow => text = format!("reconnecting to {context}: {text}"),
                 }
                 self.flash_error(text);
-                self.exec_login = Some(ExecLogin { context, message, interactive, switch: switching });
+                self.exec_login = Some(ExecLogin { context, message, interactive, after, sso });
             }
             AppEvent::Interrupt => {
                 self.quit = true;
                 return Vec::new();
             }
             AppEvent::ExecLoginCleared => {
-                if self.exec_login.as_ref().is_some_and(|l| !l.switch && l.context == self.info.context) {
+                if self
+                    .exec_login
+                    .as_ref()
+                    .is_some_and(|l| l.after == LoginAfter::Refresh && l.context == self.info.context)
+                {
                     self.exec_login = None;
                     self.dirty = true;
                 }
             }
-            AppEvent::LoggedIn { context, result } => match result {
-                Ok(()) => {
-                    let switch = context != self.info.context
-                        || self.exec_login.as_ref().is_some_and(|l| l.context == context && l.switch);
-                    self.exec_login = None;
-                    if switch {
-                        return self.switch_context(&context);
+            AppEvent::LoggedIn { context, result } => {
+                let pending = self.exec_login.as_ref().filter(|l| l.context == context);
+                let after = pending.map_or(LoginAfter::Refresh, |l| l.after);
+                let sso = pending.is_some_and(|l| l.sso.is_some());
+                match result {
+                    Ok(()) => {
+                        self.exec_login = None;
+                        if context != self.info.context || after == LoginAfter::Switch {
+                            return self.switch_context(&context);
+                        }
+                        if after == LoginAfter::Follow {
+                            self.flash_info(format!("logged in: reconnecting to {context}…"));
+                            return vec![Effect::Reconnect { context }];
+                        }
+                        self.flash_info(format!("logged in to {context}"));
+                        return vec![Effect::ClearExecFailure];
                     }
-                    self.flash_info(format!("logged in to {context}"));
-                    return vec![Effect::ClearExecFailure];
+                    // Its own words: `aws sso login failed (exit N)`.
+                    Err(e) if sso => self.flash_error(e),
+                    Err(e) => self.flash_error(format!("logging in to {context}: {e} (L to try again)")),
                 }
-                Err(e) => self.flash_error(format!("logging in to {context}: {e} (L to try again)")),
-            },
+            }
             AppEvent::ConfigReloaded { config, warnings, help_updated } => {
                 return self.reload_config(config, warnings, help_updated);
             }
@@ -4753,14 +4802,14 @@ impl App {
     fn exec_login(&mut self) -> Vec<Effect> {
         match &self.exec_login {
             None => self.flash_info("no login needed"),
-            Some(l) if !l.interactive => {
+            Some(l) if !l.offered() => {
                 let text = format!(
                     "{}'s credential plugin is non-interactive (interactiveMode: Never): log in outside k9s-rs, then :ctx {}",
                     l.context, l.context
                 );
                 self.flash_warn(text);
             }
-            Some(l) => return vec![Effect::ExecLogin { context: l.context.clone() }],
+            Some(l) => return vec![Effect::ExecLogin { context: l.context.clone(), sso: l.sso.clone() }],
         }
         Vec::new()
     }
@@ -4793,11 +4842,15 @@ impl App {
     /// After a failed connect: reads the kubeconfig again, in case the
     /// cluster moved, from the second failure in a row on, at most every
     /// [`FOLLOW_EVERY`] (as of the ticks: the App never reads the clock).
-    /// Not while a `:ctx` or a plugin login is pending.
+    /// Not while a `:ctx` or a plugin login is pending (but for one after
+    /// a failed follow).
     fn follow_kubeconfig(&mut self) -> Vec<Effect> {
         let Some(now) = self.clock else { return Vec::new() };
         let due = self.kubeconfig_checked.is_none_or(|last| now.saturating_duration_since(last) >= FOLLOW_EVERY);
-        if self.unreachable_streak < FOLLOW_AFTER || !due || self.switch_pending || self.exec_login.is_some() {
+        // A login for a failed follow doesn't stop the next change being
+        // followed (the same details aren't tried again).
+        let login = self.exec_login.as_ref().is_some_and(|l| l.after != LoginAfter::Follow);
+        if self.unreachable_streak < FOLLOW_AFTER || !due || self.switch_pending || login {
             return Vec::new();
         }
         self.kubeconfig_checked = Some(now);
@@ -4815,6 +4868,9 @@ impl App {
         self.info = info;
         self.contexts = contexts;
         (self.unreachable_streak, self.kubeconfig_checked, self.context_gone_told) = (0, None, false);
+        if self.exec_login.as_ref().is_some_and(|l| l.after == LoginAfter::Follow) {
+            self.exec_login = None;
+        }
         self.server_version = ServerVersion::Loading;
         self.version_asked = true;
         // Their feeds start over there, and report only a failure.

@@ -139,6 +139,13 @@ impl Prepared {
         exec::run_interactive(exec)
     }
 
+    /// Runs `aws sso login` for this context's `aws` plugin, with the
+    /// terminal ([`exec::SsoLogin`]). Blocks until it exits.
+    pub fn sso_login(&self) -> Result<(), String> {
+        let exec = self.config.auth_info.exec.as_ref().ok_or("this context has no credential plugin")?;
+        exec::SsoLogin::of(exec).ok_or("this context's credential plugin isn't aws")?.run()
+    }
+
     /// The breaker for this context's client.
     fn breaker(&self) -> Breaker {
         let template = ExecFailure {
@@ -146,6 +153,7 @@ impl Prepared {
             message: String::new(),
             interactive: self.interactive,
             ran: true,
+            sso: exec::sso_candidate(self.config.auth_info.exec.as_ref()),
         };
         Breaker::new(template, self.config.auth_info.exec.as_ref().and_then(|e| e.command.clone()))
     }
@@ -168,8 +176,9 @@ impl Prepared {
             return Ok(ClientBuilder::try_from(config)?.with_layer(breaker).build());
         };
         let failed = |(message, ran): (String, bool)| {
+            let sso = exec::sso_fix(Some(&exec), &message);
             let failed =
-                ExecFailure { context: self.info.context.clone(), message, interactive: self.interactive, ran };
+                ExecFailure { context: self.info.context.clone(), message, interactive: self.interactive, ran, sso };
             tracing::warn!(context = %failed.context, "credential plugin: {}", failed.message);
             anyhow::Error::new(failed)
         };
@@ -1651,9 +1660,39 @@ users:
         let body = format!(
             "echo run >> \"$(dirname \"$0\")/runs\"\n\
              case \"$KUBERNETES_EXEC_INFO\" in *'\"interactive\":true'*) touch \"$(dirname \"$0\")/logged-in\"; exit 0;; esac\n\
-             [ -f \"$(dirname \"$0\")/logged-in\" ] || {{ {EXPIRED}; }}\n{CREDENTIAL}"
+             [ -f \"$(dirname \"$0\")/logged-in\" ] || {{ {NEEDS_LOGIN}; }}\n{CREDENTIAL}"
         );
         exec_kubeconfig(dir_name, &body, mode)
+    }
+
+    /// A plugin failure a run with the terminal can fix (not an SSO one).
+    const NEEDS_LOGIN: &str = "echo 'interactive login required' >&2; exit 1";
+
+    #[tokio::test]
+    async fn an_expired_aws_sso_session_is_not_rerun_at_startup_and_its_fix_is_named() {
+        let (dir, path) =
+            exec_kubeconfig("startup-sso", &format!("echo run >> \"$(dirname \"$0\")/runs\"; {EXPIRED}"), None);
+        let prepared = KubeCluster::prepare(opts(&path)).await.unwrap();
+        let err = prepared.connect_or_login().err().expect("still expired");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("Token has expired") && msg.ends_with("AWS SSO session expired: run aws sso login"),
+            "{msg}"
+        );
+        assert_eq!(runs(&dir), 1, "only the quiet run");
+        // A quiet connect's failure carries the fix too, for `L`.
+        let err = KubeCluster::connect(opts(&path)).await.err().unwrap();
+        assert_eq!(err.downcast_ref::<ExecFailure>().unwrap().sso.as_deref(), Some("aws sso login"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn sso_login_runs_the_plugins_aws_with_sso_login() {
+        let (dir, path) = exec_kubeconfig("sso-login", "echo \"$*\" >> \"$(dirname \"$0\")/args\"", None);
+        let prepared = KubeCluster::prepare(opts(&path)).await.unwrap();
+        prepared.sso_login().unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("args")).unwrap(), "sso login\n");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
@@ -1670,7 +1709,7 @@ users:
         let (dir, path) = login_plugin("startup-never", Some("Never"));
         let prepared = KubeCluster::prepare(opts(&path)).await.unwrap();
         let err = prepared.connect_or_login().err().expect("no login, so no credential");
-        assert!(format!("{err:#}").contains("Token has expired"), "{err:#}");
+        assert!(format!("{err:#}").contains("interactive login required"), "{err:#}");
         assert!(!dir.join("logged-in").exists(), "a Never plugin ran interactively");
         // And `L` refuses it too.
         let prepared = KubeCluster::prepare(opts(&path)).await.unwrap();
