@@ -23,8 +23,8 @@ use kube::runtime::{WatchStreamExt, watcher};
 use kube::{Api, Client};
 
 use super::{
-    AsyncReadWrite, Cluster, ClusterError, ClusterInfo, LogOpts, LogTarget, Usage, UsageKind, WatchEvent, WatchParams,
-    error_chain,
+    AsyncReadWrite, Cluster, ClusterError, ClusterInfo, KubeconfigNow, LogOpts, LogTarget, Usage, UsageKind,
+    WatchEvent, WatchParams, error_chain,
 };
 use crate::cluster::exec::{self, Breaker, ExecFailure};
 use crate::model::access::{Answer, Check};
@@ -68,6 +68,10 @@ pub struct KubeCluster {
     /// Opens when the credential plugin fails on a token refresh: requests
     /// then fail fast, and the TUI offers a login.
     breaker: Breaker,
+    /// Where the kubeconfig was read from (`None`: `KUBECONFIG` or the
+    /// default), and what this context's entries were then.
+    source: Option<PathBuf>,
+    fingerprint: Option<u64>,
 }
 
 /// What `kubectl rollout restart` sets on a pod template.
@@ -86,6 +90,8 @@ pub struct Prepared {
     interactive: bool,
     readonly: bool,
     cli_readonly: bool,
+    source: Option<PathBuf>,
+    fingerprint: Option<u64>,
 }
 
 impl Prepared {
@@ -98,7 +104,8 @@ impl Prepared {
         let client = self.client(&breaker)?;
         let readonly = AtomicBool::new(self.readonly);
         let (info, contexts, cli_readonly) = (self.info, self.contexts, self.cli_readonly);
-        Ok(KubeCluster { info, contexts, client, readonly, cli_readonly, breaker })
+        let (source, fingerprint) = (self.source, self.fingerprint);
+        Ok(KubeCluster { info, contexts, client, readonly, cli_readonly, breaker, source, fingerprint })
     }
 
     /// The startup connect, before the TUI, with the terminal in its normal
@@ -117,7 +124,8 @@ impl Prepared {
         )?;
         let readonly = AtomicBool::new(self.readonly);
         let (info, contexts, cli_readonly) = (self.info, self.contexts, self.cli_readonly);
-        Ok(KubeCluster { info, contexts, client, readonly, cli_readonly, breaker })
+        let (source, fingerprint) = (self.source, self.fingerprint);
+        Ok(KubeCluster { info, contexts, client, readonly, cli_readonly, breaker, source, fingerprint })
     }
 
     /// Runs the context's credential plugin with the terminal, so the user
@@ -197,13 +205,15 @@ impl KubeCluster {
         let loaded = read_kubeconfig(&opts)?;
         let info = loaded.info(opts.context.as_deref())?;
         let contexts = contexts_from(&loaded).all;
+        let fingerprint = fingerprint(&loaded, &info.context);
         let options = KubeConfigOptions { context: Some(info.context.clone()), ..Default::default() };
         // With the pairs added in memory: a pair connects like any context.
         let mut config = Config::from_custom_kubeconfig(loaded.kubeconfig, &options).await?;
         let interactive = exec::quiet(&mut config);
         let info = ClusterInfo { server: config.cluster_url.to_string(), ..info };
         let readonly = opts.readonly || opts.cli_readonly;
-        Ok(Prepared { info, contexts, config, interactive, readonly, cli_readonly: opts.cli_readonly })
+        let (cli_readonly, source) = (opts.cli_readonly, opts.kubeconfig);
+        Ok(Prepared { info, contexts, config, interactive, readonly, cli_readonly, source, fingerprint })
     }
 
     pub fn client(&self) -> &Client {
@@ -284,6 +294,25 @@ impl Loaded {
         let info = resolve_info(&self.kubeconfig, wanted)?;
         Ok(ClusterInfo { paired: self.is_paired(&info.context), ..info })
     }
+}
+
+/// What connecting to `context` takes from the kubeconfig: the context,
+/// and the cluster and user entries it names (server, CA, client cert and
+/// key, token, exec plugin), as one number. `None`: no such context.
+fn fingerprint(loaded: &Loaded, context: &str) -> Option<u64> {
+    use std::hash::{Hash, Hasher};
+    let kubeconfig = &loaded.kubeconfig;
+    let named = kubeconfig.contexts.iter().find(|c| c.name == context)?;
+    let ctx = named.context.as_ref();
+    let cluster = ctx.and_then(|c| kubeconfig.clusters.iter().find(|n| n.name == c.cluster));
+    let user = ctx.and_then(|c| c.user.as_ref()).and_then(|u| kubeconfig.auth_infos.iter().find(|n| n.name == *u));
+    // Serialized in memory only, then hashed: the secrets aren't kept. As
+    // a `Value` first: its maps are sorted, kube's (an exec env, say) are
+    // in a different order on every read.
+    let text = serde_json::to_value((named, cluster, user)).map(|v| v.to_string()).unwrap_or_default();
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut hasher);
+    Some(hasher.finish())
 }
 
 fn read_kubeconfig(opts: &ConnectOpts) -> Result<Loaded> {
@@ -435,6 +464,26 @@ impl Cluster for KubeCluster {
 
     fn clear_exec_failure(&self) {
         self.breaker.close();
+    }
+
+    async fn kubeconfig_now(&self) -> KubeconfigNow {
+        let opts = ConnectOpts { kubeconfig: self.source.clone(), ..Default::default() };
+        let context = self.info.context.clone();
+        let read = tokio::task::spawn_blocking(move || read_kubeconfig(&opts).map(|l| fingerprint(&l, &context)));
+        match read.await {
+            Ok(Ok(None)) => KubeconfigNow::Gone,
+            Ok(Ok(now)) if now == self.fingerprint => KubeconfigNow::Unchanged,
+            Ok(Ok(Some(now))) => KubeconfigNow::Changed(now),
+            // Half-written, or moved away for a moment: try again later.
+            Ok(Err(e)) => {
+                tracing::warn!("reading the kubeconfig again: {e:#}");
+                KubeconfigNow::Unchanged
+            }
+            Err(e) => {
+                tracing::warn!("reading the kubeconfig again: {e}");
+                KubeconfigNow::Unchanged
+            }
+        }
     }
 
     fn contexts(&self) -> Vec<ClusterInfo> {
@@ -1727,5 +1776,99 @@ users:
             assert_eq!(opts.context.as_deref(), Some(context));
             assert_eq!(opts.kubeconfig, Some(PathBuf::from("/k")));
         }
+    }
+
+    #[tokio::test]
+    async fn a_refused_connect_is_unreachable_and_a_plugin_failure_is_not() {
+        let (dir, path) = unreachable_kubeconfig("unreachable");
+        let c = KubeCluster::connect(opts(&path)).await.unwrap();
+        let err = c.server_version().await.unwrap_err();
+        assert!(err.is_unreachable(), "{err}");
+        std::fs::remove_dir_all(dir).unwrap();
+
+        let (dir, path) = exec_kubeconfig("unreachable-plugin", EXPIRED, None);
+        let err = KubeCluster::connect(opts(&path)).await.err().expect("the plugin fails");
+        let failed = err.downcast_ref::<ExecFailure>().expect("a plugin failure").clone();
+        let err = ClusterError::Other(failed.message.clone());
+        assert!(!err.is_unreachable());
+        std::fs::remove_dir_all(dir).unwrap();
+        let api = ::kube::core::Status { code: 401, message: "Unauthorized".into(), ..Default::default() };
+        assert!(!ClusterError::Kube(::kube::Error::Api(Box::new(api))).is_unreachable());
+    }
+
+    #[tokio::test]
+    async fn the_kubeconfig_is_read_again_and_compared_never_written() {
+        let (dir, path) = unreachable_kubeconfig("follow");
+        let original = std::fs::read(&path).unwrap();
+        let c = KubeCluster::connect(opts(&path)).await.unwrap();
+        assert_eq!(c.kubeconfig_now().await, KubeconfigNow::Unchanged);
+        // Another context added, the file reformatted: still the same.
+        let reformatted = String::from_utf8(original.clone())
+            .unwrap()
+            .replace("contexts:\n", "contexts:\n  - name: other\n    context: { cluster: c, user: u }\n");
+        std::fs::write(&path, &reformatted).unwrap();
+        assert_eq!(c.kubeconfig_now().await, KubeconfigNow::Unchanged);
+        // Its server moved; then its CA; then its user's token.
+        for (from, to) in [
+            ("127.0.0.1:1\"", "127.0.0.1:2\""),
+            ("server:", "certificate-authority-data: Zm9v, server:"),
+            ("token: x", "token: y"),
+        ] {
+            std::fs::write(&path, reformatted.replace(from, to)).unwrap();
+            assert!(matches!(c.kubeconfig_now().await, KubeconfigNow::Changed(_)), "{to}");
+        }
+        std::fs::write(&path, reformatted.replace("name: dev", "name: renamed")).unwrap();
+        assert_eq!(c.kubeconfig_now().await, KubeconfigNow::Gone);
+        // A file that can't be read (half-written) changes nothing.
+        std::fs::write(&path, "apiVersion: [").unwrap();
+        assert_eq!(c.kubeconfig_now().await, KubeconfigNow::Unchanged);
+        // Only ever read: the bytes are the ones written here.
+        std::fs::write(&path, &original).unwrap();
+        assert_eq!(c.kubeconfig_now().await, KubeconfigNow::Unchanged);
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_pair_is_followed_like_a_context() {
+        let dir = std::env::temp_dir().join(format!("k9srs-follow-pair-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("kubeconfig");
+        let file = |port: u16| {
+            format!(
+                "apiVersion: v1\nkind: Config\nclusters:\n  - name: eks\n    cluster: {{ server: \"https://127.0.0.1:{port}\" }}\n\
+                 users:\n  - name: eks\n    user: {{ token: x }}\n"
+            )
+        };
+        std::fs::write(&path, file(1)).unwrap();
+        let opts = ConnectOpts { kubeconfig: Some(path.clone()), context: Some("eks".into()), ..Default::default() };
+        let c = KubeCluster::connect(opts).await.unwrap();
+        assert!(c.info().paired);
+        assert_eq!(c.kubeconfig_now().await, KubeconfigNow::Unchanged);
+        std::fs::write(&path, file(2)).unwrap();
+        assert!(matches!(c.kubeconfig_now().await, KubeconfigNow::Changed(_)));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_fingerprint_is_the_same_on_every_read() {
+        let dir = std::env::temp_dir().join(format!("k9srs-follow-stable-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("kubeconfig");
+        // As `aws eks update-kubeconfig` writes it: an exec env (a map in kube).
+        std::fs::write(
+            &path,
+            "apiVersion: v1\nkind: Config\ncurrent-context: eks\ncontexts:\n  - name: eks\n    context: { cluster: c, user: u }\n\
+             clusters:\n  - name: c\n    cluster: { server: \"https://127.0.0.1:1\" }\nusers:\n  - name: u\n    user:\n      exec:\n\
+             \x20       apiVersion: client.authentication.k8s.io/v1beta1\n        command: aws\n        args: [eks, get-token]\n\
+             \x20       env:\n          - { name: AWS_PROFILE, value: prod }\n          - { name: AWS_REGION, value: eu-west-1 }\n",
+        )
+        .unwrap();
+        let opts = ConnectOpts { kubeconfig: Some(path), ..Default::default() };
+        let first = fingerprint(&read_kubeconfig(&opts).unwrap(), "eks").unwrap();
+        for _ in 0..50 {
+            assert_eq!(fingerprint(&read_kubeconfig(&opts).unwrap(), "eks"), Some(first));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -81,7 +81,7 @@ pub const PROBE_EVERY: Duration = Duration::from_secs(60);
 const LOG_WINDOWS: [i64; 5] = [60, 5 * 60, 15 * 60, 3600, 6 * 3600];
 
 /// How a log stream is opened: the tail, or everything in a time window.
-fn log_opts(previous: bool, window: Option<i64>) -> LogOpts {
+pub(crate) fn log_opts(previous: bool, window: Option<i64>) -> LogOpts {
     LogOpts {
         follow: !previous,
         tail_lines: if window.is_some() { None } else { Some(LOG_TAIL) },
@@ -121,6 +121,20 @@ pub struct ExecLogin {
     pub switch: bool,
 }
 
+/// Why the server version couldn't be read. `unreachable`: nothing
+/// answered (refused, unreachable, DNS, TLS), as opposed to a refusal or a
+/// failed credential plugin.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VersionError {
+    pub message: String,
+    pub unreachable: bool,
+}
+
+/// How many failed connects in a row, at least, before the kubeconfig is
+/// read again, and how often at most.
+const FOLLOW_AFTER: u32 = 2;
+const FOLLOW_EVERY: Duration = Duration::from_secs(5);
+
 /// The answer to one `:ctx` connect: the cluster and its settings, or why
 /// not. `generation` numbers the switch, so an older one finishing late is
 /// dropped.
@@ -131,6 +145,10 @@ pub struct Connected {
     /// The connect failed because the context's credential plugin did: a
     /// login (`L`) is offered instead of a plain failure.
     pub exec_failure: Option<crate::cluster::exec::ExecFailure>,
+    /// Not a `:ctx`: the same context, reconnected because the kubeconfig
+    /// moved it ([`Effect::FollowKubeconfig`]) to these details (their
+    /// fingerprint); the views are kept.
+    pub follow: Option<u64>,
 }
 
 impl std::fmt::Debug for Connected {
@@ -173,7 +191,24 @@ pub enum AppEvent {
     /// Once a second: ages and clocks move on, and change highlights
     /// expire, as of this instant.
     Tick(Instant),
-    ServerVersion(Result<String, String>),
+    ServerVersion(Result<String, VersionError>),
+    /// The current context's connection details changed in the kubeconfig
+    /// while nothing answered, and the runtime connected with the new ones
+    /// (the same context): the views run on, on the new cluster.
+    Reconnected {
+        info: ClusterInfo,
+        contexts: Vec<ClusterInfo>,
+    },
+    /// The current context isn't in the kubeconfig any more.
+    KubeconfigContextGone {
+        context: String,
+    },
+    /// Connecting with the kubeconfig's new details for the context failed
+    /// (not its credential plugin: that offers a login).
+    FollowFailed {
+        context: String,
+        error: String,
+    },
     /// The names of the namespaces (or why not), from a `context` that may
     /// not be the current one by now.
     Namespaces {
@@ -569,6 +604,13 @@ pub enum Effect {
         kinds: Box<ExplainKinds>,
     },
     SwitchContext(String),
+    /// Nothing answers: reads the kubeconfig again and, if `context`'s
+    /// connection details changed, reconnects to it keeping the views
+    /// ([`AppEvent::Reconnected`]); if it's gone, says so
+    /// ([`AppEvent::KubeconfigContextGone`]).
+    FollowKubeconfig {
+        context: String,
+    },
     /// Makes the current cluster refuse every change (or allow them again)
     /// in place, after a config reload: no reconnect, so the views,
     /// port-forwards and running actions stay. `--readonly` can't be lowered.
@@ -944,6 +986,14 @@ pub struct App {
     /// The config was reloaded while a switch was on its way, so the
     /// settings it brings may be the old file's.
     reloaded_mid_switch: bool,
+    /// Failed connects in a row (the server version's), and when the
+    /// kubeconfig was last read again for them.
+    unreachable_streak: u32,
+    kubeconfig_checked: Option<Instant>,
+    /// Said once that the context left the kubeconfig.
+    context_gone_told: bool,
+    /// The server version is being asked for (until it answers).
+    version_asked: bool,
     /// A credential plugin failed and a login may fix it: `L` runs it.
     /// Cleared by a login or a new connection.
     pub exec_login: Option<ExecLogin>,
@@ -1044,6 +1094,10 @@ impl App {
             changelog: crate::model::changelog::CHANGELOG,
             switch_pending: false,
             reloaded_mid_switch: false,
+            unreachable_streak: 0,
+            kubeconfig_checked: None,
+            context_gone_told: false,
+            version_asked: false,
             exec_login: None,
             settings: Settings { readonly, ..Settings::default() },
             server_version: ServerVersion::Loading,
@@ -1390,11 +1444,29 @@ impl App {
                 return self.poll_usage(clock);
             }
             AppEvent::ServerVersion(res) => {
-                self.server_version = match res {
-                    Ok(v) => ServerVersion::Known(v),
-                    Err(e) => ServerVersion::Failed(e),
-                };
                 self.dirty = true;
+                match res {
+                    Ok(v) => {
+                        self.server_version = ServerVersion::Known(v);
+                        (self.version_asked, self.unreachable_streak, self.context_gone_told) = (false, 0, false);
+                    }
+                    Err(e) => {
+                        self.unreachable_streak = if e.unreachable { self.unreachable_streak + 1 } else { 0 };
+                        self.server_version = ServerVersion::Failed(e.message);
+                        return self.follow_kubeconfig();
+                    }
+                }
+            }
+            AppEvent::Reconnected { info, contexts } => return self.reconnected(info, contexts),
+            AppEvent::FollowFailed { context, error } => {
+                if context == self.info.context {
+                    self.flash_error(format!("reconnecting to {context} as the kubeconfig now has it: {error}"));
+                }
+            }
+            AppEvent::KubeconfigContextGone { context } => {
+                if context == self.info.context && !std::mem::replace(&mut self.context_gone_told, true) {
+                    self.flash_warn(format!("{context} is no longer in the kubeconfig: :ctx to pick another"));
+                }
             }
             AppEvent::Namespaces { context, result } => {
                 // A late answer from the cluster before a switch.
@@ -1531,6 +1603,16 @@ impl App {
                 }
             }
             AppEvent::WatchHealth { view, health } => {
+                // The version answered before: ask again, so a server that
+                // went away is noticed (and followed if it moved).
+                let mut effects = Vec::new();
+                if matches!(health, WatchHealth::Reconnecting { unreachable: true, .. })
+                    && matches!(self.server_version, ServerVersion::Known(_))
+                    && !self.version_asked
+                {
+                    self.version_asked = true;
+                    effects.push(Effect::FetchServerVersion);
+                }
                 if matches!(health, WatchHealth::Forbidden { .. })
                     && let Some(effects) = self.pulses_refused(view)
                 {
@@ -1543,6 +1625,7 @@ impl App {
                     t.health = health;
                     self.dirty = true;
                 }
+                return effects;
             }
             AppEvent::PodCounts { view, counts } => {
                 if let Some(t) = self.table_by_id(view)
@@ -4705,6 +4788,57 @@ impl App {
         self.settings.skin = skin;
         self.flash_info(format!("skin: {}", skin.name()));
         vec![Effect::SetSkin(skin)]
+    }
+
+    /// After a failed connect: reads the kubeconfig again, in case the
+    /// cluster moved, from the second failure in a row on, at most every
+    /// [`FOLLOW_EVERY`] (as of the ticks: the App never reads the clock).
+    /// Not while a `:ctx` or a plugin login is pending.
+    fn follow_kubeconfig(&mut self) -> Vec<Effect> {
+        let Some(now) = self.clock else { return Vec::new() };
+        let due = self.kubeconfig_checked.is_none_or(|last| now.saturating_duration_since(last) >= FOLLOW_EVERY);
+        if self.unreachable_streak < FOLLOW_AFTER || !due || self.switch_pending || self.exec_login.is_some() {
+            return Vec::new();
+        }
+        self.kubeconfig_checked = Some(now);
+        vec![Effect::FollowKubeconfig { context: self.info.context.clone() }]
+    }
+
+    /// The same context on a new cluster, as the kubeconfig now has it: the
+    /// views run on (the runtime restarted their feeds there), and so do
+    /// the scope, filters and marks.
+    fn reconnected(&mut self, info: ClusterInfo, contexts: Vec<ClusterInfo>) -> Vec<Effect> {
+        if info.context != self.info.context {
+            return Vec::new();
+        }
+        let server = info.server.trim_end_matches('/').to_owned();
+        self.info = info;
+        self.contexts = contexts;
+        (self.unreachable_streak, self.kubeconfig_checked, self.context_gone_told) = (0, None, false);
+        self.server_version = ServerVersion::Loading;
+        self.version_asked = true;
+        // Their feeds start over there, and report only a failure.
+        for v in &mut self.views {
+            match v {
+                View::Table(t) => t.health = WatchHealth::Live,
+                View::Pulses(p) => {
+                    p.events.health = WatchHealth::Live;
+                    for tile in &mut p.tiles {
+                        tile.feed.health = WatchHealth::Live;
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.flash_info(format!("kubeconfig changed: reconnected to {} ({server})", self.info.context));
+        let mut effects = vec![
+            Effect::FetchServerVersion,
+            Effect::Discover,
+            // The new client starts as the config says: keep it as it is now.
+            Effect::SetClusterReadonly(self.settings.readonly),
+        ];
+        effects.extend(self.list_namespaces());
+        effects
     }
 
     /// A new cluster: everything starts over, as at launch, with that

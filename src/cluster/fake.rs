@@ -11,7 +11,8 @@ use kube::core::DynamicObject;
 use tokio::sync::broadcast;
 
 use super::{
-    AsyncReadWrite, Cluster, ClusterError, ClusterInfo, LogOpts, LogTarget, Usage, UsageKind, WatchEvent, WatchParams,
+    AsyncReadWrite, Cluster, ClusterError, ClusterInfo, KubeconfigNow, LogOpts, LogTarget, Usage, UsageKind,
+    WatchEvent, WatchParams,
 };
 use crate::model::access::{Answer, Check};
 use crate::model::columns::PrinterColumn;
@@ -26,6 +27,10 @@ pub type MergePatch = (String, Option<String>, String, serde_json::Value);
 
 pub struct FakeCluster {
     pub info: ClusterInfo,
+    /// What reading the kubeconfig again finds.
+    pub kubeconfig_now: Mutex<KubeconfigNow>,
+    /// How often it was read again.
+    pub kubeconfig_reads: Mutex<usize>,
     pub version: Result<String, String>,
     /// Answers handed out first, one per `server_version()` call.
     pub version_script: Mutex<VecDeque<Result<String, String>>>,
@@ -152,6 +157,8 @@ impl FakeCluster {
     pub fn new() -> Self {
         Self {
             info: Self::info(),
+            kubeconfig_now: Mutex::new(KubeconfigNow::Unchanged),
+            kubeconfig_reads: Mutex::default(),
             version: Ok("v1.35.0".into()),
             version_script: Mutex::default(),
             exec_failure: Mutex::default(),
@@ -418,7 +425,19 @@ impl Cluster for FakeCluster {
 
     async fn server_version(&self) -> Result<String, ClusterError> {
         let scripted = self.version_script.lock().unwrap().pop_front();
-        scripted.unwrap_or_else(|| self.version.clone()).map_err(ClusterError::Other)
+        // A refusal fails as a real one does: nothing answered.
+        scripted.unwrap_or_else(|| self.version.clone()).map_err(|e| match e.contains("refused") {
+            true => ClusterError::Kube(kube::Error::Service(Box::new(std::io::Error::new(
+                std::io::ErrorKind::ConnectionRefused,
+                e,
+            )))),
+            false => ClusterError::Other(e),
+        })
+    }
+
+    async fn kubeconfig_now(&self) -> KubeconfigNow {
+        *self.kubeconfig_reads.lock().unwrap() += 1;
+        *self.kubeconfig_now.lock().unwrap()
     }
 
     fn exec_failure(&self) -> Option<super::exec::ExecFailure> {
