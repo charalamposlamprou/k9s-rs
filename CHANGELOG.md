@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.49.0 — Reconnect when the kubeconfig moves the cluster
+- When the API server keeps refusing, k9s-rs re-reads the kubeconfig (at most every 5 s). If the context now points somewhere else — a kind cluster re-created on a new port, say — it reconnects by itself and keeps your views, namespace, filters and marks: `✓ kubeconfig changed: reconnected to <context> (<server>)`. A context that disappeared from the kubeconfig is said once.
+- A watch that loses the server mid-session now notices it (the version check resumes), so the header and badges tell you, and the reconnect above can happen.
+- Nothing changes while the cluster answers or the kubeconfig is unchanged; auth errors and credential-plugin failures don't trigger it. The kubeconfig is only read.
+
 ## v0.48.0 — A kubeconfig without contexts opens the picker with its clusters
 - A kubeconfig without contexts no longer stops k9s-rs with an error. It opens the context picker with each cluster that has a user of the same name (as `aws eks update-kubeconfig` writes them), marked `cluster + user`; `enter` connects. The pair exists only in memory: the kubeconfig is never written.
 - With no such pairs, the picker opens empty and says how to add a context; `q` quits.
