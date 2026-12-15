@@ -163,6 +163,15 @@ own exec support, quiet too.
 - A plugin the kubeconfig marks `interactiveMode: Never` is never run with the
   terminal, at startup or on `L`; log in outside k9s-rs, then `:ctx` again.
 
+When the server stops answering at the connection level (refused, unreachable,
+DNS, TLS), k9s-rs reads the kubeconfig again, from the second failure in a row
+and at most every 5 seconds (only read, never written). If the context's
+connection details changed (a kind cluster re-created on a new port, say: its
+server and CA), it reconnects to the same context and keeps the views,
+namespace, filters and marks: `✓ kubeconfig changed: reconnected to <context>
+(<server>)`. If the context is gone, it says so once (`:ctx` to pick another)
+and keeps retrying. Refusals (401, 403) and plugin failures don't trigger this.
+
 Completions, for `zsh`, `bash`, `fish`, `elvish` or `powershell`:
 
 ```sh

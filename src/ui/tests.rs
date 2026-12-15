@@ -2735,7 +2735,10 @@ fn at_40_columns_pf_then_the_age_go_before_the_namespace_then_the_alias_is_cut()
 #[test]
 fn a_failed_version_call_is_not_unreachable_once_the_watch_has_rows() {
     let mut app = app("shop", false);
-    app.update(AppEvent::ServerVersion(Err("connection refused".into())));
+    app.update(AppEvent::ServerVersion(Err(crate::app::VersionError {
+        message: "connection refused".into(),
+        unreachable: true,
+    })));
     assert!(header_at(&mut app, 100).contains("✗ unreachable"), "nothing has answered yet");
     three_pods(&mut app);
     let first = header_at(&mut app, 100);
@@ -2749,7 +2752,10 @@ fn a_failed_version_call_is_not_unreachable_once_the_watch_has_rows() {
 fn the_ctx_picker_after_a_failed_version_says_unreachable_not_live() {
     let mut picker = app("shop", false);
     picker.contexts = FakeCluster::new().contexts_list();
-    picker.update(AppEvent::ServerVersion(Err("connection refused".into())));
+    picker.update(AppEvent::ServerVersion(Err(crate::app::VersionError {
+        message: "connection refused".into(),
+        unreachable: true,
+    })));
     keys(&mut picker, ":ctx\n");
     assert!(matches!(picker.top(), Some(View::Table(t)) if t.mode == TableMode::Contexts));
     let first = header_at(&mut picker, 100);
@@ -2757,7 +2763,10 @@ fn the_ctx_picker_after_a_failed_version_says_unreachable_not_live() {
     // Over a watched table with rows, the picker shows that table's state.
     let mut over_rows = app("shop", false);
     over_rows.contexts = FakeCluster::new().contexts_list();
-    over_rows.update(AppEvent::ServerVersion(Err("connection refused".into())));
+    over_rows.update(AppEvent::ServerVersion(Err(crate::app::VersionError {
+        message: "connection refused".into(),
+        unreachable: true,
+    })));
     three_pods(&mut over_rows);
     keys(&mut over_rows, ":ctx\n");
     assert!(header_at(&mut over_rows, 100).ends_with(" ● live\""));

@@ -53,6 +53,55 @@ pub enum ClusterError {
     Other(String),
 }
 
+impl ClusterError {
+    /// Nothing answered: the connection itself failed (refused,
+    /// unreachable, DNS, the TLS handshake), as when the server moved. Not
+    /// an answer that says no (401, 403), and not a credential plugin that
+    /// failed: those have their own handling.
+    pub fn is_unreachable(&self) -> bool {
+        if exec::describe(self, None).is_some() {
+            return false;
+        }
+        let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(self);
+        while let Some(e) = cause {
+            if let Some(e) = e.downcast_ref::<hyper_util::client::legacy::Error>()
+                && e.is_connect()
+            {
+                return true;
+            }
+            if let Some(e) = e.downcast_ref::<std::io::Error>() {
+                use std::io::ErrorKind::*;
+                if matches!(
+                    e.kind(),
+                    ConnectionRefused
+                        | ConnectionReset
+                        | ConnectionAborted
+                        | NotConnected
+                        | AddrNotAvailable
+                        | HostUnreachable
+                        | NetworkUnreachable
+                ) {
+                    return true;
+                }
+            }
+            cause = e.source();
+        }
+        false
+    }
+}
+
+/// What the kubeconfig says now of the context a cluster was connected
+/// with, read again (never written).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KubeconfigNow {
+    /// The same connection details (or the file couldn't be read).
+    Unchanged,
+    /// The server, CA, credentials or the cluster or user it names changed.
+    Changed,
+    /// The context isn't in the kubeconfig any more.
+    Gone,
+}
+
 /// An error with its causes, e.g. "ServiceError: client error (Connect):
 /// tcp connect error: Connection refused (os error 61)". kube's own
 /// messages often leave out the part that explains what went wrong. A
@@ -182,6 +231,13 @@ pub trait Cluster: Send + Sync + 'static {
 
     /// The user logged in (`L`): requests go through to the plugin again.
     fn clear_exec_failure(&self) {}
+
+    /// Reads the kubeconfig again (the same source) and compares this
+    /// context's connection details with the ones connected with. Only a
+    /// real cluster has a kubeconfig.
+    async fn kubeconfig_now(&self) -> KubeconfigNow {
+        KubeconfigNow::Unchanged
+    }
 
     /// Every resource kind the server serves, CRDs included.
     async fn discover(&self) -> Result<Vec<ResourceKind>, ClusterError>;

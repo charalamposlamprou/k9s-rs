@@ -10174,3 +10174,149 @@ fn a_helper_ready_just_after_esc_is_deleted_not_opened() {
     let effects = app.update(helper_started("kind-dev", BrowseStart::Ready));
     assert!(matches!(&effects[..], [Effect::PvcShell { .. }]), "{effects:?}");
 }
+
+mod kubeconfig_follow {
+    use super::*;
+
+    fn refused() -> AppEvent {
+        let message = "ServiceError: client error (Connect): tcp connect error: Connection refused".into();
+        AppEvent::ServerVersion(Err(VersionError { message, unreachable: true }))
+    }
+
+    fn follows(effects: &[Effect]) -> usize {
+        effects.iter().filter(|e| matches!(e, Effect::FollowKubeconfig { context } if context == "kind-dev")).count()
+    }
+
+    #[test]
+    fn the_second_failed_connect_reads_the_kubeconfig_again_then_at_most_every_5s() {
+        let mut app = app();
+        let t0 = Instant::now();
+        app.update(AppEvent::Tick(t0));
+        assert_eq!(follows(&app.update(refused())), 0, "a first failure alone isn't enough");
+        assert_eq!(follows(&app.update(refused())), 1);
+        // However many fail meanwhile: not again within 5 s.
+        let mut more = 0;
+        for s in 1..5 {
+            app.update(AppEvent::Tick(t0 + Duration::from_secs(s)));
+            more += follows(&app.update(refused()));
+            more += follows(&app.update(refused()));
+        }
+        assert_eq!(more, 0);
+        app.update(AppEvent::Tick(t0 + Duration::from_secs(5)));
+        assert_eq!(follows(&app.update(refused())), 1);
+        assert_eq!(follows(&app.update(refused())), 0);
+    }
+
+    #[test]
+    fn refusals_and_plugin_failures_never_read_the_kubeconfig() {
+        let mut app = app();
+        let t0 = Instant::now();
+        for s in 0..30 {
+            app.update(AppEvent::Tick(t0 + Duration::from_secs(s * 5)));
+            for message in ["Unauthorized (401)", "forbidden (403)", "aws: Token has expired and refresh failed"] {
+                let effects = app
+                    .update(AppEvent::ServerVersion(Err(VersionError { message: message.into(), unreachable: false })));
+                assert_eq!(follows(&effects), 0, "{message}");
+            }
+        }
+        // And they break a run of failed connects.
+        app.update(refused());
+        let auth = VersionError { message: "Unauthorized".into(), unreachable: false };
+        app.update(AppEvent::ServerVersion(Err(auth)));
+        assert_eq!(follows(&app.update(refused())), 0);
+        // Nor while a plugin login is pending.
+        app.exec_login =
+            Some(ExecLogin { context: "kind-dev".into(), message: "expired".into(), interactive: true, switch: false });
+        assert_eq!(follows(&app.update(refused())), 0);
+    }
+
+    #[test]
+    fn an_answer_ends_the_run_of_failures() {
+        let mut app = app();
+        app.update(AppEvent::Tick(Instant::now()));
+        app.update(refused());
+        app.update(AppEvent::ServerVersion(Ok("v1.35.0".into())));
+        assert_eq!(follows(&app.update(refused())), 0);
+    }
+
+    #[test]
+    fn a_watch_that_loses_the_server_asks_for_the_version_again_once() {
+        let mut app = app();
+        app.update(AppEvent::ServerVersion(Ok("v1.35.0".into())));
+        let id = top_table(&app).id;
+        let down = |error: &str, unreachable| AppEvent::WatchHealth {
+            view: id,
+            health: WatchHealth::Reconnecting { since: 0, error: error.into(), unreachable },
+        };
+        let asks = |e: &[Effect]| e.iter().filter(|e| matches!(e, Effect::FetchServerVersion)).count();
+        assert_eq!(asks(&app.update(down("forbidden", false))), 0);
+        assert_eq!(asks(&app.update(down("connection refused", true))), 1);
+        assert_eq!(asks(&app.update(down("connection refused", true))), 0, "already asking");
+        app.update(refused());
+        assert_eq!(asks(&app.update(down("connection refused", true))), 0, "still asking");
+        app.update(AppEvent::ServerVersion(Ok("v1.35.0".into())));
+        assert_eq!(asks(&app.update(down("connection refused", true))), 1);
+    }
+
+    #[test]
+    fn a_reconnect_keeps_the_views_scope_filter_and_marks() {
+        let mut app = App::new(FakeCluster::info(), "shop".into(), false);
+        app.start();
+        let pods = top_table(&app).id;
+        app.update(AppEvent::Rows { view: pods, rows: rows(&["a", "b", "c"]), relist: true, at: Instant::now() });
+        type_str(&mut app, "/b\n");
+        type_str(&mut app, " ");
+        let marked = top_table(&app).model.marked_count();
+        assert_eq!(marked, 1);
+        let ids: Vec<ViewId> = app.views.iter().map(|v| v.id()).collect();
+        app.update(AppEvent::Tick(Instant::now()));
+        let down = WatchHealth::Reconnecting { since: 0, error: "connection refused".into(), unreachable: true };
+        app.update(AppEvent::WatchHealth { view: pods, health: down });
+        app.update(refused());
+        app.update(refused());
+
+        let info = ClusterInfo { server: "https://127.0.0.1:57049/".into(), ..FakeCluster::info() };
+        let contexts = vec![info.clone()];
+        let effects = app.update(AppEvent::Reconnected { info: info.clone(), contexts });
+        assert_eq!(app.views.iter().map(|v| v.id()).collect::<Vec<_>>(), ids);
+        assert_eq!(app.namespace.as_deref(), Some("shop"));
+        assert_eq!(top_table(&app).model.filter().map(|f| f.raw.as_str()), Some("b"));
+        assert_eq!(top_table(&app).model.marked_count(), marked);
+        assert_eq!(app.info, info);
+        assert_eq!(
+            app.flash.as_ref().unwrap().text,
+            "kubeconfig changed: reconnected to kind-dev (https://127.0.0.1:57049)"
+        );
+        assert_eq!(app.flash.as_ref().unwrap().level, FlashLevel::Info);
+        assert!(effects.iter().any(|e| matches!(e, Effect::FetchServerVersion)), "{effects:?}");
+        assert!(!effects.iter().any(|e| matches!(e, Effect::Unwatch(_) | Effect::Watch { .. })), "{effects:?}");
+        assert!(effects.iter().any(|e| matches!(e, Effect::SetClusterReadonly(false))), "{effects:?}");
+        // The feeds start over on the new cluster, live until they say otherwise.
+        assert_eq!(top_table(&app).health, WatchHealth::Live);
+        // A fresh run: one failure alone doesn't read the kubeconfig.
+        assert_eq!(follows(&app.update(refused())), 0);
+    }
+
+    #[test]
+    fn a_context_gone_from_the_kubeconfig_is_told_once_and_retried() {
+        let mut app = app();
+        let t0 = Instant::now();
+        app.update(AppEvent::Tick(t0));
+        app.update(refused());
+        assert_eq!(follows(&app.update(refused())), 1);
+        app.update(AppEvent::KubeconfigContextGone { context: "kind-dev".into() });
+        let flash = app.flash.take().unwrap();
+        assert_eq!(flash.text, "kind-dev is no longer in the kubeconfig: :ctx to pick another");
+        assert_eq!(flash.level, FlashLevel::Warn);
+        assert!(app.views.iter().all(|v| !matches!(v, View::Table(t) if t.mode == TableMode::Contexts)));
+        // Still retried; told only once.
+        app.update(AppEvent::Tick(t0 + Duration::from_secs(5)));
+        assert_eq!(follows(&app.update(refused())), 1);
+        app.update(AppEvent::KubeconfigContextGone { context: "kind-dev".into() });
+        assert!(app.flash.is_none());
+        // Another context's (from before a switch) says nothing.
+        let mut other = super::app();
+        other.update(AppEvent::KubeconfigContextGone { context: "kind-old".into() });
+        assert!(other.flash.is_none());
+    }
+}
