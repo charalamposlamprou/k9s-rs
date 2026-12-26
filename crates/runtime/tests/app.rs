@@ -1274,3 +1274,21 @@ async fn a_failed_health_check_marks_tables_and_recovery_restarts_watches() {
     assert_eq!(h.names().len(), 12);
     assert_eq!(h.runner.open_streams(), 1);
 }
+
+#[tokio::test]
+async fn logs_filter_with_slash_and_bang() {
+    let mut h = Harness::demo().await;
+    h.typed("/web-5f6d8c-7").await;
+    h.press(Code::Enter).await;
+    h.typed("l").await;
+    h.typed("!").await;
+    assert_eq!(logs(&h).buffer.visible_len(), 2, "WARN and ERROR");
+    h.typed("/timed").await;
+    h.press(Code::Enter).await;
+    assert_eq!(logs(&h).buffer.visible(0).unwrap().text, "ERROR upstream timed out");
+    h.press(Code::Esc).await;
+    assert!(logs(&h).buffer.filter_text().is_empty());
+    h.press(Code::Esc).await;
+    assert!(!logs(&h).buffer.errors_only());
+    assert_eq!(h.app.crumbs(), ["pods", "logs"], "esc cleared the filters before leaving");
+}

@@ -6,6 +6,10 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- Logs: `/text` keeps the matching lines and `!` only warnings and errors
+  (a JSON line's `"level"` counts); both follow new lines.
+
 ## [0.4.17] - 2026-12-26
 
 ### Added

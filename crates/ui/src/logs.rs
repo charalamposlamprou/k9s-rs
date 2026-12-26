@@ -36,6 +36,15 @@ pub fn title(view: &LogView, theme: &Theme) -> Line<'static> {
     for flag in flags {
         spans.push(Span::styled(format!("[{flag}]"), theme.value()));
     }
+    if !view.buffer.filter_text().is_empty() {
+        spans.push(Span::styled(
+            format!(" </{}>", view.buffer.filter_text()),
+            Theme::fg(theme.label),
+        ));
+    }
+    if view.buffer.errors_only() {
+        spans.push(Span::styled(" <!>", Theme::fg(theme.warn)));
+    }
     if view.stale.is_some() {
         spans.push(Span::styled(" [stale]", Theme::bold(theme.error)));
     } else if view.ended {
@@ -46,9 +55,10 @@ pub fn title(view: &LogView, theme: &Theme) -> Line<'static> {
 }
 
 pub fn lines(view: &LogView, rows: usize, cols: usize, theme: &Theme) -> Vec<Line<'static>> {
-    if view.buffer.is_empty() {
+    if view.buffer.visible_len() == 0 {
         let note = match &view.stale {
             Some(reason) => reason.clone(),
+            None if !view.buffer.is_empty() => "No lines match".into(),
             None if view.ended => "No log lines".into(),
             None => "Waiting for log lines…".into(),
         };
@@ -56,14 +66,14 @@ pub fn lines(view: &LogView, rows: usize, cols: usize, theme: &Theme) -> Vec<Lin
     }
     // One cell of margin on the left.
     let cols = cols.saturating_sub(1).max(1);
-    let len = view.buffer.len();
+    let len = view.buffer.visible_len();
     let mut out: Vec<Line> = Vec::with_capacity(rows);
     if view.follow {
         // Newest last: walk back until the screen is full.
         let mut i = len;
         while i > 0 && out.len() < rows {
             i -= 1;
-            let line = view.buffer.get(i).expect("index in range");
+            let line = view.buffer.visible(i).expect("index in range");
             let mut wrapped = render(line, view, cols, theme);
             let take = rows - out.len();
             if wrapped.len() > take {
@@ -75,7 +85,7 @@ pub fn lines(view: &LogView, rows: usize, cols: usize, theme: &Theme) -> Vec<Lin
     } else {
         let mut i = view.scroll;
         while i < len && out.len() < rows {
-            let line = view.buffer.get(i).expect("index in range");
+            let line = view.buffer.visible(i).expect("index in range");
             out.extend(render(line, view, cols, theme));
             i += 1;
         }

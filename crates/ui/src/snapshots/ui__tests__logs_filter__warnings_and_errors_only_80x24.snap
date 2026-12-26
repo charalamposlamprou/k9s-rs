@@ -1,0 +1,28 @@
+---
+source: crates/ui/src/tests.rs
+expression: t
+---
+ Context:  kind-dev  <0> all          <f>  Pause       <:>      Command         
+ Cluster:  kind-dev  <1> shop         <w>  Wrap        </>      Filter          
+ User:     kind-dev  <2> default      <t>  Timestamps  <?>      Help            
+ k9s-rs:   0.1.0     <3> kube-system  <p>  Previous    <ctrl-z> Faults          
+ K8s Rev:  v1.31.0   <4> monitoring   <↑↓> Scroll      <esc>    Back            
+ CPU:      12%       <5> jobs                          <ctrl-c> Quit            
+ MEM:      41%                                                                  
+┌──────────────── Logs(shop/web-5f6d8c-7tq9b:web)[follow] <!> ─────────────────┐
+│ WARN slow upstream: 1200ms                                                   │
+│ ERROR upstream timed out                                                     │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘
+ <pods> <logs>
