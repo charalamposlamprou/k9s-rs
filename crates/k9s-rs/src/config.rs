@@ -47,6 +47,22 @@ pub struct Config {
     /// `[[context]]` sections, matched by glob on the context's name.
     pub context: Vec<ContextSection>,
     pub skin: Skin,
+    /// `[[guardrail]]` rules.
+    pub guardrail: Vec<Guardrail>,
+}
+
+/// One `[[guardrail]]`: which changes it refuses (`deny`) or wants the
+/// name typed for (`confirm = "type-name"`), and why.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Guardrail {
+    pub contexts: Vec<String>,
+    pub namespaces: Vec<String>,
+    pub resources: Vec<String>,
+    pub actions: Vec<String>,
+    pub deny: bool,
+    pub confirm: Option<String>,
+    pub reason: Option<String>,
 }
 
 /// `skin = "dark"`, or `[skin]` colours over a `base` skin (classic).
@@ -151,8 +167,17 @@ pub fn default_path() -> Option<PathBuf> {
     Some(base.join("k9s-rs").join("config.toml"))
 }
 
-const KEYS: [&str; 8] =
-    ["namespace", "view", "favourites", "readonly", "aliases", "contexts", "context", "skin"];
+const KEYS: [&str; 9] = [
+    "namespace",
+    "view",
+    "favourites",
+    "readonly",
+    "aliases",
+    "contexts",
+    "context",
+    "skin",
+    "guardrail",
+];
 const CONTEXT_KEYS: [&str; 4] = ["readonly", "namespace", "alias", "skin"];
 
 /// The config at `path`, and what is wrong with it. A missing file is the
@@ -205,6 +230,22 @@ fn parse(text: &str) -> Result<(Config, Vec<String>), String> {
         }
     }
     let config = toml::Value::Table(table).try_into::<Config>().map_err(|e| e.to_string())?;
+    for (i, g) in config.guardrail.iter().enumerate() {
+        for a in
+            g.actions.iter().filter(|a| !app::guard::ACTIONS.contains(&a.to_lowercase().as_str()))
+        {
+            unknown.push(format!("guardrail {}: action {a:?}", i + 1));
+        }
+        if !g.deny && g.confirm.as_deref() != Some("type-name") {
+            unknown.push(format!(
+                "guardrail {}: neither deny = true nor confirm = \"type-name\"",
+                i + 1
+            ));
+        }
+        if g.actions.is_empty() {
+            unknown.push(format!("guardrail {}: no actions", i + 1));
+        }
+    }
     Ok((config, unknown))
 }
 
@@ -250,6 +291,26 @@ impl Config {
             view: self.view.clone(),
             favourites: self.favourites.clone(),
             sections: self.sections(),
+            guardrails: self
+                .guardrail
+                .iter()
+                .enumerate()
+                .map(|(i, g)| {
+                    let any =
+                        |v: &[String]| if v.is_empty() { "any".to_string() } else { v.join(",") };
+                    let what =
+                        if g.deny { "deny".to_string() } else { "type the name".to_string() };
+                    let reason = g.reason.as_deref().map(|r| format!(": {r}")).unwrap_or_default();
+                    format!(
+                        "{}. {what} {} on {} in contexts {} namespaces {}{reason}",
+                        i + 1,
+                        g.actions.join(","),
+                        any(&g.resources),
+                        any(&g.contexts),
+                        any(&g.namespaces)
+                    )
+                })
+                .collect(),
             per_context: contexts
                 .iter()
                 .map(|c| {
@@ -274,6 +335,22 @@ impl Config {
                 }
             },
         }
+    }
+
+    /// The guardrails, for the app.
+    pub fn guardrails(&self) -> Vec<app::guard::Rule> {
+        self.guardrail
+            .iter()
+            .map(|g| app::guard::Rule {
+                contexts: g.contexts.clone(),
+                namespaces: g.namespaces.clone(),
+                resources: g.resources.clone(),
+                actions: g.actions.iter().map(|a| a.to_lowercase()).collect(),
+                deny: g.deny,
+                type_name: g.confirm.as_deref() == Some("type-name"),
+                reason: g.reason.clone(),
+            })
+            .collect()
     }
 
     /// Each context section, described for `:config`.

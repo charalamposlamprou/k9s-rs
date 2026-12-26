@@ -1829,3 +1829,49 @@ async fn skin_switches_the_colours_and_names_the_choices() {
     h.command("ctx prod-eu").await;
     assert_eq!(h.app.skin(), "high-contrast", "the context's skin on a switch");
 }
+
+#[tokio::test]
+async fn guardrails_deny_or_want_the_name_typed_before_any_dialog() {
+    let rule = |actions: &[&str], deny: bool, reason: &str| app::guard::Rule {
+        contexts: vec!["*prod*".into()],
+        resources: vec!["deploy".into()],
+        actions: actions.iter().map(|a| a.to_string()).collect(),
+        deny,
+        type_name: !deny,
+        reason: Some(reason.into()),
+        ..Default::default()
+    };
+    let info = model::feed::ClusterInfo { context: "prod-eu".into(), ..Default::default() };
+    let fake = fake::demo().with_info(info);
+    let mut h = Harness::new(
+        fake.clone(),
+        Startup {
+            contexts: vec!["prod-eu".into()],
+            context: "prod-eu".into(),
+            namespace: Some("shop".into()),
+            view: "deploy".into(),
+            guardrails: vec![
+                rule(&["delete", "rollback"], true, "never in prod"),
+                rule(&["scale", "edit"], false, "slow down"),
+            ],
+            ..Startup::default()
+        },
+    )
+    .await;
+    h.key(Key::ctrl('d')).await;
+    assert!(h.app.dialog.is_none());
+    assert_eq!(h.app.flash.as_ref().unwrap().text, "blocked by guardrail: never in prod");
+    h.key(Key::ctrl('l')).await;
+    assert_eq!(h.app.flash.as_ref().unwrap().text, "blocked by guardrail: never in prod");
+    assert!(h.app.dialog.is_none(), "a denied rollback asks nothing");
+    h.typed("s").await;
+    let d = h.app.dialog.as_ref().expect("scale still asks");
+    assert!(d.lines.iter().any(|l| l == "Guardrail: slow down."), "{:?}", d.lines);
+    h.press(Code::Esc).await;
+    h.typed("e").await;
+    let d = h.app.dialog.as_ref().expect("edit asks now");
+    assert_eq!(d.expect.as_deref(), Some("api"));
+    assert_eq!(d.lines.last().unwrap(), "Guardrail: slow down. Type api to confirm.");
+    let typed = h.app.update(app::Event::Key(Key::char('y')));
+    assert!(typed.is_empty(), "y alone doesn't confirm a typed dialog");
+}

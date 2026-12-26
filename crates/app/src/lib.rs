@@ -6,6 +6,7 @@ mod access;
 pub mod actions;
 mod argo;
 pub mod docs;
+pub mod guard;
 mod helm;
 pub mod keys;
 pub mod layout;
@@ -297,6 +298,8 @@ pub struct Startup {
     pub context_namespaces: HashMap<String, String>,
     /// What each context is shown as: its alias, or a short name.
     pub context_labels: HashMap<String, String>,
+    /// `[[guardrail]]` rules.
+    pub guardrails: Vec<guard::Rule>,
     /// The skin where no context section names one, and those that do.
     pub skin: String,
     pub context_skins: HashMap<String, String>,
@@ -834,6 +837,7 @@ pub struct App {
     context_namespaces: HashMap<String, String>,
     config_info: docs::ConfigInfo,
     context_labels: HashMap<String, String>,
+    guardrails: Vec<guard::Rule>,
     /// The skin drawn now; `:skin` changes it until the next context switch.
     skin: String,
     default_skin: String,
@@ -897,6 +901,7 @@ impl App {
             context_namespaces: startup.context_namespaces,
             config_info: startup.config,
             context_labels: startup.context_labels,
+            guardrails: startup.guardrails,
             skin: startup
                 .context_skins
                 .get(&startup.context)
@@ -1101,7 +1106,11 @@ impl App {
                 self.history_event(id, result);
                 vec![]
             }
-            Event::RollbackPlan(id, result) => self.rollback_plan_event(id, result),
+            Event::RollbackPlan(id, result) => {
+                let effects = self.rollback_plan_event(id, result);
+                self.guard_dialog();
+                effects
+            }
             Event::ManagedBy(id, managed) => {
                 self.managed_event(id, managed);
                 vec![]
@@ -1371,14 +1380,20 @@ impl App {
             }
             _ => {}
         }
-        match self.stack.last() {
+        let had_dialog = self.dialog.is_some();
+        let effects = match self.stack.last() {
             Some(View::Table(_)) => self.table_key(key),
             Some(View::Text(_)) => self.text_key(key),
             Some(View::Logs(_)) => self.logs_key(key),
             Some(View::Pulses(_)) => self.pulses_key(key),
             Some(View::Xray(_)) => self.xray_key(key),
             None => vec![],
+        };
+        // A confirmation just opened: the guardrails have their say.
+        if !had_dialog && self.dialog.is_some() {
+            self.guard_dialog();
         }
+        effects
     }
 
     fn table_key(&mut self, key: Key) -> Vec<Effect> {
@@ -2010,6 +2025,9 @@ impl App {
             namespace: row.namespace.clone(),
             name: row.name.clone(),
         };
+        if let Some(effects) = self.guard_unasked(actions::Action::Edit(object.clone())) {
+            return effects;
+        }
         vec![Effect::Edit { object }]
     }
 
@@ -2327,6 +2345,11 @@ impl App {
         if self.readonly {
             self.flash_warn(format!("{} is read-only: no shells", self.info.context));
             return vec![];
+        }
+        let Some(row) = self.top_table().and_then(|t| t.table.selected()) else { return vec![] };
+        let (namespace, pod) = (row.namespace.clone().unwrap_or_default(), row.name.clone());
+        if let Some(effects) = self.guard_unasked(actions::Action::Shell { namespace, pod }) {
+            return effects;
         }
         self.ask_containers(ContainerUse::Shell)
     }

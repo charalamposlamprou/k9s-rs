@@ -30,6 +30,12 @@ pub enum Action {
         pvc: String,
     },
     Drain(String),
+    /// Edit or shell, asked only when a guardrail wants the name typed.
+    Edit(ObjectRef),
+    Shell {
+        namespace: String,
+        pod: String,
+    },
     /// The ports are the dialog's input.
     Forward {
         namespace: String,
@@ -289,6 +295,11 @@ impl App {
             self.flash_warn(format!("{} is read-only: nothing is rolled back", self.info.context));
             return vec![];
         }
+        // A denied rollback asks the cluster nothing.
+        if let Some(why) = self.guard_denies("rollback", &object) {
+            self.flash_error(format!("blocked by guardrail: {why}"));
+            return vec![];
+        }
         let id = self.next_id();
         self.pending_rollback = Some((id, object.clone()));
         vec![Effect::RollbackPlan { id, object }]
@@ -340,6 +351,125 @@ impl App {
             prefilled: false,
         });
         self.argo_check()
+    }
+
+    /// What a dialog's action is, for the guardrails: the action's name and
+    /// the objects it acts on, and what to type for a typed confirmation.
+    fn guarded(&self, action: &Action) -> Option<(String, Vec<ObjectRef>, String)> {
+        let one =
+            |name: &str, o: &ObjectRef| Some((name.to_string(), vec![o.clone()], o.name.clone()));
+        let node = |name: &str, n: &str| {
+            let o = ObjectRef { kind: "nodes".into(), namespace: None, name: n.to_string() };
+            Some((name.to_string(), vec![o], n.to_string()))
+        };
+        match action {
+            Action::Delete(o) | Action::Kill(o) => {
+                let name = if matches!(action, Action::Kill(_)) { "kill" } else { "delete" };
+                let expect = if o.len() == 1 { o[0].name.clone() } else { o.len().to_string() };
+                Some((name.into(), o.clone(), expect))
+            }
+            Action::Scale(o) => one("scale", o),
+            Action::Restart(o) => one("restart", o),
+            Action::Trigger(o) => one("trigger", o),
+            Action::Rollback(o, _) => one("rollback", o),
+            Action::Edit(o) => one("edit", o),
+            Action::Argo(o, op) => one(&format!("{op:?}").to_lowercase(), o),
+            Action::Cordon { node: n, .. } => node("cordon", n),
+            Action::Drain(n) => node("drain", n),
+            Action::Browse { namespace, pvc } => {
+                let o = ObjectRef {
+                    kind: "persistentvolumeclaims".into(),
+                    namespace: Some(namespace.clone()),
+                    name: pvc.clone(),
+                };
+                one("browse", &o)
+            }
+            Action::Shell { namespace, pod } => {
+                let o = ObjectRef {
+                    kind: "pods".into(),
+                    namespace: Some(namespace.clone()),
+                    name: pod.clone(),
+                };
+                one("shell", &o)
+            }
+            Action::Forward { .. } => None,
+        }
+    }
+
+    fn verdict(&self, action: &str, objects: &[ObjectRef]) -> crate::guard::Verdict {
+        let Some(kind) = objects.first().and_then(|o| self.registry.resolve(&o.kind)) else {
+            return crate::guard::Verdict::Allow;
+        };
+        let mut namespaces: Vec<Option<String>> =
+            objects.iter().map(|o| o.namespace.clone()).collect();
+        // Deleting a namespace is matched by its own name too.
+        if kind.plural == "namespaces" && kind.group.is_empty() {
+            namespaces.extend(objects.iter().map(|o| Some(o.name.clone())));
+        }
+        crate::guard::check(&self.guardrails, action, &self.info.context, kind, &namespaces)
+    }
+
+    /// The reason a guardrail refuses `action` on `object`, if one does.
+    pub(crate) fn guard_denies(&self, action: &str, object: &ObjectRef) -> Option<String> {
+        match self.verdict(action, std::slice::from_ref(object)) {
+            crate::guard::Verdict::Deny(why) => Some(why),
+            _ => None,
+        }
+    }
+
+    /// The guardrails on a dialog just opened: a deny closes it, saying why;
+    /// a typed confirmation makes it wait for the name (or the count).
+    pub(crate) fn guard_dialog(&mut self) {
+        let Some(dialog) = &self.dialog else { return };
+        let Some((action, objects, expect)) = self.guarded(&dialog.action) else { return };
+        match self.verdict(&action, &objects) {
+            crate::guard::Verdict::Allow => {}
+            crate::guard::Verdict::Deny(why) => {
+                self.dialog = None;
+                self.flash_error(format!("blocked by guardrail: {why}"));
+            }
+            crate::guard::Verdict::TypeName(why) => {
+                let dialog = self.dialog.as_mut().expect("checked");
+                if dialog.expect.is_none() && !dialog.number && !dialog.ports {
+                    dialog.lines.push(String::new());
+                    dialog.lines.push(format!("Guardrail: {why}. Type {expect} to confirm."));
+                    dialog.expect = Some(expect);
+                } else if !dialog.lines.iter().any(|l| l.starts_with("Guardrail:")) {
+                    dialog.lines.push(format!("Guardrail: {why}."));
+                }
+            }
+        }
+    }
+
+    /// Edit and shell don't ask, unless a guardrail refuses them or wants
+    /// the name typed. `None` goes ahead.
+    pub(crate) fn guard_unasked(&mut self, action: Action) -> Option<Vec<Effect>> {
+        let (name, objects, expect) = self.guarded(&action)?;
+        match self.verdict(&name, &objects) {
+            crate::guard::Verdict::Allow => None,
+            crate::guard::Verdict::Deny(why) => {
+                self.flash_error(format!("blocked by guardrail: {why}"));
+                Some(vec![])
+            }
+            crate::guard::Verdict::TypeName(why) => {
+                let what = if name == "edit" { "Edit" } else { "Shell into" };
+                self.dialog = Some(Dialog {
+                    title: if name == "edit" { "Edit".into() } else { "Shell".into() },
+                    lines: vec![
+                        format!("{what} {}?", path(&objects[0])),
+                        String::new(),
+                        format!("Guardrail: {why}. Type {expect} to confirm."),
+                    ],
+                    action,
+                    expect: Some(expect),
+                    number: false,
+                    ports: false,
+                    input: String::new(),
+                    prefilled: false,
+                });
+                Some(vec![])
+            }
+        }
     }
 
     /// With a confirmation open on one object, asks whether an Argo CD app
@@ -503,6 +633,10 @@ impl App {
             Action::Rollback(object, plan) => vec![Effect::Rollback { id, object, plan }],
             Action::Browse { namespace, pvc } => vec![Effect::Browse { namespace, pvc }],
             Action::Drain(node) => vec![Effect::Drain { id, node }],
+            Action::Edit(object) => vec![Effect::Edit { object }],
+            Action::Shell { namespace, pod } => {
+                self.ask_containers_of(namespace, pod, crate::ContainerUse::Shell)
+            }
             Action::Forward { namespace, pod, service } => {
                 let (local, remote) =
                     parse_ports(&dialog.input).expect("ready() checked the ports");

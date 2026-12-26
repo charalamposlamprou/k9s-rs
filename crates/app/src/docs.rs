@@ -20,6 +20,8 @@ pub struct ConfigInfo {
     /// For each known context, what its sections set and which set it.
     pub per_context: std::collections::HashMap<String, ContextInfo>,
     pub aliases: Vec<(String, String)>,
+    /// Each guardrail, described.
+    pub guardrails: Vec<String>,
     /// The skin's colour names.
     pub skin: Vec<String>,
 }
@@ -87,6 +89,12 @@ impl ConfigInfo {
             out.push("  (none)".into());
         }
         out.extend(self.aliases.iter().map(|(a, t)| format!("  {a} = {t}")));
+        out.push(String::new());
+        out.push("Guardrails".into());
+        if self.guardrails.is_empty() {
+            out.push("  (none)".into());
+        }
+        out.extend(self.guardrails.iter().map(|g| format!("  {g}")));
         out.push(String::new());
         out.push("Skin".into());
         out.push(if self.skin.is_empty() {
