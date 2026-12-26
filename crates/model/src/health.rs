@@ -40,6 +40,7 @@ pub struct Classifier {
     ready: Option<usize>,
     kind: Option<usize>,
     desired: Option<usize>,
+    restarts: Option<usize>,
 }
 
 impl Classifier {
@@ -50,6 +51,7 @@ impl Classifier {
             ready: find("READY"),
             kind: find("TYPE"),
             desired: find("DESIRED"),
+            restarts: find("RESTARTS"),
         }
     }
 
@@ -68,6 +70,11 @@ impl Classifier {
         if cell(self.kind) == Some("Warning") {
             health = health.worst(Health::Warn);
         }
+        // A pod that restarted in the last ten minutes: `3 (44s ago)`.
+        if cell(self.restarts).and_then(restarted_ago).is_some_and(|age| age <= RECENT_RESTART_SECS)
+        {
+            health = health.worst(Health::Warn);
+        }
         // Daemon sets print READY as a count beside DESIRED.
         let count = |c: Option<&str>| c.and_then(|c| c.trim().parse::<u64>().ok());
         if let (Some(desired), Some(ready)) = (count(cell(self.desired)), count(cell(self.ready)))
@@ -77,6 +84,39 @@ impl Classifier {
         }
         health
     }
+}
+
+/// A restart this recent turns the row amber.
+const RECENT_RESTART_SECS: f64 = 600.0;
+
+/// Seconds since the last restart, from a RESTARTS cell like `3 (44s ago)`.
+fn restarted_ago(cell: &str) -> Option<f64> {
+    let inner = cell.split_once('(')?.1.strip_suffix(" ago)")?;
+    crate::table::age_seconds(inner.trim())
+}
+
+/// The STATUS shown beside READY for deployments, stateful sets and daemon
+/// sets, from their counts: `Ready`, `Progressing`, `Unavailable` or
+/// `ScaledDown`.
+pub fn workload_status(columns: &[String], cells: &[String]) -> Option<&'static str> {
+    let cell = |name: &str| {
+        let i = columns.iter().position(|c| c.eq_ignore_ascii_case(name))?;
+        cells.get(i).map(|c| c.trim())
+    };
+    let count = |name: &str| cell(name).and_then(|c| c.parse::<u64>().ok());
+    let (ready, desired) = match cell("READY")?.split_once('/') {
+        Some((have, want)) => (have.parse::<u64>().ok()?, want.parse::<u64>().ok()?),
+        None => (count("READY")?, count("DESIRED")?),
+    };
+    Some(if desired == 0 {
+        "ScaledDown"
+    } else if ready == 0 {
+        "Unavailable"
+    } else if ready < desired || count("UP-TO-DATE").is_some_and(|u| u < desired) {
+        "Progressing"
+    } else {
+        "Ready"
+    })
 }
 
 /// A STATUS cell may list several words (`Ready,SchedulingDisabled`); the
@@ -90,9 +130,11 @@ fn word_health(word: &str) -> Health {
         return if is_fraction(rest) { Health::Warn } else { word_health(rest) };
     }
     match word {
-        "Completed" | "Complete" | "Succeeded" => Health::Done,
+        "Completed" | "Complete" | "Succeeded" | "ScaledDown" => Health::Done,
+        "Unavailable" => Health::Error,
         "Pending" | "ContainerCreating" | "PodInitializing" | "Terminating"
-        | "SchedulingDisabled" | "Suspended" | "Unschedulable" | "NotReady:Pending" => Health::Warn,
+        | "SchedulingDisabled" | "Suspended" | "Unschedulable" | "NotReady:Pending"
+        | "Progressing" => Health::Warn,
         "CrashLoopBackOff" | "ImagePullBackOff" | "ErrImagePull" | "Error" | "OOMKilled"
         | "Failed" | "Evicted" | "Unknown" | "NotReady" | "Lost" | "InvalidImageName"
         | "RunContainerError" | "ContainerCannotRun" | "DeadlineExceeded" | "StartError" => {
@@ -227,6 +269,30 @@ mod tests {
         let cols = &["NAME", "DESIRED", "CURRENT", "READY", "UP-TO-DATE", "AVAILABLE", "AGE"];
         assert_eq!(h(cols, &["ds", "3", "3", "3", "3", "3", "1h"]), Health::Ok);
         assert_eq!(h(cols, &["ds", "3", "3", "1", "3", "1", "1h"]), Health::Warn);
+    }
+
+    #[test]
+    fn recent_restarts_warn() {
+        assert_eq!(h(POD, &["a", "1/1", "Running", "3 (44s ago)", "1h"]), Health::Warn);
+        assert_eq!(h(POD, &["a", "1/1", "Running", "3 (9m50s ago)", "1h"]), Health::Warn);
+        assert_eq!(h(POD, &["a", "1/1", "Running", "3 (2h ago)", "1h"]), Health::Ok);
+        assert_eq!(h(POD, &["a", "1/1", "Running", "3", "1h"]), Health::Ok);
+    }
+
+    #[test]
+    fn workload_status_from_counts() {
+        let cols = |c: &[&str]| c.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let deploy = cols(&["NAME", "READY", "UP-TO-DATE", "AVAILABLE", "AGE"]);
+        let st = |cells: &[&str]| workload_status(&deploy, &cols(cells));
+        assert_eq!(st(&["d", "3/3", "3", "3", "1h"]), Some("Ready"));
+        assert_eq!(st(&["d", "1/3", "3", "1", "1h"]), Some("Progressing"));
+        assert_eq!(st(&["d", "3/3", "1", "3", "1h"]), Some("Progressing"));
+        assert_eq!(st(&["d", "0/1", "1", "0", "1h"]), Some("Unavailable"));
+        assert_eq!(st(&["d", "0/0", "0", "0", "1h"]), Some("ScaledDown"));
+        let ds = cols(&["NAME", "DESIRED", "CURRENT", "READY", "UP-TO-DATE"]);
+        assert_eq!(workload_status(&ds, &cols(&["ds", "2", "2", "2", "2"])), Some("Ready"));
+        assert_eq!(h(&["NAME", "READY", "STATUS"], &["d", "0/1", "Unavailable"]), Health::Error);
+        assert_eq!(h(&["NAME", "READY", "STATUS"], &["d", "0/0", "ScaledDown"]), Health::Done);
     }
 
     #[test]
