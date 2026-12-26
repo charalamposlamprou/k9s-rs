@@ -145,7 +145,7 @@ fn context_rows(app: &App) -> Vec<(&'static str, String)> {
     let usage = |pick: fn(&model::feed::Usage) -> u8| {
         app.usage.as_ref().map_or_else(|| "n/a".to_string(), |u| format!("{}%", pick(u)))
     };
-    let mut context = or_na(&app.info.context);
+    let mut context = or_na(&app.context_label(&app.info.context));
     if !app.forwards.is_empty() {
         context.push_str(&format!(" ⇄ {}", app.forwards.len()));
     }

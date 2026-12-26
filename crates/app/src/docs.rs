@@ -14,11 +14,23 @@ pub struct ConfigInfo {
     pub namespace: Option<String>,
     pub view: Option<String>,
     pub favourites: Vec<String>,
-    /// `[contexts."name"]`: (name, readonly, namespace).
-    pub contexts: Vec<(String, bool, Option<String>)>,
+    /// Each context section, described (`context 1 (match = "*prod*")
+    /// readonly, alias payments`).
+    pub sections: Vec<String>,
+    /// For each known context, what its sections set and which set it.
+    pub per_context: std::collections::HashMap<String, ContextInfo>,
     pub aliases: Vec<(String, String)>,
     /// The skin's colour names.
     pub skin: Vec<String>,
+}
+
+/// One context's settings from its sections: each value and where it came
+/// from.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ContextInfo {
+    pub readonly: Option<(bool, String)>,
+    pub namespace: Option<(String, String)>,
+    pub alias: Option<(String, String)>,
 }
 
 impl ConfigInfo {
@@ -32,12 +44,11 @@ impl ConfigInfo {
         }
         out.push(String::new());
         out.push(format!("In effect for context {context}"));
-        let section = self.contexts.iter().find(|(name, _, _)| name == context);
-        let here = format!("[contexts.\"{context}\"]");
+        let section = self.per_context.get(context).cloned().unwrap_or_default();
         let (readonly, from) = if self.cli_readonly {
             (true, "--readonly".to_string())
-        } else if section.is_some_and(|(_, ro, _)| *ro) {
-            (true, here.clone())
+        } else if let Some((ro, from)) = section.readonly.clone() {
+            (ro, from)
         } else if self.readonly {
             (true, "top level".into())
         } else {
@@ -45,8 +56,11 @@ impl ConfigInfo {
         };
         let row = |key: &str, value: String, from: &str| format!("  {key:<12} {value:<24} {from}");
         out.push(row("readonly", readonly.to_string(), &from));
-        let (ns, from) = match (section.and_then(|(_, _, ns)| ns.clone()), &self.namespace) {
-            (Some(ns), _) => (ns, here.clone()),
+        if let Some((alias, from)) = &section.alias {
+            out.push(row("alias", alias.clone(), from));
+        }
+        let (ns, from) = match (section.namespace.clone(), &self.namespace) {
+            (Some((ns, from)), _) => (ns, from),
             (None, Some(ns)) => (ns.clone(), "top level".into()),
             (None, None) => ("(last used, else the kubeconfig's)".into(), "default".into()),
         };
@@ -62,19 +76,10 @@ impl ConfigInfo {
             (self.favourites.join(", "), "top level")
         };
         out.push(row("favourites", favs, from));
-        if !self.contexts.is_empty() {
+        if !self.sections.is_empty() {
             out.push(String::new());
             out.push("Context sections".into());
-            for (name, ro, ns) in &self.contexts {
-                let mut what = Vec::new();
-                if *ro {
-                    what.push("readonly".to_string());
-                }
-                if let Some(ns) = ns {
-                    what.push(format!("namespace {ns}"));
-                }
-                out.push(format!("  [contexts.\"{name}\"]  {}", what.join(", ")));
-            }
+            out.extend(self.sections.iter().map(|s| format!("  {s}")));
         }
         out.push(String::new());
         out.push("Aliases".into());
@@ -164,7 +169,15 @@ mod tests {
             path: Some("/home/u/.config/k9s-rs/config.toml".into()),
             exists: true,
             namespace: Some("shop".into()),
-            contexts: vec![("prod".into(), true, Some("payments".into()))],
+            per_context: [(
+                "prod".to_string(),
+                ContextInfo {
+                    readonly: Some((true, "[contexts.\"prod\"]".into())),
+                    namespace: Some(("payments".into(), "[contexts.\"prod\"]".into())),
+                    alias: None,
+                },
+            )]
+            .into(),
             aliases: vec![("dp".into(), "deployments".into())],
             ..ConfigInfo::default()
         };

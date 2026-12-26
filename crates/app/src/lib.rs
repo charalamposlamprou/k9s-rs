@@ -295,6 +295,8 @@ pub struct Startup {
     pub remembered: HashMap<String, Remembered>,
     /// Namespaces the config sets per context.
     pub context_namespaces: HashMap<String, String>,
+    /// What each context is shown as: its alias, or a short name.
+    pub context_labels: HashMap<String, String>,
     /// What the config file says, for `:config`.
     pub config: docs::ConfigInfo,
     /// The CHANGELOG compiled in, for `:whatsnew`.
@@ -827,6 +829,7 @@ pub struct App {
     remembered: HashMap<String, Remembered>,
     context_namespaces: HashMap<String, String>,
     config_info: docs::ConfigInfo,
+    context_labels: HashMap<String, String>,
     changelog: String,
     aliases: Vec<(String, String)>,
     /// The last namespaced kind browsed, reopened after picking a namespace.
@@ -885,6 +888,7 @@ impl App {
             remembered: startup.remembered,
             context_namespaces: startup.context_namespaces,
             config_info: startup.config,
+            context_labels: startup.context_labels,
             changelog: startup.changelog,
             version: startup.version.clone(),
             width: 80,
@@ -1039,7 +1043,7 @@ impl App {
                 self.connected = true;
                 self.readonly =
                     self.always_readonly || self.readonly_contexts.contains(&self.info.context);
-                self.flash_info(format!("Switched to {}", self.info.context));
+                self.flash_info(format!("Switched to {}", self.context_label(&self.info.context)));
                 vec![Effect::Info, Effect::Discover, Effect::Usage]
             }
             Event::ContextSwitched(Err(e)) => {
@@ -1885,14 +1889,25 @@ impl App {
     }
 
     fn open_contexts(&mut self) -> Vec<Effect> {
-        let columns = vec!["NAME".to_string(), "CURRENT".to_string()];
+        // An ALIAS column when any context is shown by another name.
+        let aliased = self.contexts.iter().any(|c| self.context_label(c) != *c);
+        let columns = if aliased {
+            vec!["NAME".to_string(), "ALIAS".to_string(), "CURRENT".to_string()]
+        } else {
+            vec!["NAME".to_string(), "CURRENT".to_string()]
+        };
         let mut table = Table::new(columns);
         let rows = self
             .contexts
             .iter()
             .map(|c| {
                 let current = if *c == self.info.context && self.connected { "*" } else { "" };
-                Row::new(c.clone(), None, c.clone(), vec![c.clone(), current.into()])
+                let mut cells = vec![c.clone()];
+                if aliased {
+                    cells.push(self.context_label(c));
+                }
+                cells.push(current.into());
+                Row::new(c.clone(), None, c.clone(), cells)
             })
             .collect();
         table.apply(rows, &[]);
@@ -2845,6 +2860,11 @@ impl App {
     }
 
     // ----- helpers -----
+
+    /// What a context is shown as: its alias, a short name, or the name.
+    pub fn context_label(&self, name: &str) -> String {
+        self.context_labels.get(name).cloned().unwrap_or_else(|| name.to_string())
+    }
 
     fn next_id(&mut self) -> Id {
         self.next_id += 1;

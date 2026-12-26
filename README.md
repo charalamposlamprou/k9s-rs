@@ -271,7 +271,7 @@ when the cluster serves Applications.
 `scripts/dev-argo.sh` adds minimal Argo CRDs and a few Applications and a
 Rollout to the dev cluster (no Argo running; `down` removes them).
 
-
+## Config
 
 `~/.config/k9s-rs/config.toml` (or under `$XDG_CONFIG_HOME`), all optional:
 
@@ -285,9 +285,14 @@ readonly = false
 dp = "deployments"
 cert = "certificates.cert-manager.io"
 
-[contexts."prod-eu"]
-readonly = true                    # never change this cluster
+[[context]]                        # per context, matched by glob on its name;
+match = "*prod*"                   # for each key, the first section that sets it wins
+readonly = true                    # never change these clusters
 namespace = "payments"
+alias = "payments-eu"              # a short name shown for the context
+
+[contexts."kind-dev"]              # one context by its exact name (checked first)
+namespace = "shop"
 
 [skin]                             # 256-colour indexes, or white/black/reset
 label = 214
@@ -298,6 +303,10 @@ cursor_bg = 44
 Skin names: `label`, `value`, `key`, `dim`, `border`, `title`, `namespace`,
 `ok`, `error`, `warn`, `done`, `cursor_bg`, `cursor_fg`, `logo`, `crumb_bg`,
 `crumb_current_bg`, `crumb_fg`.
+
+A context's `alias` is what the header and `:ctx` show for it; without one,
+an EKS ARN, a GKE name or a `kind-` context is shortened to its cluster's
+name. `:config` shows which section each setting came from.
 
 The namespace to start in is `-A`, else `-n`, else the context's
 `namespace`, else the top-level one, else the one you were last in on that

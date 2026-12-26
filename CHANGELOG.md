@@ -6,6 +6,14 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- `[[context]]` config sections, matched by glob on the context's name; the
+  first section that sets a key wins. A context's `alias` (else a short name
+  for EKS, GKE and kind contexts) is shown in the header and `:ctx`.
+
+### Fixed
+- The README's Config heading, lost in an earlier edit.
+
 ## [0.8.6] - 2026-12-26
 
 ### Added

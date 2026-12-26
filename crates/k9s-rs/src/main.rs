@@ -152,18 +152,23 @@ async fn run(cli: Cli) -> Result<()> {
     let mut favourites: Vec<String> =
         remembered.get(&context).map(|r| r.favourites.clone()).unwrap_or_default();
     favourites.extend(config.favourites.iter().cloned());
+    let readonly_contexts = config.readonly_contexts(&contexts);
+    let context_namespaces = config.context_namespaces(&contexts);
+    let context_labels = config.context_labels(&contexts);
+    let config_info = config.info(config_path.as_deref(), cli.readonly, &contexts);
     let startup = Startup {
         contexts,
         namespace: config.namespace(&cli, &context, remembered.get(&context), &default_namespace),
         context,
         readonly: cli.readonly || config.readonly,
-        readonly_contexts: config.readonly_contexts(),
+        readonly_contexts,
         aliases: config.aliases.clone().into_iter().collect(),
         view: cli.resource.clone().or_else(|| config.view.clone()).unwrap_or_else(|| "pods".into()),
         favourites,
         remembered: remembered.clone(),
-        context_namespaces: config.context_namespaces(),
-        config: config.info(config_path.as_deref(), cli.readonly),
+        context_namespaces,
+        context_labels,
+        config: config_info,
         changelog: include_str!("../../../CHANGELOG.md").into(),
         notice,
         pick_context: pick,
