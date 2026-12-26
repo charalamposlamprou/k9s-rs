@@ -93,6 +93,15 @@ impl KubeCluster {
 }
 
 impl KubeCluster {
+    async fn get_service(&self, namespace: &str, service: &str) -> Result<serde_json::Value> {
+        let object = ObjectRef {
+            kind: "services".into(),
+            namespace: Some(namespace.into()),
+            name: service.into(),
+        };
+        self.get(&object).await
+    }
+
     /// The ReplicaSets a Deployment owns.
     async fn replica_sets(&self, deploy: &serde_json::Value) -> Result<Vec<serde_json::Value>> {
         let ns = deploy["metadata"]["namespace"].as_str().context("no namespace")?;
@@ -178,6 +187,25 @@ fn job_from_cronjob(cronjob: &serde_json::Value, stamp: &str) -> Result<serde_js
         },
         "spec": template["spec"]
     }))
+}
+
+/// The pod port behind a service port: its `targetPort` as a number, or by
+/// name among the pod's container ports; no targetPort means the same port.
+fn service_target_port(svc: &serde_json::Value, pod: &serde_json::Value, port: u16) -> Option<u16> {
+    let spec = svc["spec"]["ports"]
+        .as_array()?
+        .iter()
+        .find(|p| p["port"].as_u64() == Some(port as u64))?;
+    match &spec["targetPort"] {
+        serde_json::Value::Number(n) => u16::try_from(n.as_u64()?).ok(),
+        serde_json::Value::String(name) => pod["spec"]["containers"]
+            .as_array()?
+            .iter()
+            .flat_map(|c| c["ports"].as_array().into_iter().flatten())
+            .find(|p| p["name"].as_str() == Some(name))
+            .and_then(|p| u16::try_from(p["containerPort"].as_u64()?).ok()),
+        _ => Some(port),
+    }
 }
 
 fn revision(object: &serde_json::Value) -> Option<i64> {
@@ -402,6 +430,39 @@ impl Cluster for KubeCluster {
             .flat_map(|c| c.ports.iter().flatten())
             .filter_map(|p| u16::try_from(p.container_port).ok())
             .collect())
+    }
+
+    async fn service_ports(&self, namespace: &str, service: &str) -> Result<Vec<u16>> {
+        let svc = self.get_service(namespace, service).await?;
+        Ok(svc["spec"]["ports"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|p| u16::try_from(p["port"].as_u64()?).ok())
+            .collect())
+    }
+
+    async fn connect_service(
+        &self,
+        namespace: &str,
+        service: &str,
+        port: u16,
+    ) -> Result<Box<dyn crate::Duplex>> {
+        use k8s_openapi::api::core::v1::Pod;
+        let svc = self.get_service(namespace, service).await?;
+        let selector = selector_of(&svc).with_context(|| format!("{service} selects no pods"))?;
+        let pods: kube::Api<Pod> = kube::Api::namespaced(self.client.clone(), namespace);
+        let list = pods.list(&kube::api::ListParams::default().labels(&selector)).await?;
+        let pod = list
+            .items
+            .iter()
+            .find(|p| p.status.as_ref().and_then(|s| s.phase.as_deref()) == Some("Running"))
+            .with_context(|| format!("no running pod behind {service}"))?;
+        let pod_json = serde_json::to_value(pod)?;
+        let target = service_target_port(&svc, &pod_json, port)
+            .with_context(|| format!("{service} has no port {port}"))?;
+        let name = pod.metadata.name.clone().unwrap_or_default();
+        self.connect(namespace, &name, target).await
     }
 
     async fn connect(
@@ -638,6 +699,20 @@ mod tests {
         assert!(
             rollback_plan(&paused, &[rs("4", "web:2")]).unwrap_err().to_string().contains("paused")
         );
+    }
+
+    #[test]
+    fn service_ports_map_to_target_ports_by_number_or_name() {
+        let svc = serde_json::json!({"spec": {"ports": [
+            {"port": 80, "targetPort": 8080},
+            {"port": 443, "targetPort": "https"},
+            {"port": 9000}
+        ]}});
+        let pod = serde_json::json!({"spec": {"containers": [{"ports": [{"name": "https", "containerPort": 8443}]}]}});
+        assert_eq!(service_target_port(&svc, &pod, 80), Some(8080));
+        assert_eq!(service_target_port(&svc, &pod, 443), Some(8443));
+        assert_eq!(service_target_port(&svc, &pod, 9000), Some(9000));
+        assert_eq!(service_target_port(&svc, &pod, 1), None);
     }
 
     #[test]

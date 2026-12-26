@@ -360,6 +360,19 @@ impl Cluster for FakeCluster {
         Ok(if pod.starts_with("web") { vec![80] } else { vec![] })
     }
 
+    async fn service_ports(&self, _namespace: &str, _service: &str) -> Result<Vec<u16>> {
+        Ok(vec![80])
+    }
+
+    async fn connect_service(
+        &self,
+        namespace: &str,
+        service: &str,
+        port: u16,
+    ) -> Result<Box<dyn crate::Duplex>> {
+        self.connect(namespace, service, port).await
+    }
+
     /// An echo server: what is written comes back.
     async fn connect(
         &self,
@@ -603,6 +616,16 @@ pub fn demo() -> FakeCluster {
             ],
         )
         .with_table("statefulsets.apps", &["NAME", "READY", "AGE"], vec![])
+        .with_table(
+            "services",
+            &["NAME", "TYPE", "CLUSTER-IP", "PORT(S)", "AGE"],
+            vec![Row::new(
+                "uid-svc-web",
+                Some("shop".into()),
+                "web",
+                ["web", "ClusterIP", "10.96.0.10", "80/TCP", "6h"].map(String::from).to_vec(),
+            )],
+        )
         .with_table(
             "cronjobs.batch",
             &["NAME", "SCHEDULE", "SUSPEND", "ACTIVE", "LAST SCHEDULE", "AGE"],

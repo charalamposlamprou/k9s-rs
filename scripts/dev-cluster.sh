@@ -34,6 +34,14 @@ spec:
       containers:
       - {name: web, image: nginx:1.27-alpine}
 ---
+apiVersion: v1
+kind: Service
+metadata: {name: web, namespace: shop}
+spec:
+  selector: {app: web}
+  ports:
+  - {name: http, port: 8080, targetPort: 80}
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata: {name: cart, namespace: shop}

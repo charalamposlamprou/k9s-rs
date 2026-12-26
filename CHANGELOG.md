@@ -6,6 +6,14 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- `shift-f` port-forwards services too, through a running pod on the
+  target port (by number or name). Forwarded rows show `⇄` and the header
+  shows how many forwards are open. The dev cluster has a `web` service.
+
+### Fixed
+- The help snapshot missed the `e` line (CI failed on #64).
+
 ## [0.4.27] - 2026-12-26
 
 ### Added

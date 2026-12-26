@@ -72,6 +72,18 @@ pub trait Cluster: Send + Sync {
     /// The ports the pod's containers declare.
     async fn ports(&self, namespace: &str, pod: &str) -> Result<Vec<u16>>;
 
+    /// The ports a service exposes.
+    async fn service_ports(&self, namespace: &str, service: &str) -> Result<Vec<u16>>;
+
+    /// One connection to a service's `port`: through a running pod it
+    /// selects, on the matching target port.
+    async fn connect_service(
+        &self,
+        namespace: &str,
+        service: &str,
+        port: u16,
+    ) -> Result<Box<dyn Duplex>>;
+
     /// One connection to `port` on the pod, for a port-forward.
     async fn connect(&self, namespace: &str, pod: &str, port: u16) -> Result<Box<dyn Duplex>>;
 

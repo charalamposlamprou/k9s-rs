@@ -29,6 +29,7 @@ pub enum Action {
     Forward {
         namespace: String,
         pod: String,
+        service: bool,
     },
 }
 
@@ -436,7 +437,7 @@ impl App {
             Action::Trigger(object) => vec![Effect::Trigger { id, object }],
             Action::Rollback(object, plan) => vec![Effect::Rollback { id, object, plan }],
             Action::Drain(node) => vec![Effect::Drain { id, node }],
-            Action::Forward { namespace, pod } => {
+            Action::Forward { namespace, pod, service } => {
                 let (local, remote) =
                     parse_ports(&dialog.input).expect("ready() checked the ports");
                 if self.forwards.iter().any(|f| f.local == local) {
@@ -447,11 +448,12 @@ impl App {
                     id,
                     namespace: namespace.clone(),
                     pod: pod.clone(),
+                    service,
                     local,
                     remote,
                 });
                 self.refresh_forwards();
-                vec![Effect::Forward { id, namespace, pod, local, remote }]
+                vec![Effect::Forward { id, namespace, pod, service, local, remote }]
             }
             Action::Scale(object) => {
                 let replicas = dialog.input.parse().expect("ready() checked the number");
@@ -460,21 +462,23 @@ impl App {
         }
     }
 
-    /// `shift-f` on a pod: look up its ports, then ask which to forward.
+    /// `shift-f` on a pod or service: look up its ports, then ask which to
+    /// forward.
     pub(crate) fn ask_ports(&mut self) -> Vec<Effect> {
         let Some(View::Table(view)) = self.stack.last() else { return vec![] };
+        let service = view.kind().is_some_and(|k| k.plural == "services");
         let Some(row) = view.table.selected() else { return vec![] };
         let namespace = row.namespace.clone().unwrap_or_default();
         let pod = row.name.clone();
         let id = self.next_id();
-        self.pending_ports = Some((id, namespace.clone(), pod.clone()));
-        vec![Effect::Ports { id, namespace, pod }]
+        self.pending_ports = Some((id, namespace.clone(), pod.clone(), service));
+        vec![Effect::Ports { id, namespace, pod, service }]
     }
 
     pub(crate) fn ports_event(&mut self, id: Id, result: Result<Vec<u16>, String>) {
-        let Some((pending, namespace, pod)) = self.pending_ports.take() else { return };
+        let Some((pending, namespace, pod, service)) = self.pending_ports.take() else { return };
         if pending != id {
-            self.pending_ports = Some((pending, namespace, pod));
+            self.pending_ports = Some((pending, namespace, pod, service));
             return;
         }
         let ports = match result {
@@ -485,18 +489,22 @@ impl App {
             }
         };
         let mut lines = vec![
-            format!("Forward a local port to {namespace}/{pod}"),
+            format!(
+                "Forward a local port to {}{namespace}/{pod}",
+                if service { "service " } else { "" }
+            ),
             "as local:remote".to_string(),
         ];
         if !ports.is_empty() {
             let list: Vec<String> = ports.iter().map(u16::to_string).collect();
-            lines.push(format!("Container ports: {}", list.join(", ")));
+            let what = if service { "Service ports" } else { "Container ports" };
+            lines.push(format!("{what}: {}", list.join(", ")));
         }
         let input = ports.first().map(|p| format!("{p}:{p}")).unwrap_or_default();
         self.dialog = Some(Dialog {
             title: "Port-forward".into(),
             lines,
-            action: Action::Forward { namespace, pod },
+            action: Action::Forward { namespace, pod, service },
             expect: None,
             number: false,
             ports: true,
@@ -525,7 +533,7 @@ impl App {
         if !matches!(self.stack.last(), Some(View::Table(t)) if matches!(t.source, Source::Forwards))
         {
             let table =
-                Table::new(["NAMESPACE", "POD", "LOCAL", "REMOTE"].map(String::from).to_vec());
+                Table::new(["NAMESPACE", "TARGET", "LOCAL", "REMOTE"].map(String::from).to_vec());
             self.stack.push(View::Table(TableView {
                 source: Source::Forwards,
                 table,
@@ -546,12 +554,9 @@ impl App {
             .forwards
             .iter()
             .map(|f| {
-                let cells = vec![
-                    f.namespace.clone(),
-                    f.pod.clone(),
-                    f.local.to_string(),
-                    f.remote.to_string(),
-                ];
+                let target = if f.service { format!("svc/{}", f.pod) } else { f.pod.clone() };
+                let cells =
+                    vec![f.namespace.clone(), target, f.local.to_string(), f.remote.to_string()];
                 Row::new(f.id.to_string(), Some(f.namespace.clone()), f.pod.clone(), cells)
             })
             .collect();

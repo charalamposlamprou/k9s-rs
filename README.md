@@ -114,7 +114,7 @@ Object contents, secrets included, are never written to it.
 | `s` | elsewhere: scale (deployments, stateful sets, anything with a scale subresource) |
 | `r` | rollout restart (deployments, stateful sets, daemon sets) |
 | `c` | copy the name (or the marked names; in describe or YAML, the text) |
-| `shift-f` | port-forward a pod (`local:remote`, on localhost); `:pf` lists them, `ctrl-d` there stops one |
+| `shift-f` | port-forward a pod or a service (`local:remote`, on localhost; a service goes through one of its running pods, on the target port); forwarded rows show `⇄`, the header counts them; `:pf` lists them, `ctrl-d` there stops one |
 | `u` / `r` (nodes) | cordon or uncordon / drain: cordon, evict every pod but DaemonSet and static ones, delete finished pods (asks first; drains are typed out in prod) |
 | `t` (cronjobs) | run it now: a Job `<cronjob>-manual-<time>` from its template, owned by it (asks first) |
 | `ctrl-l` (deployments) | roll back to the replica set with the highest earlier revision; the dialog names it and its images; refused when paused or if another rollout lands first |
