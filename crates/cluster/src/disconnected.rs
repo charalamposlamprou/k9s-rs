@@ -38,6 +38,10 @@ impl Cluster for Disconnected {
         bail!(WHY)
     }
 
+    async fn drift(&self, _app: &ObjectRef, _resource: &ObjectRef) -> Result<Vec<String>> {
+        bail!(WHY)
+    }
+
     async fn app_history(&self, _app: &ObjectRef) -> Result<Vec<ArgoDeploy>> {
         bail!(WHY)
     }

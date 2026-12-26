@@ -217,6 +217,17 @@ impl Cluster for FakeCluster {
         s.yamls.get(object).cloned().ok_or_else(|| anyhow!("{} not found", object.name))
     }
 
+    /// The image changed by hand.
+    async fn drift(&self, _app: &ObjectRef, resource: &ObjectRef) -> Result<Vec<String>> {
+        Ok(vec![
+            format!("drift: {} · 1 field changed outside git", resource.name),
+            String::new(),
+            "spec.template.spec.containers[name=web].image".into(),
+            "-  web:1      (what Argo CD applied)".into(),
+            "+  nginx:1.27      (live now)".into(),
+        ])
+    }
+
     /// Three deploys, the newest synced; the middle one re-synced the oldest.
     async fn app_history(&self, _app: &ObjectRef) -> Result<Vec<ArgoDeploy>> {
         let d = |id: i64, rev: &str, by: &str, synced: bool| ArgoDeploy {

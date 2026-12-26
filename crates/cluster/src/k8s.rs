@@ -631,6 +631,35 @@ impl Cluster for KubeCluster {
         Ok(describe::describe(&value, &events, now()))
     }
 
+    async fn drift(&self, app: &ObjectRef, resource: &ObjectRef) -> Result<Vec<String>> {
+        let app = self.get(app).await?;
+        let kind = self.kind(&resource.kind)?;
+        let what = match &resource.namespace {
+            Some(ns) => format!("{} {ns}/{}", kind.kind, resource.name),
+            None => format!("{} {}", kind.kind, resource.name),
+        };
+        let secret = kind.kind == "Secret" && kind.group.is_empty();
+        let live = match self.get(resource).await {
+            Ok(live) => live,
+            Err(e) if format!("{e:#}").contains("NotFound") => {
+                return Ok(argo::drift_lines(
+                    &what,
+                    secret,
+                    Err("it doesn't exist yet: Argo CD hasn't created it".into()),
+                ));
+            }
+            Err(e) => return Err(e),
+        };
+        let ignore = argo::ignored(
+            &app,
+            &kind.group,
+            &kind.kind,
+            resource.namespace.as_deref(),
+            &resource.name,
+        );
+        Ok(argo::drift_lines(&what, secret, argo::drift(&live, &ignore)))
+    }
+
     async fn app_history(&self, app: &ObjectRef) -> Result<Vec<ArgoDeploy>> {
         Ok(argo::history(&self.get(app).await?))
     }

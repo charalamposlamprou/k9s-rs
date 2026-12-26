@@ -6,6 +6,10 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- `D` (or `:diff`) on an Argo CD app's resource shows what changed outside
+  git, against the record Argo CD's apply left.
+
 ## [0.8.2] - 2026-12-26
 
 ### Added

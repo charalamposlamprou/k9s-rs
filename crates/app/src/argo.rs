@@ -288,6 +288,14 @@ impl App {
         if key == 'r' {
             return self.refresh_app_resources().into_iter().collect();
         }
+        let on_resources = matches!(
+            self.stack.last(),
+            Some(View::Table(TableView { source: Source::AppResources { .. }, .. }))
+        );
+        if !on_resources {
+            self.flash_warn(":diff works on an Argo CD app's resources (enter on an app)".into());
+            return vec![];
+        }
         let (r, kind) = match self.selected_resource() {
             Ok(found) => found,
             Err(why) => {
@@ -303,6 +311,17 @@ impl App {
             name: r.name.clone(),
         };
         match key {
+            'D' => {
+                let Some(View::Table(view)) = self.stack.last() else { return vec![] };
+                let Source::AppResources { app, .. } = &view.source else { return vec![] };
+                let app = app.clone();
+                let id = self.next_id();
+                let mut text = crate::TextView::empty(id, TextKind::Drift);
+                text.object = Some(object.clone());
+                text.app = Some(app.clone());
+                self.stack.push(View::Text(text));
+                vec![Effect::Drift { id, app, object }]
+            }
             'd' => self.push_text(TextKind::Describe, object),
             'y' => self.push_text(TextKind::Yaml, object),
             'X' => self.push_text(TextKind::Explain, object),

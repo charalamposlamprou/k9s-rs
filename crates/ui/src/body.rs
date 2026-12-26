@@ -122,6 +122,7 @@ fn text_title(view: &TextView, theme: &Theme) -> Line<'static> {
         TextKind::Explain => "Explain",
         TextKind::Helm => "Helm",
         TextKind::Config => "Config",
+        TextKind::Drift => "Drift",
         TextKind::WhatsNew => "WhatsNew",
     };
     if let Some(helm) = &view.helm {

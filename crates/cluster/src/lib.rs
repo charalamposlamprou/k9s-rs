@@ -35,6 +35,9 @@ pub trait Cluster: Send + Sync {
     /// The object as YAML. Secret data stays base64 unless `decode`.
     async fn yaml(&self, object: &ObjectRef, decode: bool) -> Result<String>;
 
+    /// What changed outside git on one of an app's resources, as a document.
+    async fn drift(&self, app: &ObjectRef, resource: &ObjectRef) -> Result<Vec<String>>;
+
     /// What an Argo CD Application deployed, newest first.
     async fn app_history(&self, app: &ObjectRef) -> Result<Vec<ArgoDeploy>>;
 

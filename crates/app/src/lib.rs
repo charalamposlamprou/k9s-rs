@@ -143,6 +143,11 @@ pub enum Effect {
         id: Id,
         app: ObjectRef,
     },
+    Drift {
+        id: Id,
+        app: ObjectRef,
+        object: ObjectRef,
+    },
     HelmHistory {
         id: Id,
         namespace: String,
@@ -512,6 +517,8 @@ pub enum TextKind {
     Helm,
     Config,
     WhatsNew,
+    /// What changed outside git on an Argo CD app's resource.
+    Drift,
 }
 
 #[derive(Debug, Clone)]
@@ -531,6 +538,8 @@ pub struct TextView {
     shown: Option<Vec<usize>>,
     /// What a Helm document shows.
     pub helm: Option<HelmRef>,
+    /// The Argo CD app a drift document is about.
+    pub app: Option<ObjectRef>,
 }
 
 /// A Helm revision's document: which, and whether values are shown as
@@ -559,6 +568,7 @@ impl TextView {
             filter: String::new(),
             shown: None,
             helm: None,
+            app: None,
         }
     }
 
@@ -724,6 +734,7 @@ impl View {
                 TextKind::Help => "help".into(),
                 TextKind::Explain => "explain".into(),
                 TextKind::Config => "config".into(),
+                TextKind::Drift => "drift".into(),
                 TextKind::WhatsNew => "whatsnew".into(),
                 TextKind::Helm => match t.helm.as_ref().map(|h| h.doc) {
                     Some(model::feed::HelmDoc::Manifest) => "manifest".into(),
@@ -1108,6 +1119,7 @@ impl App {
                 }
                 Source::AppResources { .. } => vec![
                     ("enter", "Open"),
+                    ("D", "Drift"),
                     ("d", "Describe"),
                     ("y", "YAML"),
                     ("X", "Explain"),
@@ -1362,7 +1374,7 @@ impl App {
                 }
             }
             (Code::Char(c @ '0'..='9'), false) => return self.namespace_key(c),
-            (Code::Char(c @ ('d' | 'y' | 'X' | 'l' | 'r')), false)
+            (Code::Char(c @ ('d' | 'y' | 'X' | 'l' | 'r' | 'D')), false)
                 if matches!(view.source, Source::AppResources { .. }) =>
             {
                 return self.app_resource_key(c);
@@ -1480,6 +1492,17 @@ impl App {
             (Code::Char('e'), false) if view.kind == TextKind::Config => {
                 let Some(path) = self.config_info.path.clone() else { return vec![] };
                 return vec![Effect::EditConfig { path }];
+            }
+            (Code::Char('r'), false) if view.kind == TextKind::Drift => {
+                let (Some(object), Some(app)) = (view.object.clone(), view.app.clone()) else {
+                    return vec![];
+                };
+                view.loading = true;
+                let id = self.next_id();
+                if let Some(View::Text(view)) = self.stack.last_mut() {
+                    view.id = id;
+                }
+                return vec![Effect::Drift { id, app, object }];
             }
             (Code::Char('r'), false) if view.kind == TextKind::Explain => {
                 let Some(object) = view.object.clone() else { return vec![] };
@@ -1750,6 +1773,7 @@ impl App {
             "pulses" | "pulse" | "pu" => return self.open_pulses(),
             "xray" | "x" => return self.xray_command(words.next(), words.next()),
             "helm" | "charts" => return self.open_helm(words.next()),
+            "diff" | "drift" => return self.app_resource_key('D'),
             "can-i" | "cani" => return self.can_i(words.collect()),
             "pf" | "portforwards" | "port-forwards" => {
                 self.open_forwards();
@@ -2532,13 +2556,18 @@ impl App {
             filter: String::new(),
             shown: None,
             helm: None,
+            app: None,
         }));
         match kind {
             TextKind::Describe => vec![Effect::Describe { id, object }],
             TextKind::Yaml => vec![Effect::Yaml { id, object, decode: false }],
             TextKind::Explain => vec![Effect::Explain { id, object }],
             // Opened by `open_helm_doc`, never for an object.
-            TextKind::Help | TextKind::Helm | TextKind::Config | TextKind::WhatsNew => vec![],
+            TextKind::Help
+            | TextKind::Helm
+            | TextKind::Config
+            | TextKind::WhatsNew
+            | TextKind::Drift => vec![],
         }
     }
 
@@ -2568,6 +2597,7 @@ impl App {
             filter: String::new(),
             shown: None,
             helm: None,
+            app: None,
         }));
     }
 
@@ -3036,6 +3066,7 @@ const HELP: [(&str, HelpFirst, &[&str]); 3] = [
             "  h              on a deployment, statefulset, daemonset: its revisions",
             "  x              xray: how the object relates, as a tree (:xray <kind> [ns|all])",
             "  h              on an Argo CD app: what it deployed; c, C copy compare, commit links",
+            "  D              on an app's resource: what changed outside git (also :diff)",
             "  :can-i         what you may do with the kind on top; :can-i delete pods [ns|all]",
             "  :config        the settings in effect and where each comes from (e edits)",
             "  :whatsnew      what changed in each version",
