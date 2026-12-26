@@ -5,6 +5,7 @@
 pub mod actions;
 pub mod keys;
 pub mod layout;
+mod nodes;
 pub mod pulses;
 
 use std::collections::HashMap;
@@ -225,15 +226,21 @@ pub struct TableView {
     pub stale: Option<String>,
     /// No list has arrived yet.
     pub loading: bool,
-    /// CPU and MEM cells by (namespace, name), once metrics-server answered.
-    pub metrics: Option<MetricCells>,
+    /// Columns the server does not send, appended in order: CPU and MEM from
+    /// metrics-server, PODS on nodes.
+    pub extras: Vec<Extra>,
+    /// A second watch feeding an extra column (the pods behind PODS).
+    pub aux_watch: Option<Id>,
 }
 
-/// CPU and MEM cells of each pod or node, by (namespace, name).
-pub type MetricCells = HashMap<(Option<String>, String), [String; 2]>;
-
-/// The columns metrics add to pods and nodes.
-const METRIC_COLUMNS: [&str; 2] = ["CPU", "MEM"];
+/// One appended column: its cells by (namespace, name), and what rows
+/// without one show.
+#[derive(Debug, Clone)]
+pub struct Extra {
+    pub column: &'static str,
+    pub cells: HashMap<(Option<String>, String), String>,
+    pub missing: &'static str,
+}
 /// Ticks between metrics polls (metrics-server has no watch).
 const METRICS_TICKS: u64 = 15;
 
@@ -248,19 +255,56 @@ impl TableView {
         }
     }
 
-    /// Fills the metric cells of `rows` from the last metrics.
-    fn with_metrics(&self, mut rows: Vec<Row>) -> Vec<Row> {
-        let Some(metrics) = &self.metrics else { return rows };
+    /// Appends the extra columns' cells to rows the server sent.
+    fn with_extras(&self, mut rows: Vec<Row>) -> Vec<Row> {
+        if self.extras.is_empty() {
+            return rows;
+        }
         for row in &mut rows {
             let key = (row.namespace.clone(), row.name.clone());
-            let cells = metrics.get(&key).cloned().unwrap_or_default();
             let mut new = row.cells.clone();
-            new.extend(cells);
+            new.extend(
+                self.extras
+                    .iter()
+                    .map(|e| e.cells.get(&key).map_or(e.missing, String::as_str).to_string()),
+            );
             *row = Row::new(row.uid.clone(), row.namespace.clone(), row.name.clone(), new)
                 .with_created(row.created)
                 .with_owner(row.owner.clone());
         }
         rows
+    }
+
+    /// Sets an extra column's cells, adding the column the first time, and
+    /// refills every row.
+    fn set_extra(
+        &mut self,
+        column: &'static str,
+        cells: HashMap<(Option<String>, String), String>,
+        missing: &'static str,
+    ) {
+        match self.extras.iter_mut().find(|e| e.column == column) {
+            Some(extra) => {
+                extra.cells = cells;
+                extra.missing = missing;
+            }
+            None => {
+                self.extras.push(Extra { column, cells, missing });
+                self.table.add_columns(&[column]);
+            }
+        }
+        let base = self.table.columns().len() - self.extras.len();
+        let rows: Vec<Row> = self
+            .table
+            .rows()
+            .map(|r| {
+                let mut r = r.clone();
+                r.cells.truncate(base);
+                r
+            })
+            .collect();
+        let rows = self.with_extras(rows);
+        self.table.apply(rows, &[]);
     }
 
     pub fn kind(&self) -> Option<&KindInfo> {
@@ -452,6 +496,8 @@ pub struct App {
     /// The command behind the current view and the one before, for `-`.
     current_view: Option<String>,
     previous_view: Option<String>,
+    /// Pod watches behind the PODS column of nodes tables, by watch id.
+    node_pods: HashMap<Id, nodes::NodePods>,
     /// A ports request for `shift-f`: (id, namespace, pod).
     pending_ports: Option<(Id, String, String)>,
     ticks: u64,
@@ -490,6 +536,7 @@ impl App {
             next_id: 1,
             pending_containers: None,
             pending_ports: None,
+            node_pods: HashMap::new(),
             history: Vec::new(),
             history_pos: 0,
             current_view: None,
@@ -1196,7 +1243,8 @@ impl App {
             source: Source::Contexts,
             table,
             stale: None,
-            metrics: None,
+            extras: Vec::new(),
+            aux_watch: None,
             loading: false,
         }));
         self.resize_viewports();
@@ -1218,11 +1266,17 @@ impl App {
             source,
             table: Table::default(),
             stale: None,
-            metrics: None,
+            extras: Vec::new(),
+            aux_watch: None,
             loading: true,
         }));
         self.resize_viewports();
-        vec![Effect::Watch { id, kind, scope }]
+        let nodes = kind.plural == "nodes" && kind.group.is_empty();
+        let mut effects = vec![Effect::Watch { id, kind, scope }];
+        if nodes {
+            effects.extend(self.watch_node_pods(id));
+        }
+        effects
     }
 
     /// Watches the current kind again with a label selector (or none).
@@ -1506,7 +1560,8 @@ impl App {
             source,
             table,
             stale: None,
-            metrics: None,
+            extras: Vec::new(),
+            aux_watch: None,
             loading: false,
         }));
         self.resize_viewports();
@@ -1703,7 +1758,12 @@ impl App {
 
     fn pop_view(&mut self) -> Vec<Effect> {
         match self.stack.pop() {
-            Some(View::Table(t)) => t.watch_id().map(Effect::Stop).into_iter().collect(),
+            Some(View::Table(t)) => {
+                if let Some(aux) = t.aux_watch {
+                    self.node_pods.remove(&aux);
+                }
+                t.watch_id().into_iter().chain(t.aux_watch).map(Effect::Stop).collect()
+            }
             Some(View::Logs(l)) => vec![Effect::Stop(l.id)],
             Some(View::Pulses(p)) => p.watch_ids().into_iter().map(Effect::Stop).collect(),
             _ => vec![],
@@ -1721,6 +1781,9 @@ impl App {
     // ----- cluster events -----
 
     fn watch_event(&mut self, id: Id, event: WatchEvent) -> Vec<Effect> {
+        if self.node_pods_event(id, &event) {
+            return vec![];
+        }
         let mut warnings = false;
         let Some(view) = self.stack.iter_mut().find_map(|v| match v {
             View::Table(t) if t.watch_id() == Some(id) => Some(t),
@@ -1734,9 +1797,7 @@ impl App {
         };
         match event {
             WatchEvent::Columns(mut columns) => {
-                if view.metrics.is_some() {
-                    columns.extend(METRIC_COLUMNS.iter().map(|c| c.to_string()));
-                }
+                columns.extend(view.extras.iter().map(|e| e.column.to_string()));
                 view.table.set_columns(columns);
                 if warnings {
                     App::pulse_columns_known(view);
@@ -1745,7 +1806,7 @@ impl App {
             WatchEvent::Replace(rows) => {
                 let first = view.loading;
                 view.table.clear();
-                let rows = view.with_metrics(rows);
+                let rows = view.with_extras(rows);
                 view.table.apply(rows, &[]);
                 view.loading = false;
                 view.stale = None;
@@ -1755,7 +1816,7 @@ impl App {
                 }
             }
             WatchEvent::Changes { upserts, deletes } => {
-                let upserts = view.with_metrics(upserts);
+                let upserts = view.with_extras(upserts);
                 view.table.apply(upserts, &deletes);
                 view.stale = None;
             }
@@ -1774,30 +1835,15 @@ impl App {
         }) else {
             return;
         };
-        let cells = metrics
-            .into_iter()
-            .map(|m| {
-                let mem = format!("{}Mi", (m.mem_bytes as f64 / 1048576.0).round() as u64);
-                ((m.namespace, m.name), [format!("{}m", m.cpu_millis), mem])
-            })
-            .collect();
-        let first = view.metrics.is_none();
-        view.metrics = Some(cells);
-        if first {
-            view.table.add_columns(&METRIC_COLUMNS);
+        let mut cpu = HashMap::new();
+        let mut mem = HashMap::new();
+        for m in metrics {
+            let key = (m.namespace, m.name);
+            cpu.insert(key.clone(), format!("{}m", m.cpu_millis));
+            mem.insert(key, format!("{}Mi", (m.mem_bytes as f64 / 1048576.0).round() as u64));
         }
-        let base = view.table.columns().len() - METRIC_COLUMNS.len();
-        let rows: Vec<Row> = view
-            .table
-            .rows()
-            .map(|r| {
-                let mut r = r.clone();
-                r.cells.truncate(base);
-                r
-            })
-            .collect();
-        let rows = view.with_metrics(rows);
-        view.table.apply(rows, &[]);
+        view.set_extra("CPU", cpu, "");
+        view.set_extra("MEM", mem, "");
     }
 
     fn text_event(&mut self, id: Id, result: Result<String, String>) {

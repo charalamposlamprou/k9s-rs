@@ -95,7 +95,8 @@ impl App {
             source,
             table: Table::default(),
             stale: None,
-            metrics: None,
+            extras: Vec::new(),
+            aux_watch: None,
             loading: true,
         };
         (view, Effect::Watch { id, kind, scope })
