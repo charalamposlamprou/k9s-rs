@@ -2,6 +2,7 @@
 //! returns [`Effect`]s for the runtime to carry out; rendering only reads the
 //! state. No I/O happens here.
 
+mod access;
 pub mod actions;
 mod helm;
 pub mod keys;
@@ -66,6 +67,8 @@ pub enum Event {
     RollbackPlan(Id, Result<Rollback, String>),
     History(Id, Result<Vec<model::feed::Revision>, String>),
     Xray(Id, Result<Vec<model::feed::XrayNode>, String>),
+    /// Answers to `:can-i`, in the order asked.
+    CanI(Id, Vec<model::feed::Access>),
     /// Helm releases or a release's revisions.
     Helm(Id, Result<Vec<model::feed::HelmRelease>, String>),
     /// A workload's or service's label selector, for its pods.
@@ -119,6 +122,10 @@ pub enum Effect {
     HelmReleases {
         id: Id,
         namespace: Option<String>,
+    },
+    CanI {
+        id: Id,
+        checks: Vec<model::feed::AccessCheck>,
     },
     HelmHistory {
         id: Id,
@@ -290,6 +297,11 @@ pub enum Source {
     Contexts,
     /// The running port-forwards.
     Forwards,
+    /// What the user may do with a kind (`:can-i`).
+    CanI {
+        id: Id,
+        checks: Vec<model::feed::AccessCheck>,
+    },
     /// Helm releases (`:helm`), read once; `None` for all namespaces.
     Helm {
         namespace: Option<String>,
@@ -651,6 +663,7 @@ impl View {
                 Source::Forwards => "port-forwards".into(),
                 Source::History { .. } | Source::HelmHistory { .. } => "history".into(),
                 Source::Helm { .. } => "helm".into(),
+                Source::CanI { .. } => "can-i".into(),
             },
             View::Text(t) => match t.kind {
                 TextKind::Describe => "describe".into(),
@@ -754,6 +767,8 @@ pub struct App {
     pub fullscreen: bool,
     /// Pod watches behind the PODS column of nodes tables, by watch id.
     node_pods: HashMap<Id, nodes::NodePods>,
+    /// A one-question `:can-i`: (id, how to say the question).
+    pending_can_i: Option<(Id, String, String)>,
     /// A rollback plan request for `ctrl-l`: (id, the deployment).
     pending_rollback: Option<(Id, ObjectRef)>,
     /// A ports request for `shift-f`: (id, namespace, pod).
@@ -795,6 +810,7 @@ impl App {
             pending_containers: None,
             pending_ports: None,
             pending_rollback: None,
+            pending_can_i: None,
             node_pods: HashMap::new(),
             compact: false,
             fullscreen: false,
@@ -930,6 +946,10 @@ impl App {
                 vec![]
             }
             Event::Selector(id, result) => self.selector_event(id, result),
+            Event::CanI(id, answers) => {
+                self.can_i_event(id, answers);
+                vec![]
+            }
             Event::Helm(id, result) => {
                 self.helm_event(id, result);
                 vec![]
@@ -994,6 +1014,7 @@ impl App {
                 Source::Forwards => vec![("ctrl-d", "Stop")],
                 Source::History { .. } => vec![("c", "Copy images")],
                 Source::Helm { .. } => vec![("enter", "History")],
+                Source::CanI { .. } => vec![],
                 Source::HelmHistory { .. } => {
                     vec![
                         ("m", "Manifest"),
@@ -1592,6 +1613,7 @@ impl App {
             "pulses" | "pulse" | "pu" => return self.open_pulses(),
             "xray" | "x" => return self.xray_command(words.next(), words.next()),
             "helm" | "charts" => return self.open_helm(words.next()),
+            "can-i" | "cani" => return self.can_i(words.collect()),
             "pf" | "portforwards" | "port-forwards" => {
                 self.open_forwards();
                 return vec![];
@@ -1804,7 +1826,10 @@ impl App {
             return vec![];
         };
         match &view.source {
-            Source::Forwards | Source::History { .. } | Source::HelmHistory { .. } => vec![],
+            Source::Forwards
+            | Source::History { .. }
+            | Source::HelmHistory { .. }
+            | Source::CanI { .. } => vec![],
             Source::Helm { .. } => self.open_helm_history(),
             Source::Contexts => {
                 let name = row.name.clone();
@@ -2842,6 +2867,7 @@ const HELP: [(&str, HelpFirst, &[&str]); 3] = [
             "  ctrl-l         on a deployment: roll back to the revision before",
             "  h              on a deployment, statefulset, daemonset: its revisions",
             "  x              xray: how the object relates, as a tree (:xray <kind> [ns|all])",
+            "  :can-i         what you may do with the kind on top; :can-i delete pods [ns|all]",
             "  :helm [ns|-A]  Helm releases; enter: revisions; m n v: manifest, notes, values",
             "                 D compares a revision with the one before, or two marked ones",
             "  b              on a pvc: browse it read-only in a helper pod",

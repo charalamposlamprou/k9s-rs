@@ -6,6 +6,10 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- `:can-i` shows what you may do with the kind on top; `:can-i <verb>
+  <resource> [ns|all]` answers one question.
+
 ## [0.7.1] - 2026-12-26
 
 ### Added
