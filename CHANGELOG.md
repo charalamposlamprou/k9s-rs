@@ -6,6 +6,11 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- `x` (and `:xray <kind> [ns|all]`) shows how objects relate as a tree: down
+  from workloads, pods and services to what their containers use, up from
+  secrets, config maps, claims and service accounts to who uses them.
+
 ## [0.5.1] - 2026-12-26
 
 ### Added

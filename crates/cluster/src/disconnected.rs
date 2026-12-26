@@ -5,7 +5,7 @@ use async_trait::async_trait;
 use futures::stream::{self, BoxStream, StreamExt};
 use model::feed::{
     ClusterInfo, Explained, LogEvent, LogRequest, Metric, MetricsOf, ObjectRef, Revision, Rollback,
-    Scope, Usage, WatchEvent,
+    Scope, Usage, WatchEvent, XrayNode,
 };
 use model::kinds::KindInfo;
 
@@ -34,6 +34,15 @@ impl Cluster for Disconnected {
     }
 
     async fn yaml(&self, _object: &ObjectRef, _decode: bool) -> Result<String> {
+        bail!(WHY)
+    }
+
+    async fn xray(
+        &self,
+        _kind: &str,
+        _namespace: Option<&str>,
+        _name: Option<&str>,
+    ) -> Result<Vec<XrayNode>> {
         bail!(WHY)
     }
 

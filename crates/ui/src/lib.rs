@@ -10,6 +10,7 @@ mod prompt;
 mod pulses;
 mod text;
 pub mod theme;
+mod xray;
 
 use app::App;
 use app::layout::PROMPT_ROWS;

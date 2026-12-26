@@ -1516,3 +1516,22 @@ async fn h_lists_a_deployments_revisions_newest_first_and_c_copies_images() {
     let effects = h.app.update(app::Event::Key(Key::char('c')));
     assert_eq!(effects, [app::Effect::Copy("web:1.2\nsidecar:3".into())]);
 }
+
+#[tokio::test]
+async fn x_draws_the_tree_and_l_opens_the_container_logs() {
+    let mut h = Harness::demo().await;
+    h.command("deploy").await;
+    h.typed("x").await;
+    assert_eq!(h.app.crumbs(), ["deployments", "xray"]);
+    let Some(app::View::Xray(x)) = h.app.stack.last() else { panic!("an xray view") };
+    let drawn: Vec<String> = x.shown().map(|(n, p)| format!("{p}{} {}", n.kind, n.name)).collect();
+    assert_eq!(drawn[..3], ["deployments api", "├─ Pod api-1", "│  └─ Container app"]);
+    h.press(Code::Down).await;
+    h.press(Code::Down).await;
+    h.typed("l").await;
+    assert_eq!(h.app.crumbs(), ["deployments", "xray", "logs"]);
+    h.press(Code::Esc).await;
+    h.command("xray deploy all").await;
+    let Some(app::View::Xray(x)) = h.app.stack.last() else { panic!("an xray view") };
+    assert_eq!((x.name.as_deref(), x.namespace.as_deref()), (None, None));
+}

@@ -72,6 +72,21 @@ pub struct ClusterInfo {
     pub server_version: String,
 }
 
+/// One line of an Xray tree (`x`), in order; `depth` 0 is a root.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct XrayNode {
+    pub depth: usize,
+    /// `Pod`, `Container`, …; empty for a note (`2 old ReplicaSets`).
+    pub kind: String,
+    pub name: String,
+    pub namespace: Option<String>,
+    /// The state in a word or two: `1/1 Running`, `ClusterIP`.
+    pub info: String,
+    pub health: crate::health::Health,
+    /// How it is used: `env`, `volume`, …
+    pub how: Option<String>,
+}
+
 /// One revision of a workload (`h`): from a Deployment's ReplicaSets or a
 /// StatefulSet's or DaemonSet's ControllerRevisions.
 #[derive(Debug, Clone, PartialEq, Eq)]

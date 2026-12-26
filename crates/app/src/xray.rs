@@ -1,0 +1,416 @@
+//! Xray (`x`, `:xray`): how objects relate, as a tree. A snapshot, read
+//! when opened and again on `r`; no key changes anything.
+
+use model::feed::{ObjectRef, XrayNode};
+
+use crate::keys::{Code, Key};
+use crate::{App, Effect, Id, TextKind, View, layout};
+
+#[derive(Debug, Clone)]
+pub struct XrayView {
+    pub id: Id,
+    /// What was asked for: a kind, its namespace (`None`: all) and one
+    /// object's name, or every object of the kind.
+    pub kind: String,
+    pub namespace: Option<String>,
+    pub name: Option<String>,
+    pub nodes: Vec<XrayNode>,
+    pub loading: bool,
+    pub error: Option<String>,
+    /// The `/` filter: matching lines and what they are under.
+    pub filter: String,
+    /// `ctrl-z`: unhealthy lines and what they are under.
+    pub faults: bool,
+    /// The cursor, an index into the shown lines.
+    pub selected: usize,
+    pub scroll: usize,
+    /// Indices of the shown nodes, with each one's tree prefix (`│  ├─ `).
+    shown: Vec<(usize, String)>,
+}
+
+impl XrayView {
+    pub(crate) fn new(
+        id: Id,
+        kind: String,
+        namespace: Option<String>,
+        name: Option<String>,
+    ) -> XrayView {
+        XrayView {
+            id,
+            kind,
+            namespace,
+            name,
+            nodes: vec![],
+            loading: true,
+            error: None,
+            filter: String::new(),
+            faults: false,
+            selected: 0,
+            scroll: 0,
+            shown: vec![],
+        }
+    }
+
+    /// The shown lines: each node with its tree prefix.
+    pub fn shown(&self) -> impl Iterator<Item = (&XrayNode, &str)> {
+        self.shown.iter().map(|(i, prefix)| (&self.nodes[*i], prefix.as_str()))
+    }
+
+    pub fn shown_len(&self) -> usize {
+        self.shown.len()
+    }
+
+    pub fn selected_node(&self) -> Option<&XrayNode> {
+        self.shown.get(self.selected).map(|(i, _)| &self.nodes[*i])
+    }
+
+    /// The crumb's title: `xray(deployments/web)`.
+    pub fn title(&self) -> String {
+        let kind = self.kind.split('.').next().unwrap_or_default();
+        match &self.name {
+            Some(name) => format!("{kind}/{name}"),
+            None => kind.to_string(),
+        }
+    }
+
+    pub(crate) fn set_nodes(&mut self, nodes: Vec<XrayNode>) {
+        self.nodes = nodes;
+        self.loading = false;
+        self.error = None;
+        self.refresh();
+    }
+
+    pub(crate) fn set_filter(&mut self, text: &str) {
+        self.filter = text.to_string();
+        self.refresh();
+    }
+
+    /// Works out what is shown, and the prefixes.
+    fn refresh(&mut self) {
+        let needle = self.filter.to_lowercase();
+        let wanted = |n: &XrayNode| {
+            let text = format!("{} {} {}", n.kind, n.name, n.info).to_lowercase();
+            (needle.is_empty() || text.contains(&needle)) && (!self.faults || n.health.is_fault())
+        };
+        // A node is kept if it matches, or something under it does.
+        let mut keep = vec![self.filter.is_empty() && !self.faults; self.nodes.len()];
+        if !keep.first().copied().unwrap_or(true) {
+            let mut path: Vec<usize> = Vec::new();
+            for (i, n) in self.nodes.iter().enumerate() {
+                path.truncate(n.depth);
+                if wanted(n) {
+                    keep[i] = true;
+                    for &a in &path {
+                        keep[a] = true;
+                    }
+                }
+                path.push(i);
+            }
+        }
+        let kept: Vec<usize> = (0..self.nodes.len()).filter(|&i| keep[i]).collect();
+        // A node is a last child if no later kept node at its depth comes
+        // before one shallower.
+        let last: Vec<bool> = kept
+            .iter()
+            .enumerate()
+            .map(|(p, &i)| {
+                let d = self.nodes[i].depth;
+                kept[p + 1..].iter().map(|&j| self.nodes[j].depth).find(|&dj| dj <= d) != Some(d)
+            })
+            .collect();
+        let mut open: Vec<bool> = Vec::new();
+        self.shown = kept
+            .iter()
+            .enumerate()
+            .map(|(p, &i)| {
+                let d = self.nodes[i].depth;
+                open.truncate(d);
+                let mut prefix = String::new();
+                if d > 0 {
+                    for &more in open.iter().skip(1) {
+                        prefix.push_str(if more { "│  " } else { "   " });
+                    }
+                    prefix.push_str(if last[p] { "└─ " } else { "├─ " });
+                }
+                open.push(!last[p]);
+                (i, prefix)
+            })
+            .collect();
+        self.selected = self.selected.min(self.shown.len().saturating_sub(1));
+    }
+
+    /// The pod a line belongs to: itself, or the pod above a container or
+    /// what a container uses.
+    fn pod_of(&self) -> Option<(&XrayNode, Option<String>)> {
+        let (index, _) = self.shown.get(self.selected)?;
+        let node = &self.nodes[*index];
+        if node.kind == "Pod" {
+            return Some((node, None));
+        }
+        let mut container = None;
+        for n in self.nodes[..=*index].iter().rev() {
+            if n.depth >= node.depth && !std::ptr::eq(n, node) {
+                continue;
+            }
+            match n.kind.as_str() {
+                "Container" | "Init container" if container.is_none() => {
+                    container = Some(n.name.clone())
+                }
+                "Pod" => return Some((n, container)),
+                _ if n.depth < node.depth => return None,
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// The containers listed under a pod.
+    fn containers_of(&self, pod: &XrayNode) -> Vec<String> {
+        let start = self.nodes.iter().position(|n| std::ptr::eq(n, pod)).unwrap_or(0);
+        self.nodes[start + 1..]
+            .iter()
+            .take_while(|n| n.depth > pod.depth)
+            .filter(|n| n.kind == "Container" && n.depth == pod.depth + 1)
+            .map(|n| n.name.clone())
+            .collect()
+    }
+}
+
+impl App {
+    /// `x` on a row: its tree.
+    pub(crate) fn open_xray_row(&mut self) -> Vec<Effect> {
+        let Some(View::Table(view)) = self.stack.last() else { return vec![] };
+        let (Some(kind), Some(row)) = (view.kind(), view.table.selected()) else { return vec![] };
+        if !xray_kind(&kind.plural, &kind.group) {
+            return vec![];
+        }
+        let (kind, ns, name) = (kind.qualified(), row.namespace.clone(), row.name.clone());
+        self.push_xray(kind, ns, Some(name))
+    }
+
+    /// `:xray <kind> [<namespace>|all]`.
+    pub(crate) fn xray_command(&mut self, kind: Option<&str>, scope: Option<&str>) -> Vec<Effect> {
+        let Some(kind) = kind else {
+            self.flash_warn("xray what? :xray <kind> [namespace|all], e.g. :xray deploy".into());
+            return vec![];
+        };
+        let Some(info) = self.registry.resolve(kind).cloned() else {
+            self.flash_error(format!("no kind named {kind:?}"));
+            return vec![];
+        };
+        if !xray_kind(&info.plural, &info.group) {
+            self.flash_warn(format!("no xray for {}", info.plural));
+            return vec![];
+        }
+        let namespace = match scope {
+            Some("all" | "-A") => None,
+            Some(ns) => Some(ns.to_string()),
+            None => self.namespace.clone(),
+        };
+        self.push_xray(info.qualified(), namespace, None)
+    }
+
+    fn push_xray(
+        &mut self,
+        kind: String,
+        namespace: Option<String>,
+        name: Option<String>,
+    ) -> Vec<Effect> {
+        let id = self.next_id();
+        self.stack.push(View::Xray(XrayView::new(
+            id,
+            kind.clone(),
+            namespace.clone(),
+            name.clone(),
+        )));
+        vec![Effect::Xray { id, kind, namespace, name }]
+    }
+
+    pub(crate) fn xray_event(&mut self, id: Id, result: Result<Vec<XrayNode>, String>) {
+        let Some(view) = self.stack.iter_mut().find_map(|v| match v {
+            View::Xray(x) if x.id == id => Some(x),
+            _ => None,
+        }) else {
+            return;
+        };
+        match result {
+            Ok(nodes) => view.set_nodes(nodes),
+            Err(e) => {
+                view.loading = false;
+                view.error = Some(e);
+            }
+        }
+    }
+
+    pub(crate) fn xray_key(&mut self, key: Key) -> Vec<Effect> {
+        let rows = layout::body_inner_rows(self.height, self.chrome(), false) as usize;
+        let Some(View::Xray(view)) = self.stack.last_mut() else { return vec![] };
+        let last = view.shown_len().saturating_sub(1);
+        let moved = |v: &mut XrayView, to: usize| {
+            v.selected = to.min(last);
+            if v.selected < v.scroll {
+                v.scroll = v.selected;
+            } else if v.selected >= v.scroll + rows {
+                v.scroll = v.selected + 1 - rows;
+            }
+        };
+        match (key.code, key.ctrl) {
+            (Code::Up, _) | (Code::Char('k'), false) => {
+                moved(view, view.selected.saturating_sub(1))
+            }
+            (Code::Down, _) | (Code::Char('j'), false) => moved(view, view.selected + 1),
+            (Code::PageUp, _) | (Code::Char('b'), true) => {
+                moved(view, view.selected.saturating_sub(rows))
+            }
+            (Code::PageDown, _) | (Code::Char('f'), true) => moved(view, view.selected + rows),
+            (Code::Home, _) | (Code::Char('g'), false) => moved(view, 0),
+            (Code::End, _) | (Code::Char('G'), false) => moved(view, last),
+            (Code::Char('z'), true) => {
+                view.faults = !view.faults;
+                view.refresh();
+            }
+            (Code::Char('r'), false) => {
+                let id = self.next_id();
+                let Some(View::Xray(view)) = self.stack.last_mut() else { return vec![] };
+                view.id = id;
+                view.loading = true;
+                let (kind, namespace, name) =
+                    (view.kind.clone(), view.namespace.clone(), view.name.clone());
+                return vec![Effect::Xray { id, kind, namespace, name }];
+            }
+            (Code::Enter, _) | (Code::Char('d'), false) => {
+                return self.xray_text(TextKind::Describe);
+            }
+            (Code::Char('y'), false) => return self.xray_text(TextKind::Yaml),
+            (Code::Char('X'), false) => return self.xray_text(TextKind::Explain),
+            (Code::Char('l'), false) => {
+                let Some((pod, container)) = view.pod_of() else { return vec![] };
+                let containers = view.containers_of(pod);
+                let (ns, name) = (pod.namespace.clone().unwrap_or_default(), pod.name.clone());
+                let container =
+                    container.or_else(|| (containers.len() == 1).then(|| containers[0].clone()));
+                return self.open_logs_of(ns, name, container, containers);
+            }
+            (Code::Esc, _) if !view.filter.is_empty() => view.set_filter(""),
+            (Code::Esc, _) if view.faults => {
+                view.faults = false;
+                view.refresh();
+            }
+            (Code::Esc, _) => return self.pop(),
+            _ => {}
+        }
+        vec![]
+    }
+
+    /// Describe, YAML or explain of the selected line's object.
+    fn xray_text(&mut self, kind: TextKind) -> Vec<Effect> {
+        let Some(View::Xray(view)) = self.stack.last() else { return vec![] };
+        let Some(node) = view.selected_node() else { return vec![] };
+        let Some(info) = self.registry.by_kind(&node.kind) else { return vec![] };
+        let object = ObjectRef {
+            kind: info.qualified(),
+            namespace: if info.namespaced { node.namespace.clone() } else { None },
+            name: node.name.clone(),
+        };
+        self.push_text(kind, object)
+    }
+}
+
+/// The kinds Xray starts from.
+pub(crate) fn xray_kind(plural: &str, group: &str) -> bool {
+    match group {
+        "" => matches!(
+            plural,
+            "pods"
+                | "services"
+                | "secrets"
+                | "configmaps"
+                | "persistentvolumeclaims"
+                | "serviceaccounts"
+        ),
+        "apps" => matches!(plural, "deployments" | "statefulsets" | "daemonsets" | "replicasets"),
+        "batch" => matches!(plural, "jobs" | "cronjobs"),
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use model::health::Health;
+
+    fn node(depth: usize, kind: &str, name: &str, health: Health) -> XrayNode {
+        XrayNode {
+            depth,
+            kind: kind.into(),
+            name: name.into(),
+            namespace: Some("shop".into()),
+            info: String::new(),
+            health,
+            how: None,
+        }
+    }
+
+    fn view() -> XrayView {
+        let mut v =
+            XrayView::new(1, "deployments.apps".into(), Some("shop".into()), Some("web".into()));
+        v.set_nodes(vec![
+            node(0, "Deployment", "web", Health::Warn),
+            node(1, "Service", "web", Health::Ok),
+            node(1, "Pod", "web-1", Health::Error),
+            node(2, "Container", "app", Health::Error),
+            node(3, "Secret", "db", Health::Ok),
+            node(2, "ServiceAccount", "default", Health::Ok),
+            node(1, "Pod", "web-2", Health::Ok),
+        ]);
+        v
+    }
+
+    fn drawn(v: &XrayView) -> Vec<String> {
+        v.shown().map(|(n, prefix)| format!("{prefix}{} {}", n.kind, n.name)).collect()
+    }
+
+    #[test]
+    fn the_tree_has_its_lines() {
+        assert_eq!(
+            drawn(&view()),
+            [
+                "Deployment web",
+                "├─ Service web",
+                "├─ Pod web-1",
+                "│  ├─ Container app",
+                "│  │  └─ Secret db",
+                "│  └─ ServiceAccount default",
+                "└─ Pod web-2",
+            ]
+        );
+    }
+
+    #[test]
+    fn filters_keep_what_matches_and_what_it_is_under() {
+        let mut v = view();
+        v.set_filter("db");
+        assert_eq!(
+            drawn(&v),
+            ["Deployment web", "└─ Pod web-1", "   └─ Container app", "      └─ Secret db"]
+        );
+        v.set_filter("");
+        v.faults = true;
+        v.refresh();
+        assert_eq!(drawn(&v), ["Deployment web", "└─ Pod web-1", "   └─ Container app"]);
+    }
+
+    #[test]
+    fn logs_find_the_pod_and_container_of_a_line() {
+        let mut v = view();
+        v.selected = 4; // Secret db, under container app
+        let (pod, container) = v.pod_of().unwrap();
+        assert_eq!((pod.name.as_str(), container.as_deref()), ("web-1", Some("app")));
+        v.selected = 2;
+        let (pod, container) = v.pod_of().unwrap();
+        assert_eq!((pod.name.as_str(), container), ("web-1", None));
+        assert_eq!(v.containers_of(pod), ["app"]);
+        v.selected = 1;
+        assert!(v.pod_of().is_none(), "a Service has no pod");
+    }
+}
