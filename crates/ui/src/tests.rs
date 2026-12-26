@@ -158,6 +158,35 @@ mod table {
     }
 
     #[test]
+    fn ages_are_drawn_from_the_creation_time_and_the_clock() {
+        let mut app = demo_app(120, 30);
+        let id = match &app.top_table().unwrap().source {
+            app::Source::Kind { watch, .. } => *watch,
+            _ => unreachable!(),
+        };
+        let row = model::table::Row::new(
+            "uid-x",
+            Some("shop".into()),
+            "aaa-young",
+            ["aaa-young", "1/1", "Running", "0", "10.0.0.1", "n1", "2d"]
+                .map(String::from)
+                .to_vec(),
+        )
+        .with_created(Some(1_000_000));
+        app.update(Event::Watch(
+            id,
+            model::feed::WatchEvent::Changes {
+                upserts: vec![row],
+                deletes: vec![],
+            },
+        ));
+        app.update(Event::Tick { now: 1_000_330 });
+        let t = text(&render(&app));
+        let line = t.lines().find(|l| l.contains("aaa-young")).unwrap();
+        assert!(line.contains(" 5m30s "), "{line}");
+    }
+
+    #[test]
     fn stale_watches_show_in_the_title() {
         let mut app = demo_app(80, 24);
         if let Some(app::View::Table(t)) = app.stack.last_mut() {

@@ -17,6 +17,9 @@ pub struct Row {
     pub name: String,
     pub cells: Vec<String>,
     pub health: Health,
+    /// Creation time in Unix seconds; the AGE column is worked out from it
+    /// when drawn, so ages stay current without touching every row.
+    pub created: Option<i64>,
     /// Cells joined by tabs, matched by the `/` filter.
     haystack: String,
 }
@@ -35,9 +38,18 @@ impl Row {
             haystack: cells.join("\t"),
             cells,
             health: Health::Ok,
+            created: None,
         }
     }
+
+    pub fn with_created(mut self, created: Option<i64>) -> Self {
+        self.created = created;
+        self
+    }
 }
+
+/// The widest age `format_age` gives below eight years (`5m30s`).
+const AGE_WIDTH: usize = 5;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Sort {
@@ -49,6 +61,7 @@ pub struct Sort {
 pub struct Table {
     columns: Vec<String>,
     classifier: Classifier,
+    age_column: Option<usize>,
     rows: HashMap<String, Row>,
     /// Uids that pass the filters, in sort order.
     order: Vec<String>,
@@ -68,6 +81,7 @@ impl Table {
     pub fn new(columns: Vec<String>) -> Self {
         let mut table = Table {
             classifier: Classifier::new(&columns),
+            age_column: columns.iter().position(|c| c.eq_ignore_ascii_case("AGE")),
             columns,
             ..Table::default()
         };
@@ -90,6 +104,11 @@ impl Table {
 
     pub fn columns(&self) -> &[String] {
         &self.columns
+    }
+
+    /// The AGE column, drawn from each row's creation time.
+    pub fn age_column(&self) -> Option<usize> {
+        self.age_column
     }
 
     /// Widest cell per column among the rows that pass the filters, worked
@@ -276,13 +295,17 @@ impl Table {
             .filter(|r| !self.faults_only || r.health.is_fault())
             .filter(|r| self.filter.as_ref().is_none_or(|f| f.is_match(&r.haystack)))
             .collect();
-        let sort = self.sort;
-        order.sort_by(|a, b| compare(a, b, sort));
+        let (sort, age) = (self.sort, self.age_column);
+        order.sort_by(|a, b| compare(a, b, sort, age));
         let mut widths = vec![0; self.columns.len()];
         for row in &order {
             for (w, cell) in widths.iter_mut().zip(&row.cells) {
                 *w = (*w).max(crate::columns::width(cell));
             }
+        }
+        // Ages are drawn from the clock and can outgrow the printed cells.
+        if let Some(w) = self.age_column.and_then(|i| widths.get_mut(i)) {
+            *w = (*w).max(AGE_WIDTH);
         }
         self.widths = widths;
         self.order = order.into_iter().map(|r| r.uid.clone()).collect();
@@ -307,11 +330,17 @@ impl Table {
     }
 }
 
-fn compare(a: &Row, b: &Row, sort: Option<Sort>) -> Ordering {
+fn compare(a: &Row, b: &Row, sort: Option<Sort>, age: Option<usize>) -> Ordering {
     let by_column = sort.map_or(Ordering::Equal, |s| {
-        let x = a.cells.get(s.column).map_or("", String::as_str);
-        let y = b.cells.get(s.column).map_or("", String::as_str);
-        let o = compare_cells(x, y);
+        let o = match (a.created, b.created) {
+            // Younger first: a later creation time is a smaller age.
+            (Some(x), Some(y)) if age == Some(s.column) => y.cmp(&x),
+            _ => {
+                let x = a.cells.get(s.column).map_or("", String::as_str);
+                let y = b.cells.get(s.column).map_or("", String::as_str);
+                compare_cells(x, y)
+            }
+        };
         if s.descending { o.reverse() } else { o }
     });
     by_column
@@ -343,6 +372,31 @@ fn cell_value(s: &str) -> Option<f64> {
         return Some(a + b / 1e6);
     }
     age_seconds(s)
+}
+
+/// An age the way kubectl prints it: `45s`, `5m30s`, `65m`, `3h20m`, `30h`,
+/// `2d4h`, `40d`, `2y10d`.
+pub fn format_age(seconds: i64) -> String {
+    let s = seconds.max(0);
+    let (m, h, d) = (s / 60, s / 3600, s / 86400);
+    let with = |big: i64, unit: &str, small: i64, small_unit: &str| {
+        if small == 0 {
+            format!("{big}{unit}")
+        } else {
+            format!("{big}{unit}{small}{small_unit}")
+        }
+    };
+    match s {
+        _ if s < 120 => format!("{s}s"),
+        _ if m < 10 => with(m, "m", s % 60, "s"),
+        _ if m < 180 => format!("{m}m"),
+        _ if h < 8 => with(h, "h", m % 60, "m"),
+        _ if h < 48 => format!("{h}h"),
+        _ if h < 192 => with(d, "d", h % 24, "h"),
+        _ if d < 365 * 2 => format!("{d}d"),
+        _ if d < 365 * 8 => with(d / 365, "y", d % 365, "d"),
+        _ => format!("{}y", d / 365),
+    }
 }
 
 /// `45s`, `12m`, `3h20m`, `2d`, `1y20d` to seconds.
@@ -530,9 +584,42 @@ mod tests {
     #[test]
     fn widths_follow_the_filtered_rows() {
         let mut t = table();
-        assert_eq!(t.widths(), [7, 3, 16, 2, 3]);
+        assert_eq!(t.widths(), [7, 3, 16, 2, 5]);
         t.set_filter("^web");
-        assert_eq!(t.widths(), [3, 3, 7, 1, 2]);
+        assert_eq!(t.widths(), [3, 3, 7, 1, 5]);
+    }
+
+    #[test]
+    fn ages_format_like_kubectl() {
+        let cases = [
+            (45, "45s"),
+            (119, "119s"),
+            (330, "5m30s"),
+            (600, "10m"),
+            (3900, "65m"),
+            (12000, "3h20m"),
+            (3600 * 30, "30h"),
+            (86400 * 2 + 3600 * 4, "2d4h"),
+            (86400 * 40, "40d"),
+            (86400 * (365 * 2 + 10), "2y10d"),
+            (86400 * 365 * 9, "9y"),
+            (-5, "0s"),
+        ];
+        for (secs, want) in cases {
+            assert_eq!(format_age(secs), want, "{secs}");
+        }
+    }
+
+    #[test]
+    fn age_sorts_by_creation_time_not_the_printed_cell() {
+        let mut t = Table::new(cols());
+        t.set_viewport(10);
+        let old = pod("old", "1/1", "Running", "0", "1m").with_created(Some(100));
+        let new = pod("new", "1/1", "Running", "0", "9h").with_created(Some(900));
+        t.apply(vec![old, new], &[]);
+        assert_eq!(t.age_column(), Some(4));
+        t.sort_by(4);
+        assert_eq!(names(&t), ["new", "old"], "youngest first");
     }
 
     #[test]

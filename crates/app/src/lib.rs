@@ -28,8 +28,10 @@ pub enum Event {
         width: u16,
         height: u16,
     },
-    /// Once a second.
-    Tick,
+    /// Once a second, with the time in Unix seconds.
+    Tick {
+        now: i64,
+    },
     Info(Result<ClusterInfo, String>),
     Usage(Option<Usage>),
     Discovered(Result<Vec<KindInfo>, String>),
@@ -217,6 +219,8 @@ pub struct App {
     pub readonly: bool,
     pub width: u16,
     pub height: u16,
+    /// Unix seconds as of the last tick; ages are drawn against it.
+    pub now: i64,
     default_view: String,
     aliases: Vec<(String, String)>,
     /// The last namespaced kind browsed, reopened after picking a namespace.
@@ -246,6 +250,7 @@ impl App {
             readonly: startup.readonly,
             width: 80,
             height: 24,
+            now: 0,
             default_view: startup.view.clone(),
             aliases: startup.aliases,
             last_kind: startup.view,
@@ -273,7 +278,8 @@ impl App {
                 self.resize_viewports();
                 vec![]
             }
-            Event::Tick => {
+            Event::Tick { now } => {
+                self.now = now;
                 self.ticks += 1;
                 if self.flash.as_ref().is_some_and(|f| f.expires <= self.ticks) {
                     self.flash = None;

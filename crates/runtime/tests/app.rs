@@ -371,7 +371,7 @@ async fn flash_messages_expire() {
     let mut h = Harness::demo().await;
     h.command("nope").await;
     for _ in 0..5 {
-        h.feed(Event::Tick);
+        h.feed(Event::Tick { now: 0 });
     }
     assert!(h.app.flash.is_none());
 }
