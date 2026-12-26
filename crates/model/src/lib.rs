@@ -2,3 +2,4 @@
 //! all of it is testable without a cluster.
 
 pub mod health;
+pub mod table;
