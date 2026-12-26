@@ -3,4 +3,5 @@
 
 pub mod columns;
 pub mod health;
+pub mod kinds;
 pub mod table;
