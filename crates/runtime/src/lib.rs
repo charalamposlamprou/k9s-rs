@@ -92,6 +92,28 @@ impl Runner {
                     let _ = tx.send(Event::Containers(id, list));
                 });
             }
+            Effect::Delete { id, objects } => {
+                tokio::spawn(async move {
+                    let mut failed = Vec::new();
+                    for object in &objects {
+                        if let Err(e) = cluster.delete(object).await {
+                            failed.push(format!("{}: {e:#}", object.name));
+                        }
+                    }
+                    let result = match (failed.as_slice(), objects.as_slice()) {
+                        ([], [one]) => Ok(format!("Deleted {}", one.name)),
+                        ([], all) => Ok(format!("Deleted {} objects", all.len())),
+                        ([one], _) => Err(format!("Delete failed: {one}")),
+                        (many, all) => Err(format!(
+                            "{} of {} deletes failed; first: {}",
+                            many.len(),
+                            all.len(),
+                            many[0]
+                        )),
+                    };
+                    let _ = tx.send(Event::Done(id, result));
+                });
+            }
             Effect::Stop(id) => {
                 if let Some(task) = self.streams.remove(&id) {
                     task.abort();

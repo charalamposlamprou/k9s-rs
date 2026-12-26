@@ -2,6 +2,7 @@
 //! returns [`Effect`]s for the runtime to carry out; rendering only reads the
 //! state. No I/O happens here.
 
+pub mod actions;
 pub mod keys;
 pub mod layout;
 
@@ -42,6 +43,8 @@ pub enum Event {
     Text(Id, Result<String, String>),
     Containers(Id, Result<Vec<String>, String>),
     Log(Id, LogEvent),
+    /// An action finished: what to flash.
+    Done(Id, Result<String, String>),
     ContextSwitched(Result<(), String>),
 }
 
@@ -76,6 +79,10 @@ pub enum Effect {
         decode: bool,
     },
     SwitchContext(String),
+    Delete {
+        id: Id,
+        objects: Vec<ObjectRef>,
+    },
     Quit,
 }
 
@@ -284,6 +291,8 @@ pub struct App {
     pub favourites: Vec<String>,
     pub stack: Vec<View>,
     pub prompt: Option<Prompt>,
+    /// An action waiting to be confirmed.
+    pub dialog: Option<actions::Dialog>,
     pub flash: Option<Flash>,
     pub readonly: bool,
     pub width: u16,
@@ -316,6 +325,7 @@ impl App {
             favourites: Vec::new(),
             stack: Vec::new(),
             prompt: None,
+            dialog: None,
             flash: None,
             readonly: startup.readonly || startup.readonly_contexts.contains(&startup.context),
             always_readonly: startup.readonly,
@@ -410,6 +420,10 @@ impl App {
                 self.flash_error(format!("context switch failed: {e}"));
                 vec![]
             }
+            Event::Done(id, result) => {
+                self.done_event(id, result);
+                vec![]
+            }
         }
     }
 
@@ -449,18 +463,19 @@ impl App {
                 {
                     vec![("enter", "Use"), ("d", "Describe"), ("y", "YAML")]
                 }
-                Source::Kind { kind, .. } if is_pods(kind) => vec![
-                    ("d", "Describe"),
-                    ("y", "YAML"),
-                    ("l", "Logs"),
-                    ("e", "Events"),
-                    ("space", "Mark"),
-                ],
-                Source::Kind { kind, .. } if kind.plural == "events" => {
-                    vec![("d", "Describe"), ("y", "YAML")]
-                }
-                Source::Kind { .. } => {
-                    vec![("d", "Describe"), ("y", "YAML"), ("e", "Events"), ("space", "Mark")]
+                Source::Kind { kind, .. } => {
+                    let mut hints = vec![("d", "Describe"), ("y", "YAML")];
+                    if is_pods(kind) {
+                        hints.push(("l", "Logs"));
+                    }
+                    if kind.plural != "events" {
+                        hints.push(("e", "Events"));
+                    }
+                    if !self.readonly && kind.can("delete") {
+                        hints.push(("ctrl-d", "Delete"));
+                    }
+                    hints.push(("space", "Mark"));
+                    hints
                 }
             },
             Some(View::Text(t)) => {
@@ -505,6 +520,9 @@ impl App {
     fn key(&mut self, key: Key) -> Vec<Effect> {
         if key == Key::ctrl('c') {
             return vec![Effect::Quit];
+        }
+        if self.dialog.is_some() {
+            return self.dialog_key(key);
         }
         if self.prompt.is_some() {
             return self.prompt_key(key);
@@ -565,6 +583,7 @@ impl App {
             (Code::Char('y'), false) => return self.open_text(TextKind::Yaml),
             (Code::Char('l'), false) => return self.ask_containers(),
             (Code::Char('e'), false) => return self.open_events(),
+            (Code::Char('d'), true) => return self.ask_delete(),
             (Code::Esc, _) => {
                 if !t.filter_text().is_empty() {
                     t.set_filter("");
@@ -1193,6 +1212,10 @@ impl App {
         self.flash = Some(Flash { text, level: Level::Info, expires: self.ticks + FLASH_TICKS });
     }
 
+    fn flash_warn(&mut self, text: String) {
+        self.flash = Some(Flash { text, level: Level::Warn, expires: self.ticks + FLASH_TICKS });
+    }
+
     fn flash_error(&mut self, text: String) {
         self.flash = Some(Flash { text, level: Level::Error, expires: self.ticks + FLASH_TICKS });
     }
@@ -1225,6 +1248,7 @@ fn help_lines() -> Vec<String> {
         "  ctrl-z         faults only",
         "  shift+letter   sort by the column starting with it",
         "  space          mark",
+        "  ctrl-d         delete the marked rows, or this one (asks first)",
         "",
         "Logs",
         "  f              follow, pause",

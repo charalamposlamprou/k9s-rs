@@ -500,3 +500,111 @@ async fn config_aliases_and_default_view() {
     h.command("dp").await;
     assert_eq!(h.app.crumbs(), ["deployments"]);
 }
+
+async fn on(context: &str, fake: FakeCluster, readonly: bool) -> Harness {
+    let info = model::feed::ClusterInfo { context: context.into(), ..Default::default() };
+    let fake = fake.with_info(info);
+    Harness::new(
+        fake,
+        Startup {
+            context: context.into(),
+            namespace: Some("shop".into()),
+            view: "pods".into(),
+            readonly,
+            ..Startup::default()
+        },
+    )
+    .await
+}
+
+#[tokio::test]
+async fn ctrl_d_asks_then_deletes_the_selected_row() {
+    let fake = fake::demo();
+    let mut h = on("kind-dev", fake.clone(), false).await;
+    h.key(Key::ctrl('d')).await;
+    let d = h.app.dialog.as_ref().expect("a dialog");
+    assert_eq!(d.lines[0], "Delete pod shop/api-7f9c6d-2xk4q?");
+    assert!(fake.deleted().is_empty(), "nothing deleted before confirming");
+    h.typed("y").await;
+    assert!(h.app.dialog.is_none());
+    assert_eq!(fake.deleted()[0].name, "api-7f9c6d-2xk4q");
+    assert_eq!(h.names().len(), 11, "the watch saw it go");
+    assert_eq!(h.app.flash.as_ref().unwrap().text, "Deleted api-7f9c6d-2xk4q");
+}
+
+#[tokio::test]
+async fn esc_or_n_cancels() {
+    let fake = fake::demo();
+    let mut h = on("kind-dev", fake.clone(), false).await;
+    h.key(Key::ctrl('d')).await;
+    h.typed("n").await;
+    h.key(Key::ctrl('d')).await;
+    h.press(Code::Esc).await;
+    assert!(h.app.dialog.is_none());
+    assert!(fake.deleted().is_empty());
+    assert_eq!(h.app.crumbs(), ["pods"], "esc closed the dialog, not the view");
+}
+
+#[tokio::test]
+async fn marked_rows_are_deleted_together() {
+    let fake = fake::demo();
+    let mut h = on("kind-dev", fake.clone(), false).await;
+    h.typed("  ").await;
+    h.key(Key::ctrl('d')).await;
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(d.lines[0], "Delete 2 pods?");
+    assert_eq!(d.lines[1], "  shop/api-7f9c6d-2xk4q");
+    h.typed("y").await;
+    assert_eq!(fake.deleted().len(), 2);
+    assert_eq!(h.app.top_table().unwrap().table.marked().count(), 0);
+    assert_eq!(h.app.flash.as_ref().unwrap().text, "Deleted 2 objects");
+}
+
+#[tokio::test]
+async fn production_contexts_need_the_name_typed() {
+    let fake = fake::demo();
+    let mut h = on("prod-eu", fake.clone(), false).await;
+    h.key(Key::ctrl('d')).await;
+    assert_eq!(h.app.dialog.as_ref().unwrap().expect.as_deref(), Some("api-7f9c6d-2xk4q"));
+    h.typed("y").await;
+    h.press(Code::Enter).await;
+    assert!(fake.deleted().is_empty(), "y is just a letter here, and enter needs the name");
+    h.press(Code::Backspace).await;
+    h.typed("api-7f9c6d-2xk4q").await;
+    h.press(Code::Enter).await;
+    assert_eq!(fake.deleted().len(), 1);
+}
+
+#[tokio::test]
+async fn bulk_deletes_in_production_need_the_count_typed() {
+    let fake = fake::demo();
+    let mut h = on("prod-eu", fake.clone(), false).await;
+    h.typed("   ").await;
+    h.key(Key::ctrl('d')).await;
+    assert_eq!(h.app.dialog.as_ref().unwrap().expect.as_deref(), Some("3"));
+    h.typed("3").await;
+    h.press(Code::Enter).await;
+    assert_eq!(fake.deleted().len(), 3);
+}
+
+#[tokio::test]
+async fn readonly_never_asks() {
+    let fake = fake::demo();
+    let mut h = on("kind-dev", fake.clone(), true).await;
+    h.key(Key::ctrl('d')).await;
+    assert!(h.app.dialog.is_none());
+    assert!(h.app.flash.as_ref().unwrap().text.contains("read-only"));
+    assert!(!h.app.view_hints().contains(&("ctrl-d", "Delete")));
+}
+
+#[tokio::test]
+async fn failed_deletes_flash_an_error() {
+    let fake = fake::demo().with_undeletable("api-7f9c6d-2xk4q");
+    let mut h = on("kind-dev", fake.clone(), false).await;
+    h.key(Key::ctrl('d')).await;
+    h.typed("y").await;
+    let flash = h.app.flash.as_ref().unwrap();
+    assert_eq!(flash.level, app::Level::Error);
+    assert!(flash.text.contains("forbidden"), "{}", flash.text);
+    assert_eq!(h.names().len(), 12);
+}

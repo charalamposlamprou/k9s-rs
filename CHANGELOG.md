@@ -6,6 +6,11 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- Delete with `ctrl-d`: the marked rows, or the selected one, after a
+  confirm dialog. In a context whose name contains "prod" the name (or, for
+  several, the count) must be typed. Read-only contexts never get a dialog.
+
 ## [0.1.0] - 2026-12-26
 
 ### Added

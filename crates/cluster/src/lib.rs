@@ -33,4 +33,8 @@ pub trait Cluster: Send + Sync {
 
     /// `None` when metrics-server is not installed.
     async fn usage(&self) -> Result<Option<Usage>>;
+
+    /// Deletes the object, letting its dependents go in the background as
+    /// kubectl does.
+    async fn delete(&self, object: &ObjectRef) -> Result<()>;
 }

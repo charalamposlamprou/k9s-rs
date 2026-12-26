@@ -4,15 +4,15 @@ use crate::testing::{demo_app, find, render, text};
 
 #[test]
 fn header_gives_way_logo_first_then_globals_then_actions() {
-    // Demo widths: context 21, namespaces 17, actions 18, globals 18, logo 25.
+    // Demo widths: context 21, namespaces 17, actions 19, globals 18, logo 25.
     let at = |w: u16| text(&render(&demo_app(w, 24)));
-    let all = at(99);
+    let all = at(100);
     assert!(all.contains("| |_/ _") && all.contains("<ctrl-c>") && all.contains("<space>"));
-    let no_logo = at(98);
+    let no_logo = at(99);
     assert!(!no_logo.contains("| |_/ _") && no_logo.contains("<ctrl-c>"));
-    let no_globals = at(73);
+    let no_globals = at(74);
     assert!(!no_globals.contains("<ctrl-c>") && no_globals.contains("<space>"));
-    let no_actions = at(55);
+    let no_actions = at(56);
     assert!(!no_actions.contains("<space>") && no_actions.contains("User:"));
     let tiny = at(37);
     assert!(!tiny.contains("User:") && !tiny.contains("CPU:"));
@@ -402,5 +402,42 @@ mod events {
         press(&mut app, &fake, &chars(":events"));
         press(&mut app, &fake, &[Key::new(Code::Enter)]);
         insta::assert_snapshot!(text(&render(&app)));
+    }
+}
+
+mod dialog {
+    use app::keys::Key;
+    use ratatui::style::Color;
+
+    use crate::testing::{chars, demo_with, find, press, render, text};
+
+    #[test]
+    fn delete_one_120x30() {
+        let (mut app, fake) = demo_with(120, 30);
+        press(&mut app, &fake, &[Key::ctrl('d')]);
+        insta::assert_snapshot!(text(&render(&app)));
+    }
+
+    #[test]
+    fn delete_marked_in_production_80x24() {
+        let (mut app, fake) = demo_with(80, 24);
+        app.info.context = "prod-eu".into();
+        press(&mut app, &fake, &chars("       "));
+        press(&mut app, &fake, &[Key::ctrl('d')]);
+        press(&mut app, &fake, &chars("7"));
+        insta::assert_snapshot!(text(&render(&app)));
+    }
+
+    #[test]
+    fn the_dialog_border_is_red_and_the_typed_answer_turns_green() {
+        let (mut app, fake) = demo_with(80, 24);
+        app.info.context = "prod-eu".into();
+        press(&mut app, &fake, &[Key::ctrl('d')]);
+        press(&mut app, &fake, &chars("api-7f9c6d-2xk4q"));
+        let b = render(&app);
+        let (x, y) = find(&b, "─ Delete ─").unwrap();
+        assert_eq!(b[(x + 2, y)].fg, Color::Indexed(203));
+        let (x, y) = find(&b, "> api-7f9c6d-2xk4q").unwrap();
+        assert_eq!(b[(x + 2, y)].fg, Color::Indexed(117));
     }
 }

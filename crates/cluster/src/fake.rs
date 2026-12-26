@@ -37,6 +37,9 @@ struct State {
     log_senders: HashMap<(String, String, String), broadcast::Sender<LogEvent>>,
     usage: Option<Usage>,
     watch_calls: Vec<(String, Scope)>,
+    deleted: Vec<ObjectRef>,
+    /// Names whose delete fails, to test errors.
+    undeletable: Vec<String>,
 }
 
 impl FakeCluster {
@@ -107,6 +110,16 @@ impl FakeCluster {
         if let Some(tx) = self.state.lock().unwrap().log_senders.get(&key) {
             let _ = tx.send(event);
         }
+    }
+
+    /// Objects deleted so far.
+    pub fn deleted(&self) -> Vec<ObjectRef> {
+        self.state.lock().unwrap().deleted.clone()
+    }
+
+    /// Makes deleting `name` fail.
+    pub fn with_undeletable(self, name: &str) -> Self {
+        self.with(|s| s.undeletable.push(name.to_string()))
     }
 
     /// Every `watch` call so far, as (kind, scope).
@@ -197,6 +210,25 @@ impl Cluster for FakeCluster {
 
     async fn usage(&self) -> Result<Option<Usage>> {
         Ok(self.state.lock().unwrap().usage)
+    }
+
+    /// Removes the row and tells open watches, like the server would.
+    async fn delete(&self, object: &ObjectRef) -> Result<()> {
+        let uid = {
+            let mut s = self.state.lock().unwrap();
+            if s.undeletable.contains(&object.name) {
+                return Err(anyhow!("forbidden: cannot delete {}", object.name));
+            }
+            s.deleted.push(object.clone());
+            let Some((_, rows)) = s.tables.get_mut(&object.kind) else { return Ok(()) };
+            let i =
+                rows.iter().position(|r| r.name == object.name && r.namespace == object.namespace);
+            i.map(|i| rows.remove(i).uid)
+        };
+        if let Some(uid) = uid {
+            self.push(&object.kind, WatchEvent::Changes { upserts: vec![], deletes: vec![uid] });
+        }
+        Ok(())
     }
 }
 
