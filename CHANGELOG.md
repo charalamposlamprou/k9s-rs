@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.17] - 2026-12-26
+
 ### Added
 - Deployments, stateful sets and daemon sets have a STATUS column beside
   READY (`Ready`, `Progressing`, `Unavailable`, `ScaledDown`) that colours
@@ -219,7 +221,8 @@ All notable changes to this project are documented here. The format follows
   that carry response bodies or headers are capped whatever `K9SRS_LOG`
   says.
 
-[Unreleased]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.4.16...HEAD
+[Unreleased]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.4.17...HEAD
+[0.4.17]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.4.16...v0.4.17
 [0.4.16]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.4.15...v0.4.16
 [0.4.15]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.4.14...v0.4.15
 [0.4.14]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.4.13...v0.4.14
