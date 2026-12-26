@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-26
+
 ### Added
 - `x` (and `:xray <kind> [ns|all]`) shows how objects relate as a tree: down
   from workloads, pods and services to what their containers use, up from
@@ -327,7 +329,8 @@ All notable changes to this project are documented here. The format follows
   that carry response bodies or headers are capped whatever `K9SRS_LOG`
   says.
 
-[Unreleased]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.5.1...HEAD
+[Unreleased]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.5.1...v0.6.0
 [0.5.1]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.4.29...v0.5.0
 [0.4.29]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.4.28...v0.4.29
