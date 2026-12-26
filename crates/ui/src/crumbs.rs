@@ -25,6 +25,12 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
         ));
         spans.push(Span::raw(" "));
     }
+    if app.flash.is_none() && app.readonly {
+        let text = "readonly";
+        let fill = (area.width as usize).saturating_sub(used + width(text) + 1);
+        spans.push(Span::raw(" ".repeat(fill)));
+        spans.push(Span::styled(text, Theme::bold(theme.warn)));
+    }
     if let Some(flash) = &app.flash {
         let color = match flash.level {
             Level::Info => theme.title,

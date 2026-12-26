@@ -84,7 +84,10 @@ pub struct Startup {
     pub context: String,
     /// `None` for all namespaces.
     pub namespace: Option<String>,
+    /// `--readonly`, or the config's `readonly`.
     pub readonly: bool,
+    /// Contexts the config makes read-only.
+    pub readonly_contexts: Vec<String>,
     pub aliases: Vec<(String, String)>,
     /// The kind opened first, e.g. `pods`.
     pub view: String,
@@ -284,6 +287,8 @@ pub struct App {
     /// Unix seconds as of the last tick; ages are drawn against it.
     pub now: i64,
     default_view: String,
+    always_readonly: bool,
+    readonly_contexts: Vec<String>,
     aliases: Vec<(String, String)>,
     /// The last namespaced kind browsed, reopened after picking a namespace.
     last_kind: String,
@@ -308,7 +313,9 @@ impl App {
             stack: Vec::new(),
             prompt: None,
             flash: None,
-            readonly: startup.readonly,
+            readonly: startup.readonly || startup.readonly_contexts.contains(&startup.context),
+            always_readonly: startup.readonly,
+            readonly_contexts: startup.readonly_contexts,
             width: 80,
             height: 24,
             now: 0,
@@ -387,6 +394,8 @@ impl App {
             }
             Event::ContextSwitched(Ok(())) => {
                 self.discovered = false;
+                self.readonly =
+                    self.always_readonly || self.readonly_contexts.contains(&self.info.context);
                 self.flash_info(format!("Switched to {}", self.info.context));
                 vec![Effect::Info, Effect::Discover, Effect::Usage]
             }
