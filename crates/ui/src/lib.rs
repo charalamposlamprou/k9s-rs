@@ -1,11 +1,13 @@
 //! Draws the app. Reads the state only: every frame copies the strings of
 //! the rows on screen and nothing more.
 
+mod body;
+mod crumbs;
 mod header;
 pub mod theme;
 
 use app::App;
-use app::layout::HEADER_ROWS;
+use app::layout::{CRUMB_ROWS, HEADER_ROWS, PROMPT_ROWS};
 use ratatui::Frame;
 use ratatui::layout::Rect;
 
@@ -18,6 +20,23 @@ pub fn draw(frame: &mut Frame, app: &App, theme: &Theme) {
         ..area
     };
     header::draw(frame, header, app, theme);
+    let prompt = if app.prompt.is_some() { PROMPT_ROWS } else { 0 };
+    let top = HEADER_ROWS + prompt;
+    if area.height <= top + CRUMB_ROWS {
+        return;
+    }
+    let body = Rect {
+        y: area.y + top,
+        height: area.height - top - CRUMB_ROWS,
+        ..area
+    };
+    body::draw(frame, body, app, theme);
+    let crumbs = Rect {
+        y: area.bottom() - CRUMB_ROWS,
+        height: CRUMB_ROWS,
+        ..area
+    };
+    crumbs::draw(frame, crumbs, app, theme);
 }
 
 #[cfg(test)]
