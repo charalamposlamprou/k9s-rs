@@ -115,6 +115,8 @@ Object contents, secrets included, are never written to it.
 | `s` | on a pod: a shell in it (bash, else sh; `exit` comes back) |
 | `enter` | open: a workload's or service's pods (by its selector), a node's pods (every namespace), a pod's containers, a container's logs, a CRD's objects, a namespace, a context; anything else is described |
 | `esc` | back |
+| `F` | in describe, YAML, logs and events: the view alone, no header or crumbs; `esc` or `F` again |
+| `ctrl-e` | compact: no header in any view; again to bring it back |
 | `?` | help |
 | `q`, `ctrl-c` | quit |
 

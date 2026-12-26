@@ -524,3 +524,30 @@ mod scroll {
         insta::assert_snapshot!(t);
     }
 }
+
+mod chrome {
+    use app::keys::{Code, Key};
+
+    use crate::testing::{chars, demo_with, press, render, text};
+
+    #[test]
+    fn fullscreen_describe_80x24() {
+        let (mut app, fake) = demo_with(80, 24);
+        press(&mut app, &fake, &chars("/web-5f6d8c-7"));
+        press(&mut app, &fake, &[Key::new(Code::Enter), Key::char('d'), Key::char('F')]);
+        let t = text(&render(&app));
+        assert!(!t.contains("Context:") && !t.contains("<pods>"), "{t}");
+        insta::assert_snapshot!(t);
+        press(&mut app, &fake, &[Key::new(Code::Esc)]);
+        assert_eq!(app.crumbs(), ["pods", "describe"], "esc left fullscreen, not the view");
+    }
+
+    #[test]
+    fn compact_pods_80x24() {
+        let (mut app, fake) = demo_with(80, 24);
+        press(&mut app, &fake, &[Key::ctrl('e')]);
+        let t = text(&render(&app));
+        assert!(!t.contains("Context:") && t.contains("<pods>"), "{t}");
+        insta::assert_snapshot!(t);
+    }
+}
