@@ -2,7 +2,7 @@
 //! health), then the last hour's warnings. Counts are kept by each table as
 //! batches arrive; a frame only reads them.
 
-use app::layout::{TILE_GAP, TILE_WIDTH, pulse_columns};
+use app::layout::{TILE_GAP, pulse_columns, tile_width};
 use app::pulses::{PulsesView, Tile};
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -13,6 +13,9 @@ use crate::theme::Theme;
 
 const LABEL_WIDTH: usize = 13;
 const BAR_WIDTH: usize = 16;
+/// Room kept for the breakdown before the bar shrinks, down to 6 cells.
+const BREAKDOWN_ROOM: usize = 22;
+const MARKS_WIDTH: usize = 14;
 
 pub fn title(view: &PulsesView, theme: &Theme) -> Line<'static> {
     Line::from(vec![
@@ -27,16 +30,25 @@ pub fn title(view: &PulsesView, theme: &Theme) -> Line<'static> {
     ])
 }
 
-pub fn draw(frame: &mut Frame, area: Rect, view: &PulsesView, now: i64, theme: &Theme) {
+pub fn draw(
+    frame: &mut Frame,
+    area: Rect,
+    view: &PulsesView,
+    now: i64,
+    usage: Option<model::feed::Usage>,
+    theme: &Theme,
+) {
     let columns = pulse_columns(frame.area().width);
-    let mut lines: Vec<Line> = Vec::new();
-    for row in view.tiles.chunks(columns) {
+    let width = tile_width(frame.area().width) as usize;
+    let mut lines: Vec<Line> = vec![headline(view, usage, theme)];
+    for (r, row) in view.tiles.chunks(columns).enumerate() {
         let mut spans = vec![Span::raw(" ")];
         for (i, tile) in row.iter().enumerate() {
             if i > 0 {
                 spans.push(Span::raw(" ".repeat(TILE_GAP as usize)));
             }
-            spans.extend(tile_spans(tile, theme));
+            let focused = view.focus == Some(r * columns + i);
+            spans.extend(tile_spans(tile, width, focused, theme));
         }
         lines.push(Line::from(spans));
     }
@@ -67,38 +79,93 @@ pub fn draw(frame: &mut Frame, area: Rect, view: &PulsesView, now: i64, theme: &
     }
 }
 
-fn tile_spans(tile: &Tile, theme: &Theme) -> Vec<Span<'static>> {
+/// `2 failing · 3 progressing · 1 node not ready (CronJobs loading…)`, or
+/// `All healthy`, then the cluster's CPU and memory in use.
+fn headline(view: &PulsesView, usage: Option<model::feed::Usage>, theme: &Theme) -> Line<'static> {
+    let h = view.headline();
+    let mut spans = vec![Span::raw(" ")];
+    let mut parts: Vec<(String, ratatui::style::Color)> = Vec::new();
+    if h.failing > 0 {
+        parts.push((format!("{} failing", h.failing), theme.error));
+    }
+    if h.progressing > 0 {
+        parts.push((format!("{} progressing", h.progressing), theme.warn));
+    }
+    if h.nodes_not_ready > 0 {
+        let s = if h.nodes_not_ready == 1 { "" } else { "s" };
+        parts.push((format!("{} node{s} not ready", h.nodes_not_ready), theme.error));
+    }
+    if parts.is_empty() && h.loading.len() < view.tiles.len() {
+        spans.push(Span::styled("All healthy", Theme::bold(theme.ok)));
+    }
+    for (i, (text, color)) in parts.into_iter().enumerate() {
+        if i > 0 {
+            spans.push(Span::styled(" · ", Theme::fg(theme.dim)));
+        }
+        spans.push(Span::styled(text, Theme::bold(color)));
+    }
+    if !h.loading.is_empty() {
+        spans.push(Span::styled(
+            format!("  ({} loading…)", h.loading.join(", ")),
+            Theme::fg(theme.dim),
+        ));
+    }
+    if let Some(u) = usage {
+        spans.push(Span::styled(format!("   CPU {}% MEM {}%", u.cpu, u.mem), theme.value()));
+    }
+    Line::from(spans)
+}
+
+fn tile_spans(tile: &Tile, width: usize, focused: bool, theme: &Theme) -> Vec<Span<'static>> {
     let table = &tile.view.table;
     let [ok, warn, error, done] = table.health_counts();
     let label_color = if tile.view.stale.is_some() { theme.error } else { theme.title };
-    let mut spans =
-        vec![Span::styled(format!("{:<LABEL_WIDTH$}", tile.label), Theme::bold(label_color))];
+    let label_style = if focused { theme.cursor() } else { Theme::bold(label_color) };
+    let mut spans = vec![Span::styled(format!("{:<LABEL_WIDTH$}", tile.label), label_style)];
+    // One bar width for every tile, so the bars line up.
+    let bar_width =
+        width.saturating_sub(LABEL_WIDTH + 6 + MARKS_WIDTH + BREAKDOWN_ROOM).clamp(6, BAR_WIDTH);
     if tile.view.loading {
         spans.push(Span::styled(format!("{:>5} ", "…"), Theme::fg(theme.dim)));
-        spans.push(Span::styled("░".repeat(BAR_WIDTH), Theme::fg(theme.dim)));
-        let used = LABEL_WIDTH + 6 + BAR_WIDTH;
-        spans.push(Span::raw(" ".repeat(TILE_WIDTH as usize - used)));
+        spans.push(Span::styled("░".repeat(bar_width), Theme::fg(theme.dim)));
+        let used = LABEL_WIDTH + 6 + bar_width;
+        spans.push(Span::raw(" ".repeat(width.saturating_sub(used))));
         return spans;
     }
     spans.push(Span::styled(format!("{:>5} ", table.total()), theme.value()));
     let counts = [ok, warn, error, done];
     let colors = [theme.ok, theme.warn, theme.error, theme.done];
-    for (cells, color) in segments(counts, BAR_WIDTH).into_iter().zip(colors) {
+    for (cells, color) in segments(counts, bar_width).into_iter().zip(colors) {
         if cells > 0 {
             spans.push(Span::styled("▇".repeat(cells), Theme::fg(color)));
         }
     }
     if counts.iter().sum::<usize>() == 0 {
-        spans.push(Span::styled("░".repeat(BAR_WIDTH), Theme::fg(theme.dim)));
+        spans.push(Span::styled("░".repeat(bar_width), Theme::fg(theme.dim)));
     }
-    let mut used = LABEL_WIDTH + 6 + BAR_WIDTH;
+    let mut used = LABEL_WIDTH + 6 + bar_width;
     for (mark, (count, color)) in ["✓", "◐", "✗", "●"].iter().zip(counts.iter().zip(colors))
     {
         let text = format!(" {mark}{count}");
         used += text.chars().count();
         spans.push(Span::styled(text, Theme::fg(if *count == 0 { theme.dim } else { color })));
     }
-    spans.push(Span::raw(" ".repeat((TILE_WIDTH as usize).saturating_sub(used))));
+    // The breakdown in what room is left, problems first.
+    for (text, health) in &tile.breakdown {
+        let piece = format!("  {text}");
+        let len = piece.chars().count();
+        if used + len > width {
+            break;
+        }
+        used += len;
+        let style = if *health == model::health::Health::Ok {
+            Theme::fg(theme.dim)
+        } else {
+            theme.health(*health)
+        };
+        spans.push(Span::styled(piece, style));
+    }
+    spans.push(Span::raw(" ".repeat(width.saturating_sub(used))));
     spans
 }
 

@@ -840,15 +840,19 @@ async fn pulses_count_each_kind_by_health_and_list_warnings() {
     let labels: Vec<_> = p.tiles.iter().map(|t| t.label).collect();
     assert_eq!(
         labels,
-        ["Pods", "Deployments", "StatefulSets", "Jobs", "PVCs", "Nodes"],
+        ["Nodes", "Pods", "Deployments", "StatefulSets", "Jobs", "CronJobs", "PVCs"],
         "the kinds the cluster has"
     );
-    assert_eq!(p.tiles[0].view.table.health_counts(), [6, 1, 4, 1], "pods in shop");
-    assert_eq!(p.tiles[3].view.table.health_counts(), [0, 0, 1, 1], "jobs");
-    assert_eq!(p.tiles[5].view.table.total(), 3, "nodes are cluster-wide");
+    assert_eq!(p.tiles[0].view.table.total(), 3, "nodes are cluster-wide");
+    assert_eq!(p.tiles[1].view.table.health_counts(), [6, 1, 4, 1], "pods in shop");
+    assert_eq!(p.tiles[4].view.table.health_counts(), [0, 0, 1, 1], "jobs");
+    let headline = p.headline();
+    assert_eq!((headline.failing, headline.progressing, headline.nodes_not_ready), (5, 2, 0));
+    let pvcs: Vec<&str> = p.tiles[6].breakdown.iter().map(|(t, _)| t.as_str()).collect();
+    assert_eq!(pvcs, ["bound 1"]);
     let warnings: Vec<_> = p.warnings.table.visible().map(|r| r.name.clone()).collect();
     assert_eq!(warnings, ["ev-2", "ev-1"], "warnings only, newest first");
-    assert_eq!(h.runner.open_streams(), 7);
+    assert_eq!(h.runner.open_streams(), 8);
     h.command("po").await;
     assert_eq!(h.runner.open_streams(), 1, "leaving pulses stops its watches");
 }
@@ -859,7 +863,7 @@ async fn pulses_follow_the_namespace_keys_and_describe_warnings() {
     h.command("pulses").await;
     h.typed("0").await;
     assert_eq!(pulses(&h).namespace, None);
-    assert_eq!(pulses(&h).tiles[0].view.table.total(), 13);
+    assert_eq!(pulses(&h).tiles[1].view.table.total(), 13);
     h.typed("d").await;
     assert_eq!(h.app.crumbs(), ["pulses", "describe"]);
 }
@@ -1632,4 +1636,24 @@ async fn config_shows_the_settings_in_effect_and_e_edits_the_file() {
         effects,
         [app::Effect::EditConfig { path: "/home/u/.config/k9s-rs/config.toml".into() }]
     );
+}
+
+#[tokio::test]
+async fn pulses_tiles_take_the_cursor_and_open_their_kind_with_faults() {
+    let mut h = Harness::demo().await;
+    h.command("pulses").await;
+    assert_eq!(pulses(&h).focus, Some(0), "the first tile");
+    h.press(Code::Right).await;
+    assert_eq!(pulses(&h).focus, Some(1));
+    h.press(Code::Enter).await;
+    assert_eq!(h.app.crumbs(), ["pods"]);
+    assert!(h.app.top_table().unwrap().table.faults_only(), "pods has failing rows");
+    h.command("pulses").await;
+    while pulses(&h).focus.is_some() {
+        h.press(Code::Down).await;
+    }
+    assert_eq!(pulses(&h).focus, None, "down past the tiles reaches the warnings");
+    h.press(Code::Enter).await;
+    assert_eq!(h.app.crumbs(), ["pods"]);
+    assert_eq!(h.app.top_table().unwrap().table.filter_text(), "^checkout-6c4f9b-lw8rd$");
 }

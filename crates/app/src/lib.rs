@@ -948,7 +948,11 @@ impl App {
                 self.flash_error(format!("discovery failed: {e}"));
                 vec![]
             }
-            Event::Watch(id, event) => self.watch_event(id, event),
+            Event::Watch(id, event) => {
+                let effects = self.watch_event(id, event);
+                self.pulse_breakdown(id);
+                effects
+            }
             Event::Text(id, result) => {
                 self.text_event(id, result);
                 vec![]
@@ -1162,7 +1166,13 @@ impl App {
                 hints.push(("↑↓", "Scroll"));
                 hints
             }
-            Some(View::Pulses(_)) => vec![("↑↓", "Warnings"), ("d", "Describe"), ("y", "YAML")],
+            Some(View::Pulses(_)) => vec![
+                ("←→↑↓", "Move"),
+                ("enter", "Open"),
+                ("d", "Describe"),
+                ("y", "YAML"),
+                ("r", "Refresh"),
+            ],
             Some(View::Xray(_)) => vec![
                 ("enter", "Describe"),
                 ("y", "YAML"),

@@ -44,15 +44,22 @@ pub fn pulse_columns(width: u16) -> usize {
     ((inner + TILE_GAP) / (TILE_WIDTH + TILE_GAP)).max(1) as usize
 }
 
+/// How wide each tile is drawn: the tiles share the body's width.
+pub fn tile_width(width: u16) -> u16 {
+    let inner = width.saturating_sub(4);
+    let columns = pulse_columns(width) as u16;
+    ((inner.saturating_sub(TILE_GAP * (columns - 1))) / columns).max(TILE_WIDTH)
+}
+
 /// Lines the tiles take.
 pub fn pulse_tile_lines(width: u16, tiles: usize) -> u16 {
     tiles.div_ceil(pulse_columns(width)) as u16
 }
 
-/// Warning rows on screen: the body less the tiles, a blank line, the
-/// heading and the table header.
+/// Warning rows on screen: the body less the headline, the tiles, a blank
+/// line, the heading and the table header.
 pub fn pulse_warning_rows(width: u16, height: u16, chrome: Chrome, tiles: usize) -> usize {
-    body_inner_rows(height, chrome, false).saturating_sub(pulse_tile_lines(width, tiles) + 3)
+    body_inner_rows(height, chrome, false).saturating_sub(pulse_tile_lines(width, tiles) + 4)
         as usize
 }
 
@@ -62,10 +69,11 @@ mod tests {
 
     #[test]
     fn pulses_at_the_supported_sizes() {
-        assert_eq!((pulse_columns(120), pulse_tile_lines(120, 7)), (2, 4));
-        assert_eq!((pulse_columns(80), pulse_tile_lines(80, 7)), (1, 7));
-        assert_eq!(pulse_warning_rows(120, 30, Chrome::FULL, 7), 13);
-        assert_eq!(pulse_warning_rows(80, 24, Chrome::FULL, 7), 4);
+        assert_eq!((pulse_columns(120), pulse_tile_lines(120, 8)), (2, 4));
+        assert_eq!((pulse_columns(80), pulse_tile_lines(80, 8)), (1, 8));
+        assert_eq!((tile_width(120), tile_width(80), tile_width(200)), (56, 76, 62));
+        assert_eq!(pulse_warning_rows(120, 30, Chrome::FULL, 8), 12);
+        assert_eq!(pulse_warning_rows(80, 24, Chrome::FULL, 8), 2);
     }
 
     #[test]

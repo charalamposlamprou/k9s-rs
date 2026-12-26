@@ -6,6 +6,12 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- Pulses has a headline, the cluster's CPU and memory, a CronJobs tile,
+  per-kind breakdowns, and keys: move across the tiles, `enter` opens a
+  tile's kind (faults only when it has problems) or a warning's object,
+  `r` reads again.
+
 ## [0.7.3] - 2026-12-26
 
 ### Added
