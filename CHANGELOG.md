@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.24] - 2026-12-26
+
 ### Fixed
 - A release no longer fails when the previous release's Homebrew formula
   lands on main while it runs.
@@ -267,7 +269,8 @@ All notable changes to this project are documented here. The format follows
   that carry response bodies or headers are capped whatever `K9SRS_LOG`
   says.
 
-[Unreleased]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.4.23...HEAD
+[Unreleased]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.4.24...HEAD
+[0.4.24]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.4.23...v0.4.24
 [0.4.23]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.4.22...v0.4.23
 [0.4.22]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.4.21...v0.4.22
 [0.4.21]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.4.20...v0.4.21
