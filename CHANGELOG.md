@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.4] - 2026-12-26
+
 ### Added
 - `enter` opens what a row holds, as in kpilot: a deployment's, stateful
   set's, daemon set's, replica set's, job's or service's pods (by its label
@@ -131,7 +133,8 @@ All notable changes to this project are documented here. The format follows
   that carry response bodies or headers are capped whatever `K9SRS_LOG`
   says.
 
-[Unreleased]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.4.3...HEAD
+[Unreleased]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.4.4...HEAD
+[0.4.4]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.4.3...v0.4.4
 [0.4.3]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.4.2...v0.4.3
 [0.4.2]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.4.0...v0.4.1
