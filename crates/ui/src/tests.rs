@@ -460,3 +460,42 @@ mod dialog {
         assert_eq!(b[(x + 2, y)].fg, Color::Indexed(117));
     }
 }
+
+mod pulses {
+    use app::keys::{Code, Key};
+    use ratatui::style::Color;
+
+    use crate::testing::{chars, demo_with, find, press, render, text};
+
+    fn pulses(width: u16, height: u16) -> app::App {
+        let (mut app, fake) = demo_with(width, height);
+        press(&mut app, &fake, &chars(":pulses"));
+        press(&mut app, &fake, &[Key::new(Code::Enter)]);
+        app
+    }
+
+    #[test]
+    fn pulses_120x30() {
+        insta::assert_snapshot!(text(&render(&pulses(120, 30))));
+    }
+
+    #[test]
+    fn pulses_80x24() {
+        insta::assert_snapshot!(text(&render(&pulses(80, 24))));
+    }
+
+    #[test]
+    fn bar_segments_are_coloured_by_health() {
+        let b = render(&pulses(120, 30));
+        let (x, y) = find(&b, "Pods").unwrap();
+        let row: Vec<_> =
+            (x..x + 40).map(|i| (b[(i, y)].symbol().to_string(), b[(i, y)].fg)).collect();
+        let bar: Vec<_> = row.iter().filter(|(s, _)| s == "▇").map(|(_, c)| *c).collect();
+        assert_eq!(bar.len(), 16);
+        assert_eq!(bar[0], Color::Indexed(117));
+        assert!(bar.contains(&Color::Indexed(214)) && bar.contains(&Color::Indexed(203)));
+        assert_eq!(*bar.last().unwrap(), Color::Indexed(243));
+        let (x, y) = find(&b, "✗4").unwrap();
+        assert_eq!(b[(x, y)].fg, Color::Indexed(203));
+    }
+}

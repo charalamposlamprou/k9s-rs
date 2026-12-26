@@ -28,6 +28,11 @@ All notable changes to this project are documented here. The format follows
   since nothing in the cluster changes.
 - Label filter: `/-l app=web` watches again with that label selector,
   shown in the title; `esc` clears it.
+- Pulses (`:pulses`): a tile per kind (pods, deployments, stateful sets,
+  daemon sets, jobs, PVCs, nodes) with its count, a bar of health segments
+  and `✓ ◐ ✗ ●` counts, and the last hour's warnings below. Live from
+  watches; `0`–`5` switch namespace, `d`/`y` describe a warning. Daemon sets
+  short of DESIRED now count as warnings.
 
 ## [0.1.0] - 2026-12-26
 

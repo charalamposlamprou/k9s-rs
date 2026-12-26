@@ -11,8 +11,8 @@ works like classic k9s; the code is an independent implementation.
 - A frame costs the same with 50 rows or 5,000: rows are formatted once,
   when the watch delivers them, and only the rows on screen are drawn.
 
-Status: early. Delete, scale, restart, copy, shell and port-forward are in;
-the cluster overview comes next; see the [changelog](CHANGELOG.md).
+Status: early, with the views and actions of the original plan in place; see
+the [changelog](CHANGELOG.md).
 
 ## Install
 
@@ -44,6 +44,7 @@ Object contents, secrets included, are never written to it.
 | `:pods kube-system`, `:pods -A` | … in a namespace, or all |
 | `:ns` | namespaces; `enter` switches to one |
 | `:ctx` | contexts; `enter` switches to one |
+| `:pulses` | the cluster at a glance: each kind counted by health, and the last hour's warnings |
 | `0` … `5` | all namespaces, or a favourite namespace |
 | `↑` `↓` `j` `k`, `pgup` `pgdn`, `home` `end` | move |
 | `/regex` | filter rows; `esc` clears it |
@@ -74,7 +75,7 @@ previous run of the container, `c` another container, arrows to scroll.
 
 ```toml
 namespace = "shop"                 # where to start
-view = "deploy"                    # the first view
+view = "deploy"                    # the first view (any kind, or "pulses")
 favourites = ["default", "kube-system"]   # namespace keys 1-5
 readonly = false
 

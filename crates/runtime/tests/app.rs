@@ -817,3 +817,43 @@ async fn label_filters_go_to_the_server_and_esc_clears_them() {
     assert_eq!(scope.labels, None);
     assert_eq!(h.app.crumbs(), ["pods"], "esc cleared the selector, not the view");
 }
+
+fn pulses(h: &Harness) -> &app::pulses::PulsesView {
+    match h.app.top() {
+        Some(View::Pulses(p)) => p,
+        other => panic!("not pulses: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn pulses_count_each_kind_by_health_and_list_warnings() {
+    let mut h = Harness::demo().await;
+    h.command("pulses").await;
+    assert_eq!(h.app.crumbs(), ["pulses"]);
+    let p = pulses(&h);
+    let labels: Vec<_> = p.tiles.iter().map(|t| t.label).collect();
+    assert_eq!(
+        labels,
+        ["Pods", "Deployments", "StatefulSets", "Jobs", "Nodes"],
+        "the kinds the cluster has"
+    );
+    assert_eq!(p.tiles[0].view.table.health_counts(), [6, 1, 4, 1], "pods in shop");
+    assert_eq!(p.tiles[3].view.table.health_counts(), [0, 0, 1, 1], "jobs");
+    assert_eq!(p.tiles[4].view.table.total(), 3, "nodes are cluster-wide");
+    let warnings: Vec<_> = p.warnings.table.visible().map(|r| r.name.clone()).collect();
+    assert_eq!(warnings, ["ev-2", "ev-1"], "warnings only, newest first");
+    assert_eq!(h.runner.open_streams(), 6);
+    h.command("po").await;
+    assert_eq!(h.runner.open_streams(), 1, "leaving pulses stops its watches");
+}
+
+#[tokio::test]
+async fn pulses_follow_the_namespace_keys_and_describe_warnings() {
+    let mut h = Harness::demo().await;
+    h.command("pulses").await;
+    h.typed("0").await;
+    assert_eq!(pulses(&h).namespace, None);
+    assert_eq!(pulses(&h).tiles[0].view.table.total(), 13);
+    h.typed("d").await;
+    assert_eq!(h.app.crumbs(), ["pulses", "describe"]);
+}

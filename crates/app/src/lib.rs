@@ -5,6 +5,7 @@
 pub mod actions;
 pub mod keys;
 pub mod layout;
+pub mod pulses;
 
 use model::feed::{ClusterInfo, LogEvent, LogRequest, ObjectRef, Scope, Usage, WatchEvent};
 use model::kinds::{KindInfo, Registry, Suggestion};
@@ -266,6 +267,7 @@ pub enum View {
     Table(TableView),
     Text(TextView),
     Logs(LogView),
+    Pulses(pulses::PulsesView),
 }
 
 impl View {
@@ -284,6 +286,7 @@ impl View {
                 TextKind::Help => "help".into(),
             },
             View::Logs(_) => "logs".into(),
+            View::Pulses(_) => "pulses".into(),
         }
     }
 }
@@ -570,6 +573,7 @@ impl App {
                 hints.push(("↑↓", "Scroll"));
                 hints
             }
+            Some(View::Pulses(_)) => vec![("↑↓", "Warnings"), ("d", "Describe"), ("y", "YAML")],
             None => vec![],
         }
     }
@@ -617,6 +621,7 @@ impl App {
             Some(View::Table(_)) => self.table_key(key),
             Some(View::Text(_)) => self.text_key(key),
             Some(View::Logs(_)) => self.logs_key(key),
+            Some(View::Pulses(_)) => self.pulses_key(key),
             None => vec![],
         }
     }
@@ -867,6 +872,7 @@ impl App {
         match word {
             "q" | "q!" | "quit" => return vec![Effect::Quit],
             "ctx" | "context" | "contexts" => return self.open_contexts(),
+            "pulses" | "pulse" | "pu" => return self.open_pulses(),
             "pf" | "portforwards" | "port-forwards" => {
                 self.open_forwards();
                 return vec![];
@@ -1249,6 +1255,10 @@ impl App {
             namespace: row.namespace.clone(),
             name: row.name.clone(),
         };
+        self.push_text(kind, object)
+    }
+
+    fn push_text(&mut self, kind: TextKind, object: ObjectRef) -> Vec<Effect> {
         let id = self.next_id();
         self.stack.push(View::Text(TextView {
             id,
@@ -1296,6 +1306,7 @@ impl App {
         match self.stack.pop() {
             Some(View::Table(t)) => t.watch_id().map(Effect::Stop).into_iter().collect(),
             Some(View::Logs(l)) => vec![Effect::Stop(l.id)],
+            Some(View::Pulses(p)) => p.watch_ids().into_iter().map(Effect::Stop).collect(),
             _ => vec![],
         }
     }
@@ -1311,14 +1322,24 @@ impl App {
     // ----- cluster events -----
 
     fn watch_event(&mut self, id: Id, event: WatchEvent) {
+        let mut warnings = false;
         let Some(view) = self.stack.iter_mut().find_map(|v| match v {
             View::Table(t) if t.watch_id() == Some(id) => Some(t),
+            View::Pulses(p) => {
+                warnings = p.warnings.watch_id() == Some(id);
+                p.tables_mut().find(|t| t.watch_id() == Some(id))
+            }
             _ => None,
         }) else {
             return;
         };
         match event {
-            WatchEvent::Columns(columns) => view.table.set_columns(columns),
+            WatchEvent::Columns(columns) => {
+                view.table.set_columns(columns);
+                if warnings {
+                    App::pulse_columns_known(view);
+                }
+            }
             WatchEvent::Replace(rows) => {
                 view.table.clear();
                 view.table.apply(rows, &[]);
@@ -1370,6 +1391,7 @@ impl App {
                 t.table.set_viewport(rows);
             }
         }
+        self.pulse_viewports();
     }
 
     fn flash_info(&mut self, text: String) {
@@ -1427,6 +1449,7 @@ fn help_lines() -> Vec<String> {
         "  :<kind> [ns]   browse a kind (pods, deploy, svc, CRDs...)",
         "  :ctx           contexts",
         "  :ns            namespaces",
+        "  :pulses        the cluster at a glance",
         "  d  y           describe, YAML",
         "  l              logs of a pod",
         "  s              shell into a pod's container (exit to come back)",

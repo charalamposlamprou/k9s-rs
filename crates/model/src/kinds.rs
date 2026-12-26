@@ -30,6 +30,12 @@ impl KindInfo {
             && matches!(self.plural.as_str(), "deployments" | "statefulsets" | "daemonsets")
     }
 
+    /// Is the built-in kind with this plural: a core or apps/batch kind, not
+    /// a CRD that happens to share the name.
+    pub fn group_matches(&self, plural: &str) -> bool {
+        self.plural == plural && matches!(self.group.as_str(), "" | "apps" | "batch")
+    }
+
     /// Has a `scale` subresource.
     pub fn scalable(&self) -> bool {
         self.subresources.iter().any(|s| s == "scale")

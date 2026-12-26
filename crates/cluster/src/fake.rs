@@ -345,13 +345,16 @@ fn event(uid: &str, seen: &str, kind: &str, reason: &str, object: &str, message:
 }
 
 /// The fake's stand-in for field selectors: `involvedObject.name=x` keeps
-/// rows whose cells mention `x`.
+/// rows whose cells mention `x`; `type=Warning` keeps rows with that cell.
 fn matches_fields(row: &Row, scope: &Scope) -> bool {
     let Some(fields) = &scope.fields else { return true };
-    fields
-        .split(',')
-        .filter_map(|f| f.strip_prefix("involvedObject.name="))
-        .all(|name| row.cells.iter().any(|c| c.ends_with(&format!("/{name}"))))
+    fields.split(',').all(|f| match f.split_once('=') {
+        Some(("involvedObject.name", name)) => {
+            row.cells.iter().any(|c| c.ends_with(&format!("/{name}")))
+        }
+        Some(("type", kind)) => row.cells.iter().any(|c| c == kind),
+        _ => true,
+    })
 }
 
 /// A small shop cluster with healthy and broken pods, used by app tests and
@@ -471,6 +474,26 @@ pub fn demo() -> FakeCluster {
                 event("ev-3", "3h", "Normal", "Pulled", "pod/web-5f6d8c-7tq9b", "Container image already present"),
             ],
         )
+        .with_table(
+            "nodes",
+            &["NAME", "STATUS", "ROLES", "AGE", "VERSION"],
+            ["kind-control-plane", "kind-worker", "kind-worker2"]
+                .iter()
+                .map(|n| {
+                    let cells = [*n, "Ready", "<none>", "6h", "v1.31.0"].map(String::from).to_vec();
+                    Row::new(format!("uid-node-{n}"), None, *n, cells)
+                })
+                .collect(),
+        )
+        .with_table(
+            "jobs.batch",
+            &["NAME", "STATUS", "COMPLETIONS", "DURATION", "AGE"],
+            vec![
+                Row::new("uid-job-migrate", Some("shop".into()), "migrate-28411", ["migrate-28411", "Complete", "1/1", "5s", "1h"].map(String::from).to_vec()),
+                Row::new("uid-job-report", Some("shop".into()), "report-28411", ["report-28411", "Failed", "0/1", "2m", "1h"].map(String::from).to_vec()),
+            ],
+        )
+        .with_table("statefulsets.apps", &["NAME", "READY", "AGE"], vec![])
         .with_containers("shop", "db-0", &["postgres", "metrics"])
         .with_containers("shop", "web-5f6d8c-7tq9b", &["web"])
         .with_logs(

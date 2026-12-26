@@ -39,6 +39,7 @@ pub struct Classifier {
     status: Option<usize>,
     ready: Option<usize>,
     kind: Option<usize>,
+    desired: Option<usize>,
 }
 
 impl Classifier {
@@ -48,6 +49,7 @@ impl Classifier {
             status: find("STATUS").or_else(|| find("PHASE")),
             ready: find("READY"),
             kind: find("TYPE"),
+            desired: find("DESIRED"),
         }
     }
 
@@ -64,6 +66,13 @@ impl Classifier {
             health = health.worst(ready_health(ready));
         }
         if cell(self.kind) == Some("Warning") {
+            health = health.worst(Health::Warn);
+        }
+        // Daemon sets print READY as a count beside DESIRED.
+        let count = |c: Option<&str>| c.and_then(|c| c.trim().parse::<u64>().ok());
+        if let (Some(desired), Some(ready)) = (count(cell(self.desired)), count(cell(self.ready)))
+            && ready < desired
+        {
             health = health.worst(Health::Warn);
         }
         health
@@ -211,6 +220,13 @@ mod tests {
         let cols = &["LAST SEEN", "TYPE", "REASON", "OBJECT", "MESSAGE"];
         assert_eq!(h(cols, &["1m", "Warning", "BackOff", "pod/a", "x"]), Health::Warn);
         assert_eq!(h(cols, &["1m", "Normal", "Pulled", "pod/a", "x"]), Health::Ok);
+    }
+
+    #[test]
+    fn daemon_sets_short_of_desired_warn() {
+        let cols = &["NAME", "DESIRED", "CURRENT", "READY", "UP-TO-DATE", "AVAILABLE", "AGE"];
+        assert_eq!(h(cols, &["ds", "3", "3", "3", "3", "3", "1h"]), Health::Ok);
+        assert_eq!(h(cols, &["ds", "3", "3", "1", "3", "1", "1h"]), Health::Warn);
     }
 
     #[test]

@@ -7,6 +7,7 @@ mod dialog;
 mod header;
 mod logs;
 mod prompt;
+mod pulses;
 mod text;
 pub mod theme;
 
