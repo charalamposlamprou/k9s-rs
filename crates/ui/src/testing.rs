@@ -30,6 +30,8 @@ pub fn demo_with(width: u16, height: u16) -> (App, cluster::fake::FakeCluster) {
             "monitoring".into(),
             "jobs".into(),
         ],
+        // Fixed, so snapshots do not change with each release.
+        version: "0.1.0".into(),
         ..Startup::default()
     });
     app.update(Event::Resize { width, height });

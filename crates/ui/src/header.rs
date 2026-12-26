@@ -135,7 +135,7 @@ fn context_rows(app: &App) -> Vec<(&'static str, String)> {
         ("Context:", or_na(&app.info.context)),
         ("Cluster:", or_na(&app.info.cluster)),
         ("User:", or_na(&app.info.user)),
-        ("k9s-rs:", env!("CARGO_PKG_VERSION").to_string()),
+        ("k9s-rs:", or_na(&app.version)),
         ("K8s Rev:", or_na(&app.info.server_version)),
         ("CPU:", usage(|u| u.cpu)),
         ("MEM:", usage(|u| u.mem)),
