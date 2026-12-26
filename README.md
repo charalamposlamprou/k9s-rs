@@ -94,6 +94,7 @@ Object contents, secrets included, are never written to it.
 | `0` … `5` | all namespaces, or a favourite namespace |
 | `↑` `↓` `j` `k`, `pgup` `pgdn`, `g` `G` (`home` `end`) | move |
 | `/regex` | filter rows; `esc` clears it |
+| `/!regex`, `/-f text` | hide the rows that match; match names fuzzily (the letters in order) |
 | `/-l app=web` | label selector, sent to the server; `esc` clears it |
 | `ctrl-z` | faults only (warning and error rows) |
 | `N` `A` `S` `P` `C` `M` | sort by name, age, status, namespace, CPU, memory; again to reverse |

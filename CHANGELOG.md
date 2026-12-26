@@ -6,6 +6,9 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- `/!regex` hides the matching rows; `/-f text` matches names fuzzily.
+
 ## [0.4.7] - 2026-12-26
 
 ### Added
