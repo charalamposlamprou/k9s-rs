@@ -63,8 +63,8 @@ impl Runner {
                     let _ = tx.send(Event::Usage(usage));
                 });
             }
-            Effect::Watch { id, kind, namespace } => {
-                let mut stream = cluster.watch(&kind, namespace.as_deref());
+            Effect::Watch { id, kind, scope } => {
+                let mut stream = cluster.watch(&kind, &scope);
                 let task = tokio::spawn(async move {
                     while let Some(event) = stream.next().await {
                         if tx.send(Event::Watch(id, event)).is_err() {

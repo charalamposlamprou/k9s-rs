@@ -12,6 +12,17 @@ pub struct ObjectRef {
     pub name: String,
 }
 
+/// What a watch covers within a kind.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
+pub struct Scope {
+    /// `None` for all namespaces.
+    pub namespace: Option<String>,
+    /// A label selector, `app=web,tier!=db`.
+    pub labels: Option<String>,
+    /// A field selector, `involvedObject.name=web-1`.
+    pub fields: Option<String>,
+}
+
 /// One message from a watch on a kind.
 #[derive(Debug, Clone, PartialEq)]
 pub enum WatchEvent {

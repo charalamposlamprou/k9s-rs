@@ -57,9 +57,8 @@ pub fn chars(s: &str) -> Vec<app::keys::Key> {
 pub fn run(app: &mut App, fake: &cluster::fake::FakeCluster, effects: Vec<Effect>) {
     for effect in effects {
         match effect {
-            Effect::Watch { id, kind, namespace } => {
-                let events: Vec<_> =
-                    block_on(fake.watch(&kind, namespace.as_deref()).take(2).collect());
+            Effect::Watch { id, kind, scope } => {
+                let events: Vec<_> = block_on(fake.watch(&kind, &scope).take(2).collect());
                 for event in events {
                     app.update(Event::Watch(id, event));
                 }

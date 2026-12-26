@@ -7,7 +7,7 @@ pub mod k8s;
 use anyhow::Result;
 use async_trait::async_trait;
 use futures::stream::BoxStream;
-use model::feed::{ClusterInfo, LogEvent, LogRequest, ObjectRef, Usage, WatchEvent};
+use model::feed::{ClusterInfo, LogEvent, LogRequest, ObjectRef, Scope, Usage, WatchEvent};
 use model::kinds::KindInfo;
 
 #[async_trait]
@@ -17,9 +17,9 @@ pub trait Cluster: Send + Sync {
     /// Every resource kind the server offers, CRDs included.
     async fn discover(&self) -> Result<Vec<KindInfo>>;
 
-    /// A live table of `kind` in `namespace` (all namespaces when `None`).
-    /// The stream retries on its own and reports `Stale` while it does.
-    fn watch(&self, kind: &KindInfo, namespace: Option<&str>) -> BoxStream<'static, WatchEvent>;
+    /// A live table of `kind` within `scope`. The stream retries on its own
+    /// and reports `Stale` while it does.
+    fn watch(&self, kind: &KindInfo, scope: &Scope) -> BoxStream<'static, WatchEvent>;
 
     async fn describe(&self, object: &ObjectRef) -> Result<String>;
 

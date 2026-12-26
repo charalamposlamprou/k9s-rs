@@ -192,9 +192,11 @@ impl Table {
         self.sort
     }
 
+    /// By NAME, or newest first for events (LAST SEEN).
     fn default_sort(&self) -> Option<Sort> {
-        let name = self.columns.iter().position(|c| c.eq_ignore_ascii_case("NAME"))?;
-        Some(Sort { column: name, descending: false })
+        let find = |name: &str| self.columns.iter().position(|c| c.eq_ignore_ascii_case(name));
+        let column = find("NAME").or_else(|| find("LAST SEEN"))?;
+        Some(Sort { column, descending: false })
     }
 
     /// The number of body rows on screen; set by the app on resize.
@@ -582,6 +584,19 @@ mod tests {
         assert_eq!(t.age_column(), Some(4));
         t.sort_by(4);
         assert_eq!(names(&t), ["new", "old"], "youngest first");
+    }
+
+    #[test]
+    fn events_sort_newest_first() {
+        let cols = ["LAST SEEN", "TYPE", "REASON", "OBJECT", "MESSAGE"].map(String::from).to_vec();
+        let mut t = Table::new(cols);
+        t.set_viewport(5);
+        let ev = |uid: &str, seen: &str| {
+            let cells = [seen, "Normal", "Pulled", "pod/a", "m"].map(String::from).to_vec();
+            Row::new(uid, Some("shop".into()), uid, cells)
+        };
+        t.apply(vec![ev("a", "2h"), ev("b", "30s"), ev("c", "5m")], &[]);
+        assert_eq!(names(&t), ["b", "c", "a"]);
     }
 
     #[test]
