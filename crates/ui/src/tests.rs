@@ -177,3 +177,54 @@ mod table {
         );
     }
 }
+
+mod prompt {
+    use app::Event;
+    use app::keys::{Code, Key};
+    use ratatui::style::Color;
+
+    use crate::testing::{demo_app, find, render, text};
+
+    fn typed(width: u16, height: u16, s: &str) -> app::App {
+        let mut app = demo_app(width, height);
+        for c in s.chars() {
+            app.update(Event::Key(Key::char(c)));
+        }
+        app
+    }
+
+    #[test]
+    fn command_prompt_120x30() {
+        insta::assert_snapshot!(text(&render(&typed(120, 30, ":s"))));
+    }
+
+    #[test]
+    fn command_prompt_80x24() {
+        insta::assert_snapshot!(text(&render(&typed(80, 24, ":de"))));
+    }
+
+    #[test]
+    fn filter_prompt_80x24() {
+        insta::assert_snapshot!(text(&render(&typed(80, 24, "/web"))));
+    }
+
+    #[test]
+    fn ghost_is_dim_and_the_selected_suggestion_uses_the_cursor_colour() {
+        let b = render(&typed(120, 30, ":dep"));
+        let (x, y) = find(&b, ":dep").unwrap();
+        assert_eq!(b[(x + 4, y)].symbol(), "l");
+        assert_eq!(b[(x + 4, y)].fg, Color::Indexed(243));
+        let (x, y) = find(&b, "deployments  deploy").unwrap();
+        assert_eq!(b[(x, y)].bg, Color::Indexed(44));
+    }
+
+    #[test]
+    fn down_moves_the_selection_and_the_ghost() {
+        let mut app = typed(120, 30, ":s");
+        app.update(Event::Key(Key::new(Code::Down)));
+        let b = render(&app);
+        let (x, y) = find(&b, "services      svc").unwrap();
+        assert_eq!(b[(x, y)].bg, Color::Indexed(44));
+        assert_eq!(app.ghost().as_deref(), Some("ervices"));
+    }
+}
