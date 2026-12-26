@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.18] - 2026-12-26
+
 ### Added
 - Logs: `/text` keeps the matching lines and `!` only warnings and errors
   (a JSON line's `"level"` counts); both follow new lines.
@@ -225,7 +227,8 @@ All notable changes to this project are documented here. The format follows
   that carry response bodies or headers are capped whatever `K9SRS_LOG`
   says.
 
-[Unreleased]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.4.17...HEAD
+[Unreleased]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.4.18...HEAD
+[0.4.18]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.4.17...v0.4.18
 [0.4.17]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.4.16...v0.4.17
 [0.4.16]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.4.15...v0.4.16
 [0.4.15]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.4.14...v0.4.15
