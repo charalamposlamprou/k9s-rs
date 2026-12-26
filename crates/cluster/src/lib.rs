@@ -1,1 +1,35 @@
+//! Everything that talks to a cluster sits behind [`Cluster`], with a kube-rs
+//! implementation and a fake for tests.
 
+pub mod fake;
+
+use anyhow::Result;
+use async_trait::async_trait;
+use futures::stream::BoxStream;
+use model::feed::{ClusterInfo, LogEvent, LogRequest, ObjectRef, Usage, WatchEvent};
+use model::kinds::KindInfo;
+
+#[async_trait]
+pub trait Cluster: Send + Sync {
+    async fn info(&self) -> Result<ClusterInfo>;
+
+    /// Every resource kind the server offers, CRDs included.
+    async fn discover(&self) -> Result<Vec<KindInfo>>;
+
+    /// A live table of `kind` in `namespace` (all namespaces when `None`).
+    /// The stream retries on its own and reports `Stale` while it does.
+    fn watch(&self, kind: &KindInfo, namespace: Option<&str>) -> BoxStream<'static, WatchEvent>;
+
+    async fn describe(&self, object: &ObjectRef) -> Result<String>;
+
+    /// The object as YAML. Secret data stays base64 unless `decode`.
+    async fn yaml(&self, object: &ObjectRef, decode: bool) -> Result<String>;
+
+    /// Containers of a pod, init containers included.
+    async fn containers(&self, namespace: &str, pod: &str) -> Result<Vec<String>>;
+
+    fn logs(&self, request: LogRequest) -> BoxStream<'static, LogEvent>;
+
+    /// `None` when metrics-server is not installed.
+    async fn usage(&self) -> Result<Option<Usage>>;
+}

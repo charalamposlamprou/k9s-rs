@@ -1,0 +1,68 @@
+//! What the cluster sends to the app: plain data, so the app's state machine
+//! can be driven by a fake in tests.
+
+use crate::table::Row;
+
+/// Which object an action or view is about.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ObjectRef {
+    /// `plural` or `plural.group`, as `Registry::resolve` takes it.
+    pub kind: String,
+    pub namespace: Option<String>,
+    pub name: String,
+}
+
+/// One message from a watch on a kind.
+#[derive(Debug, Clone, PartialEq)]
+pub enum WatchEvent {
+    /// The table's columns; sent first, and again if they change.
+    Columns(Vec<String>),
+    /// A complete list, after the first list or a relist: replaces all rows.
+    Replace(Vec<Row>),
+    /// Changes since the last message.
+    Changes {
+        upserts: Vec<Row>,
+        deletes: Vec<String>,
+    },
+    /// The watch broke and is retrying; the rows on screen may be out of date.
+    Stale(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct LogRequest {
+    pub namespace: String,
+    pub pod: String,
+    pub container: Option<String>,
+    pub follow: bool,
+    pub previous: bool,
+    /// Lines from the end to start with.
+    pub tail: Option<i64>,
+}
+
+/// One message from a log stream. Lines carry the server's RFC 3339
+/// timestamp in front, so a stream can resume after the last one it saw.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LogEvent {
+    Lines(Vec<String>),
+    /// The stream broke and is reconnecting.
+    Stale(String),
+    /// The container stopped and the stream is over.
+    Ended,
+}
+
+/// What the header's context block shows.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ClusterInfo {
+    pub context: String,
+    pub cluster: String,
+    pub user: String,
+    pub server_version: String,
+}
+
+/// Cluster-wide CPU and memory use from metrics-server, in percent of
+/// allocatable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Usage {
+    pub cpu: u8,
+    pub mem: u8,
+}
