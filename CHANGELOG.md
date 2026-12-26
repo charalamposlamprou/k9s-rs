@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.9] - 2026-12-26
+
 ### Added
 - `←` / `→` scroll a table's columns sideways, NAME and NAMESPACE pinned;
   `‹` in the header says columns are scrolled away on the left.
@@ -166,7 +168,8 @@ All notable changes to this project are documented here. The format follows
   that carry response bodies or headers are capped whatever `K9SRS_LOG`
   says.
 
-[Unreleased]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.4.8...HEAD
+[Unreleased]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.4.9...HEAD
+[0.4.9]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.4.8...v0.4.9
 [0.4.8]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.4.7...v0.4.8
 [0.4.7]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.4.6...v0.4.7
 [0.4.6]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.4.5...v0.4.6
