@@ -90,6 +90,8 @@ pub struct Table {
     widths: Vec<usize>,
     /// Unpinned columns scrolled out of sight on the left.
     col_offset: usize,
+    /// Where a `ctrl-space` range starts.
+    last_mark: Option<String>,
 }
 
 impl Table {
@@ -283,11 +285,26 @@ impl Table {
     }
 
     pub fn toggle_mark(&mut self) {
-        if let Some(uid) = self.order.get(self.cursor)
-            && !self.marks.remove(uid)
-        {
+        if let Some(uid) = self.order.get(self.cursor) {
+            if !self.marks.remove(uid) {
+                self.marks.insert(uid.clone());
+            }
+            self.last_mark = Some(uid.clone());
+        }
+    }
+
+    /// Marks every row from the last one marked (or toggled) to the cursor;
+    /// with no mark yet, just the cursor's.
+    pub fn mark_range(&mut self) {
+        let from = self.last_mark.as_ref().and_then(|uid| self.order.iter().position(|u| u == uid));
+        let (a, b) = match from {
+            Some(from) => (from.min(self.cursor), from.max(self.cursor)),
+            None => (self.cursor, self.cursor),
+        };
+        for uid in self.order.iter().take(b + 1).skip(a) {
             self.marks.insert(uid.clone());
         }
+        self.last_mark = self.order.get(self.cursor).cloned();
     }
 
     pub fn is_marked(&self, uid: &str) -> bool {
@@ -744,6 +761,20 @@ mod tests {
         t.apply(vec![ev("a", "2h"), ev("b", "30s"), ev("c", "59m")], &[]);
         t.set_recent("LAST SEEN", 3600.0);
         assert_eq!(names(&t), ["b", "c"]);
+    }
+
+    #[test]
+    fn ranges_mark_from_the_last_mark_to_the_cursor() {
+        let mut t = table();
+        t.move_by(1);
+        t.toggle_mark(); // db
+        t.move_by(2);
+        t.mark_range(); // db..pay
+        let marked: Vec<_> = t.marked().map(|r| r.name.clone()).collect();
+        assert_eq!(marked, ["db", "migrate", "pay"]);
+        t.clear_marks();
+        t.mark_range();
+        assert_eq!(t.marked().count(), 1, "the range now starts at the cursor itself");
     }
 
     #[test]

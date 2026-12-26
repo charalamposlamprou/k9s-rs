@@ -91,7 +91,7 @@ Object contents, secrets included, are never written to it.
 | `:ctx`, `:ctx NAME` | contexts, `enter` switches to one; or switch straight to NAME |
 | `[` / `]` / `-` | back / forward through the commands you typed at `:` (up to 50); `-` returns to the view before your last move, and again to come back |
 | `:pulses` | the cluster at a glance: each kind counted by health, and the last hour's warnings |
-| `0` … `5` | all namespaces, or a favourite namespace |
+| `0` … `9` | all namespaces, or one of the recent ones |
 | `↑` `↓` `j` `k`, `pgup` `pgdn`, `g` `G` (`home` `end`) | move |
 | `/regex` | filter rows; `esc` clears it |
 | `/!regex`, `/-f text` | hide the rows that match; match names fuzzily (the letters in order) |
@@ -99,7 +99,7 @@ Object contents, secrets included, are never written to it.
 | `ctrl-z` | faults only (warning and error rows) |
 | `N` `A` `S` `P` `C` `M` | sort by name, age, status, namespace, CPU, memory; again to reverse |
 | `←` / `→` | scroll columns out of sight sideways (`‹` / `›` in the header); NAME and NAMESPACE stay |
-| `space` | mark a row |
+| `space` / `ctrl-space` / `ctrl-\` | mark a row / mark from the last mark to the cursor / clear the marks |
 | `s` | elsewhere: scale (deployments, stateful sets, anything with a scale subresource) |
 | `r` | rollout restart (deployments, stateful sets, daemon sets) |
 | `c` | copy the name (or the marked names; in describe or YAML, the text) |

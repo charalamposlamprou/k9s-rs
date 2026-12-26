@@ -105,7 +105,7 @@ impl App {
             (Code::PageDown, _) | (Code::Char('f'), true) => t.page(1),
             (Code::Home, _) => t.top(),
             (Code::End, _) => t.bottom(),
-            (Code::Char(c @ '0'..='5'), false) => {
+            (Code::Char(c @ '0'..='9'), false) => {
                 let ns = match c.to_digit(10).unwrap_or(0) as usize {
                     0 => None,
                     n => match self.favourites.get(n - 1) {
