@@ -68,6 +68,9 @@ struct TableRow {
 struct RowObject {
     #[serde(default)]
     metadata: ObjectMeta,
+    /// The rest of the object, asked for only for kinds formatted here.
+    #[serde(flatten)]
+    rest: serde_json::Map<String, serde_json::Value>,
 }
 
 /// Which server columns to show, and under what names.
@@ -79,12 +82,27 @@ pub struct Columns {
     /// Where a STATUS worked out from the counts goes (deployments,
     /// stateful sets and daemon sets have none of their own).
     status_at: Option<usize>,
+    /// Rows formatted here from the object, not from the server's cells.
+    custom: Option<super::argo::Custom>,
 }
 
 impl Columns {
     /// kubectl's default columns plus IP and NODE; NAMESPACE first when
     /// listing a namespaced kind across all namespaces.
     pub fn pick(table: &TableObject, all_namespaces: bool, kind: &KindInfo) -> Columns {
+        if let Some(custom) = super::argo::Custom::of(&kind.group, &kind.plural) {
+            let mut names: Vec<String> = custom.columns().iter().map(|c| c.to_string()).collect();
+            if all_namespaces {
+                names.insert(0, "NAMESPACE".into());
+            }
+            return Columns {
+                keep: vec![],
+                names,
+                namespace: all_namespaces,
+                status_at: None,
+                custom: Some(custom),
+            };
+        }
         let keep: Vec<usize> = table
             .column_definitions
             .iter()
@@ -106,7 +124,7 @@ impl Columns {
         } else {
             None
         };
-        Columns { keep, names, namespace: all_namespaces, status_at }
+        Columns { keep, names, namespace: all_namespaces, status_at, custom: None }
     }
 
     pub fn names(&self) -> &[String] {
@@ -129,7 +147,16 @@ impl Columns {
         if self.namespace {
             cells.push(meta.namespace.clone().unwrap_or_default());
         }
-        cells.extend(self.keep.iter().map(|&i| row.cells.get(i).map(cell).unwrap_or_default()));
+        match self.custom {
+            Some(custom) => {
+                let object = row.object.as_ref()?;
+                let mut whole = serde_json::Value::Object(object.rest.clone());
+                whole["metadata"] = serde_json::to_value(meta).unwrap_or_default();
+                cells.extend(custom.cells(&whole));
+            }
+            None => cells
+                .extend(self.keep.iter().map(|&i| row.cells.get(i).map(cell).unwrap_or_default())),
+        }
         if let Some(at) = self.status_at {
             let mut names = self.names.clone();
             names.remove(at);
@@ -267,7 +294,11 @@ async fn list(
 
 pub fn watch(client: Client, kind: KindInfo, scope: Scope) -> BoxStream<'static, WatchEvent> {
     let path = path(&kind, scope.namespace.as_deref());
-    let selectors = selectors(&scope);
+    let mut selectors = selectors(&scope);
+    // Kinds formatted here need the whole object in each row.
+    if super::argo::Custom::of(&kind.group, &kind.plural).is_some() {
+        selectors.push_str("&includeObject=Object");
+    }
     let all_namespaces = kind.namespaced && scope.namespace.is_none();
     async_stream::stream! {
         let mut backoff = Duration::from_secs(1);

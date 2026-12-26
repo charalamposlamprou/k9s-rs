@@ -1,5 +1,6 @@
 //! The real cluster, through kube-rs.
 
+mod argo;
 mod describe;
 mod discovery;
 mod explain;

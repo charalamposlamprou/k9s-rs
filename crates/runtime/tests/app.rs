@@ -1657,3 +1657,18 @@ async fn pulses_tiles_take_the_cursor_and_open_their_kind_with_faults() {
     assert_eq!(h.app.crumbs(), ["pods"]);
     assert_eq!(h.app.top_table().unwrap().table.filter_text(), "^checkout-6c4f9b-lw8rd$");
 }
+
+#[tokio::test]
+async fn argo_apps_are_coloured_by_health_sync_and_last_sync() {
+    let mut h = Harness::demo().await;
+    h.command("app argocd").await;
+    let table = &h.app.top_table().unwrap().table;
+    let health = |name: &str| table.rows().find(|r| r.name == name).unwrap().health;
+    assert_eq!(health("shop-web"), model::health::Health::Ok);
+    assert_eq!(health("shop-cart"), model::health::Health::Error, "a failed last sync");
+    h.command("ro shop").await;
+    assert_eq!(
+        h.app.top_table().unwrap().table.selected().unwrap().health,
+        model::health::Health::Warn
+    );
+}

@@ -169,7 +169,26 @@ waiting for restart —`;
 `/text` keep matching lines, `!` only warnings and errors (by the level word,
 a logfmt `level=` or a JSON `"level"`); `esc` clears them.
 
-## Config
+## Argo CD and Argo Rollouts
+
+Everything is read from the Kubernetes objects: k9s-rs never calls Argo CD's
+API server or git.
+
+When the cluster serves `applications.argoproj.io`, `:applications` (or
+`:app`) lists Argo CD Applications wherever they live (`-A` works): SYNC and
+HEALTH, REVISION (a commit's first 7), AUTO-SYNC (`on`, `on+prune+heal`,
+`off`), the LAST SYNC's result and its message. A failed latest sync makes the
+row an error until one succeeds; Degraded or Missing is an error, Progressing,
+Suspended or OutOfSync a warning.
+
+When `rollouts.argoproj.io` is served, `:rollouts` (or `:ro`) lists Argo
+Rollouts: STRATEGY, STATUS (Paused amber, Degraded red), the canary's STEP and
+WEIGHT, READY and IMAGE. `enter` shows a Rollout's pods, as for a Deployment.
+
+`scripts/dev-argo.sh` adds minimal Argo CRDs and a few Applications and a
+Rollout to the dev cluster (no Argo running; `down` removes them).
+
+
 
 `~/.config/k9s-rs/config.toml` (or under `$XDG_CONFIG_HOME`), all optional:
 
