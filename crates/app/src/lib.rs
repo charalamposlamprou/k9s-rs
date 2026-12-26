@@ -81,6 +81,12 @@ pub enum Effect {
     SwitchContext(String),
     /// Text for the clipboard.
     Copy(String),
+    /// Hand the terminal to a shell in the container until it ends.
+    Shell {
+        namespace: String,
+        pod: String,
+        container: String,
+    },
     Delete {
         id: Id,
         objects: Vec<ObjectRef>,
@@ -116,6 +122,13 @@ pub struct Startup {
     pub notice: Option<String>,
 }
 
+/// What a container is picked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContainerUse {
+    Logs,
+    Shell,
+}
+
 // One per view on the stack; boxing would buy nothing.
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone)]
@@ -128,10 +141,11 @@ pub enum Source {
         watch: Id,
     },
     Contexts,
-    /// Picking a container for logs.
+    /// Picking a container for logs or a shell.
     Containers {
         namespace: String,
         pod: String,
+        purpose: ContainerUse,
     },
 }
 
@@ -318,7 +332,7 @@ pub struct App {
     last_kind: String,
     next_id: Id,
     /// A containers request for `l`: (id, namespace, pod).
-    pending_containers: Option<(Id, String, String)>,
+    pending_containers: Option<(Id, String, String, ContainerUse)>,
     ticks: u64,
     discovered: bool,
 }
@@ -468,7 +482,8 @@ impl App {
         match self.stack.last() {
             Some(View::Table(t)) => match &t.source {
                 Source::Contexts => vec![("enter", "Switch")],
-                Source::Containers { .. } => vec![("enter", "Logs")],
+                Source::Containers { purpose: ContainerUse::Logs, .. } => vec![("enter", "Logs")],
+                Source::Containers { purpose: ContainerUse::Shell, .. } => vec![("enter", "Shell")],
                 Source::Kind { kind, .. }
                     if kind.plural == "namespaces" && kind.group.is_empty() =>
                 {
@@ -478,6 +493,9 @@ impl App {
                     let mut hints = vec![("d", "Describe"), ("y", "YAML")];
                     if is_pods(kind) {
                         hints.push(("l", "Logs"));
+                        if !self.readonly {
+                            hints.push(("s", "Shell"));
+                        }
                     }
                     if kind.plural != "events" {
                         hints.push(("e", "Events"));
@@ -599,10 +617,10 @@ impl App {
             (Code::Enter, _) => return self.enter(),
             (Code::Char('d'), false) => return self.open_text(TextKind::Describe),
             (Code::Char('y'), false) => return self.open_text(TextKind::Yaml),
-            (Code::Char('l'), false) => return self.ask_containers(),
+            (Code::Char('l'), false) => return self.ask_containers(ContainerUse::Logs),
             (Code::Char('e'), false) => return self.open_events(),
             (Code::Char('d'), true) => return self.ask_delete(),
-            (Code::Char('s'), false) => return self.ask_scale(),
+            (Code::Char('s'), false) => return self.shell_or_scale(),
             (Code::Char('r'), false) => return self.ask_restart(),
             (Code::Char('c'), false) => return self.copy_names(),
             (Code::Esc, _) => {
@@ -910,11 +928,18 @@ impl App {
                 let last = self.last_kind.clone();
                 self.command(&last)
             }
-            Source::Containers { namespace, pod } => {
+            Source::Containers { namespace, pod, purpose } => {
                 let several = view.table.total() > 1;
                 let (namespace, pod, container) =
                     (namespace.clone(), pod.clone(), row.name.clone());
-                self.open_logs(namespace, pod, container, several)
+                match purpose {
+                    ContainerUse::Logs => self.open_logs(namespace, pod, container, several),
+                    ContainerUse::Shell => {
+                        let mut effects = self.pop_view();
+                        effects.push(Effect::Shell { namespace, pod, container });
+                        effects
+                    }
+                }
             }
             Source::Kind { .. } => self.open_text(TextKind::Describe),
         }
@@ -943,8 +968,8 @@ impl App {
 
     // ----- logs -----
 
-    /// `l` on a pod: find its containers first.
-    fn ask_containers(&mut self) -> Vec<Effect> {
+    /// `l` or `s` on a pod: find its containers first.
+    fn ask_containers(&mut self, purpose: ContainerUse) -> Vec<Effect> {
         let Some(View::Table(view)) = self.stack.last() else { return vec![] };
         let (Some(kind), Some(row)) = (view.kind(), view.table.selected()) else { return vec![] };
         if !is_pods(kind) {
@@ -953,14 +978,29 @@ impl App {
         let namespace = row.namespace.clone().unwrap_or_default();
         let pod = row.name.clone();
         let id = self.next_id();
-        self.pending_containers = Some((id, namespace.clone(), pod.clone()));
+        self.pending_containers = Some((id, namespace.clone(), pod.clone(), purpose));
         vec![Effect::Containers { id, namespace, pod }]
     }
 
+    /// `s`: a shell for pods, scaling for the rest.
+    fn shell_or_scale(&mut self) -> Vec<Effect> {
+        let pods = self.top_table().and_then(|t| t.kind()).is_some_and(is_pods);
+        if !pods {
+            return self.ask_scale();
+        }
+        if self.readonly {
+            self.flash_warn(format!("{} is read-only: no shells", self.info.context));
+            return vec![];
+        }
+        self.ask_containers(ContainerUse::Shell)
+    }
+
     fn containers_event(&mut self, id: Id, result: Result<Vec<String>, String>) -> Vec<Effect> {
-        let Some((pending, namespace, pod)) = self.pending_containers.take() else { return vec![] };
+        let Some((pending, namespace, pod, purpose)) = self.pending_containers.take() else {
+            return vec![];
+        };
         if pending != id {
-            self.pending_containers = Some((pending, namespace, pod));
+            self.pending_containers = Some((pending, namespace, pod, purpose));
             return vec![];
         }
         match result {
@@ -974,21 +1014,30 @@ impl App {
             }
             Ok(mut containers) if containers.len() == 1 => {
                 let container = containers.remove(0);
-                self.open_logs(namespace, pod, container, false)
+                match purpose {
+                    ContainerUse::Logs => self.open_logs(namespace, pod, container, false),
+                    ContainerUse::Shell => vec![Effect::Shell { namespace, pod, container }],
+                }
             }
             Ok(containers) => {
-                self.push_container_picker(namespace, pod, containers);
+                self.push_container_picker(namespace, pod, containers, purpose);
                 vec![]
             }
         }
     }
 
-    fn push_container_picker(&mut self, namespace: String, pod: String, containers: Vec<String>) {
+    fn push_container_picker(
+        &mut self,
+        namespace: String,
+        pod: String,
+        containers: Vec<String>,
+        purpose: ContainerUse,
+    ) {
         let mut table = Table::new(vec!["NAME".to_string()]);
         let rows =
             containers.into_iter().map(|c| Row::new(c.clone(), None, c.clone(), vec![c])).collect();
         table.apply(rows, &[]);
-        let source = Source::Containers { namespace, pod };
+        let source = Source::Containers { namespace, pod, purpose };
         self.stack.push(View::Table(TableView { source, table, stale: None, loading: false }));
         self.resize_viewports();
     }
@@ -1062,7 +1111,8 @@ impl App {
                 let (namespace, pod) = (view.namespace.clone(), view.pod.clone());
                 let mut effects = self.pop_view();
                 let id = self.next_id();
-                self.pending_containers = Some((id, namespace.clone(), pod.clone()));
+                self.pending_containers =
+                    Some((id, namespace.clone(), pod.clone(), ContainerUse::Logs));
                 effects.push(Effect::Containers { id, namespace, pod });
                 return effects;
             }
@@ -1288,6 +1338,7 @@ fn help_lines() -> Vec<String> {
         "  :ns            namespaces",
         "  d  y           describe, YAML",
         "  l              logs of a pod",
+        "  s              shell into a pod's container (exit to come back)",
         "  e              events about the object",
         "  0-5            namespace: all, favourites",
         "",

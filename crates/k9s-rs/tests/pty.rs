@@ -70,10 +70,15 @@ impl Session {
 
     /// Waits until the output, escape sequences removed, contains `needle`.
     fn wait_for(&mut self, needle: &str, timeout: Duration) -> bool {
+        self.wait_for_after(0, needle, timeout)
+    }
+
+    /// Like `wait_for`, looking only at output after byte `from`.
+    fn wait_for_after(&mut self, from: usize, needle: &str, timeout: Duration) -> bool {
         let end = Instant::now() + timeout;
         while Instant::now() < end {
             self.pump();
-            if plain(&self.seen).contains(needle) {
+            if plain(&self.seen[from.min(self.seen.len())..]).contains(needle) {
                 return true;
             }
             std::thread::sleep(Duration::from_millis(20));
@@ -152,4 +157,32 @@ fn exits_when_the_terminal_goes_away() {
         s.wait_exit(Duration::from_secs(5)).expect("still running after its terminal went away");
     // Not killed by an abort while giving back a terminal that is gone.
     assert!(status.success(), "{status:?}");
+}
+
+#[test]
+fn a_shell_borrows_the_terminal_and_gives_it_back() {
+    let mut s = Session::start();
+    assert!(s.wait_for("Pods(shop)", Duration::from_secs(10)));
+    s.send(b"/web-5f6d8c-7\r");
+    s.send(b"s");
+    assert!(
+        s.wait_for("fake shell in shop/web-5f6d8c-7tq9b:web", Duration::from_secs(5)),
+        "{}",
+        plain(&s.seen)
+    );
+    s.send(b"hello\r");
+    assert!(s.wait_for("you said: hello", Duration::from_secs(5)), "{}", plain(&s.seen));
+    let before = s.seen.len();
+    s.send(b"exit\r");
+    assert!(
+        s.wait_for("Shell in web-5f6d8c-7tq9b ended", Duration::from_secs(5)),
+        "{}",
+        plain(&s.seen)
+    );
+    // The whole view comes back, not just what changed while it was away.
+    assert!(s.wait_for_after(before, "Pods(shop)", Duration::from_secs(5)), "view not redrawn");
+    assert!(s.wait_for_after(before, "Context:", Duration::from_secs(1)), "header not redrawn");
+    s.send(b"q");
+    let status = s.wait_exit(Duration::from_secs(5)).expect("did not exit on q");
+    assert!(status.success());
 }

@@ -18,6 +18,10 @@ All notable changes to this project are documented here. The format follows
 - Copy with `c`: the selected name, the marked names, or a describe or
   YAML view's text, to the system clipboard and through OSC 52 (so it
   works over SSH and in tmux).
+- Shell with `s` on a pod (a container picker when it has several): bash
+  where the image has it, else sh, through the API server directly (no
+  kubectl needed). The terminal size follows the window; `exit` comes back.
+  Not offered in read-only contexts.
 
 ## [0.1.0] - 2026-12-26
 

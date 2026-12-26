@@ -1,7 +1,11 @@
 //! The terminal loop: keys from an input thread, cluster events from the
 //! runner, a one-second tick; one frame drawn per batch of events. Ends on
-//! quit, on a signal, or when the terminal goes away.
+//! quit, on a signal, or when the terminal goes away. A shell borrows the
+//! terminal until it ends.
 
+use std::io::Write;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
@@ -9,6 +13,7 @@ use app::{App, Effect, Event};
 use crossterm::event::Event as TermEvent;
 use ratatui::DefaultTerminal;
 use runtime::Runner;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use ui::Theme;
 
@@ -18,43 +23,81 @@ use crate::{clipboard, keymap};
 #[derive(Debug)]
 pub struct Stop(pub String);
 
+/// How the input thread reads: parsed keys for the UI, or raw bytes for a
+/// shell.
+const KEYS: u8 = 0;
+const RAW: u8 = 1;
+
+/// How long the input thread waits before looking at its mode again.
+const INPUT_POLL: Duration = Duration::from_millis(50);
+
+struct Input {
+    /// The mode asked for.
+    mode: Arc<AtomicU8>,
+    /// The mode the thread is reading in, once it has seen the request.
+    current: Arc<AtomicU8>,
+    raw: UnboundedReceiver<Vec<u8>>,
+}
+
+impl Input {
+    /// Switches mode and waits until the thread reads that way, so no byte
+    /// meant for a shell is taken as a key (or the other way round).
+    async fn switch(&self, mode: u8) {
+        self.mode.store(mode, Ordering::SeqCst);
+        for _ in 0..40 {
+            if self.current.load(Ordering::SeqCst) == mode {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tracing::warn!("input thread did not switch to mode {mode}");
+    }
+}
+
+struct Term<'t> {
+    terminal: &'t mut DefaultTerminal,
+    app: App,
+    runner: Runner,
+    input: Input,
+    stop: UnboundedReceiver<Stop>,
+    quit: bool,
+}
+
 pub async fn run(
     terminal: &mut DefaultTerminal,
-    mut app: App,
-    mut runner: Runner,
+    app: App,
+    runner: Runner,
     first: Vec<Effect>,
     events_tx: UnboundedSender<Event>,
     mut events: UnboundedReceiver<Event>,
     theme: Theme,
 ) -> Result<()> {
-    let (stop_tx, mut stop) = mpsc::unbounded_channel::<Stop>();
-    spawn_input(events_tx, stop_tx.clone());
+    let (stop_tx, stop) = mpsc::unbounded_channel::<Stop>();
+    let input = spawn_input(events_tx, stop_tx.clone());
     spawn_signals(stop_tx);
 
     let size = terminal.size()?;
-    let mut quit =
-        apply(&mut app, &mut runner, Event::Resize { width: size.width, height: size.height });
+    let mut term = Term { terminal, app, runner, input, stop, quit: false };
+    term.apply(Event::Resize { width: size.width, height: size.height }).await;
     for effect in first {
-        quit |= !runner.run(effect);
+        term.quit |= !term.runner.run(effect);
     }
     let mut ticker = tokio::time::interval(Duration::from_secs(1));
-    while !quit {
-        if let Err(e) = terminal.draw(|f| ui::draw(f, &app, &theme)) {
+    while !term.quit {
+        if let Err(e) = term.terminal.draw(|f| ui::draw(f, &term.app, &theme)) {
             tracing::info!("terminal gone while drawing: {e}");
             break;
         }
         tokio::select! {
             Some(event) = events.recv() => {
-                quit |= apply(&mut app, &mut runner, event);
+                term.apply(event).await;
                 // Take everything already waiting before the next frame.
                 while let Ok(event) = events.try_recv() {
-                    quit |= apply(&mut app, &mut runner, event);
+                    term.apply(event).await;
                 }
             }
-            _ = ticker.tick() => {
-                quit |= apply(&mut app, &mut runner, Event::Tick { now: now() });
-            }
-            Some(Stop(why)) = stop.recv() => {
+            _ = ticker.tick() => term.apply(Event::Tick { now: now() }).await,
+            Some(Stop(why)) = term.stop.recv() => {
                 tracing::info!("stopping: {why}");
                 break;
             }
@@ -63,26 +106,134 @@ pub async fn run(
     Ok(())
 }
 
-/// Runs one event through the app. True when the app asked to quit.
-fn apply(app: &mut App, runner: &mut Runner, event: Event) -> bool {
-    let mut quit = false;
-    let mut effects = app.update(event);
-    while !effects.is_empty() {
-        let mut more = Vec::new();
-        for effect in effects {
-            match effect {
-                // The terminal is ours: copying happens here, not in the runner.
-                Effect::Copy(text) => {
-                    if let Err(e) = clipboard::copy(&text) {
-                        more.extend(app.update(Event::Done(0, Err(e))));
+impl Term<'_> {
+    /// Runs one event through the app and carries out what it asks.
+    async fn apply(&mut self, event: Event) {
+        let mut effects = self.app.update(event);
+        while !effects.is_empty() {
+            let mut more = Vec::new();
+            for effect in effects {
+                // The terminal is ours: copying and shells happen here, not
+                // in the runner.
+                let done = match effect {
+                    Effect::Copy(text) => clipboard::copy(&text).err().map(Err),
+                    Effect::Shell { namespace, pod, container } => {
+                        Some(self.shell(&namespace, &pod, &container).await)
+                    }
+                    effect => {
+                        self.quit |= !self.runner.run(effect);
+                        None
+                    }
+                };
+                if let Some(result) = done {
+                    more.extend(self.app.update(Event::Done(0, result)));
+                }
+            }
+            effects = more;
+        }
+    }
+
+    /// Gives the terminal to a shell in the container until it ends.
+    async fn shell(
+        &mut self,
+        namespace: &str,
+        pod: &str,
+        container: &str,
+    ) -> Result<String, String> {
+        let mut out = std::io::stdout();
+        let _ = crossterm::execute!(
+            out,
+            crossterm::terminal::LeaveAlternateScreen,
+            crossterm::cursor::Show
+        );
+        let _ = write!(
+            out,
+            "\r\nk9s-rs: shell in {namespace}/{pod}:{container}; exit to come back\r\n"
+        );
+        let _ = out.flush();
+        let result = match self.runner.cluster().shell(namespace, pod, container).await {
+            Ok(session) => self.pump(session).await,
+            Err(e) => Err(format!("shell failed: {e:#}")),
+        };
+        let _ = crossterm::execute!(
+            out,
+            crossterm::terminal::EnterAlternateScreen,
+            crossterm::terminal::Clear(crossterm::terminal::ClearType::All),
+            crossterm::cursor::Hide
+        );
+        // ratatui still holds the last frame and would draw only what
+        // changed. Terminal::clear asks the terminal for the cursor position,
+        // whose answer our input thread would take as keys; drawing a blank
+        // frame instead makes the next frame draw in full.
+        let _ = self.terminal.draw(|f| f.render_widget(ratatui::widgets::Clear, f.area()));
+        result.map(|()| format!("Shell in {pod} ended"))
+    }
+
+    async fn pump(&mut self, mut session: cluster::Session) -> Result<(), String> {
+        self.input.switch(RAW).await;
+        while self.input.raw.try_recv().is_ok() {}
+        if let Ok((width, height)) = crossterm::terminal::size() {
+            let _ = session.resize.send((width, height));
+        }
+        let mut resized = window_changes();
+        let mut out = std::io::stdout();
+        let mut buf = vec![0u8; 8192];
+        let result = loop {
+            tokio::select! {
+                Some(bytes) = self.input.raw.recv() => {
+                    if session.input.write_all(&bytes).await.is_err() || session.input.flush().await.is_err() {
+                        break Ok(());
                     }
                 }
-                effect => quit |= !runner.run(effect),
+                read = session.output.read(&mut buf) => match read {
+                    Ok(0) | Err(_) => {
+                        tracing::debug!("shell output ended");
+                        break Ok(());
+                    }
+                    Ok(n) => {
+                        let _ = out.write_all(&buf[..n]);
+                        let _ = out.flush();
+                    }
+                },
+                Some(()) = resized.recv() => {
+                    if let Ok(size) = crossterm::terminal::size() {
+                        let _ = session.resize.send(size);
+                    }
+                }
+                done = &mut session.done => {
+                    tracing::debug!("shell process ended");
+                    break done.map_err(|e| format!("shell: {e:#}"));
+                }
+                Some(Stop(why)) = self.stop.recv() => {
+                    tracing::info!("stopping during a shell: {why}");
+                    self.quit = true;
+                    break Ok(());
+                }
             }
-        }
-        effects = more;
+        };
+        self.input.switch(KEYS).await;
+        tracing::debug!("shell over: {result:?}");
+        result
     }
-    quit
+}
+
+/// Window size changes while a shell has the terminal.
+fn window_changes() -> UnboundedReceiver<()> {
+    let (tx, rx) = mpsc::unbounded_channel();
+    #[cfg(unix)]
+    if let Ok(mut s) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::window_change())
+    {
+        tokio::spawn(async move {
+            while s.recv().await.is_some() {
+                if tx.send(()).is_err() {
+                    break;
+                }
+            }
+        });
+    }
+    #[cfg(not(unix))]
+    drop(tx);
+    rx
 }
 
 /// Gives the terminal back. Errors are ignored: the terminal may be gone,
@@ -98,32 +249,74 @@ fn now() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
 }
 
-/// Terminal input on its own thread: `read` blocks. A read error means the
-/// terminal is gone.
-fn spawn_input(events: UnboundedSender<Event>, stop: UnboundedSender<Stop>) {
+/// Terminal input on its own thread. In key mode it parses keys for the UI;
+/// in raw mode it passes bytes through for a shell. A read error or end of
+/// input means the terminal is gone.
+fn spawn_input(events: UnboundedSender<Event>, stop: UnboundedSender<Stop>) -> Input {
+    let mode = Arc::new(AtomicU8::new(KEYS));
+    let current = Arc::new(AtomicU8::new(KEYS));
+    let (raw_tx, raw) = mpsc::unbounded_channel();
+    let (thread_mode, thread_current) = (mode.clone(), current.clone());
     std::thread::spawn(move || {
+        let gone = |why: String| {
+            let _ = stop.send(Stop(why));
+        };
         loop {
-            match crossterm::event::read() {
-                Ok(TermEvent::Key(k)) => {
-                    if let Some(key) = keymap::key(k)
-                        && events.send(Event::Key(key)).is_err()
-                    {
-                        return;
+            let mode = thread_mode.load(Ordering::SeqCst);
+            thread_current.store(mode, Ordering::SeqCst);
+            if mode == RAW {
+                match read_raw() {
+                    Ok(Some(bytes)) => {
+                        let _ = raw_tx.send(bytes);
                     }
+                    Ok(None) => {}
+                    Err(why) => return gone(why),
                 }
+                continue;
+            }
+            match crossterm::event::poll(INPUT_POLL) {
+                Ok(false) => continue,
+                Ok(true) => {}
+                Err(e) => return gone(format!("terminal input failed: {e}")),
+            }
+            let sent = match crossterm::event::read() {
+                Ok(TermEvent::Key(k)) => match keymap::key(k) {
+                    Some(key) => events.send(Event::Key(key)).is_ok(),
+                    None => true,
+                },
                 Ok(TermEvent::Resize(width, height)) => {
-                    if events.send(Event::Resize { width, height }).is_err() {
-                        return;
-                    }
+                    events.send(Event::Resize { width, height }).is_ok()
                 }
-                Ok(_) => {}
-                Err(e) => {
-                    let _ = stop.send(Stop(format!("terminal input failed: {e}")));
-                    return;
-                }
+                Ok(_) => true,
+                Err(e) => return gone(format!("terminal input failed: {e}")),
+            };
+            if !sent {
+                return;
             }
         }
     });
+    Input { mode, current, raw }
+}
+
+/// Bytes from stdin if any arrive within the poll interval.
+fn read_raw() -> Result<Option<Vec<u8>>, String> {
+    use rustix::event::{PollFd, PollFlags, Timespec};
+    let stdin = std::io::stdin();
+    let mut fds = [PollFd::new(&stdin, PollFlags::IN)];
+    let timeout = Timespec { tv_sec: 0, tv_nsec: INPUT_POLL.as_nanos() as _ };
+    match rustix::event::poll(&mut fds, Some(&timeout)) {
+        Ok(0) => return Ok(None),
+        Ok(_) => {}
+        Err(rustix::io::Errno::INTR) => return Ok(None),
+        Err(e) => return Err(format!("terminal input failed: {e}")),
+    }
+    let mut buf = [0u8; 4096];
+    match rustix::io::read(&stdin, &mut buf) {
+        Ok(0) => Err("terminal input ended".into()),
+        Ok(n) => Ok(Some(buf[..n].to_vec())),
+        Err(rustix::io::Errno::INTR | rustix::io::Errno::AGAIN) => Ok(None),
+        Err(e) => Err(format!("terminal input failed: {e}")),
+    }
 }
 
 #[cfg(unix)]

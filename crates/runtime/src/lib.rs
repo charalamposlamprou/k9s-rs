@@ -32,7 +32,8 @@ impl Runner {
         Runner { cluster: Arc::new(RwLock::new(cluster)), connect, events, streams: HashMap::new() }
     }
 
-    fn cluster(&self) -> Arc<dyn Cluster> {
+    /// The cluster in use now; it changes with the context.
+    pub fn cluster(&self) -> Arc<dyn Cluster> {
         self.cluster.read().expect("cluster lock").clone()
     }
 
@@ -43,7 +44,7 @@ impl Runner {
         match effect {
             Effect::Quit => return false,
             // The binary copies; there is nothing to do against a cluster.
-            Effect::Copy(_) => {}
+            Effect::Copy(_) | Effect::Shell { .. } => {}
             Effect::Info => {
                 tokio::spawn(async move {
                     let info = cluster.info().await.map_err(|e| format!("{e:#}"));
