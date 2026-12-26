@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.27] - 2026-12-26
+
 ### Added
 - `e` edits the selected object in `$KUBE_EDITOR`, `$EDITOR` or `vi`, as
   `kubectl edit` does: a refusal reopens the editor with the server's reason.
@@ -286,7 +288,8 @@ All notable changes to this project are documented here. The format follows
   that carry response bodies or headers are capped whatever `K9SRS_LOG`
   says.
 
-[Unreleased]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.4.26...HEAD
+[Unreleased]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.4.27...HEAD
+[0.4.27]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.4.26...v0.4.27
 [0.4.26]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.4.25...v0.4.26
 [0.4.25]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.4.24...v0.4.25
 [0.4.24]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.4.23...v0.4.24
