@@ -6,6 +6,11 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- CPU and MEM columns for pods and nodes when metrics-server is there,
+  polled every 15 s while the table is on top, kept through watch updates,
+  and sorted by amount with `C` and `M`.
+
 ## [0.4.10] - 2026-12-26
 
 ### Added

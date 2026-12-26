@@ -123,6 +123,30 @@ impl Table {
         &self.columns
     }
 
+    /// Appends columns the server does not send (CPU, MEM), keeping the
+    /// rows; their cells start empty.
+    pub fn add_columns(&mut self, names: &[&str]) {
+        let new: Vec<String> = names
+            .iter()
+            .filter(|n| !self.columns.iter().any(|c| c == *n))
+            .map(|n| n.to_string())
+            .collect();
+        if new.is_empty() {
+            return;
+        }
+        self.columns.extend(new);
+        let width = self.columns.len();
+        for row in self.rows.values_mut() {
+            row.cells.resize(width, String::new());
+        }
+        self.refresh();
+    }
+
+    /// Every row, in no order.
+    pub fn rows(&self) -> impl Iterator<Item = &Row> {
+        self.rows.values()
+    }
+
     /// The AGE column, drawn from each row's creation time.
     pub fn age_column(&self) -> Option<usize> {
         self.age_column
@@ -470,6 +494,14 @@ fn compare_cells(x: &str, y: &str) -> Ordering {
 
 fn cell_value(s: &str) -> Option<f64> {
     let s = s.trim();
+    // Memory amounts: `128Mi`, `2Gi`.
+    for (suffix, scale) in
+        [("Ki", 1024.0), ("Mi", 1048576.0), ("Gi", 1073741824.0), ("Ti", 1099511627776.0)]
+    {
+        if let Some(n) = s.strip_suffix(suffix).and_then(|n| n.parse::<f64>().ok()) {
+            return Some(n * scale);
+        }
+    }
     // "27 (3m ago)" restarts
     let s = s.split_once(' ').map_or(s, |(head, _)| head);
     if let Ok(n) = s.parse::<f64>() {
@@ -775,6 +807,16 @@ mod tests {
         t.clear_marks();
         t.mark_range();
         assert_eq!(t.marked().count(), 1, "the range now starts at the cursor itself");
+    }
+
+    #[test]
+    fn added_columns_keep_the_rows_and_memory_sorts_by_amount() {
+        let mut t = table();
+        t.add_columns(&["MEM"]);
+        assert_eq!((t.total(), t.columns().len()), (5, 6));
+        assert!(t.visible().all(|r| r.cells.len() == 6 && r.cells[5].is_empty()));
+        assert_eq!(compare_cells("512Mi", "2Gi"), Ordering::Less);
+        assert_eq!(compare_cells("64Mi", "128Mi"), Ordering::Less);
     }
 
     #[test]

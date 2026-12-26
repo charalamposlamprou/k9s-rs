@@ -91,7 +91,13 @@ impl App {
         let id = self.next_id();
         let source =
             Source::Kind { kind: kind.clone(), scope: scope.clone(), about: None, watch: id };
-        let view = TableView { source, table: Table::default(), stale: None, loading: true };
+        let view = TableView {
+            source,
+            table: Table::default(),
+            stale: None,
+            metrics: None,
+            loading: true,
+        };
         (view, Effect::Watch { id, kind, scope })
     }
 

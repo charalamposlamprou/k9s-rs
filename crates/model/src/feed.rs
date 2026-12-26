@@ -67,6 +67,23 @@ pub struct ClusterInfo {
     pub server_version: String,
 }
 
+/// What metrics-server says one pod or node uses now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Metric {
+    /// `None` for nodes.
+    pub namespace: Option<String>,
+    pub name: String,
+    pub cpu_millis: u64,
+    pub mem_bytes: u64,
+}
+
+/// Which objects to ask metrics-server about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MetricsOf {
+    Pods,
+    Nodes,
+}
+
 /// Cluster-wide CPU and memory use from metrics-server, in percent of
 /// allocatable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -135,6 +135,16 @@ impl Runner {
                     let _ = tx.send(Event::Done(id, result));
                 });
             }
+            Effect::Metrics { id, of, namespace } => {
+                tokio::spawn(async move {
+                    let metrics =
+                        cluster.metrics(of, namespace.as_deref()).await.unwrap_or_else(|e| {
+                            tracing::debug!("metrics: {e:#}");
+                            None
+                        });
+                    let _ = tx.send(Event::Metrics(id, metrics));
+                });
+            }
             Effect::Selector { id, object } => {
                 tokio::spawn(async move {
                     let selector = cluster.selector(&object).await.map_err(|e| format!("{e:#}"));

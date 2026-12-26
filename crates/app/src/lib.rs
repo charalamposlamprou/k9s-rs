@@ -9,7 +9,9 @@ pub mod pulses;
 
 use std::collections::HashMap;
 
-use model::feed::{ClusterInfo, LogEvent, LogRequest, ObjectRef, Scope, Usage, WatchEvent};
+use model::feed::{
+    ClusterInfo, LogEvent, LogRequest, Metric, MetricsOf, ObjectRef, Scope, Usage, WatchEvent,
+};
 use model::kinds::{KindInfo, Registry, Suggestion};
 use model::logs::LogBuffer;
 use model::table::{Row, Table};
@@ -51,6 +53,9 @@ pub enum Event {
     /// An action finished: what to flash.
     Done(Id, Result<String, String>),
     Ports(Id, Result<Vec<u16>, String>),
+    /// Metrics for the table whose watch is `Id`; `None` without
+    /// metrics-server.
+    Metrics(Id, Option<Vec<Metric>>),
     /// A workload's or service's label selector, for its pods.
     Selector(Id, Result<Option<String>, String>),
     /// A port-forward is listening, or could not start.
@@ -99,6 +104,12 @@ pub enum Effect {
     Selector {
         id: Id,
         object: ObjectRef,
+    },
+    /// Ask metrics-server; the answer comes back with the table's watch id.
+    Metrics {
+        id: Id,
+        of: MetricsOf,
+        namespace: Option<String>,
     },
     /// Listen on localhost:`local` and forward each connection to the pod.
     Forward {
@@ -214,9 +225,44 @@ pub struct TableView {
     pub stale: Option<String>,
     /// No list has arrived yet.
     pub loading: bool,
+    /// CPU and MEM cells by (namespace, name), once metrics-server answered.
+    pub metrics: Option<MetricCells>,
 }
 
+/// CPU and MEM cells of each pod or node, by (namespace, name).
+pub type MetricCells = HashMap<(Option<String>, String), [String; 2]>;
+
+/// The columns metrics add to pods and nodes.
+const METRIC_COLUMNS: [&str; 2] = ["CPU", "MEM"];
+/// Ticks between metrics polls (metrics-server has no watch).
+const METRICS_TICKS: u64 = 15;
+
 impl TableView {
+    /// Pods or nodes: the kinds metrics-server measures.
+    fn metrics_of(&self) -> Option<MetricsOf> {
+        let kind = self.kind()?;
+        match (kind.group.as_str(), kind.plural.as_str()) {
+            ("", "pods") => Some(MetricsOf::Pods),
+            ("", "nodes") => Some(MetricsOf::Nodes),
+            _ => None,
+        }
+    }
+
+    /// Fills the metric cells of `rows` from the last metrics.
+    fn with_metrics(&self, mut rows: Vec<Row>) -> Vec<Row> {
+        let Some(metrics) = &self.metrics else { return rows };
+        for row in &mut rows {
+            let key = (row.namespace.clone(), row.name.clone());
+            let cells = metrics.get(&key).cloned().unwrap_or_default();
+            let mut new = row.cells.clone();
+            new.extend(cells);
+            *row = Row::new(row.uid.clone(), row.namespace.clone(), row.name.clone(), new)
+                .with_created(row.created)
+                .with_owner(row.owner.clone());
+        }
+        rows
+    }
+
     pub fn kind(&self) -> Option<&KindInfo> {
         match &self.source {
             Source::Kind { kind, .. } => Some(kind),
@@ -500,7 +546,14 @@ impl App {
                 if self.flash.as_ref().is_some_and(|f| f.expires <= self.ticks) {
                     self.flash = None;
                 }
-                if self.ticks.is_multiple_of(USAGE_TICKS) { vec![Effect::Usage] } else { vec![] }
+                let mut effects = Vec::new();
+                if self.ticks.is_multiple_of(USAGE_TICKS) {
+                    effects.push(Effect::Usage);
+                }
+                if self.ticks.is_multiple_of(METRICS_TICKS) {
+                    effects.extend(self.top_table().and_then(metrics_effect));
+                }
+                effects
             }
             Event::Info(Ok(info)) => {
                 self.info = info;
@@ -536,10 +589,7 @@ impl App {
                 self.flash_error(format!("discovery failed: {e}"));
                 vec![]
             }
-            Event::Watch(id, event) => {
-                self.watch_event(id, event);
-                vec![]
-            }
+            Event::Watch(id, event) => self.watch_event(id, event),
             Event::Text(id, result) => {
                 self.text_event(id, result);
                 vec![]
@@ -568,6 +618,10 @@ impl App {
                 vec![]
             }
             Event::Selector(id, result) => self.selector_event(id, result),
+            Event::Metrics(id, metrics) => {
+                self.metrics_event(id, metrics);
+                vec![]
+            }
             Event::Ports(id, result) => {
                 self.ports_event(id, result);
                 vec![]
@@ -1142,6 +1196,7 @@ impl App {
             source: Source::Contexts,
             table,
             stale: None,
+            metrics: None,
             loading: false,
         }));
         self.resize_viewports();
@@ -1163,6 +1218,7 @@ impl App {
             source,
             table: Table::default(),
             stale: None,
+            metrics: None,
             loading: true,
         }));
         self.resize_viewports();
@@ -1446,7 +1502,13 @@ impl App {
             containers.into_iter().map(|c| Row::new(c.clone(), None, c.clone(), vec![c])).collect();
         table.apply(rows, &[]);
         let source = Source::Containers { namespace, pod, purpose };
-        self.stack.push(View::Table(TableView { source, table, stale: None, loading: false }));
+        self.stack.push(View::Table(TableView {
+            source,
+            table,
+            stale: None,
+            metrics: None,
+            loading: false,
+        }));
         self.resize_viewports();
     }
 
@@ -1658,7 +1720,7 @@ impl App {
 
     // ----- cluster events -----
 
-    fn watch_event(&mut self, id: Id, event: WatchEvent) {
+    fn watch_event(&mut self, id: Id, event: WatchEvent) -> Vec<Effect> {
         let mut warnings = false;
         let Some(view) = self.stack.iter_mut().find_map(|v| match v {
             View::Table(t) if t.watch_id() == Some(id) => Some(t),
@@ -1668,27 +1730,74 @@ impl App {
             }
             _ => None,
         }) else {
-            return;
+            return vec![];
         };
         match event {
-            WatchEvent::Columns(columns) => {
+            WatchEvent::Columns(mut columns) => {
+                if view.metrics.is_some() {
+                    columns.extend(METRIC_COLUMNS.iter().map(|c| c.to_string()));
+                }
                 view.table.set_columns(columns);
                 if warnings {
                     App::pulse_columns_known(view);
                 }
             }
             WatchEvent::Replace(rows) => {
+                let first = view.loading;
                 view.table.clear();
+                let rows = view.with_metrics(rows);
                 view.table.apply(rows, &[]);
                 view.loading = false;
                 view.stale = None;
+                // Ask metrics-server as soon as the first list is in.
+                if first {
+                    return metrics_effect(view).into_iter().collect();
+                }
             }
             WatchEvent::Changes { upserts, deletes } => {
+                let upserts = view.with_metrics(upserts);
                 view.table.apply(upserts, &deletes);
                 view.stale = None;
             }
             WatchEvent::Stale(reason) => view.stale = Some(reason),
         }
+        vec![]
+    }
+
+    /// New metrics: the table gains CPU and MEM once, and every row's cells
+    /// are filled; the next watch batches keep them filled.
+    fn metrics_event(&mut self, id: Id, metrics: Option<Vec<Metric>>) {
+        let Some(metrics) = metrics else { return };
+        let Some(view) = self.stack.iter_mut().find_map(|v| match v {
+            View::Table(t) if t.watch_id() == Some(id) => Some(t),
+            _ => None,
+        }) else {
+            return;
+        };
+        let cells = metrics
+            .into_iter()
+            .map(|m| {
+                let mem = format!("{}Mi", (m.mem_bytes as f64 / 1048576.0).round() as u64);
+                ((m.namespace, m.name), [format!("{}m", m.cpu_millis), mem])
+            })
+            .collect();
+        let first = view.metrics.is_none();
+        view.metrics = Some(cells);
+        if first {
+            view.table.add_columns(&METRIC_COLUMNS);
+        }
+        let base = view.table.columns().len() - METRIC_COLUMNS.len();
+        let rows: Vec<Row> = view
+            .table
+            .rows()
+            .map(|r| {
+                let mut r = r.clone();
+                r.cells.truncate(base);
+                r
+            })
+            .collect();
+        let rows = view.with_metrics(rows);
+        view.table.apply(rows, &[]);
     }
 
     fn text_event(&mut self, id: Id, result: Result<String, String>) {
@@ -1844,6 +1953,13 @@ fn parse_args(words: &[&str]) -> CommandArgs {
         args.labels = Some(requirements.join(","));
     }
     args
+}
+
+/// The metrics request for a pods or nodes table.
+fn metrics_effect(view: &TableView) -> Option<Effect> {
+    let of = view.metrics_of()?;
+    let Source::Kind { scope, watch, .. } = &view.source else { return None };
+    Some(Effect::Metrics { id: *watch, of, namespace: scope.namespace.clone() })
 }
 
 fn view_is_pods(source: &Source) -> bool {

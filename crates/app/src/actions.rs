@@ -352,6 +352,7 @@ impl App {
                 source: Source::Forwards,
                 table,
                 stale: None,
+                metrics: None,
                 loading: false,
             }));
             self.resize_viewports();

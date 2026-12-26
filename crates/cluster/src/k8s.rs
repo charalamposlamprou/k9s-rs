@@ -12,7 +12,9 @@ use async_trait::async_trait;
 use futures::stream::BoxStream;
 use kube::Client;
 use kube::config::{Config, KubeConfigOptions, Kubeconfig};
-use model::feed::{ClusterInfo, LogEvent, LogRequest, ObjectRef, Scope, Usage, WatchEvent};
+use model::feed::{
+    ClusterInfo, LogEvent, LogRequest, Metric, MetricsOf, ObjectRef, Scope, Usage, WatchEvent,
+};
 use model::kinds::{KindInfo, Registry};
 use std::path::Path;
 use std::sync::RwLock;
@@ -224,6 +226,10 @@ impl Cluster for KubeCluster {
 
     async fn usage(&self) -> Result<Option<Usage>> {
         quantity::usage(&self.client).await
+    }
+
+    async fn metrics(&self, of: MetricsOf, namespace: Option<&str>) -> Result<Option<Vec<Metric>>> {
+        quantity::metrics(&self.client, of, namespace).await
     }
 
     async fn restart(&self, object: &ObjectRef) -> Result<()> {

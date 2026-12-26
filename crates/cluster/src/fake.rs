@@ -11,7 +11,9 @@ use futures::stream::{self, BoxStream};
 use tokio::sync::broadcast;
 use tokio_stream::wrappers::BroadcastStream;
 
-use model::feed::{ClusterInfo, LogEvent, LogRequest, ObjectRef, Scope, Usage, WatchEvent};
+use model::feed::{
+    ClusterInfo, LogEvent, LogRequest, Metric, MetricsOf, ObjectRef, Scope, Usage, WatchEvent,
+};
 use model::kinds::KindInfo;
 use model::table::Row;
 
@@ -222,6 +224,34 @@ impl Cluster for FakeCluster {
 
     async fn usage(&self) -> Result<Option<Usage>> {
         Ok(self.state.lock().unwrap().usage)
+    }
+
+    /// With usage set, every pod and node uses 100m and 64Mi, the web pods
+    /// twice that.
+    async fn metrics(&self, of: MetricsOf, namespace: Option<&str>) -> Result<Option<Vec<Metric>>> {
+        let s = self.state.lock().unwrap();
+        if s.usage.is_none() {
+            return Ok(None);
+        }
+        let table = match of {
+            MetricsOf::Pods => "pods",
+            MetricsOf::Nodes => "nodes",
+        };
+        let rows = s.tables.get(table).map(|(_, rows)| rows.clone()).unwrap_or_default();
+        Ok(Some(
+            rows.iter()
+                .filter(|r| in_namespace(r, namespace))
+                .map(|r| {
+                    let scale = if r.name.starts_with("web-") { 2 } else { 1 };
+                    Metric {
+                        namespace: r.namespace.clone(),
+                        name: r.name.clone(),
+                        cpu_millis: 100 * scale,
+                        mem_bytes: 64 * 1024 * 1024 * scale,
+                    }
+                })
+                .collect(),
+        ))
     }
 
     async fn restart(&self, object: &ObjectRef) -> Result<()> {

@@ -1138,3 +1138,57 @@ async fn ctrl_space_marks_a_range_and_ctrl_backslash_clears() {
     h.key(Key::ctrl('4')).await;
     assert_eq!(h.app.top_table().unwrap().table.marked().count(), 0);
 }
+
+#[tokio::test]
+async fn pods_get_cpu_and_mem_from_metrics_and_keep_them_through_updates() {
+    let fake = fake::demo();
+    let mut h = Harness::new(
+        fake.clone(),
+        Startup {
+            context: "kind-dev".into(),
+            namespace: Some("shop".into()),
+            view: "pods".into(),
+            ..Startup::default()
+        },
+    )
+    .await;
+    let t = &h.app.top_table().unwrap().table;
+    assert_eq!(&t.columns()[t.columns().len() - 2..], ["CPU", "MEM"]);
+    let web = t.visible().find(|r| r.name == "web-5f6d8c-7tq9b").unwrap();
+    assert_eq!(&web.cells[web.cells.len() - 2..], ["200m", "128Mi"]);
+    // A watch update keeps the metric cells.
+    let mut row = web.clone();
+    row.cells.truncate(t.columns().len() - 2);
+    row.cells[2] = "Terminating".into();
+    fake.push("pods", WatchEvent::Changes { upserts: vec![row], deletes: vec![] });
+    h.settle().await;
+    let t = &h.app.top_table().unwrap().table;
+    let web = t.visible().find(|r| r.name == "web-5f6d8c-7tq9b").unwrap();
+    assert_eq!(
+        (web.cells[2].as_str(), web.cells.last().unwrap().as_str()),
+        ("Terminating", "128Mi")
+    );
+    h.typed("MM").await;
+    assert!(h.names()[0].starts_with("web-"), "sorted by memory, largest first: {:?}", h.names());
+}
+
+#[tokio::test]
+async fn no_metrics_server_no_columns() {
+    let fake =
+        cluster::fake::FakeCluster::new().with_kinds(cluster::fake::builtin_kinds()).with_table(
+            "pods",
+            &["NAME", "STATUS"],
+            vec![Row::new("u", Some("shop".into()), "a", vec!["a".into(), "Running".into()])],
+        );
+    let h = Harness::new(
+        fake,
+        Startup {
+            context: "x".into(),
+            namespace: Some("shop".into()),
+            view: "pods".into(),
+            ..Startup::default()
+        },
+    )
+    .await;
+    assert_eq!(h.app.top_table().unwrap().table.columns(), ["NAME", "STATUS"]);
+}
