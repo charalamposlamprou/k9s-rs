@@ -738,3 +738,56 @@ async fn no_shells_when_read_only() {
     assert!(effects.is_empty());
     assert!(h.app.flash.as_ref().unwrap().text.contains("read-only"));
 }
+
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+}
+
+#[tokio::test]
+async fn shift_f_forwards_a_local_port_to_the_pod() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut h = Harness::demo().await;
+    h.typed("/web-5f6d8c-7").await;
+    h.press(Code::Enter).await;
+    h.typed("F").await;
+    let d = h.app.dialog.as_ref().expect("a dialog");
+    assert_eq!(d.input, "80:80", "prefilled from the container port");
+    let port = free_port();
+    h.typed(&format!("{port}:80")).await;
+    h.press(Code::Enter).await;
+    assert!(
+        h.app.flash.as_ref().unwrap().text.starts_with(&format!("Forwarding localhost:{port}"))
+    );
+
+    let mut socket = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    socket.write_all(b"ping").await.unwrap();
+    let mut buf = [0u8; 4];
+    socket.read_exact(&mut buf).await.unwrap();
+    assert_eq!(&buf, b"ping", "the fake pod echoes");
+
+    h.command("pf").await;
+    assert_eq!(h.app.crumbs(), ["pods", "port-forwards"]);
+    assert_eq!(h.names(), ["web-5f6d8c-7tq9b"]);
+    h.key(Key::ctrl('d')).await;
+    assert!(h.app.forwards.is_empty());
+    assert!(h.names().is_empty());
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_err(),
+        "stopped listening"
+    );
+}
+
+#[tokio::test]
+async fn a_port_in_use_is_reported_and_dropped() {
+    let mut h = Harness::demo().await;
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = taken.local_addr().unwrap().port();
+    h.typed("/web-5f6d8c-7").await;
+    h.press(Code::Enter).await;
+    h.typed(&format!("F{port}")).await;
+    h.press(Code::Enter).await;
+    let flash = h.app.flash.as_ref().unwrap();
+    assert_eq!(flash.level, app::Level::Error, "{}", flash.text);
+    assert!(h.app.forwards.is_empty());
+}

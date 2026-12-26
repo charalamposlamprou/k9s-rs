@@ -22,6 +22,10 @@ All notable changes to this project are documented here. The format follows
   where the image has it, else sh, through the API server directly (no
   kubectl needed). The terminal size follows the window; `exit` comes back.
   Not offered in read-only contexts.
+- Port-forward with `shift-f` on a pod: `local:remote`, prefilled from
+  the container ports, listening on localhost only. `:pf` lists the running
+  forwards and `ctrl-d` there stops one. Allowed in read-only contexts,
+  since nothing in the cluster changes.
 
 ## [0.1.0] - 2026-12-26
 

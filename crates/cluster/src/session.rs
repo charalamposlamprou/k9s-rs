@@ -16,6 +16,10 @@ pub struct Session {
     pub done: BoxFuture<'static, anyhow::Result<()>>,
 }
 
+/// A two-way byte stream: one forwarded connection.
+pub trait Duplex: AsyncRead + AsyncWrite + Send + Unpin {}
+impl<T: AsyncRead + AsyncWrite + Send + Unpin> Duplex for T {}
+
 /// What a shell runs: bash where the image has it, else sh.
 pub const SHELL: [&str; 3] =
     ["sh", "-c", "command -v bash >/dev/null 2>&1 && exec bash || exec sh"];

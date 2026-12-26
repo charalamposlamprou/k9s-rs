@@ -261,6 +261,25 @@ impl Cluster for FakeCluster {
         })
     }
 
+    async fn ports(&self, _namespace: &str, pod: &str) -> Result<Vec<u16>> {
+        Ok(if pod.starts_with("web") { vec![80] } else { vec![] })
+    }
+
+    /// An echo server: what is written comes back.
+    async fn connect(
+        &self,
+        _namespace: &str,
+        _pod: &str,
+        _port: u16,
+    ) -> Result<Box<dyn crate::Duplex>> {
+        let (ours, theirs) = tokio::io::duplex(4096);
+        tokio::spawn(async move {
+            let (mut read, mut write) = tokio::io::split(theirs);
+            let _ = tokio::io::copy(&mut read, &mut write).await;
+        });
+        Ok(Box::new(ours))
+    }
+
     async fn scale(&self, object: &ObjectRef, replicas: u32) -> Result<()> {
         self.state.lock().unwrap().scaled.push((object.clone(), replicas));
         Ok(())
