@@ -305,3 +305,70 @@ mod text {
         assert!(t.lines().nth(21).unwrap().contains("line39:"), "the last line at the bottom: {t}");
     }
 }
+
+mod logs {
+    use app::keys::{Code, Key};
+    use ratatui::style::Color;
+
+    use crate::testing::{chars, demo_with, find, press, render, text};
+
+    fn logs_of_web(width: u16, height: u16, extra: &str) -> app::App {
+        let (mut app, fake) = demo_with(width, height);
+        press(&mut app, &fake, &chars("/web-5f6d8c-7"));
+        press(&mut app, &fake, &[Key::new(Code::Enter), Key::char('l')]);
+        press(&mut app, &fake, &chars(extra));
+        app
+    }
+
+    #[test]
+    fn logs_120x30() {
+        insta::assert_snapshot!(text(&render(&logs_of_web(120, 30, ""))));
+    }
+
+    #[test]
+    fn logs_with_timestamps_80x24() {
+        insta::assert_snapshot!(text(&render(&logs_of_web(80, 24, "t"))));
+    }
+
+    #[test]
+    fn logs_wrapped_80x24() {
+        let mut app = logs_of_web(80, 24, "w");
+        if let Some(app::View::Logs(l)) = app.stack.last_mut() {
+            l.buffer.push(&format!("2026-12-26T10:07:00Z WARN {}", "long ".repeat(30)));
+        }
+        insta::assert_snapshot!(text(&render(&app)));
+    }
+
+    #[test]
+    fn levels_are_coloured_and_timestamps_dim() {
+        let b = render(&logs_of_web(120, 30, "t"));
+        let (x, y) = find(&b, "ERROR").unwrap();
+        assert_eq!(b[(x, y)].fg, Color::Indexed(203));
+        let (x, y) = find(&b, "WARN").unwrap();
+        assert_eq!(b[(x, y)].fg, Color::Indexed(214));
+        let (x, y) = find(&b, "2026-12-26T10:00:00").unwrap();
+        assert_eq!(b[(x, y)].fg, Color::Indexed(243));
+    }
+
+    #[test]
+    fn the_title_names_the_container_and_follow() {
+        let t = text(&render(&logs_of_web(120, 30, "")));
+        assert!(t.contains(" Logs(shop/web-5f6d8c-7tq9b:web)[follow] "), "{t}");
+    }
+
+    #[test]
+    fn a_frame_draws_only_the_screen_of_a_full_buffer() {
+        let mut app = logs_of_web(80, 24, "");
+        if let Some(app::View::Logs(l)) = app.stack.last_mut() {
+            for i in 0..model::logs::MAX_LINES {
+                l.buffer.push(&format!("2026-12-26T10:07:00Z INFO line {i}"));
+            }
+        }
+        let theme = crate::Theme::default();
+        let Some(app::View::Logs(l)) = app.stack.last() else { unreachable!() };
+        let lines = crate::logs::lines(l, 14, 78, &theme);
+        assert_eq!(lines.len(), 14);
+        let last: String = lines[13].spans.iter().map(|s| s.content.as_ref()).collect();
+        assert!(last.ends_with("line 9999"), "{last}");
+    }
+}

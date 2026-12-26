@@ -39,3 +39,7 @@ All notable changes to this project are documented here. The format follows
   managed fields. Secrets show sizes in describe, base64 in YAML, and decode
   only on `x`; kubectl's last-applied manifest of a secret is hidden until
   then.
+- Logs (`l` on a pod): follow, wrap, timestamps, previous run, a
+  container picker for pods with several; the level word coloured and
+  timestamps dim. Bounded to 10,000 lines, resumed after the last
+  timestamp when the stream drops, and only the lines on screen are drawn.

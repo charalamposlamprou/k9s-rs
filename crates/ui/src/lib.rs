@@ -4,6 +4,7 @@
 mod body;
 mod crumbs;
 mod header;
+mod logs;
 mod prompt;
 mod text;
 pub mod theme;

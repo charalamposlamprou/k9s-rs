@@ -12,6 +12,7 @@ workspace = true
 app = { version = "0.1.0", path = "../app" }
 model = { version = "0.1.0", path = "../model" }
 ratatui = "0.30.2"
+unicode-width = "0.2.3"
 
 [dev-dependencies]
 cluster = { path = "../cluster" }

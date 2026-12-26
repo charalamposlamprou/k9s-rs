@@ -74,7 +74,25 @@ impl Runner {
                 });
                 self.streams.insert(id, task.abort_handle());
             }
-            Effect::Unwatch(id) => {
+            Effect::Logs { id, request } => {
+                let mut stream = cluster.logs(request);
+                let task = tokio::spawn(async move {
+                    while let Some(event) = stream.next().await {
+                        if tx.send(Event::Log(id, event)).is_err() {
+                            break;
+                        }
+                    }
+                });
+                self.streams.insert(id, task.abort_handle());
+            }
+            Effect::Containers { id, namespace, pod } => {
+                tokio::spawn(async move {
+                    let list =
+                        cluster.containers(&namespace, &pod).await.map_err(|e| format!("{e:#}"));
+                    let _ = tx.send(Event::Containers(id, list));
+                });
+            }
+            Effect::Stop(id) => {
                 if let Some(task) = self.streams.remove(&id) {
                     task.abort();
                 }
