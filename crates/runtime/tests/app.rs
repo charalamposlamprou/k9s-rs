@@ -681,3 +681,21 @@ async fn restarts_in_production_are_typed_out() {
     h.press(Code::Enter).await;
     assert_eq!(fake.restarted().len(), 1);
 }
+
+#[tokio::test]
+async fn c_copies_names_and_view_text() {
+    let mut h = Harness::demo().await;
+    let effects = h.app.update(Event::Key(Key::char('c')));
+    assert_eq!(effects, [app::Effect::Copy("api-7f9c6d-2xk4q".into())]);
+    assert_eq!(h.app.flash.as_ref().unwrap().text, "Copied api-7f9c6d-2xk4q");
+    h.typed("  ").await;
+    let effects = h.app.update(Event::Key(Key::char('c')));
+    assert_eq!(effects, [app::Effect::Copy("api-7f9c6d-2xk4q\napi-7f9c6d-9mzpt".into())]);
+    h.press(Code::Esc).await;
+    h.typed("/web-5f6d8c-7").await;
+    h.press(Code::Enter).await;
+    h.typed("y").await;
+    let effects = h.app.update(Event::Key(Key::char('c')));
+    let [app::Effect::Copy(text)] = effects.as_slice() else { panic!("{effects:?}") };
+    assert!(text.starts_with("apiVersion: v1\nkind: Pod"), "{text}");
+}

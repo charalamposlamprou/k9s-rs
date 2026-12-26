@@ -52,6 +52,7 @@ Object contents, secrets included, are never written to it.
 | `space` | mark a row |
 | `s` | scale (deployments, stateful sets, anything with a scale subresource) |
 | `r` | rollout restart (deployments, stateful sets, daemon sets) |
+| `c` | copy the name (or the marked names; in describe or YAML, the text) |
 | `ctrl-d` | delete the marked rows, or the selected one (asks first; in a "prod" context, type the name or the count) |
 | `d`, `y` | describe, YAML |
 | `x` | in a secret's YAML: decode, or encode again |
