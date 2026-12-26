@@ -85,7 +85,7 @@ mod table {
         keys(&mut app, "/a");
         app.update(Event::Key(Key::new(Code::Enter)));
         app.update(Event::Key(Key::ctrl('z')));
-        keys(&mut app, "RR");
+        keys(&mut app, "SS");
         insta::assert_snapshot!(text(&render(&app)));
     }
 
@@ -392,7 +392,7 @@ mod events {
     fn events_about_a_pod_80x24() {
         let (mut app, fake) = demo_with(80, 24);
         press(&mut app, &fake, &chars("/cart"));
-        press(&mut app, &fake, &[Key::new(Code::Enter), Key::char('e')]);
+        press(&mut app, &fake, &[Key::new(Code::Enter), Key::char('E')]);
         insta::assert_snapshot!(text(&render(&app)));
     }
 

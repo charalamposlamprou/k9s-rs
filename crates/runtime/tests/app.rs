@@ -180,10 +180,16 @@ async fn faults_only_and_sorting() {
     h.key(Key::ctrl('z')).await;
     assert_eq!(h.names().len(), 5);
     h.key(Key::ctrl('z')).await;
-    h.typed("RR").await; // READY, the first column starting with R, twice
+    h.typed("SS").await; // status, twice
     let t = h.app.top_table().unwrap();
-    assert_eq!(t.table.columns()[t.table.sort().unwrap().column], "READY");
+    assert_eq!(t.table.columns()[t.table.sort().unwrap().column], "STATUS");
     assert!(t.table.sort().unwrap().descending);
+    h.typed("A").await;
+    let t = h.app.top_table().unwrap();
+    assert_eq!(t.table.columns()[t.table.sort().unwrap().column], "AGE");
+    h.typed("R").await; // not a sort key
+    let t = h.app.top_table().unwrap();
+    assert_eq!(t.table.columns()[t.table.sort().unwrap().column], "AGE");
 }
 
 #[tokio::test]
@@ -438,7 +444,7 @@ async fn e_shows_the_events_about_the_selected_object() {
     let mut h = Harness::demo().await;
     h.typed("/cart").await;
     h.press(Code::Enter).await;
-    h.typed("e").await;
+    h.typed("E").await;
     assert_eq!(h.app.crumbs(), ["pods", "events"]);
     assert_eq!(h.names(), ["ev-1"]);
     let Source::Kind { scope, about, .. } = &h.app.top_table().unwrap().source else { panic!() };
@@ -929,4 +935,18 @@ async fn the_picker_waits_for_a_context_then_connects() {
     h.press(Code::Enter).await;
     assert_eq!(h.app.crumbs(), ["pods"]);
     assert_eq!(h.names().len(), 12);
+}
+
+#[tokio::test]
+async fn p_opens_the_previous_logs_and_g_moves_to_the_ends() {
+    let mut h = Harness::demo().await;
+    h.typed("G").await;
+    assert_eq!(h.selected(), "web-5f6d8c-rx4hn");
+    h.typed("g").await;
+    assert_eq!(h.selected(), "api-7f9c6d-2xk4q");
+    h.typed("/web-5f6d8c-7").await;
+    h.press(Code::Enter).await;
+    h.typed("p").await;
+    assert_eq!(h.app.crumbs(), ["pods", "logs"]);
+    assert!(logs(&h).previous);
 }

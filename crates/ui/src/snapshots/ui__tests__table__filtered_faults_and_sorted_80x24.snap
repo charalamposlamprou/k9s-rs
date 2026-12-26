@@ -6,15 +6,15 @@ expression: text(&render(&app))
  Cluster:  kind-dev  <1> shop         <y>      YAML      </>      Filter        
  User:     kind-dev  <2> default      <l>      Logs      <?>      Help          
  k9s-rs:   0.1.0     <3> kube-system  <s>      Shell     <ctrl-z> Faults        
- K8s Rev:  v1.31.0   <4> monitoring   <e>      Events    <esc>    Back          
+ K8s Rev:  v1.31.0   <4> monitoring   <E>      Events    <esc>    Back          
  CPU:      12%       <5> jobs         <ctrl-d> Delete    <ctrl-c> Quit          
  MEM:      41%                                                                  
 ┌─────────────────────── Pods(shop)[4/12] </a> <faults> ───────────────────────┐
-│ NAME                   READY↓  STATUS            RESTARTS  IP           ›    │
-│ cart-5d8b7c-hq2lx      0/1     CrashLoopBackOff  27        10.244.0.21       │
-│ checkout-6c4f9b-lw8rd  0/1     ImagePullBackOff  0         10.244.0.22       │
-│ payments-77bd4f-k3m8s  0/1     Pending           0         <none>            │
-│ search-9c7d5f-m2wq7    0/1     OOMKilled         4         10.244.0.23       │
+│ NAME                   READY  STATUS↓           RESTARTS  IP           ›     │
+│ payments-77bd4f-k3m8s  0/1    Pending           0         <none>             │
+│ search-9c7d5f-m2wq7    0/1    OOMKilled         4         10.244.0.23        │
+│ checkout-6c4f9b-lw8rd  0/1    ImagePullBackOff  0         10.244.0.22        │
+│ cart-5d8b7c-hq2lx      0/1    CrashLoopBackOff  27        10.244.0.21        │
 │                                                                              │
 │                                                                              │
 │                                                                              │

@@ -6,7 +6,7 @@ expression: "text(&render(&demo_app(120, 30)))"
  Cluster:  kind-dev  <1> shop         <y>      YAML      </>      Filter                        | |_/ _ \ ___   _ _ ___ 
  User:     kind-dev  <2> default      <l>      Logs      <?>      Help                          | / /\_, (_-<__| '_(_-< 
  k9s-rs:   0.1.0     <3> kube-system  <s>      Shell     <ctrl-z> Faults                        |_\_\ /_//__/__|_| /__/ 
- K8s Rev:  v1.31.0   <4> monitoring   <e>      Events    <esc>    Back                                                  
+ K8s Rev:  v1.31.0   <4> monitoring   <E>      Events    <esc>    Back                                                  
  CPU:      12%       <5> jobs         <ctrl-d> Delete    <ctrl-c> Quit                                                  
  MEM:      41%                                                                                                          
 ┌─────────────────────────────────────────────────── Pods(shop)[12] ───────────────────────────────────────────────────┐

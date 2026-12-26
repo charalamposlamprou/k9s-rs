@@ -69,11 +69,11 @@ Object contents, secrets included, are never written to it.
 | `:ctx` | contexts; `enter` switches to one |
 | `:pulses` | the cluster at a glance: each kind counted by health, and the last hour's warnings |
 | `0` … `5` | all namespaces, or a favourite namespace |
-| `↑` `↓` `j` `k`, `pgup` `pgdn`, `home` `end` | move |
+| `↑` `↓` `j` `k`, `pgup` `pgdn`, `g` `G` (`home` `end`) | move |
 | `/regex` | filter rows; `esc` clears it |
 | `/-l app=web` | label selector, sent to the server; `esc` clears it |
 | `ctrl-z` | faults only (warning and error rows) |
-| `shift`+letter | sort by the column starting with that letter; again to reverse |
+| `N` `A` `S` `P` `C` `M` | sort by name, age, status, namespace, CPU, memory; again to reverse |
 | `space` | mark a row |
 | `s` | elsewhere: scale (deployments, stateful sets, anything with a scale subresource) |
 | `r` | rollout restart (deployments, stateful sets, daemon sets) |
@@ -82,8 +82,8 @@ Object contents, secrets included, are never written to it.
 | `ctrl-d` | delete the marked rows, or the selected one (asks first; in a "prod" context, type the name or the count) |
 | `d`, `y` | describe, YAML |
 | `x` | in a secret's YAML: decode, or encode again |
-| `e` | events about the selected object |
-| `l` | logs of a pod (a container picker when it has several) |
+| `E` | events about the selected object |
+| `l` / `p` | logs / previous logs of a pod (a container picker when it has several) |
 | `s` | on a pod: a shell in it (bash, else sh; `exit` comes back) |
 | `esc` | back |
 | `?` | help |
