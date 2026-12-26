@@ -73,7 +73,7 @@ pub struct Table {
     rows: HashMap<String, Row>,
     /// Uids that pass the filters, in sort order.
     order: Vec<String>,
-    filter: Option<Regex>,
+    filter: Option<Filter>,
     filter_text: String,
     faults_only: bool,
     sort: Option<Sort>,
@@ -165,14 +165,11 @@ impl Table {
 
     /// `/` filter: a case-insensitive regex over all cells; an invalid regex
     /// is matched literally. Empty clears it.
+    /// `/!x` hides the rows that match; `/-f text` matches names fuzzily (the
+    /// letters in order).
     pub fn set_filter(&mut self, text: &str) {
         self.filter_text = text.to_string();
-        self.filter = if text.is_empty() {
-            None
-        } else {
-            let build = |p: &str| RegexBuilder::new(p).case_insensitive(true).build();
-            Some(build(text).or_else(|_| build(&regex::escape(text))).expect("escaped regex"))
-        };
+        self.filter = Filter::parse(text);
         self.refresh();
     }
 
@@ -321,7 +318,7 @@ impl Table {
                 })
             })
             .filter(|r| !self.faults_only || r.health.is_fault())
-            .filter(|r| self.filter.as_ref().is_none_or(|f| f.is_match(&r.haystack)))
+            .filter(|r| self.filter.as_ref().is_none_or(|f| f.keeps(r)))
             .collect();
         let (sort, age) = (self.sort, self.age_column);
         order.sort_by(|a, b| compare(a, b, sort, age));
@@ -355,6 +352,49 @@ impl Table {
         }
         let max_offset = self.order.len().saturating_sub(h);
         self.offset = self.offset.min(max_offset);
+    }
+}
+
+/// The `/` filter.
+#[derive(Debug, Clone)]
+enum Filter {
+    Regex(Regex),
+    /// Rows that do not match.
+    Not(Regex),
+    /// Names with these letters in order, ignoring case.
+    Fuzzy(Vec<char>),
+}
+
+impl Filter {
+    fn parse(text: &str) -> Option<Filter> {
+        if text.is_empty() {
+            return None;
+        }
+        let regex = |p: &str| {
+            let build = |p: &str| RegexBuilder::new(p).case_insensitive(true).build();
+            build(p).or_else(|_| build(&regex::escape(p))).expect("escaped regex")
+        };
+        if let Some(letters) = text.strip_prefix("-f ") {
+            let letters: Vec<char> =
+                letters.trim().to_lowercase().chars().filter(|c| !c.is_whitespace()).collect();
+            return (!letters.is_empty()).then_some(Filter::Fuzzy(letters));
+        }
+        match text.strip_prefix('!') {
+            Some("") => None,
+            Some(rest) => Some(Filter::Not(regex(rest))),
+            None => Some(Filter::Regex(regex(text))),
+        }
+    }
+
+    fn keeps(&self, row: &Row) -> bool {
+        match self {
+            Filter::Regex(r) => r.is_match(&row.haystack),
+            Filter::Not(r) => !r.is_match(&row.haystack),
+            Filter::Fuzzy(letters) => {
+                let mut name = row.name.chars().flat_map(char::to_lowercase);
+                letters.iter().all(|l| name.any(|c| c == *l))
+            }
+        }
     }
 }
 
@@ -526,6 +566,19 @@ mod tests {
         assert!(t.is_empty());
         t.set_filter("");
         assert_eq!(t.len(), 5);
+    }
+
+    #[test]
+    fn inverted_and_fuzzy_filters() {
+        let mut t = table();
+        t.set_filter("!running");
+        assert_eq!(names(&t), ["cart", "migrate", "pay"]);
+        t.set_filter("-f mgr");
+        assert_eq!(names(&t), ["migrate"], "m, g, r in order");
+        t.set_filter("-f ca");
+        assert_eq!(names(&t), ["cart"]);
+        t.set_filter("!");
+        assert_eq!(t.len(), 5, "a bare ! filters nothing");
     }
 
     #[test]
