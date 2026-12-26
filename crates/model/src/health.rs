@@ -43,6 +43,10 @@ pub struct Classifier {
     restarts: Option<usize>,
     /// `:can-i`'s answers.
     allowed: Option<usize>,
+    /// Argo CD Applications: their health, sync and last sync.
+    app_health: Option<usize>,
+    sync: Option<usize>,
+    last_sync: Option<usize>,
 }
 
 impl Classifier {
@@ -55,6 +59,9 @@ impl Classifier {
             desired: find("DESIRED"),
             restarts: find("RESTARTS"),
             allowed: find("ALLOWED"),
+            app_health: find("HEALTH"),
+            sync: find("SYNC"),
+            last_sync: find("LAST SYNC"),
         }
     }
 
@@ -64,6 +71,19 @@ impl Classifier {
             Some("no") => return Health::Error,
             Some("unknown") => return Health::Warn,
             _ => {}
+        }
+        if self.app_health.is_some() {
+            // A failed latest sync stays an error until one succeeds.
+            if matches!(cell(self.last_sync), Some("Failed" | "Error")) {
+                return Health::Error;
+            }
+            let health = match cell(self.app_health) {
+                Some("Degraded" | "Missing" | "Unknown") => Health::Error,
+                Some("Progressing" | "Suspended") => Health::Warn,
+                _ => Health::Ok,
+            };
+            let sync = if cell(self.sync) == Some("OutOfSync") { Health::Warn } else { Health::Ok };
+            return health.worst(sync);
         }
         let status = cell(self.status).map(status_health);
         match status {
@@ -142,12 +162,11 @@ fn word_health(word: &str) -> Health {
         "Unavailable" => Health::Error,
         "Pending" | "ContainerCreating" | "PodInitializing" | "Terminating"
         | "SchedulingDisabled" | "Suspended" | "Unschedulable" | "NotReady:Pending"
-        | "Progressing" => Health::Warn,
+        | "Progressing" | "Paused" => Health::Warn,
         "CrashLoopBackOff" | "ImagePullBackOff" | "ErrImagePull" | "Error" | "OOMKilled"
         | "Failed" | "Evicted" | "Unknown" | "NotReady" | "Lost" | "InvalidImageName"
-        | "RunContainerError" | "ContainerCannotRun" | "DeadlineExceeded" | "StartError" => {
-            Health::Error
-        }
+        | "RunContainerError" | "ContainerCannotRun" | "DeadlineExceeded" | "StartError"
+        | "Degraded" => Health::Error,
         w if w.ends_with("Error") || w.ends_with("BackOff") => Health::Error,
         _ => Health::Ok,
     }

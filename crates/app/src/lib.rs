@@ -796,6 +796,8 @@ pub struct App {
     pub fullscreen: bool,
     /// Pod watches behind the PODS column of nodes tables, by watch id.
     node_pods: HashMap<Id, nodes::NodePods>,
+    /// The first view named nothing in the cached kinds, so pods opened.
+    start_fallback: bool,
     /// A one-question `:can-i`: (id, how to say the question).
     pending_can_i: Option<(Id, String, String)>,
     /// A rollback plan request for `ctrl-l`: (id, the deployment).
@@ -842,6 +844,7 @@ impl App {
             pending_ports: None,
             pending_rollback: None,
             pending_can_i: None,
+            start_fallback: false,
             node_pods: HashMap::new(),
             compact: false,
             fullscreen: false,
@@ -932,14 +935,25 @@ impl App {
                     r.set_aliases(self.aliases.clone());
                     r
                 };
+                let view = self.default_view.clone();
                 if self.discovered {
+                    // The cached kinds lacked the first view (a CRD added
+                    // since): open it now, if pods is still all there is.
+                    let known = view
+                        .split_whitespace()
+                        .next()
+                        .is_some_and(|w| self.registry.resolve(w).is_some());
+                    if self.start_fallback && known && self.crumbs() == ["pods"] {
+                        self.start_fallback = false;
+                        return self.command(&view);
+                    }
                     return vec![];
                 }
                 self.discovered = true;
-                let view = self.default_view.clone();
                 let mut effects = self.command(&view);
                 // A first view that names nothing still opens something.
                 if self.stack.is_empty() {
+                    self.start_fallback = true;
                     effects.extend(self.command("pods"));
                 }
                 effects
@@ -2785,6 +2799,7 @@ fn selects_pods(kind: &KindInfo) -> bool {
         ),
         "batch" => kind.plural == "jobs",
         "" => kind.plural == "services",
+        "argoproj.io" => kind.plural == "rollouts",
         _ => false,
     }
 }

@@ -582,6 +582,8 @@ pub fn builtin_kinds() -> Vec<KindInfo> {
         k("apps", "v1", "StatefulSet", "statefulsets", &["sts"], true),
         k("batch", "v1", "Job", "jobs", &[], true),
         k("batch", "v1", "CronJob", "cronjobs", &["cj"], true),
+        k("argoproj.io", "v1alpha1", "Application", "applications", &["app", "apps"], true),
+        k("argoproj.io", "v1alpha1", "Rollout", "rollouts", &["ro"], true),
     ]
 }
 
@@ -768,6 +770,38 @@ pub fn demo() -> FakeCluster {
                 Some("shop".into()),
                 "web",
                 ["web", "ClusterIP", "10.96.0.10", "80/TCP", "6h"].map(String::from).to_vec(),
+            )],
+        )
+        .with_table(
+            "applications.argoproj.io",
+            &["NAME", "SYNC", "HEALTH", "REVISION", "AUTO-SYNC", "LAST SYNC", "MESSAGE", "AGE"],
+            vec![
+                Row::new(
+                    "uid-app-web",
+                    Some("argocd".into()),
+                    "shop-web",
+                    ["shop-web", "Synced", "Healthy", "75e500a", "on+prune+heal", "Succeeded", "successfully synced", ""]
+                        .map(String::from)
+                        .to_vec(),
+                ),
+                Row::new(
+                    "uid-app-cart",
+                    Some("argocd".into()),
+                    "shop-cart",
+                    ["shop-cart", "OutOfSync", "Healthy", "9f8e7d6", "off", "Failed", "one or more objects failed to apply", ""]
+                        .map(String::from)
+                        .to_vec(),
+                ),
+            ],
+        )
+        .with_table(
+            "rollouts.argoproj.io",
+            &["NAME", "STRATEGY", "STATUS", "STEP", "WEIGHT", "READY", "IMAGE", "AGE"],
+            vec![Row::new(
+                "uid-ro",
+                Some("shop".into()),
+                "checkout-canary",
+                ["checkout-canary", "Canary", "Paused", "1/4", "20%", "2/2", "checkout:2", ""].map(String::from).to_vec(),
             )],
         )
         .with_table(

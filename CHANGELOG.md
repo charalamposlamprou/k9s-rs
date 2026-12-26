@@ -6,6 +6,15 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- `:applications` lists Argo CD Applications and `:rollouts` Argo Rollouts,
+  with their own columns and colours; `enter` on a Rollout shows its pods.
+- `scripts/dev-argo.sh` adds Argo CRDs and objects to the dev cluster.
+
+### Fixed
+- A first view named by a kind the cached discovery didn't know yet (a CRD
+  added since) opens once discovery is fresh, instead of staying on pods.
+
 ## [0.7.4] - 2026-12-26
 
 ### Added
