@@ -1,25 +1,25 @@
 class K9sRs < Formula
   desc "A fast, keyboard-driven terminal UI for Kubernetes"
   homepage "https://github.com/charalamposlamprou/k9s-rs"
-  version "0.7.1"
+  version "0.7.2"
   if OS.mac?
     if Hardware::CPU.arm?
-      url "https://github.com/charalamposlamprou/k9s-rs/releases/download/v0.7.1/k9s-rs-aarch64-apple-darwin.tar.xz"
-      sha256 "41920e637fff67473e2fde309bc330a26ca314ffbde1a16bb35a5c960a5d0cdf"
+      url "https://github.com/charalamposlamprou/k9s-rs/releases/download/v0.7.2/k9s-rs-aarch64-apple-darwin.tar.xz"
+      sha256 "dd47887496303c99962791721dc7e26f03348e23f9d5b09aae0133991c538758"
     end
     if Hardware::CPU.intel?
-      url "https://github.com/charalamposlamprou/k9s-rs/releases/download/v0.7.1/k9s-rs-x86_64-apple-darwin.tar.xz"
-      sha256 "fe4d8df466335491457b34a27dde4614f701311267eeb87c262c03171c80469a"
+      url "https://github.com/charalamposlamprou/k9s-rs/releases/download/v0.7.2/k9s-rs-x86_64-apple-darwin.tar.xz"
+      sha256 "3a149a4c5ff8088c306a3b2786ba55904979a8df081e0b8b84b24902cb960081"
     end
   end
   if OS.linux?
     if Hardware::CPU.arm?
-      url "https://github.com/charalamposlamprou/k9s-rs/releases/download/v0.7.1/k9s-rs-aarch64-unknown-linux-musl.tar.xz"
-      sha256 "77c0651d5282cc2b1ae3445ca9a11c91d5e3fbc7167fa41ba2e58124b53a3440"
+      url "https://github.com/charalamposlamprou/k9s-rs/releases/download/v0.7.2/k9s-rs-aarch64-unknown-linux-musl.tar.xz"
+      sha256 "b364e0139f8539eaef8aadfede46ff209f75b03caf8fe6f9ceb4dbecbc9ca1df"
     end
     if Hardware::CPU.intel?
-      url "https://github.com/charalamposlamprou/k9s-rs/releases/download/v0.7.1/k9s-rs-x86_64-unknown-linux-gnu.tar.xz"
-      sha256 "718e205889ebedb2c936577ccc4a6ca3d1ee4c762e64d199bf7a28cfa63ec0bd"
+      url "https://github.com/charalamposlamprou/k9s-rs/releases/download/v0.7.2/k9s-rs-x86_64-unknown-linux-gnu.tar.xz"
+      sha256 "718d3efec3bd4e8f827a6488bef1e34f088b6b9b246bc76b1fd09678e8384834"
     end
   end
   license "Apache-2.0"
