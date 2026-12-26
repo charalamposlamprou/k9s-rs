@@ -6,6 +6,10 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- `e` edits the selected object in `$KUBE_EDITOR`, `$EDITOR` or `vi`, as
+  `kubectl edit` does: a refusal reopens the editor with the server's reason.
+
 ## [0.4.26] - 2026-12-26
 
 ### Added

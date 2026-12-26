@@ -37,6 +37,14 @@ impl Cluster for Disconnected {
         bail!(WHY)
     }
 
+    async fn edit_source(&self, _object: &ObjectRef) -> Result<String> {
+        bail!(WHY)
+    }
+
+    async fn replace(&self, _object: &ObjectRef, _yaml: &str) -> Result<()> {
+        bail!(WHY)
+    }
+
     async fn containers(&self, _namespace: &str, _pod: &str) -> Result<Vec<String>> {
         bail!(WHY)
     }
