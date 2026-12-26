@@ -22,13 +22,14 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
+
 use ratatui::style::Color;
 use serde::Deserialize;
 
 use crate::cli::Cli;
 
 #[derive(Debug, Clone, Default, Deserialize, PartialEq)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct Config {
     pub namespace: Option<String>,
     pub view: Option<String>,
@@ -40,7 +41,7 @@ pub struct Config {
 }
 
 #[derive(Debug, Clone, Default, Deserialize, PartialEq)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct ContextConfig {
     pub readonly: bool,
     pub namespace: Option<String>,
@@ -76,13 +77,49 @@ pub fn default_path() -> Option<PathBuf> {
     Some(base.join("k9s-rs").join("config.toml"))
 }
 
-/// The config at `path`; a missing file is the default config.
-pub fn load(path: &Path) -> Result<Config> {
-    match std::fs::read_to_string(path) {
-        Ok(text) => toml::from_str(&text).with_context(|| format!("reading {}", path.display())),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Config::default()),
-        Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+const KEYS: [&str; 7] =
+    ["namespace", "view", "favourites", "readonly", "aliases", "contexts", "skin"];
+const CONTEXT_KEYS: [&str; 2] = ["readonly", "namespace"];
+
+/// The config at `path`, and what is wrong with it. A missing file is the
+/// default config; a broken one is too, with the error as the warning, so a
+/// bad config never keeps the app from starting.
+pub fn load(path: &Path) -> (Config, Option<String>) {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (Config::default(), None),
+        Err(e) => return (Config::default(), Some(format!("{}: {e}", path.display()))),
+    };
+    match parse(&text) {
+        Ok((config, unknown)) if unknown.is_empty() => (config, None),
+        Ok((config, unknown)) => {
+            let warning =
+                format!("{}: ignoring unknown keys {}", path.display(), unknown.join(", "));
+            (config, Some(warning))
+        }
+        Err(e) => {
+            let first = e.lines().next().unwrap_or_default().to_string();
+            (Config::default(), Some(format!("{}: {first}; using defaults", path.display())))
+        }
     }
+}
+
+/// The config and the keys it does not know.
+fn parse(text: &str) -> Result<(Config, Vec<String>), String> {
+    let table: toml::Table = toml::from_str(text).map_err(|e| e.to_string())?;
+    let mut unknown: Vec<String> =
+        table.keys().filter(|k| !KEYS.contains(&k.as_str())).cloned().collect();
+    if let Some(contexts) = table.get("contexts").and_then(|c| c.as_table()) {
+        for (name, ctx) in contexts {
+            for key in ctx.as_table().into_iter().flat_map(|t| t.keys()) {
+                if !CONTEXT_KEYS.contains(&key.as_str()) {
+                    unknown.push(format!("contexts.{name}.{key}"));
+                }
+            }
+        }
+    }
+    let config = toml::Value::Table(table).try_into::<Config>().map_err(|e| e.to_string())?;
+    Ok((config, unknown))
 }
 
 impl Config {
@@ -150,8 +187,15 @@ mod tests {
     }
 
     #[test]
-    fn unknown_keys_and_colours_are_errors() {
-        assert!(toml::from_str::<Config>("namespaces = 'x'").is_err());
+    fn unknown_keys_are_named_not_fatal() {
+        let (c, unknown) =
+            parse("view = 'svc'\n[[context]]\nmatch = 'x'\n[contexts.a]\nro = true").unwrap();
+        assert_eq!(c.view.as_deref(), Some("svc"));
+        assert_eq!(unknown, ["context", "contexts.a.ro"]);
+    }
+
+    #[test]
+    fn unknown_colours_are_errors() {
         let c: Config = toml::from_str("[skin]\nlabel = 'mauve'").unwrap();
         assert!(c.theme().is_err());
         let c: Config = toml::from_str("[skin]\nlabels = 1").unwrap();
@@ -172,11 +216,15 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_file_is_the_default() {
+    fn missing_and_broken_files_give_the_default() {
         let dir = tempfile::tempdir().unwrap();
-        assert_eq!(load(&dir.path().join("nope.toml")).unwrap(), Config::default());
+        assert_eq!(load(&dir.path().join("nope.toml")), (Config::default(), None));
         let path = dir.path().join("bad.toml");
         std::fs::write(&path, "view = [").unwrap();
-        assert!(load(&path).is_err());
+        let (config, warning) = load(&path);
+        assert_eq!(config, Config::default());
+        assert!(warning.unwrap().contains("using defaults"));
+        std::fs::write(&path, "view = 3").unwrap();
+        assert!(load(&path).1.is_some(), "a wrong type is a warning too");
     }
 }

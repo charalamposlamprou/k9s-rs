@@ -1,0 +1,155 @@
+//! The binary in a real pseudo-terminal, against the demo cluster: it must
+//! draw, quit on `q` and leave the terminal as it found it, and exit on its
+//! own when the terminal goes away.
+
+// Setting the master non-blocking needs a borrowed raw fd. Reading on this
+// thread (rather than a reader thread holding a duplicate of the master)
+// is what lets the test really close the terminal.
+#![allow(unsafe_code)]
+
+use std::io::{ErrorKind, Read, Write};
+use std::os::fd::BorrowedFd;
+use std::time::{Duration, Instant};
+
+use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
+
+struct Session {
+    child: Box<dyn Child + Send + Sync>,
+    master: Option<Box<dyn MasterPty + Send>>,
+    writer: Option<Box<dyn Write + Send>>,
+    reader: Option<Box<dyn Read + Send>>,
+    seen: Vec<u8>,
+    _dirs: tempfile::TempDir,
+}
+
+impl Session {
+    fn start() -> Session {
+        let pty = native_pty_system();
+        let size = PtySize { rows: 24, cols: 80, pixel_width: 0, pixel_height: 0 };
+        let pair = pty.openpty(size).unwrap();
+        let dirs = tempfile::tempdir().unwrap();
+        let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_k9s-rs"));
+        cmd.arg("--demo");
+        cmd.env("TERM", "xterm-256color");
+        cmd.env("XDG_STATE_HOME", dirs.path().join("state"));
+        cmd.env("XDG_CONFIG_HOME", dirs.path().join("config"));
+        cmd.env("HOME", dirs.path());
+        let child = pair.slave.spawn_command(cmd).unwrap();
+        drop(pair.slave);
+        let fd = pair.master.as_raw_fd().expect("a unix pty");
+        // SAFETY: the master is open for as long as this borrow is used.
+        let master = unsafe { BorrowedFd::borrow_raw(fd) };
+        let flags = rustix::fs::fcntl_getfl(master).unwrap();
+        rustix::fs::fcntl_setfl(master, flags | rustix::fs::OFlags::NONBLOCK).unwrap();
+        let reader = pair.master.try_clone_reader().unwrap();
+        let writer = pair.master.take_writer().unwrap();
+        Session {
+            child,
+            master: Some(pair.master),
+            writer: Some(writer),
+            reader: Some(reader),
+            seen: Vec::new(),
+            _dirs: dirs,
+        }
+    }
+
+    /// Reads whatever output is waiting.
+    fn pump(&mut self) {
+        let Some(reader) = self.reader.as_mut() else { return };
+        let mut buf = [0u8; 8192];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) => return,
+                Ok(n) => self.seen.extend_from_slice(&buf[..n]),
+                Err(e) if e.kind() == ErrorKind::WouldBlock => return,
+                // EIO once the app has closed its side.
+                Err(_) => return,
+            }
+        }
+    }
+
+    /// Waits until the output, escape sequences removed, contains `needle`.
+    fn wait_for(&mut self, needle: &str, timeout: Duration) -> bool {
+        let end = Instant::now() + timeout;
+        while Instant::now() < end {
+            self.pump();
+            if plain(&self.seen).contains(needle) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        false
+    }
+
+    fn send(&mut self, bytes: &[u8]) {
+        let w = self.writer.as_mut().unwrap();
+        w.write_all(bytes).unwrap();
+        w.flush().unwrap();
+    }
+
+    /// Waits for the process to end; its exit status, or None on timeout.
+    fn wait_exit(&mut self, timeout: Duration) -> Option<portable_pty::ExitStatus> {
+        let end = Instant::now() + timeout;
+        while Instant::now() < end {
+            self.pump();
+            if let Ok(Some(status)) = self.child.try_wait() {
+                self.pump();
+                return Some(status);
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        None
+    }
+}
+
+/// The text of terminal output without CSI escape sequences.
+fn plain(bytes: &[u8]) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' && chars.peek() == Some(&'[') {
+            chars.next();
+            for c in chars.by_ref() {
+                if ('@'..='~').contains(&c) {
+                    break;
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+    }
+}
+
+#[test]
+fn draws_then_quits_on_q_and_restores_the_terminal() {
+    let mut s = Session::start();
+    assert!(s.wait_for("Pods(shop)", Duration::from_secs(10)), "never drew the pods view");
+    s.send(b"q");
+    let status = s.wait_exit(Duration::from_secs(5)).expect("did not exit on q");
+    assert!(status.success(), "{status:?}");
+    let out = String::from_utf8_lossy(&s.seen);
+    assert!(out.contains("\x1b[?1049h"), "entered the alternate screen");
+    assert!(out.contains("\x1b[?1049l"), "left the alternate screen");
+}
+
+#[test]
+fn exits_when_the_terminal_goes_away() {
+    let mut s = Session::start();
+    assert!(s.wait_for("Pods(shop)", Duration::from_secs(10)), "never drew the pods view");
+    // Close every handle on our end: the kernel hangs up the terminal.
+    drop(s.reader.take());
+    drop(s.writer.take());
+    drop(s.master.take());
+    let status =
+        s.wait_exit(Duration::from_secs(5)).expect("still running after its terminal went away");
+    // Not killed by an abort while giving back a terminal that is gone.
+    assert!(status.success(), "{status:?}");
+}

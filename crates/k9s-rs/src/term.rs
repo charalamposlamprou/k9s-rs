@@ -72,6 +72,15 @@ fn apply(app: &mut App, runner: &mut Runner, event: Event) -> bool {
     quit
 }
 
+/// Gives the terminal back. Errors are ignored: the terminal may be gone,
+/// and reporting that on it would fail too (`ratatui::restore` prints with
+/// `eprintln!`, which panics when stderr is a dead terminal).
+pub fn restore() {
+    use crossterm::{cursor, execute, terminal};
+    let _ = terminal::disable_raw_mode();
+    let _ = execute!(std::io::stdout(), terminal::LeaveAlternateScreen, cursor::Show);
+}
+
 fn now() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
 }

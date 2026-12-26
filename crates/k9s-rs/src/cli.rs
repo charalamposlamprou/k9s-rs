@@ -19,6 +19,11 @@ pub struct Cli {
     /// Disable everything that changes the cluster.
     #[arg(long)]
     pub readonly: bool,
+
+    /// Run against a built-in demo cluster instead of the kubeconfig: for
+    /// screenshots and the terminal tests.
+    #[arg(long, hide = true)]
+    pub demo: bool,
 }
 
 #[cfg(test)]
