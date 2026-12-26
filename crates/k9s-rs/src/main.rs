@@ -170,6 +170,7 @@ async fn run(cli: Cli) -> Result<()> {
         context_namespaces,
         context_labels,
         context_skins,
+        guardrails: config.guardrails(),
         skin: config.skin_name(),
         config: config_info,
         changelog: include_str!("../../../CHANGELOG.md").into(),

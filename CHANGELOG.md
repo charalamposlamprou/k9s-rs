@@ -6,6 +6,11 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- `[[guardrail]]` config rules refuse changes (`deny = true`) or want the
+  object's name typed (`confirm = "type-name"`) by context, namespace,
+  resource and action.
+
 ## [0.8.8] - 2026-12-26
 
 ### Added

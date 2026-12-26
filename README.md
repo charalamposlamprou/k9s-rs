@@ -318,6 +318,32 @@ context, else the kubeconfig's. The last namespace and the recent ones (the
 `1`–`5` keys) are remembered per context in `~/.local/state/k9s-rs/state.toml`. Unknown keys or
 bad values are reported when the app starts and otherwise ignored.
 
+### Guardrails
+
+`[[guardrail]]` sections stop or slow down changes before any dialog opens:
+
+```toml
+[[guardrail]]
+contexts = ["*prod*"]         # globs; omitted = any
+namespaces = ["*"]            # a node or other cluster-wide object matches only "*" or omitted
+resources = ["deployments"]   # any name of the kind (deploy, Deployment, deployments.apps)
+actions = ["delete", "kill"]  # delete kill edit shell scale restart cordon drain trigger
+                              # rollback refresh sync terminate promote abort retry browse
+deny = true                   # or: confirm = "type-name"
+reason = "never delete in prod"
+```
+
+Every matching rule applies and a deny wins: the action is refused with
+`blocked by guardrail: <reason>`, and a rollback asks the cluster nothing. A
+rule for `delete` covers `kill` too, `cordon` covers `drain`, `refresh` an Argo
+CD hard refresh and `promote` a Rollout's full promote. Deleting a namespace is
+matched by its own name as well. `confirm = "type-name"` makes the dialog wait
+until the object's name is typed (for marked rows, their count); edit and
+shell, which otherwise don't ask, get that dialog too (the scale and
+port-forward dialogs, which already take input, show the reason instead).
+Rules only add caution; read-only mode still refuses first. `:config` lists
+them.
+
 ## Secrets
 
 Secret values are never shown decoded unless you ask: describe shows only
