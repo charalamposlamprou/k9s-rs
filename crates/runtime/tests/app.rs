@@ -699,3 +699,42 @@ async fn c_copies_names_and_view_text() {
     let [app::Effect::Copy(text)] = effects.as_slice() else { panic!("{effects:?}") };
     assert!(text.starts_with("apiVersion: v1\nkind: Pod"), "{text}");
 }
+
+#[tokio::test]
+async fn s_on_a_pod_asks_for_a_shell_and_picks_a_container() {
+    let fake = fake::demo();
+    let mut h = on("kind-dev", fake.clone(), false).await;
+    h.typed("/web-5f6d8c-7").await;
+    h.press(Code::Enter).await;
+    let effects = h.app.update(Event::Key(Key::char('s')));
+    let [app::Effect::Containers { id, .. }] = effects.as_slice() else { panic!("{effects:?}") };
+    let effects = h.app.update(Event::Containers(*id, Ok(vec!["web".into()])));
+    assert_eq!(
+        effects,
+        [app::Effect::Shell {
+            namespace: "shop".into(),
+            pod: "web-5f6d8c-7tq9b".into(),
+            container: "web".into()
+        }]
+    );
+    h.press(Code::Esc).await;
+    h.typed("/db-0").await;
+    h.press(Code::Enter).await;
+    h.typed("s").await;
+    assert_eq!(h.app.crumbs(), ["pods", "containers"]);
+    assert!(h.app.view_hints().contains(&("enter", "Shell")));
+    let effects = h.app.update(Event::Key(Key::new(Code::Enter)));
+    assert!(
+        matches!(effects.last(), Some(app::Effect::Shell { container, .. }) if container == "metrics")
+    );
+    assert_eq!(h.app.crumbs(), ["pods"], "the picker closes");
+}
+
+#[tokio::test]
+async fn no_shells_when_read_only() {
+    let fake = fake::demo();
+    let mut h = on("kind-dev", fake.clone(), true).await;
+    let effects = h.app.update(Event::Key(Key::char('s')));
+    assert!(effects.is_empty());
+    assert!(h.app.flash.as_ref().unwrap().text.contains("read-only"));
+}

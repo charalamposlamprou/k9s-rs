@@ -195,6 +195,32 @@ impl Cluster for KubeCluster {
         Ok(())
     }
 
+    async fn shell(&self, namespace: &str, pod: &str, container: &str) -> Result<crate::Session> {
+        use futures::{FutureExt, SinkExt};
+        use kube::api::{AttachParams, TerminalSize};
+
+        let pods: kube::Api<k8s_openapi::api::core::v1::Pod> =
+            kube::Api::namespaced(self.client.clone(), namespace);
+        let params = AttachParams::interactive_tty().container(container);
+        let mut process = pods
+            .exec(pod, crate::session::SHELL, &params)
+            .await
+            .with_context(|| format!("opening a shell in {pod}/{container}"))?;
+        let input = process.stdin().context("no stdin")?;
+        let output = process.stdout().context("no stdout")?;
+        let mut sizes = process.terminal_size().context("no terminal")?;
+        let (resize, mut asked) = tokio::sync::mpsc::unbounded_channel::<(u16, u16)>();
+        tokio::spawn(async move {
+            while let Some((width, height)) = asked.recv().await {
+                if sizes.send(TerminalSize { width, height }).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let done = async move { process.join().await.map_err(anyhow::Error::from) }.boxed();
+        Ok(crate::Session { input: Box::pin(input), output: Box::pin(output), resize, done })
+    }
+
     async fn scale(&self, object: &ObjectRef, replicas: u32) -> Result<()> {
         let kind = self.kind(&object.kind)?;
         let path = watch::path(&kind, object.namespace.as_deref());

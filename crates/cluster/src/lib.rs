@@ -3,12 +3,15 @@
 
 pub mod fake;
 pub mod k8s;
+mod session;
 
 use anyhow::Result;
 use async_trait::async_trait;
 use futures::stream::BoxStream;
 use model::feed::{ClusterInfo, LogEvent, LogRequest, ObjectRef, Scope, Usage, WatchEvent};
 use model::kinds::KindInfo;
+
+pub use session::Session;
 
 #[async_trait]
 pub trait Cluster: Send + Sync {
@@ -41,6 +44,10 @@ pub trait Cluster: Send + Sync {
     /// `kubectl rollout restart`: stamps the pod template so its pods are
     /// replaced.
     async fn restart(&self, object: &ObjectRef) -> Result<()>;
+
+    /// An interactive shell in a container, on a terminal: bash where there
+    /// is one, else sh.
+    async fn shell(&self, namespace: &str, pod: &str, container: &str) -> Result<Session>;
 
     /// Sets the replicas through the `scale` subresource.
     async fn scale(&self, object: &ObjectRef, replicas: u32) -> Result<()>;

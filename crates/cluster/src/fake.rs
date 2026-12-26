@@ -229,6 +229,38 @@ impl Cluster for FakeCluster {
         Ok(())
     }
 
+    /// A pretend shell: it says where it is, echoes what it is sent, and
+    /// ends on `exit`.
+    async fn shell(&self, namespace: &str, pod: &str, container: &str) -> Result<crate::Session> {
+        use futures::FutureExt;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let (ours, theirs) = tokio::io::duplex(4096);
+        let (from_user, mut to_user) = tokio::io::split(theirs);
+        let banner = format!("fake shell in {namespace}/{pod}:{container}\r\n$ ");
+        let done = async move {
+            to_user.write_all(banner.as_bytes()).await?;
+            let mut lines = BufReader::new(from_user).split(b'\r');
+            while let Some(line) = lines.next_segment().await? {
+                let line = String::from_utf8_lossy(&line).trim().to_string();
+                if line == "exit" {
+                    break;
+                }
+                to_user.write_all(format!("{line}\r\nyou said: {line}\r\n$ ").as_bytes()).await?;
+            }
+            to_user.shutdown().await?;
+            Ok(())
+        };
+        let (output, input) = tokio::io::split(ours);
+        let (resize, _) = tokio::sync::mpsc::unbounded_channel();
+        Ok(crate::Session {
+            input: Box::pin(input),
+            output: Box::pin(output),
+            resize,
+            done: tokio::spawn(done).map(|r| r.unwrap_or_else(|e| Err(e.into()))).boxed(),
+        })
+    }
+
     async fn scale(&self, object: &ObjectRef, replicas: u32) -> Result<()> {
         self.state.lock().unwrap().scaled.push((object.clone(), replicas));
         Ok(())

@@ -23,6 +23,6 @@ expression: text(&render(&app))
 │   :ns            namespaces                                                  │
 │   d  y           describe, YAML                                              │
 │   l              logs of a pod                                               │
-│   e              events about the object                                     │
+│   s              shell into a pod's container (exit to come back)            │
 └──────────────────────────────────────────────────────────────────────────────┘
  <pods> <help>

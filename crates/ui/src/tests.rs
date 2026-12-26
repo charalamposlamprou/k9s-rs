@@ -7,13 +7,13 @@ fn header_gives_way_logo_first_then_globals_then_actions() {
     // Demo widths: context 21, namespaces 17, actions 19, globals 18, logo 25.
     let at = |w: u16| text(&render(&demo_app(w, 24)));
     let all = at(100);
-    assert!(all.contains("| |_/ _") && all.contains("<ctrl-c>") && all.contains("<space>"));
+    assert!(all.contains("| |_/ _") && all.contains("<ctrl-c>") && all.contains("<ctrl-d>"));
     let no_logo = at(99);
     assert!(!no_logo.contains("| |_/ _") && no_logo.contains("<ctrl-c>"));
     let no_globals = at(74);
-    assert!(!no_globals.contains("<ctrl-c>") && no_globals.contains("<space>"));
+    assert!(!no_globals.contains("<ctrl-c>") && no_globals.contains("<ctrl-d>"));
     let no_actions = at(56);
-    assert!(!no_actions.contains("<space>") && no_actions.contains("User:"));
+    assert!(!no_actions.contains("<ctrl-d>") && no_actions.contains("User:"));
     let tiny = at(37);
     assert!(!tiny.contains("User:") && !tiny.contains("CPU:"));
     assert!(tiny.contains("Context:") && tiny.contains("K8s Rev:") && tiny.contains("<0> all"));
@@ -39,7 +39,7 @@ fn header_colours() {
     assert!(b[(x, y)].modifier.contains(Modifier::BOLD), "values are bold");
     let (x, y) = find(&b, "<1>").unwrap();
     assert_eq!(b[(x, y)].fg, Color::Indexed(170), "namespace keys are magenta");
-    let (x, y) = find(&b, "<space>").unwrap();
+    let (x, y) = find(&b, "<ctrl-d>").unwrap();
     assert_eq!(b[(x, y)].fg, Color::Indexed(33));
     let (x, y) = find(&b, "Describe").unwrap();
     assert_eq!(b[(x, y)].fg, Color::Reset, "labels use the default fg");
