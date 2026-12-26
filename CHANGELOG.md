@@ -45,3 +45,6 @@ All notable changes to this project are documented here. The format follows
   timestamp when the stream drops, and only the lines on screen are drawn.
 - Events: `:events` newest first with warnings highlighted, and `e` on any
   row for the events about that object.
+- Config file `~/.config/k9s-rs/config.toml`: aliases, default namespace
+  and view, namespace favourites, per-context read-only and namespace, and
+  a skin of 256-colour indexes. Read-only shows on the crumbs line.

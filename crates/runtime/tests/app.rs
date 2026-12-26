@@ -459,3 +459,44 @@ async fn the_events_view_lists_newest_first_and_warnings_warn() {
     let t = h.app.top_table().unwrap();
     assert_eq!(t.table.selected().unwrap().health, model::health::Health::Warn);
 }
+
+#[tokio::test]
+async fn readonly_follows_the_context() {
+    let h = Harness::new(
+        fake::demo(),
+        Startup {
+            contexts: vec!["kind-dev".into(), "prod-eu".into()],
+            context: "kind-dev".into(),
+            namespace: Some("shop".into()),
+            view: "pods".into(),
+            readonly_contexts: vec!["prod-eu".into()],
+            ..Startup::default()
+        },
+    )
+    .await;
+    assert!(!h.app.readonly);
+    let mut h = h;
+    h.command("ctx").await;
+    h.press(Code::Down).await;
+    h.press(Code::Enter).await;
+    assert!(h.app.readonly, "prod-eu is read-only by config");
+}
+
+#[tokio::test]
+async fn config_aliases_and_default_view() {
+    let mut h = Harness::new(
+        fake::demo(),
+        Startup {
+            context: "kind-dev".into(),
+            namespace: Some("shop".into()),
+            view: "dp".into(),
+            aliases: vec![("dp".into(), "deployments".into())],
+            ..Startup::default()
+        },
+    )
+    .await;
+    assert_eq!(h.app.crumbs(), ["deployments"]);
+    h.command("po").await;
+    h.command("dp").await;
+    assert_eq!(h.app.crumbs(), ["deployments"]);
+}

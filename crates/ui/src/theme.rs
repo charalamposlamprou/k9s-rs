@@ -49,6 +49,33 @@ impl Default for Theme {
 }
 
 impl Theme {
+    /// Sets the colour called `name` (as in the config's `[skin]`). False
+    /// for an unknown name.
+    pub fn set(&mut self, name: &str, color: Color) -> bool {
+        let slot = match name {
+            "label" => &mut self.label,
+            "value" => &mut self.value,
+            "key" => &mut self.key,
+            "dim" => &mut self.dim,
+            "border" => &mut self.border,
+            "title" => &mut self.title,
+            "namespace" => &mut self.namespace,
+            "ok" => &mut self.ok,
+            "error" => &mut self.error,
+            "warn" => &mut self.warn,
+            "done" => &mut self.done,
+            "cursor_bg" => &mut self.cursor_bg,
+            "cursor_fg" => &mut self.cursor_fg,
+            "logo" => &mut self.logo,
+            "crumb_bg" => &mut self.crumb_bg,
+            "crumb_current_bg" => &mut self.crumb_current_bg,
+            "crumb_fg" => &mut self.crumb_fg,
+            _ => return false,
+        };
+        *slot = color;
+        true
+    }
+
     pub fn fg(color: Color) -> Style {
         Style::new().fg(color)
     }

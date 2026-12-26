@@ -171,6 +171,16 @@ mod table {
     }
 
     #[test]
+    fn readonly_shows_on_the_crumbs_line() {
+        let mut app = demo_app(80, 24);
+        app.readonly = true;
+        let b = render(&app);
+        let (x, y) = find(&b, "readonly").unwrap();
+        assert_eq!((y, x + 8), (23, 79));
+        assert_eq!(b[(x, y)].fg, Color::Indexed(214));
+    }
+
+    #[test]
     fn stale_watches_show_in_the_title() {
         let mut app = demo_app(80, 24);
         if let Some(app::View::Table(t)) = app.stack.last_mut() {
