@@ -6,6 +6,10 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- `D` in a Helm release's revisions compares two revisions: values by path,
+  then the manifest by object, secrets masked.
+
 ## [0.7.0] - 2026-12-26
 
 ### Added

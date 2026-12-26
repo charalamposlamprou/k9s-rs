@@ -256,6 +256,9 @@ impl Cluster for FakeCluster {
         Ok(match doc {
             HelmDoc::Manifest => format!("---\nkind: Service\nmetadata:\n  name: {name}"),
             HelmDoc::Notes => "(no notes)".into(),
+            HelmDoc::Compare { from } => format!(
+                "compare: {name} rev {from} → {revision}\n\nValues (user)\n  - db.password: {password}\n  + db.password: {password}"
+            ),
             HelmDoc::Values { computed: false } => {
                 format!("db:\n  password: {password}\nrevision: {revision}")
             }

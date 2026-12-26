@@ -146,6 +146,54 @@ impl App {
         vec![Effect::HelmDoc { id, helm }]
     }
 
+    /// `D`: what changed between the two marked revisions, or from the
+    /// revision before the selected one.
+    pub(crate) fn open_helm_compare(&mut self) -> Vec<Effect> {
+        let Some(View::Table(view)) = self.stack.last() else { return vec![] };
+        let Source::HelmHistory { namespace, name, .. } = &view.source else { return vec![] };
+        let marked: Vec<i64> = view.table.marked().filter_map(|r| r.name.parse().ok()).collect();
+        let (from, to) = match marked.as_slice() {
+            [a, b] => (*a.min(b), *a.max(b)),
+            [] => {
+                let Some(to) = view.table.selected().and_then(|r| r.name.parse::<i64>().ok())
+                else {
+                    return vec![];
+                };
+                let before = view
+                    .table
+                    .rows()
+                    .filter_map(|r| r.name.parse::<i64>().ok())
+                    .filter(|r| *r < to)
+                    .max();
+                match before {
+                    Some(from) => (from, to),
+                    None => {
+                        self.flash_warn(format!(
+                            "revision {to} is the first: there is none before it"
+                        ));
+                        return vec![];
+                    }
+                }
+            }
+            _ => {
+                self.flash_warn("mark two revisions to compare them, or none".into());
+                return vec![];
+            }
+        };
+        let helm = HelmRef {
+            namespace: namespace.clone(),
+            name: name.clone(),
+            revision: to,
+            doc: HelmDoc::Compare { from },
+            reveal: false,
+        };
+        let id = self.next_id();
+        let mut text = TextView::empty(id, TextKind::Helm);
+        text.helm = Some(helm.clone());
+        self.stack.push(View::Text(text));
+        vec![Effect::HelmDoc { id, helm }]
+    }
+
     /// The document on top again, as `helm` now asks (revealed, computed).
     pub(crate) fn reload_helm_doc(&mut self, helm: HelmRef) -> Vec<Effect> {
         let id = self.next_id();
@@ -165,6 +213,10 @@ impl HelmRef {
             HelmDoc::Notes => ("notes", ""),
             HelmDoc::Values { computed: false } => ("values", " (user)"),
             HelmDoc::Values { computed: true } => ("values", " (computed)"),
+            HelmDoc::Compare { from } => {
+                let shown = if self.reveal { " · shown as they are" } else { "" };
+                return format!("compare: {} rev {from} → {}{shown}", self.name, self.revision);
+            }
         };
         let shown = if self.reveal { " · shown as they are" } else { "" };
         format!("{what}: {} rev {}{extra}{shown}", self.name, self.revision)

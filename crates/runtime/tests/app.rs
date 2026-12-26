@@ -1563,3 +1563,30 @@ async fn helm_lists_releases_their_revisions_and_masked_values() {
         "values: web rev 3 (computed) · shown as they are"
     );
 }
+
+#[tokio::test]
+async fn helm_d_compares_with_the_revision_before_or_two_marked() {
+    let mut h = Harness::demo().await;
+    h.command("helm").await;
+    h.press(Code::Enter).await;
+    h.typed("D").await;
+    let title = |h: &Harness| match h.app.stack.last() {
+        Some(app::View::Text(t)) => t.helm.as_ref().unwrap().title(),
+        _ => panic!("a text view"),
+    };
+    assert_eq!(title(&h), "compare: web rev 2 → 3");
+    h.press(Code::Esc).await;
+    h.typed(" ").await; // marks 3, moves to 2
+    h.press(Code::Down).await;
+    h.typed(" ").await; // marks 1
+    h.typed("D").await;
+    assert_eq!(title(&h), "compare: web rev 1 → 3");
+    h.press(Code::Esc).await;
+    h.press(Code::End).await;
+    h.key(Key::ctrl('\\')).await;
+    h.typed("D").await;
+    assert_eq!(
+        h.app.flash.as_ref().unwrap().text,
+        "revision 1 is the first: there is none before it"
+    );
+}
