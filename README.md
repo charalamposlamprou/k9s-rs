@@ -53,6 +53,18 @@ k9s-rs ctx                  # pick a context first
 k9s-rs deploy -A            # open deployments first, in all namespaces
 ```
 
+| Flag | |
+|---|---|
+| `[RESOURCE]` | the view to open first (default: the config's `view`, else pods) |
+| `--context NAME` | kubeconfig context (default: the current one) |
+| `-n, --namespace NS` | namespace to start in |
+| `-A, --all-namespaces` | start in all namespaces |
+| `--readonly` | disable every action that changes the cluster |
+| `--kubeconfig PATH` | kubeconfig file (default: `$KUBECONFIG`, then `~/.kube/config`) |
+| `--config PATH` | config file (default: `~/.config/k9s-rs/config.toml`) |
+| `--log-file PATH` | log file (default: `~/.local/state/k9s-rs/k9s-rs.log`) |
+| `--log-level FILTER` | `info` by default; also `K9SRS_LOG` |
+
 With `k9s-rs ctx`, or when the kubeconfig has no usable current context,
 k9s-rs starts on the contexts table and connects to the one you pick.
 

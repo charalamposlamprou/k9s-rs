@@ -6,6 +6,10 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- `--kubeconfig`, `--config`, `--log-file` and `--log-level` (also
+  `K9SRS_LOG`), as in kpilot.
+
 ## [0.4.1] - 2026-12-26
 
 ### Added
