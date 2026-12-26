@@ -950,3 +950,19 @@ async fn p_opens_the_previous_logs_and_g_moves_to_the_ends() {
     assert_eq!(h.app.crumbs(), ["pods", "logs"]);
     assert!(logs(&h).previous);
 }
+
+#[tokio::test]
+async fn an_unknown_first_view_says_so_and_opens_pods() {
+    let h = Harness::new(
+        fake::demo(),
+        Startup {
+            context: "kind-dev".into(),
+            namespace: Some("shop".into()),
+            view: "nope".into(),
+            ..Startup::default()
+        },
+    )
+    .await;
+    assert_eq!(h.app.crumbs(), ["pods"]);
+    assert!(h.app.flash.as_ref().unwrap().text.contains("nope"));
+}

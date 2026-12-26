@@ -6,6 +6,10 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- `k9s-rs <resource>` opens that view first (`k9s-rs deploy -A`); a name
+  that matches nothing says so and opens pods.
+
 ## [0.4.0] - 2026-12-26
 
 ### Changed

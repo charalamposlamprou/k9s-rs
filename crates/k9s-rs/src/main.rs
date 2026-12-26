@@ -124,7 +124,7 @@ async fn run(cli: Cli) -> Result<()> {
         readonly: cli.readonly || config.readonly,
         readonly_contexts: config.readonly_contexts(),
         aliases: config.aliases.clone().into_iter().collect(),
-        view: config.view.clone().unwrap_or_else(|| "pods".into()),
+        view: cli.resource.clone().or_else(|| config.view.clone()).unwrap_or_else(|| "pods".into()),
         favourites,
         remembered: remembered.clone(),
         context_namespaces: config.context_namespaces(),
