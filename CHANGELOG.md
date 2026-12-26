@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.8.8] - 2026-12-26
+
 ### Added
 - Named skins (`classic`, `dark`, `light`, `high-contrast`): `skin = "name"`
   at the top level or in a `[[context]]` section, `[skin]` colours over a
@@ -430,7 +432,8 @@ All notable changes to this project are documented here. The format follows
   that carry response bodies or headers are capped whatever `K9SRS_LOG`
   says.
 
-[Unreleased]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.7...HEAD
+[Unreleased]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.8...HEAD
+[0.8.8]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.7...v0.8.8
 [0.8.7]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.6...v0.8.7
 [0.8.6]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.5...v0.8.6
 [0.8.5]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.4...v0.8.5
