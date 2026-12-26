@@ -1,0 +1,172 @@
+//! `:helm`: Helm releases and their revisions, from Helm's own records,
+//! and a revision's manifest, notes and values. Nothing here changes
+//! anything.
+
+use model::feed::{HelmDoc, HelmRelease};
+use model::table::{Row, Table};
+
+use crate::{App, Effect, HelmRef, Id, Source, TableView, TextKind, TextView, View};
+
+impl App {
+    /// `:helm [namespace|-A|all]`.
+    pub(crate) fn open_helm(&mut self, scope: Option<&str>) -> Vec<Effect> {
+        let namespace = match scope {
+            Some("-A" | "all") => None,
+            Some(ns) => Some(ns.to_string()),
+            None => self.namespace.clone(),
+        };
+        let id = self.next_id();
+        let columns = ["NAME", "NAMESPACE", "REVISION", "STATUS", "CHART", "APP VERSION", "AGE"];
+        self.push_local(Source::Helm { namespace: namespace.clone(), id }, &columns);
+        vec![Effect::HelmReleases { id, namespace }]
+    }
+
+    /// `enter` on a release: its revisions, newest first.
+    pub(crate) fn open_helm_history(&mut self) -> Vec<Effect> {
+        let Some(View::Table(view)) = self.stack.last() else { return vec![] };
+        let Some(row) = view.table.selected() else { return vec![] };
+        let (namespace, name) = (row.namespace.clone().unwrap_or_default(), row.name.clone());
+        let id = self.next_id();
+        let columns = ["REVISION", "AGE", "STATUS", "CHART", "APP VERSION", "DESCRIPTION"];
+        self.push_local(
+            Source::HelmHistory { namespace: namespace.clone(), name: name.clone(), id },
+            &columns,
+        );
+        vec![Effect::HelmHistory { id, namespace, name }]
+    }
+
+    fn push_local(&mut self, source: Source, columns: &[&str]) {
+        self.stack.push(View::Table(TableView {
+            source,
+            table: Table::new(columns.iter().map(|c| c.to_string()).collect()),
+            stale: None,
+            stale_since: None,
+            loading: true,
+            extras: Vec::new(),
+            aux_watch: None,
+        }));
+        self.resize_viewports();
+    }
+
+    pub(crate) fn helm_event(&mut self, id: Id, result: Result<Vec<HelmRelease>, String>) {
+        let Some(view) = self.stack.iter_mut().find_map(|v| match v {
+            View::Table(t) => match &t.source {
+                Source::Helm { id: i, .. } | Source::HelmHistory { id: i, .. } if *i == id => {
+                    Some(t)
+                }
+                _ => None,
+            },
+            _ => None,
+        }) else {
+            return;
+        };
+        view.loading = false;
+        let releases = match result {
+            Ok(releases) => releases,
+            Err(e) => {
+                self.flash_error(format!("helm: {e}"));
+                return;
+            }
+        };
+        let history = matches!(view.source, Source::HelmHistory { .. });
+        let newest_deployed =
+            releases.iter().filter(|r| r.status == "deployed").map(|r| r.revision).max();
+        let rows: Vec<Row> = releases
+            .iter()
+            .map(|r| {
+                let revision = r.revision.to_string();
+                let (uid, name, cells) = if history {
+                    let status = if Some(r.revision) == newest_deployed {
+                        format!("◆ {}", r.status)
+                    } else {
+                        r.status.clone()
+                    };
+                    let cells = vec![
+                        revision.clone(),
+                        String::new(),
+                        status,
+                        r.chart.clone(),
+                        r.app_version.clone(),
+                        r.description.clone(),
+                    ];
+                    (revision.clone(), revision, cells)
+                } else {
+                    let cells = vec![
+                        r.name.clone(),
+                        r.namespace.clone(),
+                        revision,
+                        r.status.clone(),
+                        r.chart.clone(),
+                        r.app_version.clone(),
+                        String::new(),
+                    ];
+                    (format!("{}/{}", r.namespace, r.name), r.name.clone(), cells)
+                };
+                let mut row = Row::new(uid, Some(r.namespace.clone()), name, cells);
+                row.created = r.updated;
+                row
+            })
+            .collect();
+        view.table.clear();
+        view.table.apply(rows, &[]);
+        if history {
+            view.table.sort_by(0);
+            view.table.sort_by(0);
+            view.table.top();
+        }
+    }
+
+    /// `c` in a release's revisions: the revision number (for `helm rollback`).
+    pub(crate) fn copy_revision(&mut self) -> Vec<Effect> {
+        let Some(View::Table(view)) = self.stack.last() else { return vec![] };
+        let Some(row) = view.table.selected() else { return vec![] };
+        let revision = row.name.clone();
+        self.flash_info(format!("Copied revision {revision}"));
+        vec![Effect::Copy(revision)]
+    }
+
+    /// `m`, `n`, `v` on a revision: that document, masked.
+    pub(crate) fn open_helm_doc(&mut self, doc: HelmDoc) -> Vec<Effect> {
+        let Some(View::Table(view)) = self.stack.last() else { return vec![] };
+        let Source::HelmHistory { namespace, name, .. } = &view.source else { return vec![] };
+        let Some(revision) = view.table.selected().and_then(|r| r.name.parse().ok()) else {
+            return vec![];
+        };
+        let helm = HelmRef {
+            namespace: namespace.clone(),
+            name: name.clone(),
+            revision,
+            doc,
+            reveal: false,
+        };
+        let id = self.next_id();
+        let mut text = TextView::empty(id, TextKind::Helm);
+        text.helm = Some(helm.clone());
+        self.stack.push(View::Text(text));
+        vec![Effect::HelmDoc { id, helm }]
+    }
+
+    /// The document on top again, as `helm` now asks (revealed, computed).
+    pub(crate) fn reload_helm_doc(&mut self, helm: HelmRef) -> Vec<Effect> {
+        let id = self.next_id();
+        let Some(View::Text(view)) = self.stack.last_mut() else { return vec![] };
+        view.id = id;
+        view.loading = true;
+        view.helm = Some(helm.clone());
+        vec![Effect::HelmDoc { id, helm }]
+    }
+}
+
+impl HelmRef {
+    /// `values: web rev 3 (user)`.
+    pub fn title(&self) -> String {
+        let (what, extra) = match self.doc {
+            HelmDoc::Manifest => ("manifest", ""),
+            HelmDoc::Notes => ("notes", ""),
+            HelmDoc::Values { computed: false } => ("values", " (user)"),
+            HelmDoc::Values { computed: true } => ("values", " (computed)"),
+        };
+        let shown = if self.reveal { " · shown as they are" } else { "" };
+        format!("{what}: {} rev {}{extra}{shown}", self.name, self.revision)
+    }
+}

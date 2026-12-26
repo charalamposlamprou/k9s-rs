@@ -10,8 +10,8 @@ use anyhow::Result;
 use async_trait::async_trait;
 use futures::stream::BoxStream;
 use model::feed::{
-    ClusterInfo, Explained, LogEvent, LogRequest, Metric, MetricsOf, ObjectRef, Revision, Rollback,
-    Scope, Usage, WatchEvent, XrayNode,
+    ClusterInfo, Explained, HelmDoc, HelmRelease, LogEvent, LogRequest, Metric, MetricsOf,
+    ObjectRef, Revision, Rollback, Scope, Usage, WatchEvent, XrayNode,
 };
 use model::kinds::KindInfo;
 
@@ -33,6 +33,23 @@ pub trait Cluster: Send + Sync {
 
     /// The object as YAML. Secret data stays base64 unless `decode`.
     async fn yaml(&self, object: &ObjectRef, decode: bool) -> Result<String>;
+
+    /// The latest revision of each Helm release in the namespace (all with
+    /// `None`), uninstalled ones hidden.
+    async fn helm_releases(&self, namespace: Option<&str>) -> Result<Vec<HelmRelease>>;
+
+    /// A Helm release's revisions, newest first.
+    async fn helm_history(&self, namespace: &str, name: &str) -> Result<Vec<HelmRelease>>;
+
+    /// A revision's manifest, notes or values; masked unless `reveal`.
+    async fn helm_doc(
+        &self,
+        namespace: &str,
+        name: &str,
+        revision: i64,
+        doc: HelmDoc,
+        reveal: bool,
+    ) -> Result<String>;
 
     /// Xray trees: the object's (`name`), or one per object of the kind in
     /// the namespace (all namespaces with `None`).

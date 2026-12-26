@@ -233,6 +233,26 @@ impl Runner {
                     task.abort();
                 }
             }
+            Effect::HelmReleases { id, namespace } => {
+                tokio::spawn(async move {
+                    let releases = cluster.helm_releases(namespace.as_deref()).await;
+                    let _ = tx.send(Event::Helm(id, releases.map_err(|e| format!("{e:#}"))));
+                });
+            }
+            Effect::HelmHistory { id, namespace, name } => {
+                tokio::spawn(async move {
+                    let releases = cluster.helm_history(&namespace, &name).await;
+                    let _ = tx.send(Event::Helm(id, releases.map_err(|e| format!("{e:#}"))));
+                });
+            }
+            Effect::HelmDoc { id, helm } => {
+                tokio::spawn(async move {
+                    let text = cluster
+                        .helm_doc(&helm.namespace, &helm.name, helm.revision, helm.doc, helm.reveal)
+                        .await;
+                    let _ = tx.send(Event::Text(id, text.map_err(|e| format!("{e:#}"))));
+                });
+            }
             Effect::Xray { id, kind, namespace, name } => {
                 tokio::spawn(async move {
                     let tree = cluster.xray(&kind, namespace.as_deref(), name.as_deref()).await;

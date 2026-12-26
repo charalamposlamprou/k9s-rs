@@ -4,8 +4,8 @@ use anyhow::{Result, bail};
 use async_trait::async_trait;
 use futures::stream::{self, BoxStream, StreamExt};
 use model::feed::{
-    ClusterInfo, Explained, LogEvent, LogRequest, Metric, MetricsOf, ObjectRef, Revision, Rollback,
-    Scope, Usage, WatchEvent, XrayNode,
+    ClusterInfo, Explained, HelmDoc, HelmRelease, LogEvent, LogRequest, Metric, MetricsOf,
+    ObjectRef, Revision, Rollback, Scope, Usage, WatchEvent, XrayNode,
 };
 use model::kinds::KindInfo;
 
@@ -34,6 +34,25 @@ impl Cluster for Disconnected {
     }
 
     async fn yaml(&self, _object: &ObjectRef, _decode: bool) -> Result<String> {
+        bail!(WHY)
+    }
+
+    async fn helm_releases(&self, _namespace: Option<&str>) -> Result<Vec<HelmRelease>> {
+        bail!(WHY)
+    }
+
+    async fn helm_history(&self, _namespace: &str, _name: &str) -> Result<Vec<HelmRelease>> {
+        bail!(WHY)
+    }
+
+    async fn helm_doc(
+        &self,
+        _namespace: &str,
+        _name: &str,
+        _revision: i64,
+        _doc: HelmDoc,
+        _reveal: bool,
+    ) -> Result<String> {
         bail!(WHY)
     }
 

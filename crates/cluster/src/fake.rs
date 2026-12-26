@@ -12,8 +12,8 @@ use tokio::sync::broadcast;
 use tokio_stream::wrappers::BroadcastStream;
 
 use model::feed::{
-    ClusterInfo, Explained, LogEvent, LogRequest, Metric, MetricsOf, ObjectRef, Revision, Rollback,
-    Scope, Usage, WatchEvent, XrayNode,
+    ClusterInfo, Explained, HelmDoc, HelmRelease, LogEvent, LogRequest, Metric, MetricsOf,
+    ObjectRef, Revision, Rollback, Scope, Usage, WatchEvent, XrayNode,
 };
 use model::kinds::KindInfo;
 use model::table::Row;
@@ -214,6 +214,55 @@ impl Cluster for FakeCluster {
     async fn yaml(&self, object: &ObjectRef, _decode: bool) -> Result<String> {
         let s = self.state.lock().unwrap();
         s.yamls.get(object).cloned().ok_or_else(|| anyhow!("{} not found", object.name))
+    }
+
+    /// One release, `web`, at revision 3 of 3.
+    async fn helm_releases(&self, namespace: Option<&str>) -> Result<Vec<HelmRelease>> {
+        Ok(self
+            .helm_history(namespace.unwrap_or("shop"), "web")
+            .await?
+            .into_iter()
+            .take(1)
+            .collect())
+    }
+
+    async fn helm_history(&self, namespace: &str, name: &str) -> Result<Vec<HelmRelease>> {
+        let r = |revision: i64, status: &str| HelmRelease {
+            name: name.into(),
+            namespace: namespace.into(),
+            revision,
+            status: status.into(),
+            chart: format!("web-1.{revision}.0"),
+            app_version: "2.0".into(),
+            updated: Some(1_700_000_000 + revision * 3600),
+            description: if revision == 1 {
+                "Install complete".into()
+            } else {
+                "Upgrade complete".into()
+            },
+        };
+        Ok(vec![r(3, "deployed"), r(2, "superseded"), r(1, "superseded")])
+    }
+
+    async fn helm_doc(
+        &self,
+        _namespace: &str,
+        name: &str,
+        revision: i64,
+        doc: HelmDoc,
+        reveal: bool,
+    ) -> Result<String> {
+        let password = if reveal { "hunter2" } else { "••••" };
+        Ok(match doc {
+            HelmDoc::Manifest => format!("---\nkind: Service\nmetadata:\n  name: {name}"),
+            HelmDoc::Notes => "(no notes)".into(),
+            HelmDoc::Values { computed: false } => {
+                format!("db:\n  password: {password}\nrevision: {revision}")
+            }
+            HelmDoc::Values { computed: true } => {
+                format!("db:\n  host: db\n  password: {password}\nrevision: {revision}")
+            }
+        })
     }
 
     /// A small fixed tree under whatever was asked for.

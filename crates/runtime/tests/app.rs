@@ -1535,3 +1535,31 @@ async fn x_draws_the_tree_and_l_opens_the_container_logs() {
     let Some(app::View::Xray(x)) = h.app.stack.last() else { panic!("an xray view") };
     assert_eq!((x.name.as_deref(), x.namespace.as_deref()), (None, None));
 }
+
+#[tokio::test]
+async fn helm_lists_releases_their_revisions_and_masked_values() {
+    let mut h = Harness::demo().await;
+    h.command("helm").await;
+    assert_eq!(h.app.crumbs(), ["pods", "helm"]);
+    assert_eq!(h.names(), ["web"]);
+    h.press(Code::Enter).await;
+    assert_eq!(h.app.crumbs(), ["pods", "helm", "history"]);
+    assert_eq!(h.names(), ["3", "2", "1"]);
+    let status = h.app.top_table().unwrap().table.selected().unwrap().cells[2].clone();
+    assert_eq!(status, "◆ deployed");
+    h.typed("v").await;
+    let text = |h: &Harness| match h.app.stack.last() {
+        Some(app::View::Text(t)) => t.lines.join("\n"),
+        _ => panic!("a text view"),
+    };
+    assert_eq!(text(&h), "db:\n  password: ••••\nrevision: 3");
+    h.typed("x").await;
+    assert!(text(&h).contains("hunter2"), "x reveals");
+    h.typed("a").await;
+    assert!(text(&h).contains("host: db"), "a shows the computed values");
+    let Some(app::View::Text(t)) = h.app.stack.last() else { unreachable!() };
+    assert_eq!(
+        t.helm.as_ref().unwrap().title(),
+        "values: web rev 3 (computed) · shown as they are"
+    );
+}

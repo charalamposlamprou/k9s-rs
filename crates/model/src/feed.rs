@@ -72,6 +72,33 @@ pub struct ClusterInfo {
     pub server_version: String,
 }
 
+/// One revision of a Helm release, as `:helm` lists show it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HelmRelease {
+    pub name: String,
+    pub namespace: String,
+    pub revision: i64,
+    pub status: String,
+    /// `name-version`.
+    pub chart: String,
+    pub app_version: String,
+    /// Unix seconds.
+    pub updated: Option<i64>,
+    pub description: String,
+}
+
+/// Which document of a Helm revision to show.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HelmDoc {
+    Manifest,
+    Notes,
+    /// The values set for the revision, or (`computed`) merged with the
+    /// chart's defaults.
+    Values {
+        computed: bool,
+    },
+}
+
 /// One line of an Xray tree (`x`), in order; `depth` 0 is a root.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct XrayNode {
