@@ -147,6 +147,9 @@ pub struct Startup {
     pub notice: Option<String>,
     /// The program's version, for the header.
     pub version: String,
+    /// Start on the contexts table, connected to nothing, and say why:
+    /// `k9s-rs ctx`, or no usable current context.
+    pub pick_context: Option<String>,
     /// What was last used per context, from the state file.
     pub remembered: HashMap<String, Remembered>,
     /// Namespaces the config sets per context.
@@ -386,6 +389,8 @@ pub struct App {
     pending_ports: Option<(Id, String, String)>,
     ticks: u64,
     discovered: bool,
+    /// A context is connected; false while the picker waits for one.
+    connected: bool,
 }
 
 impl App {
@@ -421,6 +426,7 @@ impl App {
             forwards: Vec::new(),
             ticks: 0,
             discovered: false,
+            connected: true,
         };
         for ns in startup.favourites.iter().rev().chain(startup.namespace.iter()) {
             app.remember(ns);
@@ -428,13 +434,19 @@ impl App {
         if let Some(notice) = startup.notice {
             app.flash = Some(Flash { text: notice, level: Level::Warn, expires: NOTICE_TICKS });
         }
+        if let Some(why) = startup.pick_context {
+            app.connected = false;
+            app.open_contexts();
+            app.flash = Some(Flash { text: why, level: Level::Warn, expires: NOTICE_TICKS });
+            return (app, vec![]);
+        }
         (app, vec![Effect::Info, Effect::Discover, Effect::Usage])
     }
 
     pub fn update(&mut self, event: Event) -> Vec<Effect> {
         let mut effects = self.handle(event);
         // Whatever changed the namespace or the recent ones, remember it.
-        if !self.info.context.is_empty() {
+        if self.connected && !self.info.context.is_empty() {
             let now = Remembered {
                 namespace: self.namespace.clone(),
                 favourites: self.favourites.clone(),
@@ -508,14 +520,17 @@ impl App {
             }
             Event::ContextSwitched(Ok(())) => {
                 self.discovered = false;
+                self.connected = true;
                 self.readonly =
                     self.always_readonly || self.readonly_contexts.contains(&self.info.context);
                 self.flash_info(format!("Switched to {}", self.info.context));
                 vec![Effect::Info, Effect::Discover, Effect::Usage]
             }
             Event::ContextSwitched(Err(e)) => {
-                self.flash_error(format!("context switch failed: {e}"));
-                vec![]
+                // Stay on the picker to try another.
+                let effects = self.open_contexts();
+                self.flash_error(format!("cannot connect to {}: {e}", self.info.context));
+                effects
             }
             Event::Done(id, result) => {
                 self.done_event(id, result);
@@ -916,6 +931,14 @@ impl App {
         match word {
             "q" | "q!" | "quit" => return vec![Effect::Quit],
             "ctx" | "context" | "contexts" => return self.open_contexts(),
+            "help" | "h" => {
+                self.push_help();
+                return vec![];
+            }
+            _ if !self.connected => {
+                self.flash_warn("pick a context first: enter on a row, or :ctx".into());
+                return vec![];
+            }
             "pulses" | "pulse" | "pu" => return self.open_pulses(),
             "pf" | "portforwards" | "port-forwards" => {
                 self.open_forwards();
@@ -947,11 +970,13 @@ impl App {
             .contexts
             .iter()
             .map(|c| {
-                let current = if *c == self.info.context { "*" } else { "" };
+                let current = if *c == self.info.context && self.connected { "*" } else { "" };
                 Row::new(c.clone(), None, c.clone(), vec![c.clone(), current.into()])
             })
             .collect();
         table.apply(rows, &[]);
+        let current = self.info.context.clone();
+        table.select(&current);
         let effects = self.clear_stack();
         self.stack.push(View::Table(TableView {
             source: Source::Contexts,
@@ -1029,7 +1054,7 @@ impl App {
             Source::Forwards => vec![],
             Source::Contexts => {
                 let name = row.name.clone();
-                if name == self.info.context {
+                if name == self.info.context && self.connected {
                     return vec![];
                 }
                 self.info = ClusterInfo { context: name.clone(), ..ClusterInfo::default() };

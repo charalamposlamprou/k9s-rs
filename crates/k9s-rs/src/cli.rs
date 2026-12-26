@@ -4,26 +4,35 @@ use clap::Parser;
 #[derive(Debug, Parser)]
 #[command(name = "k9s-rs", version, about)]
 pub struct Cli {
+    #[command(subcommand)]
+    pub command: Option<Command>,
+
     /// Kubeconfig context to use instead of the current one.
-    #[arg(long)]
+    #[arg(long, global = true)]
     pub context: Option<String>,
 
     /// Namespace to start in.
-    #[arg(short = 'n', long, conflicts_with = "all_namespaces")]
+    #[arg(short = 'n', long, global = true, conflicts_with = "all_namespaces")]
     pub namespace: Option<String>,
 
     /// Start in all namespaces.
-    #[arg(short = 'A', long)]
+    #[arg(short = 'A', long, global = true)]
     pub all_namespaces: bool,
 
     /// Disable everything that changes the cluster.
-    #[arg(long)]
+    #[arg(long, global = true)]
     pub readonly: bool,
 
     /// Run against a built-in demo cluster instead of the kubeconfig: for
     /// screenshots and the terminal tests.
     #[arg(long, hide = true)]
     pub demo: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, clap::Subcommand)]
+pub enum Command {
+    /// Pick a context first, then connect.
+    Ctx,
 }
 
 #[cfg(test)]
@@ -37,6 +46,13 @@ mod tests {
         assert_eq!(cli.namespace.as_deref(), Some("shop"));
         assert!(cli.readonly && !cli.all_namespaces);
         assert!(Cli::parse_from(["k9s-rs", "-A"]).all_namespaces);
+    }
+
+    #[test]
+    fn ctx_starts_on_the_picker_and_takes_the_flags() {
+        let cli = Cli::parse_from(["k9s-rs", "ctx", "--readonly"]);
+        assert_eq!(cli.command, Some(Command::Ctx));
+        assert!(cli.readonly);
     }
 
     #[test]

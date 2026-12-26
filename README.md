@@ -49,7 +49,11 @@ k9s-rs --context prod-eu    # another context
 k9s-rs -n shop              # start in a namespace
 k9s-rs -A                   # start in all namespaces
 k9s-rs --readonly           # never change the cluster
+k9s-rs ctx                  # pick a context first
 ```
+
+With `k9s-rs ctx`, or when the kubeconfig has no usable current context,
+k9s-rs starts on the contexts table and connects to the one you pick.
 
 The log goes to `~/.local/state/k9s-rs/k9s-rs.log` (or under
 `$XDG_STATE_HOME`), never to the terminal; set `K9SRS_LOG=debug` for more.

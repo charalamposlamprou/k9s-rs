@@ -11,6 +11,10 @@ All notable changes to this project are documented here. The format follows
   ones (the `1`–`5` keys) are remembered in
   `~/.local/state/k9s-rs/state.toml` and used at start and on `:ctx`, unless
   `-A`, `-n` or the config say otherwise.
+- `k9s-rs ctx` starts on the contexts table, connected to nothing, the
+  cursor on the current context; so does a kubeconfig with no usable current
+  context, saying why. `enter` connects; until then resource commands wait,
+  and a context that fails to connect leaves the picker up to try another.
 - The README shows the shell installer (`curl … | sh`).
 
 ## [0.2.0] - 2026-12-26
