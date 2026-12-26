@@ -840,15 +840,15 @@ async fn pulses_count_each_kind_by_health_and_list_warnings() {
     let labels: Vec<_> = p.tiles.iter().map(|t| t.label).collect();
     assert_eq!(
         labels,
-        ["Pods", "Deployments", "StatefulSets", "Jobs", "Nodes"],
+        ["Pods", "Deployments", "StatefulSets", "Jobs", "PVCs", "Nodes"],
         "the kinds the cluster has"
     );
     assert_eq!(p.tiles[0].view.table.health_counts(), [6, 1, 4, 1], "pods in shop");
     assert_eq!(p.tiles[3].view.table.health_counts(), [0, 0, 1, 1], "jobs");
-    assert_eq!(p.tiles[4].view.table.total(), 3, "nodes are cluster-wide");
+    assert_eq!(p.tiles[5].view.table.total(), 3, "nodes are cluster-wide");
     let warnings: Vec<_> = p.warnings.table.visible().map(|r| r.name.clone()).collect();
     assert_eq!(warnings, ["ev-2", "ev-1"], "warnings only, newest first");
-    assert_eq!(h.runner.open_streams(), 6);
+    assert_eq!(h.runner.open_streams(), 7);
     h.command("po").await;
     assert_eq!(h.runner.open_streams(), 1, "leaving pulses stops its watches");
 }

@@ -85,6 +85,10 @@ impl Cluster for Disconnected {
         bail!(WHY)
     }
 
+    async fn browse_pod(&self, _namespace: &str, _pvc: &str) -> Result<String> {
+        bail!(WHY)
+    }
+
     async fn service_ports(&self, _namespace: &str, _service: &str) -> Result<Vec<u16>> {
         bail!(WHY)
     }

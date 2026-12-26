@@ -360,6 +360,11 @@ impl Cluster for FakeCluster {
         Ok(if pod.starts_with("web") { vec![80] } else { vec![] })
     }
 
+    async fn browse_pod(&self, _namespace: &str, pvc: &str) -> Result<String> {
+        self.state.lock().unwrap().node_calls.push(format!("browse {pvc}"));
+        Ok(format!("k9s-rs-browse-{pvc}"))
+    }
+
     async fn service_ports(&self, _namespace: &str, _service: &str) -> Result<Vec<u16>> {
         Ok(vec![80])
     }
@@ -439,6 +444,7 @@ pub fn builtin_kinds() -> Vec<KindInfo> {
     vec![
         k("", "v1", "Pod", "pods", &["po"], true),
         k("", "v1", "Service", "services", &["svc"], true),
+        k("", "v1", "PersistentVolumeClaim", "persistentvolumeclaims", &["pvc"], true),
         k("", "v1", "ConfigMap", "configmaps", &["cm"], true),
         k("", "v1", "Secret", "secrets", &[], true),
         k("", "v1", "Event", "events", &["ev"], true),
@@ -616,6 +622,16 @@ pub fn demo() -> FakeCluster {
             ],
         )
         .with_table("statefulsets.apps", &["NAME", "READY", "AGE"], vec![])
+        .with_table(
+            "persistentvolumeclaims",
+            &["NAME", "STATUS", "VOLUME", "CAPACITY", "ACCESS MODES", "AGE"],
+            vec![Row::new(
+                "uid-pvc",
+                Some("shop".into()),
+                "data-db-0",
+                ["data-db-0", "Bound", "pvc-1f2e", "1Gi", "RWO", "6h"].map(String::from).to_vec(),
+            )],
+        )
         .with_table(
             "services",
             &["NAME", "TYPE", "CLUSTER-IP", "PORT(S)", "AGE"],

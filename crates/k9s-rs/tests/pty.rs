@@ -247,3 +247,23 @@ perl -pi -e 's/^spec:$/spec:\n  replicas: 0/' "$1""#,
     s.send(b"e");
     assert!(s.wait_for("given up", Duration::from_secs(10)), "{}", plain(&s.seen));
 }
+
+#[test]
+fn b_browses_a_pvc_in_a_helper_pod_and_cleans_up() {
+    let mut s = Session::start_with(&["pvc"]);
+    assert!(s.wait_for("data-db-0", Duration::from_secs(10)));
+    s.send(b"b");
+    assert!(s.wait_for("Browse pvc shop/data-db-0?", Duration::from_secs(5)), "{}", plain(&s.seen));
+    s.send(b"y");
+    assert!(
+        s.wait_for("fake shell in shop/k9s-rs-browse-data-db-0:browse", Duration::from_secs(5))
+    );
+    s.send(b"exit\r");
+    assert!(
+        s.wait_for("Browsed data-db-0; helper pod deleted", Duration::from_secs(5)),
+        "{}",
+        plain(&s.seen)
+    );
+    s.send(b"q");
+    assert!(s.wait_exit(Duration::from_secs(5)).expect("exit").success());
+}

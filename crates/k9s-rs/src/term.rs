@@ -89,6 +89,9 @@ pub async fn run(
         term.quit |= !term.runner.run(effect);
     }
     let mut ticker = tokio::time::interval(Duration::from_secs(1));
+    // After a shell or an editor held the loop, one tick, not a burst of
+    // the missed ones (which would expire the flash saying how it went).
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     while !term.quit {
         if let Err(e) = term.terminal.draw(|f| ui::draw(f, &term.app, &theme)) {
             tracing::info!("terminal gone while drawing: {e}");
@@ -142,6 +145,7 @@ impl Term<'_> {
                         Some(self.shell(&namespace, &pod, &container).await)
                     }
                     Effect::Edit { object } => Some(self.edit(&object).await),
+                    Effect::Browse { namespace, pvc } => Some(self.browse(&namespace, &pvc).await),
                     effect => {
                         self.quit |= !self.runner.run(effect);
                         None
@@ -189,6 +193,36 @@ impl Term<'_> {
         // frame instead makes the next frame draw in full.
         let _ = self.terminal.draw(|f| f.render_widget(ratatui::widgets::Clear, f.area()));
         result.map(|()| format!("Shell in {pod} ended"))
+    }
+
+    /// `b` on a pvc: a helper pod with the claim read-only, a shell in it,
+    /// and the pod deleted afterwards whatever happened.
+    async fn browse(&mut self, namespace: &str, pvc: &str) -> Result<String, String> {
+        let mut out = std::io::stdout();
+        self.leave_terminal(false);
+        let _ =
+            write!(out, "\r\nk9s-rs: starting a helper pod with {namespace}/{pvc} at /data...\r\n");
+        let _ = out.flush();
+        let cluster = self.runner.cluster();
+        let pod = match cluster.browse_pod(namespace, pvc).await {
+            Ok(pod) => pod,
+            Err(e) => {
+                self.enter_terminal(false);
+                return Err(format!("browse failed: {e:#}"));
+            }
+        };
+        let shell = self.shell(namespace, &pod, "browse").await;
+        let object = model::feed::ObjectRef {
+            kind: "pods".into(),
+            namespace: Some(namespace.into()),
+            name: pod.clone(),
+        };
+        let deleted = cluster.delete(&object, true).await;
+        match (shell, deleted) {
+            (Err(e), _) => Err(e),
+            (Ok(_), Err(e)) => Err(format!("Browsed {pvc}, but deleting {pod} failed: {e:#}")),
+            (Ok(_), Ok(())) => Ok(format!("Browsed {pvc}; helper pod deleted")),
+        }
     }
 
     /// `kubectl edit`: the object in the user's editor until the server
