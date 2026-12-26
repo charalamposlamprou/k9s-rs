@@ -290,17 +290,21 @@ match = "*prod*"                   # for each key, the first section that sets i
 readonly = true                    # never change these clusters
 namespace = "payments"
 alias = "payments-eu"              # a short name shown for the context
+skin = "high-contrast"             # a skin for these contexts
 
 [contexts."kind-dev"]              # one context by its exact name (checked first)
 namespace = "shop"
 
-[skin]                             # 256-colour indexes, or white/black/reset
-label = 214
-key = 33
-cursor_bg = 44
+skin = "classic"                   # classic | dark | light | high-contrast
+# or colours over a skin, 256-colour indexes or white/black/reset:
+# [skin]
+# base = "light"
+# label = 214
 ```
 
-Skin names: `label`, `value`, `key`, `dim`, `border`, `title`, `namespace`,
+`:skin` names the skins and `:skin <name>` switches to one until the next
+context switch, when the context's own skin (else the top-level one) applies
+again. Colour names in `[skin]`: `label`, `value`, `key`, `dim`, `border`, `title`, `namespace`,
 `ok`, `error`, `warn`, `done`, `cursor_bg`, `cursor_fg`, `logo`, `crumb_bg`,
 `crumb_current_bg`, `crumb_fg`.
 

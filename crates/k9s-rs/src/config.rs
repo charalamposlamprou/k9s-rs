@@ -18,9 +18,11 @@
 //! [contexts."kind-dev"]         # an exact name, as before (checked first)
 //! namespace = "shop"
 //!
-//! [skin]
-//! label = 214                   # 256-colour index, or white/black/reset
-//! cursor_bg = 33
+//! skin = "dark"                 # classic | dark | light | high-contrast
+//! # or colours over a skin:
+//! # [skin]
+//! # base = "light"
+//! # label = 214                 # 256-colour index, or white/black/reset
 //! ```
 
 use std::collections::BTreeMap;
@@ -44,7 +46,21 @@ pub struct Config {
     pub contexts: BTreeMap<String, ContextConfig>,
     /// `[[context]]` sections, matched by glob on the context's name.
     pub context: Vec<ContextSection>,
-    pub skin: BTreeMap<String, ColorValue>,
+    pub skin: Skin,
+}
+
+/// `skin = "dark"`, or `[skin]` colours over a `base` skin (classic).
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(untagged)]
+pub enum Skin {
+    Name(String),
+    Colours(BTreeMap<String, ColorValue>),
+}
+
+impl Default for Skin {
+    fn default() -> Self {
+        Skin::Colours(BTreeMap::new())
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize, PartialEq)]
@@ -53,6 +69,7 @@ pub struct ContextConfig {
     pub readonly: Option<bool>,
     pub namespace: Option<String>,
     pub alias: Option<String>,
+    pub skin: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, PartialEq)]
@@ -72,6 +89,7 @@ pub struct ContextSettings {
     pub readonly: Option<(bool, String)>,
     pub namespace: Option<(String, String)>,
     pub alias: Option<(String, String)>,
+    pub skin: Option<(String, String)>,
 }
 
 /// `*` any run of characters, `?` one; the rest literal.
@@ -135,7 +153,7 @@ pub fn default_path() -> Option<PathBuf> {
 
 const KEYS: [&str; 8] =
     ["namespace", "view", "favourites", "readonly", "aliases", "contexts", "context", "skin"];
-const CONTEXT_KEYS: [&str; 3] = ["readonly", "namespace", "alias"];
+const CONTEXT_KEYS: [&str; 4] = ["readonly", "namespace", "alias", "skin"];
 
 /// The config at `path`, and what is wrong with it. A missing file is the
 /// default config; a broken one is too, with the error as the warning, so a
@@ -247,7 +265,14 @@ impl Config {
                 })
                 .collect(),
             aliases: self.aliases.clone().into_iter().collect(),
-            skin: self.skin.keys().cloned().collect(),
+            skin: match &self.skin {
+                Skin::Name(name) => vec![name.clone()],
+                Skin::Colours(colours) => {
+                    let mut out = vec![self.skin_name()];
+                    out.extend(colours.keys().filter(|k| *k != "base").cloned());
+                    out
+                }
+            },
         }
     }
 
@@ -263,6 +288,9 @@ impl Config {
             }
             if let Some(a) = &c.alias {
                 what.push(format!("alias {a}"));
+            }
+            if let Some(k) = &c.skin {
+                what.push(format!("skin {k}"));
             }
             what.join(", ")
         };
@@ -296,6 +324,9 @@ impl Config {
             }
             if out.alias.is_none() {
                 out.alias = s.alias.clone().map(|a| (a, from.clone()));
+            }
+            if out.skin.is_none() {
+                out.skin = s.skin.clone().map(|k| (k, from.clone()));
             }
         }
         out
@@ -335,15 +366,55 @@ impl Config {
             .collect()
     }
 
-    /// The theme with the skin's colours applied; unknown names are errors.
+    /// The skin used where no context section names one.
+    pub fn skin_name(&self) -> String {
+        match &self.skin {
+            Skin::Name(name) => name.clone(),
+            Skin::Colours(c) => match c.get("base") {
+                Some(ColorValue::Name(base)) => base.clone(),
+                _ => "classic".into(),
+            },
+        }
+    }
+
+    /// The skins each of `contexts` uses, where a section names one.
+    pub fn context_skins(&self, contexts: &[String]) -> std::collections::HashMap<String, String> {
+        contexts.iter().filter_map(|c| Some((c.clone(), self.for_context(c).skin?.0))).collect()
+    }
+
+    /// The theme for the default skin with the `[skin]` colours over it;
+    /// unknown skins and colours are errors.
     pub fn theme(&self) -> Result<ui::Theme> {
-        let mut theme = ui::Theme::default();
-        for (name, value) in &self.skin {
-            let color =
-                value.color().with_context(|| format!("skin.{name}: unknown colour {value:?}"))?;
-            anyhow::ensure!(theme.set(name, color), "skin: no colour named {name:?}");
+        self.theme_for(&self.skin_name())
+    }
+
+    /// The named skin with the `[skin]` colours over it.
+    pub fn theme_for(&self, name: &str) -> Result<ui::Theme> {
+        let mut theme = ui::Theme::named(name).with_context(|| {
+            format!("no skin named {name:?} (there are {})", ui::Theme::NAMES.join(", "))
+        })?;
+        if let Skin::Colours(colours) = &self.skin {
+            for (key, value) in colours.iter().filter(|(k, _)| *k != "base") {
+                let color = value
+                    .color()
+                    .with_context(|| format!("skin.{key}: unknown colour {value:?}"))?;
+                anyhow::ensure!(theme.set(key, color), "skin: no colour named {key:?}");
+            }
         }
         Ok(theme)
+    }
+
+    /// Every named skin with the `[skin]` colours over it, for `:skin`.
+    pub fn themes(&self) -> std::collections::HashMap<String, ui::Theme> {
+        ui::Theme::NAMES
+            .iter()
+            .map(|n| {
+                (
+                    n.to_string(),
+                    self.theme_for(n).unwrap_or_else(|_| ui::Theme::named(n).unwrap_or_default()),
+                )
+            })
+            .collect()
     }
 }
 
@@ -437,6 +508,24 @@ mod tests {
                 .unwrap();
         assert_eq!(c.view.as_deref(), Some("svc"));
         assert_eq!(unknown, ["contexts.a.ro", "context 1: badge"]);
+    }
+
+    #[test]
+    fn skins_are_named_or_colours_over_a_base() {
+        let c: Config = toml::from_str("skin = 'light'").unwrap();
+        assert_eq!(c.theme().unwrap(), ui::Theme::named("light").unwrap());
+        let c: Config = toml::from_str("[skin]\nbase = 'dark'\nlabel = 208").unwrap();
+        assert_eq!(c.skin_name(), "dark");
+        assert_eq!(c.theme().unwrap().label, Color::Indexed(208));
+        assert_eq!(c.theme().unwrap().key, ui::Theme::named("dark").unwrap().key);
+        let c: Config = toml::from_str("skin = 'neon'").unwrap();
+        assert!(c.theme().unwrap_err().to_string().contains("no skin named \"neon\""));
+        let c: Config =
+            toml::from_str("[[context]]\nmatch = '*prod*'\nskin = 'high-contrast'").unwrap();
+        assert_eq!(
+            c.context_skins(&["eu-prod".into(), "dev".into()]).get("eu-prod").map(String::as_str),
+            Some("high-contrast")
+        );
     }
 
     #[test]

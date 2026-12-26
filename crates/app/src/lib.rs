@@ -297,6 +297,9 @@ pub struct Startup {
     pub context_namespaces: HashMap<String, String>,
     /// What each context is shown as: its alias, or a short name.
     pub context_labels: HashMap<String, String>,
+    /// The skin where no context section names one, and those that do.
+    pub skin: String,
+    pub context_skins: HashMap<String, String>,
     /// What the config file says, for `:config`.
     pub config: docs::ConfigInfo,
     /// The CHANGELOG compiled in, for `:whatsnew`.
@@ -406,7 +409,7 @@ pub struct Extra {
     pub missing: &'static str,
 }
 /// The `:` commands that aren't kinds, each with its other spellings.
-const COMMANDS: [&[&str]; 10] = [
+const COMMANDS: [&[&str]; 11] = [
     &["ctx", "context", "contexts"],
     &["pulses", "pulse", "pu"],
     &["pf", "portforwards", "port-forwards"],
@@ -414,6 +417,7 @@ const COMMANDS: [&[&str]; 10] = [
     &["helm", "charts"],
     &["can-i", "cani"],
     &["config"],
+    &["skin", "skins"],
     &["whatsnew", "changelog"],
     &["help", "h"],
     &["quit", "q", "q!"],
@@ -830,6 +834,10 @@ pub struct App {
     context_namespaces: HashMap<String, String>,
     config_info: docs::ConfigInfo,
     context_labels: HashMap<String, String>,
+    /// The skin drawn now; `:skin` changes it until the next context switch.
+    skin: String,
+    default_skin: String,
+    context_skins: HashMap<String, String>,
     changelog: String,
     aliases: Vec<(String, String)>,
     /// The last namespaced kind browsed, reopened after picking a namespace.
@@ -889,6 +897,13 @@ impl App {
             context_namespaces: startup.context_namespaces,
             config_info: startup.config,
             context_labels: startup.context_labels,
+            skin: startup
+                .context_skins
+                .get(&startup.context)
+                .cloned()
+                .unwrap_or_else(|| startup.skin.clone()),
+            default_skin: startup.skin,
+            context_skins: startup.context_skins,
             changelog: startup.changelog,
             version: startup.version.clone(),
             width: 80,
@@ -1043,6 +1058,11 @@ impl App {
                 self.connected = true;
                 self.readonly =
                     self.always_readonly || self.readonly_contexts.contains(&self.info.context);
+                self.skin = self
+                    .context_skins
+                    .get(&self.info.context)
+                    .cloned()
+                    .unwrap_or_else(|| self.default_skin.clone());
                 self.flash_info(format!("Switched to {}", self.context_label(&self.info.context)));
                 vec![Effect::Info, Effect::Discover, Effect::Usage]
             }
@@ -1807,6 +1827,10 @@ impl App {
                 return vec![];
             }
             "config" => return self.open_config(),
+            "skin" | "skins" => {
+                self.skin_command(words.next());
+                return vec![];
+            }
             "whatsnew" | "changelog" => return self.open_whatsnew(),
             _ if !self.connected => {
                 self.flash_warn("pick a context first: enter on a row, or :ctx".into());
@@ -2861,6 +2885,25 @@ impl App {
 
     // ----- helpers -----
 
+    /// The skin drawn now.
+    pub fn skin(&self) -> &str {
+        &self.skin
+    }
+
+    /// `:skin` names the skins; `:skin <name>` draws with one until the next
+    /// context switch.
+    fn skin_command(&mut self, name: Option<&str>) {
+        const SKINS: [&str; 4] = ["classic", "dark", "light", "high-contrast"];
+        match name {
+            None => self.flash_info(format!("skins: {} (now {})", SKINS.join(", "), self.skin)),
+            Some(name) if SKINS.contains(&name) => {
+                self.skin = name.to_string();
+                self.flash_info(format!("Skin {name}"));
+            }
+            Some(name) => self.flash_error(format!("no skin named {name:?}: {}", SKINS.join(", "))),
+        }
+    }
+
     /// What a context is shown as: its alias, a short name, or the name.
     pub fn context_label(&self, name: &str) -> String {
         self.context_labels.get(name).cloned().unwrap_or_else(|| name.to_string())
@@ -3163,6 +3206,7 @@ const HELP: [(&str, HelpFirst, &[&str]); 3] = [
             "  p ctrl-p a r   on an Argo Rollout: promote, full promote, abort, retry",
             "  :can-i         what you may do with the kind on top; :can-i delete pods [ns|all]",
             "  :config        the settings in effect and where each comes from (e edits)",
+            "  :skin [name]   switch the colours: classic, dark, light, high-contrast",
             "  :whatsnew      what changed in each version",
             "  :helm [ns|-A]  Helm releases; enter: revisions; m n v: manifest, notes, values",
             "                 D compares a revision with the one before, or two marked ones",

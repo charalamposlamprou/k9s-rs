@@ -3,6 +3,7 @@
 //! quit, on a signal, or when the terminal goes away. A shell borrows the
 //! terminal until it ends.
 
+use std::collections::HashMap;
 use std::io::Write;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -75,7 +76,7 @@ pub async fn run(
     runner: Runner,
     first: Vec<Effect>,
     (events_tx, mut events): (UnboundedSender<Event>, UnboundedReceiver<Event>),
-    theme: Theme,
+    themes: HashMap<String, Theme>,
     state: State,
 ) -> Result<()> {
     let (stop_tx, stop) = mpsc::unbounded_channel::<Stop>();
@@ -93,6 +94,7 @@ pub async fn run(
     // the missed ones (which would expire the flash saying how it went).
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     while !term.quit {
+        let theme = themes.get(term.app.skin()).copied().unwrap_or_default();
         if let Err(e) = term.terminal.draw(|f| ui::draw(f, &term.app, &theme)) {
             tracing::info!("terminal gone while drawing: {e}");
             break;

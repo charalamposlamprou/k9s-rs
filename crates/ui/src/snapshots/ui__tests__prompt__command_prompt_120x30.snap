@@ -17,8 +17,8 @@ expression: "text(&render(&typed(120, 30, \":s\")))"
 │ │ secrets            Secret        │g           0         10.244.0.12  kind-worker   3h                              │
 │ │ services      svc  Service       │g           0         10.244.0.13  kind-worker2  3h                              │
 │ │ statefulsets  sts  StatefulSet   │oopBackOff  27        10.244.0.21  kind-worker   2h                              │
-│ └──────────────────────────────────┘ullBackOff  0         10.244.0.22  kind-worker2  2h                              │
-│ db-0                   2/2    Running           0         10.244.0.30  kind-worker   5h                              │
+│ │ skin               command       │ullBackOff  0         10.244.0.22  kind-worker2  2h                              │
+│ └──────────────────────────────────┘g           0         10.244.0.30  kind-worker   5h                              │
 │ gateway-84d5c7-p7v2n   1/1    Running           1         10.244.0.14  kind-worker2  3h                              │
 │ migrate-28411-zq9fj    0/1    Completed         0         10.244.0.40  kind-worker   1h                              │
 │ payments-77bd4f-k3m8s  0/1    Pending           0         <none>       <none>        12m                             │
