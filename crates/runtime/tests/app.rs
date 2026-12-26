@@ -1800,3 +1800,32 @@ async fn dialogs_on_an_object_argo_cd_manages_say_what_argo_will_do() {
     h.key(Key::ctrl('d')).await;
     assert!(!h.app.dialog.as_ref().unwrap().lines.iter().any(|l| l.contains("Argo CD")));
 }
+
+#[tokio::test]
+async fn skin_switches_the_colours_and_names_the_choices() {
+    let mut h = Harness::new(
+        fake::demo(),
+        Startup {
+            contexts: vec!["kind-dev".into(), "prod-eu".into()],
+            context: "kind-dev".into(),
+            view: "pods".into(),
+            skin: "classic".into(),
+            context_skins: [("prod-eu".to_string(), "high-contrast".to_string())].into(),
+            ..Startup::default()
+        },
+    )
+    .await;
+    assert_eq!(h.app.skin(), "classic");
+    h.command("skin").await;
+    assert_eq!(
+        h.app.flash.as_ref().unwrap().text,
+        "skins: classic, dark, light, high-contrast (now classic)"
+    );
+    h.command("skin light").await;
+    assert_eq!(h.app.skin(), "light");
+    h.command("skin neon").await;
+    assert!(h.app.flash.as_ref().unwrap().text.starts_with("no skin named \"neon\""));
+    assert_eq!(h.app.skin(), "light");
+    h.command("ctx prod-eu").await;
+    assert_eq!(h.app.skin(), "high-contrast", "the context's skin on a switch");
+}

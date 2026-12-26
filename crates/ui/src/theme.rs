@@ -49,6 +49,77 @@ impl Default for Theme {
 }
 
 impl Theme {
+    /// The named skins, the default first.
+    pub const NAMES: [&'static str; 4] = ["classic", "dark", "light", "high-contrast"];
+
+    /// A named skin: `classic` (the default), `dark` (quieter), `light` (for
+    /// a light terminal) or `high-contrast` (the 16 basic colours).
+    pub fn named(name: &str) -> Option<Theme> {
+        let i = Color::Indexed;
+        let classic = Theme::default();
+        Some(match name {
+            "classic" | "default" => classic,
+            "dark" => Theme {
+                label: i(179),
+                value: i(252),
+                key: i(68),
+                dim: i(240),
+                border: i(239),
+                title: i(110),
+                namespace: i(139),
+                ok: i(108),
+                error: i(167),
+                warn: i(179),
+                done: i(242),
+                cursor_bg: i(60),
+                cursor_fg: i(255),
+                logo: i(110),
+                crumb_bg: i(60),
+                crumb_current_bg: i(179),
+                crumb_fg: i(234),
+            },
+            "light" => Theme {
+                label: i(130),
+                value: i(16),
+                key: i(25),
+                dim: i(244),
+                border: i(25),
+                title: i(30),
+                namespace: i(127),
+                ok: i(28),
+                error: i(160),
+                warn: i(130),
+                done: i(244),
+                cursor_bg: i(31),
+                cursor_fg: Color::White,
+                logo: i(130),
+                crumb_bg: i(31),
+                crumb_current_bg: i(130),
+                crumb_fg: Color::White,
+            },
+            "high-contrast" => Theme {
+                label: Color::Yellow,
+                value: Color::White,
+                key: Color::LightCyan,
+                dim: Color::Gray,
+                border: Color::White,
+                title: Color::LightCyan,
+                namespace: Color::LightMagenta,
+                ok: Color::LightGreen,
+                error: Color::LightRed,
+                warn: Color::Yellow,
+                done: Color::Gray,
+                cursor_bg: Color::White,
+                cursor_fg: Color::Black,
+                logo: Color::Yellow,
+                crumb_bg: Color::White,
+                crumb_current_bg: Color::Yellow,
+                crumb_fg: Color::Black,
+            },
+            _ => return None,
+        })
+    }
+
     /// Sets the colour called `name` (as in the config's `[skin]`). False
     /// for an unknown name.
     pub fn set(&mut self, name: &str, color: Color) -> bool {

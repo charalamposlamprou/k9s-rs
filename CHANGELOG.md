@@ -6,6 +6,11 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- Named skins (`classic`, `dark`, `light`, `high-contrast`): `skin = "name"`
+  at the top level or in a `[[context]]` section, `[skin]` colours over a
+  `base`, and `:skin [name]` to switch.
+
 ## [0.8.7] - 2026-12-26
 
 ### Added

@@ -69,10 +69,10 @@ async fn run(cli: Cli) -> Result<()> {
         Some(path) => config::load(&path),
         None => (config::Config::default(), None),
     };
-    let theme = config.theme().unwrap_or_else(|e| {
+    if let Err(e) = config.theme() {
         notice = Some(format!("config: {e:#}"));
-        ui::Theme::default()
-    });
+    }
+    let themes = config.themes();
     if let Some(notice) = &notice {
         tracing::warn!("{notice}");
     }
@@ -155,6 +155,7 @@ async fn run(cli: Cli) -> Result<()> {
     let readonly_contexts = config.readonly_contexts(&contexts);
     let context_namespaces = config.context_namespaces(&contexts);
     let context_labels = config.context_labels(&contexts);
+    let context_skins = config.context_skins(&contexts);
     let config_info = config.info(config_path.as_deref(), cli.readonly, &contexts);
     let startup = Startup {
         contexts,
@@ -168,6 +169,8 @@ async fn run(cli: Cli) -> Result<()> {
         remembered: remembered.clone(),
         context_namespaces,
         context_labels,
+        context_skins,
+        skin: config.skin_name(),
         config: config_info,
         changelog: include_str!("../../../CHANGELOG.md").into(),
         notice,
@@ -190,7 +193,7 @@ async fn run(cli: Cli) -> Result<()> {
     }));
     let state = (state_path, remembered);
     let result =
-        term::run(&mut terminal, app, runner, first, (events_tx, events), theme, state).await;
+        term::run(&mut terminal, app, runner, first, (events_tx, events), themes, state).await;
     term::restore();
     // Dropping the terminal would show the cursor again and `eprintln!` when
     // that fails, which panics once the terminal is gone. restore() already
