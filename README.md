@@ -24,9 +24,17 @@ brew install charalamposlamprou/k9s-rs/k9s-rs
 ```
 
 The full name keeps it apart from any other tap's `k9s-rs`.
-`brew upgrade k9s-rs` picks up new releases. Each
-[release](https://github.com/charalamposlamprou/k9s-rs/releases) also has
-archives and a shell installer.
+`brew upgrade k9s-rs` picks up new releases.
+
+With the shell installer, on macOS or Linux (it puts the binary in
+`~/.cargo/bin`):
+
+```sh
+curl --proto '=https' --tlsv1.2 -LsSf https://github.com/charalamposlamprou/k9s-rs/releases/latest/download/k9s-rs-installer.sh | sh
+```
+
+Each [release](https://github.com/charalamposlamprou/k9s-rs/releases) also
+has the archives on their own.
 
 From source, with Rust 1.88 or later:
 
