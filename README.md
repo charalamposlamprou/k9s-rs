@@ -1,11 +1,128 @@
 # k9s-rs
 
 A fast, keyboard-driven terminal UI for Kubernetes, written in Rust with
-[ratatui](https://ratatui.rs) and [kube-rs](https://kube.rs). The look and
-workflow follow the classic k9s style; the code is an independent
-implementation.
+[ratatui](https://ratatui.rs) and [kube-rs](https://kube.rs). It looks and
+works like classic k9s; the code is an independent implementation.
 
-Status: early development.
+- Every kind the server offers, CRDs included, with kubectl's own columns.
+- Live tables from watches, never polling. A broken watch is marked stale
+  and recovers by itself.
+- Describe, YAML and logs views, events, namespaces and contexts.
+- A frame costs the same with 50 rows or 5,000: rows are formatted once,
+  when the watch delivers them, and only the rows on screen are drawn.
+
+Status: 0.1, the first usable version. Changing the cluster (delete, scale,
+restart, shell, port-forward) and the cluster overview come next; see the
+[changelog](CHANGELOG.md).
+
+## Install
+
+From source, with Rust 1.88 or later:
+
+```sh
+cargo install --git https://github.com/charalamposlamprou/k9s-rs k9s-rs
+```
+
+## Usage
+
+```sh
+k9s-rs                      # the current kubeconfig context
+k9s-rs --context prod-eu    # another context
+k9s-rs -n shop              # start in a namespace
+k9s-rs -A                   # start in all namespaces
+k9s-rs --readonly           # never change the cluster
+```
+
+The log goes to `~/.local/state/k9s-rs/k9s-rs.log` (or under
+`$XDG_STATE_HOME`), never to the terminal; set `K9SRS_LOG=debug` for more.
+Object contents, secrets included, are never written to it.
+
+## Keys
+
+| Key | Does |
+| --- | --- |
+| `:pods`, `:deploy`, `:svc`, `:certificates` … | browse a kind by plural, singular, short name or alias |
+| `:pods kube-system`, `:pods -A` | … in a namespace, or all |
+| `:ns` | namespaces; `enter` switches to one |
+| `:ctx` | contexts; `enter` switches to one |
+| `0` … `5` | all namespaces, or a favourite namespace |
+| `↑` `↓` `j` `k`, `pgup` `pgdn`, `home` `end` | move |
+| `/regex` | filter rows; `esc` clears it |
+| `ctrl-z` | faults only (warning and error rows) |
+| `shift`+letter | sort by the column starting with that letter; again to reverse |
+| `space` | mark a row |
+| `d`, `y` | describe, YAML |
+| `x` | in a secret's YAML: decode, or encode again |
+| `e` | events about the selected object |
+| `l` | logs of a pod (a container picker when it has several) |
+| `esc` | back |
+| `?` | help |
+| `q`, `ctrl-c` | quit |
+
+In the logs view: `f` follow or pause, `w` wrap, `t` timestamps, `p` the
+previous run of the container, `c` another container, arrows to scroll.
+
+## Config
+
+`~/.config/k9s-rs/config.toml` (or under `$XDG_CONFIG_HOME`), all optional:
+
+```toml
+namespace = "shop"                 # where to start
+view = "deploy"                    # the first view
+favourites = ["default", "kube-system"]   # namespace keys 1-5
+readonly = false
+
+[aliases]
+dp = "deployments"
+cert = "certificates.cert-manager.io"
+
+[contexts."prod-eu"]
+readonly = true                    # never change this cluster
+namespace = "payments"
+
+[skin]                             # 256-colour indexes, or white/black/reset
+label = 214
+key = 33
+cursor_bg = 44
+```
+
+Skin names: `label`, `value`, `key`, `dim`, `border`, `title`, `namespace`,
+`ok`, `error`, `warn`, `done`, `cursor_bg`, `cursor_fg`, `logo`, `crumb_bg`,
+`crumb_current_bg`, `crumb_fg`.
+
+The namespace to start in is `-A`, else `-n`, else the context's
+`namespace`, else the top-level one, else the kubeconfig's. Unknown keys or
+bad values are reported when the app starts and otherwise ignored.
+
+## Secrets
+
+Secret values are never shown decoded unless you ask: describe shows only
+their sizes, YAML shows them base64-encoded until you press `x`, and the
+`last-applied-configuration` annotation of a secret (which holds its data
+in plain text) stays hidden until then too.
+
+## Development
+
+```sh
+cargo test                          # unit, state machine, snapshot and pty tests
+scripts/dev-cluster.sh up --metrics # a kind cluster with broken workloads
+cargo run -- --context kind-k9srs-dev -n shop
+scripts/dev-cluster.sh down
+```
+
+The workspace is split so the logic is testable without a cluster:
+
+| Crate | Holds |
+| --- | --- |
+| `model` | rows, tables, sort and filter, health, column fitting, kinds, log buffer: no I/O |
+| `app` | the state machine: `update(event) -> effects`, nothing else |
+| `cluster` | the `Cluster` trait, its kube-rs implementation, and a fake |
+| `runtime` | carries effects out against a `Cluster` |
+| `ui` | draws the app state with ratatui; reads, never changes it |
+| `k9s-rs` | the binary: flags, config, terminal loop |
+
+Views are covered by insta snapshots at 120×30 and 80×24; 80×24 is the
+smallest supported terminal.
 
 ## License
 

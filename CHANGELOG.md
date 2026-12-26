@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-26
+
 ### Added
 - Project scaffold: workspace, CI on Linux and macOS, file logging.
 - Row health from printed STATUS, READY and TYPE columns, CRDs included.
@@ -49,8 +51,9 @@ All notable changes to this project are documented here. The format follows
   and view, namespace favourites, per-context read-only and namespace, and
   a skin of 256-colour indexes. Read-only shows on the crumbs line. A bad
   or unknown config is a warning on start, never a failure.
+- The log never holds object contents or credentials: dependency logs
+  that carry response bodies or headers are capped whatever `K9SRS_LOG`
+  says.
 
-### Fixed
-- Exiting after the terminal went away aborted: giving the terminal back
-  printed with `eprintln!`, which panics on a dead terminal. A pty test
-  now covers quitting and hang-ups.
+[Unreleased]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/charalamposlamprou/k9s-rs/releases/tag/v0.1.0
