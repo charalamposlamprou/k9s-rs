@@ -16,3 +16,5 @@ All notable changes to this project are documented here. The format follows
 - App state machine: `:` commands with completion, `/` filter, `ctrl-z`,
   shift+letter sort, describe and YAML views, `:ns` and `0`–`5` namespace
   switching, `:ctx` context switching, help, stale-watch tracking.
+- Classic header: context block, namespace/action/global hints and logo,
+  giving way in order when the terminal is narrow.
