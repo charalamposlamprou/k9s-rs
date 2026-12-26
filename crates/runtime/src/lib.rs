@@ -44,7 +44,7 @@ impl Runner {
         match effect {
             Effect::Quit => return false,
             // The binary copies; there is nothing to do against a cluster.
-            Effect::Copy(_) | Effect::Shell { .. } => {}
+            Effect::Copy(_) | Effect::Shell { .. } | Effect::Remember { .. } => {}
             Effect::Info => {
                 tokio::spawn(async move {
                     let info = cluster.info().await.map_err(|e| format!("{e:#}"));

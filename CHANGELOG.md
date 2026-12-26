@@ -7,6 +7,10 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- Each context's last namespace (all namespaces included) and its recent
+  ones (the `1`–`5` keys) are remembered in
+  `~/.local/state/k9s-rs/state.toml` and used at start and on `:ctx`, unless
+  `-A`, `-n` or the config say otherwise.
 - The README shows the shell installer (`curl … | sh`).
 
 ## [0.2.0] - 2026-12-26

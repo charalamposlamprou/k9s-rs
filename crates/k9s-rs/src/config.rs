@@ -124,16 +124,36 @@ fn parse(text: &str) -> Result<(Config, Vec<String>), String> {
 
 impl Config {
     /// The namespace to start in: `-A`, then `-n`, then the context's
-    /// configured namespace, then the config's, then the kubeconfig's.
-    pub fn namespace(&self, cli: &Cli, context: &str, kubeconfig_default: &str) -> Option<String> {
+    /// configured namespace, then the config's, then the one last used in
+    /// the context (all namespaces included), then the kubeconfig's.
+    pub fn namespace(
+        &self,
+        cli: &Cli,
+        context: &str,
+        remembered: Option<&app::Remembered>,
+        kubeconfig_default: &str,
+    ) -> Option<String> {
         if cli.all_namespaces {
             return None;
         }
-        cli.namespace
+        let configured = cli
+            .namespace
             .clone()
             .or_else(|| self.contexts.get(context).and_then(|c| c.namespace.clone()))
-            .or_else(|| self.namespace.clone())
-            .or_else(|| Some(kubeconfig_default.to_string()))
+            .or_else(|| self.namespace.clone());
+        match (configured, remembered) {
+            (Some(ns), _) => Some(ns),
+            (None, Some(r)) => r.namespace.clone(),
+            (None, None) => Some(kubeconfig_default.to_string()),
+        }
+    }
+
+    /// Namespaces the config sets per context.
+    pub fn context_namespaces(&self) -> std::collections::HashMap<String, String> {
+        self.contexts
+            .iter()
+            .filter_map(|(name, c)| c.namespace.clone().map(|ns| (name.clone(), ns)))
+            .collect()
     }
 
     /// Contexts that are read-only by config.
@@ -207,12 +227,33 @@ mod tests {
         let c: Config = toml::from_str(FULL).unwrap();
         let cli =
             |args: &[&str]| Cli::parse_from(std::iter::once("k9s-rs").chain(args.iter().copied()));
-        assert_eq!(c.namespace(&cli(&["-A"]), "prod-eu", "default"), None);
-        assert_eq!(c.namespace(&cli(&["-n", "x"]), "prod-eu", "default").as_deref(), Some("x"));
-        assert_eq!(c.namespace(&cli(&[]), "prod-eu", "default").as_deref(), Some("payments"));
-        assert_eq!(c.namespace(&cli(&[]), "kind-dev", "default").as_deref(), Some("shop"));
+        assert_eq!(c.namespace(&cli(&["-A"]), "prod-eu", None, "default"), None);
+        assert_eq!(
+            c.namespace(&cli(&["-n", "x"]), "prod-eu", None, "default").as_deref(),
+            Some("x")
+        );
+        assert_eq!(c.namespace(&cli(&[]), "prod-eu", None, "default").as_deref(), Some("payments"));
+        assert_eq!(c.namespace(&cli(&[]), "kind-dev", None, "default").as_deref(), Some("shop"));
         let empty = Config::default();
-        assert_eq!(empty.namespace(&cli(&[]), "kind-dev", "default").as_deref(), Some("default"));
+        assert_eq!(
+            empty.namespace(&cli(&[]), "kind-dev", None, "default").as_deref(),
+            Some("default")
+        );
+        let shop = app::Remembered { namespace: Some("shop".into()), favourites: vec![] };
+        let all = app::Remembered { namespace: None, favourites: vec![] };
+        assert_eq!(
+            empty.namespace(&cli(&[]), "kind-dev", Some(&shop), "default").as_deref(),
+            Some("shop")
+        );
+        assert_eq!(
+            empty.namespace(&cli(&[]), "kind-dev", Some(&all), "default"),
+            None,
+            "all, remembered"
+        );
+        assert_eq!(
+            empty.namespace(&cli(&["-n", "x"]), "kind-dev", Some(&shop), "default").as_deref(),
+            Some("x")
+        );
     }
 
     #[test]
