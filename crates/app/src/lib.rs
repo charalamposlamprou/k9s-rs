@@ -937,14 +937,55 @@ impl App {
         let Some(prompt) = self.prompt.as_ref() else {
             return;
         };
-        if prompt.mode != PromptMode::Command || prompt.input.trim().is_empty() {
+        if prompt.mode != PromptMode::Command {
             if let Some(p) = self.prompt.as_mut() {
                 p.suggestions.clear();
                 p.selected = 0;
             }
             return;
         }
-        let word = prompt.input.trim().to_string();
+        // The recent commands while the line is empty; namespaces (or
+        // contexts) after a kind.
+        let input = prompt.input.clone();
+        let other = |name: String, kind: &str| PromptSuggestion {
+            suggestion: Suggestion { name, alias: None, kind: kind.to_string() },
+            count: None,
+        };
+        let extra: Option<Vec<PromptSuggestion>> = if input.trim().is_empty() {
+            Some(self.history.iter().rev().take(10).map(|h| other(h.clone(), "recent")).collect())
+        } else if let Some((first, rest)) = input.split_once(' ') {
+            let rest = rest.trim_start();
+            let names: Vec<String> = if matches!(first, "ctx" | "context" | "contexts") {
+                self.contexts.clone()
+            } else if self.registry.resolve(first).is_some_and(|k| k.namespaced)
+                && !rest.contains(' ')
+            {
+                std::iter::once("all".to_string()).chain(self.favourites.iter().cloned()).collect()
+            } else {
+                Vec::new()
+            };
+            let kind = if matches!(first, "ctx" | "context" | "contexts") {
+                "context"
+            } else {
+                "namespace"
+            };
+            Some(
+                names
+                    .into_iter()
+                    .filter(|n| n.starts_with(rest))
+                    .map(|n| other(format!("{first} {n}"), kind))
+                    .collect(),
+            )
+        } else {
+            None
+        };
+        if let Some(extra) = extra {
+            let prompt = self.prompt.as_mut().expect("prompt is open");
+            prompt.suggestions = extra;
+            prompt.selected = 0;
+            return;
+        }
+        let word = input.trim().to_string();
         let suggestions = self
             .registry
             .suggest(&word)
@@ -985,7 +1026,18 @@ impl App {
         };
         match word {
             "q" | "q!" | "quit" => return vec![Effect::Quit],
-            "ctx" | "context" | "contexts" => return self.open_contexts(),
+            "ctx" | "context" | "contexts" => {
+                return match words.next() {
+                    Some(name) if self.contexts.iter().any(|c| c == name) => {
+                        self.switch_context(name.to_string())
+                    }
+                    Some(name) => {
+                        self.flash_error(format!("no context named {name:?}"));
+                        vec![]
+                    }
+                    None => self.open_contexts(),
+                };
+            }
             "help" | "h" => {
                 self.push_help();
                 return vec![];
@@ -1005,16 +1057,25 @@ impl App {
             self.flash_error(format!("no resource named {word:?}"));
             return vec![];
         };
-        match words.next() {
-            Some("-A") => self.namespace = None,
-            Some(ns) => {
-                self.namespace = Some(ns.to_string());
-                self.remember(ns);
+        let args = parse_args(&words.collect::<Vec<_>>());
+        match args.namespace {
+            Some(None) => self.namespace = None,
+            Some(Some(ns)) => {
+                self.remember(&ns);
+                self.namespace = Some(ns);
             }
             None => {}
         }
         let mut effects = self.clear_stack();
-        effects.extend(self.push_kind(kind));
+        if kind.namespaced {
+            self.last_kind = kind.qualified();
+        }
+        let namespace = if kind.namespaced { self.namespace.clone() } else { None };
+        let scope = Scope { namespace, labels: args.labels, fields: None };
+        effects.extend(self.push_scoped(kind, scope, None));
+        if let Some(filter) = args.filter {
+            self.set_filter(&filter);
+        }
         // For `-`: the view before this one.
         if self.current_view.as_deref() != Some(input) {
             self.previous_view = self.current_view.replace(input.to_string());
@@ -1171,14 +1232,7 @@ impl App {
             Source::Forwards => vec![],
             Source::Contexts => {
                 let name = row.name.clone();
-                if name == self.info.context && self.connected {
-                    return vec![];
-                }
-                self.info = ClusterInfo { context: name.clone(), ..ClusterInfo::default() };
-                self.use_context_namespace(&name);
-                let mut effects = self.clear_stack();
-                effects.push(Effect::SwitchContext(name));
-                effects
+                self.switch_context(name)
             }
             Source::Kind { kind, .. } if kind.plural == "namespaces" && kind.group.is_empty() => {
                 let ns = row.name.clone();
@@ -1656,6 +1710,18 @@ impl App {
         self.next_id
     }
 
+    /// Connects to `name`, unless it is the one connected already.
+    fn switch_context(&mut self, name: String) -> Vec<Effect> {
+        if name == self.info.context && self.connected {
+            return vec![];
+        }
+        self.info = ClusterInfo { context: name.clone(), ..ClusterInfo::default() };
+        self.use_context_namespace(&name);
+        let mut effects = self.clear_stack();
+        effects.push(Effect::SwitchContext(name));
+        effects
+    }
+
     /// On switching to `context`: its namespace from the config, else the
     /// one remembered for it; its recent namespaces come along.
     fn use_context_namespace(&mut self, context: &str) {
@@ -1738,6 +1804,43 @@ fn selects_pods(kind: &KindInfo) -> bool {
     }
 }
 
+/// What a `:` command says after the kind, in any order: a namespace (`all`
+/// or `-A` for every one), `/filter`, and a label selector.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct CommandArgs {
+    /// `Some(None)` for all namespaces; `None` to keep the current one.
+    namespace: Option<Option<String>>,
+    filter: Option<String>,
+    labels: Option<String>,
+}
+
+fn parse_args(words: &[&str]) -> CommandArgs {
+    let mut args = CommandArgs::default();
+    // Label requirements: `a=b`, `a!=b`, `!a`, `a in (x,y)`, `a notin (x,y)`.
+    let mut requirements: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < words.len() {
+        let word = words[i];
+        if let Some(filter) = word.strip_prefix('/') {
+            args.filter = Some(filter.to_string());
+        } else if matches!(words.get(i + 1), Some(&("in" | "notin"))) {
+            let set = words.get(i + 2).copied().unwrap_or("()");
+            requirements.push(format!("{word} {} {set}", words[i + 1]));
+            i += 2;
+        } else if word.contains('=') || word.starts_with('!') {
+            requirements.push(word.to_string());
+        } else if args.namespace.is_none() {
+            args.namespace =
+                Some(if matches!(word, "-A" | "all") { None } else { Some(word.to_string()) });
+        }
+        i += 1;
+    }
+    if !requirements.is_empty() {
+        args.labels = Some(requirements.join(","));
+    }
+    args
+}
+
 fn view_is_pods(source: &Source) -> bool {
     matches!(source, Source::Kind { kind, .. } if is_pods(kind))
 }
@@ -1807,6 +1910,24 @@ fn help_lines() -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn command_arguments_in_any_order() {
+        let args = parse_args(&["shop", "/web", "app=web,tier!=db"]);
+        assert_eq!(args.namespace, Some(Some("shop".into())));
+        assert_eq!(args.filter.as_deref(), Some("web"));
+        assert_eq!(args.labels.as_deref(), Some("app=web,tier!=db"));
+        let args = parse_args(&["-A", "env", "in", "(a,b)"]);
+        assert_eq!(args.namespace, Some(None));
+        assert_eq!(args.labels.as_deref(), Some("env in (a,b)"));
+        let args = parse_args(&["/web", "all"]);
+        assert_eq!((args.namespace, args.filter.as_deref()), (Some(None), Some("web")));
+        assert_eq!(parse_args(&[]), CommandArgs::default());
+        assert_eq!(parse_args(&["!canary"]).labels.as_deref(), Some("!canary"));
+        let args = parse_args(&["app=web", "shop", "tier", "notin", "(db)"]);
+        assert_eq!(args.namespace, Some(Some("shop".into())));
+        assert_eq!(args.labels.as_deref(), Some("app=web,tier notin (db)"));
+    }
 
     #[test]
     fn label_selectors_in_the_filter_prompt() {

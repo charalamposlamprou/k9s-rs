@@ -6,6 +6,12 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- `:` commands take a namespace (`all` or `-A`), a `/filter` and a label
+  selector in any order (`:po shop /web app=web`); `:ctx NAME` switches
+  straight away; an empty line offers the recent commands, and after a
+  kind the namespaces (or contexts after `ctx`).
+
 ## [0.4.6] - 2026-12-26
 
 ### Added

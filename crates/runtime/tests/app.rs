@@ -1061,3 +1061,68 @@ async fn brackets_walk_the_typed_commands_and_dash_toggles() {
     h.typed("-").await;
     assert_eq!(h.app.crumbs(), ["pods"], "and back");
 }
+
+#[tokio::test]
+async fn commands_take_a_namespace_a_filter_and_labels_in_any_order() {
+    let fake = fake::demo();
+    let mut h = Harness::new(
+        fake.clone(),
+        Startup {
+            context: "kind-dev".into(),
+            namespace: Some("shop".into()),
+            view: "pods".into(),
+            ..Startup::default()
+        },
+    )
+    .await;
+    h.command("po /web app=web shop").await;
+    let (_, scope) = fake.watch_calls().last().cloned().unwrap();
+    assert_eq!(
+        (scope.namespace.as_deref(), scope.labels.as_deref()),
+        (Some("shop"), Some("app=web"))
+    );
+    assert_eq!(h.app.top_table().unwrap().table.filter_text(), "web");
+    h.command("po all").await;
+    assert_eq!(h.app.namespace, None);
+}
+
+#[tokio::test]
+async fn ctx_with_a_name_switches_at_once() {
+    let mut h = Harness::demo().await;
+    h.command("ctx nope").await;
+    assert!(h.app.flash.as_ref().unwrap().text.contains("no context named"));
+    h.command("ctx prod-eu").await;
+    assert_eq!(h.app.info.context, "kind-dev", "the fake answers as kind-dev once connected");
+    assert!(h.app.flash.as_ref().unwrap().text.contains("Switched"));
+}
+
+#[tokio::test]
+async fn the_prompt_offers_recent_commands_then_namespaces() {
+    let mut h = Harness::demo().await;
+    h.command("deploy").await;
+    h.command("svc").await;
+    h.typed(":").await;
+    let names: Vec<_> = h
+        .app
+        .prompt
+        .as_ref()
+        .unwrap()
+        .suggestions
+        .iter()
+        .map(|s| s.suggestion.name.clone())
+        .collect();
+    assert_eq!(names, ["svc", "deploy"], "newest first");
+    h.typed("po ").await;
+    let names: Vec<_> = h
+        .app
+        .prompt
+        .as_ref()
+        .unwrap()
+        .suggestions
+        .iter()
+        .map(|s| s.suggestion.name.clone())
+        .collect();
+    assert_eq!(names, ["po all", "po shop"]);
+    h.typed("s").await;
+    assert_eq!(h.app.ghost().as_deref(), Some("hop"));
+}

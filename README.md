@@ -85,9 +85,10 @@ Object contents, secrets included, are never written to it.
 | Key | Does |
 | --- | --- |
 | `:pods`, `:deploy`, `:svc`, `:certificates` … | browse a kind by plural, singular, short name or alias |
-| `:pods kube-system`, `:pods -A` | … in a namespace, or all |
+| `:pods kube-system`, `:pods -A` | … in a namespace, or all (`all` too) |
+| `:po shop /web app=web` | … with a namespace, a `/filter` and a label selector, in any order |
 | `:ns` | namespaces; `enter` switches to one |
-| `:ctx` | contexts; `enter` switches to one |
+| `:ctx`, `:ctx NAME` | contexts, `enter` switches to one; or switch straight to NAME |
 | `[` / `]` / `-` | back / forward through the commands you typed at `:` (up to 50); `-` returns to the view before your last move, and again to come back |
 | `:pulses` | the cluster at a glance: each kind counted by health, and the last hour's warnings |
 | `0` … `5` | all namespaces, or a favourite namespace |
