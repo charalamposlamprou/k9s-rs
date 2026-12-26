@@ -134,6 +134,9 @@ In the logs view: `f` follow or pause, `w` wrap, `t` timestamps, `p` the
 previous run of the container, `c` another container, arrows to scroll,
 `1`–`5` only the last 1m, 5m, 15m, 1h or 6h (`0` the tail again),
 `J` JSON lines as `LEVEL message key=value`,
+a dropped stream reopens where it left off and says `— reconnected —`, and
+a crashed container that will be restarted says `— container exited (…);
+waiting for restart —`;
 `/text` keep matching lines, `!` only warnings and errors (by the level word,
 a logfmt `level=` or a JSON `"level"`); `esc` clears them.
 

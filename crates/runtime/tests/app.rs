@@ -1309,3 +1309,26 @@ async fn number_keys_pick_a_log_time_window() {
     h.typed("0").await;
     assert_eq!(logs(&h).since, None);
 }
+
+#[tokio::test]
+async fn log_notes_show_between_the_lines() {
+    let fake = fake::demo();
+    let mut h = Harness::new(
+        fake.clone(),
+        Startup {
+            context: "kind-dev".into(),
+            namespace: Some("shop".into()),
+            view: "pods".into(),
+            ..Startup::default()
+        },
+    )
+    .await;
+    h.typed("/web-5f6d8c-7").await;
+    h.press(Code::Enter).await;
+    h.typed("l").await;
+    fake.push_log("shop", "web-5f6d8c-7tq9b", "web", LogEvent::Note("reconnected".into()));
+    h.settle().await;
+    let b = &logs(&h).buffer;
+    let last = b.visible(b.visible_len() - 1).unwrap();
+    assert!(last.note && last.text == "— reconnected —");
+}

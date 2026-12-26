@@ -1797,6 +1797,10 @@ impl App {
             }
             LogEvent::Stale(reason) => view.stale = Some(reason),
             LogEvent::Ended => view.ended = true,
+            LogEvent::Note(text) => {
+                view.buffer.push_note(&text);
+                view.stale = None;
+            }
         }
     }
 
