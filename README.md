@@ -88,6 +88,7 @@ Object contents, secrets included, are never written to it.
 | `:pods kube-system`, `:pods -A` | … in a namespace, or all |
 | `:ns` | namespaces; `enter` switches to one |
 | `:ctx` | contexts; `enter` switches to one |
+| `[` / `]` / `-` | back / forward through the commands you typed at `:` (up to 50); `-` returns to the view before your last move, and again to come back |
 | `:pulses` | the cluster at a glance: each kind counted by health, and the last hour's warnings |
 | `0` … `5` | all namespaces, or a favourite namespace |
 | `↑` `↓` `j` `k`, `pgup` `pgdn`, `g` `G` (`home` `end`) | move |

@@ -1041,3 +1041,23 @@ async fn shift_j_jumps_to_the_owner_and_esc_returns() {
     h.press(Code::Esc).await;
     assert_eq!(h.app.crumbs(), ["pods"]);
 }
+
+#[tokio::test]
+async fn brackets_walk_the_typed_commands_and_dash_toggles() {
+    let mut h = Harness::demo().await;
+    h.command("deploy").await;
+    h.command("svc").await;
+    h.command("po").await;
+    h.typed("[").await;
+    assert_eq!(h.app.crumbs(), ["services"]);
+    h.typed("[").await;
+    assert_eq!(h.app.crumbs(), ["deployments"]);
+    h.typed("[").await;
+    assert_eq!(h.app.crumbs(), ["deployments"], "nothing before the first");
+    h.typed("]]").await;
+    assert_eq!(h.app.crumbs(), ["pods"]);
+    h.typed("-").await;
+    assert_eq!(h.app.crumbs(), ["services"], "the view before the last move");
+    h.typed("-").await;
+    assert_eq!(h.app.crumbs(), ["pods"], "and back");
+}
