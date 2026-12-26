@@ -1875,3 +1875,30 @@ async fn guardrails_deny_or_want_the_name_typed_before_any_dialog() {
     let typed = h.app.update(app::Event::Key(Key::char('y')));
     assert!(typed.is_empty(), "y alone doesn't confirm a typed dialog");
 }
+
+#[tokio::test]
+async fn failed_credentials_keep_the_context_and_retry_until_they_work() {
+    let mut h = Harness::new(
+        fake::demo(),
+        Startup {
+            contexts: vec!["eks-pay".into()],
+            context: "eks-pay".into(),
+            view: "pods".into(),
+            retry_connect: Some(
+                "AWS credentials expired or missing: run aws sso login --profile work".into(),
+            ),
+            ..Startup::default()
+        },
+    )
+    .await;
+    assert_eq!(
+        h.app.flash.as_ref().unwrap().text,
+        "can't connect to eks-pay: AWS credentials expired or missing: run aws sso login --profile work"
+    );
+    assert!(h.app.crumbs().is_empty(), "no picker");
+    let mut retried = Vec::new();
+    for now in 1..=10 {
+        retried.extend(h.app.update(Event::Tick { now }));
+    }
+    assert!(retried.contains(&app::Effect::SwitchContext("eks-pay".into())), "{retried:?}");
+}

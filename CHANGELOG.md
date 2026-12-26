@@ -6,6 +6,15 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- Credential plugins never prompt (`interactiveMode: Never` in memory). When
+  one fails, k9s-rs stays on the context, says what to run (`run aws sso
+  login --profile P` for an expired SSO login) and connects by itself once it
+  works.
+
+### Fixed
+- A failed plugin's output no longer reaches the log or the screen.
+
 ## [0.8.9] - 2026-12-26
 
 ### Added

@@ -407,6 +407,10 @@ fn latest_version(table: &TableObject) -> Option<String> {
 fn short_error(e: &kube::Error) -> String {
     match e {
         kube::Error::Api(status) => status.message.clone(),
+        // Not the plugin's output: it can say anything.
+        kube::Error::Auth(kube::client::AuthError::AuthExecRun { cmd, .. }) => {
+            format!("credentials: the {cmd} plugin failed")
+        }
         other => other.to_string(),
     }
 }

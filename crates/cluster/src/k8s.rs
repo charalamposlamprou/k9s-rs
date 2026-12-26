@@ -1,6 +1,7 @@
 //! The real cluster, through kube-rs.
 
 mod argo;
+mod auth;
 mod describe;
 mod discovery;
 mod explain;
@@ -45,6 +46,13 @@ pub fn contexts(path: Option<&Path>) -> Result<(Vec<String>, Option<String>)> {
     Ok((names, config.current_context))
 }
 
+/// A context's namespace in the kubeconfig, without connecting.
+pub fn context_namespace(path: Option<&Path>, context: &str) -> Option<String> {
+    let config = read_kubeconfig(path).ok()?;
+    let named = config.contexts.iter().find(|c| c.name == context)?;
+    named.context.as_ref()?.namespace.clone().filter(|ns| !ns.is_empty())
+}
+
 pub struct KubeCluster {
     client: Client,
     info: ClusterInfo,
@@ -52,6 +60,8 @@ pub struct KubeCluster {
     registry: RwLock<Registry>,
     /// The context's default namespace.
     namespace: String,
+    /// The credential plugin the context's user runs, for error hints.
+    plugin: Option<auth::Plugin>,
 }
 
 impl KubeCluster {
@@ -71,20 +81,44 @@ impl KubeCluster {
             .find(|c| c.name == name)
             .ok_or_else(|| anyhow!("context {name:?} is not in the kubeconfig"))?;
         let ctx = named.context.clone().unwrap_or_default();
+        // Credential plugins never get the terminal: as if the kubeconfig
+        // said interactiveMode: Never (in memory; the file isn't changed).
+        let mut kubeconfig = kubeconfig.clone();
+        let mut plugin = None;
+        for named_user in &mut kubeconfig.auth_infos {
+            let Some(exec) = named_user.auth_info.as_mut().and_then(|a| a.exec.as_mut()) else {
+                continue;
+            };
+            exec.interactive_mode = Some(kube::config::ExecInteractiveMode::Never);
+            if Some(&named_user.name) == ctx.user.as_ref() {
+                plugin = Some(auth::Plugin {
+                    command: exec.command.clone().unwrap_or_default(),
+                    args: exec.args.clone().unwrap_or_default(),
+                    env: exec
+                        .env
+                        .iter()
+                        .flatten()
+                        .filter_map(|e| Some((e.get("name")?.clone(), e.get("value")?.clone())))
+                        .collect(),
+                });
+            }
+        }
         let options =
             KubeConfigOptions { context: Some(name.clone()), ..KubeConfigOptions::default() };
         let config = Config::from_custom_kubeconfig(kubeconfig.clone(), &options)
             .await
             .with_context(|| format!("loading context {name:?}"))?;
         let namespace = config.default_namespace.clone();
-        let client = Client::try_from(config).context("building the client")?;
+        let client = Client::try_from(config)
+            .map_err(|e| credential_error(plugin.as_ref(), e.into()))
+            .context("building the client")?;
         let info = ClusterInfo {
             context: name,
             cluster: ctx.cluster,
             user: ctx.user.unwrap_or_default(),
             server_version: String::new(),
         };
-        Ok(KubeCluster { client, info, namespace, registry: RwLock::default() })
+        Ok(KubeCluster { client, info, namespace, registry: RwLock::default(), plugin })
     }
 
     /// The context's name, known without asking the server.
@@ -439,6 +473,13 @@ impl KubeCluster {
         Ok(facts)
     }
 
+    /// A failed credential plugin's error as what to do about it
+    /// (`AWS credentials expired or missing: run aws sso login --profile P`);
+    /// other errors as they are. The plugin's output is never logged.
+    fn credentials(&self, e: anyhow::Error) -> anyhow::Error {
+        credential_error(self.plugin.as_ref(), e)
+    }
+
     /// The ReplicaSets a Deployment owns.
     async fn replica_sets(&self, deploy: &serde_json::Value) -> Result<Vec<serde_json::Value>> {
         let ns = deploy["metadata"]["namespace"].as_str().context("no namespace")?;
@@ -689,6 +730,29 @@ fn event_line(e: &serde_json::Value) -> describe::EventLine {
     }
 }
 
+/// A failed credential plugin's error as what to do about it
+/// (`AWS credentials expired or missing: run aws sso login --profile P`);
+/// other errors as they are. The plugin's output is never logged.
+pub fn credential_error(plugin: Option<&auth::Plugin>, e: anyhow::Error) -> anyhow::Error {
+    let failed =
+        e.chain().find_map(|cause| match cause.downcast_ref::<kube::client::AuthError>() {
+            Some(kube::client::AuthError::AuthExecRun { out, .. }) => Some(out.clone()),
+            _ => None,
+        });
+    let Some(out) = failed else { return e };
+    let text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stderr),
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let config_path = std::env::var_os("AWS_CONFIG_FILE")
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| std::path::Path::new(&h).join(".aws/config")));
+    let aws_config = config_path.and_then(|p| std::fs::read_to_string(p).ok());
+    let plugin = plugin.cloned().unwrap_or_default();
+    anyhow!(auth::hint(&plugin, &text, aws_config.as_deref(), &|k| std::env::var(k).ok()))
+}
+
 fn now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -698,13 +762,17 @@ fn now() -> i64 {
 #[async_trait]
 impl Cluster for KubeCluster {
     async fn info(&self) -> Result<ClusterInfo> {
-        let version =
-            self.client.apiserver_version().await.context("asking the server's version")?;
+        let version = self
+            .client
+            .apiserver_version()
+            .await
+            .map_err(|e| self.credentials(e.into()))
+            .context("asking the server's version")?;
         Ok(ClusterInfo { server_version: version.git_version, ..self.info.clone() })
     }
 
     async fn discover(&self) -> Result<Vec<KindInfo>> {
-        let kinds = discovery::discover(&self.client).await?;
+        let kinds = discovery::discover(&self.client).await.map_err(|e| self.credentials(e))?;
         *self.registry.write().expect("registry lock") = Registry::new(kinds.clone());
         Ok(kinds)
     }
