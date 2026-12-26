@@ -1,1 +1,954 @@
+//! The app's state machine. [`App::update`] takes key and cluster events and
+//! returns [`Effect`]s for the runtime to carry out; rendering only reads the
+//! state. No I/O happens here.
 
+pub mod keys;
+pub mod layout;
+
+use model::feed::{ClusterInfo, ObjectRef, Usage, WatchEvent};
+use model::kinds::{KindInfo, Registry, Suggestion};
+use model::table::{Row, Table};
+
+use keys::{Code, Key};
+
+/// Ties an effect to the events it produces, so events for a view that has
+/// gone are dropped.
+pub type Id = u64;
+
+const MAX_FAVOURITES: usize = 5;
+/// Ticks (seconds) a flash message stays.
+const FLASH_TICKS: u64 = 5;
+/// Ticks between metrics refreshes.
+const USAGE_TICKS: u64 = 30;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Event {
+    Key(Key),
+    Resize {
+        width: u16,
+        height: u16,
+    },
+    /// Once a second.
+    Tick,
+    Info(Result<ClusterInfo, String>),
+    Usage(Option<Usage>),
+    Discovered(Result<Vec<KindInfo>, String>),
+    Watch(Id, WatchEvent),
+    Text(Id, Result<String, String>),
+    ContextSwitched(Result<(), String>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Effect {
+    Discover,
+    Info,
+    Usage,
+    Watch {
+        id: Id,
+        kind: KindInfo,
+        namespace: Option<String>,
+    },
+    Unwatch(Id),
+    Describe {
+        id: Id,
+        object: ObjectRef,
+    },
+    Yaml {
+        id: Id,
+        object: ObjectRef,
+        decode: bool,
+    },
+    SwitchContext(String),
+    Quit,
+}
+
+/// What the app starts from: flags and config, already merged.
+#[derive(Debug, Clone, Default)]
+pub struct Startup {
+    pub contexts: Vec<String>,
+    pub context: String,
+    /// `None` for all namespaces.
+    pub namespace: Option<String>,
+    pub readonly: bool,
+    pub aliases: Vec<(String, String)>,
+    /// The kind opened first, e.g. `pods`.
+    pub view: String,
+    pub favourites: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub enum Source {
+    Kind {
+        kind: KindInfo,
+        namespace: Option<String>,
+        watch: Id,
+    },
+    Contexts,
+}
+
+#[derive(Debug, Clone)]
+pub struct TableView {
+    pub source: Source,
+    pub table: Table,
+    /// Why the watch is retrying, while it is.
+    pub stale: Option<String>,
+    /// No list has arrived yet.
+    pub loading: bool,
+}
+
+impl TableView {
+    pub fn kind(&self) -> Option<&KindInfo> {
+        match &self.source {
+            Source::Kind { kind, .. } => Some(kind),
+            Source::Contexts => None,
+        }
+    }
+
+    pub fn namespace(&self) -> Option<&str> {
+        match &self.source {
+            Source::Kind {
+                kind, namespace, ..
+            } if kind.namespaced => Some(namespace.as_deref().unwrap_or("all")),
+            _ => None,
+        }
+    }
+
+    fn watch_id(&self) -> Option<Id> {
+        match self.source {
+            Source::Kind { watch, .. } => Some(watch),
+            Source::Contexts => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextKind {
+    Describe,
+    Yaml,
+    Help,
+}
+
+#[derive(Debug, Clone)]
+pub struct TextView {
+    pub id: Id,
+    pub kind: TextKind,
+    pub object: Option<ObjectRef>,
+    pub lines: Vec<String>,
+    pub scroll: usize,
+    pub loading: bool,
+    pub error: Option<String>,
+    /// Secret data shown decoded.
+    pub decoded: bool,
+}
+
+// A handful of views sit on the stack; boxing would buy nothing.
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, Clone)]
+pub enum View {
+    Table(TableView),
+    Text(TextView),
+}
+
+impl View {
+    /// The crumb for this view.
+    pub fn crumb(&self) -> String {
+        match self {
+            View::Table(t) => match &t.source {
+                Source::Kind { kind, .. } => kind.plural.clone(),
+                Source::Contexts => "contexts".into(),
+            },
+            View::Text(t) => match t.kind {
+                TextKind::Describe => "describe".into(),
+                TextKind::Yaml => "yaml".into(),
+                TextKind::Help => "help".into(),
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PromptMode {
+    Command,
+    Filter,
+}
+
+#[derive(Debug, Clone)]
+pub struct Prompt {
+    pub mode: PromptMode,
+    pub input: String,
+    pub suggestions: Vec<PromptSuggestion>,
+    pub selected: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PromptSuggestion {
+    pub suggestion: Suggestion,
+    /// Rows of that kind on screen, when a view of it is open.
+    pub count: Option<usize>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Level {
+    Info,
+    Warn,
+    Error,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Flash {
+    pub text: String,
+    pub level: Level,
+    expires: u64,
+}
+
+#[derive(Debug)]
+pub struct App {
+    pub registry: Registry,
+    pub info: ClusterInfo,
+    pub usage: Option<Usage>,
+    pub contexts: Vec<String>,
+    /// `None` for all namespaces.
+    pub namespace: Option<String>,
+    /// Namespace keys 1 to 5, most recent first.
+    pub favourites: Vec<String>,
+    pub stack: Vec<View>,
+    pub prompt: Option<Prompt>,
+    pub flash: Option<Flash>,
+    pub readonly: bool,
+    pub width: u16,
+    pub height: u16,
+    default_view: String,
+    aliases: Vec<(String, String)>,
+    /// The last namespaced kind browsed, reopened after picking a namespace.
+    last_kind: String,
+    next_id: Id,
+    ticks: u64,
+    discovered: bool,
+}
+
+impl App {
+    pub fn new(startup: Startup) -> (App, Vec<Effect>) {
+        let mut registry = Registry::default();
+        registry.set_aliases(startup.aliases.clone());
+        let mut app = App {
+            registry,
+            info: ClusterInfo {
+                context: startup.context.clone(),
+                ..ClusterInfo::default()
+            },
+            usage: None,
+            contexts: startup.contexts,
+            namespace: startup.namespace.clone(),
+            favourites: Vec::new(),
+            stack: Vec::new(),
+            prompt: None,
+            flash: None,
+            readonly: startup.readonly,
+            width: 80,
+            height: 24,
+            default_view: startup.view.clone(),
+            aliases: startup.aliases,
+            last_kind: startup.view,
+            next_id: 1,
+            ticks: 0,
+            discovered: false,
+        };
+        for ns in startup
+            .favourites
+            .iter()
+            .rev()
+            .chain(startup.namespace.iter())
+        {
+            app.remember(ns);
+        }
+        (app, vec![Effect::Info, Effect::Discover, Effect::Usage])
+    }
+
+    pub fn update(&mut self, event: Event) -> Vec<Effect> {
+        match event {
+            Event::Key(key) => self.key(key),
+            Event::Resize { width, height } => {
+                self.width = width;
+                self.height = height;
+                self.resize_viewports();
+                vec![]
+            }
+            Event::Tick => {
+                self.ticks += 1;
+                if self.flash.as_ref().is_some_and(|f| f.expires <= self.ticks) {
+                    self.flash = None;
+                }
+                if self.ticks.is_multiple_of(USAGE_TICKS) {
+                    vec![Effect::Usage]
+                } else {
+                    vec![]
+                }
+            }
+            Event::Info(Ok(info)) => {
+                self.info = info;
+                vec![]
+            }
+            Event::Info(Err(e)) => {
+                self.flash_error(format!("cluster info: {e}"));
+                vec![]
+            }
+            Event::Usage(usage) => {
+                self.usage = usage;
+                vec![]
+            }
+            Event::Discovered(Ok(kinds)) => {
+                self.registry = {
+                    let mut r = Registry::new(kinds);
+                    r.set_aliases(self.aliases.clone());
+                    r
+                };
+                if self.discovered {
+                    return vec![];
+                }
+                self.discovered = true;
+                let view = self.default_view.clone();
+                self.command(&view)
+            }
+            Event::Discovered(Err(e)) => {
+                self.flash_error(format!("discovery failed: {e}"));
+                vec![]
+            }
+            Event::Watch(id, event) => {
+                self.watch_event(id, event);
+                vec![]
+            }
+            Event::Text(id, result) => {
+                self.text_event(id, result);
+                vec![]
+            }
+            Event::ContextSwitched(Ok(())) => {
+                self.discovered = false;
+                self.flash_info(format!("Switched to {}", self.info.context));
+                vec![Effect::Info, Effect::Discover, Effect::Usage]
+            }
+            Event::ContextSwitched(Err(e)) => {
+                self.flash_error(format!("context switch failed: {e}"));
+                vec![]
+            }
+        }
+    }
+
+    // ----- reading, for the renderer -----
+
+    pub fn top(&self) -> Option<&View> {
+        self.stack.last()
+    }
+
+    pub fn top_table(&self) -> Option<&TableView> {
+        match self.stack.last() {
+            Some(View::Table(t)) => Some(t),
+            _ => None,
+        }
+    }
+
+    pub fn crumbs(&self) -> Vec<String> {
+        self.stack.iter().map(View::crumb).collect()
+    }
+
+    /// The completion shown greyed after the prompt input.
+    pub fn ghost(&self) -> Option<String> {
+        let prompt = self.prompt.as_ref()?;
+        let s = prompt.suggestions.get(prompt.selected)?;
+        let rest = s.suggestion.name.strip_prefix(prompt.input.trim())?;
+        (!rest.is_empty()).then(|| rest.to_string())
+    }
+
+    /// Hints for the current view's actions: (key, label).
+    pub fn view_hints(&self) -> Vec<(&'static str, &'static str)> {
+        match self.stack.last() {
+            Some(View::Table(t)) => match &t.source {
+                Source::Contexts => vec![("enter", "Switch")],
+                Source::Kind { kind, .. }
+                    if kind.plural == "namespaces" && kind.group.is_empty() =>
+                {
+                    vec![("enter", "Use"), ("d", "Describe"), ("y", "YAML")]
+                }
+                Source::Kind { .. } => {
+                    vec![
+                        ("enter", "Describe"),
+                        ("d", "Describe"),
+                        ("y", "YAML"),
+                        ("space", "Mark"),
+                    ]
+                }
+            },
+            Some(View::Text(t)) => {
+                let secret = t.kind == TextKind::Yaml
+                    && t.object.as_ref().is_some_and(|o| o.kind == "secrets");
+                let mut hints = vec![("↑↓", "Scroll"), ("home", "Top"), ("end", "Bottom")];
+                if secret {
+                    hints.push(("x", if t.decoded { "Encode" } else { "Decode" }));
+                }
+                hints
+            }
+            None => vec![],
+        }
+    }
+
+    pub fn global_hints(&self) -> Vec<(&'static str, &'static str)> {
+        vec![
+            (":", "Command"),
+            ("/", "Filter"),
+            ("?", "Help"),
+            ("ctrl-z", "Faults"),
+            ("esc", "Back"),
+            ("ctrl-c", "Quit"),
+        ]
+    }
+
+    // ----- keys -----
+
+    fn key(&mut self, key: Key) -> Vec<Effect> {
+        if key == Key::ctrl('c') {
+            return vec![Effect::Quit];
+        }
+        if self.prompt.is_some() {
+            return self.prompt_key(key);
+        }
+        match key.code {
+            Code::Char(':') => {
+                self.open_prompt(PromptMode::Command);
+                return vec![];
+            }
+            Code::Char('/') if self.top_table().is_some() => {
+                self.open_prompt(PromptMode::Filter);
+                return vec![];
+            }
+            Code::Char('?') => {
+                self.push_help();
+                return vec![];
+            }
+            Code::Char('q') if !key.ctrl => return vec![Effect::Quit],
+            _ => {}
+        }
+        match self.stack.last() {
+            Some(View::Table(_)) => self.table_key(key),
+            Some(View::Text(_)) => self.text_key(key),
+            None => vec![],
+        }
+    }
+
+    fn table_key(&mut self, key: Key) -> Vec<Effect> {
+        let Some(View::Table(view)) = self.stack.last_mut() else {
+            return vec![];
+        };
+        let t = &mut view.table;
+        match (key.code, key.ctrl) {
+            (Code::Up, _) | (Code::Char('k'), false) => t.move_by(-1),
+            (Code::Down, _) | (Code::Char('j'), false) => t.move_by(1),
+            (Code::PageUp, _) | (Code::Char('b'), true) => t.page(-1),
+            (Code::PageDown, _) | (Code::Char('f'), true) => t.page(1),
+            (Code::Home, _) => t.top(),
+            (Code::End, _) => t.bottom(),
+            (Code::Char(' '), false) => {
+                t.toggle_mark();
+                t.move_by(1);
+            }
+            (Code::Char('z'), true) => {
+                let on = !t.faults_only();
+                t.set_faults_only(on);
+            }
+            (Code::Char(c), false) if c.is_ascii_uppercase() => {
+                let column = t.columns().iter().position(|h| h.starts_with(c));
+                if let Some(column) = column {
+                    t.sort_by(column);
+                }
+            }
+            (Code::Char(c @ '0'..='5'), false) => return self.namespace_key(c),
+            (Code::Enter, _) => return self.enter(),
+            (Code::Char('d'), false) => return self.open_text(TextKind::Describe),
+            (Code::Char('y'), false) => return self.open_text(TextKind::Yaml),
+            (Code::Esc, _) => {
+                if !t.filter_text().is_empty() {
+                    t.set_filter("");
+                } else if t.marked().next().is_some() {
+                    t.clear_marks();
+                } else {
+                    return self.pop();
+                }
+            }
+            _ => {}
+        }
+        vec![]
+    }
+
+    fn text_key(&mut self, key: Key) -> Vec<Effect> {
+        let rows = layout::body_inner_rows(self.height, false) as usize;
+        let Some(View::Text(view)) = self.stack.last_mut() else {
+            return vec![];
+        };
+        let max = view.lines.len().saturating_sub(rows);
+        let scroll = |v: &mut TextView, delta: isize| {
+            v.scroll = (v.scroll as isize + delta).clamp(0, max as isize) as usize;
+        };
+        match (key.code, key.ctrl) {
+            (Code::Up, _) | (Code::Char('k'), false) => scroll(view, -1),
+            (Code::Down, _) | (Code::Char('j'), false) => scroll(view, 1),
+            (Code::PageUp, _) | (Code::Char('b'), true) => scroll(view, -(rows as isize)),
+            (Code::PageDown, _) | (Code::Char('f'), true) => scroll(view, rows as isize),
+            (Code::Home, _) => view.scroll = 0,
+            (Code::End, _) => view.scroll = max,
+            (Code::Char('x'), false) if view.kind == TextKind::Yaml => {
+                let Some(object) = view.object.clone().filter(|o| o.kind == "secrets") else {
+                    return vec![];
+                };
+                let decode = !view.decoded;
+                view.decoded = decode;
+                view.loading = true;
+                let id = self.next_id();
+                if let Some(View::Text(view)) = self.stack.last_mut() {
+                    view.id = id;
+                }
+                return vec![Effect::Yaml { id, object, decode }];
+            }
+            (Code::Esc, _) => return self.pop(),
+            _ => {}
+        }
+        vec![]
+    }
+
+    fn prompt_key(&mut self, key: Key) -> Vec<Effect> {
+        let Some(prompt) = self.prompt.as_mut() else {
+            return vec![];
+        };
+        match key.code {
+            Code::Esc => {
+                let mode = prompt.mode;
+                self.close_prompt();
+                if mode == PromptMode::Filter {
+                    self.set_filter("");
+                }
+            }
+            Code::Enter => {
+                let prompt = self.prompt.clone().expect("prompt is open");
+                self.close_prompt();
+                if prompt.mode == PromptMode::Command {
+                    let input = prompt.input.trim().to_string();
+                    return self.command(&input);
+                }
+            }
+            Code::Tab | Code::Right => {
+                if let Some(ghost) = self.ghost() {
+                    let prompt = self.prompt.as_mut().expect("prompt is open");
+                    prompt.input = format!("{}{ghost}", prompt.input.trim());
+                    self.refresh_suggestions();
+                }
+            }
+            Code::Up => prompt.selected = prompt.selected.saturating_sub(1),
+            Code::Down => {
+                prompt.selected =
+                    (prompt.selected + 1).min(prompt.suggestions.len().saturating_sub(1))
+            }
+            Code::Backspace => {
+                prompt.input.pop();
+                self.prompt_changed();
+            }
+            Code::Char(c) if !key.ctrl => {
+                prompt.input.push(c);
+                self.prompt_changed();
+            }
+            _ => {}
+        }
+        vec![]
+    }
+
+    fn prompt_changed(&mut self) {
+        let Some(prompt) = self.prompt.as_ref() else {
+            return;
+        };
+        match prompt.mode {
+            PromptMode::Filter => {
+                let input = prompt.input.clone();
+                self.set_filter(&input);
+            }
+            PromptMode::Command => self.refresh_suggestions(),
+        }
+    }
+
+    fn open_prompt(&mut self, mode: PromptMode) {
+        let input = match mode {
+            PromptMode::Filter => self.top_table().map(|t| t.table.filter_text().to_string()),
+            PromptMode::Command => None,
+        };
+        self.prompt = Some(Prompt {
+            mode,
+            input: input.unwrap_or_default(),
+            suggestions: vec![],
+            selected: 0,
+        });
+        self.refresh_suggestions();
+        self.resize_viewports();
+    }
+
+    fn close_prompt(&mut self) {
+        self.prompt = None;
+        self.resize_viewports();
+    }
+
+    fn refresh_suggestions(&mut self) {
+        let Some(prompt) = self.prompt.as_ref() else {
+            return;
+        };
+        if prompt.mode != PromptMode::Command || prompt.input.trim().is_empty() {
+            if let Some(p) = self.prompt.as_mut() {
+                p.suggestions.clear();
+                p.selected = 0;
+            }
+            return;
+        }
+        let word = prompt.input.trim().to_string();
+        let suggestions = self
+            .registry
+            .suggest(&word)
+            .into_iter()
+            .map(|suggestion| {
+                let count = self.stack.iter().find_map(|v| match v {
+                    View::Table(t)
+                        if t.kind().is_some_and(|k| {
+                            k.qualified() == suggestion.name || k.plural == suggestion.name
+                        }) =>
+                    {
+                        Some(t.table.total())
+                    }
+                    _ => None,
+                });
+                PromptSuggestion { suggestion, count }
+            })
+            .collect();
+        let prompt = self.prompt.as_mut().expect("prompt is open");
+        prompt.suggestions = suggestions;
+        prompt.selected = 0;
+    }
+
+    fn set_filter(&mut self, text: &str) {
+        if let Some(View::Table(t)) = self.stack.last_mut() {
+            t.table.set_filter(text);
+        }
+    }
+
+    // ----- commands and navigation -----
+
+    /// Runs a `:` command: a kind with an optional namespace (`pods shop`,
+    /// `deploy -A`), `ctx`, or `q`.
+    fn command(&mut self, input: &str) -> Vec<Effect> {
+        let mut words = input.split_whitespace();
+        let Some(word) = words.next() else {
+            return vec![];
+        };
+        match word {
+            "q" | "q!" | "quit" => return vec![Effect::Quit],
+            "ctx" | "context" | "contexts" => return self.open_contexts(),
+            _ => {}
+        }
+        let Some(kind) = self.registry.resolve(word).cloned() else {
+            self.flash_error(format!("no resource named {word:?}"));
+            return vec![];
+        };
+        match words.next() {
+            Some("-A") => self.namespace = None,
+            Some(ns) => {
+                self.namespace = Some(ns.to_string());
+                self.remember(ns);
+            }
+            None => {}
+        }
+        let mut effects = self.clear_stack();
+        effects.extend(self.push_kind(kind));
+        effects
+    }
+
+    fn open_contexts(&mut self) -> Vec<Effect> {
+        let columns = vec!["NAME".to_string(), "CURRENT".to_string()];
+        let mut table = Table::new(columns);
+        let rows = self
+            .contexts
+            .iter()
+            .map(|c| {
+                let current = if *c == self.info.context { "*" } else { "" };
+                Row::new(c.clone(), None, c.clone(), vec![c.clone(), current.into()])
+            })
+            .collect();
+        table.apply(rows, &[]);
+        let effects = self.clear_stack();
+        self.stack.push(View::Table(TableView {
+            source: Source::Contexts,
+            table,
+            stale: None,
+            loading: false,
+        }));
+        self.resize_viewports();
+        effects
+    }
+
+    fn push_kind(&mut self, kind: KindInfo) -> Vec<Effect> {
+        if kind.namespaced {
+            self.last_kind = kind.qualified();
+        }
+        let namespace = if kind.namespaced {
+            self.namespace.clone()
+        } else {
+            None
+        };
+        let id = self.next_id();
+        let source = Source::Kind {
+            kind: kind.clone(),
+            namespace: namespace.clone(),
+            watch: id,
+        };
+        self.stack.push(View::Table(TableView {
+            source,
+            table: Table::default(),
+            stale: None,
+            loading: true,
+        }));
+        self.resize_viewports();
+        vec![Effect::Watch {
+            id,
+            kind,
+            namespace,
+        }]
+    }
+
+    fn enter(&mut self) -> Vec<Effect> {
+        let Some(View::Table(view)) = self.stack.last() else {
+            return vec![];
+        };
+        let Some(row) = view.table.selected() else {
+            return vec![];
+        };
+        match &view.source {
+            Source::Contexts => {
+                let name = row.name.clone();
+                if name == self.info.context {
+                    return vec![];
+                }
+                self.info = ClusterInfo {
+                    context: name.clone(),
+                    ..ClusterInfo::default()
+                };
+                let mut effects = self.clear_stack();
+                effects.push(Effect::SwitchContext(name));
+                effects
+            }
+            Source::Kind { kind, .. } if kind.plural == "namespaces" && kind.group.is_empty() => {
+                let ns = row.name.clone();
+                self.namespace = Some(ns.clone());
+                self.remember(&ns);
+                let last = self.last_kind.clone();
+                self.command(&last)
+            }
+            Source::Kind { .. } => self.open_text(TextKind::Describe),
+        }
+    }
+
+    /// `0` is all namespaces, `1`–`5` the favourites.
+    fn namespace_key(&mut self, c: char) -> Vec<Effect> {
+        let Some(View::Table(view)) = self.stack.last() else {
+            return vec![];
+        };
+        let Some(kind) = view.kind().filter(|k| k.namespaced).cloned() else {
+            return vec![];
+        };
+        let ns = match c.to_digit(10).unwrap_or(0) as usize {
+            0 => None,
+            n => match self.favourites.get(n - 1) {
+                Some(ns) => Some(ns.clone()),
+                None => return vec![],
+            },
+        };
+        if let Some(ns) = &ns {
+            self.remember(ns);
+        }
+        self.namespace = ns;
+        let mut effects = self.pop_view();
+        effects.extend(self.push_kind(kind));
+        effects
+    }
+
+    fn open_text(&mut self, kind: TextKind) -> Vec<Effect> {
+        let Some(View::Table(view)) = self.stack.last() else {
+            return vec![];
+        };
+        let (Some(k), Some(row)) = (view.kind(), view.table.selected()) else {
+            return vec![];
+        };
+        let object = ObjectRef {
+            kind: k.qualified(),
+            namespace: row.namespace.clone(),
+            name: row.name.clone(),
+        };
+        let id = self.next_id();
+        self.stack.push(View::Text(TextView {
+            id,
+            kind,
+            object: Some(object.clone()),
+            lines: vec![],
+            scroll: 0,
+            loading: true,
+            error: None,
+            decoded: false,
+        }));
+        match kind {
+            TextKind::Describe => vec![Effect::Describe { id, object }],
+            TextKind::Yaml => vec![Effect::Yaml {
+                id,
+                object,
+                decode: false,
+            }],
+            TextKind::Help => vec![],
+        }
+    }
+
+    fn push_help(&mut self) {
+        if matches!(self.stack.last(), Some(View::Text(t)) if t.kind == TextKind::Help) {
+            return;
+        }
+        let id = self.next_id();
+        self.stack.push(View::Text(TextView {
+            id,
+            kind: TextKind::Help,
+            object: None,
+            lines: help_lines(),
+            scroll: 0,
+            loading: false,
+            error: None,
+            decoded: false,
+        }));
+    }
+
+    /// Esc: back to the previous view; the first view stays.
+    fn pop(&mut self) -> Vec<Effect> {
+        if self.stack.len() <= 1 {
+            return vec![];
+        }
+        self.pop_view()
+    }
+
+    fn pop_view(&mut self) -> Vec<Effect> {
+        match self.stack.pop() {
+            Some(View::Table(t)) => t.watch_id().map(Effect::Unwatch).into_iter().collect(),
+            _ => vec![],
+        }
+    }
+
+    fn clear_stack(&mut self) -> Vec<Effect> {
+        let mut effects = Vec::new();
+        while !self.stack.is_empty() {
+            effects.extend(self.pop_view());
+        }
+        effects
+    }
+
+    // ----- cluster events -----
+
+    fn watch_event(&mut self, id: Id, event: WatchEvent) {
+        let Some(view) = self.stack.iter_mut().find_map(|v| match v {
+            View::Table(t) if t.watch_id() == Some(id) => Some(t),
+            _ => None,
+        }) else {
+            return;
+        };
+        match event {
+            WatchEvent::Columns(columns) => view.table.set_columns(columns),
+            WatchEvent::Replace(rows) => {
+                view.table.clear();
+                view.table.apply(rows, &[]);
+                view.loading = false;
+                view.stale = None;
+            }
+            WatchEvent::Changes { upserts, deletes } => {
+                view.table.apply(upserts, &deletes);
+                view.stale = None;
+            }
+            WatchEvent::Stale(reason) => view.stale = Some(reason),
+        }
+    }
+
+    fn text_event(&mut self, id: Id, result: Result<String, String>) {
+        let Some(view) = self.stack.iter_mut().find_map(|v| match v {
+            View::Text(t) if t.id == id => Some(t),
+            _ => None,
+        }) else {
+            return;
+        };
+        view.loading = false;
+        match result {
+            Ok(text) => {
+                view.lines = text.lines().map(String::from).collect();
+                view.error = None;
+            }
+            Err(e) => view.error = Some(e),
+        }
+    }
+
+    // ----- helpers -----
+
+    fn next_id(&mut self) -> Id {
+        self.next_id += 1;
+        self.next_id
+    }
+
+    fn remember(&mut self, ns: &str) {
+        self.favourites.retain(|f| f != ns);
+        self.favourites.insert(0, ns.to_string());
+        self.favourites.truncate(MAX_FAVOURITES);
+    }
+
+    fn resize_viewports(&mut self) {
+        let rows = layout::table_rows(self.height, self.prompt.is_some());
+        for view in &mut self.stack {
+            if let View::Table(t) = view {
+                t.table.set_viewport(rows);
+            }
+        }
+    }
+
+    fn flash_info(&mut self, text: String) {
+        self.flash = Some(Flash {
+            text,
+            level: Level::Info,
+            expires: self.ticks + FLASH_TICKS,
+        });
+    }
+
+    fn flash_error(&mut self, text: String) {
+        self.flash = Some(Flash {
+            text,
+            level: Level::Error,
+            expires: self.ticks + FLASH_TICKS,
+        });
+    }
+}
+
+fn help_lines() -> Vec<String> {
+    [
+        "Navigation",
+        "  ↑ ↓ j k        move",
+        "  pgup pgdn      page",
+        "  home end       first, last",
+        "  enter          open",
+        "  esc            back, clear filter",
+        "",
+        "Views",
+        "  :<kind> [ns]   browse a kind (pods, deploy, svc, CRDs...)",
+        "  :ctx           contexts",
+        "  :ns            namespaces",
+        "  d  y           describe, YAML",
+        "  0-5            namespace: all, favourites",
+        "",
+        "Tables",
+        "  /<regex>       filter",
+        "  ctrl-z         faults only",
+        "  shift+letter   sort by the column starting with it",
+        "  space          mark",
+        "",
+        "  q  ctrl-c      quit",
+    ]
+    .map(String::from)
+    .to_vec()
+}

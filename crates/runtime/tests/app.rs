@@ -1,0 +1,377 @@
+//! The app state machine driven end to end by the runner and the fake cluster.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use app::keys::{Code, Key};
+use app::{App, Event, Source, Startup, TextKind, View};
+use cluster::fake::{self, FakeCluster};
+use model::feed::WatchEvent;
+use model::table::Row;
+use runtime::{Connect, Runner};
+use tokio::sync::mpsc;
+
+struct Harness {
+    app: App,
+    runner: Runner,
+    events: mpsc::UnboundedReceiver<Event>,
+    quit: bool,
+}
+
+impl Harness {
+    async fn new(fake: FakeCluster, startup: Startup) -> Harness {
+        let (tx, events) = mpsc::unbounded_channel();
+        let connect: Connect = {
+            let fake = fake.clone();
+            Arc::new(move |_ctx| {
+                let fake = fake.clone();
+                Box::pin(async move { Ok(Arc::new(fake) as Arc<dyn cluster::Cluster>) })
+            })
+        };
+        let runner = Runner::new(Arc::new(fake), connect, tx);
+        let (app, effects) = App::new(startup);
+        let mut h = Harness {
+            app,
+            runner,
+            events,
+            quit: false,
+        };
+        h.feed(Event::Resize {
+            width: 120,
+            height: 30,
+        });
+        h.run(effects);
+        h.settle().await;
+        h
+    }
+
+    async fn demo() -> Harness {
+        Harness::new(
+            fake::demo(),
+            Startup {
+                contexts: vec!["kind-dev".into(), "prod-eu".into()],
+                context: "kind-dev".into(),
+                namespace: Some("shop".into()),
+                view: "pods".into(),
+                ..Startup::default()
+            },
+        )
+        .await
+    }
+
+    fn run(&mut self, effects: Vec<app::Effect>) {
+        for effect in effects {
+            if !self.runner.run(effect) {
+                self.quit = true;
+            }
+        }
+    }
+
+    fn feed(&mut self, event: Event) {
+        let effects = self.app.update(event);
+        self.run(effects);
+    }
+
+    /// Handles events until none arrive for a moment.
+    async fn settle(&mut self) {
+        while let Ok(Some(event)) =
+            tokio::time::timeout(Duration::from_millis(50), self.events.recv()).await
+        {
+            self.feed(event);
+        }
+    }
+
+    async fn key(&mut self, key: Key) {
+        self.feed(Event::Key(key));
+        self.settle().await;
+    }
+
+    async fn press(&mut self, code: Code) {
+        self.key(Key::new(code)).await;
+    }
+
+    async fn typed(&mut self, text: &str) {
+        for c in text.chars() {
+            self.feed(Event::Key(Key::char(c)));
+        }
+        self.settle().await;
+    }
+
+    async fn command(&mut self, cmd: &str) {
+        self.typed(&format!(":{cmd}")).await;
+        self.press(Code::Enter).await;
+    }
+
+    fn names(&self) -> Vec<String> {
+        let t = self.app.top_table().expect("a table on top");
+        t.table.visible().map(|r| r.name.clone()).collect()
+    }
+
+    fn selected(&self) -> String {
+        self.app
+            .top_table()
+            .unwrap()
+            .table
+            .selected()
+            .unwrap()
+            .name
+            .clone()
+    }
+}
+
+#[tokio::test]
+async fn starts_on_the_default_view_with_cluster_info() {
+    let h = Harness::demo().await;
+    assert_eq!(h.app.crumbs(), ["pods"]);
+    assert_eq!(h.app.info.server_version, "v1.31.0");
+    assert_eq!(h.app.usage.unwrap().cpu, 12);
+    assert_eq!(h.names().len(), 12, "only the shop namespace");
+    assert_eq!(h.names()[0], "api-7f9c6d-2xk4q");
+    assert!(!h.app.top_table().unwrap().loading);
+}
+
+#[tokio::test]
+async fn commands_switch_kind_by_short_name_alias_or_plural() {
+    let mut h = Harness::demo().await;
+    h.command("deploy").await;
+    assert_eq!(h.app.crumbs(), ["deployments"]);
+    assert_eq!(h.names(), ["api", "cart", "web"]);
+    assert_eq!(h.runner.open_streams(), 1, "the pods watch stopped");
+    h.command("po").await;
+    assert_eq!(h.app.crumbs(), ["pods"]);
+}
+
+#[tokio::test]
+async fn unknown_commands_flash_an_error() {
+    let mut h = Harness::demo().await;
+    h.command("nope").await;
+    assert!(h.app.flash.as_ref().unwrap().text.contains("nope"));
+    assert_eq!(h.app.crumbs(), ["pods"]);
+}
+
+#[tokio::test]
+async fn the_prompt_suggests_and_completes() {
+    let mut h = Harness::demo().await;
+    h.typed(":dep").await;
+    assert_eq!(h.app.ghost().as_deref(), Some("loyments"));
+    h.press(Code::Tab).await;
+    assert_eq!(h.app.prompt.as_ref().unwrap().input, "deployments");
+    h.press(Code::Esc).await;
+    assert!(h.app.prompt.is_none());
+    assert_eq!(h.app.crumbs(), ["pods"]);
+}
+
+#[tokio::test]
+async fn suggestions_count_rows_of_open_views() {
+    let mut h = Harness::demo().await;
+    h.typed(":po").await;
+    let s = &h.app.prompt.as_ref().unwrap().suggestions[0];
+    assert_eq!((s.suggestion.name.as_str(), s.count), ("pods", Some(12)));
+}
+
+#[tokio::test]
+async fn filter_narrows_live_and_esc_clears() {
+    let mut h = Harness::demo().await;
+    h.typed("/^web").await;
+    assert_eq!(h.names(), ["web-5f6d8c-7tq9b", "web-5f6d8c-rx4hn"]);
+    h.press(Code::Enter).await;
+    assert!(h.app.prompt.is_none());
+    assert_eq!(h.names().len(), 2, "the filter stays after enter");
+    h.press(Code::Esc).await;
+    assert_eq!(h.names().len(), 12);
+    assert_eq!(
+        h.app.crumbs(),
+        ["pods"],
+        "esc cleared the filter, not the view"
+    );
+}
+
+#[tokio::test]
+async fn faults_only_and_sorting() {
+    let mut h = Harness::demo().await;
+    h.key(Key::ctrl('z')).await;
+    assert_eq!(h.names().len(), 5);
+    h.key(Key::ctrl('z')).await;
+    h.typed("RR").await; // READY, the first column starting with R, twice
+    let t = h.app.top_table().unwrap();
+    assert_eq!(t.table.columns()[t.table.sort().unwrap().column], "READY");
+    assert!(t.table.sort().unwrap().descending);
+}
+
+#[tokio::test]
+async fn live_changes_and_stale_watches() {
+    let mut h = Harness::demo().await;
+    let id = match &h.app.top_table().unwrap().source {
+        Source::Kind { watch, .. } => *watch,
+        Source::Contexts => unreachable!(),
+    };
+    h.feed(Event::Watch(
+        id,
+        WatchEvent::Stale("connection reset".into()),
+    ));
+    assert_eq!(
+        h.app.top_table().unwrap().stale.as_deref(),
+        Some("connection reset")
+    );
+    let row = Row::new(
+        "uid-new",
+        Some("shop".into()),
+        "new-pod",
+        vec!["new-pod".into(), "1/1".into(), "Running".into()],
+    );
+    h.feed(Event::Watch(
+        id,
+        WatchEvent::Changes {
+            upserts: vec![row],
+            deletes: vec!["uid-db-0".into()],
+        },
+    ));
+    assert!(h.app.top_table().unwrap().stale.is_none(), "recovered");
+    assert!(h.names().contains(&"new-pod".to_string()));
+    assert!(!h.names().contains(&"db-0".to_string()));
+}
+
+#[tokio::test]
+async fn pushed_watch_events_reach_the_table() {
+    let fake = fake::demo();
+    let mut h = Harness::new(
+        fake.clone(),
+        Startup {
+            context: "kind-dev".into(),
+            namespace: Some("shop".into()),
+            view: "pods".into(),
+            ..Startup::default()
+        },
+    )
+    .await;
+    fake.push(
+        "pods",
+        WatchEvent::Changes {
+            upserts: vec![],
+            deletes: vec!["uid-api-7f9c6d-2xk4q".into()],
+        },
+    );
+    h.settle().await;
+    assert_eq!(h.names().len(), 11);
+}
+
+#[tokio::test]
+async fn describe_and_yaml_push_views_and_esc_returns() {
+    let mut h = Harness::demo().await;
+    h.typed("/web-5f6d8c-7").await;
+    h.press(Code::Enter).await;
+    h.press(Code::Enter).await;
+    assert_eq!(h.app.crumbs(), ["pods", "describe"]);
+    let Some(View::Text(t)) = h.app.top() else {
+        panic!()
+    };
+    assert_eq!(t.lines[0], "Name:         web-5f6d8c-7tq9b");
+    h.press(Code::Esc).await;
+    h.typed("y").await;
+    let Some(View::Text(t)) = h.app.top() else {
+        panic!()
+    };
+    assert_eq!((t.kind, t.lines[1].as_str()), (TextKind::Yaml, "kind: Pod"));
+    h.press(Code::Esc).await;
+    assert_eq!(h.app.crumbs(), ["pods"]);
+    h.press(Code::Esc).await;
+    assert_eq!(h.app.crumbs(), ["pods"], "the first view stays");
+}
+
+#[tokio::test]
+async fn describe_errors_show_in_the_view() {
+    let mut h = Harness::demo().await;
+    h.typed("d").await; // api-7f9c6d-2xk4q has no describe text in the fake
+    let Some(View::Text(t)) = h.app.top() else {
+        panic!()
+    };
+    assert!(t.error.as_ref().unwrap().contains("not found"));
+}
+
+#[tokio::test]
+async fn namespaces_view_picks_a_namespace_and_returns_to_the_last_kind() {
+    let mut h = Harness::demo().await;
+    h.command("ns").await;
+    assert_eq!(h.names(), ["default", "kube-system", "shop"]);
+    h.press(Code::Down).await;
+    h.press(Code::Enter).await;
+    assert_eq!(h.app.crumbs(), ["pods"]);
+    assert_eq!(h.app.namespace.as_deref(), Some("kube-system"));
+    assert_eq!(h.names(), ["coredns-6f6b679f8f-x2v9d"]);
+    assert_eq!(h.app.favourites, ["kube-system", "shop"]);
+}
+
+#[tokio::test]
+async fn number_keys_switch_namespace() {
+    let mut h = Harness::demo().await;
+    h.typed("0").await;
+    assert_eq!(h.names().len(), 13);
+    assert_eq!(h.app.top_table().unwrap().namespace(), Some("all"));
+    h.typed("1").await;
+    assert_eq!(h.names().len(), 12);
+    assert_eq!(h.runner.open_streams(), 1);
+}
+
+#[tokio::test]
+async fn a_namespace_argument_on_the_command() {
+    let mut h = Harness::demo().await;
+    h.command("pods kube-system").await;
+    assert_eq!(h.names().len(), 1);
+    h.command("pods -A").await;
+    assert_eq!(h.names().len(), 13);
+}
+
+#[tokio::test]
+async fn contexts_view_switches_context() {
+    let mut h = Harness::demo().await;
+    h.command("ctx").await;
+    assert_eq!(h.app.crumbs(), ["contexts"]);
+    assert_eq!(h.names(), ["kind-dev", "prod-eu"]);
+    h.press(Code::Down).await;
+    h.press(Code::Enter).await;
+    // The fake answers for any context; the app rediscovers and reopens pods.
+    assert_eq!(h.app.crumbs(), ["pods"]);
+    assert!(h.app.flash.as_ref().unwrap().text.contains("Switched"));
+}
+
+#[tokio::test]
+async fn marks_and_cursor_survive_updates() {
+    let mut h = Harness::demo().await;
+    h.typed(" ").await;
+    assert_eq!(h.selected(), "api-7f9c6d-9mzpt");
+    let t = h.app.top_table().unwrap();
+    assert_eq!(t.table.marked().count(), 1);
+    h.press(Code::Esc).await;
+    assert_eq!(
+        h.app.top_table().unwrap().table.marked().count(),
+        0,
+        "esc clears marks"
+    );
+}
+
+#[tokio::test]
+async fn help_and_quit() {
+    let mut h = Harness::demo().await;
+    h.typed("?").await;
+    assert_eq!(h.app.crumbs(), ["pods", "help"]);
+    h.typed("q").await;
+    assert!(h.quit);
+}
+
+#[tokio::test]
+async fn ctrl_c_quits_even_from_the_prompt() {
+    let mut h = Harness::demo().await;
+    h.typed(":po").await;
+    h.key(Key::ctrl('c')).await;
+    assert!(h.quit);
+}
+
+#[tokio::test]
+async fn flash_messages_expire() {
+    let mut h = Harness::demo().await;
+    h.command("nope").await;
+    for _ in 0..5 {
+        h.feed(Event::Tick);
+    }
+    assert!(h.app.flash.is_none());
+}

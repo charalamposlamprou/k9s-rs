@@ -8,3 +8,11 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 - Project scaffold: workspace, CI on Linux and macOS, file logging.
+- Row health from printed STATUS, READY and TYPE columns, CRDs included.
+- Live tables: sort by any column, regex filter, faults only, marks.
+- Columns fit the width: hidden from the right with `›`, NAME cut last.
+- Kind names resolve from plurals, singulars, short names, group-qualified
+  names and config aliases.
+- App state machine: `:` commands with completion, `/` filter, `ctrl-z`,
+  shift+letter sort, describe and YAML views, `:ns` and `0`–`5` namespace
+  switching, `:ctx` context switching, help, stale-watch tracking.

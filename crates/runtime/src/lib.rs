@@ -1,0 +1,142 @@
+//! Carries out the app's effects against a [`Cluster`], feeding the results
+//! back as events. The binary and the app tests share it.
+
+use std::collections::HashMap;
+use std::sync::{Arc, RwLock};
+
+use app::{Effect, Event, Id};
+use cluster::Cluster;
+use futures::StreamExt;
+use futures::future::BoxFuture;
+use tokio::sync::mpsc::UnboundedSender;
+use tokio::task::AbortHandle;
+
+/// Builds a cluster client for a kubeconfig context.
+pub type Connect =
+    Arc<dyn Fn(String) -> BoxFuture<'static, anyhow::Result<Arc<dyn Cluster>>> + Send + Sync>;
+
+pub struct Runner {
+    cluster: Arc<RwLock<Arc<dyn Cluster>>>,
+    connect: Connect,
+    events: UnboundedSender<Event>,
+    /// Running watches and log streams, stopped when their view goes.
+    streams: HashMap<Id, AbortHandle>,
+}
+
+impl Runner {
+    pub fn new(
+        cluster: Arc<dyn Cluster>,
+        connect: Connect,
+        events: UnboundedSender<Event>,
+    ) -> Self {
+        Runner {
+            cluster: Arc::new(RwLock::new(cluster)),
+            connect,
+            events,
+            streams: HashMap::new(),
+        }
+    }
+
+    fn cluster(&self) -> Arc<dyn Cluster> {
+        self.cluster.read().expect("cluster lock").clone()
+    }
+
+    /// Starts `effect`. Returns false for `Quit`.
+    pub fn run(&mut self, effect: Effect) -> bool {
+        let tx = self.events.clone();
+        let cluster = self.cluster();
+        match effect {
+            Effect::Quit => return false,
+            Effect::Info => {
+                tokio::spawn(async move {
+                    let info = cluster.info().await.map_err(|e| format!("{e:#}"));
+                    let _ = tx.send(Event::Info(info));
+                });
+            }
+            Effect::Discover => {
+                tokio::spawn(async move {
+                    let kinds = cluster.discover().await.map_err(|e| format!("{e:#}"));
+                    let _ = tx.send(Event::Discovered(kinds));
+                });
+            }
+            Effect::Usage => {
+                tokio::spawn(async move {
+                    let usage = cluster.usage().await.unwrap_or_else(|e| {
+                        tracing::debug!("metrics: {e:#}");
+                        None
+                    });
+                    let _ = tx.send(Event::Usage(usage));
+                });
+            }
+            Effect::Watch {
+                id,
+                kind,
+                namespace,
+            } => {
+                let mut stream = cluster.watch(&kind, namespace.as_deref());
+                let task = tokio::spawn(async move {
+                    while let Some(event) = stream.next().await {
+                        if tx.send(Event::Watch(id, event)).is_err() {
+                            break;
+                        }
+                    }
+                });
+                self.streams.insert(id, task.abort_handle());
+            }
+            Effect::Unwatch(id) => {
+                if let Some(task) = self.streams.remove(&id) {
+                    task.abort();
+                }
+            }
+            Effect::Describe { id, object } => {
+                tokio::spawn(async move {
+                    let text = cluster
+                        .describe(&object)
+                        .await
+                        .map_err(|e| format!("{e:#}"));
+                    let _ = tx.send(Event::Text(id, text));
+                });
+            }
+            Effect::Yaml { id, object, decode } => {
+                tokio::spawn(async move {
+                    let text = cluster
+                        .yaml(&object, decode)
+                        .await
+                        .map_err(|e| format!("{e:#}"));
+                    let _ = tx.send(Event::Text(id, text));
+                });
+            }
+            Effect::SwitchContext(context) => {
+                for (_, task) in self.streams.drain() {
+                    task.abort();
+                }
+                let connect = self.connect.clone();
+                let slot = self.cluster.clone();
+                tokio::spawn(async move {
+                    let result = match connect(context).await {
+                        Ok(cluster) => {
+                            *slot.write().expect("cluster lock") = cluster;
+                            Ok(())
+                        }
+                        Err(e) => Err(format!("{e:#}")),
+                    };
+                    let _ = tx.send(Event::ContextSwitched(result));
+                });
+            }
+        }
+        true
+    }
+
+    /// Open streams, for tests.
+    pub fn open_streams(&self) -> usize {
+        self.streams.len()
+    }
+}
+
+impl Drop for Runner {
+    fn drop(&mut self) {
+        for (_, task) in self.streams.drain() {
+            task.abort();
+        }
+    }
+}

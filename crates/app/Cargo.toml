@@ -9,3 +9,4 @@ publish = false
 workspace = true
 
 [dependencies]
+model = { version = "0.1.0", path = "../model" }
