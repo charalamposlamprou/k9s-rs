@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.12] - 2026-12-26
+
 ### Added
 - `:nodes` has a PODS column: the pods scheduled on each node, counted
   from a pod watch that runs only while the table is open.
@@ -185,7 +187,8 @@ All notable changes to this project are documented here. The format follows
   that carry response bodies or headers are capped whatever `K9SRS_LOG`
   says.
 
-[Unreleased]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.4.11...HEAD
+[Unreleased]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.4.12...HEAD
+[0.4.12]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.4.11...v0.4.12
 [0.4.11]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.4.10...v0.4.11
 [0.4.10]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.4.9...v0.4.10
 [0.4.9]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.4.8...v0.4.9
