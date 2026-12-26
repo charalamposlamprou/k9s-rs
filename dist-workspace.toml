@@ -6,7 +6,7 @@ members = ["cargo:."]
 # formula. Our publish-homebrew job commits that formula to Formula/ in this
 # repo, which is then a tap:
 #   brew tap charalamposlamprou/k9s-rs https://github.com/charalamposlamprou/k9s-rs
-#   brew install k9s-rs
+#   brew install charalamposlamprou/k9s-rs/k9s-rs
 [dist]
 cargo-dist-version = "0.30.0"
 ci = "github"

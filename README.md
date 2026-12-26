@@ -20,9 +20,10 @@ With Homebrew, on macOS or Linux:
 
 ```sh
 brew tap charalamposlamprou/k9s-rs https://github.com/charalamposlamprou/k9s-rs
-brew install k9s-rs
+brew install charalamposlamprou/k9s-rs/k9s-rs
 ```
 
+The full name keeps it apart from any other tap's `k9s-rs`.
 `brew upgrade k9s-rs` picks up new releases. Each
 [release](https://github.com/charalamposlamprou/k9s-rs/releases) also has
 archives and a shell installer.
