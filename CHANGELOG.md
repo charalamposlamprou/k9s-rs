@@ -6,6 +6,11 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- Deployments, stateful sets and daemon sets have a STATUS column beside
+  READY (`Ready`, `Progressing`, `Unavailable`, `ScaledDown`) that colours
+  the row; a pod that restarted in the last 10 minutes turns amber.
+
 ## [0.4.16] - 2026-12-26
 
 ### Added

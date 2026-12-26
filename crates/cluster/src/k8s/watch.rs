@@ -76,12 +76,15 @@ pub struct Columns {
     keep: Vec<usize>,
     names: Vec<String>,
     namespace: bool,
+    /// Where a STATUS worked out from the counts goes (deployments,
+    /// stateful sets and daemon sets have none of their own).
+    status_at: Option<usize>,
 }
 
 impl Columns {
     /// kubectl's default columns plus IP and NODE; NAMESPACE first when
     /// listing a namespaced kind across all namespaces.
-    pub fn pick(table: &TableObject, all_namespaces: bool) -> Columns {
+    pub fn pick(table: &TableObject, all_namespaces: bool, kind: &KindInfo) -> Columns {
         let keep: Vec<usize> = table
             .column_definitions
             .iter()
@@ -94,7 +97,16 @@ impl Columns {
         if all_namespaces {
             names.insert(0, "NAMESPACE".into());
         }
-        Columns { keep, names, namespace: all_namespaces }
+        let workload = kind.group == "apps"
+            && matches!(kind.plural.as_str(), "deployments" | "statefulsets" | "daemonsets");
+        let status_at = if workload && !names.iter().any(|n| n == "STATUS") {
+            let at = names.iter().position(|n| n == "READY").map_or(names.len(), |i| i + 1);
+            names.insert(at, "STATUS".into());
+            Some(at)
+        } else {
+            None
+        };
+        Columns { keep, names, namespace: all_namespaces, status_at }
     }
 
     pub fn names(&self) -> &[String] {
@@ -118,6 +130,12 @@ impl Columns {
             cells.push(meta.namespace.clone().unwrap_or_default());
         }
         cells.extend(self.keep.iter().map(|&i| row.cells.get(i).map(cell).unwrap_or_default()));
+        if let Some(at) = self.status_at {
+            let mut names = self.names.clone();
+            names.remove(at);
+            let status = model::health::workload_status(&names, &cells).unwrap_or_default();
+            cells.insert(at.min(cells.len()), status.to_string());
+        }
         let created = meta.creation_timestamp.as_ref().map(|t| t.0.as_second());
         // The controller first, else any owner.
         let owners = meta.owner_references.as_deref().unwrap_or_default();
@@ -265,7 +283,7 @@ pub fn watch(client: Client, kind: KindInfo, scope: Scope) -> BoxStream<'static,
                     continue 'relist;
                 }
             };
-            let columns = Columns::pick(&shape, all_namespaces);
+            let columns = Columns::pick(&shape, all_namespaces, &kind);
             if shown.as_ref() != Some(&columns) {
                 yield WatchEvent::Columns(columns.names().to_vec());
                 shown = Some(columns.clone());
@@ -397,16 +415,52 @@ mod tests {
         .unwrap()
     }
 
+    fn pods_kind() -> KindInfo {
+        KindInfo {
+            group: "".into(),
+            version: "v1".into(),
+            kind: "Pod".into(),
+            plural: "pods".into(),
+            short_names: vec![],
+            namespaced: true,
+            verbs: vec![],
+            subresources: vec![],
+        }
+    }
+
+    #[test]
+    fn deployments_get_a_status_beside_ready() {
+        let t: TableObject = serde_json::from_value(json!({
+            "columnDefinitions": [
+                {"name": "Name", "priority": 0}, {"name": "Ready", "priority": 0},
+                {"name": "Up-to-date", "priority": 0}, {"name": "Available", "priority": 0},
+                {"name": "Age", "priority": 0}
+            ],
+            "rows": [{"cells": ["web", "1/3", 3, 1, "1h"],
+                "object": {"metadata": {"name": "web", "namespace": "shop", "uid": "d1"}}}]
+        }))
+        .unwrap();
+        let deploy = KindInfo {
+            group: "apps".into(),
+            kind: "Deployment".into(),
+            plural: "deployments".into(),
+            ..pods_kind()
+        };
+        let c = Columns::pick(&t, false, &deploy);
+        assert_eq!(c.names(), ["NAME", "READY", "STATUS", "UP-TO-DATE", "AVAILABLE", "AGE"]);
+        assert_eq!(c.rows(&t)[0].cells, ["web", "1/3", "Progressing", "3", "1", "1h"]);
+    }
+
     #[test]
     fn default_columns_plus_ip_and_node() {
-        let c = Columns::pick(&pods_table(), false);
+        let c = Columns::pick(&pods_table(), false, &pods_kind());
         assert_eq!(c.names(), ["NAME", "READY", "STATUS", "RESTARTS", "AGE", "IP", "NODE"]);
     }
 
     #[test]
     fn rows_are_formatted_with_metadata() {
         let t = pods_table();
-        let rows = Columns::pick(&t, false).rows(&t);
+        let rows = Columns::pick(&t, false, &pods_kind()).rows(&t);
         assert_eq!(rows.len(), 1, "rows without metadata are skipped");
         let r = &rows[0];
         assert_eq!(
@@ -421,7 +475,7 @@ mod tests {
     #[test]
     fn all_namespaces_adds_a_namespace_column() {
         let t = pods_table();
-        let c = Columns::pick(&t, true);
+        let c = Columns::pick(&t, true, &pods_kind());
         assert_eq!(c.names()[0], "NAMESPACE");
         assert_eq!(c.rows(&t)[0].cells[0], "shop");
     }
