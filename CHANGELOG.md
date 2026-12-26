@@ -6,6 +6,11 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- `l` on a pod with several containers shows all of them in one view: each
+  line starts with its container's name, earlier lines merged in time
+  order, `/` matches the name too; `c` cycles all → one → the next.
+
 ## [0.4.21] - 2026-12-26
 
 ### Added

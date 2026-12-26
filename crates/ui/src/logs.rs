@@ -16,7 +16,10 @@ pub fn title(view: &LogView, theme: &Theme) -> Line<'static> {
         Span::styled("Logs", Theme::bold(theme.title)),
         Span::styled("(", Theme::fg(theme.title)),
         Span::styled(format!("{}/{}", view.namespace, view.pod), Theme::bold(theme.namespace)),
-        Span::styled(format!(":{}", view.container), Theme::bold(theme.title)),
+        Span::styled(
+            format!(":{}", if view.all { "all" } else { view.container.as_str() }),
+            Theme::bold(theme.title),
+        ),
         Span::styled(")", Theme::fg(theme.title)),
     ];
     let mut flags = Vec::new();
@@ -111,6 +114,14 @@ fn render(line: &LogLine, view: &LogView, cols: usize, theme: &Theme) -> Vec<Lin
     let pretty = view.json.then(|| pretty_json(&line.text)).flatten().map(|t| line.with_text(t));
     let line = pretty.as_ref().unwrap_or(line);
     let mut parts: Vec<(String, ratatui::style::Style)> = Vec::new();
+    // In a view of several containers, each line starts with its own,
+    // padded and in that container's colour.
+    if let Some(source) = &line.source {
+        let width = view.containers.iter().map(|c| width(c)).max().unwrap_or(0);
+        let index = view.containers.iter().position(|c| c == source).unwrap_or(0);
+        let colors = [theme.title, theme.namespace, theme.key, theme.label, theme.ok];
+        parts.push((format!("{source:<width$} "), Theme::bold(colors[index % colors.len()])));
+    }
     if view.timestamps
         && let Some(ts) = &line.timestamp
     {

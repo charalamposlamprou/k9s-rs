@@ -25,6 +25,8 @@ pub struct LogLine {
     pub level: Option<(LogLevel, usize, usize)>,
     /// A note of ours (`— reconnected —`), not a line from the container.
     pub note: bool,
+    /// The container it came from, in a view of several.
+    pub source: Option<String>,
 }
 
 impl LogLine {
@@ -39,13 +41,19 @@ impl LogLine {
         };
         let text = text.replace('\t', "    ");
         let level = find_level(&text);
-        LogLine { timestamp, text, level, note: false }
+        LogLine { timestamp, text, level, note: false, source: None }
     }
 
     /// The same line shown as `text`, its level found again.
     pub fn with_text(&self, text: String) -> LogLine {
         let level = find_level(&text);
-        LogLine { timestamp: self.timestamp.clone(), text, level, note: self.note }
+        LogLine {
+            timestamp: self.timestamp.clone(),
+            text,
+            level,
+            note: self.note,
+            source: self.source.clone(),
+        }
     }
 }
 
@@ -166,14 +174,43 @@ impl LogBuffer {
         self.push_line(LogLine::parse(raw));
     }
 
+    /// A line from one of several containers.
+    pub fn push_from(&mut self, source: Option<&str>, raw: &str) {
+        let mut line = LogLine::parse(raw);
+        line.source = source.map(String::from);
+        self.push_line(line);
+    }
+
     /// A note of ours between the lines, shown whatever the filters.
     pub fn push_note(&mut self, text: &str) {
-        self.push_line(LogLine {
+        let line = LogLine {
             timestamp: None,
             text: format!("— {text} —"),
             level: None,
             note: true,
-        });
+            source: None,
+        };
+        self.push_line(line);
+    }
+
+    /// Puts the lines in time order (after several streams sent their
+    /// tails); a line without a timestamp stays after the one before it.
+    pub fn sort_by_time(&mut self) {
+        let mut last = String::new();
+        let mut keyed: Vec<(String, usize, LogLine)> = self
+            .lines
+            .drain(..)
+            .enumerate()
+            .map(|(i, l)| {
+                if let Some(ts) = &l.timestamp {
+                    last = ts.clone();
+                }
+                (last.clone(), i, l)
+            })
+            .collect();
+        keyed.sort_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
+        self.lines = keyed.into_iter().map(|(_, _, l)| l).collect();
+        self.rematch();
     }
 
     fn push_line(&mut self, line: LogLine) {
@@ -275,7 +312,10 @@ impl LogBuffer {
         }
         let level_ok = !self.errors_only
             || matches!(line.level, Some((LogLevel::Error | LogLevel::Warn, _, _)));
-        level_ok && self.filter.as_ref().is_none_or(|f| f.is_match(&line.text))
+        level_ok
+            && self.filter.as_ref().is_none_or(|f| {
+                f.is_match(&line.text) || line.source.as_ref().is_some_and(|s| f.is_match(s))
+            })
     }
 
     /// Matches every line again after the filters changed.
@@ -385,6 +425,21 @@ mod tests {
         assert_eq!(b.visible_len(), 1);
         let note = b.visible(0).unwrap();
         assert!(note.note && note.text == "— reconnected —");
+    }
+
+    #[test]
+    fn several_containers_merge_in_time_order_and_filter_by_name() {
+        let mut b = LogBuffer::default();
+        b.push_from(Some("app"), "2026-12-26T10:00:02Z INFO app two");
+        b.push_from(Some("app"), "2026-12-26T10:00:04Z INFO app four");
+        b.push_from(Some("init"), "2026-12-26T10:00:01Z INFO init one");
+        b.push_from(Some("init"), "2026-12-26T10:00:03Z INFO init three");
+        b.sort_by_time();
+        let texts: Vec<_> =
+            (0..b.visible_len()).map(|i| b.visible(i).unwrap().text.clone()).collect();
+        assert_eq!(texts, ["INFO init one", "INFO app two", "INFO init three", "INFO app four"]);
+        b.set_filter("init");
+        assert_eq!(b.visible_len(), 2, "the container name matches too");
     }
 
     #[test]

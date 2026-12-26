@@ -426,14 +426,23 @@ pub struct LogView {
     pub since: Option<(i64, &'static str)>,
     pub stale: Option<String>,
     pub ended: bool,
+    /// The pod's containers, when known: for `c`, and for all at once.
+    pub containers: Vec<String>,
+    /// Every container at once, each line marked with its own.
+    pub all: bool,
+    /// With `all`: each container's stream.
+    streams: Vec<(Id, String)>,
+    /// Streams that sent their first lines, and those that ended.
+    loaded: Vec<Id>,
+    finished: Vec<Id>,
 }
 
 impl LogView {
-    fn request(&self) -> LogRequest {
+    fn request_for(&self, container: &str) -> LogRequest {
         LogRequest {
             namespace: self.namespace.clone(),
             pod: self.pod.clone(),
-            container: Some(self.container.clone()),
+            container: Some(container.to_string()),
             follow: !self.previous,
             previous: self.previous,
             tail: Some(LOG_TAIL),
@@ -441,15 +450,52 @@ impl LogView {
         }
     }
 
-    /// Starts the stream again (after previous or a time window changed).
-    fn restart(&mut self, id: Id) -> Vec<Effect> {
-        let old = self.id;
-        self.id = id;
+    /// Streams this view needs: one per container when showing all.
+    fn streams_needed(&self) -> usize {
+        if self.all { self.containers.len() } else { 1 }
+    }
+
+    /// Every stream id, to stop them.
+    fn ids(&self) -> Vec<Id> {
+        let mut ids: Vec<Id> = self.streams.iter().map(|(id, _)| *id).collect();
+        if !ids.contains(&self.id) {
+            ids.push(self.id);
+        }
+        ids
+    }
+
+    /// Starts the streams with these ids (one each).
+    fn start(&mut self, ids: Vec<Id>) -> Vec<Effect> {
+        self.id = ids[0];
+        self.loaded.clear();
+        self.finished.clear();
+        if self.all {
+            self.streams = ids.into_iter().zip(self.containers.clone()).collect();
+            self.streams
+                .iter()
+                .map(|(id, c)| Effect::Logs { id: *id, request: self.request_for(c) })
+                .collect()
+        } else {
+            self.streams.clear();
+            vec![Effect::Logs { id: self.id, request: self.request_for(&self.container) }]
+        }
+    }
+
+    /// Starts again (after previous, a time window or the container
+    /// changed) with fresh ids.
+    fn restart(&mut self, ids: Vec<Id>) -> Vec<Effect> {
+        let mut effects: Vec<Effect> = self.ids().into_iter().map(Effect::Stop).collect();
         self.buffer.clear();
         self.ended = false;
         self.stale = None;
         self.follow = true;
-        vec![Effect::Stop(old), Effect::Logs { id, request: self.request() }]
+        effects.extend(self.start(ids));
+        effects
+    }
+
+    /// The container behind a stream id, in an all-containers view.
+    fn source_of(&self, id: Id) -> Option<&str> {
+        self.streams.iter().find(|(s, _)| *s == id).map(|(_, c)| c.as_str())
     }
 }
 
@@ -1467,15 +1513,15 @@ impl App {
                 self.command(&last)
             }
             Source::Containers { namespace, pod, purpose } => {
-                let several = view.table.total() > 1;
+                let containers = container_names(&view.table);
                 let (namespace, pod, container) =
                     (namespace.clone(), pod.clone(), row.name.clone());
                 match purpose {
                     ContainerUse::Logs | ContainerUse::List => {
-                        self.open_logs(namespace, pod, container, several, false)
+                        self.open_logs(namespace, pod, Some(container), containers, false)
                     }
                     ContainerUse::PreviousLogs => {
-                        self.open_logs(namespace, pod, container, several, true)
+                        self.open_logs(namespace, pod, Some(container), containers, true)
                     }
                     ContainerUse::Shell => {
                         let mut effects = self.pop_view();
@@ -1552,11 +1598,11 @@ impl App {
         let Some(View::Table(view)) = self.stack.last() else { return vec![] };
         let Source::Containers { namespace, pod, .. } = &view.source else { return vec![] };
         let Some(row) = view.table.selected() else { return vec![] };
-        let several = view.table.total() > 1;
+        let containers = container_names(&view.table);
         let (namespace, pod, container) = (namespace.clone(), pod.clone(), row.name.clone());
         match c {
-            'l' => self.open_logs(namespace, pod, container, several, false),
-            'p' => self.open_logs(namespace, pod, container, several, true),
+            'l' => self.open_logs(namespace, pod, Some(container), containers, false),
+            'p' => self.open_logs(namespace, pod, Some(container), containers, true),
             _ if self.readonly => {
                 self.flash_warn(format!("{} is read-only: no shells", self.info.context));
                 vec![]
@@ -1635,10 +1681,13 @@ impl App {
             }
             Ok(mut containers) if containers.len() == 1 => {
                 let container = containers.remove(0);
+                let containers = vec![container.clone()];
                 match purpose {
-                    ContainerUse::Logs => self.open_logs(namespace, pod, container, false, false),
+                    ContainerUse::Logs => {
+                        self.open_logs(namespace, pod, Some(container), containers, false)
+                    }
                     ContainerUse::PreviousLogs => {
-                        self.open_logs(namespace, pod, container, false, true)
+                        self.open_logs(namespace, pod, Some(container), containers, true)
                     }
                     ContainerUse::Shell => vec![Effect::Shell { namespace, pod, container }],
                     ContainerUse::List => {
@@ -1646,6 +1695,10 @@ impl App {
                         vec![]
                     }
                 }
+            }
+            // `l` on a pod with several: all of them in one view.
+            Ok(containers) if purpose == ContainerUse::Logs => {
+                self.open_logs(namespace, pod, None, containers, false)
             }
             Ok(containers) => {
                 self.push_container_picker(namespace, pod, containers, purpose);
@@ -1678,21 +1731,22 @@ impl App {
         self.resize_viewports();
     }
 
+    /// Opens logs of `container`, or of every container when `None`.
     fn open_logs(
         &mut self,
         namespace: String,
         pod: String,
-        container: String,
-        several: bool,
+        container: Option<String>,
+        containers: Vec<String>,
         previous: bool,
     ) -> Vec<Effect> {
-        let id = self.next_id();
-        let view = LogView {
-            id,
+        let all = container.is_none();
+        let mut view = LogView {
+            id: 0,
             namespace,
             pod,
-            container,
-            several,
+            container: container.unwrap_or_default(),
+            several: containers.len() > 1,
             buffer: LogBuffer::default(),
             follow: true,
             wrap: false,
@@ -1703,10 +1757,25 @@ impl App {
             since: None,
             stale: None,
             ended: false,
+            containers,
+            all,
+            streams: Vec::new(),
+            loaded: Vec::new(),
+            finished: Vec::new(),
         };
-        let request = view.request();
+        let ids = (0..view.streams_needed()).map(|_| self.next_id()).collect();
+        let effects = view.start(ids);
         self.stack.push(View::Logs(view));
-        vec![Effect::Logs { id, request }]
+        effects
+    }
+
+    /// Restarts the log view on top with fresh stream ids.
+    fn restart_logs(&mut self) -> Vec<Effect> {
+        let Some(View::Logs(view)) = self.stack.last() else { return vec![] };
+        let n = view.streams_needed();
+        let ids = (0..n).map(|_| self.next_id()).collect();
+        let Some(View::Logs(view)) = self.stack.last_mut() else { return vec![] };
+        view.restart(ids)
     }
 
     fn logs_key(&mut self, key: Key) -> Vec<Effect> {
@@ -1746,9 +1815,7 @@ impl App {
             (Code::Char('t'), false) => view.timestamps = !view.timestamps,
             (Code::Char('p'), false) => {
                 view.previous = !view.previous;
-                let id = self.next_id();
-                let Some(View::Logs(view)) = self.stack.last_mut() else { return vec![] };
-                return view.restart(id);
+                return self.restart_logs();
             }
             (Code::Char(c @ '0'..='5'), false) => {
                 let since =
@@ -1757,18 +1824,26 @@ impl App {
                     return vec![];
                 }
                 view.since = since;
-                let id = self.next_id();
-                let Some(View::Logs(view)) = self.stack.last_mut() else { return vec![] };
-                return view.restart(id);
+                return self.restart_logs();
             }
-            (Code::Char('c'), false) if view.several => {
-                let (namespace, pod) = (view.namespace.clone(), view.pod.clone());
-                let mut effects = self.pop_view();
-                let id = self.next_id();
-                self.pending_containers =
-                    Some((id, namespace.clone(), pod.clone(), ContainerUse::Logs));
-                effects.push(Effect::Containers { id, namespace, pod });
-                return effects;
+            // All, then each container in turn, then all again.
+            (Code::Char('c'), false) if view.containers.len() > 1 => {
+                let next = if view.all {
+                    Some(0)
+                } else {
+                    view.containers.iter().position(|c| *c == view.container).map(|i| i + 1)
+                };
+                match next.filter(|&i| i < view.containers.len()) {
+                    Some(i) => {
+                        view.all = false;
+                        view.container = view.containers[i].clone();
+                    }
+                    None => {
+                        view.all = true;
+                        view.container.clear();
+                    }
+                }
+                return self.restart_logs();
             }
             (Code::Char('F'), false) => self.toggle_fullscreen(),
             (Code::Esc, _) if self.fullscreen => self.toggle_fullscreen(),
@@ -1780,25 +1855,40 @@ impl App {
 
     fn log_event(&mut self, id: Id, event: LogEvent) {
         let Some(view) = self.stack.iter_mut().find_map(|v| match v {
-            View::Logs(l) if l.id == id => Some(l),
+            View::Logs(l) if l.id == id || l.source_of(id).is_some() => Some(l),
             _ => None,
         }) else {
             return;
         };
+        let source = view.source_of(id).map(String::from);
         match event {
             LogEvent::Lines(lines) => {
                 let dropped = view.buffer.shown_dropped();
                 for line in &lines {
-                    view.buffer.push(line);
+                    view.buffer.push_from(source.as_deref(), line);
+                }
+                // Each container's first lines go in time order with the rest.
+                if view.all && !view.loaded.contains(&id) {
+                    view.loaded.push(id);
+                    view.buffer.sort_by_time();
                 }
                 // A paused view stays on the same lines as old ones drop.
                 view.scroll = view.scroll.saturating_sub(view.buffer.shown_dropped() - dropped);
                 view.stale = None;
             }
             LogEvent::Stale(reason) => view.stale = Some(reason),
+            LogEvent::Ended if view.all => {
+                if !view.finished.contains(&id) {
+                    view.finished.push(id);
+                }
+                view.ended = view.finished.len() == view.streams.len();
+            }
             LogEvent::Ended => view.ended = true,
             LogEvent::Note(text) => {
-                view.buffer.push_note(&text);
+                match &source {
+                    Some(container) => view.buffer.push_note(&format!("{container}: {text}")),
+                    None => view.buffer.push_note(&text),
+                }
                 view.stale = None;
             }
         }
@@ -1988,7 +2078,7 @@ impl App {
                 }
                 t.watch_id().into_iter().chain(t.aux_watch).map(Effect::Stop).collect()
             }
-            Some(View::Logs(l)) => vec![Effect::Stop(l.id)],
+            Some(View::Logs(l)) => l.ids().into_iter().map(Effect::Stop).collect(),
             Some(View::Pulses(p)) => p.watch_ids().into_iter().map(Effect::Stop).collect(),
             _ => vec![],
         }
@@ -2250,6 +2340,13 @@ fn fullscreen_kind(source: &Source) -> bool {
     matches!(source, Source::Kind { kind, .. } if kind.plural == "events")
 }
 
+/// The containers listed in a pod's containers table, by name.
+fn container_names(table: &Table) -> Vec<String> {
+    let mut names: Vec<String> = table.rows().map(|r| r.name.clone()).collect();
+    names.sort();
+    names
+}
+
 fn view_is_pods(source: &Source) -> bool {
     matches!(source, Source::Kind { kind, .. } if is_pods(kind))
 }
@@ -2321,7 +2418,7 @@ const HELP: [(&str, HelpFirst, &[&str]); 3] = [
             "  1-5  0         the last 1m, 5m, 15m, 1h, 6h; the tail again",
             "  J              JSON lines as LEVEL message key=value",
             "  p              previous run",
-            "  c              another container",
+            "  c              all containers, then each in turn",
         ],
     ),
 ];
