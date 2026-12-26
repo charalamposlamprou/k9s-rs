@@ -216,6 +216,22 @@ impl Cluster for FakeCluster {
         s.yamls.get(object).cloned().ok_or_else(|| anyhow!("{} not found", object.name))
     }
 
+    async fn edit_source(&self, object: &ObjectRef) -> Result<String> {
+        let s = self.state.lock().unwrap();
+        s.yamls.get(object).cloned().ok_or_else(|| anyhow!("{} not found", object.name))
+    }
+
+    /// Takes any YAML with `replicas: 0` as a refusal, to test errors.
+    async fn replace(&self, object: &ObjectRef, yaml: &str) -> Result<()> {
+        if yaml.contains("replicas: 0") {
+            return Err(anyhow!("admission webhook denied: replicas must be at least 1"));
+        }
+        let mut s = self.state.lock().unwrap();
+        s.yamls.insert(object.clone(), yaml.to_string());
+        s.node_calls.push(format!("replace {}", object.name));
+        Ok(())
+    }
+
     async fn containers(&self, namespace: &str, pod: &str) -> Result<Vec<String>> {
         let s = self.state.lock().unwrap();
         Ok(s.containers.get(&(namespace.into(), pod.into())).cloned().unwrap_or_default())

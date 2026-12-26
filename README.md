@@ -121,6 +121,7 @@ Object contents, secrets included, are never written to it.
 | `ctrl-k` | kill pods: delete with no grace period (asks first, like delete) |
 | `ctrl-d` | delete the marked rows, or the selected one (asks first; in a "prod" context, type the name or the count) |
 | `d`, `y` | describe, YAML |
+| `e` | edit in `$KUBE_EDITOR`, `$EDITOR` or `vi`; a refused change reopens the editor with the reason, saving it unchanged gives up |
 | `x` | in a secret's YAML: decode, or encode again |
 | `E` | events about the selected object |
 | `J` | jump to the owner (pod to replica set to deployment), alone in its view; `esc` comes back |

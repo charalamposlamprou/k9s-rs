@@ -303,6 +303,29 @@ impl Cluster for KubeCluster {
         Ok(describe::describe(&value, &events, now()))
     }
 
+    async fn edit_source(&self, object: &ObjectRef) -> Result<String> {
+        let mut value = self.get(object).await?;
+        if let Some(meta) = value["metadata"].as_object_mut() {
+            meta.remove("managedFields");
+        }
+        Ok(yaml_serde::to_string(&value)?)
+    }
+
+    async fn replace(&self, object: &ObjectRef, yaml: &str) -> Result<()> {
+        let value: serde_json::Value =
+            yaml_serde::from_str(yaml).context("the YAML does not parse")?;
+        let kind = self.kind(&object.kind)?;
+        let uri = format!("{}/{}", watch::path(&kind, object.namespace.as_deref()), object.name);
+        let request = http::Request::put(uri)
+            .header(http::header::CONTENT_TYPE, "application/json")
+            .body(serde_json::to_vec(&value)?)?;
+        match self.client.request::<serde_json::Value>(request).await {
+            Ok(_) => Ok(()),
+            Err(kube::Error::Api(status)) => anyhow::bail!("{}", status.message),
+            Err(e) => Err(e.into()),
+        }
+    }
+
     async fn yaml(&self, object: &ObjectRef, decode: bool) -> Result<String> {
         Ok(yaml::to_yaml(self.get(object).await?, decode))
     }

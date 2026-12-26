@@ -34,6 +34,13 @@ pub trait Cluster: Send + Sync {
     /// The object as YAML. Secret data stays base64 unless `decode`.
     async fn yaml(&self, object: &ObjectRef, decode: bool) -> Result<String>;
 
+    /// The object as YAML to edit: everything but managed fields, nothing
+    /// hidden (it goes to the user's own editor, as with `kubectl edit`).
+    async fn edit_source(&self, object: &ObjectRef) -> Result<String>;
+
+    /// Replaces the object with `yaml`; the server's refusal is the error.
+    async fn replace(&self, object: &ObjectRef, yaml: &str) -> Result<()>;
+
     /// Containers of a pod, init containers included.
     async fn containers(&self, namespace: &str, pod: &str) -> Result<Vec<String>>;
 

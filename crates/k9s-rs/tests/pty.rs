@@ -28,6 +28,10 @@ impl Session {
     }
 
     fn start_with(args: &[&str]) -> Session {
+        Session::start_with_env(args, &[])
+    }
+
+    fn start_with_env(args: &[&str], env: &[(&str, &str)]) -> Session {
         let pty = native_pty_system();
         let size = PtySize { rows: 24, cols: 80, pixel_width: 0, pixel_height: 0 };
         let pair = pty.openpty(size).unwrap();
@@ -39,6 +43,9 @@ impl Session {
         cmd.env("XDG_STATE_HOME", dirs.path().join("state"));
         cmd.env("XDG_CONFIG_HOME", dirs.path().join("config"));
         cmd.env("HOME", dirs.path());
+        for (key, value) in env {
+            cmd.env(key, value);
+        }
         let child = pair.slave.spawn_command(cmd).unwrap();
         drop(pair.slave);
         let fd = pair.master.as_raw_fd().expect("a unix pty");
@@ -201,4 +208,42 @@ fn ctx_starts_on_the_picker_and_enter_connects() {
     assert!(s.wait_for("Pods(shop)", Duration::from_secs(10)), "{}", plain(&s.seen));
     s.send(b"q");
     assert!(s.wait_exit(Duration::from_secs(5)).expect("exit").success());
+}
+
+/// An editor script for the pty tests: `perl -pi` changes the file in place
+/// the same way on Linux and macOS.
+fn editor(dir: &std::path::Path, name: &str, body: &str) -> std::path::PathBuf {
+    let path = dir.join(name);
+    std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+    std::process::Command::new("chmod").arg("+x").arg(&path).status().unwrap();
+    path
+}
+
+#[test]
+fn e_edits_in_the_editor_and_the_server_takes_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = editor(dir.path(), "edit.sh", r#"perl -pi -e 's/nginx:1\.27/nginx:1.28/' "$1""#);
+    let mut s = Session::start_with_env(&[], &[("EDITOR", script.to_str().unwrap())]);
+    assert!(s.wait_for("Pods(shop)", Duration::from_secs(10)));
+    s.send(b"/web-5f6d8c-7\r");
+    s.send(b"e");
+    assert!(s.wait_for("Edited web-5f6d8c-7tq9b", Duration::from_secs(10)), "{}", plain(&s.seen));
+    s.send(b"q");
+    assert!(s.wait_exit(Duration::from_secs(5)).expect("exit").success());
+}
+
+#[test]
+fn a_refused_edit_reopens_and_unchanged_gives_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = editor(
+        dir.path(),
+        "refuse.sh",
+        r#"grep -q 'refused the change' "$1" && exit 0
+perl -pi -e 's/^spec:$/spec:\n  replicas: 0/' "$1""#,
+    );
+    let mut s = Session::start_with_env(&[], &[("EDITOR", script.to_str().unwrap())]);
+    assert!(s.wait_for("Pods(shop)", Duration::from_secs(10)));
+    s.send(b"/web-5f6d8c-7\r");
+    s.send(b"e");
+    assert!(s.wait_for("given up", Duration::from_secs(10)), "{}", plain(&s.seen));
 }

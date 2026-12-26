@@ -133,6 +133,11 @@ pub enum Effect {
         context: String,
         state: Remembered,
     },
+    /// Hand the terminal to an editor on the object until it is saved,
+    /// given up, or accepted by the server.
+    Edit {
+        object: ObjectRef,
+    },
     /// Hand the terminal to a shell in the container until it ends.
     Shell {
         namespace: String,
@@ -1063,6 +1068,7 @@ impl App {
             (Code::Char('l'), false) => return self.ask_containers(ContainerUse::Logs),
             (Code::Char('p'), false) => return self.ask_containers(ContainerUse::PreviousLogs),
             (Code::Char('E'), false) => return self.open_events(),
+            (Code::Char('e'), false) => return self.ask_edit(),
             (Code::Char('J'), false) => return self.jump_to_owner(),
             (Code::Char('d'), true) => return self.ask_delete(false),
             (Code::Char('k'), true) if view_is_pods(&view.source) => return self.ask_delete(true),
@@ -1501,6 +1507,25 @@ impl App {
         let mut effects = self.pop_view();
         effects.extend(self.push_scoped(kind, scope, about));
         effects
+    }
+
+    /// `e`: the selected object in `$KUBE_EDITOR`, `$EDITOR` or `vi`.
+    fn ask_edit(&mut self) -> Vec<Effect> {
+        let Some(View::Table(view)) = self.stack.last() else { return vec![] };
+        let (Some(kind), Some(row)) = (view.kind(), view.table.selected()) else { return vec![] };
+        if !kind.can("update") || kind.plural == "events" {
+            return vec![];
+        }
+        if self.readonly {
+            self.flash_warn(format!("{} is read-only: nothing is edited", self.info.context));
+            return vec![];
+        }
+        let object = ObjectRef {
+            kind: kind.qualified(),
+            namespace: row.namespace.clone(),
+            name: row.name.clone(),
+        };
+        vec![Effect::Edit { object }]
     }
 
     /// `J`: the controller that owns the selected object, alone in a view
@@ -2449,6 +2474,7 @@ const HELP: [(&str, HelpFirst, &[&str]); 3] = [
             "  l  p           logs, previous logs of a pod",
             "  s              shell into a pod's container; elsewhere scale",
             "  E              events about the object",
+            "  e              edit in $KUBE_EDITOR, $EDITOR or vi (a refusal reopens it)",
             "  J              jump to the owner (pod to replica set to deployment)",
             "  shift-f        port-forward a pod; :pf lists them, ctrl-d stops one",
             "  /<regex>       filter;  /!x  hides matches;  /-f x  fuzzy names",

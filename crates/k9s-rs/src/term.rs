@@ -27,6 +27,8 @@ pub struct Stop(pub String);
 /// shell.
 const KEYS: u8 = 0;
 const RAW: u8 = 1;
+/// An editor has the terminal: read nothing.
+const PAUSED: u8 = 2;
 
 /// How long the input thread waits before looking at its mode again.
 const INPUT_POLL: Duration = Duration::from_millis(50);
@@ -139,6 +141,7 @@ impl Term<'_> {
                     Effect::Shell { namespace, pod, container } => {
                         Some(self.shell(&namespace, &pod, &container).await)
                     }
+                    Effect::Edit { object } => Some(self.edit(&object).await),
                     effect => {
                         self.quit |= !self.runner.run(effect);
                         None
@@ -186,6 +189,90 @@ impl Term<'_> {
         // frame instead makes the next frame draw in full.
         let _ = self.terminal.draw(|f| f.render_widget(ratatui::widgets::Clear, f.area()));
         result.map(|()| format!("Shell in {pod} ended"))
+    }
+
+    /// `kubectl edit`: the object in the user's editor until the server
+    /// takes it; a refusal reopens the editor with the reason on top.
+    async fn edit(&mut self, object: &model::feed::ObjectRef) -> Result<String, String> {
+        let cluster = self.runner.cluster();
+        let mut text = cluster.edit_source(object).await.map_err(|e| format!("edit: {e:#}"))?;
+        let path = std::env::temp_dir().join(format!(
+            "k9s-rs-edit-{}-{}.yaml",
+            std::process::id(),
+            object.name
+        ));
+        self.input.switch(PAUSED).await;
+        self.leave_terminal(true);
+        let mut error: Option<String> = None;
+        let result = loop {
+            let mut file = String::new();
+            if let Some(e) = &error {
+                file.push_str("# The server refused the change:\n");
+                for line in e.lines() {
+                    file.push_str(&format!("#   {line}\n"));
+                }
+                file.push_str("# Fix it and save again, or save it unchanged to give up.\n#\n");
+            }
+            file.push_str(&text);
+            if let Err(e) = write_private(&path, &file) {
+                break Err(format!("edit: {e}"));
+            }
+            if let Err(e) = run_editor(&path).await {
+                break Err(e);
+            }
+            let saved = std::fs::read_to_string(&path).map_err(|e| e.to_string());
+            let saved = match saved {
+                Ok(saved) => strip_header(&saved),
+                Err(e) => break Err(format!("edit: {e}")),
+            };
+            // Saved as it was shown: nothing to send (after a refusal, the
+            // user gave up).
+            if saved.trim().is_empty() || saved == text {
+                let what = if error.is_some() { "given up" } else { "cancelled: nothing changed" };
+                break Ok(format!("Edit of {} {what}", object.name));
+            }
+            match cluster.replace(object, &saved).await {
+                Ok(()) => break Ok(format!("Edited {}", object.name)),
+                Err(e) => {
+                    error = Some(format!("{e:#}"));
+                    text = saved;
+                }
+            }
+        };
+        let _ = std::fs::remove_file(&path);
+        self.enter_terminal(true);
+        self.input.switch(KEYS).await;
+        result
+    }
+
+    /// Gives the terminal away: the main screen, the cursor, and with
+    /// `cooked` the line discipline back for a program that expects it.
+    fn leave_terminal(&mut self, cooked: bool) {
+        let mut out = std::io::stdout();
+        if cooked {
+            let _ = crossterm::terminal::disable_raw_mode();
+        }
+        let _ = crossterm::execute!(
+            out,
+            crossterm::terminal::LeaveAlternateScreen,
+            crossterm::cursor::Show
+        );
+    }
+
+    /// Takes the terminal back and redraws everything.
+    fn enter_terminal(&mut self, cooked: bool) {
+        let mut out = std::io::stdout();
+        if cooked {
+            let _ = crossterm::terminal::enable_raw_mode();
+        }
+        let _ = crossterm::execute!(
+            out,
+            crossterm::terminal::EnterAlternateScreen,
+            crossterm::terminal::Clear(crossterm::terminal::ClearType::All),
+            crossterm::cursor::Hide
+        );
+        // See `shell`: a blank frame makes the next one draw in full.
+        let _ = self.terminal.draw(|f| f.render_widget(ratatui::widgets::Clear, f.area()));
     }
 
     async fn pump(&mut self, mut session: cluster::Session) -> Result<(), String> {
@@ -236,6 +323,48 @@ impl Term<'_> {
     }
 }
 
+/// `$KUBE_EDITOR`, `$EDITOR` or `vi`, with its own arguments, on `path`.
+async fn run_editor(path: &std::path::Path) -> Result<(), String> {
+    let editor = ["KUBE_EDITOR", "EDITOR"]
+        .iter()
+        .find_map(|v| std::env::var(v).ok().filter(|e| !e.trim().is_empty()))
+        .unwrap_or_else(|| "vi".into());
+    let mut words = editor.split_whitespace();
+    let program = words.next().unwrap_or("vi").to_string();
+    let args: Vec<String> = words.map(String::from).collect();
+    let path = path.to_path_buf();
+    let status = tokio::task::spawn_blocking(move || {
+        std::process::Command::new(&program).args(&args).arg(&path).status()
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    match status {
+        Ok(s) if s.success() => Ok(()),
+        Ok(s) => Err(format!("the editor exited with {s}")),
+        Err(e) => Err(format!("cannot run {editor}: {e}")),
+    }
+}
+
+/// The file without the comment lines we put on top.
+fn strip_header(text: &str) -> String {
+    let body: Vec<&str> = text.lines().skip_while(|l| l.starts_with('#')).collect();
+    let mut body = body.join("\n");
+    if text.ends_with('\n') {
+        body.push('\n');
+    }
+    body
+}
+
+/// Writes a file only the user can read (it may hold secret data).
+fn write_private(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(path)?.write_all(text.as_bytes())
+}
+
 /// Window size changes while a shell has the terminal.
 fn window_changes() -> UnboundedReceiver<()> {
     let (tx, rx) = mpsc::unbounded_channel();
@@ -283,6 +412,10 @@ fn spawn_input(events: UnboundedSender<Event>, stop: UnboundedSender<Stop>) -> I
         loop {
             let mode = thread_mode.load(Ordering::SeqCst);
             thread_current.store(mode, Ordering::SeqCst);
+            if mode == PAUSED {
+                std::thread::sleep(INPUT_POLL);
+                continue;
+            }
             if mode == RAW {
                 match read_raw() {
                     Ok(Some(bytes)) => {
