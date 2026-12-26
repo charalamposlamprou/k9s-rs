@@ -10,3 +10,4 @@ workspace = true
 
 [dependencies]
 regex = "1.13.2"
+unicode-width = "0.2.3"

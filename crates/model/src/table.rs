@@ -60,6 +60,8 @@ pub struct Table {
     offset: usize,
     viewport: usize,
     marks: HashSet<String>,
+    /// Widest cell per column among the filtered rows.
+    widths: Vec<usize>,
 }
 
 impl Table {
@@ -88,6 +90,12 @@ impl Table {
 
     pub fn columns(&self) -> &[String] {
         &self.columns
+    }
+
+    /// Widest cell per column among the rows that pass the filters, worked
+    /// out once per batch for the column fitting.
+    pub fn widths(&self) -> &[usize] {
+        &self.widths
     }
 
     /// Applies one watch batch, then re-sorts and re-filters once.
@@ -270,6 +278,13 @@ impl Table {
             .collect();
         let sort = self.sort;
         order.sort_by(|a, b| compare(a, b, sort));
+        let mut widths = vec![0; self.columns.len()];
+        for row in &order {
+            for (w, cell) in widths.iter_mut().zip(&row.cells) {
+                *w = (*w).max(crate::columns::width(cell));
+            }
+        }
+        self.widths = widths;
         self.order = order.into_iter().map(|r| r.uid.clone()).collect();
         if let Some(uid) = selected
             && let Some(i) = self.order.iter().position(|u| *u == uid)
@@ -510,6 +525,14 @@ mod tests {
         assert_eq!(marked, ["cart", "db"]);
         t.apply(vec![], &["uid-cart".into()]);
         assert!(!t.is_marked("uid-cart") && t.is_marked("uid-db"));
+    }
+
+    #[test]
+    fn widths_follow_the_filtered_rows() {
+        let mut t = table();
+        assert_eq!(t.widths(), [7, 3, 16, 2, 3]);
+        t.set_filter("^web");
+        assert_eq!(t.widths(), [3, 3, 7, 1, 2]);
     }
 
     #[test]
