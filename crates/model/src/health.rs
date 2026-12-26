@@ -41,6 +41,8 @@ pub struct Classifier {
     kind: Option<usize>,
     desired: Option<usize>,
     restarts: Option<usize>,
+    /// `:can-i`'s answers.
+    allowed: Option<usize>,
 }
 
 impl Classifier {
@@ -52,11 +54,17 @@ impl Classifier {
             kind: find("TYPE"),
             desired: find("DESIRED"),
             restarts: find("RESTARTS"),
+            allowed: find("ALLOWED"),
         }
     }
 
     pub fn classify(&self, cells: &[String]) -> Health {
         let cell = |i: Option<usize>| i.and_then(|i| cells.get(i)).map(String::as_str);
+        match cell(self.allowed) {
+            Some("no") => return Health::Error,
+            Some("unknown") => return Health::Warn,
+            _ => {}
+        }
         let status = cell(self.status).map(status_health);
         match status {
             Some(Health::Error) => return Health::Error,

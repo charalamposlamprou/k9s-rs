@@ -233,6 +233,12 @@ impl Runner {
                     task.abort();
                 }
             }
+            Effect::CanI { id, checks } => {
+                tokio::spawn(async move {
+                    let answers = cluster.can_i(&checks).await;
+                    let _ = tx.send(Event::CanI(id, answers));
+                });
+            }
             Effect::HelmReleases { id, namespace } => {
                 tokio::spawn(async move {
                     let releases = cluster.helm_releases(namespace.as_deref()).await;

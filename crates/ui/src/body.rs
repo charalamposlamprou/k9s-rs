@@ -59,6 +59,9 @@ fn table_title(view: &TableView, now: i64, theme: &Theme) -> Line<'static> {
         app::Source::Containers { pod, .. } => format!("Containers({pod})"),
         app::Source::Forwards => "PortForwards".to_string(),
         app::Source::Helm { .. } => "Helm".to_string(),
+        app::Source::CanI { checks, .. } => {
+            format!("CanI({})", checks.first().map(|c| c.resource.as_str()).unwrap_or_default())
+        }
         app::Source::HelmHistory { name, .. } => format!("History(helm/{name})"),
         app::Source::History { object, .. } => {
             format!(

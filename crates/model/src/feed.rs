@@ -72,6 +72,25 @@ pub struct ClusterInfo {
     pub server_version: String,
 }
 
+/// One `:can-i` question: may I `verb` the resource (or its subresource)?
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccessCheck {
+    pub verb: String,
+    pub group: String,
+    pub resource: String,
+    pub subresource: Option<String>,
+    /// `None`: all namespaces, or a cluster-wide kind.
+    pub namespace: Option<String>,
+}
+
+/// The answer: allowed or not (`None` when the review failed or took over
+/// 2 s), and the server's reason.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Access {
+    pub allowed: Option<bool>,
+    pub reason: String,
+}
+
 /// One revision of a Helm release, as `:helm` lists show it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HelmRelease {

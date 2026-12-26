@@ -1590,3 +1590,22 @@ async fn helm_d_compares_with_the_revision_before_or_two_marked() {
         "revision 1 is the first: there is none before it"
     );
 }
+
+#[tokio::test]
+async fn can_i_lists_the_verbs_for_the_kind_on_top_and_answers_one_question() {
+    let mut h = Harness::demo().await;
+    h.command("can-i").await;
+    assert_eq!(h.app.crumbs(), ["pods", "can-i"]);
+    let table = &h.app.top_table().unwrap().table;
+    let mut rows: Vec<_> = table.rows().collect();
+    rows.sort_by(|a, b| a.uid.cmp(&b.uid));
+    let summary: Vec<String> =
+        rows.iter().map(|r| format!("{} {} {}", r.cells[0], r.cells[1], r.cells[2])).collect();
+    assert_eq!(summary[6], "delete pods no");
+    assert_eq!(summary[7], "create pods/exec yes");
+    assert_eq!(rows[6].health, model::health::Health::Error);
+    h.command("can-i get po/log all").await;
+    assert_eq!(h.app.flash.as_ref().unwrap().text, "yes: you can get pods/log in all namespaces");
+    h.command("can-i delete pods").await;
+    assert_eq!(h.app.flash.as_ref().unwrap().text, "no: you can't delete pods in shop");
+}

@@ -12,8 +12,8 @@ use tokio::sync::broadcast;
 use tokio_stream::wrappers::BroadcastStream;
 
 use model::feed::{
-    ClusterInfo, Explained, HelmDoc, HelmRelease, LogEvent, LogRequest, Metric, MetricsOf,
-    ObjectRef, Revision, Rollback, Scope, Usage, WatchEvent, XrayNode,
+    Access, AccessCheck, ClusterInfo, Explained, HelmDoc, HelmRelease, LogEvent, LogRequest,
+    Metric, MetricsOf, ObjectRef, Revision, Rollback, Scope, Usage, WatchEvent, XrayNode,
 };
 use model::kinds::KindInfo;
 use model::table::Row;
@@ -214,6 +214,22 @@ impl Cluster for FakeCluster {
     async fn yaml(&self, object: &ObjectRef, _decode: bool) -> Result<String> {
         let s = self.state.lock().unwrap();
         s.yamls.get(object).cloned().ok_or_else(|| anyhow!("{} not found", object.name))
+    }
+
+    /// Anything but deleting is allowed.
+    async fn can_i(&self, checks: &[AccessCheck]) -> Vec<Access> {
+        checks
+            .iter()
+            .map(|c| match c.verb.as_str() {
+                "delete" => {
+                    Access { allowed: Some(false), reason: "no RBAC rule allows it".into() }
+                }
+                _ => Access {
+                    allowed: Some(true),
+                    reason: "RBAC: allowed by ClusterRoleBinding \"dev\"".into(),
+                },
+            })
+            .collect()
     }
 
     /// One release, `web`, at revision 3 of 3.

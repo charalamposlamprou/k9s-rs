@@ -16,8 +16,8 @@ use futures::stream::BoxStream;
 use kube::Client;
 use kube::config::{Config, KubeConfigOptions, Kubeconfig};
 use model::feed::{
-    ClusterInfo, Explained, HelmDoc, HelmRelease, LogEvent, LogRequest, Metric, MetricsOf,
-    ObjectRef, Revision, Rollback, Scope, Usage, WatchEvent, XrayNode,
+    Access, AccessCheck, ClusterInfo, Explained, HelmDoc, HelmRelease, LogEvent, LogRequest,
+    Metric, MetricsOf, ObjectRef, Revision, Rollback, Scope, Usage, WatchEvent, XrayNode,
 };
 use model::kinds::{KindInfo, Registry};
 use std::path::Path;
@@ -627,6 +627,53 @@ impl Cluster for KubeCluster {
             Vec::new()
         });
         Ok(describe::describe(&value, &events, now()))
+    }
+
+    async fn can_i(&self, checks: &[AccessCheck]) -> Vec<Access> {
+        let ask = |check: &AccessCheck| {
+            let mut attributes = serde_json::json!({
+                "verb": check.verb,
+                "group": check.group,
+                "resource": check.resource,
+            });
+            if let Some(sub) = &check.subresource {
+                attributes["subresource"] = sub.clone().into();
+            }
+            if let Some(ns) = &check.namespace {
+                attributes["namespace"] = ns.clone().into();
+            }
+            let review = serde_json::json!({
+                "apiVersion": "authorization.k8s.io/v1",
+                "kind": "SelfSubjectAccessReview",
+                "spec": {"resourceAttributes": attributes}
+            });
+            async move {
+                let request =
+                    http::Request::post("/apis/authorization.k8s.io/v1/selfsubjectaccessreviews")
+                        .header(http::header::CONTENT_TYPE, "application/json")
+                        .body(serde_json::to_vec(&review).unwrap_or_default());
+                let Ok(request) = request else {
+                    return Access { allowed: None, reason: "bad request".into() };
+                };
+                let wait = std::time::Duration::from_secs(2);
+                match tokio::time::timeout(wait, self.client.request::<serde_json::Value>(request))
+                    .await
+                {
+                    Ok(Ok(answer)) => {
+                        let status = &answer["status"];
+                        let reason = status["reason"]
+                            .as_str()
+                            .or(status["evaluationError"].as_str())
+                            .unwrap_or_default()
+                            .to_string();
+                        Access { allowed: status["allowed"].as_bool(), reason }
+                    }
+                    Ok(Err(e)) => Access { allowed: None, reason: short_error(&e.into()) },
+                    Err(_) => Access { allowed: None, reason: "timed out".into() },
+                }
+            }
+        };
+        futures::future::join_all(checks.iter().map(ask)).await
     }
 
     async fn helm_releases(&self, namespace: Option<&str>) -> Result<Vec<HelmRelease>> {
