@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.13] - 2026-12-26
+
 ### Added
 - `F` shows describe, YAML, logs or events alone (`esc` or `F` restores);
   `ctrl-e` hides the header in every view.
@@ -191,7 +193,8 @@ All notable changes to this project are documented here. The format follows
   that carry response bodies or headers are capped whatever `K9SRS_LOG`
   says.
 
-[Unreleased]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.4.12...HEAD
+[Unreleased]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.4.13...HEAD
+[0.4.13]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.4.12...v0.4.13
 [0.4.12]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.4.11...v0.4.12
 [0.4.11]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.4.10...v0.4.11
 [0.4.10]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.4.9...v0.4.10
