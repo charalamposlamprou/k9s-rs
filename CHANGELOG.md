@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.8.11] - 2026-12-26
+
 ### Added
 - A newer release shows in the header (`0.8.10 → 0.9.0`) and in `:config`,
   checked once a day in the background (`update_check = false` or
@@ -455,7 +457,8 @@ All notable changes to this project are documented here. The format follows
   that carry response bodies or headers are capped whatever `K9SRS_LOG`
   says.
 
-[Unreleased]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.10...HEAD
+[Unreleased]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.11...HEAD
+[0.8.11]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.10...v0.8.11
 [0.8.10]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.9...v0.8.10
 [0.8.9]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.8...v0.8.9
 [0.8.8]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.7...v0.8.8
