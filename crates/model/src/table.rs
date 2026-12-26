@@ -282,6 +282,14 @@ impl Table {
             .filter_map(|uid| self.rows.get(uid))
     }
 
+    /// Puts the cursor on the row with `uid`, if it passes the filters.
+    pub fn select(&mut self, uid: &str) {
+        if let Some(i) = self.order.iter().position(|u| u == uid) {
+            self.cursor = i;
+            self.scroll_to_cursor();
+        }
+    }
+
     pub fn clear_marks(&mut self) {
         self.marks.clear();
     }

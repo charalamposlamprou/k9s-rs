@@ -17,7 +17,7 @@ use cluster::Cluster;
 use cluster::k8s::{self, KubeCluster};
 use runtime::{Connect, Runner};
 
-use cli::Cli;
+use cli::{Cli, Command};
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
@@ -63,20 +63,54 @@ async fn run(cli: Cli) -> Result<()> {
     if let Some(notice) = &notice {
         tracing::warn!("{notice}");
     }
+    let picking = cli.command == Some(Command::Ctx);
+    let mut pick: Option<String> = None;
     let (cluster, contexts, context, default_namespace, connect) = if cli.demo {
+        if picking {
+            pick = Some("pick a context".into());
+        }
         demo()
     } else {
-        let cluster = KubeCluster::connect(cli.context.as_deref()).await?;
-        let (contexts, _) = k8s::contexts().unwrap_or_default();
-        let context = cluster.context().to_string();
-        let namespace = cluster.default_namespace().to_string();
         let connect: Connect = Arc::new(|context| {
             Box::pin(async move {
                 let cluster = KubeCluster::connect(Some(&context)).await?;
                 Ok(Arc::new(cluster) as Arc<dyn Cluster>)
             })
         });
-        (Arc::new(cluster) as Arc<dyn Cluster>, contexts, context, namespace, connect)
+        let (contexts, current) = k8s::contexts().unwrap_or_else(|e| {
+            pick = Some(format!("{e:#}"));
+            (Vec::new(), None)
+        });
+        let wanted = cli.context.clone().or(current);
+        let unknown = |name: &str| format!("context {name:?} is not in the kubeconfig: pick one");
+        let connected = if picking {
+            pick = Some(match &cli.context {
+                Some(name) if !contexts.contains(name) => unknown(name),
+                _ => "pick a context".into(),
+            });
+            None
+        } else {
+            match KubeCluster::connect(cli.context.as_deref()).await {
+                Ok(cluster) => Some(cluster),
+                // No usable context: start on the picker rather than fail.
+                Err(e) => {
+                    tracing::warn!("{e:#}");
+                    pick.get_or_insert_with(|| format!("{e:#}; pick a context"));
+                    None
+                }
+            }
+        };
+        match connected {
+            Some(cluster) => {
+                let context = cluster.context().to_string();
+                let namespace = cluster.default_namespace().to_string();
+                (Arc::new(cluster) as Arc<dyn Cluster>, contexts, context, namespace, connect)
+            }
+            None => {
+                let cluster = Arc::new(cluster::Disconnected) as Arc<dyn Cluster>;
+                (cluster, contexts, wanted.unwrap_or_default(), "default".into(), connect)
+            }
+        }
     };
     let state_path = state::default_path();
     let remembered = state_path.as_deref().map(state::load).unwrap_or_default();
@@ -95,6 +129,7 @@ async fn run(cli: Cli) -> Result<()> {
         remembered: remembered.clone(),
         context_namespaces: config.context_namespaces(),
         notice,
+        pick_context: pick,
         version: env!("CARGO_PKG_VERSION").into(),
     };
     let (events_tx, events) = tokio::sync::mpsc::unbounded_channel();

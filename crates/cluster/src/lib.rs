@@ -1,6 +1,7 @@
 //! Everything that talks to a cluster sits behind [`Cluster`], with a kube-rs
 //! implementation and a fake for tests.
 
+mod disconnected;
 pub mod fake;
 pub mod k8s;
 mod session;
@@ -11,6 +12,7 @@ use futures::stream::BoxStream;
 use model::feed::{ClusterInfo, LogEvent, LogRequest, ObjectRef, Scope, Usage, WatchEvent};
 use model::kinds::KindInfo;
 
+pub use disconnected::Disconnected;
 pub use session::{Duplex, Session};
 
 #[async_trait]

@@ -24,12 +24,17 @@ struct Session {
 
 impl Session {
     fn start() -> Session {
+        Session::start_with(&[])
+    }
+
+    fn start_with(args: &[&str]) -> Session {
         let pty = native_pty_system();
         let size = PtySize { rows: 24, cols: 80, pixel_width: 0, pixel_height: 0 };
         let pair = pty.openpty(size).unwrap();
         let dirs = tempfile::tempdir().unwrap();
         let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_k9s-rs"));
         cmd.arg("--demo");
+        cmd.args(args);
         cmd.env("TERM", "xterm-256color");
         cmd.env("XDG_STATE_HOME", dirs.path().join("state"));
         cmd.env("XDG_CONFIG_HOME", dirs.path().join("config"));
@@ -185,4 +190,15 @@ fn a_shell_borrows_the_terminal_and_gives_it_back() {
     s.send(b"q");
     let status = s.wait_exit(Duration::from_secs(5)).expect("did not exit on q");
     assert!(status.success());
+}
+
+#[test]
+fn ctx_starts_on_the_picker_and_enter_connects() {
+    let mut s = Session::start_with(&["ctx"]);
+    assert!(s.wait_for("Contexts[2]", Duration::from_secs(10)), "{}", plain(&s.seen));
+    assert!(s.wait_for("pick a context", Duration::from_secs(2)));
+    s.send(b"\r");
+    assert!(s.wait_for("Pods(shop)", Duration::from_secs(10)), "{}", plain(&s.seen));
+    s.send(b"q");
+    assert!(s.wait_exit(Duration::from_secs(5)).expect("exit").success());
 }

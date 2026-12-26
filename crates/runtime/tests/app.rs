@@ -901,3 +901,32 @@ async fn switching_context_brings_back_its_namespace() {
     assert_eq!(h.app.favourites, ["kube-system", "default"]);
     assert_eq!(h.names(), ["coredns-6f6b679f8f-x2v9d"]);
 }
+
+#[tokio::test]
+async fn the_picker_waits_for_a_context_then_connects() {
+    let mut h = Harness::new(
+        fake::demo(),
+        Startup {
+            contexts: vec!["kind-dev".into(), "prod-eu".into()],
+            context: "prod-eu".into(),
+            namespace: Some("shop".into()),
+            view: "pods".into(),
+            pick_context: Some("no current context; pick one".into()),
+            ..Startup::default()
+        },
+    )
+    .await;
+    assert_eq!(h.app.crumbs(), ["contexts"]);
+    assert_eq!(h.selected(), "prod-eu", "the cursor starts on the current context");
+    assert!(
+        h.app.top_table().unwrap().table.visible().all(|r| r.cells[1].is_empty()),
+        "nothing connected"
+    );
+    assert!(h.app.flash.as_ref().unwrap().text.contains("pick one"));
+    h.command("po").await;
+    assert_eq!(h.app.crumbs(), ["contexts"], "resources wait for a context");
+    assert!(h.app.flash.as_ref().unwrap().text.contains("pick a context first"));
+    h.press(Code::Enter).await;
+    assert_eq!(h.app.crumbs(), ["pods"]);
+    assert_eq!(h.names().len(), 12);
+}

@@ -41,7 +41,9 @@ impl KubeCluster {
         let name = context
             .map(String::from)
             .or_else(|| kubeconfig.current_context.clone())
-            .ok_or_else(|| anyhow!("no context given and no current-context in the kubeconfig"))?;
+            // `kubectl config unset current-context` leaves an empty one.
+            .filter(|c| !c.is_empty())
+            .ok_or_else(|| anyhow!("no current context in the kubeconfig"))?;
         let named = kubeconfig
             .contexts
             .iter()
