@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.8.5] - 2026-12-26
+
 ### Added
 - Argo CD app actions: `r` refresh, `R` hard refresh, `s` sync, `t`
   terminate. Argo Rollout actions: `p` promote, `ctrl-p` full promote, `a`
@@ -406,7 +408,8 @@ All notable changes to this project are documented here. The format follows
   that carry response bodies or headers are capped whatever `K9SRS_LOG`
   says.
 
-[Unreleased]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.4...HEAD
+[Unreleased]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.5...HEAD
+[0.8.5]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.4...v0.8.5
 [0.8.4]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.3...v0.8.4
 [0.8.3]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.2...v0.8.3
 [0.8.2]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.1...v0.8.2
