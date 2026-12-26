@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.21] - 2026-12-26
+
 ### Added
 - Logs mark gaps: `— reconnected —` where a dropped stream resumed, and
   `— container exited (Error, code 1); waiting for restart —` once while a
@@ -244,7 +246,8 @@ All notable changes to this project are documented here. The format follows
   that carry response bodies or headers are capped whatever `K9SRS_LOG`
   says.
 
-[Unreleased]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.4.20...HEAD
+[Unreleased]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.4.21...HEAD
+[0.4.21]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.4.20...v0.4.21
 [0.4.20]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.4.19...v0.4.20
 [0.4.19]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.4.18...v0.4.19
 [0.4.18]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.4.17...v0.4.18
