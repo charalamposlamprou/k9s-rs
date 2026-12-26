@@ -6,6 +6,12 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+- Keys follow kpilot: `E` for an object's events (was `e`, kept free for
+  edit), `p` for a pod's previous logs, `g` / `G` for first and last, and
+  sorting on `N` `A` `S` `P` `C` `M` (name, age, status, namespace, CPU,
+  memory) instead of any capital letter.
+
 ## [0.3.0] - 2026-12-26
 
 ### Added

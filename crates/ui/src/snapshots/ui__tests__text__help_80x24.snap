@@ -12,6 +12,7 @@ expression: text(&render(&app))
 ┌──────────────────────────────────── Help ────────────────────────────────────┐
 │ Navigation                                                                   │
 │   ↑ ↓ j k        move                                                        │
+│   g G            first, last                                                 │
 │   pgup pgdn      page                                                        │
 │   home end       first, last                                                 │
 │   enter          open                                                        │
@@ -23,6 +24,5 @@ expression: text(&render(&app))
 │   :ns            namespaces                                                  │
 │   :pulses        the cluster at a glance                                     │
 │   d  y           describe, YAML                                              │
-│   l              logs of a pod                                               │
 └──────────────────────────────────────────────────────────────────────────────┘
  <pods> <help>

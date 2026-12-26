@@ -168,6 +168,8 @@ pub struct Remembered {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ContainerUse {
     Logs,
+    /// The run before the last restart.
+    PreviousLogs,
     Shell,
 }
 
@@ -579,6 +581,9 @@ impl App {
                 Source::Contexts => vec![("enter", "Switch")],
                 Source::Forwards => vec![("ctrl-d", "Stop")],
                 Source::Containers { purpose: ContainerUse::Logs, .. } => vec![("enter", "Logs")],
+                Source::Containers { purpose: ContainerUse::PreviousLogs, .. } => {
+                    vec![("enter", "Prev logs")]
+                }
                 Source::Containers { purpose: ContainerUse::Shell, .. } => vec![("enter", "Shell")],
                 Source::Kind { kind, .. }
                     if kind.plural == "namespaces" && kind.group.is_empty() =>
@@ -594,7 +599,7 @@ impl App {
                         }
                     }
                     if kind.plural != "events" {
-                        hints.push(("e", "Events"));
+                        hints.push(("E", "Events"));
                     }
                     if !self.readonly && kind.scalable() {
                         hints.push(("s", "Scale"));
@@ -695,8 +700,8 @@ impl App {
             (Code::Down, _) | (Code::Char('j'), false) => t.move_by(1),
             (Code::PageUp, _) | (Code::Char('b'), true) => t.page(-1),
             (Code::PageDown, _) | (Code::Char('f'), true) => t.page(1),
-            (Code::Home, _) => t.top(),
-            (Code::End, _) => t.bottom(),
+            (Code::Home, _) | (Code::Char('g'), false) => t.top(),
+            (Code::End, _) | (Code::Char('G'), false) => t.bottom(),
             (Code::Char(' '), false) => {
                 t.toggle_mark();
                 t.move_by(1);
@@ -708,9 +713,8 @@ impl App {
             (Code::Char('F'), false) if view_is_pods(&view.source) => {
                 return self.ask_ports();
             }
-            (Code::Char(c), false) if c.is_ascii_uppercase() => {
-                let column = t.columns().iter().position(|h| h.starts_with(c));
-                if let Some(column) = column {
+            (Code::Char(c @ ('N' | 'A' | 'S' | 'P' | 'C' | 'M')), false) => {
+                if let Some(column) = sort_column(t.columns(), c) {
                     t.sort_by(column);
                 }
             }
@@ -719,7 +723,8 @@ impl App {
             (Code::Char('d'), false) => return self.open_text(TextKind::Describe),
             (Code::Char('y'), false) => return self.open_text(TextKind::Yaml),
             (Code::Char('l'), false) => return self.ask_containers(ContainerUse::Logs),
-            (Code::Char('e'), false) => return self.open_events(),
+            (Code::Char('p'), false) => return self.ask_containers(ContainerUse::PreviousLogs),
+            (Code::Char('E'), false) => return self.open_events(),
             (Code::Char('d'), true) => return self.ask_delete(),
             (Code::Char('s'), false) => return self.shell_or_scale(),
             (Code::Char('r'), false) => return self.ask_restart(),
@@ -756,8 +761,8 @@ impl App {
             (Code::Down, _) | (Code::Char('j'), false) => scroll(view, 1),
             (Code::PageUp, _) | (Code::Char('b'), true) => scroll(view, -(rows as isize)),
             (Code::PageDown, _) | (Code::Char('f'), true) => scroll(view, rows as isize),
-            (Code::Home, _) => view.scroll = 0,
-            (Code::End, _) => view.scroll = max,
+            (Code::Home, _) | (Code::Char('g'), false) => view.scroll = 0,
+            (Code::End, _) | (Code::Char('G'), false) => view.scroll = max,
             (Code::Char('c'), false) if !view.lines.is_empty() => {
                 let text = view.lines.join("\n");
                 let what = if view.kind == TextKind::Yaml { "YAML" } else { "text" };
@@ -1075,7 +1080,10 @@ impl App {
                 let (namespace, pod, container) =
                     (namespace.clone(), pod.clone(), row.name.clone());
                 match purpose {
-                    ContainerUse::Logs => self.open_logs(namespace, pod, container, several),
+                    ContainerUse::Logs => self.open_logs(namespace, pod, container, several, false),
+                    ContainerUse::PreviousLogs => {
+                        self.open_logs(namespace, pod, container, several, true)
+                    }
                     ContainerUse::Shell => {
                         let mut effects = self.pop_view();
                         effects.push(Effect::Shell { namespace, pod, container });
@@ -1157,7 +1165,10 @@ impl App {
             Ok(mut containers) if containers.len() == 1 => {
                 let container = containers.remove(0);
                 match purpose {
-                    ContainerUse::Logs => self.open_logs(namespace, pod, container, false),
+                    ContainerUse::Logs => self.open_logs(namespace, pod, container, false, false),
+                    ContainerUse::PreviousLogs => {
+                        self.open_logs(namespace, pod, container, false, true)
+                    }
                     ContainerUse::Shell => vec![Effect::Shell { namespace, pod, container }],
                 }
             }
@@ -1190,6 +1201,7 @@ impl App {
         pod: String,
         container: String,
         several: bool,
+        previous: bool,
     ) -> Vec<Effect> {
         let id = self.next_id();
         let view = LogView {
@@ -1202,7 +1214,7 @@ impl App {
             follow: true,
             wrap: false,
             timestamps: false,
-            previous: false,
+            previous,
             scroll: 0,
             stale: None,
             ended: false,
@@ -1226,11 +1238,11 @@ impl App {
             (Code::Down, _) | (Code::Char('j'), false) => scroll(view, 1),
             (Code::PageUp, _) | (Code::Char('b'), true) => scroll(view, -(rows as isize)),
             (Code::PageDown, _) | (Code::Char('f'), true) => scroll(view, rows as isize),
-            (Code::Home, _) => {
+            (Code::Home, _) | (Code::Char('g'), false) => {
                 view.follow = false;
                 view.scroll = 0;
             }
-            (Code::End, _) => view.follow = true,
+            (Code::End, _) | (Code::Char('G'), false) => view.follow = true,
             (Code::Char('f'), false) => {
                 view.follow = !view.follow;
                 view.scroll = last_top;
@@ -1503,6 +1515,20 @@ fn label_selector(input: &str) -> Option<Option<String>> {
     Some((!rest.is_empty()).then(|| rest.to_string()))
 }
 
+/// kpilot's sort keys: name, age, status, namespace, CPU, memory.
+fn sort_column(columns: &[String], key: char) -> Option<usize> {
+    let names: &[&str] = match key {
+        'N' => &["NAME"],
+        'A' => &["AGE", "LAST SEEN"],
+        'S' => &["STATUS", "PHASE", "READY"],
+        'P' => &["NAMESPACE"],
+        'C' => &["CPU", "CPU(CORES)"],
+        'M' => &["MEM", "MEMORY", "MEMORY(BYTES)"],
+        _ => return None,
+    };
+    names.iter().find_map(|n| columns.iter().position(|c| c.eq_ignore_ascii_case(n)))
+}
+
 fn view_is_pods(source: &Source) -> bool {
     matches!(source, Source::Kind { kind, .. } if is_pods(kind))
 }
@@ -1525,6 +1551,7 @@ fn help_lines() -> Vec<String> {
     [
         "Navigation",
         "  ↑ ↓ j k        move",
+        "  g G            first, last",
         "  pgup pgdn      page",
         "  home end       first, last",
         "  enter          open",
@@ -1536,17 +1563,17 @@ fn help_lines() -> Vec<String> {
         "  :ns            namespaces",
         "  :pulses        the cluster at a glance",
         "  d  y           describe, YAML",
-        "  l              logs of a pod",
+        "  l  p           logs, previous logs of a pod",
         "  s              shell into a pod's container (exit to come back)",
         "  shift-f        port-forward a pod; :pf lists them, ctrl-d stops one",
-        "  e              events about the object",
+        "  E              events about the object",
         "  0-5            namespace: all, favourites",
         "",
         "Tables",
         "  /<regex>       filter",
         "  /-l app=web    label selector, sent to the server (esc clears it)",
         "  ctrl-z         faults only",
-        "  shift+letter   sort by the column starting with it",
+        "  N A S P C M    sort by name, age, status, namespace, CPU, memory",
         "  space          mark",
         "  c              copy the name (or the marked names, or a view's text)",
         "  ctrl-d         delete the marked rows, or this one (asks first)",

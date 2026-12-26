@@ -6,7 +6,7 @@ expression: "text(&render(&typed(80, 24, \":de\")))"
  Cluster:  kind-dev  <1> shop         <y>      YAML      </>      Filter        
  User:     kind-dev  <2> default      <l>      Logs      <?>      Help          
  k9s-rs:   0.1.0     <3> kube-system  <s>      Shell     <ctrl-z> Faults        
- K8s Rev:  v1.31.0   <4> monitoring   <e>      Events    <esc>    Back          
+ K8s Rev:  v1.31.0   <4> monitoring   <E>      Events    <esc>    Back          
  CPU:      12%       <5> jobs         <ctrl-d> Delete    <ctrl-c> Quit          
  MEM:      41%                                                                  
 ┌──────────────────────────────────────────────────────────────────────────────┐
