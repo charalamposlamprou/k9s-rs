@@ -13,10 +13,8 @@ pub fn lines<'a>(view: &'a TextView, rows: usize, theme: &Theme) -> Vec<Line<'a>
     if let Some(e) = &view.error {
         return vec![Line::styled(format!(" {e}"), Theme::fg(theme.error))];
     }
-    view.lines
-        .iter()
-        .skip(view.scroll)
-        .take(rows)
+    view.shown_lines(view.scroll, rows)
+        .into_iter()
         .map(|line| match view.kind {
             TextKind::Describe => describe_line(line, theme),
             TextKind::Yaml => yaml_line(line, theme),

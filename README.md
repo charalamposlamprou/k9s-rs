@@ -117,7 +117,8 @@ Object contents, secrets included, are never written to it.
 | `esc` | back |
 | `F` | in describe, YAML, logs and events: the view alone, no header or crumbs; `esc` or `F` again |
 | `ctrl-e` | compact: no header in any view; again to bring it back |
-| `?` | help |
+| `?` | help, opened on the current view's keys; `/` searches it |
+| `/text` | in describe, YAML and help: keep the lines with it; `esc` clears |
 | `q`, `ctrl-c` | quit |
 
 In the logs view: `f` follow or pause, `w` wrap, `t` timestamps, `p` the
