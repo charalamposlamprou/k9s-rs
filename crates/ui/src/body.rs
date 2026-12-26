@@ -3,6 +3,7 @@
 
 use app::{App, TableView, TextKind, TextView, View};
 use model::columns::{GAP, Layout, cut, fit, width};
+use model::table::format_age;
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Rect};
 use ratatui::style::Style;
@@ -26,7 +27,7 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
     let inner = block.inner(area);
     frame.render_widget(block, area);
     match app.top() {
-        Some(View::Table(t)) => draw_table(frame, inner, t, theme),
+        Some(View::Table(t)) => draw_table(frame, inner, t, app.now, theme),
         Some(View::Text(t)) => draw_text(frame, inner, t, theme),
         None => {}
     }
@@ -91,7 +92,7 @@ fn text_title(view: &TextView, theme: &Theme) -> Line<'static> {
     Line::from(spans)
 }
 
-fn draw_table(frame: &mut Frame, area: Rect, view: &TableView, theme: &Theme) {
+fn draw_table(frame: &mut Frame, area: Rect, view: &TableView, now: i64, theme: &Theme) {
     if area.height == 0 || area.width < 2 {
         return;
     }
@@ -147,7 +148,16 @@ fn draw_table(frame: &mut Frame, area: Rect, view: &TableView, theme: &Theme) {
         let mut text = String::with_capacity(room + 1);
         text.push(if marked { '✓' } else { ' ' });
         for (i, col) in layout.columns.iter().enumerate() {
-            let cell = row.cells.get(col.index).map_or("", String::as_str);
+            let age = match row.created {
+                Some(created) if now > 0 && table.age_column() == Some(col.index) => {
+                    Some(format_age(now - created))
+                }
+                _ => None,
+            };
+            let cell = age
+                .as_deref()
+                .or(row.cells.get(col.index).map(String::as_str))
+                .unwrap_or("");
             text.push_str(&pad(&cut(cell, col.width), col.width, &layout, i));
         }
         let line = if selected {

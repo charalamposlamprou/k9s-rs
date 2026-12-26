@@ -2,6 +2,7 @@
 
 mod discovery;
 mod quantity;
+mod watch;
 
 use anyhow::{Context as _, Result, anyhow};
 use async_trait::async_trait;
@@ -86,8 +87,12 @@ impl Cluster for KubeCluster {
         discovery::discover(&self.client).await
     }
 
-    fn watch(&self, _kind: &KindInfo, _namespace: Option<&str>) -> BoxStream<'static, WatchEvent> {
-        stream::iter([WatchEvent::Stale("watches are not implemented yet".into())]).boxed()
+    fn watch(&self, kind: &KindInfo, namespace: Option<&str>) -> BoxStream<'static, WatchEvent> {
+        watch::watch(
+            self.client.clone(),
+            kind.clone(),
+            namespace.map(String::from),
+        )
     }
 
     async fn describe(&self, _object: &ObjectRef) -> Result<String> {

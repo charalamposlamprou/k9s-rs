@@ -25,3 +25,6 @@ All notable changes to this project are documented here. The format follows
   (name, alias, kind, count).
 - Connect through the kubeconfig; discovery of every kind, CRDs included;
   server version; cluster CPU and memory from metrics-server.
+- Live tables from server-side Table watches (kubectl's columns for any
+  kind), batched per arrival; stale watches back off and resume or relist.
+  Ages are drawn from creation times, so they stay current.
