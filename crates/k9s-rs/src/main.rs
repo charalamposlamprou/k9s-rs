@@ -21,6 +21,11 @@ use cli::{Cli, Command};
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    if let Some(Command::Completion { shell }) = cli.command {
+        let mut out = std::io::stdout();
+        cli::completion(shell, &mut out);
+        return ExitCode::SUCCESS;
+    }
     let log_file = cli.log_file.clone().or_else(logging::default_path);
     let _guard = log_file.and_then(|path| logging::init(&path, cli.log_level.as_deref()).ok());
     logging::log_panics();

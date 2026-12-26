@@ -58,6 +58,17 @@ pub struct Cli {
 pub enum Command {
     /// Pick a context first, then connect.
     Ctx,
+    /// Print a shell completion script.
+    Completion {
+        #[arg(value_enum)]
+        shell: clap_complete::Shell,
+    },
+}
+
+/// Writes the completion script for `k9s-rs` in `shell` to `out`.
+pub fn completion(shell: clap_complete::Shell, out: &mut impl std::io::Write) {
+    use clap::CommandFactory;
+    clap_complete::generate(shell, &mut Cli::command(), "k9s-rs", out);
 }
 
 #[cfg(test)]
@@ -97,6 +108,19 @@ mod tests {
         assert_eq!(cli.config.as_deref(), Some(std::path::Path::new("/tmp/c.toml")));
         assert_eq!(cli.log_file.as_deref(), Some(std::path::Path::new("/tmp/l.log")));
         assert_eq!(cli.log_level.as_deref(), Some("debug"));
+    }
+
+    #[test]
+    fn completion_scripts_name_k9s_rs() {
+        let mut zsh = Vec::new();
+        completion(clap_complete::Shell::Zsh, &mut zsh);
+        let zsh = String::from_utf8(zsh).unwrap();
+        assert!(zsh.contains("#compdef k9s-rs") && zsh.contains("--kubeconfig"), "{}", &zsh[..200]);
+        let mut fish = Vec::new();
+        completion(clap_complete::Shell::Fish, &mut fish);
+        assert!(String::from_utf8(fish).unwrap().contains("complete -c k9s-rs"));
+        let cli = Cli::parse_from(["k9s-rs", "completion", "bash"]);
+        assert_eq!(cli.command, Some(Command::Completion { shell: clap_complete::Shell::Bash }));
     }
 
     #[test]

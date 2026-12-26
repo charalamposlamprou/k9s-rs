@@ -17,6 +17,7 @@ app = { path = "../app" }
 arboard = { version = "3.7.0", default-features = false }
 base64 = "0.23.1"
 clap = { version = "4.6.10", features = ["derive", "env"] }
+clap_complete = "4.6.12"
 cluster = { path = "../cluster" }
 crossterm = "0.29"
 dirs = "7.0.0"

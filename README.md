@@ -53,6 +53,14 @@ k9s-rs ctx                  # pick a context first
 k9s-rs deploy -A            # open deployments first, in all namespaces
 ```
 
+Shell completion:
+
+```sh
+k9s-rs completion zsh > ~/.zfunc/_k9s-rs        # with ~/.zfunc in $fpath, before compinit
+k9s-rs completion bash > ~/.local/share/bash-completion/completions/k9s-rs
+k9s-rs completion fish > ~/.config/fish/completions/k9s-rs.fish
+```
+
 | Flag | |
 |---|---|
 | `[RESOURCE]` | the view to open first (default: the config's `view`, else pods) |
