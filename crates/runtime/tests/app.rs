@@ -368,11 +368,11 @@ async fn l_opens_the_logs_of_a_single_container_pod() {
 }
 
 #[tokio::test]
-async fn several_containers_ask_which_one() {
+async fn one_of_several_containers_from_the_containers_view() {
     let mut h = Harness::demo().await;
     h.typed("/db-0").await;
     h.press(Code::Enter).await;
-    h.typed("l").await;
+    h.press(Code::Enter).await;
     assert_eq!(h.app.crumbs(), ["pods", "containers"]);
     assert_eq!(h.names(), ["metrics", "postgres"]);
     h.press(Code::Enter).await;
@@ -1331,4 +1331,48 @@ async fn log_notes_show_between_the_lines() {
     let b = &logs(&h).buffer;
     let last = b.visible(b.visible_len() - 1).unwrap();
     assert!(last.note && last.text == "— reconnected —");
+}
+
+#[tokio::test]
+async fn l_on_a_pod_with_several_containers_shows_them_all_and_c_cycles() {
+    let fake = fake::demo()
+        .with_logs(
+            "shop",
+            "db-0",
+            "postgres",
+            &["2026-12-26T10:00:01Z INFO pg one", "2026-12-26T10:00:03Z INFO pg three"],
+        )
+        .with_logs("shop", "db-0", "metrics", &["2026-12-26T10:00:02Z INFO scraped"]);
+    let mut h = Harness::new(
+        fake,
+        Startup {
+            context: "kind-dev".into(),
+            namespace: Some("shop".into()),
+            view: "pods".into(),
+            ..Startup::default()
+        },
+    )
+    .await;
+    h.typed("/db-0").await;
+    h.press(Code::Enter).await;
+    h.typed("l").await;
+    assert_eq!(h.app.crumbs(), ["pods", "logs"], "no picker: every container at once");
+    let l = logs(&h);
+    assert!(l.all);
+    let lines: Vec<_> = (0..l.buffer.visible_len())
+        .map(|i| {
+            let line = l.buffer.visible(i).unwrap();
+            format!("{} {}", line.source.clone().unwrap_or_default(), line.text)
+        })
+        .collect();
+    assert_eq!(lines, ["postgres INFO pg one", "metrics INFO scraped", "postgres INFO pg three"]);
+    assert_eq!(h.runner.open_streams(), 3, "the pods watch and a stream per container");
+    h.typed("c").await;
+    assert_eq!((logs(&h).all, logs(&h).container.as_str()), (false, "postgres"));
+    h.typed("c").await;
+    assert_eq!(logs(&h).container, "metrics");
+    h.typed("c").await;
+    assert!(logs(&h).all, "back to all after the last");
+    h.press(Code::Esc).await;
+    assert_eq!(h.runner.open_streams(), 1, "every stream stopped");
 }

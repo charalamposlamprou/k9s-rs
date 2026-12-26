@@ -120,7 +120,7 @@ Object contents, secrets included, are never written to it.
 | `x` | in a secret's YAML: decode, or encode again |
 | `E` | events about the selected object |
 | `J` | jump to the owner (pod to replica set to deployment), alone in its view; `esc` comes back |
-| `l` / `p` | logs / previous logs of a pod (a container picker when it has several) |
+| `l` / `p` | logs / previous logs of a pod; with several containers, `l` shows them all in one view (each line marked with its container, earlier lines in time order) and `p` asks which |
 | `s` | on a pod: a shell in it (bash, else sh; `exit` comes back) |
 | `enter` | open: a workload's or service's pods (by its selector), a node's pods (every namespace), a pod's containers, a container's logs, a CRD's objects, a namespace, a context; anything else is described |
 | `esc` | back |
@@ -131,7 +131,7 @@ Object contents, secrets included, are never written to it.
 | `q`, `ctrl-c` | quit |
 
 In the logs view: `f` follow or pause, `w` wrap, `t` timestamps, `p` the
-previous run of the container, `c` another container, arrows to scroll,
+previous run of the container, `c` all → one container → the next, arrows to scroll,
 `1`–`5` only the last 1m, 5m, 15m, 1h or 6h (`0` the tail again),
 `J` JSON lines as `LEVEL message key=value`,
 a dropped stream reopens where it left off and says `— reconnected —`, and
