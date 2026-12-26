@@ -23,3 +23,5 @@ All notable changes to this project are documented here. The format follows
   sort arrows, and crumbs with flash messages.
 - `:` and `/` prompt box with a greyed completion, and a suggestion list
   (name, alias, kind, count).
+- Connect through the kubeconfig; discovery of every kind, CRDs included;
+  server version; cluster CPU and memory from metrics-server.
