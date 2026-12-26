@@ -137,6 +137,8 @@ pub struct Startup {
     pub favourites: Vec<String>,
     /// Shown as a warning when the app starts, e.g. a config problem.
     pub notice: Option<String>,
+    /// The program's version, for the header.
+    pub version: String,
 }
 
 /// What a container is picked for.
@@ -344,6 +346,7 @@ pub struct App {
     pub dialog: Option<actions::Dialog>,
     pub flash: Option<Flash>,
     pub readonly: bool,
+    pub version: String,
     pub width: u16,
     pub height: u16,
     /// Unix seconds as of the last tick; ages are drawn against it.
@@ -381,6 +384,7 @@ impl App {
             readonly: startup.readonly || startup.readonly_contexts.contains(&startup.context),
             always_readonly: startup.readonly,
             readonly_contexts: startup.readonly_contexts,
+            version: startup.version.clone(),
             width: 80,
             height: 24,
             now: 0,

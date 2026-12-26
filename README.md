@@ -16,6 +16,17 @@ the [changelog](CHANGELOG.md).
 
 ## Install
 
+With Homebrew, on macOS or Linux:
+
+```sh
+brew tap charalamposlamprou/k9s-rs https://github.com/charalamposlamprou/k9s-rs
+brew install k9s-rs
+```
+
+`brew upgrade k9s-rs` picks up new releases. Each
+[release](https://github.com/charalamposlamprou/k9s-rs/releases) also has
+archives and a shell installer.
+
 From source, with Rust 1.88 or later:
 
 ```sh

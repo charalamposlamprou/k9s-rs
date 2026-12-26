@@ -87,6 +87,7 @@ async fn run(cli: Cli) -> Result<()> {
         view: config.view.clone().unwrap_or_else(|| "pods".into()),
         favourites: config.favourites.clone(),
         notice,
+        version: env!("CARGO_PKG_VERSION").into(),
     };
     let (events_tx, events) = tokio::sync::mpsc::unbounded_channel();
     let runner = Runner::new(cluster, connect, events_tx.clone());

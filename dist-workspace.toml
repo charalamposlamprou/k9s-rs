@@ -1,0 +1,36 @@
+[workspace]
+members = ["cargo:."]
+
+# cargo-dist: a vX.Y.Z tag builds the targets below, publishes a GitHub
+# release with the archives and a shell installer, and generates a Homebrew
+# formula. Our publish-homebrew job commits that formula to Formula/ in this
+# repo, which is then a tap:
+#   brew tap charalamposlamprou/k9s-rs https://github.com/charalamposlamprou/k9s-rs
+#   brew install k9s-rs
+[dist]
+cargo-dist-version = "0.30.0"
+ci = "github"
+# No Windows: the shell hand-off uses Unix terminal APIs.
+installers = ["shell", "homebrew"]
+publish-jobs = ["./publish-homebrew"]
+# Releases start from a pushed tag; pull requests don't run release.yml.
+pr-run-mode = "skip"
+targets = [
+  "aarch64-apple-darwin",
+  "x86_64-apple-darwin",
+  "aarch64-unknown-linux-musl",
+  "x86_64-unknown-linux-musl",
+  "x86_64-unknown-linux-gnu",
+]
+install-path = "CARGO_HOME"
+install-updater = false
+
+# GitHub has retired the macOS runners dist 0.30 picks by default; macos-15 is
+# Apple Silicon and cross-builds x86_64-apple-darwin.
+[dist.github-custom-runners]
+aarch64-apple-darwin = "macos-15"
+x86_64-apple-darwin = "macos-15"
+
+# publish-homebrew pushes the formula to main.
+[dist.github-custom-job-permissions]
+"publish-homebrew" = { contents = "write" }
