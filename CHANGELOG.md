@@ -6,6 +6,12 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- `enter` opens what a row holds, as in kpilot: a deployment's, stateful
+  set's, daemon set's, replica set's, job's or service's pods (by its label
+  selector), a node's pods in every namespace, a pod's containers (`enter`
+  logs, `p` previous logs, `s` shell), a CRD's objects. `esc` comes back.
+
 ## [0.4.3] - 2026-12-26
 
 ## [0.4.2] - 2026-12-26

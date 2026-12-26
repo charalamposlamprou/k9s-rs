@@ -106,6 +106,7 @@ Object contents, secrets included, are never written to it.
 | `E` | events about the selected object |
 | `l` / `p` | logs / previous logs of a pod (a container picker when it has several) |
 | `s` | on a pod: a shell in it (bash, else sh; `exit` comes back) |
+| `enter` | open: a workload's or service's pods (by its selector), a node's pods (every namespace), a pod's containers, a container's logs, a CRD's objects, a namespace, a context; anything else is described |
 | `esc` | back |
 | `?` | help |
 | `q`, `ctrl-c` | quit |

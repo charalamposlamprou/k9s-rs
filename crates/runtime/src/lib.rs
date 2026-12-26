@@ -135,6 +135,12 @@ impl Runner {
                     let _ = tx.send(Event::Done(id, result));
                 });
             }
+            Effect::Selector { id, object } => {
+                tokio::spawn(async move {
+                    let selector = cluster.selector(&object).await.map_err(|e| format!("{e:#}"));
+                    let _ = tx.send(Event::Selector(id, selector));
+                });
+            }
             Effect::Ports { id, namespace, pod } => {
                 tokio::spawn(async move {
                     let ports = cluster.ports(&namespace, &pod).await.map_err(|e| format!("{e:#}"));

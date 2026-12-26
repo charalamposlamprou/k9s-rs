@@ -49,6 +49,8 @@ pub enum Event {
     /// An action finished: what to flash.
     Done(Id, Result<String, String>),
     Ports(Id, Result<Vec<u16>, String>),
+    /// A workload's or service's label selector, for its pods.
+    Selector(Id, Result<Option<String>, String>),
     /// A port-forward is listening, or could not start.
     Forwarding(Id, Result<(), String>),
     ContextSwitched(Result<(), String>),
@@ -91,6 +93,10 @@ pub enum Effect {
         id: Id,
         namespace: String,
         pod: String,
+    },
+    Selector {
+        id: Id,
+        object: ObjectRef,
     },
     /// Listen on localhost:`local` and forward each connection to the pod.
     Forward {
@@ -171,6 +177,9 @@ pub enum ContainerUse {
     /// The run before the last restart.
     PreviousLogs,
     Shell,
+    /// `enter` on a pod: the containers, to open logs, previous logs or a
+    /// shell from; shown even for one.
+    List,
 }
 
 // One per view on the stack; boxing would buy nothing.
@@ -387,6 +396,8 @@ pub struct App {
     next_id: Id,
     /// A containers request for `l`: (id, namespace, pod).
     pending_containers: Option<(Id, String, String, ContainerUse)>,
+    /// A selector request for `enter` on a workload: (id, namespace, about).
+    pending_selector: Option<(Id, Option<String>, String)>,
     /// A ports request for `shift-f`: (id, namespace, pod).
     pending_ports: Option<(Id, String, String)>,
     ticks: u64,
@@ -425,6 +436,7 @@ impl App {
             next_id: 1,
             pending_containers: None,
             pending_ports: None,
+            pending_selector: None,
             forwards: Vec::new(),
             ticks: 0,
             discovered: false,
@@ -543,6 +555,7 @@ impl App {
                 self.done_event(id, result);
                 vec![]
             }
+            Event::Selector(id, result) => self.selector_event(id, result),
             Event::Ports(id, result) => {
                 self.ports_event(id, result);
                 vec![]
@@ -590,6 +603,13 @@ impl App {
                     vec![("enter", "Prev logs")]
                 }
                 Source::Containers { purpose: ContainerUse::Shell, .. } => vec![("enter", "Shell")],
+                Source::Containers { purpose: ContainerUse::List, .. } => {
+                    let mut hints = vec![("enter", "Logs"), ("p", "Prev logs")];
+                    if !self.readonly {
+                        hints.push(("s", "Shell"));
+                    }
+                    hints
+                }
                 Source::Kind { kind, .. }
                     if kind.plural == "namespaces" && kind.group.is_empty() =>
                 {
@@ -727,6 +747,11 @@ impl App {
             (Code::Enter, _) => return self.enter(),
             (Code::Char('d'), false) => return self.open_text(TextKind::Describe),
             (Code::Char('y'), false) => return self.open_text(TextKind::Yaml),
+            (Code::Char(c @ ('l' | 'p' | 's')), false)
+                if matches!(view.source, Source::Containers { .. }) =>
+            {
+                return self.container_key(c);
+            }
             (Code::Char('l'), false) => return self.ask_containers(ContainerUse::Logs),
             (Code::Char('p'), false) => return self.ask_containers(ContainerUse::PreviousLogs),
             (Code::Char('E'), false) => return self.open_events(),
@@ -735,8 +760,10 @@ impl App {
             (Code::Char('r'), false) => return self.ask_restart(),
             (Code::Char('c'), false) => return self.copy_names(),
             (Code::Esc, _) => {
-                let labelled =
-                    matches!(&view.source, Source::Kind { scope, .. } if scope.labels.is_some());
+                // A selector typed with /-l clears first; one that came with a
+                // drill-down (`about`) goes with the view.
+                let labelled = matches!(&view.source,
+                    Source::Kind { scope, about: None, .. } if scope.labels.is_some());
                 if !t.filter_text().is_empty() {
                     t.set_filter("");
                 } else if labelled {
@@ -1085,7 +1112,9 @@ impl App {
                 let (namespace, pod, container) =
                     (namespace.clone(), pod.clone(), row.name.clone());
                 match purpose {
-                    ContainerUse::Logs => self.open_logs(namespace, pod, container, several, false),
+                    ContainerUse::Logs | ContainerUse::List => {
+                        self.open_logs(namespace, pod, container, several, false)
+                    }
                     ContainerUse::PreviousLogs => {
                         self.open_logs(namespace, pod, container, several, true)
                     }
@@ -1093,6 +1122,42 @@ impl App {
                         let mut effects = self.pop_view();
                         effects.push(Effect::Shell { namespace, pod, container });
                         effects
+                    }
+                }
+            }
+            Source::Kind { kind, .. } if selects_pods(kind) => {
+                let object = ObjectRef {
+                    kind: kind.qualified(),
+                    namespace: row.namespace.clone(),
+                    name: row.name.clone(),
+                };
+                let about = format!("{}/{}", kind.singular(), row.name);
+                let namespace = row.namespace.clone();
+                let id = self.next_id();
+                self.pending_selector = Some((id, namespace, about));
+                vec![Effect::Selector { id, object }]
+            }
+            Source::Kind { kind, .. } if kind.plural == "nodes" && kind.group.is_empty() => {
+                let Some(pods) = self.registry.resolve("pods").cloned() else { return vec![] };
+                let scope = Scope {
+                    namespace: None,
+                    labels: None,
+                    fields: Some(format!("spec.nodeName={}", row.name)),
+                };
+                let about = format!("node/{}", row.name);
+                self.push_scoped(pods, scope, Some(about))
+            }
+            Source::Kind { kind, .. } if is_pods(kind) => self.ask_containers(ContainerUse::List),
+            Source::Kind { kind, .. }
+                if kind.plural == "customresourcedefinitions"
+                    && kind.group == "apiextensions.k8s.io" =>
+            {
+                let name = row.name.clone();
+                match self.registry.resolve(&name).cloned() {
+                    Some(objects) => self.push_kind(objects),
+                    None => {
+                        self.flash_warn(format!("{name} is not served (yet): try again shortly"));
+                        vec![]
                     }
                 }
             }
@@ -1122,6 +1187,48 @@ impl App {
     }
 
     // ----- logs -----
+
+    /// `l`, `p` or `s` on a row of a pod's containers.
+    fn container_key(&mut self, c: char) -> Vec<Effect> {
+        let Some(View::Table(view)) = self.stack.last() else { return vec![] };
+        let Source::Containers { namespace, pod, .. } = &view.source else { return vec![] };
+        let Some(row) = view.table.selected() else { return vec![] };
+        let several = view.table.total() > 1;
+        let (namespace, pod, container) = (namespace.clone(), pod.clone(), row.name.clone());
+        match c {
+            'l' => self.open_logs(namespace, pod, container, several, false),
+            'p' => self.open_logs(namespace, pod, container, several, true),
+            _ if self.readonly => {
+                self.flash_warn(format!("{} is read-only: no shells", self.info.context));
+                vec![]
+            }
+            _ => vec![Effect::Shell { namespace, pod, container }],
+        }
+    }
+
+    /// The pods a workload or service selects, scoped by its selector.
+    fn selector_event(&mut self, id: Id, result: Result<Option<String>, String>) -> Vec<Effect> {
+        let Some((pending, namespace, about)) = self.pending_selector.take() else { return vec![] };
+        if pending != id {
+            self.pending_selector = Some((pending, namespace, about));
+            return vec![];
+        }
+        match result {
+            Ok(Some(labels)) => {
+                let Some(pods) = self.registry.resolve("pods").cloned() else { return vec![] };
+                let scope = Scope { namespace, labels: Some(labels), fields: None };
+                self.push_scoped(pods, scope, Some(about))
+            }
+            Ok(None) => {
+                self.flash_warn(format!("{about} selects no pods"));
+                vec![]
+            }
+            Err(e) => {
+                self.flash_error(format!("{about}: {e}"));
+                vec![]
+            }
+        }
+    }
 
     /// `l` or `s` on a pod: find its containers first.
     fn ask_containers(&mut self, purpose: ContainerUse) -> Vec<Effect> {
@@ -1175,6 +1282,10 @@ impl App {
                         self.open_logs(namespace, pod, container, false, true)
                     }
                     ContainerUse::Shell => vec![Effect::Shell { namespace, pod, container }],
+                    ContainerUse::List => {
+                        self.push_container_picker(namespace, pod, vec![container], purpose);
+                        vec![]
+                    }
                 }
             }
             Ok(containers) => {
@@ -1532,6 +1643,19 @@ fn sort_column(columns: &[String], key: char) -> Option<usize> {
         _ => return None,
     };
     names.iter().find_map(|n| columns.iter().position(|c| c.eq_ignore_ascii_case(n)))
+}
+
+/// Kinds whose `enter` lists the pods they select.
+fn selects_pods(kind: &KindInfo) -> bool {
+    match kind.group.as_str() {
+        "apps" => matches!(
+            kind.plural.as_str(),
+            "deployments" | "statefulsets" | "daemonsets" | "replicasets"
+        ),
+        "batch" => kind.plural == "jobs",
+        "" => kind.plural == "services",
+        _ => false,
+    }
 }
 
 fn view_is_pods(source: &Source) -> bool {
