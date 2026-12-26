@@ -83,6 +83,8 @@ pub enum Event {
     /// A port-forward is listening, or could not start.
     Forwarding(Id, Result<(), String>),
     ContextSwitched(Result<(), String>),
+    /// A release newer than this one exists (its version, without `v`).
+    NewRelease(String),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -875,6 +877,8 @@ pub struct App {
     /// Connecting to this context failed on its credentials; tried again
     /// every `RETRY_TICKS`.
     connect_retry: Option<String>,
+    /// A newer release, once the update check found one.
+    pub newer: Option<String>,
     /// The first view named nothing in the cached kinds, so pods opened.
     start_fallback: bool,
     /// A one-question `:can-i`: (id, how to say the question).
@@ -935,6 +939,7 @@ impl App {
             start_fallback: false,
             retrying: false,
             connect_retry: None,
+            newer: None,
             pending_managed: None,
             node_pods: HashMap::new(),
             compact: false,
@@ -1126,6 +1131,10 @@ impl App {
                     ));
                 }
                 vec![Effect::Info, Effect::Discover, Effect::Usage]
+            }
+            Event::NewRelease(version) => {
+                self.newer = Some(version);
+                vec![]
             }
             Event::ContextSwitched(Err(e))
                 if self.connect_retry.is_some()
