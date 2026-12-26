@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.6] - 2026-12-26
+
 ### Added
 - `[` / `]` step back and forward through the commands typed at `:`; `-`
   toggles to the view before the last move.
@@ -143,7 +145,8 @@ All notable changes to this project are documented here. The format follows
   that carry response bodies or headers are capped whatever `K9SRS_LOG`
   says.
 
-[Unreleased]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.4.5...HEAD
+[Unreleased]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.4.6...HEAD
+[0.4.6]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.4.5...v0.4.6
 [0.4.5]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.4.4...v0.4.5
 [0.4.4]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.4.3...v0.4.4
 [0.4.3]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.4.2...v0.4.3
