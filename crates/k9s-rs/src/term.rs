@@ -12,7 +12,7 @@ use runtime::Runner;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use ui::Theme;
 
-use crate::keymap;
+use crate::{clipboard, keymap};
 
 /// Why the loop should stop without a key: a signal or a dead terminal.
 #[derive(Debug)]
@@ -66,8 +66,21 @@ pub async fn run(
 /// Runs one event through the app. True when the app asked to quit.
 fn apply(app: &mut App, runner: &mut Runner, event: Event) -> bool {
     let mut quit = false;
-    for effect in app.update(event) {
-        quit |= !runner.run(effect);
+    let mut effects = app.update(event);
+    while !effects.is_empty() {
+        let mut more = Vec::new();
+        for effect in effects {
+            match effect {
+                // The terminal is ours: copying happens here, not in the runner.
+                Effect::Copy(text) => {
+                    if let Err(e) = clipboard::copy(&text) {
+                        more.extend(app.update(Event::Done(0, Err(e))));
+                    }
+                }
+                effect => quit |= !runner.run(effect),
+            }
+        }
+        effects = more;
     }
     quit
 }

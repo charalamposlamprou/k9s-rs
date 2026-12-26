@@ -79,6 +79,8 @@ pub enum Effect {
         decode: bool,
     },
     SwitchContext(String),
+    /// Text for the clipboard.
+    Copy(String),
     Delete {
         id: Id,
         objects: Vec<ObjectRef>,
@@ -496,7 +498,8 @@ impl App {
             Some(View::Text(t)) => {
                 let secret = t.kind == TextKind::Yaml
                     && t.object.as_ref().is_some_and(|o| o.kind == "secrets");
-                let mut hints = vec![("↑↓", "Scroll"), ("home", "Top"), ("end", "Bottom")];
+                let mut hints =
+                    vec![("↑↓", "Scroll"), ("home", "Top"), ("end", "Bottom"), ("c", "Copy")];
                 if secret {
                     hints.push(("x", if t.decoded { "Encode" } else { "Decode" }));
                 }
@@ -601,6 +604,7 @@ impl App {
             (Code::Char('d'), true) => return self.ask_delete(),
             (Code::Char('s'), false) => return self.ask_scale(),
             (Code::Char('r'), false) => return self.ask_restart(),
+            (Code::Char('c'), false) => return self.copy_names(),
             (Code::Esc, _) => {
                 if !t.filter_text().is_empty() {
                     t.set_filter("");
@@ -631,6 +635,12 @@ impl App {
             (Code::PageDown, _) | (Code::Char('f'), true) => scroll(view, rows as isize),
             (Code::Home, _) => view.scroll = 0,
             (Code::End, _) => view.scroll = max,
+            (Code::Char('c'), false) if !view.lines.is_empty() => {
+                let text = view.lines.join("\n");
+                let what = if view.kind == TextKind::Yaml { "YAML" } else { "text" };
+                self.flash_info(format!("Copied the {what}"));
+                return vec![Effect::Copy(text)];
+            }
             (Code::Char('x'), false) if view.kind == TextKind::Yaml => {
                 let Some(object) = view.object.clone().filter(|o| o.kind == "secrets") else {
                     return vec![];
@@ -908,6 +918,27 @@ impl App {
             }
             Source::Kind { .. } => self.open_text(TextKind::Describe),
         }
+    }
+
+    /// `c`: the marked rows' names, one per line, or the selected row's.
+    fn copy_names(&mut self) -> Vec<Effect> {
+        let Some(View::Table(view)) = self.stack.last() else { return vec![] };
+        let marked: Vec<&str> = view.table.marked().map(|r| r.name.as_str()).collect();
+        let names = if marked.is_empty() {
+            match view.table.selected() {
+                Some(row) => vec![row.name.as_str()],
+                None => return vec![],
+            }
+        } else {
+            marked
+        };
+        let text = names.join("\n");
+        let message = match names.as_slice() {
+            [one] => format!("Copied {one}"),
+            many => format!("Copied {} names", many.len()),
+        };
+        self.flash_info(message);
+        vec![Effect::Copy(text)]
     }
 
     // ----- logs -----
@@ -1265,6 +1296,7 @@ fn help_lines() -> Vec<String> {
         "  ctrl-z         faults only",
         "  shift+letter   sort by the column starting with it",
         "  space          mark",
+        "  c              copy the name (or the marked names, or a view's text)",
         "  ctrl-d         delete the marked rows, or this one (asks first)",
         "  s              scale a deployment or stateful set",
         "  r              rollout restart (deployments, stateful and daemon sets)",

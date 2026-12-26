@@ -15,6 +15,9 @@ All notable changes to this project are documented here. The format follows
   replaced by the first digit typed.
 - Rollout restart with `r` on deployments, stateful sets and daemon sets,
   typed out in production contexts like a delete.
+- Copy with `c`: the selected name, the marked names, or a describe or
+  YAML view's text, to the system clipboard and through OSC 52 (so it
+  works over SSH and in tmux).
 
 ## [0.1.0] - 2026-12-26
 
