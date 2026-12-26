@@ -4,6 +4,7 @@ use model::feed::{AppResource, AppResources, ArgoDeploy, ObjectRef};
 use model::kinds::KindInfo;
 use model::table::{Row, Table};
 
+use crate::actions::{Action, Dialog};
 use crate::{App, ContainerUse, Effect, Id, Source, TableView, TextKind, View};
 
 impl App {
@@ -334,6 +335,110 @@ impl App {
             }
             _ => vec![],
         }
+    }
+}
+
+impl App {
+    /// Asks before an Argo operation on the selected app or Rollout.
+    pub(crate) fn ask_argo(&mut self, op: model::feed::ArgoOp) -> Vec<Effect> {
+        use model::feed::ArgoOp;
+        let Some(View::Table(view)) = self.stack.last() else { return vec![] };
+        let Some(row) = view.table.selected() else { return vec![] };
+        let kind = match &view.source {
+            Source::AppResources { .. } => "rollouts.argoproj.io".to_string(),
+            _ => match view.kind() {
+                Some(k) => k.qualified(),
+                None => return vec![],
+            },
+        };
+        let cell = |name: &str| {
+            let i = view.table.columns().iter().position(|c| c == name)?;
+            row.cells.get(i).cloned()
+        };
+        let object = ObjectRef { kind, namespace: row.namespace.clone(), name: row.name.clone() };
+        let where_ = match &object.namespace {
+            Some(ns) => format!("{ns}/{}", object.name),
+            None => object.name.clone(),
+        };
+        let at = match (cell("STEP"), cell("WEIGHT")) {
+            (Some(step), Some(weight)) if step != "-" => format!(" past step {step} ({weight})"),
+            _ => String::new(),
+        };
+        if self.readonly {
+            self.flash_warn(format!("{} is read-only: nothing is changed", self.info.context));
+            return vec![];
+        }
+        let (title, lines) = match op {
+            ArgoOp::Refresh => (
+                "Refresh",
+                vec![
+                    format!("Refresh app {where_}?"),
+                    "Argo CD compares it with git again.".into(),
+                ],
+            ),
+            ArgoOp::HardRefresh => (
+                "Hard refresh",
+                vec![
+                    format!("Hard-refresh app {where_}?"),
+                    "The manifests are generated again.".into(),
+                ],
+            ),
+            ArgoOp::Sync => {
+                let sync = cell("SYNC").unwrap_or_default();
+                let prune = if cell("AUTO-SYNC").is_some_and(|a| a.contains("prune")) {
+                    "on"
+                } else {
+                    "off"
+                };
+                (
+                    "Sync",
+                    vec![format!(
+                        "Sync {sync} app {where_} to each source's targetRevision? prune: {prune}"
+                    )],
+                )
+            }
+            ArgoOp::Terminate => {
+                ("Terminate", vec![format!("Terminate the running sync of app {where_}?")])
+            }
+            ArgoOp::Promote => ("Promote", vec![format!("Promote rollout {where_}{at}?")]),
+            ArgoOp::FullPromote => (
+                "Full promote",
+                vec![
+                    format!("Fully promote rollout {where_}?"),
+                    "All traffic goes to the new version; the remaining steps are skipped.".into(),
+                ],
+            ),
+            ArgoOp::Abort => (
+                "Abort",
+                vec![
+                    format!("Abort rollout {where_}?"),
+                    "Traffic goes back to the stable version.".into(),
+                ],
+            ),
+            ArgoOp::Retry => ("Retry", vec![format!("Retry rollout {where_}'s aborted update?")]),
+        };
+        let mut lines = lines;
+        let typed = !matches!(op, ArgoOp::Refresh | ArgoOp::HardRefresh)
+            && crate::actions::is_production(&self.info.context);
+        let expect = typed.then(|| object.name.clone());
+        if let Some(expect) = &expect {
+            lines.push(String::new());
+            lines.push(format!(
+                "{} is a production context. Type {expect} to confirm.",
+                self.info.context
+            ));
+        }
+        self.dialog = Some(Dialog {
+            title: title.into(),
+            lines,
+            action: Action::Argo(object, op),
+            expect,
+            number: false,
+            ports: false,
+            input: String::new(),
+            prefilled: false,
+        });
+        vec![]
     }
 }
 

@@ -362,6 +362,118 @@ mod tests {
     }
 }
 
+/// The merge patch for an app operation, or why it doesn't apply.
+pub fn app_patch(app: &Value, op: model::feed::ArgoOp) -> Result<Value, String> {
+    use model::feed::ArgoOp;
+    let name = s(app, &["metadata", "name"]);
+    let running =
+        app["operation"].is_object() || s(app, &["status", "operationState", "phase"]) == "Running";
+    let version = app["metadata"]["resourceVersion"].clone();
+    let refresh = |kind: &str| serde_json::json!({"metadata": {"resourceVersion": version, "annotations": {"argocd.argoproj.io/refresh": kind}}});
+    match op {
+        ArgoOp::Refresh => Ok(refresh("normal")),
+        ArgoOp::HardRefresh => Ok(refresh("hard")),
+        ArgoOp::Sync => {
+            if running {
+                return Err(format!("an operation is already running on {name}"));
+            }
+            let spec = &app["spec"];
+            let mut sync = serde_json::json!({});
+            if let Some(sources) = spec["sources"].as_array().filter(|s| !s.is_empty()) {
+                // Each source's target, in order; one without is left to Argo CD's default.
+                let revisions: Vec<Value> = sources
+                    .iter()
+                    .map(|src| Value::String(s(src, &["targetRevision"]).to_string()))
+                    .collect();
+                sync["revisions"] = revisions.into();
+            } else if !s(spec, &["source", "targetRevision"]).is_empty() {
+                sync["revision"] = s(spec, &["source", "targetRevision"]).into();
+            }
+            let policy = &spec["syncPolicy"];
+            sync["prune"] = (policy["automated"]["prune"] == true).into();
+            if policy["syncOptions"].is_array() {
+                sync["syncOptions"] = policy["syncOptions"].clone();
+            }
+            let mut operation =
+                serde_json::json!({"initiatedBy": {"username": "k9s-rs"}, "sync": sync});
+            if policy["retry"].is_object() {
+                operation["retry"] = policy["retry"].clone();
+            }
+            Ok(
+                serde_json::json!({"metadata": {"resourceVersion": version}, "operation": operation}),
+            )
+        }
+        ArgoOp::Terminate => {
+            if !running {
+                return Err(format!("no operation is running on {name}"));
+            }
+            Ok(
+                serde_json::json!({"metadata": {"resourceVersion": version}, "status": {"operationState": {"phase": "Terminating"}}}),
+            )
+        }
+        _ => Err("not an app operation".into()),
+    }
+}
+
+/// The merge patch for a Rollout operation (spec and status parts), or why
+/// it doesn't apply.
+pub fn rollout_patch(
+    ro: &Value,
+    op: model::feed::ArgoOp,
+) -> Result<(Option<Value>, Value), String> {
+    use model::feed::ArgoOp;
+    let name = s(ro, &["metadata", "name"]);
+    let st = &ro["status"];
+    let aborted = st["abort"] == true;
+    let paused_by_hand = ro["spec"]["paused"] == true;
+    let paused = paused_by_hand
+        || st["pauseConditions"].as_array().is_some_and(|p| !p.is_empty())
+        || s(st, &["phase"]) == "Paused";
+    let updating = paused
+        || s(st, &["phase"]) == "Progressing"
+        || st["currentStepIndex"].as_u64().is_some_and(|i| {
+            ro["spec"]["strategy"]["canary"]["steps"]
+                .as_array()
+                .is_some_and(|steps| (i as usize) < steps.len())
+        });
+    match op {
+        ArgoOp::Promote | ArgoOp::FullPromote if aborted => {
+            Err(format!("{name} is aborted; retry it first"))
+        }
+        ArgoOp::Promote if !paused => Err(format!("{name} isn't paused")),
+        ArgoOp::Promote => {
+            let spec = paused_by_hand.then(|| serde_json::json!({"spec": {"paused": false}}));
+            Ok((spec, serde_json::json!({"status": {"pauseConditions": null}})))
+        }
+        ArgoOp::FullPromote if !updating => Err(format!("{name} has no update to promote")),
+        ArgoOp::FullPromote => Ok((None, serde_json::json!({"status": {"promoteFull": true}}))),
+        ArgoOp::Abort if aborted => Err(format!("{name} is aborted already")),
+        ArgoOp::Abort if !updating => Err(format!("{name} has no update to abort")),
+        ArgoOp::Abort => Ok((None, serde_json::json!({"status": {"abort": true}}))),
+        ArgoOp::Retry if !aborted => Err(format!("{name} isn't aborted")),
+        ArgoOp::Retry => Ok((None, serde_json::json!({"status": {"abort": false}}))),
+        _ => Err("not a rollout operation".into()),
+    }
+}
+
+/// What the request reads as afterwards.
+pub fn op_message(op: model::feed::ArgoOp, name: &str, ro: Option<&Value>) -> String {
+    use model::feed::ArgoOp;
+    match op {
+        ArgoOp::Refresh => format!("Asked Argo CD to refresh {name}"),
+        ArgoOp::HardRefresh => format!("Asked Argo CD to hard-refresh {name}"),
+        ArgoOp::Sync => format!("Sync of {name} requested"),
+        ArgoOp::Terminate => format!("Asked Argo CD to terminate the sync of {name}"),
+        ArgoOp::Promote => match ro.and_then(canary_progress) {
+            Some((step, weight)) => format!("Promoted {name} past step {step} ({weight})"),
+            None => format!("Promoted {name}"),
+        },
+        ArgoOp::FullPromote => format!("Fully promoted {name}: all traffic to the new version"),
+        ArgoOp::Abort => format!("Aborted {name}: traffic back to the stable version"),
+        ArgoOp::Retry => format!("Retrying {name}"),
+    }
+}
+
 /// One field Argo CD set whose live value differs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Change {
@@ -568,6 +680,72 @@ pub fn drift_lines(what: &str, secret: bool, result: Result<Vec<Change>, String>
         }
     }
     out
+}
+
+#[cfg(test)]
+mod op_tests {
+    use super::*;
+    use model::feed::ArgoOp;
+    use serde_json::json;
+
+    #[test]
+    fn sync_targets_each_source_prunes_as_auto_sync_does_and_waits_for_running_ones() {
+        let app = json!({"metadata": {"name": "web", "resourceVersion": "7"},
+            "spec": {"source": {"targetRevision": "main"}, "syncPolicy": {"syncOptions": ["CreateNamespace=true"]}}});
+        let p = app_patch(&app, ArgoOp::Sync).unwrap();
+        assert_eq!(
+            p["operation"]["sync"],
+            json!({"revision": "main", "prune": false, "syncOptions": ["CreateNamespace=true"]})
+        );
+        assert_eq!(p["metadata"]["resourceVersion"], "7");
+        let mut busy = app.clone();
+        busy["status"] = json!({"operationState": {"phase": "Running"}});
+        assert_eq!(
+            app_patch(&busy, ArgoOp::Sync).unwrap_err(),
+            "an operation is already running on web"
+        );
+        assert!(app_patch(&busy, ArgoOp::Terminate).is_ok());
+        assert_eq!(
+            app_patch(&app, ArgoOp::Terminate).unwrap_err(),
+            "no operation is running on web"
+        );
+        assert_eq!(
+            app_patch(&app, ArgoOp::HardRefresh).unwrap()["metadata"]["annotations"]["argocd.argoproj.io/refresh"],
+            "hard"
+        );
+    }
+
+    #[test]
+    fn rollout_operations_are_refused_when_they_dont_apply() {
+        let paused = json!({"metadata": {"name": "web"}, "spec": {"strategy": {"canary": {"steps": [{"pause": {}}]}}},
+            "status": {"phase": "Paused", "currentStepIndex": 0, "pauseConditions": [{"reason": "CanaryPauseStep"}]}});
+        assert_eq!(
+            rollout_patch(&paused, ArgoOp::Promote).unwrap().1,
+            json!({"status": {"pauseConditions": null}})
+        );
+        assert_eq!(rollout_patch(&paused, ArgoOp::Retry).unwrap_err(), "web isn't aborted");
+        let healthy = json!({"metadata": {"name": "web"}, "status": {"phase": "Healthy"}});
+        assert_eq!(rollout_patch(&healthy, ArgoOp::Promote).unwrap_err(), "web isn't paused");
+        assert_eq!(
+            rollout_patch(&healthy, ArgoOp::Abort).unwrap_err(),
+            "web has no update to abort"
+        );
+        let aborted =
+            json!({"metadata": {"name": "web"}, "status": {"abort": true, "phase": "Degraded"}});
+        assert_eq!(
+            rollout_patch(&aborted, ArgoOp::Promote).unwrap_err(),
+            "web is aborted; retry it first"
+        );
+        assert_eq!(
+            rollout_patch(&aborted, ArgoOp::Retry).unwrap().1,
+            json!({"status": {"abort": false}})
+        );
+        let by_hand = json!({"metadata": {"name": "web"}, "spec": {"paused": true}, "status": {"phase": "Paused"}});
+        assert_eq!(
+            rollout_patch(&by_hand, ArgoOp::Promote).unwrap().0,
+            Some(json!({"spec": {"paused": false}}))
+        );
+    }
 }
 
 #[cfg(test)]

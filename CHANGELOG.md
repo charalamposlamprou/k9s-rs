@@ -6,6 +6,11 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- Argo CD app actions: `r` refresh, `R` hard refresh, `s` sync, `t`
+  terminate. Argo Rollout actions: `p` promote, `ctrl-p` full promote, `a`
+  abort, `r` retry. Each asks first and is refused when it doesn't apply.
+
 ## [0.8.4] - 2026-12-26
 
 ### Added

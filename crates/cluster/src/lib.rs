@@ -10,9 +10,9 @@ use anyhow::Result;
 use async_trait::async_trait;
 use futures::stream::BoxStream;
 use model::feed::{
-    Access, AccessCheck, AppResources, ArgoDeploy, ClusterInfo, Explained, HelmDoc, HelmRelease,
-    LogEvent, LogRequest, Metric, MetricsOf, ObjectRef, Revision, Rollback, Scope, Usage,
-    WatchEvent, XrayNode,
+    Access, AccessCheck, AppResources, ArgoDeploy, ArgoOp, ClusterInfo, Explained, HelmDoc,
+    HelmRelease, LogEvent, LogRequest, Metric, MetricsOf, ObjectRef, Revision, Rollback, Scope,
+    Usage, WatchEvent, XrayNode,
 };
 use model::kinds::KindInfo;
 
@@ -34,6 +34,11 @@ pub trait Cluster: Send + Sync {
 
     /// The object as YAML. Secret data stays base64 unless `decode`.
     async fn yaml(&self, object: &ObjectRef, decode: bool) -> Result<String>;
+
+    /// Asks Argo CD (an app) or Argo Rollouts (a rollout) to act; refused
+    /// when it doesn't apply, checked again right before the change. The
+    /// answer says what was requested.
+    async fn argo_op(&self, object: &ObjectRef, op: ArgoOp) -> Result<String>;
 
     /// What changed outside git on one of an app's resources, as a document.
     async fn drift(&self, app: &ObjectRef, resource: &ObjectRef) -> Result<Vec<String>>;

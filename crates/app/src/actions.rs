@@ -23,6 +23,7 @@ pub enum Action {
         on: bool,
     },
     Trigger(ObjectRef),
+    Argo(ObjectRef, model::feed::ArgoOp),
     Rollback(ObjectRef, model::feed::Rollback),
     Browse {
         namespace: String,
@@ -468,6 +469,7 @@ impl App {
             Action::Restart(object) => vec![Effect::Restart { id, object }],
             Action::Cordon { node, on } => vec![Effect::Cordon { id, node, on }],
             Action::Trigger(object) => vec![Effect::Trigger { id, object }],
+            Action::Argo(object, op) => vec![Effect::ArgoOp { id, object, op }],
             Action::Rollback(object, plan) => vec![Effect::Rollback { id, object, plan }],
             Action::Browse { namespace, pvc } => vec![Effect::Browse { namespace, pvc }],
             Action::Drain(node) => vec![Effect::Drain { id, node }],

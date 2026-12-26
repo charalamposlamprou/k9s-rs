@@ -1740,3 +1740,33 @@ async fn d_on_an_apps_resource_shows_its_drift_and_diff_says_where_it_works() {
     let Some(app::View::Text(t)) = h.app.stack.last() else { panic!("a text view") };
     assert!(!t.loading && t.lines.len() == 5);
 }
+
+#[tokio::test]
+async fn argo_apps_sync_and_rollouts_promote_after_asking_unless_read_only() {
+    let fake = fake::demo();
+    let mut h = on("kind-dev", fake.clone(), false).await;
+    h.command("app argocd").await;
+    h.typed("/cart").await;
+    h.press(Code::Enter).await;
+    h.typed("s").await;
+    let d = h.app.dialog.as_ref().expect("a dialog");
+    assert_eq!(
+        d.lines[0],
+        "Sync OutOfSync app argocd/shop-cart to each source's targetRevision? prune: off"
+    );
+    h.typed("y").await;
+    h.command("ro shop").await;
+    h.typed("p").await;
+    assert_eq!(
+        h.app.dialog.as_ref().unwrap().lines[0],
+        "Promote rollout shop/checkout-canary past step 1/4 (20%)?"
+    );
+    h.typed("y").await;
+    assert_eq!(fake.node_calls(), ["Sync shop-cart", "Promote checkout-canary"]);
+
+    let mut ro = on("kind-dev", fake::demo(), true).await;
+    ro.command("ro shop").await;
+    ro.typed("a").await;
+    assert!(ro.app.dialog.is_none());
+    assert_eq!(ro.app.flash.as_ref().unwrap().text, "kind-dev is read-only: nothing is changed");
+}
