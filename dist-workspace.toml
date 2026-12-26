@@ -1,7 +1,7 @@
 [workspace]
 members = ["cargo:."]
 
-# cargo-dist: a vX.Y.Z tag builds the targets below, publishes a GitHub
+# cargo-dist: each release builds the targets below, publishes a GitHub
 # release with the archives and a shell installer, and generates a Homebrew
 # formula. Our publish-homebrew job commits that formula to Formula/ in this
 # repo, which is then a tap:
@@ -13,7 +13,10 @@ ci = "github"
 # No Windows: the shell hand-off uses Unix terminal APIs.
 installers = ["shell", "homebrew"]
 publish-jobs = ["./publish-homebrew"]
-# Releases start from a pushed tag; pull requests don't run release.yml.
+# Releases are started by release-on-merge.yml, which pushes the tag and then
+# dispatches release.yml (a tag pushed with GITHUB_TOKEN can't trigger a
+# workflow; a dispatch can). Pull requests don't run release.yml.
+dispatch-releases = true
 pr-run-mode = "skip"
 targets = [
   "aarch64-apple-darwin",
