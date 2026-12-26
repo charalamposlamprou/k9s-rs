@@ -58,11 +58,33 @@ pub struct Cli {
 pub enum Command {
     /// Pick a context first, then connect.
     Ctx,
+    /// Print what is wrong with an object (the `X` report) and exit: 0
+    /// nothing found, 1 findings, 2 an error. Always read-only.
+    Explain {
+        /// `kind/name` with any resource name or short name (`deploy/web`,
+        /// `no/worker-1`); a bare name is a pod.
+        #[arg(required_unless_present = "all")]
+        target: Option<String>,
+        /// Every pod of the namespace, one report each.
+        #[arg(long, conflicts_with = "target")]
+        all: bool,
+        /// Colour the report: on a terminal (auto, unless NO_COLOR is set),
+        /// always or never.
+        #[arg(long, value_enum, default_value_t = ColorWhen::Auto)]
+        color: ColorWhen,
+    },
     /// Print a shell completion script.
     Completion {
         #[arg(value_enum)]
         shell: clap_complete::Shell,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum ColorWhen {
+    Auto,
+    Always,
+    Never,
 }
 
 /// Writes the completion script for `k9s-rs` in `shell` to `out`.

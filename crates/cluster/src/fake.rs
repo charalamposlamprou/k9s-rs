@@ -12,8 +12,8 @@ use tokio::sync::broadcast;
 use tokio_stream::wrappers::BroadcastStream;
 
 use model::feed::{
-    ClusterInfo, LogEvent, LogRequest, Metric, MetricsOf, ObjectRef, Rollback, Scope, Usage,
-    WatchEvent,
+    ClusterInfo, Explained, LogEvent, LogRequest, Metric, MetricsOf, ObjectRef, Rollback, Scope,
+    Usage, WatchEvent,
 };
 use model::kinds::KindInfo;
 use model::table::Row;
@@ -214,6 +214,22 @@ impl Cluster for FakeCluster {
     async fn yaml(&self, object: &ObjectRef, _decode: bool) -> Result<String> {
         let s = self.state.lock().unwrap();
         s.yamls.get(object).cloned().ok_or_else(|| anyhow!("{} not found", object.name))
+    }
+
+    /// A fixed report: one finding on any object.
+    async fn explain(&self, object: &ObjectRef) -> Result<Explained> {
+        let lines = [
+            format!(
+                "explain {}/{} · 1 finding",
+                object.kind.split('.').next().unwrap_or(""),
+                object.name
+            ),
+            format!("{} is CrashLoopBackOff on node node-1, 0/1 ready", object.name),
+            String::new(),
+            "Containers (1)".into(),
+            "  ✗ container app is crash looping: Error, exit code 1, 7 restarts".into(),
+        ];
+        Ok(Explained { findings: 1, lines: lines.to_vec() })
     }
 
     async fn edit_source(&self, object: &ObjectRef) -> Result<String> {

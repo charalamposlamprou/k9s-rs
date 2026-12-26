@@ -6,6 +6,11 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- `X` explains what is wrong with an object, worst first, with the recent
+  warning events as evidence; `k9s-rs explain` prints the same report and
+  exits 0, 1 or 2.
+
 ## [0.4.29] - 2026-12-26
 
 ### Added

@@ -2,6 +2,7 @@
 
 mod describe;
 mod discovery;
+mod explain;
 mod logs;
 mod quantity;
 mod watch;
@@ -13,8 +14,8 @@ use futures::stream::BoxStream;
 use kube::Client;
 use kube::config::{Config, KubeConfigOptions, Kubeconfig};
 use model::feed::{
-    ClusterInfo, LogEvent, LogRequest, Metric, MetricsOf, ObjectRef, Rollback, Scope, Usage,
-    WatchEvent,
+    ClusterInfo, Explained, LogEvent, LogRequest, Metric, MetricsOf, ObjectRef, Rollback, Scope,
+    Usage, WatchEvent,
 };
 use model::kinds::{KindInfo, Registry};
 use std::path::Path;
@@ -90,6 +91,15 @@ impl KubeCluster {
     pub fn default_namespace(&self) -> &str {
         &self.namespace
     }
+
+    /// The names of the pods in `namespace`, sorted (`k9s-rs explain --all`).
+    pub async fn pod_names(&self, namespace: &str) -> Result<Vec<String>> {
+        let pods = self.list_json(&format!("/api/v1/namespaces/{namespace}/pods")).await?;
+        let mut names: Vec<String> =
+            pods.iter().filter_map(|p| p["metadata"]["name"].as_str().map(String::from)).collect();
+        names.sort();
+        Ok(names)
+    }
 }
 
 impl KubeCluster {
@@ -100,6 +110,158 @@ impl KubeCluster {
             name: service.into(),
         };
         self.get(&object).await
+    }
+
+    /// `items` of a list at `uri`.
+    async fn list_json(&self, uri: &str) -> Result<Vec<serde_json::Value>> {
+        let request = http::Request::get(uri).body(Vec::new())?;
+        let list: serde_json::Value = self.client.request(request).await?;
+        Ok(list["items"].as_array().cloned().unwrap_or_default())
+    }
+
+    /// What explain reads about `object`: its pods (or a CronJob's newest
+    /// run's), nodes when one can't be scheduled, claims, events, and the
+    /// last output of crashed containers. Lists that fail leave gaps.
+    async fn explain_facts(&self, object: serde_json::Value) -> Result<explain::Facts> {
+        let kind = object["kind"].as_str().unwrap_or_default().to_string();
+        let ns = object["metadata"]["namespace"].as_str().unwrap_or_default().to_string();
+        let mut facts = explain::Facts { now: now(), ..Default::default() };
+        let pods_of = |selector: Option<String>| {
+            let ns = ns.clone();
+            async move {
+                let Some(selector) = selector else { return Vec::new() };
+                let uri = format!(
+                    "/api/v1/namespaces/{ns}/pods?labelSelector={}",
+                    watch::encode(&selector)
+                );
+                self.list_json(&uri).await.unwrap_or_default()
+            }
+        };
+        match kind.as_str() {
+            "Deployment" | "StatefulSet" | "DaemonSet" | "ReplicaSet" | "Job" => {
+                facts.pods = pods_of(selector_of(&object)).await;
+            }
+            "CronJob" => {
+                let uid = object["metadata"]["uid"].clone();
+                let jobs = self
+                    .list_json(&format!("/apis/batch/v1/namespaces/{ns}/jobs"))
+                    .await
+                    .unwrap_or_default();
+                facts.jobs = jobs
+                    .into_iter()
+                    .filter(|j| {
+                        j["metadata"]["ownerReferences"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .any(|o| o["uid"] == uid)
+                    })
+                    .collect();
+                let newest = facts
+                    .jobs
+                    .iter()
+                    .max_by_key(|j| j["metadata"]["creationTimestamp"].as_str().map(String::from));
+                if let Some(job) = newest {
+                    facts.pods = pods_of(selector_of(job)).await;
+                }
+            }
+            _ => {}
+        }
+        let examined: Vec<serde_json::Value> =
+            if kind == "Pod" { vec![object.clone()] } else { facts.pods.clone() };
+
+        let unscheduled = examined.iter().any(|p| {
+            p["status"]["conditions"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|c| c["type"] == "PodScheduled" && c["status"] == "False")
+        });
+        if unscheduled {
+            facts.nodes = self.list_json("/api/v1/nodes").await.unwrap_or_default();
+        }
+
+        let mut claims: Vec<String> = examined
+            .iter()
+            .flat_map(|p| p["spec"]["volumes"].as_array().cloned().unwrap_or_default())
+            .filter_map(|v| v["persistentVolumeClaim"]["claimName"].as_str().map(String::from))
+            .collect();
+        claims.sort();
+        claims.dedup();
+        for claim in claims.iter().take(10) {
+            let request = http::Request::get(format!(
+                "/api/v1/namespaces/{ns}/persistentvolumeclaims/{claim}"
+            ))
+            .body(Vec::new())?;
+            if let Ok(c) = self.client.request::<serde_json::Value>(request).await {
+                facts.claims.push(c);
+            }
+        }
+
+        facts.events = if ns.is_empty() {
+            let name = object["metadata"]["name"].as_str().unwrap_or_default();
+            let selector =
+                watch::encode(&format!("involvedObject.kind={kind},involvedObject.name={name}"));
+            self.list_json(&format!("/api/v1/events?fieldSelector={selector}"))
+                .await
+                .unwrap_or_default()
+        } else {
+            let mut uids: Vec<serde_json::Value> = vec![object["metadata"]["uid"].clone()];
+            for o in examined.iter().chain(&facts.claims).chain(&facts.jobs) {
+                uids.push(o["metadata"]["uid"].clone());
+            }
+            let all = self
+                .list_json(&format!("/api/v1/namespaces/{ns}/events"))
+                .await
+                .unwrap_or_default();
+            all.into_iter().filter(|e| uids.contains(&e["involvedObject"]["uid"])).collect()
+        }
+        .iter()
+        .map(|e| {
+            let what = format!(
+                "{}/{}",
+                e["involvedObject"]["kind"].as_str().unwrap_or_default().to_lowercase(),
+                e["involvedObject"]["name"].as_str().unwrap_or_default()
+            );
+            (what, event_line(e))
+        })
+        .collect();
+
+        // The last lines of crashed, failed or recently restarted containers.
+        'pods: for pod in &examined {
+            let name = pod["metadata"]["name"].as_str().unwrap_or_default();
+            let statuses = ["initContainerStatuses", "containerStatuses"]
+                .iter()
+                .flat_map(|k| pod["status"][*k].as_array().cloned().unwrap_or_default());
+            for status in statuses {
+                let crashing = status["state"]["waiting"]["reason"] == "CrashLoopBackOff";
+                let failed =
+                    status["state"]["terminated"]["exitCode"].as_i64().is_some_and(|c| c != 0);
+                let restarted = status["restartCount"].as_i64().unwrap_or(0) > 0
+                    && status["lastState"]["terminated"].is_object();
+                if !(crashing || failed || restarted) {
+                    continue;
+                }
+                if facts.output.len() >= 3 {
+                    break 'pods;
+                }
+                let container = status["name"].as_str().unwrap_or_default();
+                let previous = !failed;
+                let uri = format!(
+                    "/api/v1/namespaces/{ns}/pods/{name}/log?container={container}&tailLines=5&limitBytes=4096&previous={previous}"
+                );
+                let Ok(request) = http::Request::get(uri).body(Vec::new()) else { continue };
+                if let Ok(text) = self.client.request_text(request).await {
+                    facts.output.push(explain::Output {
+                        pod: name.to_string(),
+                        container: container.to_string(),
+                        lines: text.lines().map(String::from).collect(),
+                    });
+                }
+            }
+        }
+        facts.object = object;
+        Ok(facts)
     }
 
     /// The ReplicaSets a Deployment owns.
@@ -361,6 +523,13 @@ impl Cluster for KubeCluster {
             Vec::new()
         });
         Ok(describe::describe(&value, &events, now()))
+    }
+
+    async fn explain(&self, object: &ObjectRef) -> Result<Explained> {
+        let value = self.get(object).await?;
+        let facts = self.explain_facts(value).await?;
+        let report = explain::explain(&facts);
+        Ok(Explained { findings: report.count(), lines: report.lines() })
     }
 
     async fn edit_source(&self, object: &ObjectRef) -> Result<String> {

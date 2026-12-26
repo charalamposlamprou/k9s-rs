@@ -72,6 +72,13 @@ pub struct ClusterInfo {
     pub server_version: String,
 }
 
+/// An explain report (`X`): the lines as shown, and how many findings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Explained {
+    pub findings: usize,
+    pub lines: Vec<String>,
+}
+
 /// Where `ctrl-l` would take a Deployment: the revision before the current
 /// one and the images it ran.
 #[derive(Debug, Clone, PartialEq, Eq)]

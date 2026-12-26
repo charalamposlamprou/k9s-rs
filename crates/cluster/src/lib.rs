@@ -10,8 +10,8 @@ use anyhow::Result;
 use async_trait::async_trait;
 use futures::stream::BoxStream;
 use model::feed::{
-    ClusterInfo, LogEvent, LogRequest, Metric, MetricsOf, ObjectRef, Rollback, Scope, Usage,
-    WatchEvent,
+    ClusterInfo, Explained, LogEvent, LogRequest, Metric, MetricsOf, ObjectRef, Rollback, Scope,
+    Usage, WatchEvent,
 };
 use model::kinds::KindInfo;
 
@@ -33,6 +33,9 @@ pub trait Cluster: Send + Sync {
 
     /// The object as YAML. Secret data stays base64 unless `decode`.
     async fn yaml(&self, object: &ObjectRef, decode: bool) -> Result<String>;
+
+    /// What is wrong with the object, worst first (`X`).
+    async fn explain(&self, object: &ObjectRef) -> Result<Explained>;
 
     /// The object as YAML to edit: everything but managed fields, nothing
     /// hidden (it goes to the user's own editor, as with `kubectl edit`).

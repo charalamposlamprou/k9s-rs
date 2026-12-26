@@ -100,6 +100,7 @@ fn text_title(view: &TextView, theme: &Theme) -> Line<'static> {
         TextKind::Describe => "Describe",
         TextKind::Yaml => "YAML",
         TextKind::Help => "Help",
+        TextKind::Explain => "Explain",
     };
     let mut spans = vec![Span::raw(" "), Span::styled(name, Theme::bold(theme.title))];
     if let Some(object) = &view.object {
