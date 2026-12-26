@@ -257,6 +257,217 @@ pub fn builtin_kinds() -> Vec<KindInfo> {
     ]
 }
 
+/// A small shop cluster with healthy and broken pods, used by app tests and
+/// view snapshots.
+pub fn demo() -> FakeCluster {
+    let pod =
+        |name: &str, ready: &str, status: &str, restarts: &str, ip: &str, node: &str, age: &str| {
+            let cells = [name, ready, status, restarts, ip, node, age]
+                .map(String::from)
+                .to_vec();
+            Row::new(format!("uid-{name}"), Some("shop".into()), name, cells)
+        };
+    let pods = vec![
+        pod(
+            "api-7f9c6d-2xk4q",
+            "1/1",
+            "Running",
+            "0",
+            "10.244.0.12",
+            "kind-worker",
+            "3h",
+        ),
+        pod(
+            "api-7f9c6d-9mzpt",
+            "1/1",
+            "Running",
+            "0",
+            "10.244.0.13",
+            "kind-worker2",
+            "3h",
+        ),
+        pod(
+            "cart-5d8b7c-hq2lx",
+            "0/1",
+            "CrashLoopBackOff",
+            "27",
+            "10.244.0.21",
+            "kind-worker",
+            "2h",
+        ),
+        pod(
+            "checkout-6c4f9b-lw8rd",
+            "0/1",
+            "ImagePullBackOff",
+            "0",
+            "10.244.0.22",
+            "kind-worker2",
+            "2h",
+        ),
+        pod(
+            "db-0",
+            "2/2",
+            "Running",
+            "0",
+            "10.244.0.30",
+            "kind-worker",
+            "5h",
+        ),
+        pod(
+            "gateway-84d5c7-p7v2n",
+            "1/1",
+            "Running",
+            "1",
+            "10.244.0.14",
+            "kind-worker2",
+            "3h",
+        ),
+        pod(
+            "migrate-28411-zq9fj",
+            "0/1",
+            "Completed",
+            "0",
+            "10.244.0.40",
+            "kind-worker",
+            "1h",
+        ),
+        pod(
+            "payments-77bd4f-k3m8s",
+            "0/1",
+            "Pending",
+            "0",
+            "<none>",
+            "<none>",
+            "12m",
+        ),
+        pod(
+            "report-28411-x8c2d",
+            "0/1",
+            "Error",
+            "0",
+            "10.244.0.41",
+            "kind-worker2",
+            "1h",
+        ),
+        pod(
+            "search-9c7d5f-m2wq7",
+            "0/1",
+            "OOMKilled",
+            "4",
+            "10.244.0.23",
+            "kind-worker",
+            "40m",
+        ),
+        pod(
+            "web-5f6d8c-7tq9b",
+            "1/1",
+            "Running",
+            "0",
+            "10.244.0.15",
+            "kind-worker",
+            "3h",
+        ),
+        pod(
+            "web-5f6d8c-rx4hn",
+            "1/1",
+            "Running",
+            "0",
+            "10.244.0.16",
+            "kind-worker2",
+            "3h",
+        ),
+    ];
+    let mut dns = pod(
+        "coredns-6f6b679f8f-x2v9d",
+        "1/1",
+        "Running",
+        "0",
+        "10.244.0.2",
+        "kind-control-plane",
+        "6h",
+    );
+    dns.namespace = Some("kube-system".into());
+    dns.uid = "uid-coredns".into();
+    let mut all_pods = pods;
+    all_pods.push(dns);
+
+    let ns = |name: &str| {
+        Row::new(
+            format!("uid-ns-{name}"),
+            None,
+            name,
+            vec![name.into(), "Active".into(), "6h".into()],
+        )
+    };
+    let deploy = |name: &str, ready: &str| {
+        Row::new(
+            format!("uid-dp-{name}"),
+            Some("shop".into()),
+            name,
+            vec![
+                name.into(),
+                ready.into(),
+                "2".into(),
+                "2".into(),
+                "3h".into(),
+            ],
+        )
+    };
+    let secret_ref = ObjectRef {
+        kind: "secrets".into(),
+        namespace: Some("shop".into()),
+        name: "db-creds".into(),
+    };
+    let web = ObjectRef {
+        kind: "pods".into(),
+        namespace: Some("shop".into()),
+        name: "web-5f6d8c-7tq9b".into(),
+    };
+    FakeCluster::new()
+        .with_info(ClusterInfo {
+            context: "kind-dev".into(),
+            cluster: "kind-dev".into(),
+            user: "kind-dev".into(),
+            server_version: "v1.31.0".into(),
+        })
+        .with_usage(Usage { cpu: 12, mem: 41 })
+        .with_kinds(builtin_kinds())
+        .with_table("pods", &["NAME", "READY", "STATUS", "RESTARTS", "IP", "NODE", "AGE"], all_pods)
+        .with_table("namespaces", &["NAME", "STATUS", "AGE"], vec![ns("default"), ns("kube-system"), ns("shop")])
+        .with_table(
+            "deployments.apps",
+            &["NAME", "READY", "UP-TO-DATE", "AVAILABLE", "AGE"],
+            vec![deploy("api", "2/2"), deploy("cart", "0/1"), deploy("web", "2/2")],
+        )
+        .with_table(
+            "secrets",
+            &["NAME", "TYPE", "DATA", "AGE"],
+            vec![Row::new("uid-secret", Some("shop".into()), "db-creds", vec!["db-creds".into(), "Opaque".into(), "1".into(), "5h".into()])],
+        )
+        .with_describe(
+            web.clone(),
+            "Name:         web-5f6d8c-7tq9b\nNamespace:    shop\nNode:         kind-worker/172.18.0.3\nStatus:       Running\nIP:           10.244.0.15\nContainers:\n  web:\n    Image:      nginx:1.27\n    State:      Running\n    Ready:      True\n    Restarts:   0\nEvents:       <none>",
+        )
+        .with_yaml(
+            web,
+            "apiVersion: v1\nkind: Pod\nmetadata:\n  name: web-5f6d8c-7tq9b\n  namespace: shop\nspec:\n  containers:\n  - image: nginx:1.27\n    name: web\nstatus:\n  phase: Running",
+        )
+        .with_yaml(secret_ref, "apiVersion: v1\nkind: Secret\nmetadata:\n  name: db-creds\n  namespace: shop\ndata:\n  password: '********'\ntype: Opaque")
+        .with_containers("shop", "db-0", &["postgres", "metrics"])
+        .with_containers("shop", "web-5f6d8c-7tq9b", &["web"])
+        .with_logs(
+            "shop",
+            "web-5f6d8c-7tq9b",
+            "web",
+            &[
+                "2026-12-26T10:00:00.000000000Z INFO starting nginx",
+                "2026-12-26T10:00:01.000000000Z INFO listening on :80",
+                "2026-12-26T10:05:12.000000000Z WARN slow upstream: 1200ms",
+                "2026-12-26T10:06:40.000000000Z ERROR upstream timed out",
+            ],
+        )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
