@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.8.10] - 2026-12-26
+
 ### Added
 - Credential plugins never prompt (`interactiveMode: Never` in memory). When
   one fails, k9s-rs stays on the context, says what to run (`run aws sso
@@ -448,7 +450,8 @@ All notable changes to this project are documented here. The format follows
   that carry response bodies or headers are capped whatever `K9SRS_LOG`
   says.
 
-[Unreleased]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.9...HEAD
+[Unreleased]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.10...HEAD
+[0.8.10]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.9...v0.8.10
 [0.8.9]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.8...v0.8.9
 [0.8.8]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.7...v0.8.8
 [0.8.7]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.6...v0.8.7
