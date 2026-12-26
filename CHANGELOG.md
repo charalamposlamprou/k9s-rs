@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-26
+
 ### Added
 - `:applications` lists Argo CD Applications and `:rollouts` Argo Rollouts,
   with their own columns and colours; `enter` on a Rollout shows its pods.
@@ -374,7 +376,8 @@ All notable changes to this project are documented here. The format follows
   that carry response bodies or headers are capped whatever `K9SRS_LOG`
   says.
 
-[Unreleased]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.7.4...HEAD
+[Unreleased]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.0...HEAD
+[0.8.0]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.7.4...v0.8.0
 [0.7.4]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.7.3...v0.7.4
 [0.7.3]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.7.2...v0.7.3
 [0.7.2]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.7.1...v0.7.2
