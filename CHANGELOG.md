@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.8.7] - 2026-12-26
+
 ### Added
 - `[[context]]` config sections, matched by glob on the context's name; the
   first section that sets a key wins. A context's `alias` (else a short name
@@ -423,7 +425,8 @@ All notable changes to this project are documented here. The format follows
   that carry response bodies or headers are capped whatever `K9SRS_LOG`
   says.
 
-[Unreleased]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.6...HEAD
+[Unreleased]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.7...HEAD
+[0.8.7]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.6...v0.8.7
 [0.8.6]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.5...v0.8.6
 [0.8.5]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.4...v0.8.5
 [0.8.4]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.3...v0.8.4
