@@ -1,0 +1,28 @@
+---
+source: crates/ui/src/tests.rs
+expression: t
+---
+ Context:  kind-dev  <0> all          <d>      Describe  <:>      Command       
+ Cluster:  kind-dev  <1> shop         <y>      YAML      </>      Filter        
+ User:     kind-dev  <2> default      <l>      Logs      <?>      Help          
+ k9s-rs:   0.1.0     <3> kube-system  <s>      Shell     <ctrl-z> Faults        
+ K8s Rev:  v1.31.0   <4> monitoring   <E>      Events    <esc>    Back          
+ CPU:      12%       <5> jobs         <ctrl-d> Delete    <ctrl-c> Quit          
+ MEM:      41%                                                                  
+┌─────────────────────────────── Pods(shop)[12] ───────────────────────────────┐
+│‹NAME↑                  IP           NODE          AGE                        │
+│ api-7f9c6d-2xk4q       10.244.0.12  kind-worker   3h                         │
+│ api-7f9c6d-9mzpt       10.244.0.13  kind-worker2  3h                         │
+│ cart-5d8b7c-hq2lx      10.244.0.21  kind-worker   2h                         │
+│ checkout-6c4f9b-lw8rd  10.244.0.22  kind-worker2  2h                         │
+│ db-0                   10.244.0.30  kind-worker   5h                         │
+│ gateway-84d5c7-p7v2n   10.244.0.14  kind-worker2  3h                         │
+│ migrate-28411-zq9fj    10.244.0.40  kind-worker   1h                         │
+│ payments-77bd4f-k3m8s  <none>       <none>        12m                        │
+│ report-28411-x8c2d     10.244.0.41  kind-worker2  1h                         │
+│ search-9c7d5f-m2wq7    10.244.0.23  kind-worker   40m                        │
+│ web-5f6d8c-7tq9b       10.244.0.15  kind-worker   3h                         │
+│ web-5f6d8c-rx4hn       10.244.0.16  kind-worker2  3h                         │
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘
+ <pods>

@@ -24,6 +24,8 @@ pub struct Layout {
     pub columns: Vec<Column>,
     /// Some columns did not fit: draw the `›` marker.
     pub hidden: bool,
+    /// Columns are scrolled out of sight on the left: draw `‹`.
+    pub skipped: bool,
 }
 
 impl Layout {
@@ -36,11 +38,37 @@ impl Layout {
 
 /// Fits `headers` whose widest cells are `content` into `width` cells.
 pub fn fit(headers: &[String], content: &[usize], width: usize) -> Layout {
+    fit_from(headers, content, width, 0)
+}
+
+/// A header without its sort arrow.
+fn bare(header: &str) -> &str {
+    header.trim_end_matches(['↑', '↓'])
+}
+
+/// Columns NAME and NAMESPACE stay put when the others scroll sideways.
+pub fn pinned(header: &str) -> bool {
+    let header = bare(header);
+    header.eq_ignore_ascii_case("NAME") || header.eq_ignore_ascii_case("NAMESPACE")
+}
+
+/// Like `fit`, with the first `skip` unpinned columns scrolled out of sight.
+pub fn fit_from(headers: &[String], content: &[usize], width: usize, skip: usize) -> Layout {
     let header = |i: usize| self::width(&headers[i]);
     let mut w: Vec<usize> =
         (0..headers.len()).map(|i| header(i).max(content.get(i).copied().unwrap_or(0))).collect();
-    let name = headers.iter().position(|h| h.eq_ignore_ascii_case("NAME")).unwrap_or(0);
-    let mut keep: Vec<usize> = (0..headers.len()).collect();
+    let name = headers.iter().position(|h| bare(h).eq_ignore_ascii_case("NAME")).unwrap_or(0);
+    let mut unpinned = 0;
+    let mut keep: Vec<usize> = (0..headers.len())
+        .filter(|&i| {
+            if pinned(&headers[i]) {
+                return true;
+            }
+            unpinned += 1;
+            unpinned > skip
+        })
+        .collect();
+    let skipped = skip > 0 && unpinned > 0;
     let mut hidden = false;
     let total = |keep: &[usize], w: &[usize]| {
         keep.iter().map(|&i| w[i]).sum::<usize>() + GAP * keep.len().saturating_sub(1)
@@ -86,6 +114,7 @@ pub fn fit(headers: &[String], content: &[usize], width: usize) -> Layout {
     Layout {
         columns: keep.into_iter().map(|index| Column { index, width: w[index] }).collect(),
         hidden,
+        skipped,
     }
 }
 
@@ -170,6 +199,25 @@ mod tests {
         let l = fit(&cols, &[20, 60, 5], 12);
         assert!(l.columns.iter().any(|c| c.index == 1), "NAME stays even when tiny");
         assert!(l.used() + MARKER_WIDTH <= 12);
+    }
+
+    #[test]
+    fn a_sort_arrow_keeps_name_pinned_and_cut_last() {
+        let cols = s(&["NAMESPACE", "NAME↑", "READY"]);
+        let l = fit(&cols, &[20, 60, 5], 40);
+        assert_eq!(l.columns.iter().map(|c| c.index).collect::<Vec<_>>(), [0, 1]);
+        assert_eq!(l.columns[1].width, 27, "NAME↑ is the name");
+        assert!(pinned("NAME↓"));
+    }
+
+    #[test]
+    fn scrolling_skips_unpinned_columns_and_keeps_name() {
+        let cols = s(&["NAMESPACE", "NAME", "READY", "STATUS", "AGE"]);
+        let l = fit_from(&cols, &[4, 8, 5, 10, 3], 120, 2);
+        let shown: Vec<usize> = l.columns.iter().map(|c| c.index).collect();
+        assert_eq!(shown, [0, 1, 4], "READY and STATUS scrolled away");
+        assert!(l.skipped && !l.hidden);
+        assert!(!fit(&cols, &[4, 8, 5, 10, 3], 120).skipped);
     }
 
     #[test]

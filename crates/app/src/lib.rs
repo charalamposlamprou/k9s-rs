@@ -742,6 +742,8 @@ impl App {
             (Code::Down, _) | (Code::Char('j'), false) => t.move_by(1),
             (Code::PageUp, _) | (Code::Char('b'), true) => t.page(-1),
             (Code::PageDown, _) | (Code::Char('f'), true) => t.page(1),
+            (Code::Left, _) => t.scroll_columns(-1),
+            (Code::Right, _) => t.scroll_columns(1),
             (Code::Home, _) | (Code::Char('g'), false) => t.top(),
             (Code::End, _) | (Code::Char('G'), false) => t.bottom(),
             (Code::Char(' '), false) => {
