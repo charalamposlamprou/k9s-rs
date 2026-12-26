@@ -189,6 +189,38 @@ fn job_from_cronjob(cronjob: &serde_json::Value, stamp: &str) -> Result<serde_js
     }))
 }
 
+/// The helper pod `b` starts: busybox with the claim read-only at /data,
+/// gone on its own after an hour if k9s-rs never deletes it.
+fn browse_pod_spec(pvc: &str, stamp: &str, node: Option<&str>) -> serde_json::Value {
+    let mut prefix = format!("k9s-rs-browse-{pvc}");
+    prefix.truncate(63 - stamp.len() - 1);
+    let mut pod = serde_json::json!({
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {
+            "name": format!("{}-{stamp}", prefix.trim_end_matches(['-', '.'])),
+            "labels": {"app.kubernetes.io/managed-by": "k9s-rs"}
+        },
+        "spec": {
+            "restartPolicy": "Never",
+            "activeDeadlineSeconds": 3600,
+            "terminationGracePeriodSeconds": 0,
+            "containers": [{
+                "name": "browse",
+                "image": "busybox:1.37",
+                "command": ["sleep", "3600"],
+                "workingDir": "/data",
+                "volumeMounts": [{"name": "data", "mountPath": "/data", "readOnly": true}]
+            }],
+            "volumes": [{"name": "data", "persistentVolumeClaim": {"claimName": pvc, "readOnly": true}}]
+        }
+    });
+    if let Some(node) = node {
+        pod["spec"]["nodeName"] = node.into();
+    }
+    pod
+}
+
 /// The pod port behind a service port: its `targetPort` as a number, or by
 /// name among the pod's container ports; no targetPort means the same port.
 fn service_target_port(svc: &serde_json::Value, pod: &serde_json::Value, port: u16) -> Option<u16> {
@@ -430,6 +462,63 @@ impl Cluster for KubeCluster {
             .flat_map(|c| c.ports.iter().flatten())
             .filter_map(|p| u16::try_from(p.container_port).ok())
             .collect())
+    }
+
+    async fn browse_pod(&self, namespace: &str, pvc: &str) -> Result<String> {
+        use k8s_openapi::api::core::v1::Pod;
+        let pods: kube::Api<Pod> = kube::Api::namespaced(self.client.clone(), namespace);
+        // A ReadWriteOnce claim can only be mounted on the node using it.
+        let node = pods
+            .list(&kube::api::ListParams::default().fields("status.phase=Running"))
+            .await?
+            .items
+            .into_iter()
+            .find(|p| {
+                let volumes = p.spec.as_ref().and_then(|s| s.volumes.as_ref());
+                volumes.into_iter().flatten().any(|v| {
+                    v.persistent_volume_claim.as_ref().is_some_and(|c| c.claim_name == pvc)
+                })
+            })
+            .and_then(|p| p.spec?.node_name);
+        let stamp = k8s_openapi::jiff::Timestamp::now().strftime("%H%M%S").to_string();
+        let pod: Pod = serde_json::from_value(browse_pod_spec(pvc, &stamp, node.as_deref()))?;
+        let name = pod.metadata.name.clone().unwrap_or_default();
+        pods.create(&kube::api::PostParams::default(), &pod)
+            .await
+            .with_context(|| format!("creating helper pod {name}"))?;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+        let why = loop {
+            let pod = pods.get(&name).await?;
+            let status = pod.status.unwrap_or_default();
+            if status.phase.as_deref() == Some("Running") {
+                return Ok(name);
+            }
+            let waiting = status
+                .container_statuses
+                .into_iter()
+                .flatten()
+                .find_map(|c| c.state?.waiting)
+                .map(|w| {
+                    format!("{}: {}", w.reason.unwrap_or_default(), w.message.unwrap_or_default())
+                });
+            if let Some(w) = &waiting
+                && (w.starts_with("ErrImagePull") || w.starts_with("ImagePullBackOff"))
+            {
+                break w.clone();
+            }
+            if tokio::time::Instant::now() > deadline {
+                let condition = status
+                    .conditions
+                    .into_iter()
+                    .flatten()
+                    .find_map(|c| c.message)
+                    .unwrap_or_else(|| "not running after 60s".into());
+                break waiting.unwrap_or(condition);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        };
+        let _ = pods.delete(&name, &kube::api::DeleteParams::default().grace_period(0)).await;
+        anyhow::bail!("helper pod {name}: {why}")
     }
 
     async fn service_ports(&self, namespace: &str, service: &str) -> Result<Vec<u16>> {
@@ -699,6 +788,18 @@ mod tests {
         assert!(
             rollback_plan(&paused, &[rs("4", "web:2")]).unwrap_err().to_string().contains("paused")
         );
+    }
+
+    #[test]
+    fn the_browse_pod_mounts_the_claim_read_only() {
+        let pod = browse_pod_spec("data-db-0", "120000", Some("node-1"));
+        assert_eq!(pod["metadata"]["name"], "k9s-rs-browse-data-db-0-120000");
+        assert_eq!(pod["spec"]["nodeName"], "node-1");
+        assert_eq!(pod["spec"]["volumes"][0]["persistentVolumeClaim"]["readOnly"], true);
+        assert_eq!(pod["spec"]["containers"][0]["volumeMounts"][0]["readOnly"], true);
+        let long = browse_pod_spec(&"x".repeat(80), "120000", None);
+        assert!(long["metadata"]["name"].as_str().unwrap().len() <= 63);
+        assert!(long["spec"]["nodeName"].is_null());
     }
 
     #[test]

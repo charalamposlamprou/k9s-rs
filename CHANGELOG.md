@@ -6,6 +6,15 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- `b` on a pvc browses it: a busybox helper pod mounts it read-only at
+  `/data`, a shell opens there, and the pod is deleted afterwards. The dev
+  cluster has an `uploads` claim.
+
+### Fixed
+- The flash after a long shell or edit no longer vanishes at once (the
+  missed clock ticks fired in a burst).
+
 ## [0.4.28] - 2026-12-26
 
 ### Added

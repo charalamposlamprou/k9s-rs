@@ -72,6 +72,11 @@ pub trait Cluster: Send + Sync {
     /// The ports the pod's containers declare.
     async fn ports(&self, namespace: &str, pod: &str) -> Result<Vec<u16>>;
 
+    /// Starts a helper pod with the claim mounted read-only at /data (on the
+    /// node of a running pod already using it), waits until it runs, and
+    /// returns its name. The caller deletes it.
+    async fn browse_pod(&self, namespace: &str, pvc: &str) -> Result<String>;
+
     /// The ports a service exposes.
     async fn service_ports(&self, namespace: &str, service: &str) -> Result<Vec<u16>>;
 

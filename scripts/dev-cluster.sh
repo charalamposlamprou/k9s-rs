@@ -35,6 +35,13 @@ spec:
       - {name: web, image: nginx:1.27-alpine}
 ---
 apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: {name: uploads, namespace: shop}
+spec:
+  accessModes: [ReadWriteOnce]
+  resources: {requests: {storage: 100Mi}}
+---
+apiVersion: v1
 kind: Service
 metadata: {name: web, namespace: shop}
 spec:

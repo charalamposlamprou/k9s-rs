@@ -118,6 +118,7 @@ Object contents, secrets included, are never written to it.
 | `u` / `r` (nodes) | cordon or uncordon / drain: cordon, evict every pod but DaemonSet and static ones, delete finished pods (asks first; drains are typed out in prod) |
 | `t` (cronjobs) | run it now: a Job `<cronjob>-manual-<time>` from its template, owned by it (asks first) |
 | `ctrl-l` (deployments) | roll back to the replica set with the highest earlier revision; the dialog names it and its images; refused when paused or if another rollout lands first |
+| `b` (pvcs) | browse the claim: a busybox pod mounts it read-only at `/data` (on the node already using it), a shell opens there, and the pod is deleted when you leave (asks first) |
 | `ctrl-k` | kill pods: delete with no grace period (asks first, like delete) |
 | `ctrl-d` | delete the marked rows, or the selected one (asks first; in a "prod" context, type the name or the count) |
 | `d`, `y` | describe, YAML |

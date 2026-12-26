@@ -24,6 +24,10 @@ pub enum Action {
     },
     Trigger(ObjectRef),
     Rollback(ObjectRef, model::feed::Rollback),
+    Browse {
+        namespace: String,
+        pvc: String,
+    },
     Drain(String),
     /// The ports are the dialog's input.
     Forward {
@@ -242,6 +246,35 @@ impl App {
         vec![]
     }
 
+    /// `b` on a pvc: ask before starting a helper pod to browse it.
+    pub(crate) fn ask_browse(&mut self) -> Vec<Effect> {
+        let Some(View::Table(view)) = self.stack.last() else { return vec![] };
+        let Some(row) = view.table.selected() else { return vec![] };
+        let (namespace, pvc) = (row.namespace.clone().unwrap_or_default(), row.name.clone());
+        if self.readonly {
+            self.flash_warn(format!(
+                "{} is read-only: no helper pod is started",
+                self.info.context
+            ));
+            return vec![];
+        }
+        self.dialog = Some(Dialog {
+            title: "Browse".into(),
+            lines: vec![
+                format!("Browse pvc {namespace}/{pvc}?"),
+                "A busybox pod mounts it read-only at /data and opens a shell;".into(),
+                "the pod is deleted when the shell ends.".into(),
+            ],
+            action: Action::Browse { namespace, pvc },
+            expect: None,
+            number: false,
+            ports: false,
+            input: String::new(),
+            prefilled: false,
+        });
+        vec![]
+    }
+
     /// `ctrl-l` on a deployment: first work out where it would go.
     pub(crate) fn ask_rollback(&mut self) -> Vec<Effect> {
         let Some(View::Table(view)) = self.stack.last() else { return vec![] };
@@ -436,6 +469,7 @@ impl App {
             Action::Cordon { node, on } => vec![Effect::Cordon { id, node, on }],
             Action::Trigger(object) => vec![Effect::Trigger { id, object }],
             Action::Rollback(object, plan) => vec![Effect::Rollback { id, object, plan }],
+            Action::Browse { namespace, pvc } => vec![Effect::Browse { namespace, pvc }],
             Action::Drain(node) => vec![Effect::Drain { id, node }],
             Action::Forward { namespace, pod, service } => {
                 let (local, remote) =

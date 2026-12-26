@@ -142,6 +142,12 @@ pub enum Effect {
     Edit {
         object: ObjectRef,
     },
+    /// Start a helper pod with the claim read-only, shell into it, and
+    /// delete it when the shell ends.
+    Browse {
+        namespace: String,
+        pvc: String,
+    },
     /// Hand the terminal to a shell in the container until it ends.
     Shell {
         namespace: String,
@@ -914,6 +920,12 @@ impl App {
                     if !self.readonly && kind.restartable() {
                         hints.push(("r", "Restart"));
                     }
+                    if !self.readonly
+                        && kind.plural == "persistentvolumeclaims"
+                        && kind.group.is_empty()
+                    {
+                        hints.push(("b", "Browse"));
+                    }
                     if !self.readonly && kind.plural == "cronjobs" && kind.group == "batch" {
                         hints.push(("t", "Trigger"));
                     }
@@ -1083,6 +1095,9 @@ impl App {
             (Code::Char('u'), false) if view_is_nodes(&view.source) => return self.ask_cordon(),
             (Code::Char('t'), false) if view_is_cronjobs(&view.source) => {
                 return self.ask_trigger();
+            }
+            (Code::Char('b'), false) if view_is_pvcs(&view.source) => {
+                return self.ask_browse();
             }
             (Code::Char('l'), true) if view_is_deployments(&view.source) => {
                 return self.ask_rollback();
@@ -2432,6 +2447,10 @@ fn container_names(table: &Table) -> Vec<String> {
     names
 }
 
+fn view_is_pvcs(source: &Source) -> bool {
+    matches!(source, Source::Kind { kind, .. } if kind.plural == "persistentvolumeclaims" && kind.group.is_empty())
+}
+
 fn view_is_deployments(source: &Source) -> bool {
     matches!(source, Source::Kind { kind, .. } if kind.plural == "deployments" && kind.group == "apps")
 }
@@ -2504,6 +2523,7 @@ const HELP: [(&str, HelpFirst, &[&str]); 3] = [
             "  u  r           on a node: cordon or uncordon; drain",
             "  t              on a cronjob: run it now (asks first)",
             "  ctrl-l         on a deployment: roll back to the revision before",
+            "  b              on a pvc: browse it read-only in a helper pod",
             "  0-9            namespace: all, the recent ones",
         ],
     ),

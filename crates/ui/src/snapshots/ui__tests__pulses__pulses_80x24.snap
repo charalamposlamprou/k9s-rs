@@ -14,13 +14,13 @@ expression: "text(&render(&pulses(80, 24)))"
 │ Deployments      3 ▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇ ✓2 ◐1 ✗0 ●0                              │
 │ StatefulSets     0 ░░░░░░░░░░░░░░░░ ✓0 ◐0 ✗0 ●0                              │
 │ Jobs             2 ▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇ ✓0 ◐0 ✗1 ●1                              │
+│ PVCs             1 ▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇ ✓1 ◐0 ✗0 ●0                              │
 │ Nodes            3 ▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇ ✓3 ◐0 ✗0 ●0                              │
 │                                                                              │
 │ Warnings(last hour)[2]                                                       │
 │ LAST SEEN↑  TYPE     REASON   OBJECT                     MESSAGE             │
 │ 30s         Warning  Failed   pod/checkout-6c4f9b-lw8rd  Failed to pull image│
 │ 2m          Warning  BackOff  pod/cart-5d8b7c-hq2lx      Back-off restarting…│
-│                                                                              │
 │                                                                              │
 │                                                                              │
 │                                                                              │
