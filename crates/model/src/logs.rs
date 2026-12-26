@@ -39,6 +39,12 @@ impl LogLine {
         let level = find_level(&text);
         LogLine { timestamp, text, level }
     }
+
+    /// The same line shown as `text`, its level found again.
+    pub fn with_text(&self, text: String) -> LogLine {
+        let level = find_level(&text);
+        LogLine { timestamp: self.timestamp.clone(), text, level }
+    }
 }
 
 fn is_timestamp(s: &str) -> bool {
@@ -84,6 +90,46 @@ fn find_level(text: &str) -> Option<(LogLevel, usize, usize)> {
         return Some((level, start, i));
     }
     None
+}
+
+const LEVEL_KEYS: [&str; 3] = ["level", "lvl", "severity"];
+const MESSAGE_KEYS: [&str; 3] = ["msg", "message", "event"];
+const TIME_KEYS: [&str; 5] = ["ts", "time", "timestamp", "@timestamp", "t"];
+
+/// A JSON log line as `LEVEL message key=value …`, the time left out (the
+/// server's timestamp is shown with `t`); `None` for anything else.
+pub fn pretty_json(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    if !trimmed.starts_with('{') {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_str(trimmed).ok()?;
+    let object = value.as_object()?;
+    let plain = |v: &serde_json::Value| match v {
+        serde_json::Value::String(s) => s.clone(),
+        other => other.to_string(),
+    };
+    let pick = |keys: &[&str]| keys.iter().find_map(|k| object.get(*k)).map(plain);
+    let mut parts = Vec::new();
+    if let Some(level) = pick(&LEVEL_KEYS) {
+        parts.push(level.to_uppercase());
+    }
+    if let Some(message) = pick(&MESSAGE_KEYS) {
+        parts.push(message);
+    }
+    for (key, value) in object {
+        let known = |keys: &[&str]| keys.contains(&key.as_str());
+        if known(&LEVEL_KEYS) || known(&MESSAGE_KEYS) || known(&TIME_KEYS) {
+            continue;
+        }
+        let value = plain(value);
+        if value.contains(' ') {
+            parts.push(format!("{key}={value:?}"));
+        } else {
+            parts.push(format!("{key}={value}"));
+        }
+    }
+    Some(parts.join(" "))
 }
 
 fn level_of(word: &str) -> Option<LogLevel> {
@@ -299,6 +345,17 @@ mod tests {
         }
         assert_eq!(b.visible_len(), 0, "both kept lines were the first dropped");
         assert_eq!(b.shown_dropped(), 2);
+    }
+
+    #[test]
+    fn json_lines_pretty_print() {
+        let line = r#"{"ts":"2026-12-26T10:00:00Z","level":"error","msg":"upstream timed out","after_ms":1200,"route":"/cart checkout"}"#;
+        assert_eq!(
+            pretty_json(line).as_deref(),
+            Some(r#"ERROR upstream timed out after_ms=1200 route="/cart checkout""#)
+        );
+        assert_eq!(pretty_json("INFO plain"), None);
+        assert_eq!(pretty_json("{not json"), None);
     }
 
     #[test]

@@ -4,7 +4,7 @@
 
 use app::LogView;
 use model::columns::{cut, width};
-use model::logs::{LogLevel, LogLine};
+use model::logs::{LogLevel, LogLine, pretty_json};
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthChar;
 
@@ -26,6 +26,9 @@ pub fn title(view: &LogView, theme: &Theme) -> Line<'static> {
     }
     if view.wrap {
         flags.push("wrap");
+    }
+    if view.json {
+        flags.push("json");
     }
     if view.timestamps {
         flags.push("timestamps");
@@ -100,6 +103,10 @@ pub fn lines(view: &LogView, rows: usize, cols: usize, theme: &Theme) -> Vec<Lin
 
 /// One log line as one row, or several when wrapping.
 fn render(line: &LogLine, view: &LogView, cols: usize, theme: &Theme) -> Vec<Line<'static>> {
+    // `J`: a JSON line as LEVEL message key=value, worked out for the lines
+    // on screen only.
+    let pretty = view.json.then(|| pretty_json(&line.text)).flatten().map(|t| line.with_text(t));
+    let line = pretty.as_ref().unwrap_or(line);
     let mut parts: Vec<(String, ratatui::style::Style)> = Vec::new();
     if view.timestamps
         && let Some(ts) = &line.timestamp

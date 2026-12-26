@@ -591,3 +591,26 @@ mod logs_filter {
         insta::assert_snapshot!(t);
     }
 }
+
+mod logs_json {
+    use app::keys::{Code, Key};
+    use ratatui::style::Color;
+
+    use crate::testing::{chars, demo_with, find, press, render, text};
+
+    #[test]
+    fn json_lines_pretty_print_with_their_level_coloured() {
+        let (mut app, fake) = demo_with(80, 24);
+        press(&mut app, &fake, &chars("/web-5f6d8c-7"));
+        press(&mut app, &fake, &[Key::new(Code::Enter), Key::char('l'), Key::char('J')]);
+        if let Some(app::View::Logs(l)) = app.stack.last_mut() {
+            l.buffer
+                .push(r#"2026-12-26T10:07:00Z {"level":"warn","msg":"slow upstream","ms":1200}"#);
+        }
+        let b = render(&app);
+        let t = text(&b);
+        assert!(t.contains("[json]") && t.contains("WARN slow upstream ms=1200"), "{t}");
+        let (x, y) = find(&b, "WARN slow upstream").unwrap();
+        assert_eq!(b[(x, y)].fg, Color::Indexed(214));
+    }
+}
