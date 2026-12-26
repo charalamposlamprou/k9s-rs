@@ -6,6 +6,10 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- `enter` on an Argo CD app lists the resources it manages, a Rollout's
+  progress included, and opens, describes or explains them.
+
 ## [0.8.0] - 2026-12-26
 
 ### Added

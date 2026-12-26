@@ -12,8 +12,9 @@ use tokio::sync::broadcast;
 use tokio_stream::wrappers::BroadcastStream;
 
 use model::feed::{
-    Access, AccessCheck, ClusterInfo, Explained, HelmDoc, HelmRelease, LogEvent, LogRequest,
-    Metric, MetricsOf, ObjectRef, Revision, Rollback, Scope, Usage, WatchEvent, XrayNode,
+    Access, AccessCheck, AppResources, ClusterInfo, Explained, HelmDoc, HelmRelease, LogEvent,
+    LogRequest, Metric, MetricsOf, ObjectRef, Revision, Rollback, Scope, Usage, WatchEvent,
+    XrayNode,
 };
 use model::kinds::KindInfo;
 use model::table::Row;
@@ -214,6 +215,37 @@ impl Cluster for FakeCluster {
     async fn yaml(&self, object: &ObjectRef, _decode: bool) -> Result<String> {
         let s = self.state.lock().unwrap();
         s.yamls.get(object).cloned().ok_or_else(|| anyhow!("{} not found", object.name))
+    }
+
+    /// Two resources, one of them missing, and a Rollout.
+    async fn app_resources(&self, _app: &ObjectRef) -> Result<AppResources> {
+        use model::feed::AppResource;
+        let r = |group: &str, kind: &str, name: &str, sync: &str, health: &str, message: &str| {
+            AppResource {
+                group: group.into(),
+                kind: kind.into(),
+                namespace: Some("shop".into()),
+                name: name.into(),
+                sync: sync.into(),
+                health: health.into(),
+                message: message.into(),
+            }
+        };
+        Ok(AppResources {
+            resources: vec![
+                r("apps", "Deployment", "web", "Synced", "Healthy", ""),
+                r("", "ConfigMap", "cart-settings", "OutOfSync", "Missing", ""),
+                r(
+                    "argoproj.io",
+                    "Rollout",
+                    "checkout-canary",
+                    "Synced",
+                    "Suspended",
+                    "canary step 1/4 · 20% · CanaryPauseStep",
+                ),
+            ],
+            remote: None,
+        })
     }
 
     /// Anything but deleting is allowed.

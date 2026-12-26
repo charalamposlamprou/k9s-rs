@@ -153,6 +153,54 @@ fn rollout_cells(o: &Value) -> Vec<String> {
     ]
 }
 
+/// An app's resources from its status, and where they are when the
+/// destination isn't this cluster.
+pub fn resources(app: &Value) -> model::feed::AppResources {
+    let dest = &app["spec"]["destination"];
+    let server = s(dest, &["server"]);
+    let name = s(dest, &["name"]);
+    let here = matches!(server, "" | "https://kubernetes.default.svc")
+        && matches!(name, "" | "in-cluster");
+    let remote =
+        (!here).then(|| if name.is_empty() { server.to_string() } else { name.to_string() });
+    let resources = app["status"]["resources"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|r| model::feed::AppResource {
+            group: s(r, &["group"]).to_string(),
+            kind: s(r, &["kind"]).to_string(),
+            namespace: r["namespace"].as_str().filter(|n| !n.is_empty()).map(String::from),
+            name: s(r, &["name"]).to_string(),
+            sync: or_dash(s(r, &["status"])),
+            health: or_dash(s(r, &["health", "status"])),
+            message: s(r, &["health", "message"]).to_string(),
+        })
+        .collect();
+    model::feed::AppResources { resources, remote }
+}
+
+/// `canary step 1/4 · 20% · CanaryPauseStep`.
+pub fn rollout_progress(rollout: &Value) -> String {
+    let mut parts = Vec::new();
+    if let Some((step, weight)) = canary_progress(rollout) {
+        parts.push(format!("canary step {step}"));
+        parts.push(weight);
+    } else if rollout["spec"]["strategy"]["blueGreen"].is_object() {
+        parts.push("blue-green".into());
+    }
+    let reason = rollout["status"]["pauseConditions"]
+        .as_array()
+        .and_then(|p| p.first())
+        .map(|p| s(p, &["reason"]).to_string())
+        .filter(|r| !r.is_empty())
+        .or_else(|| {
+            rollout["status"]["message"].as_str().map(String::from).filter(|m| !m.is_empty())
+        });
+    parts.extend(reason);
+    parts.join(" · ")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -202,6 +250,35 @@ mod tests {
         aborted["status"]["abort"] = true.into();
         aborted["status"]["phase"] = "".into();
         assert_eq!(rollout_cells(&aborted)[2], "Degraded");
+    }
+
+    #[test]
+    fn resources_come_from_the_status_and_say_where_they_are() {
+        let app = json!({
+            "spec": {"destination": {"server": "https://kubernetes.default.svc", "namespace": "shop"}},
+            "status": {"resources": [
+                {"kind": "Deployment", "group": "apps", "namespace": "shop", "name": "web", "status": "Synced", "health": {"status": "Healthy"}},
+                {"kind": "ClusterRole", "group": "rbac.authorization.k8s.io", "name": "reader", "status": "OutOfSync"}
+            ]}
+        });
+        let r = resources(&app);
+        assert_eq!(r.remote, None);
+        assert_eq!(
+            (r.resources[0].kind.as_str(), r.resources[0].health.as_str()),
+            ("Deployment", "Healthy")
+        );
+        assert_eq!((r.resources[1].namespace.clone(), r.resources[1].health.as_str()), (None, "-"));
+        let remote = json!({"spec": {"destination": {"name": "prod-eu"}}});
+        assert_eq!(resources(&remote).remote.as_deref(), Some("prod-eu"));
+    }
+
+    #[test]
+    fn a_rollouts_progress_reads_as_its_step_weight_and_reason() {
+        let ro = json!({
+            "spec": {"strategy": {"canary": {"steps": [{"setWeight": 20}, {"pause": {}}, {"setWeight": 50}]}}},
+            "status": {"currentStepIndex": 1, "pauseConditions": [{"reason": "CanaryPauseStep"}]}
+        });
+        assert_eq!(rollout_progress(&ro), "canary step 1/3 · 20% · CanaryPauseStep");
     }
 
     #[test]

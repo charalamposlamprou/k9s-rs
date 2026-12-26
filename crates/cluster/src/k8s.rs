@@ -17,8 +17,9 @@ use futures::stream::BoxStream;
 use kube::Client;
 use kube::config::{Config, KubeConfigOptions, Kubeconfig};
 use model::feed::{
-    Access, AccessCheck, ClusterInfo, Explained, HelmDoc, HelmRelease, LogEvent, LogRequest,
-    Metric, MetricsOf, ObjectRef, Revision, Rollback, Scope, Usage, WatchEvent, XrayNode,
+    Access, AccessCheck, AppResources, ClusterInfo, Explained, HelmDoc, HelmRelease, LogEvent,
+    LogRequest, Metric, MetricsOf, ObjectRef, Revision, Rollback, Scope, Usage, WatchEvent,
+    XrayNode,
 };
 use model::kinds::{KindInfo, Registry};
 use std::path::Path;
@@ -628,6 +629,48 @@ impl Cluster for KubeCluster {
             Vec::new()
         });
         Ok(describe::describe(&value, &events, now()))
+    }
+
+    async fn app_resources(&self, app: &ObjectRef) -> Result<AppResources> {
+        let object = self.get(app).await?;
+        let mut out = argo::resources(&object);
+        if out.remote.is_some() {
+            return Ok(out);
+        }
+        // A Rollout's progress, from the Rollouts in its namespace.
+        let mut namespaces: Vec<String> = out
+            .resources
+            .iter()
+            .filter(|r| r.kind == "Rollout" && r.group == "argoproj.io")
+            .filter_map(|r| r.namespace.clone())
+            .collect();
+        namespaces.sort();
+        namespaces.dedup();
+        for ns in namespaces {
+            let rollouts = self
+                .list_json(&format!("/apis/argoproj.io/v1alpha1/namespaces/{ns}/rollouts"))
+                .await
+                .unwrap_or_default();
+            for r in out
+                .resources
+                .iter_mut()
+                .filter(|r| r.kind == "Rollout" && r.namespace.as_deref() == Some(&ns))
+            {
+                if let Some(ro) =
+                    rollouts.iter().find(|o| o["metadata"]["name"].as_str() == Some(&r.name))
+                {
+                    let progress = argo::rollout_progress(ro);
+                    r.message = match (progress.is_empty(), r.message.is_empty()) {
+                        (true, _) => r.message.clone(),
+                        (false, true) => progress,
+                        (false, false) if r.message.contains(&progress) => r.message.clone(),
+                        (false, false) if progress.contains(&r.message) => progress,
+                        (false, false) => format!("{progress} · {}", r.message),
+                    };
+                }
+            }
+        }
+        Ok(out)
     }
 
     async fn can_i(&self, checks: &[AccessCheck]) -> Vec<Access> {
