@@ -33,6 +33,10 @@ pub fn title(view: &LogView, theme: &Theme) -> Line<'static> {
     if view.previous {
         flags.push("previous");
     }
+    let window = view.since.map(|(_, label)| format!("last {label}"));
+    if let Some(window) = &window {
+        flags.push(window);
+    }
     for flag in flags {
         spans.push(Span::styled(format!("[{flag}]"), theme.value()));
     }

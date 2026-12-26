@@ -420,6 +420,8 @@ pub struct LogView {
     pub previous: bool,
     /// Index of the top line when not following.
     pub scroll: usize,
+    /// A time window instead of the tail: (seconds, label).
+    pub since: Option<(i64, &'static str)>,
     pub stale: Option<String>,
     pub ended: bool,
 }
@@ -433,9 +435,25 @@ impl LogView {
             follow: !self.previous,
             previous: self.previous,
             tail: Some(LOG_TAIL),
+            since_seconds: self.since.map(|(secs, _)| secs),
         }
     }
+
+    /// Starts the stream again (after previous or a time window changed).
+    fn restart(&mut self, id: Id) -> Vec<Effect> {
+        let old = self.id;
+        self.id = id;
+        self.buffer.clear();
+        self.ended = false;
+        self.stale = None;
+        self.follow = true;
+        vec![Effect::Stop(old), Effect::Logs { id, request: self.request() }]
+    }
 }
+
+/// `1`–`5` in logs: the last 1m, 5m, 15m, 1h, 6h.
+const LOG_WINDOWS: [(i64, &str); 5] =
+    [(60, "1m"), (300, "5m"), (900, "15m"), (3600, "1h"), (21600, "6h")];
 
 // A handful of views sit on the stack; boxing would buy nothing.
 #[allow(clippy::large_enum_variant)]
@@ -1679,6 +1697,7 @@ impl App {
             timestamps: false,
             previous,
             scroll: 0,
+            since: None,
             stale: None,
             ended: false,
         };
@@ -1722,16 +1741,21 @@ impl App {
             (Code::Esc, _) if view.buffer.errors_only() => view.buffer.set_errors_only(false),
             (Code::Char('t'), false) => view.timestamps = !view.timestamps,
             (Code::Char('p'), false) => {
-                let old = view.id;
                 view.previous = !view.previous;
-                view.buffer.clear();
-                view.ended = false;
-                view.stale = None;
-                view.follow = true;
                 let id = self.next_id();
                 let Some(View::Logs(view)) = self.stack.last_mut() else { return vec![] };
-                view.id = id;
-                return vec![Effect::Stop(old), Effect::Logs { id, request: view.request() }];
+                return view.restart(id);
+            }
+            (Code::Char(c @ '0'..='5'), false) => {
+                let since =
+                    c.to_digit(10).and_then(|d| d.checked_sub(1)).map(|i| LOG_WINDOWS[i as usize]);
+                if since == view.since {
+                    return vec![];
+                }
+                view.since = since;
+                let id = self.next_id();
+                let Some(View::Logs(view)) = self.stack.last_mut() else { return vec![] };
+                return view.restart(id);
             }
             (Code::Char('c'), false) if view.several => {
                 let (namespace, pod) = (view.namespace.clone(), view.pod.clone());
@@ -2286,6 +2310,7 @@ const HELP: [(&str, HelpFirst, &[&str]); 3] = [
             "  f              follow, pause",
             "  w  t           wrap, timestamps",
             "  /text  !       keep matching lines; only warnings and errors",
+            "  1-5  0         the last 1m, 5m, 15m, 1h, 6h; the tail again",
             "  p              previous run",
             "  c              another container",
         ],

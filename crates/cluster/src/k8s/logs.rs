@@ -27,7 +27,8 @@ pub fn logs(client: Client, request: LogRequest) -> BoxStream<'static, LogEvent>
                 timestamps: true,
                 // Resuming: from the last second seen, minus what we have.
                 since_time: last.as_deref().and_then(|t| t.parse().ok()),
-                tail_lines: if last.is_none() { request.tail } else { None },
+                tail_lines: if last.is_none() && request.since_seconds.is_none() { request.tail } else { None },
+                since_seconds: if last.is_none() { request.since_seconds } else { None },
                 ..LogParams::default()
             };
             let reader = match pods.log_stream(&request.pod, &params).await {

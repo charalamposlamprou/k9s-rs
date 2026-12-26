@@ -45,6 +45,8 @@ pub struct LogRequest {
     pub previous: bool,
     /// Lines from the end to start with.
     pub tail: Option<i64>,
+    /// Only the lines of the last this many seconds, instead of a tail.
+    pub since_seconds: Option<i64>,
 }
 
 /// One message from a log stream. Lines carry the server's RFC 3339

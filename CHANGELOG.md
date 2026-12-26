@@ -6,6 +6,10 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- Logs: `1`–`5` show only the last 1m, 5m, 15m, 1h or 6h; `0` the tail
+  again.
+
 ## [0.4.18] - 2026-12-26
 
 ### Added
