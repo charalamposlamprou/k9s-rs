@@ -16,8 +16,40 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct File {
+    /// The version that last ran, for the notice after an upgrade.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    version: Option<String>,
     #[serde(default)]
     contexts: BTreeMap<String, Entry>,
+}
+
+fn read(path: &Path) -> Option<File> {
+    toml::from_str(&std::fs::read_to_string(path).ok()?).ok()
+}
+
+/// The version that last ran; `None` on a first start.
+pub fn last_version(path: &Path) -> Option<String> {
+    read(path)?.version
+}
+
+/// Records `version` as the one that last ran, keeping the rest.
+pub fn remember_version(path: &Path, version: &str) -> std::io::Result<()> {
+    let mut file = read(path).unwrap_or_default();
+    if file.version.as_deref() == Some(version) {
+        return Ok(());
+    }
+    file.version = Some(version.to_string());
+    write(path, &file)
+}
+
+fn write(path: &Path, file: &File) -> std::io::Result<()> {
+    let text = toml::to_string(file).map_err(std::io::Error::other)?;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension("toml.tmp");
+    std::fs::write(&tmp, text)?;
+    std::fs::rename(&tmp, path)
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -61,6 +93,7 @@ pub fn load(path: &Path) -> HashMap<String, Remembered> {
 /// half a file.
 pub fn save(path: &Path, remembered: &HashMap<String, Remembered>) -> std::io::Result<()> {
     let file = File {
+        version: read(path).and_then(|f| f.version),
         contexts: remembered
             .iter()
             .map(|(name, r)| {
@@ -71,18 +104,22 @@ pub fn save(path: &Path, remembered: &HashMap<String, Remembered>) -> std::io::R
             })
             .collect(),
     };
-    let text = toml::to_string(&file).map_err(std::io::Error::other)?;
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let tmp = path.with_extension("toml.tmp");
-    std::fs::write(&tmp, text)?;
-    std::fs::rename(&tmp, path)
+    write(path, &file)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_version_survives_saving_the_namespaces() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("k9s-rs/state.toml");
+        assert_eq!(last_version(&path), None, "a first start");
+        remember_version(&path, "0.7.2").unwrap();
+        save(&path, &HashMap::new()).unwrap();
+        assert_eq!(last_version(&path).as_deref(), Some("0.7.2"));
+    }
 
     #[test]
     fn state_round_trips_and_all_namespaces_is_no_namespace() {

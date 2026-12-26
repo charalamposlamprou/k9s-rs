@@ -6,6 +6,14 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- `:config` shows the settings in effect and where each comes from; `e`
+  edits the file.
+- `:whatsnew` shows what changed in each version; after an upgrade a
+  one-time notice points at it.
+- Commands are suggested as you type `:`, and a command typed in full is
+  never replaced by a kind it is a prefix of (`:config` vs configmaps).
+
 ## [0.7.2] - 2026-12-26
 
 ### Added

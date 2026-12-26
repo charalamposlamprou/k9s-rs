@@ -132,6 +132,23 @@ async fn run(cli: Cli) -> Result<()> {
         .flatten();
     let state_path = state::default_path();
     let remembered = state_path.as_deref().map(state::load).unwrap_or_default();
+    let version = env!("CARGO_PKG_VERSION");
+    if let Some(path) = state_path.as_deref() {
+        let upgraded = state::last_version(path).is_some_and(|last| {
+            app::docs::version_tuple(&last) < app::docs::version_tuple(version)
+        });
+        if upgraded {
+            let update = format!("updated to v{version} — :whatsnew shows what changed");
+            notice = Some(match notice {
+                Some(n) => format!("{n}; {update}"),
+                None => update,
+            });
+        }
+        if let Err(e) = state::remember_version(path, version) {
+            tracing::warn!("saving the version: {e}");
+        }
+    }
+    let config_path = cli.config.clone().or_else(config::default_path);
     let mut favourites: Vec<String> =
         remembered.get(&context).map(|r| r.favourites.clone()).unwrap_or_default();
     favourites.extend(config.favourites.iter().cloned());
@@ -146,6 +163,8 @@ async fn run(cli: Cli) -> Result<()> {
         favourites,
         remembered: remembered.clone(),
         context_namespaces: config.context_namespaces(),
+        config: config.info(config_path.as_deref(), cli.readonly),
+        changelog: include_str!("../../../CHANGELOG.md").into(),
         notice,
         pick_context: pick,
         version: env!("CARGO_PKG_VERSION").into(),

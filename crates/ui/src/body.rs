@@ -116,6 +116,8 @@ fn text_title(view: &TextView, theme: &Theme) -> Line<'static> {
         TextKind::Help => "Help",
         TextKind::Explain => "Explain",
         TextKind::Helm => "Helm",
+        TextKind::Config => "Config",
+        TextKind::WhatsNew => "WhatsNew",
     };
     if let Some(helm) = &view.helm {
         let style = if helm.reveal { Theme::bold(theme.warn) } else { Theme::bold(theme.title) };

@@ -1609,3 +1609,27 @@ async fn can_i_lists_the_verbs_for_the_kind_on_top_and_answers_one_question() {
     h.command("can-i delete pods").await;
     assert_eq!(h.app.flash.as_ref().unwrap().text, "no: you can't delete pods in shop");
 }
+
+#[tokio::test]
+async fn config_shows_the_settings_in_effect_and_e_edits_the_file() {
+    let config = app::docs::ConfigInfo {
+        path: Some("/home/u/.config/k9s-rs/config.toml".into()),
+        exists: true,
+        contexts: vec![("kind-dev".into(), false, Some("shop".into()))],
+        ..Default::default()
+    };
+    let mut h = Harness::new(
+        fake::demo(),
+        Startup { context: "kind-dev".into(), view: "pods".into(), config, ..Startup::default() },
+    )
+    .await;
+    h.command("config").await;
+    let Some(app::View::Text(t)) = h.app.stack.last() else { panic!("a text view") };
+    assert_eq!(t.lines[0], "Config file: /home/u/.config/k9s-rs/config.toml");
+    assert!(t.lines.iter().any(|l| l.contains("shop") && l.ends_with("[contexts.\"kind-dev\"]")));
+    let effects = h.app.update(app::Event::Key(Key::char('e')));
+    assert_eq!(
+        effects,
+        [app::Effect::EditConfig { path: "/home/u/.config/k9s-rs/config.toml".into() }]
+    );
+}
