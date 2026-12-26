@@ -1192,3 +1192,32 @@ async fn no_metrics_server_no_columns() {
     .await;
     assert_eq!(h.app.top_table().unwrap().table.columns(), ["NAME", "STATUS"]);
 }
+
+#[tokio::test]
+async fn nodes_count_their_pods_while_open() {
+    let fake = fake::demo();
+    let mut h = Harness::new(
+        fake.clone(),
+        Startup {
+            context: "kind-dev".into(),
+            namespace: Some("shop".into()),
+            view: "nodes".into(),
+            ..Startup::default()
+        },
+    )
+    .await;
+    let t = &h.app.top_table().unwrap().table;
+    let pods = t.columns().iter().position(|c| c == "PODS").expect("a PODS column");
+    let count = |t: &model::table::Table, node: &str| {
+        t.visible().find(|r| r.name == node).map(|r| r.cells[pods].clone()).unwrap()
+    };
+    assert_eq!(count(t, "kind-worker"), "6");
+    assert_eq!(count(t, "kind-worker2"), "5");
+    assert_eq!(count(t, "kind-control-plane"), "1");
+    assert_eq!(h.runner.open_streams(), 2, "the nodes and the pods behind PODS");
+    fake.push("pods", WatchEvent::Changes { upserts: vec![], deletes: vec!["uid-coredns".into()] });
+    h.settle().await;
+    assert_eq!(count(&h.app.top_table().unwrap().table, "kind-control-plane"), "0");
+    h.command("po").await;
+    assert_eq!(h.runner.open_streams(), 1, "the pod count's watch stopped with the nodes table");
+}

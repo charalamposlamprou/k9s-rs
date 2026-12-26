@@ -98,6 +98,7 @@ Object contents, secrets included, are never written to it.
 | `/-l app=web` | label selector, sent to the server; `esc` clears it |
 | `ctrl-z` | faults only (warning and error rows) |
 | (pods, nodes) | CPU and MEM columns when metrics-server answers, refreshed every 15 s |
+| (nodes) | a PODS column: the pods scheduled on each node, from a pod watch open only with the table (`…` until listed, `?` if you may not list pods) |
 | `N` `A` `S` `P` `C` `M` | sort by name, age, status, namespace, CPU, memory; again to reverse |
 | `←` / `→` | scroll columns out of sight sideways (`‹` / `›` in the header); NAME and NAMESPACE stay |
 | `space` / `ctrl-space` / `ctrl-\` | mark a row / mark from the last mark to the cursor / clear the marks |

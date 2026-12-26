@@ -6,6 +6,10 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- `:nodes` has a PODS column: the pods scheduled on each node, counted
+  from a pod watch that runs only while the table is open.
+
 ## [0.4.11] - 2026-12-26
 
 ### Added

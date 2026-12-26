@@ -352,7 +352,8 @@ impl App {
                 source: Source::Forwards,
                 table,
                 stale: None,
-                metrics: None,
+                extras: Vec::new(),
+                aux_watch: None,
                 loading: false,
             }));
             self.resize_viewports();
