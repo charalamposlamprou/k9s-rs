@@ -6,6 +6,11 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- Logs mark gaps: `— reconnected —` where a dropped stream resumed, and
+  `— container exited (Error, code 1); waiting for restart —` once while a
+  container is down.
+
 ## [0.4.20] - 2026-12-26
 
 ### Added

@@ -19,6 +19,9 @@ pub fn logs(client: Client, request: LogRequest) -> BoxStream<'static, LogEvent>
     async_stream::stream! {
         let mut last: Option<String> = None;
         let mut backoff = Duration::from_secs(1);
+        // A break to mark once lines come again, and an exit already noted.
+        let mut gap = false;
+        let mut noted_exit = false;
         loop {
             let params = LogParams {
                 container: request.container.clone(),
@@ -44,6 +47,7 @@ pub fn logs(client: Client, request: LogRequest) -> BoxStream<'static, LogEvent>
                         return;
                     }
                     yield LogEvent::Stale(message);
+                    gap = true;
                     tokio::time::sleep(backoff).await;
                     backoff = (backoff * 2).min(MAX_BACKOFF);
                     continue;
@@ -69,6 +73,10 @@ pub fn logs(client: Client, request: LogRequest) -> BoxStream<'static, LogEvent>
                 }
                 if !lines.is_empty() {
                     backoff = Duration::from_secs(1);
+                    if std::mem::take(&mut gap) {
+                        yield LogEvent::Note("reconnected".into());
+                    }
+                    noted_exit = false;
                     yield LogEvent::Lines(lines);
                 }
                 if broke.is_some() {
@@ -81,9 +89,19 @@ pub fn logs(client: Client, request: LogRequest) -> BoxStream<'static, LogEvent>
             }
             if let Some(reason) = broke {
                 yield LogEvent::Stale(reason);
-            } else if stopped(&pods, &request).await {
-                yield LogEvent::Ended;
-                return;
+                gap = true;
+            } else {
+                match container_state(&pods, &request).await {
+                    State::Done => {
+                        yield LogEvent::Ended;
+                        return;
+                    }
+                    State::Waiting(why) if !noted_exit => {
+                        noted_exit = true;
+                        yield LogEvent::Note(format!("container exited ({why}); waiting for restart"));
+                    }
+                    _ => {}
+                }
             }
             tokio::time::sleep(backoff).await;
             backoff = (backoff * 2).min(MAX_BACKOFF);
@@ -102,9 +120,17 @@ fn is_new(line: &str, last: Option<&str>) -> bool {
     }
 }
 
-/// The container is not running and will not run again.
-async fn stopped(pods: &Api<Pod>, request: &LogRequest) -> bool {
-    let Ok(pod) = pods.get(&request.pod).await else { return true };
+enum State {
+    Running,
+    /// Not running and will not run again.
+    Done,
+    /// Stopped, to be restarted: how it ended.
+    Waiting(String),
+}
+
+/// Where the container stands once its log stream ended.
+async fn container_state(pods: &Api<Pod>, request: &LogRequest) -> State {
+    let Ok(pod) = pods.get(&request.pod).await else { return State::Done };
     let status = pod.status.unwrap_or_default();
     let statuses = status
         .container_statuses
@@ -113,13 +139,30 @@ async fn stopped(pods: &Api<Pod>, request: &LogRequest) -> bool {
         .chain(status.init_container_statuses.into_iter().flatten());
     for s in statuses {
         if Some(&s.name) == request.container.as_ref() {
-            let running = s.state.as_ref().is_some_and(|st| st.running.is_some());
+            if s.state.as_ref().is_some_and(|st| st.running.is_some()) {
+                return State::Running;
+            }
             let restarts =
                 pod.spec.as_ref().and_then(|sp| sp.restart_policy.as_deref()) != Some("Never");
-            return !running && !restarts;
+            if !restarts {
+                return State::Done;
+            }
+            // How the last run ended: `Error, code 1`.
+            let ended = s
+                .state
+                .as_ref()
+                .and_then(|st| st.terminated.as_ref())
+                .or_else(|| s.last_state.as_ref().and_then(|st| st.terminated.as_ref()));
+            let why = match ended {
+                Some(t) => {
+                    format!("{}, code {}", t.reason.as_deref().unwrap_or("Exited"), t.exit_code)
+                }
+                None => "not running".to_string(),
+            };
+            return State::Waiting(why);
         }
     }
-    true
+    State::Done
 }
 
 /// Containers of a pod: init containers first, then the rest.

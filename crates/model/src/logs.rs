@@ -23,6 +23,8 @@ pub struct LogLine {
     pub text: String,
     /// Byte range of the level word in `text`.
     pub level: Option<(LogLevel, usize, usize)>,
+    /// A note of ours (`— reconnected —`), not a line from the container.
+    pub note: bool,
 }
 
 impl LogLine {
@@ -37,13 +39,13 @@ impl LogLine {
         };
         let text = text.replace('\t', "    ");
         let level = find_level(&text);
-        LogLine { timestamp, text, level }
+        LogLine { timestamp, text, level, note: false }
     }
 
     /// The same line shown as `text`, its level found again.
     pub fn with_text(&self, text: String) -> LogLine {
         let level = find_level(&text);
-        LogLine { timestamp: self.timestamp.clone(), text, level }
+        LogLine { timestamp: self.timestamp.clone(), text, level, note: self.note }
     }
 }
 
@@ -161,6 +163,20 @@ pub struct LogBuffer {
 
 impl LogBuffer {
     pub fn push(&mut self, raw: &str) {
+        self.push_line(LogLine::parse(raw));
+    }
+
+    /// A note of ours between the lines, shown whatever the filters.
+    pub fn push_note(&mut self, text: &str) {
+        self.push_line(LogLine {
+            timestamp: None,
+            text: format!("— {text} —"),
+            level: None,
+            note: true,
+        });
+    }
+
+    fn push_line(&mut self, line: LogLine) {
         if self.lines.len() == MAX_LINES {
             self.lines.pop_front();
             if let Some(shown) = &mut self.shown
@@ -173,7 +189,6 @@ impl LogBuffer {
             }
             self.dropped += 1;
         }
-        let line = LogLine::parse(raw);
         let number = self.dropped + self.lines.len();
         let keep = self.keeps(&line);
         if keep && let Some(shown) = &mut self.shown {
@@ -255,6 +270,9 @@ impl LogBuffer {
     }
 
     fn keeps(&self, line: &LogLine) -> bool {
+        if line.note {
+            return true;
+        }
         let level_ok = !self.errors_only
             || matches!(line.level, Some((LogLevel::Error | LogLevel::Warn, _, _)));
         level_ok && self.filter.as_ref().is_none_or(|f| f.is_match(&line.text))
@@ -356,6 +374,17 @@ mod tests {
         );
         assert_eq!(pretty_json("INFO plain"), None);
         assert_eq!(pretty_json("{not json"), None);
+    }
+
+    #[test]
+    fn notes_show_whatever_the_filters() {
+        let mut b = LogBuffer::default();
+        b.set_errors_only(true);
+        b.push("INFO a");
+        b.push_note("reconnected");
+        assert_eq!(b.visible_len(), 1);
+        let note = b.visible(0).unwrap();
+        assert!(note.note && note.text == "— reconnected —");
     }
 
     #[test]

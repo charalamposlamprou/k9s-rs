@@ -58,6 +58,9 @@ pub enum LogEvent {
     Stale(String),
     /// The container stopped and the stream is over.
     Ended,
+    /// A line of our own between the log lines: `reconnected`, `container
+    /// exited (…); waiting for restart`.
+    Note(String),
 }
 
 /// What the header's context block shows.

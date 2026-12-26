@@ -105,6 +105,9 @@ pub fn lines(view: &LogView, rows: usize, cols: usize, theme: &Theme) -> Vec<Lin
 fn render(line: &LogLine, view: &LogView, cols: usize, theme: &Theme) -> Vec<Line<'static>> {
     // `J`: a JSON line as LEVEL message key=value, worked out for the lines
     // on screen only.
+    if line.note {
+        return vec![Line::styled(format!(" {}", cut(&line.text, cols)), Theme::fg(theme.dim))];
+    }
     let pretty = view.json.then(|| pretty_json(&line.text)).flatten().map(|t| line.with_text(t));
     let line = pretty.as_ref().unwrap_or(line);
     let mut parts: Vec<(String, ratatui::style::Style)> = Vec::new();
