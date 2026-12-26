@@ -5,6 +5,7 @@ mod body;
 mod crumbs;
 mod header;
 mod prompt;
+mod text;
 pub mod theme;
 
 use app::App;

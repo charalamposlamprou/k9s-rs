@@ -1,0 +1,32 @@
+---
+source: crates/cluster/src/k8s/describe.rs
+expression: "describe(&pod, &events, 1_798_279_200 + 300)"
+---
+Name:           web-1
+Namespace:      shop
+Labels:         app=web
+                tier=front
+Annotations:    <none>
+Created:        2026-12-26T10:00:00Z
+Controlled By:  ReplicaSet/web-5f6d8c
+Spec:
+  Containers:
+    web:
+      Image:  nginx:1.27
+      Ports:
+        - containerPort=80
+  Node Name:  kind-worker
+Status:
+  Container Statuses:
+    web:
+      Ready:          true
+      Restart Count:  0
+      State:
+        Running:
+          Started At:  2026-12-26T10:00:05Z
+  Phase:   Running
+  Pod IP:  10.244.0.15
+
+Events:
+  Type    Reason  Age      Message
+  Normal  Pulled  5m (x3)  Container image already present

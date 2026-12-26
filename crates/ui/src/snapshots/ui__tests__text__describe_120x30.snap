@@ -1,0 +1,34 @@
+---
+source: crates/ui/src/tests.rs
+expression: "text(&render(&on_web(120, 30, 'd')))"
+---
+ Context:  kind-dev  <0> all          <↑↓>   Scroll  <:>      Command                            _   ___                
+ Cluster:  kind-dev  <1> shop         <home> Top     </>      Filter                            | |_/ _ \ ___   _ _ ___ 
+ User:     kind-dev  <2> default      <end>  Bottom  <?>      Help                              | / /\_, (_-<__| '_(_-< 
+ k9s-rs:   0.1.0     <3> kube-system                 <ctrl-z> Faults                            |_\_\ /_//__/__|_| /__/ 
+ K8s Rev:  v1.31.0   <4> monitoring                  <esc>    Back                                                      
+ CPU:      12%       <5> jobs                        <ctrl-c> Quit                                                      
+ MEM:      41%                                                                                                          
+┌────────────────────────────────────────── Describe(shop/web-5f6d8c-7tq9b) ───────────────────────────────────────────┐
+│ Name:         web-5f6d8c-7tq9b                                                                                       │
+│ Namespace:    shop                                                                                                   │
+│ Node:         kind-worker/172.18.0.3                                                                                 │
+│ Status:       Running                                                                                                │
+│ IP:           10.244.0.15                                                                                            │
+│ Containers:                                                                                                          │
+│   web:                                                                                                               │
+│     Image:      nginx:1.27                                                                                           │
+│     State:      Running                                                                                              │
+│     Ready:      True                                                                                                 │
+│     Restarts:   0                                                                                                    │
+│ Events:       <none>                                                                                                 │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+ <pods> <describe>

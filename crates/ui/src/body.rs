@@ -6,7 +6,6 @@ use model::columns::{GAP, Layout, cut, fit, width};
 use model::table::format_age;
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Rect};
-use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Paragraph};
 
@@ -171,17 +170,6 @@ fn pad(cell: &str, col_width: usize, layout: &Layout, i: usize) -> String {
 }
 
 fn draw_text(frame: &mut Frame, area: Rect, view: &TextView, theme: &Theme) {
-    let lines: Vec<Line> = if view.loading {
-        vec![Line::styled(" Loading…", Theme::fg(theme.dim))]
-    } else if let Some(e) = &view.error {
-        vec![Line::styled(format!(" {e}"), Theme::fg(theme.error))]
-    } else {
-        view.lines
-            .iter()
-            .skip(view.scroll)
-            .take(area.height as usize)
-            .map(|l| Line::styled(format!(" {l}"), Style::new()))
-            .collect()
-    };
+    let lines = crate::text::lines(view, area.height as usize, theme);
     frame.render_widget(Paragraph::new(lines), area);
 }

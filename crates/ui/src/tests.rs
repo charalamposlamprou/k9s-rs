@@ -238,3 +238,70 @@ mod prompt {
         assert_eq!(app.ghost().as_deref(), Some("ervices"));
     }
 }
+
+mod text {
+    use app::keys::{Code, Key};
+    use ratatui::style::Color;
+
+    use crate::testing::{chars, demo_with, find, press, render, text};
+
+    fn on_web(width: u16, height: u16, key: char) -> app::App {
+        let (mut app, fake) = demo_with(width, height);
+        press(&mut app, &fake, &chars("/web-5f6d8c-7"));
+        press(&mut app, &fake, &[Key::new(Code::Enter), Key::char(key)]);
+        app
+    }
+
+    #[test]
+    fn describe_120x30() {
+        insta::assert_snapshot!(text(&render(&on_web(120, 30, 'd'))));
+    }
+
+    #[test]
+    fn describe_80x24() {
+        insta::assert_snapshot!(text(&render(&on_web(80, 24, 'd'))));
+    }
+
+    #[test]
+    fn yaml_120x30() {
+        insta::assert_snapshot!(text(&render(&on_web(120, 30, 'y'))));
+    }
+
+    #[test]
+    fn yaml_80x24() {
+        insta::assert_snapshot!(text(&render(&on_web(80, 24, 'y'))));
+    }
+
+    #[test]
+    fn help_80x24() {
+        let (mut app, fake) = demo_with(80, 24);
+        press(&mut app, &fake, &chars("?"));
+        insta::assert_snapshot!(text(&render(&app)));
+    }
+
+    #[test]
+    fn describe_keys_are_aqua_and_states_coloured() {
+        let b = render(&on_web(120, 30, 'd'));
+        let (x, y) = find(&b, "Namespace:").unwrap();
+        assert_eq!(b[(x, y)].fg, Color::Indexed(44));
+        let (x, y) = find(&b, "Running").unwrap();
+        assert_eq!(b[(x, y)].fg, Color::Indexed(117));
+        let (x, y) = find(&b, "Namespace:    shop").unwrap();
+        assert_eq!(b[(x + 14, y)].fg, Color::White, "values white");
+    }
+
+    #[test]
+    fn text_scrolls_within_its_length() {
+        let mut app = on_web(80, 24, 'y');
+        if let Some(app::View::Text(t)) = app.stack.last_mut() {
+            t.lines = (0..40).map(|i| format!("line{i}: x")).collect();
+        }
+        let fake = cluster::fake::demo();
+        press(&mut app, &fake, &[Key::new(Code::Down), Key::new(Code::Down)]);
+        let t = text(&render(&app));
+        assert!(t.lines().nth(8).unwrap().contains("line2:"), "{t}");
+        press(&mut app, &fake, &[Key::new(Code::End)]);
+        let t = text(&render(&app));
+        assert!(t.lines().nth(21).unwrap().contains("line39:"), "the last line at the bottom: {t}");
+    }
+}
