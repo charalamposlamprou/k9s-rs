@@ -507,7 +507,8 @@ mod pulses {
 
     #[test]
     fn bar_segments_are_coloured_by_health() {
-        let b = render(&pulses(120, 30));
+        // At 80 columns a tile has the room for the full bar.
+        let b = render(&pulses(80, 24));
         let (x, y) = find(&b, "Pods").unwrap();
         let row: Vec<_> =
             (x..x + 40).map(|i| (b[(i, y)].symbol().to_string(), b[(i, y)].fg)).collect();

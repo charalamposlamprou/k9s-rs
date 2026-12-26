@@ -115,7 +115,7 @@ findings, `2` an error. Colour is on for a terminal unless `NO_COLOR` is set
 | `:ns` | namespaces; `enter` switches to one |
 | `:ctx`, `:ctx NAME` | contexts, `enter` switches to one; or switch straight to NAME |
 | `[` / `]` / `-` | back / forward through the commands you typed at `:` (up to 50); `-` returns to the view before your last move, and again to come back |
-| `:pulses` | the cluster at a glance: each kind counted by health, and the last hour's warnings |
+| `:pulses` | the cluster at a glance: a headline (`All healthy`, or failing, progressing and nodes not ready, worst first; kinds still loading), the cluster's CPU and memory in use, a tile per kind (Nodes, Pods, Deployments, StatefulSets, DaemonSets, Jobs, CronJobs, PVCs) counted by health with its own breakdown, problems first (nodes not ready and cordoned; pods pending, restarted in the last hour `↻N/1h` and running; cron jobs suspended and active; claims pending, lost and bound), then the last hour's warnings. Arrows or `h j k l` move across the tiles and down into the warnings; `enter` on a tile opens its kind in the same scope, faults only when it has problems; `enter` on a warning opens its object's table filtered to it; `0`–`9` switch the namespace; `r` reads everything again |
 | `0` … `9` | all namespaces, or one of the recent ones |
 | `↑` `↓` `j` `k`, `pgup` `pgdn`, `g` `G` (`home` `end`) | move |
 | `/regex` | filter rows; `esc` clears it |
