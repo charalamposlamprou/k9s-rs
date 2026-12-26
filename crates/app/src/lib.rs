@@ -369,12 +369,7 @@ impl App {
                     vec![("enter", "Use"), ("d", "Describe"), ("y", "YAML")]
                 }
                 Source::Kind { .. } => {
-                    vec![
-                        ("enter", "Describe"),
-                        ("d", "Describe"),
-                        ("y", "YAML"),
-                        ("space", "Mark"),
-                    ]
+                    vec![("d", "Describe"), ("y", "YAML"), ("space", "Mark")]
                 }
             },
             Some(View::Text(t)) => {
