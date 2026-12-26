@@ -14,13 +14,25 @@ use kube::Client;
 use kube::config::{Config, KubeConfigOptions, Kubeconfig};
 use model::feed::{ClusterInfo, LogEvent, LogRequest, ObjectRef, Scope, Usage, WatchEvent};
 use model::kinds::{KindInfo, Registry};
+use std::path::Path;
 use std::sync::RwLock;
 
 use crate::Cluster;
 
+/// The kubeconfig at `path`, else as kubectl finds it (`$KUBECONFIG`, then
+/// `~/.kube/config`).
+fn read_kubeconfig(path: Option<&Path>) -> Result<Kubeconfig> {
+    match path {
+        Some(path) => {
+            Kubeconfig::read_from(path).with_context(|| format!("reading {}", path.display()))
+        }
+        None => Kubeconfig::read().context("reading kubeconfig"),
+    }
+}
+
 /// The contexts in the kubeconfig and the current one.
-pub fn contexts() -> Result<(Vec<String>, Option<String>)> {
-    let config = Kubeconfig::read().context("reading kubeconfig")?;
+pub fn contexts(path: Option<&Path>) -> Result<(Vec<String>, Option<String>)> {
+    let config = read_kubeconfig(path)?;
     let names = config.contexts.iter().map(|c| c.name.clone()).collect();
     Ok((names, config.current_context))
 }
@@ -35,9 +47,10 @@ pub struct KubeCluster {
 }
 
 impl KubeCluster {
-    /// Connects with `context`, or the kubeconfig's current one.
-    pub async fn connect(context: Option<&str>) -> Result<KubeCluster> {
-        let kubeconfig = Kubeconfig::read().context("reading kubeconfig")?;
+    /// Connects with `context`, or the kubeconfig's current one, from the
+    /// kubeconfig at `path` or the usual one.
+    pub async fn connect(context: Option<&str>, path: Option<&Path>) -> Result<KubeCluster> {
+        let kubeconfig = read_kubeconfig(path)?;
         let name = context
             .map(String::from)
             .or_else(|| kubeconfig.current_context.clone())
@@ -52,7 +65,7 @@ impl KubeCluster {
         let ctx = named.context.clone().unwrap_or_default();
         let options =
             KubeConfigOptions { context: Some(name.clone()), ..KubeConfigOptions::default() };
-        let config = Config::from_kubeconfig(&options)
+        let config = Config::from_custom_kubeconfig(kubeconfig.clone(), &options)
             .await
             .with_context(|| format!("loading context {name:?}"))?;
         let namespace = config.default_namespace.clone();

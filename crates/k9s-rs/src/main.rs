@@ -21,7 +21,8 @@ use cli::{Cli, Command};
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    let _guard = logging::default_path().and_then(|path| logging::init(&path).ok());
+    let log_file = cli.log_file.clone().or_else(logging::default_path);
+    let _guard = log_file.and_then(|path| logging::init(&path, cli.log_level.as_deref()).ok());
     logging::log_panics();
     tracing::info!(version = env!("CARGO_PKG_VERSION"), "starting");
 
@@ -52,7 +53,7 @@ fn report(message: &str) {
 }
 
 async fn run(cli: Cli) -> Result<()> {
-    let (config, mut notice) = match config::default_path() {
+    let (config, mut notice) = match cli.config.clone().or_else(config::default_path) {
         Some(path) => config::load(&path),
         None => (config::Config::default(), None),
     };
@@ -71,13 +72,15 @@ async fn run(cli: Cli) -> Result<()> {
         }
         demo()
     } else {
-        let connect: Connect = Arc::new(|context| {
+        let kubeconfig = cli.kubeconfig.clone();
+        let connect: Connect = Arc::new(move |context| {
+            let kubeconfig = kubeconfig.clone();
             Box::pin(async move {
-                let cluster = KubeCluster::connect(Some(&context)).await?;
+                let cluster = KubeCluster::connect(Some(&context), kubeconfig.as_deref()).await?;
                 Ok(Arc::new(cluster) as Arc<dyn Cluster>)
             })
         });
-        let (contexts, current) = k8s::contexts().unwrap_or_else(|e| {
+        let (contexts, current) = k8s::contexts(cli.kubeconfig.as_deref()).unwrap_or_else(|e| {
             pick = Some(format!("{e:#}"));
             (Vec::new(), None)
         });
@@ -90,7 +93,7 @@ async fn run(cli: Cli) -> Result<()> {
             });
             None
         } else {
-            match KubeCluster::connect(cli.context.as_deref()).await {
+            match KubeCluster::connect(cli.context.as_deref(), cli.kubeconfig.as_deref()).await {
                 Ok(cluster) => Some(cluster),
                 // No usable context: start on the picker rather than fail.
                 Err(e) => {

@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use clap::Parser;
 
 /// A fast, keyboard-driven terminal UI for Kubernetes.
@@ -27,6 +29,24 @@ pub struct Cli {
     /// Disable everything that changes the cluster.
     #[arg(long, global = true)]
     pub readonly: bool,
+
+    /// Kubeconfig file (default: $KUBECONFIG, then ~/.kube/config).
+    #[arg(long, value_name = "PATH", global = true)]
+    pub kubeconfig: Option<PathBuf>,
+
+    /// Config file (default: $XDG_CONFIG_HOME/k9s-rs/config.toml, else
+    /// ~/.config/k9s-rs/config.toml).
+    #[arg(long, value_name = "PATH", global = true)]
+    pub config: Option<PathBuf>,
+
+    /// Log file (default: $XDG_STATE_HOME/k9s-rs/k9s-rs.log, else
+    /// ~/.local/state/k9s-rs/k9s-rs.log).
+    #[arg(long, value_name = "PATH", global = true)]
+    pub log_file: Option<PathBuf>,
+
+    /// Log filter, in tracing's env-filter syntax (default: info).
+    #[arg(long, env = "K9SRS_LOG", value_name = "FILTER", global = true)]
+    pub log_level: Option<String>,
 
     /// Run against a built-in demo cluster instead of the kubeconfig: for
     /// screenshots and the terminal tests.
@@ -58,6 +78,31 @@ mod tests {
         let cli = Cli::parse_from(["k9s-rs", "ctx", "--readonly"]);
         assert_eq!(cli.command, Some(Command::Ctx));
         assert!(cli.readonly);
+    }
+
+    #[test]
+    fn file_and_log_flags() {
+        let cli = Cli::parse_from([
+            "k9s-rs",
+            "--kubeconfig",
+            "/tmp/kc",
+            "--config",
+            "/tmp/c.toml",
+            "--log-file",
+            "/tmp/l.log",
+            "--log-level",
+            "debug",
+        ]);
+        assert_eq!(cli.kubeconfig.as_deref(), Some(std::path::Path::new("/tmp/kc")));
+        assert_eq!(cli.config.as_deref(), Some(std::path::Path::new("/tmp/c.toml")));
+        assert_eq!(cli.log_file.as_deref(), Some(std::path::Path::new("/tmp/l.log")));
+        assert_eq!(cli.log_level.as_deref(), Some("debug"));
+    }
+
+    #[test]
+    fn cli_is_well_formed() {
+        use clap::CommandFactory;
+        Cli::command().debug_assert();
     }
 
     #[test]

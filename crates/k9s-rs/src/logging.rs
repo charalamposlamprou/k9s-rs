@@ -1,5 +1,6 @@
 //! The log goes to a file, never to stdout or stderr: the terminal belongs to
-//! the UI. Level comes from `K9SRS_LOG` (an `EnvFilter` string), default `info`.
+//! the UI. The filter is `--log-level` or `K9SRS_LOG` (an `EnvFilter` string),
+//! default `info`.
 //!
 //! Some dependencies log what they carry: kube-client writes whole response
 //! bodies (secrets among them) at warn and below, and the HTTP stack writes
@@ -22,7 +23,7 @@ pub fn default_path() -> Option<PathBuf> {
 }
 
 /// Starts logging to `path`. Keep the guard alive until exit so lines flush.
-pub fn init(path: &Path) -> Result<WorkerGuard> {
+pub fn init(path: &Path, level: Option<&str>) -> Result<WorkerGuard> {
     let dir = path.parent().context("log path has no directory")?;
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     let file = std::fs::OpenOptions::new()
@@ -31,7 +32,7 @@ pub fn init(path: &Path) -> Result<WorkerGuard> {
         .open(path)
         .with_context(|| format!("opening {}", path.display()))?;
     let (writer, guard) = tracing_appender::non_blocking(file);
-    let filter = filter(std::env::var("K9SRS_LOG").ok().as_deref());
+    let filter = filter(level);
     tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_writer(writer)
@@ -100,7 +101,7 @@ mod tests {
     fn lines_go_to_the_file() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("nested/k9s-rs.log");
-        let guard = init(&path).unwrap();
+        let guard = init(&path, None).unwrap();
         tracing::info!("hello from the test");
         drop(guard);
         let text = std::fs::read_to_string(&path).unwrap();
