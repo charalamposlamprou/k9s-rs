@@ -13,6 +13,11 @@ use crate::{Theme, draw};
 
 /// The demo cluster on the pods view of `shop`, sized `width`×`height`.
 pub fn demo_app(width: u16, height: u16) -> App {
+    demo_with(width, height).0
+}
+
+/// The demo app and its fake, for tests that go on to press keys.
+pub fn demo_with(width: u16, height: u16) -> (App, cluster::fake::FakeCluster) {
     let fake = cluster::fake::demo();
     let (mut app, _) = App::new(Startup {
         contexts: vec!["kind-dev".into(), "prod-eu".into()],
@@ -32,19 +37,42 @@ pub fn demo_app(width: u16, height: u16) -> App {
     app.update(Event::Usage(block_on(fake.usage()).unwrap()));
     let effects = app.update(Event::Discovered(Ok(block_on(fake.discover()).unwrap())));
     run(&mut app, &fake, effects);
-    app
+    (app, fake)
 }
 
-/// Carries out watch effects synchronously: the first two messages (columns
-/// and the list) of each new watch.
+/// Presses keys, carrying out what they ask of the cluster.
+pub fn press(app: &mut App, fake: &cluster::fake::FakeCluster, keys: &[app::keys::Key]) {
+    for key in keys {
+        let effects = app.update(Event::Key(*key));
+        run(app, fake, effects);
+    }
+}
+
+pub fn chars(s: &str) -> Vec<app::keys::Key> {
+    s.chars().map(app::keys::Key::char).collect()
+}
+
+/// Carries out effects synchronously: the first two messages (columns and
+/// the list) of each new watch, and text requests.
 pub fn run(app: &mut App, fake: &cluster::fake::FakeCluster, effects: Vec<Effect>) {
     for effect in effects {
-        if let Effect::Watch { id, kind, namespace } = effect {
-            let events: Vec<_> =
-                block_on(fake.watch(&kind, namespace.as_deref()).take(2).collect());
-            for event in events {
-                app.update(Event::Watch(id, event));
+        match effect {
+            Effect::Watch { id, kind, namespace } => {
+                let events: Vec<_> =
+                    block_on(fake.watch(&kind, namespace.as_deref()).take(2).collect());
+                for event in events {
+                    app.update(Event::Watch(id, event));
+                }
             }
+            Effect::Describe { id, object } => {
+                let text = block_on(fake.describe(&object)).map_err(|e| e.to_string());
+                app.update(Event::Text(id, text));
+            }
+            Effect::Yaml { id, object, decode } => {
+                let text = block_on(fake.yaml(&object, decode)).map_err(|e| e.to_string());
+                app.update(Event::Text(id, text));
+            }
+            _ => {}
         }
     }
 }

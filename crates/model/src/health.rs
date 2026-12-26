@@ -94,6 +94,22 @@ fn word_health(word: &str) -> Health {
     }
 }
 
+/// The health a word stands for in free text (describe output, log lines),
+/// or `None` for ordinary words.
+pub fn state_word(word: &str) -> Option<Health> {
+    match word {
+        "Running" | "Ready" | "True" | "Active" | "Bound" | "Available" | "Normal" | "Healthy" => {
+            Some(Health::Ok)
+        }
+        "False" | "Warning" => Some(Health::Warn),
+        "Completed" | "Complete" | "Succeeded" => Some(Health::Done),
+        w => match word_health(w) {
+            Health::Ok => None,
+            other => Some(other),
+        },
+    }
+}
+
 fn ready_health(ready: &str) -> Health {
     if let Some((have, want)) = ready.split_once('/') {
         return match (have.trim().parse::<u64>(), want.trim().parse::<u64>()) {
@@ -212,6 +228,16 @@ mod tests {
     #[test]
     fn short_rows_do_not_panic() {
         assert_eq!(h(POD, &["a"]), Health::Ok);
+    }
+
+    #[test]
+    fn state_words_in_free_text() {
+        assert_eq!(state_word("Running"), Some(Health::Ok));
+        assert_eq!(state_word("CrashLoopBackOff"), Some(Health::Error));
+        assert_eq!(state_word("Pending"), Some(Health::Warn));
+        assert_eq!(state_word("Warning"), Some(Health::Warn));
+        assert_eq!(state_word("Completed"), Some(Health::Done));
+        assert_eq!(state_word("nginx"), None);
     }
 
     #[test]

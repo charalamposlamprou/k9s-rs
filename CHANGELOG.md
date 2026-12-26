@@ -31,3 +31,11 @@ All notable changes to this project are documented here. The format follows
 - The `k9s-rs` binary: `--context`, `-n`, `-A`, `--readonly`; a terminal
   loop that draws once per batch of events and exits on quit, on SIGHUP,
   SIGTERM or SIGINT, or when the terminal goes away.
+- `scripts/dev-cluster.sh`: a kind cluster with healthy and broken
+  workloads (crash loop, image pull error, pending, OOMKilled, failed job,
+  two-container pod, a logger).
+- Describe for any kind (metadata, spec and status as aligned key/value
+  pairs, then events) with aqua keys and coloured state words; YAML without
+  managed fields. Secrets show sizes in describe, base64 in YAML, and decode
+  only on `x`; kubectl's last-applied manifest of a secret is hidden until
+  then.

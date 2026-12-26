@@ -1,8 +1,10 @@
 //! The real cluster, through kube-rs.
 
+mod describe;
 mod discovery;
 mod quantity;
 mod watch;
+mod yaml;
 
 use anyhow::{Context as _, Result, anyhow};
 use async_trait::async_trait;
@@ -10,7 +12,8 @@ use futures::stream::{self, BoxStream, StreamExt};
 use kube::Client;
 use kube::config::{Config, KubeConfigOptions, Kubeconfig};
 use model::feed::{ClusterInfo, LogEvent, LogRequest, ObjectRef, Usage, WatchEvent};
-use model::kinds::KindInfo;
+use model::kinds::{KindInfo, Registry};
+use std::sync::RwLock;
 
 use crate::Cluster;
 
@@ -24,6 +27,8 @@ pub fn contexts() -> Result<(Vec<String>, Option<String>)> {
 pub struct KubeCluster {
     client: Client,
     info: ClusterInfo,
+    /// The last discovery, to find an object's API path.
+    registry: RwLock<Registry>,
     /// The context's default namespace.
     namespace: String,
 }
@@ -55,7 +60,7 @@ impl KubeCluster {
             user: ctx.user.unwrap_or_default(),
             server_version: String::new(),
         };
-        Ok(KubeCluster { client, info, namespace })
+        Ok(KubeCluster { client, info, namespace, registry: RwLock::default() })
     }
 
     /// The context's name, known without asking the server.
@@ -68,6 +73,59 @@ impl KubeCluster {
     }
 }
 
+impl KubeCluster {
+    fn kind(&self, name: &str) -> Result<KindInfo> {
+        let registry = self.registry.read().expect("registry lock");
+        registry.resolve(name).cloned().ok_or_else(|| anyhow!("unknown kind {name:?}"))
+    }
+
+    async fn get(&self, object: &ObjectRef) -> Result<serde_json::Value> {
+        let kind = self.kind(&object.kind)?;
+        let uri = format!("{}/{}", watch::path(&kind, object.namespace.as_deref()), object.name);
+        let request = http::Request::get(uri).body(Vec::new())?;
+        self.client.request(request).await.with_context(|| format!("getting {}", object.name))
+    }
+
+    async fn events_about(&self, object: &serde_json::Value) -> Result<Vec<describe::EventLine>> {
+        let uid = object["metadata"]["uid"].as_str().context("object has no uid")?;
+        let base = match object["metadata"]["namespace"].as_str() {
+            Some(ns) => format!("/api/v1/namespaces/{ns}/events"),
+            None => "/api/v1/events".to_string(),
+        };
+        let selector = watch::encode(&format!("involvedObject.uid={uid}"));
+        let request =
+            http::Request::get(format!("{base}?fieldSelector={selector}")).body(Vec::new())?;
+        let list: serde_json::Value = self.client.request(request).await?;
+        let mut events: Vec<describe::EventLine> = list["items"]
+            .as_array()
+            .map(|items| items.iter().map(event_line).collect())
+            .unwrap_or_default();
+        events.sort_by_key(|e| e.last);
+        Ok(events)
+    }
+}
+
+fn event_line(e: &serde_json::Value) -> describe::EventLine {
+    let time = ["lastTimestamp", "eventTime", "firstTimestamp"]
+        .iter()
+        .find_map(|k| e[*k].as_str())
+        .and_then(|t| t.parse::<k8s_openapi::jiff::Timestamp>().ok())
+        .map(|t| t.as_second());
+    describe::EventLine {
+        kind: e["type"].as_str().unwrap_or("").to_string(),
+        reason: e["reason"].as_str().unwrap_or("").to_string(),
+        last: time,
+        count: e["count"].as_i64().unwrap_or(1),
+        message: e["message"].as_str().unwrap_or("").to_string(),
+    }
+}
+
+fn now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
+}
+
 #[async_trait]
 impl Cluster for KubeCluster {
     async fn info(&self) -> Result<ClusterInfo> {
@@ -77,19 +135,26 @@ impl Cluster for KubeCluster {
     }
 
     async fn discover(&self) -> Result<Vec<KindInfo>> {
-        discovery::discover(&self.client).await
+        let kinds = discovery::discover(&self.client).await?;
+        *self.registry.write().expect("registry lock") = Registry::new(kinds.clone());
+        Ok(kinds)
     }
 
     fn watch(&self, kind: &KindInfo, namespace: Option<&str>) -> BoxStream<'static, WatchEvent> {
         watch::watch(self.client.clone(), kind.clone(), namespace.map(String::from))
     }
 
-    async fn describe(&self, _object: &ObjectRef) -> Result<String> {
-        Err(anyhow!("describe is not implemented yet"))
+    async fn describe(&self, object: &ObjectRef) -> Result<String> {
+        let value = self.get(object).await?;
+        let events = self.events_about(&value).await.unwrap_or_else(|e| {
+            tracing::debug!("events for {}: {e:#}", object.name);
+            Vec::new()
+        });
+        Ok(describe::describe(&value, &events, now()))
     }
 
-    async fn yaml(&self, _object: &ObjectRef, _decode: bool) -> Result<String> {
-        Err(anyhow!("YAML is not implemented yet"))
+    async fn yaml(&self, object: &ObjectRef, decode: bool) -> Result<String> {
+        Ok(yaml::to_yaml(self.get(object).await?, decode))
     }
 
     async fn containers(&self, _namespace: &str, _pod: &str) -> Result<Vec<String>> {
