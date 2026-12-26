@@ -1489,3 +1489,17 @@ async fn shift_f_on_a_service_forwards_and_is_counted_in_the_header() {
     h.command("pf").await;
     assert_eq!(h.app.top_table().unwrap().table.rows().next().unwrap().cells[1], "svc/web");
 }
+
+#[tokio::test]
+async fn shift_x_explains_the_selected_object_and_r_refreshes() {
+    let mut h = Harness::demo().await;
+    h.typed("/web-5f6d8c-7").await;
+    h.press(Code::Enter).await;
+    h.typed("X").await;
+    assert_eq!(h.app.crumbs(), ["pods", "explain"]);
+    let Some(app::View::Text(t)) = h.app.stack.last() else { panic!("a text view") };
+    assert_eq!(t.lines[0], "explain pods/web-5f6d8c-7tq9b · 1 finding");
+    h.typed("r").await;
+    let Some(app::View::Text(t)) = h.app.stack.last() else { panic!("a text view") };
+    assert!(!t.loading && t.lines.len() == 5);
+}

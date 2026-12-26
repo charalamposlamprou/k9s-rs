@@ -19,6 +19,7 @@ pub fn lines<'a>(view: &'a TextView, rows: usize, theme: &Theme) -> Vec<Line<'a>
             TextKind::Describe => describe_line(line, theme),
             TextKind::Yaml => yaml_line(line, theme),
             TextKind::Help => help_line(line, theme),
+            TextKind::Explain => explain_line(line, theme),
         })
         .collect()
 }
@@ -35,6 +36,35 @@ fn describe_line<'a>(line: &'a str, theme: &Theme) -> Line<'a> {
     };
     spans.extend(words(rest, theme));
     Line::from(spans)
+}
+
+/// The title and group headings bold, `✗ ! i` marks in their colours,
+/// details plain, the evidence dim.
+fn explain_line<'a>(line: &'a str, theme: &Theme) -> Line<'a> {
+    let mark = |m: &'static str, color| {
+        let rest = &line[line.find(m).map_or(0, |i| i + m.len())..];
+        Line::from(vec![
+            Span::raw("   "),
+            Span::styled(m.trim(), Theme::bold(color)),
+            Span::raw(" "),
+            Span::raw(rest),
+        ])
+    };
+    if line.starts_with("  ✗ ") {
+        return mark("✗ ", theme.error);
+    }
+    if line.starts_with("  ! ") {
+        return mark("! ", theme.warn);
+    }
+    if line.starts_with("  i ") {
+        return Line::styled(format!(" {line}"), Theme::fg(theme.dim));
+    }
+    // The title line, group headings (`Containers (1)`) and the evidence's.
+    let heading = !line.is_empty() && !line.starts_with(' ') && line.ends_with(')');
+    if line.starts_with("explain ") || heading {
+        return Line::styled(format!(" {line}"), Theme::bold(theme.title));
+    }
+    Line::from(vec![Span::raw(" ")].into_iter().chain(words(line, theme)).collect::<Vec<_>>())
 }
 
 fn yaml_line<'a>(line: &'a str, theme: &Theme) -> Line<'a> {

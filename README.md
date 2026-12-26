@@ -89,6 +89,22 @@ The log goes to `~/.local/state/k9s-rs/k9s-rs.log` (or under
 `$XDG_STATE_HOME`), never to the terminal; set `K9SRS_LOG=debug` for more.
 Object contents, secrets included, are never written to it.
 
+## Explain from the command line
+
+`k9s-rs explain` prints the `X` report and exits, for scripts, CI and issues:
+
+```sh
+k9s-rs explain web-1 -n shop            # a bare name is a pod
+k9s-rs explain deploy/web -n shop       # any resource name or short name
+k9s-rs explain --all -n shop            # every pod of the namespace
+k9s-rs explain no/worker-1 --color never > report.txt
+```
+
+It connects as the TUI does (kubeconfig, `--context`) and only reads. The
+namespace is `-n`, else the context's. Exit status: `0` nothing found, `1`
+findings, `2` an error. Colour is on for a terminal unless `NO_COLOR` is set
+(`--color auto|always|never`).
+
 ## Keys
 
 | Key | Does |
@@ -122,6 +138,7 @@ Object contents, secrets included, are never written to it.
 | `ctrl-k` | kill pods: delete with no grace period (asks first, like delete) |
 | `ctrl-d` | delete the marked rows, or the selected one (asks first; in a "prod" context, type the name or the count) |
 | `d`, `y` | describe, YAML |
+| `X` | explain: what is wrong with the object, worst first, in groups (containers, scheduling, owner and rollout, volumes, node): crash loops with the exit code's meaning (out of memory with the limits, killed by the liveness probe, SIGTERM) and the last output, image pulls, config errors, recent and older restarts, readiness probes and what they check, why a pod can't be scheduled in numbers and names (requests against the largest node, a nodeSelector label no node has, cordoned nodes, taints not tolerated), claims not bound, stuck rollouts, failed jobs and cron runs, node conditions; any other kind lists its warnings. The last hour's warning events follow as evidence. `r` refreshes |
 | `e` | edit in `$KUBE_EDITOR`, `$EDITOR` or `vi`; a refused change reopens the editor with the reason, saving it unchanged gives up |
 | `x` | in a secret's YAML: decode, or encode again |
 | `E` | events about the selected object |

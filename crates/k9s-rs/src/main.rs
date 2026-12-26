@@ -2,6 +2,7 @@ mod cache;
 mod cli;
 mod clipboard;
 mod config;
+mod explain;
 mod keymap;
 mod logging;
 mod state;
@@ -39,6 +40,11 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    if let Some(Command::Explain { target, all, color }) = cli.command.clone() {
+        let code = runtime.block_on(explain::run(&cli, target.as_deref(), all, color));
+        runtime.shutdown_timeout(Duration::from_millis(200));
+        return ExitCode::from(code);
+    }
     let result = runtime.block_on(run(cli));
     // Do not wait on watches or the input thread.
     runtime.shutdown_timeout(Duration::from_millis(200));
@@ -53,7 +59,7 @@ fn main() -> ExitCode {
 }
 
 /// An error on stderr; never panics, even with stderr gone.
-fn report(message: &str) {
+pub(crate) fn report(message: &str) {
     use std::io::Write;
     let _ = writeln!(std::io::stderr(), "k9s-rs: {message}");
 }

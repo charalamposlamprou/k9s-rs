@@ -4,8 +4,8 @@ use anyhow::{Result, bail};
 use async_trait::async_trait;
 use futures::stream::{self, BoxStream, StreamExt};
 use model::feed::{
-    ClusterInfo, LogEvent, LogRequest, Metric, MetricsOf, ObjectRef, Rollback, Scope, Usage,
-    WatchEvent,
+    ClusterInfo, Explained, LogEvent, LogRequest, Metric, MetricsOf, ObjectRef, Rollback, Scope,
+    Usage, WatchEvent,
 };
 use model::kinds::KindInfo;
 
@@ -34,6 +34,10 @@ impl Cluster for Disconnected {
     }
 
     async fn yaml(&self, _object: &ObjectRef, _decode: bool) -> Result<String> {
+        bail!(WHY)
+    }
+
+    async fn explain(&self, _object: &ObjectRef) -> Result<Explained> {
         bail!(WHY)
     }
 

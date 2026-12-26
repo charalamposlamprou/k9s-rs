@@ -96,6 +96,10 @@ pub enum Effect {
         id: Id,
         object: ObjectRef,
     },
+    Explain {
+        id: Id,
+        object: ObjectRef,
+    },
     Yaml {
         id: Id,
         object: ObjectRef,
@@ -396,6 +400,7 @@ pub enum TextKind {
     Describe,
     Yaml,
     Help,
+    Explain,
 }
 
 #[derive(Debug, Clone)]
@@ -570,6 +575,7 @@ impl View {
                 TextKind::Describe => "describe".into(),
                 TextKind::Yaml => "yaml".into(),
                 TextKind::Help => "help".into(),
+                TextKind::Explain => "explain".into(),
             },
             View::Logs(_) => "logs".into(),
             View::Pulses(_) => "pulses".into(),
@@ -939,6 +945,9 @@ impl App {
                             hints.push(("ctrl-k", "Kill"));
                         }
                     }
+                    if kind.plural != "events" {
+                        hints.push(("X", "Explain"));
+                    }
                     hints.push(("space", "Mark"));
                     hints
                 }
@@ -950,6 +959,9 @@ impl App {
                     vec![("↑↓", "Scroll"), ("home", "Top"), ("end", "Bottom"), ("c", "Copy")];
                 if secret {
                     hints.push(("x", if t.decoded { "Encode" } else { "Decode" }));
+                }
+                if t.kind == TextKind::Explain {
+                    hints.push(("r", "Refresh"));
                 }
                 hints
             }
@@ -1086,6 +1098,7 @@ impl App {
             (Code::Char('l'), false) => return self.ask_containers(ContainerUse::Logs),
             (Code::Char('p'), false) => return self.ask_containers(ContainerUse::PreviousLogs),
             (Code::Char('E'), false) => return self.open_events(),
+            (Code::Char('X'), false) => return self.open_text(TextKind::Explain),
             (Code::Char('e'), false) => return self.ask_edit(),
             (Code::Char('J'), false) => return self.jump_to_owner(),
             (Code::Char('d'), true) => return self.ask_delete(false),
@@ -1145,6 +1158,15 @@ impl App {
                 let what = if view.kind == TextKind::Yaml { "YAML" } else { "text" };
                 self.flash_info(format!("Copied the {what}"));
                 return vec![Effect::Copy(text)];
+            }
+            (Code::Char('r'), false) if view.kind == TextKind::Explain => {
+                let Some(object) = view.object.clone() else { return vec![] };
+                view.loading = true;
+                let id = self.next_id();
+                if let Some(View::Text(view)) = self.stack.last_mut() {
+                    view.id = id;
+                }
+                return vec![Effect::Explain { id, object }];
             }
             (Code::Char('x'), false) if view.kind == TextKind::Yaml => {
                 let Some(object) = view.object.clone().filter(|o| o.kind == "secrets") else {
@@ -2028,6 +2050,9 @@ impl App {
         let (Some(k), Some(row)) = (view.kind(), view.table.selected()) else {
             return vec![];
         };
+        if kind == TextKind::Explain && k.plural == "events" {
+            return vec![];
+        }
         let object = ObjectRef {
             kind: k.qualified(),
             namespace: row.namespace.clone(),
@@ -2053,6 +2078,7 @@ impl App {
         match kind {
             TextKind::Describe => vec![Effect::Describe { id, object }],
             TextKind::Yaml => vec![Effect::Yaml { id, object, decode: false }],
+            TextKind::Explain => vec![Effect::Explain { id, object }],
             TextKind::Help => vec![],
         }
     }
@@ -2505,6 +2531,7 @@ const HELP: [(&str, HelpFirst, &[&str]); 3] = [
             "  l  p           logs, previous logs of a pod",
             "  s              shell into a pod's container; elsewhere scale",
             "  E              events about the object",
+            "  X              explain: what is wrong with it, worst first (r refreshes)",
             "  e              edit in $KUBE_EDITOR, $EDITOR or vi (a refusal reopens it)",
             "  J              jump to the owner (pod to replica set to deployment)",
             "  shift-f        port-forward a pod or service; :pf lists, ctrl-d stops",
