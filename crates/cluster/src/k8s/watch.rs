@@ -422,6 +422,7 @@ mod tests {
             short_names: vec![],
             namespaced,
             verbs: vec![],
+            subresources: vec![],
         };
         assert_eq!(path(&k("", true), Some("shop")), "/api/v1/namespaces/shop/xs");
         assert_eq!(path(&k("", true), None), "/api/v1/xs");

@@ -114,6 +114,15 @@ impl Runner {
                     let _ = tx.send(Event::Done(id, result));
                 });
             }
+            Effect::Scale { id, object, replicas } => {
+                tokio::spawn(async move {
+                    let result = match cluster.scale(&object, replicas).await {
+                        Ok(()) => Ok(format!("Scaled {} to {replicas}", object.name)),
+                        Err(e) => Err(format!("Scale failed: {e:#}")),
+                    };
+                    let _ = tx.send(Event::Done(id, result));
+                });
+            }
             Effect::Stop(id) => {
                 if let Some(task) = self.streams.remove(&id) {
                     task.abort();

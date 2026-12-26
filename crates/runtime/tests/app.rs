@@ -608,3 +608,48 @@ async fn failed_deletes_flash_an_error() {
     assert!(flash.text.contains("forbidden"), "{}", flash.text);
     assert_eq!(h.names().len(), 12);
 }
+
+#[tokio::test]
+async fn s_scales_with_the_current_count_prefilled() {
+    let fake = fake::demo();
+    let mut h = on("kind-dev", fake.clone(), false).await;
+    h.command("deploy").await;
+    h.press(Code::Down).await; // cart 0/1
+    h.typed("s").await;
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(
+        (d.lines[0].as_str(), d.input.as_str()),
+        ("Scale deployment shop/cart to how many replicas?", "1")
+    );
+    h.typed("x3").await; // letters are ignored; the first digit replaces the 1
+    h.press(Code::Enter).await;
+    assert_eq!(fake.scaled()[0].0.name, "cart");
+    assert_eq!(fake.scaled()[0].1, 3);
+    assert_eq!(h.app.flash.as_ref().unwrap().text, "Scaled cart to 3");
+}
+
+#[tokio::test]
+async fn scale_needs_a_number_and_a_scalable_kind() {
+    let fake = fake::demo();
+    let mut h = on("kind-dev", fake.clone(), false).await;
+    h.typed("s").await;
+    assert!(h.app.dialog.is_none(), "pods have no scale subresource");
+    h.command("deploy").await;
+    h.typed("s").await;
+    h.press(Code::Backspace).await;
+    h.press(Code::Enter).await;
+    assert!(h.app.dialog.is_some(), "enter waits for a number");
+    h.typed("12").await;
+    assert_eq!(h.app.dialog.as_ref().unwrap().input, "12", "after backspace, digits add up");
+    assert!(fake.scaled().is_empty());
+}
+
+#[tokio::test]
+async fn readonly_never_scales() {
+    let fake = fake::demo();
+    let mut h = on("kind-dev", fake.clone(), true).await;
+    h.command("deploy").await;
+    h.typed("s").await;
+    assert!(h.app.dialog.is_none());
+    assert!(!h.app.view_hints().contains(&("s", "Scale")));
+}

@@ -83,6 +83,11 @@ pub enum Effect {
         id: Id,
         objects: Vec<ObjectRef>,
     },
+    Scale {
+        id: Id,
+        object: ObjectRef,
+        replicas: u32,
+    },
     Quit,
 }
 
@@ -471,6 +476,9 @@ impl App {
                     if kind.plural != "events" {
                         hints.push(("e", "Events"));
                     }
+                    if !self.readonly && kind.scalable() {
+                        hints.push(("s", "Scale"));
+                    }
                     if !self.readonly && kind.can("delete") {
                         hints.push(("ctrl-d", "Delete"));
                     }
@@ -584,6 +592,7 @@ impl App {
             (Code::Char('l'), false) => return self.ask_containers(),
             (Code::Char('e'), false) => return self.open_events(),
             (Code::Char('d'), true) => return self.ask_delete(),
+            (Code::Char('s'), false) => return self.ask_scale(),
             (Code::Esc, _) => {
                 if !t.filter_text().is_empty() {
                     t.set_filter("");
@@ -1249,6 +1258,7 @@ fn help_lines() -> Vec<String> {
         "  shift+letter   sort by the column starting with it",
         "  space          mark",
         "  ctrl-d         delete the marked rows, or this one (asks first)",
+        "  s              scale a deployment or stateful set",
         "",
         "Logs",
         "  f              follow, pause",

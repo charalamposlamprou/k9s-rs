@@ -429,6 +429,14 @@ mod dialog {
     }
 
     #[test]
+    fn scale_80x24() {
+        let (mut app, fake) = demo_with(80, 24);
+        press(&mut app, &fake, &chars(":deploy"));
+        press(&mut app, &fake, &[Key::new(app::keys::Code::Enter), Key::char('s')]);
+        insta::assert_snapshot!(text(&render(&app)));
+    }
+
+    #[test]
     fn the_dialog_border_is_red_and_the_typed_answer_turns_green() {
         let (mut app, fake) = demo_with(80, 24);
         app.info.context = "prod-eu".into();

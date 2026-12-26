@@ -5,6 +5,7 @@ use app::App;
 use model::columns::{cut, width};
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Rect};
+use ratatui::style::Modifier;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 
@@ -17,19 +18,20 @@ pub fn draw(frame: &mut Frame, body: Rect, app: &App, theme: &Theme) {
     let mut lines: Vec<Line> =
         dialog.lines.iter().map(|l| Line::styled(l.clone(), theme.value())).collect();
     lines.push(Line::default());
-    if dialog.expect.is_some() {
+    if dialog.typed() {
         let ok = dialog.ready();
         lines.push(Line::from(vec![
             Span::styled("> ", Theme::bold(theme.key)),
-            Span::styled(
-                dialog.input.clone(),
-                Theme::bold(if ok { theme.ok } else { theme.value }),
-            ),
+            Span::styled(dialog.input.clone(), {
+                let style = Theme::bold(if ok { theme.ok } else { theme.value });
+                // A prefilled value shows as selected: typing replaces it.
+                if dialog.prefilled { style.add_modifier(Modifier::REVERSED) } else { style }
+            }),
         ]));
         lines.push(Line::default());
-        lines.push(keys(&[("enter", "Delete"), ("esc", "Cancel")], theme));
+        lines.push(keys(&[("enter", dialog.verb()), ("esc", "Cancel")], theme));
     } else {
-        lines.push(keys(&[("y", "Delete"), ("n", "Cancel")], theme));
+        lines.push(keys(&[("y", dialog.verb()), ("n", "Cancel")], theme));
     }
 
     let content = lines.iter().map(|l| l.width()).max().unwrap_or(0) as u16;
@@ -52,17 +54,18 @@ pub fn draw(frame: &mut Frame, body: Rect, app: &App, theme: &Theme) {
             Line::styled(cut(&text, room), l.style)
         })
         .collect();
+    let color = if dialog.destructive() { theme.error } else { theme.warn };
     let block = Block::new()
         .borders(Borders::ALL)
-        .border_style(Theme::fg(theme.error))
-        .title(Span::styled(format!(" {} ", dialog.title), Theme::bold(theme.error)))
+        .border_style(Theme::fg(color))
+        .title(Span::styled(format!(" {} ", dialog.title), Theme::bold(color)))
         .title_alignment(Alignment::Center);
     let inner = block.inner(area);
     frame.render_widget(Clear, area);
     frame.render_widget(block, area);
     let text_area = Rect { x: inner.x + 1, width: inner.width.saturating_sub(2), ..inner };
     frame.render_widget(Paragraph::new(lines), text_area);
-    if dialog.expect.is_some() {
+    if dialog.typed() {
         let y = text_area.y + dialog.lines.len() as u16 + 1;
         let x = text_area.x + 2 + width(&dialog.input) as u16;
         if y < text_area.bottom() && x < text_area.right() {

@@ -170,6 +170,22 @@ impl Cluster for KubeCluster {
         quantity::usage(&self.client).await
     }
 
+    async fn scale(&self, object: &ObjectRef, replicas: u32) -> Result<()> {
+        let kind = self.kind(&object.kind)?;
+        let path = watch::path(&kind, object.namespace.as_deref());
+        let uri = format!("{path}/{}/scale", object.name);
+        let body = serde_json::to_vec(&serde_json::json!({"spec": {"replicas": replicas}}))?;
+        let request = http::Request::patch(uri)
+            .header(http::header::CONTENT_TYPE, "application/merge-patch+json")
+            .body(body)?;
+        let _: serde_json::Value = self
+            .client
+            .request(request)
+            .await
+            .with_context(|| format!("scaling {}", object.name))?;
+        Ok(())
+    }
+
     async fn delete(&self, object: &ObjectRef) -> Result<()> {
         let kind = self.kind(&object.kind)?;
         let uri = format!("{}/{}", watch::path(&kind, object.namespace.as_deref()), object.name);
