@@ -1,0 +1,189 @@
+//! The body box, with the view's title centred on its top border, and the
+//! table drawn inside it.
+
+use app::{App, TableView, TextKind, TextView, View};
+use model::columns::{GAP, Layout, cut, fit, width};
+use ratatui::Frame;
+use ratatui::layout::{Alignment, Rect};
+use ratatui::style::Style;
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, BorderType, Borders, Paragraph};
+
+use crate::theme::Theme;
+
+pub fn draw(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
+    let title = match app.top() {
+        Some(View::Table(t)) => table_title(t, theme),
+        Some(View::Text(t)) => text_title(t, theme),
+        None => Line::default(),
+    };
+    let block = Block::new()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Plain)
+        .border_style(Theme::fg(theme.border))
+        .title(title)
+        .title_alignment(Alignment::Center);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    match app.top() {
+        Some(View::Table(t)) => draw_table(frame, inner, t, theme),
+        Some(View::Text(t)) => draw_text(frame, inner, t, theme),
+        None => {}
+    }
+}
+
+/// ` Pods(shop)[12] `, or ` Pods(shop)[5/12] </web> ` when filtered.
+fn table_title(view: &TableView, theme: &Theme) -> Line<'static> {
+    let name = match view.kind() {
+        Some(kind) => kind.display(),
+        None => "Contexts".to_string(),
+    };
+    let mut spans = vec![Span::raw(" "), Span::styled(name, Theme::bold(theme.title))];
+    if let Some(ns) = view.namespace() {
+        spans.push(Span::styled("(", Theme::fg(theme.title)));
+        spans.push(Span::styled(ns.to_string(), Theme::bold(theme.namespace)));
+        spans.push(Span::styled(")", Theme::fg(theme.title)));
+    }
+    let table = &view.table;
+    let filtered = !table.filter_text().is_empty() || table.faults_only();
+    let count = if filtered {
+        format!("[{}/{}]", table.len(), table.total())
+    } else {
+        format!("[{}]", table.total())
+    };
+    spans.push(Span::styled(count, theme.value()));
+    if !table.filter_text().is_empty() {
+        spans.push(Span::styled(
+            format!(" </{}>", table.filter_text()),
+            Theme::fg(theme.label),
+        ));
+    }
+    if table.faults_only() {
+        spans.push(Span::styled(" <faults>", Theme::fg(theme.warn)));
+    }
+    if view.stale.is_some() {
+        spans.push(Span::styled(" [stale]", Theme::bold(theme.error)));
+    }
+    spans.push(Span::raw(" "));
+    Line::from(spans)
+}
+
+fn text_title(view: &TextView, theme: &Theme) -> Line<'static> {
+    let name = match view.kind {
+        TextKind::Describe => "Describe",
+        TextKind::Yaml => "YAML",
+        TextKind::Help => "Help",
+    };
+    let mut spans = vec![Span::raw(" "), Span::styled(name, Theme::bold(theme.title))];
+    if let Some(object) = &view.object {
+        let path = match &object.namespace {
+            Some(ns) => format!("{ns}/{}", object.name),
+            None => object.name.clone(),
+        };
+        spans.push(Span::styled("(", Theme::fg(theme.title)));
+        spans.push(Span::styled(path, Theme::bold(theme.namespace)));
+        spans.push(Span::styled(")", Theme::fg(theme.title)));
+    }
+    if view.decoded {
+        spans.push(Span::styled(" [decoded]", Theme::bold(theme.warn)));
+    }
+    spans.push(Span::raw(" "));
+    Line::from(spans)
+}
+
+fn draw_table(frame: &mut Frame, area: Rect, view: &TableView, theme: &Theme) {
+    if area.height == 0 || area.width < 2 {
+        return;
+    }
+    let table = &view.table;
+    // One cell on the left for the mark.
+    let room = area.width as usize - 1;
+    let sort = table.sort();
+    let names: Vec<String> = table
+        .columns()
+        .iter()
+        .enumerate()
+        .map(|(i, name)| match sort.filter(|s| s.column == i) {
+            Some(s) => format!("{name}{}", if s.descending { '↓' } else { '↑' }),
+            None => name.clone(),
+        })
+        .collect();
+    let layout = fit(&names, table.widths(), room);
+    let mut lines = Vec::with_capacity(area.height as usize);
+
+    let mut header = vec![Span::raw(" ")];
+    for (i, col) in layout.columns.iter().enumerate() {
+        let name = cut(&names[col.index], col.width);
+        header.push(Span::styled(
+            pad(&name, col.width, &layout, i),
+            theme.value(),
+        ));
+    }
+    if layout.hidden {
+        header.push(Span::raw(" ".repeat(GAP)));
+        header.push(Span::styled("›", Theme::bold(theme.key)));
+    }
+    lines.push(Line::from(header));
+
+    if table.is_empty() {
+        let note = if view.loading {
+            "Loading…"
+        } else if table.total() > 0 {
+            "No rows match"
+        } else {
+            "No resources"
+        };
+        lines.push(Line::styled(format!(" {note}"), Theme::fg(theme.dim)));
+    }
+    let cursor = table.selected().map(|r| r.uid.as_str());
+    for row in table.visible() {
+        let selected = cursor == Some(row.uid.as_str());
+        let marked = table.is_marked(&row.uid);
+        let style = if selected {
+            theme.cursor()
+        } else {
+            theme.health(row.health)
+        };
+        let mut text = String::with_capacity(room + 1);
+        text.push(if marked { '✓' } else { ' ' });
+        for (i, col) in layout.columns.iter().enumerate() {
+            let cell = row.cells.get(col.index).map_or("", String::as_str);
+            text.push_str(&pad(&cut(cell, col.width), col.width, &layout, i));
+        }
+        let line = if selected {
+            // The cursor row fills the whole width.
+            let fill = (area.width as usize).saturating_sub(width(&text));
+            text.push_str(&" ".repeat(fill));
+            Line::styled(text, style)
+        } else if marked {
+            Line::styled(text, style.add_modifier(ratatui::style::Modifier::BOLD))
+        } else {
+            Line::styled(text, style)
+        };
+        lines.push(line);
+    }
+    frame.render_widget(Paragraph::new(lines), area);
+}
+
+/// A cell padded to its column, with the gap after all but the last.
+fn pad(cell: &str, col_width: usize, layout: &Layout, i: usize) -> String {
+    let gap = if i + 1 < layout.columns.len() { GAP } else { 0 };
+    let fill = (col_width + gap).saturating_sub(width(cell));
+    format!("{cell}{}", " ".repeat(fill))
+}
+
+fn draw_text(frame: &mut Frame, area: Rect, view: &TextView, theme: &Theme) {
+    let lines: Vec<Line> = if view.loading {
+        vec![Line::styled(" Loading…", Theme::fg(theme.dim))]
+    } else if let Some(e) = &view.error {
+        vec![Line::styled(format!(" {e}"), Theme::fg(theme.error))]
+    } else {
+        view.lines
+            .iter()
+            .skip(view.scroll)
+            .take(area.height as usize)
+            .map(|l| Line::styled(format!(" {l}"), Style::new()))
+            .collect()
+    };
+    frame.render_widget(Paragraph::new(lines), area);
+}

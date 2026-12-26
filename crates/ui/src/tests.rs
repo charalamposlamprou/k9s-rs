@@ -3,16 +3,6 @@ use ratatui::style::{Color, Modifier};
 use crate::testing::{demo_app, find, render, text};
 
 #[test]
-fn header_120x30() {
-    insta::assert_snapshot!(text(&render(&demo_app(120, 30))));
-}
-
-#[test]
-fn header_80x24() {
-    insta::assert_snapshot!(text(&render(&demo_app(80, 24))));
-}
-
-#[test]
 fn header_gives_way_logo_first_then_globals_then_actions() {
     // Demo widths: context 21, namespaces 17, actions 18, globals 18, logo 25.
     let at = |w: u16| text(&render(&demo_app(w, 24)));
@@ -71,4 +61,119 @@ fn cpu_and_mem_say_na_without_metrics() {
     app.usage = None;
     let t = text(&render(&app));
     assert!(t.lines().nth(5).unwrap().contains("CPU:      n/a"));
+}
+
+mod table {
+    use app::Event;
+    use app::keys::{Code, Key};
+    use ratatui::style::{Color, Modifier};
+
+    use crate::testing::{demo_app, find, render, text};
+
+    fn keys(app: &mut app::App, s: &str) {
+        for c in s.chars() {
+            app.update(Event::Key(Key::char(c)));
+        }
+    }
+
+    #[test]
+    fn pods_120x30() {
+        insta::assert_snapshot!(text(&render(&demo_app(120, 30))));
+    }
+
+    #[test]
+    fn pods_80x24() {
+        insta::assert_snapshot!(text(&render(&demo_app(80, 24))));
+    }
+
+    #[test]
+    fn filtered_faults_and_sorted_80x24() {
+        let mut app = demo_app(80, 24);
+        keys(&mut app, "/a");
+        app.update(Event::Key(Key::new(Code::Enter)));
+        app.update(Event::Key(Key::ctrl('z')));
+        keys(&mut app, "RR");
+        insta::assert_snapshot!(text(&render(&app)));
+    }
+
+    #[test]
+    fn title_parts_are_coloured() {
+        let b = render(&demo_app(120, 30));
+        let (x, y) = find(&b, "Pods(shop)[12]").unwrap();
+        assert_eq!(b[(x, y)].fg, Color::Indexed(44), "kind aqua");
+        assert_eq!(b[(x + 5, y)].fg, Color::Indexed(170), "namespace magenta");
+        assert_eq!(b[(x + 10, y)].fg, Color::White, "count white");
+        assert!(b[(x + 10, y)].modifier.contains(Modifier::BOLD));
+        assert_eq!(b[(0, y)].fg, Color::Indexed(33), "border");
+    }
+
+    #[test]
+    fn rows_are_coloured_by_health_and_the_cursor_row_fills() {
+        let b = render(&demo_app(120, 30));
+        let fg = |name: &str| {
+            let (x, y) = find(&b, name).unwrap();
+            b[(x, y)].fg
+        };
+        assert_eq!(fg("api-7f9c6d-9mzpt"), Color::Indexed(117));
+        assert_eq!(fg("cart-5d8b7c"), Color::Indexed(203));
+        assert_eq!(fg("payments-77bd4f"), Color::Indexed(214));
+        assert_eq!(fg("migrate-28411"), Color::Indexed(243));
+        let (_, y) = find(&b, "api-7f9c6d-2xk4q").unwrap();
+        for x in 1..119 {
+            assert_eq!(b[(x, y)].bg, Color::Indexed(44), "cursor bg at {x}");
+            assert_eq!(b[(x, y)].fg, Color::Black);
+        }
+        let (_, y2) = find(&b, "api-7f9c6d-9mzpt").unwrap();
+        assert_eq!(b[(50, y2)].bg, Color::Reset, "no fill elsewhere");
+        let (x, y) = find(&b, "NAME").unwrap();
+        assert_eq!(
+            (b[(x, y)].fg, b[(x, y)].modifier.contains(Modifier::BOLD)),
+            (Color::White, true)
+        );
+    }
+
+    #[test]
+    fn crumbs_and_flash() {
+        let mut app = demo_app(80, 24);
+        app.update(Event::Key(Key::char('?')));
+        let b = render(&app);
+        let (x, y) = find(&b, "<pods>").unwrap();
+        assert_eq!((y, b[(x, y)].bg), (23, Color::Indexed(44)));
+        let (x, y) = find(&b, "<help>").unwrap();
+        assert_eq!(b[(x, y)].bg, Color::Indexed(214), "current crumb orange");
+        assert_eq!(b[(x, y)].fg, Color::Black);
+
+        let mut app = demo_app(80, 24);
+        keys(&mut app, ":nope");
+        app.update(Event::Key(Key::new(Code::Enter)));
+        let t = text(&render(&app));
+        assert!(
+            t.lines()
+                .last()
+                .unwrap()
+                .trim_end()
+                .ends_with("no resource named \"nope\""),
+            "{t}"
+        );
+    }
+
+    #[test]
+    fn stale_watches_show_in_the_title() {
+        let mut app = demo_app(80, 24);
+        if let Some(app::View::Table(t)) = app.stack.last_mut() {
+            t.stale = Some("connection reset".into());
+        }
+        assert!(text(&render(&app)).contains("Pods(shop)[12] [stale]"));
+    }
+
+    #[test]
+    fn hidden_columns_get_a_marker_and_name_survives() {
+        let t = text(&render(&demo_app(80, 24)));
+        let header = t.lines().nth(8).unwrap();
+        assert!(header.contains('›'), "{header}");
+        assert!(
+            t.contains("checkout-6c4f9b-lw8rd"),
+            "names are not cut at 80 columns"
+        );
+    }
 }

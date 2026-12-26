@@ -18,3 +18,6 @@ All notable changes to this project are documented here. The format follows
   switching, `:ctx` context switching, help, stale-watch tracking.
 - Classic header: context block, namespace/action/global hints and logo,
   giving way in order when the terminal is narrow.
+- Body box with a centred title (`Pods(shop)[12]`, `[5/12] </regex>`,
+  `<faults>`, `[stale]`), health-coloured rows, a full-width cursor row,
+  sort arrows, and crumbs with flash messages.
