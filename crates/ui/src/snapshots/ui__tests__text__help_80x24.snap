@@ -16,13 +16,13 @@ expression: text(&render(&app))
 │   l  p           logs, previous logs of a pod                                │
 │   s              shell into a pod's container; elsewhere scale               │
 │   E              events about the object                                     │
+│   e              edit in $KUBE_EDITOR, $EDITOR or vi (a refusal reopens it)  │
 │   J              jump to the owner (pod to replica set to deployment)        │
-│   shift-f        port-forward a pod; :pf lists them, ctrl-d stops one        │
+│   shift-f        port-forward a pod or service; :pf lists, ctrl-d stops      │
 │   /<regex>       filter;  /!x  hides matches;  /-f x  fuzzy names            │
 │   /-l app=web    label selector, sent to the server (esc clears it)          │
 │   ctrl-z         faults only                                                 │
 │   N A S P C M    sort by name, age, status, namespace, CPU, memory           │
 │   ← →            scroll columns sideways                                     │
-│   space          mark                                                        │
 └──────────────────────────────────────────────────────────────────────────────┘
  <pods> <help>

@@ -146,6 +146,9 @@ fn context_rows(app: &App) -> Vec<(&'static str, String)> {
         app.usage.as_ref().map_or_else(|| "n/a".to_string(), |u| format!("{}%", pick(u)))
     };
     let mut context = or_na(&app.info.context);
+    if !app.forwards.is_empty() {
+        context.push_str(&format!(" ⇄ {}", app.forwards.len()));
+    }
     if app.unreachable() {
         context.push_str(UNREACHABLE);
     }

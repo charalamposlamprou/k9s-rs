@@ -85,6 +85,19 @@ impl Cluster for Disconnected {
         bail!(WHY)
     }
 
+    async fn service_ports(&self, _namespace: &str, _service: &str) -> Result<Vec<u16>> {
+        bail!(WHY)
+    }
+
+    async fn connect_service(
+        &self,
+        _namespace: &str,
+        _service: &str,
+        _port: u16,
+    ) -> Result<Box<dyn Duplex>> {
+        bail!(WHY)
+    }
+
     async fn connect(&self, _namespace: &str, _pod: &str, _port: u16) -> Result<Box<dyn Duplex>> {
         bail!(WHY)
     }

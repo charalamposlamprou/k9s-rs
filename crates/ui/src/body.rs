@@ -28,7 +28,17 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
     let inner = block.inner(area);
     frame.render_widget(block, area);
     match app.top() {
-        Some(View::Table(t)) => draw_table(frame, inner, t, app.now, theme),
+        Some(View::Table(t)) => {
+            // Pods and services with a port-forward are marked ⇄.
+            let service = t.kind().is_some_and(|k| k.plural == "services");
+            let forwarded: Vec<(String, String)> = app
+                .forwards
+                .iter()
+                .filter(|f| f.service == service)
+                .map(|f| (f.namespace.clone(), f.pod.clone()))
+                .collect();
+            draw_table(frame, inner, t, app.now, &forwarded, theme)
+        }
         Some(View::Text(t)) => draw_text(frame, inner, t, theme),
         Some(View::Logs(l)) => {
             let lines = crate::logs::lines(l, inner.height as usize, inner.width as usize, theme);
@@ -108,7 +118,14 @@ fn text_title(view: &TextView, theme: &Theme) -> Line<'static> {
     Line::from(spans)
 }
 
-pub(crate) fn draw_table(frame: &mut Frame, area: Rect, view: &TableView, now: i64, theme: &Theme) {
+pub(crate) fn draw_table(
+    frame: &mut Frame,
+    area: Rect,
+    view: &TableView,
+    now: i64,
+    forwarded: &[(String, String)],
+    theme: &Theme,
+) {
     if area.height == 0 || area.width < 2 {
         return;
     }
@@ -183,9 +200,20 @@ pub(crate) fn draw_table(frame: &mut Frame, area: Rect, view: &TableView, now: i
                 }
                 _ => None,
             };
-            let cell =
-                age.as_deref().or(row.cells.get(col.index).map(String::as_str)).unwrap_or("");
-            text.push_str(&pad(&cut(cell, col.width), col.width, &layout, i));
+            let mut cell = age
+                .as_deref()
+                .or(row.cells.get(col.index).map(String::as_str))
+                .unwrap_or("")
+                .to_string();
+            let name_column = table.columns().get(col.index).is_some_and(|c| c == "NAME");
+            if name_column
+                && forwarded
+                    .iter()
+                    .any(|(ns, name)| *name == row.name && Some(ns) == row.namespace.as_ref())
+            {
+                cell.push_str(" ⇄");
+            }
+            text.push_str(&pad(&cut(&cell, col.width), col.width, &layout, i));
         }
         let line = if selected {
             // The cursor row fills the whole width.

@@ -62,7 +62,7 @@ pub fn draw(frame: &mut Frame, area: Rect, view: &PulsesView, now: i64, theme: &
             let quiet = Line::styled(" No warnings", Theme::fg(theme.dim));
             frame.render_widget(Paragraph::new(quiet), table_area);
         } else {
-            crate::body::draw_table(frame, table_area, warnings, now, theme);
+            crate::body::draw_table(frame, table_area, warnings, now, &[], theme);
         }
     }
 }

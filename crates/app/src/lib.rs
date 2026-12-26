@@ -104,10 +104,12 @@ pub enum Effect {
     SwitchContext(String),
     /// Text for the clipboard.
     Copy(String),
+    /// A pod's container ports, or a service's ports.
     Ports {
         id: Id,
         namespace: String,
         pod: String,
+        service: bool,
     },
     Selector {
         id: Id,
@@ -119,11 +121,13 @@ pub enum Effect {
         of: MetricsOf,
         namespace: Option<String>,
     },
-    /// Listen on localhost:`local` and forward each connection to the pod.
+    /// Listen on localhost:`local` and forward each connection to the pod
+    /// (or the service, through one of its pods).
     Forward {
         id: Id,
         namespace: String,
         pod: String,
+        service: bool,
         local: u16,
         remote: u16,
     },
@@ -653,7 +657,7 @@ pub struct App {
     /// A rollback plan request for `ctrl-l`: (id, the deployment).
     pending_rollback: Option<(Id, ObjectRef)>,
     /// A ports request for `shift-f`: (id, namespace, pod).
-    pending_ports: Option<(Id, String, String)>,
+    pending_ports: Option<(Id, String, String, bool)>,
     ticks: u64,
     discovered: bool,
     /// A context is connected; false while the picker waits for one.
@@ -1048,7 +1052,9 @@ impl App {
                 self.toggle_fullscreen();
                 return vec![];
             }
-            (Code::Char('F'), false) if view_is_pods(&view.source) => {
+            (Code::Char('F'), false)
+                if view_is_pods(&view.source) || view_is_services(&view.source) =>
+            {
                 return self.ask_ports();
             }
             (Code::Char(c @ ('N' | 'A' | 'S' | 'P' | 'C' | 'M')), false) => {
@@ -2438,6 +2444,10 @@ fn view_is_nodes(source: &Source) -> bool {
     matches!(source, Source::Kind { kind, .. } if kind.plural == "nodes" && kind.group.is_empty())
 }
 
+fn view_is_services(source: &Source) -> bool {
+    matches!(source, Source::Kind { kind, .. } if kind.plural == "services" && kind.group.is_empty())
+}
+
 fn view_is_pods(source: &Source) -> bool {
     matches!(source, Source::Kind { kind, .. } if is_pods(kind))
 }
@@ -2447,7 +2457,9 @@ fn view_is_pods(source: &Source) -> bool {
 pub struct Forward {
     pub id: Id,
     pub namespace: String,
+    /// The pod, or the service when `service`.
     pub pod: String,
+    pub service: bool,
     pub local: u16,
     pub remote: u16,
 }
@@ -2476,7 +2488,7 @@ const HELP: [(&str, HelpFirst, &[&str]); 3] = [
             "  E              events about the object",
             "  e              edit in $KUBE_EDITOR, $EDITOR or vi (a refusal reopens it)",
             "  J              jump to the owner (pod to replica set to deployment)",
-            "  shift-f        port-forward a pod; :pf lists them, ctrl-d stops one",
+            "  shift-f        port-forward a pod or service; :pf lists, ctrl-d stops",
             "  /<regex>       filter;  /!x  hides matches;  /-f x  fuzzy names",
             "  /-l app=web    label selector, sent to the server (esc clears it)",
             "  ctrl-z         faults only",

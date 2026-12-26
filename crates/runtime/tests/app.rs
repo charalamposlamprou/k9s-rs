@@ -1462,3 +1462,30 @@ async fn ctrl_l_rolls_a_deployment_back_after_naming_the_revision() {
     assert_eq!(fake.node_calls(), ["rollback api to 2"]);
     assert_eq!(h.app.flash.as_ref().unwrap().text, "Rolled back api to revision 2");
 }
+
+#[tokio::test]
+async fn shift_f_on_a_service_forwards_and_is_counted_in_the_header() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut h = Harness::demo().await;
+    h.command("svc").await;
+    h.typed("F").await;
+    let d = h.app.dialog.as_ref().expect("a dialog");
+    assert_eq!(d.lines[0], "Forward a local port to service shop/web");
+    assert_eq!(d.input, "80:80", "prefilled from the service port");
+    let port = free_port();
+    h.press(Code::Backspace).await;
+    h.press(Code::Backspace).await;
+    h.press(Code::Backspace).await;
+    h.press(Code::Backspace).await;
+    h.press(Code::Backspace).await;
+    h.typed(&format!("{port}:80")).await;
+    h.press(Code::Enter).await;
+    let mut socket = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    socket.write_all(b"ping").await.unwrap();
+    let mut buf = [0u8; 4];
+    socket.read_exact(&mut buf).await.unwrap();
+    assert_eq!(&buf, b"ping");
+    assert!(h.app.forwards[0].service);
+    h.command("pf").await;
+    assert_eq!(h.app.top_table().unwrap().table.rows().next().unwrap().cells[1], "svc/web");
+}

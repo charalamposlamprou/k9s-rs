@@ -211,14 +211,20 @@ impl Runner {
                     let _ = tx.send(Event::Selector(id, selector));
                 });
             }
-            Effect::Ports { id, namespace, pod } => {
+            Effect::Ports { id, namespace, pod, service } => {
                 tokio::spawn(async move {
-                    let ports = cluster.ports(&namespace, &pod).await.map_err(|e| format!("{e:#}"));
+                    let ports = if service {
+                        cluster.service_ports(&namespace, &pod).await
+                    } else {
+                        cluster.ports(&namespace, &pod).await
+                    };
+                    let ports = ports.map_err(|e| format!("{e:#}"));
                     let _ = tx.send(Event::Ports(id, ports));
                 });
             }
-            Effect::Forward { id, namespace, pod, local, remote } => {
-                let task = tokio::spawn(forward(cluster, tx, id, namespace, pod, local, remote));
+            Effect::Forward { id, namespace, pod, service, local, remote } => {
+                let target = Target { namespace, name: pod, service };
+                let task = tokio::spawn(forward(cluster, tx, id, target, local, remote));
                 self.streams.insert(id, task.abort_handle());
             }
             Effect::Stop(id) => {
@@ -267,12 +273,19 @@ impl Runner {
 
 /// Listens on localhost:`local`; each connection gets its own stream to the
 /// pod. Stopping the task drops the connections with it.
+/// What a port-forward reaches: a pod, or a service through one of its pods.
+#[derive(Clone)]
+struct Target {
+    namespace: String,
+    name: String,
+    service: bool,
+}
+
 async fn forward(
     cluster: Arc<dyn Cluster>,
     tx: UnboundedSender<Event>,
     id: Id,
-    namespace: String,
-    pod: String,
+    target: Target,
     local: u16,
     remote: u16,
 ) {
@@ -289,13 +302,18 @@ async fn forward(
         tokio::select! {
             accepted = listener.accept() => {
                 let Ok((mut socket, _)) = accepted else { continue };
-                let (cluster, namespace, pod) = (cluster.clone(), namespace.clone(), pod.clone());
+                let (cluster, target) = (cluster.clone(), target.clone());
                 connections.spawn(async move {
-                    match cluster.connect(&namespace, &pod, remote).await {
+                    let stream = if target.service {
+                        cluster.connect_service(&target.namespace, &target.name, remote).await
+                    } else {
+                        cluster.connect(&target.namespace, &target.name, remote).await
+                    };
+                    match stream {
                         Ok(mut stream) => {
                             let _ = tokio::io::copy_bidirectional(&mut socket, &mut stream).await;
                         }
-                        Err(e) => tracing::warn!("port-forward to {pod}:{remote}: {e:#}"),
+                        Err(e) => tracing::warn!("port-forward to {}:{remote}: {e:#}", target.name),
                     }
                 });
             }
