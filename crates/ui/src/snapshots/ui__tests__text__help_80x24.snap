@@ -21,8 +21,8 @@ expression: text(&render(&app))
 │   :<kind> [ns]   browse a kind (pods, deploy, svc, CRDs...)                  │
 │   :ctx           contexts                                                    │
 │   :ns            namespaces                                                  │
+│   :pulses        the cluster at a glance                                     │
 │   d  y           describe, YAML                                              │
 │   l              logs of a pod                                               │
-│   s              shell into a pod's container (exit to come back)            │
 └──────────────────────────────────────────────────────────────────────────────┘
  <pods> <help>

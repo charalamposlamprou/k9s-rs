@@ -73,6 +73,11 @@ pub struct Table {
     offset: usize,
     viewport: usize,
     marks: HashSet<String>,
+    /// Rows per health, over all rows: [ok, warn, error, done].
+    health_counts: [usize; 4],
+    /// Keep only rows whose age-like cell in this column is at most this
+    /// many seconds: (column, seconds).
+    recent: Option<(usize, f64)>,
     /// Widest cell per column among the filtered rows.
     widths: Vec<usize>,
 }
@@ -165,6 +170,20 @@ impl Table {
 
     pub fn filter_text(&self) -> &str {
         &self.filter_text
+    }
+
+    /// Rows per health over the whole table, counted once per batch:
+    /// [ok, warn, error, done].
+    pub fn health_counts(&self) -> [usize; 4] {
+        self.health_counts
+    }
+
+    /// Keeps only rows whose age-like cell in `column` (named) is at most
+    /// `seconds`, e.g. events last seen within the hour.
+    pub fn set_recent(&mut self, column: &str, seconds: f64) {
+        self.recent =
+            self.columns.iter().position(|c| c.eq_ignore_ascii_case(column)).map(|i| (i, seconds));
+        self.refresh();
     }
 
     pub fn set_faults_only(&mut self, on: bool) {
@@ -271,9 +290,20 @@ impl Table {
     /// when it is still there.
     fn refresh(&mut self) {
         let selected = self.order.get(self.cursor).cloned();
+        let mut counts = [0; 4];
+        for row in self.rows.values() {
+            counts[health_index(row.health)] += 1;
+        }
+        self.health_counts = counts;
+        let recent = self.recent;
         let mut order: Vec<&Row> = self
             .rows
             .values()
+            .filter(|r| {
+                recent.is_none_or(|(col, max)| {
+                    r.cells.get(col).and_then(|c| age_seconds(c)).is_some_and(|age| age <= max)
+                })
+            })
             .filter(|r| !self.faults_only || r.health.is_fault())
             .filter(|r| self.filter.as_ref().is_none_or(|f| f.is_match(&r.haystack)))
             .collect();
@@ -309,6 +339,15 @@ impl Table {
         }
         let max_offset = self.order.len().saturating_sub(h);
         self.offset = self.offset.min(max_offset);
+    }
+}
+
+fn health_index(health: Health) -> usize {
+    match health {
+        Health::Ok => 0,
+        Health::Warn => 1,
+        Health::Error => 2,
+        Health::Done => 3,
     }
 }
 
@@ -597,6 +636,31 @@ mod tests {
         };
         t.apply(vec![ev("a", "2h"), ev("b", "30s"), ev("c", "5m")], &[]);
         assert_eq!(names(&t), ["b", "c", "a"]);
+    }
+
+    #[test]
+    fn health_counts_cover_every_row() {
+        let mut t = table();
+        t.set_filter("web");
+        assert_eq!(
+            t.health_counts(),
+            [2, 1, 1, 1],
+            "ok web db, pending pay, crashing cart, done migrate"
+        );
+    }
+
+    #[test]
+    fn recent_keeps_rows_within_the_age() {
+        let cols = ["LAST SEEN", "TYPE", "REASON", "OBJECT", "MESSAGE"].map(String::from).to_vec();
+        let mut t = Table::new(cols);
+        t.set_viewport(5);
+        let ev = |uid: &str, seen: &str| {
+            let cells = [seen, "Warning", "BackOff", "pod/a", "m"].map(String::from).to_vec();
+            Row::new(uid, None, uid, cells)
+        };
+        t.apply(vec![ev("a", "2h"), ev("b", "30s"), ev("c", "59m")], &[]);
+        t.set_recent("LAST SEEN", 3600.0);
+        assert_eq!(names(&t), ["b", "c"]);
     }
 
     #[test]

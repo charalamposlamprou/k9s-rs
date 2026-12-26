@@ -1,0 +1,28 @@
+---
+source: crates/ui/src/tests.rs
+expression: "text(&render(&pulses(80, 24)))"
+---
+ Context:  kind-dev  <0> all          <↑↓> Warnings  <:>      Command           
+ Cluster:  kind-dev  <1> shop         <d>  Describe  </>      Filter            
+ User:     kind-dev  <2> default      <y>  YAML      <?>      Help              
+ k9s-rs:   0.1.0     <3> kube-system                 <ctrl-z> Faults            
+ K8s Rev:  v1.31.0   <4> monitoring                  <esc>    Back              
+ CPU:      12%       <5> jobs                        <ctrl-c> Quit              
+ MEM:      41%                                                                  
+┌──────────────────────────────── Pulses(shop) ────────────────────────────────┐
+│ Pods            12 ▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇ ✓6 ◐1 ✗4 ●1                              │
+│ Deployments      3 ▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇ ✓2 ◐1 ✗0 ●0                              │
+│ StatefulSets     0 ░░░░░░░░░░░░░░░░ ✓0 ◐0 ✗0 ●0                              │
+│ Jobs             2 ▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇ ✓0 ◐0 ✗1 ●1                              │
+│ Nodes            3 ▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇ ✓3 ◐0 ✗0 ●0                              │
+│                                                                              │
+│ Warnings(last hour)[2]                                                       │
+│ LAST SEEN↑  TYPE     REASON   OBJECT                     MESSAGE             │
+│ 30s         Warning  Failed   pod/checkout-6c4f9b-lw8rd  Failed to pull image│
+│ 2m          Warning  BackOff  pod/cart-5d8b7c-hq2lx      Back-off restarting…│
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘
+ <pulses>

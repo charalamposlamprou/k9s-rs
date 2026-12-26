@@ -16,6 +16,7 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
         Some(View::Table(t)) => table_title(t, theme),
         Some(View::Text(t)) => text_title(t, theme),
         Some(View::Logs(l)) => crate::logs::title(l, theme),
+        Some(View::Pulses(p)) => crate::pulses::title(p, theme),
         None => Line::default(),
     };
     let block = Block::new()
@@ -33,6 +34,7 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
             let lines = crate::logs::lines(l, inner.height as usize, inner.width as usize, theme);
             frame.render_widget(Paragraph::new(lines), inner);
         }
+        Some(View::Pulses(p)) => crate::pulses::draw(frame, inner, p, app.now, theme),
         None => {}
     }
 }
@@ -103,7 +105,7 @@ fn text_title(view: &TextView, theme: &Theme) -> Line<'static> {
     Line::from(spans)
 }
 
-fn draw_table(frame: &mut Frame, area: Rect, view: &TableView, now: i64, theme: &Theme) {
+pub(crate) fn draw_table(frame: &mut Frame, area: Rect, view: &TableView, now: i64, theme: &Theme) {
     if area.height == 0 || area.width < 2 {
         return;
     }
