@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.8.6] - 2026-12-26
+
 ### Added
 - Objects an Argo CD app manages say so: a note in their explain, a line
   in delete, scale, restart and rollback confirmations, and a comment on
@@ -413,7 +415,8 @@ All notable changes to this project are documented here. The format follows
   that carry response bodies or headers are capped whatever `K9SRS_LOG`
   says.
 
-[Unreleased]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.5...HEAD
+[Unreleased]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.6...HEAD
+[0.8.6]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.5...v0.8.6
 [0.8.5]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.4...v0.8.5
 [0.8.4]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.3...v0.8.4
 [0.8.3]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.2...v0.8.3
