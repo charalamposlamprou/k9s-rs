@@ -20,6 +20,8 @@ pub struct Row {
     /// Creation time in Unix seconds; the AGE column is worked out from it
     /// when drawn, so ages stay current without touching every row.
     pub created: Option<i64>,
+    /// The controller that owns it, as (kind, name): `ReplicaSet`, `web-5f6d8c`.
+    pub owner: Option<(String, String)>,
     /// Cells joined by tabs, matched by the `/` filter.
     haystack: String,
 }
@@ -39,11 +41,17 @@ impl Row {
             cells,
             health: Health::Ok,
             created: None,
+            owner: None,
         }
     }
 
     pub fn with_created(mut self, created: Option<i64>) -> Self {
         self.created = created;
+        self
+    }
+
+    pub fn with_owner(mut self, owner: Option<(String, String)>) -> Self {
+        self.owner = owner;
         self
     }
 }

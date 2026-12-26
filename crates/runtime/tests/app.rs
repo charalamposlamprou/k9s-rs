@@ -1027,3 +1027,17 @@ async fn enter_on_a_pod_shows_its_containers_then_logs() {
     h.typed("p").await;
     assert!(logs(&h).previous, "p on a container: previous logs");
 }
+
+#[tokio::test]
+async fn shift_j_jumps_to_the_owner_and_esc_returns() {
+    let mut h = Harness::demo().await;
+    h.typed("J").await;
+    assert!(h.app.flash.as_ref().unwrap().text.contains("has no owner"));
+    h.typed("/web-5f6d8c-7").await;
+    h.press(Code::Enter).await;
+    h.typed("J").await;
+    assert_eq!(h.app.crumbs(), ["pods", "deployments"]);
+    assert_eq!(h.names(), ["web"], "only the owner");
+    h.press(Code::Esc).await;
+    assert_eq!(h.app.crumbs(), ["pods"]);
+}

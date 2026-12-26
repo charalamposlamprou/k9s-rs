@@ -119,7 +119,18 @@ impl Columns {
         }
         cells.extend(self.keep.iter().map(|&i| row.cells.get(i).map(cell).unwrap_or_default()));
         let created = meta.creation_timestamp.as_ref().map(|t| t.0.as_second());
-        Some(Row::new(uid, meta.namespace.clone(), name, cells).with_created(created))
+        // The controller first, else any owner.
+        let owners = meta.owner_references.as_deref().unwrap_or_default();
+        let owner = owners
+            .iter()
+            .find(|o| o.controller == Some(true))
+            .or(owners.first())
+            .map(|o| (o.kind.clone(), o.name.clone()));
+        Some(
+            Row::new(uid, meta.namespace.clone(), name, cells)
+                .with_created(created)
+                .with_owner(owner),
+        )
     }
 }
 
@@ -375,7 +386,9 @@ mod tests {
                 "cells": ["web-1", "1/1", "Running", 0, "3h", "10.0.0.5", "kind-worker", "<none>"],
                 "object": {"kind": "PartialObjectMetadata", "metadata": {
                     "name": "web-1", "namespace": "shop", "uid": "u-1",
-                    "resourceVersion": "120", "creationTimestamp": "2026-12-26T10:00:00Z"
+                    "resourceVersion": "120", "creationTimestamp": "2026-12-26T10:00:00Z",
+                    "ownerReferences": [{"apiVersion": "apps/v1", "kind": "ReplicaSet",
+                        "name": "web-5f6d8c", "uid": "rs-1", "controller": true}]
                 }}
             }, {
                 "cells": ["no-meta", "", "", 0, "", "", "", ""]
@@ -402,6 +415,7 @@ mod tests {
         );
         assert_eq!(r.cells, ["web-1", "1/1", "Running", "0", "3h", "10.0.0.5", "kind-worker"]);
         assert_eq!(r.created, Some(1_798_279_200));
+        assert_eq!(r.owner, Some(("ReplicaSet".to_string(), "web-5f6d8c".to_string())));
     }
 
     #[test]
