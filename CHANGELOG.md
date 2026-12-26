@@ -6,6 +6,10 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- Logs: `J` shows JSON lines as `LEVEL message key=value`, the level
+  coloured; filters still match the raw line.
+
 ## [0.4.19] - 2026-12-26
 
 ### Added

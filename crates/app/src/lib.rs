@@ -415,6 +415,8 @@ pub struct LogView {
     /// Keep the newest lines in view.
     pub follow: bool,
     pub wrap: bool,
+    /// `J`: JSON lines pretty-printed.
+    pub json: bool,
     pub timestamps: bool,
     /// The previous run of a restarted container.
     pub previous: bool,
@@ -1694,6 +1696,7 @@ impl App {
             buffer: LogBuffer::default(),
             follow: true,
             wrap: false,
+            json: false,
             timestamps: false,
             previous,
             scroll: 0,
@@ -1730,6 +1733,7 @@ impl App {
                 view.scroll = last_top;
             }
             (Code::Char('w'), false) => view.wrap = !view.wrap,
+            (Code::Char('J'), false) => view.json = !view.json,
             (Code::Char('!'), false) => {
                 let on = !view.buffer.errors_only();
                 view.buffer.set_errors_only(on);
@@ -2311,6 +2315,7 @@ const HELP: [(&str, HelpFirst, &[&str]); 3] = [
             "  w  t           wrap, timestamps",
             "  /text  !       keep matching lines; only warnings and errors",
             "  1-5  0         the last 1m, 5m, 15m, 1h, 6h; the tail again",
+            "  J              JSON lines as LEVEL message key=value",
             "  p              previous run",
             "  c              another container",
         ],
