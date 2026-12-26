@@ -10,9 +10,9 @@ use anyhow::Result;
 use async_trait::async_trait;
 use futures::stream::BoxStream;
 use model::feed::{
-    Access, AccessCheck, AppResources, ClusterInfo, Explained, HelmDoc, HelmRelease, LogEvent,
-    LogRequest, Metric, MetricsOf, ObjectRef, Revision, Rollback, Scope, Usage, WatchEvent,
-    XrayNode,
+    Access, AccessCheck, AppResources, ArgoDeploy, ClusterInfo, Explained, HelmDoc, HelmRelease,
+    LogEvent, LogRequest, Metric, MetricsOf, ObjectRef, Revision, Rollback, Scope, Usage,
+    WatchEvent, XrayNode,
 };
 use model::kinds::KindInfo;
 
@@ -34,6 +34,9 @@ pub trait Cluster: Send + Sync {
 
     /// The object as YAML. Secret data stays base64 unless `decode`.
     async fn yaml(&self, object: &ObjectRef, decode: bool) -> Result<String>;
+
+    /// What an Argo CD Application deployed, newest first.
+    async fn app_history(&self, app: &ObjectRef) -> Result<Vec<ArgoDeploy>>;
 
     /// The resources an Argo CD Application manages; a Rollout's progress
     /// goes before Argo CD's message.

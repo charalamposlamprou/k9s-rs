@@ -70,6 +70,7 @@ pub enum Event {
     History(Id, Result<Vec<model::feed::Revision>, String>),
     Xray(Id, Result<Vec<model::feed::XrayNode>, String>),
     AppResources(Id, Result<model::feed::AppResources, String>),
+    AppHistory(Id, Result<Vec<model::feed::ArgoDeploy>, String>),
     /// Answers to `:can-i`, in the order asked.
     CanI(Id, Vec<model::feed::Access>),
     /// Helm releases or a release's revisions.
@@ -135,6 +136,10 @@ pub enum Effect {
         checks: Vec<model::feed::AccessCheck>,
     },
     AppResources {
+        id: Id,
+        app: ObjectRef,
+    },
+    AppHistory {
         id: Id,
         app: ObjectRef,
     },
@@ -318,6 +323,12 @@ pub enum Source {
         app: ObjectRef,
         id: Id,
         resources: model::feed::AppResources,
+    },
+    /// What an Argo CD Application deployed (`h`), followed while shown.
+    AppHistory {
+        app: ObjectRef,
+        id: Id,
+        deploys: Vec<model::feed::ArgoDeploy>,
     },
     /// What the user may do with a kind (`:can-i`).
     CanI {
@@ -705,6 +716,7 @@ impl View {
                 Source::Helm { .. } => "helm".into(),
                 Source::CanI { .. } => "can-i".into(),
                 Source::AppResources { .. } => "resources".into(),
+                Source::AppHistory { .. } => "history".into(),
             },
             View::Text(t) => match t.kind {
                 TextKind::Describe => "describe".into(),
@@ -1014,6 +1026,10 @@ impl App {
                 vec![]
             }
             Event::Selector(id, result) => self.selector_event(id, result),
+            Event::AppHistory(id, result) => {
+                self.app_history_event(id, result);
+                vec![]
+            }
             Event::AppResources(id, result) => {
                 self.app_resources_event(id, result);
                 vec![]
@@ -1087,6 +1103,9 @@ impl App {
                 Source::History { .. } => vec![("c", "Copy images")],
                 Source::Helm { .. } => vec![("enter", "History")],
                 Source::CanI { .. } => vec![],
+                Source::AppHistory { .. } => {
+                    vec![("c", "Copy compare link"), ("C", "Copy commit link")]
+                }
                 Source::AppResources { .. } => vec![
                     ("enter", "Open"),
                     ("d", "Describe"),
@@ -1297,8 +1316,14 @@ impl App {
         let Some(View::Table(view)) = self.stack.last_mut() else {
             return vec![];
         };
+        let history_here = app_history_here(view);
+        let app_history = matches!(view.source, Source::AppHistory { .. });
         let t = &mut view.table;
         match (key.code, key.ctrl) {
+            (Code::Char(c @ ('c' | 'C')), false) if app_history => {
+                return self.copy_deploy_link(c == 'C');
+            }
+            (Code::Char('h'), false) if history_here => return self.open_app_history(),
             (Code::Up, _) | (Code::Char('k'), false) => t.move_by(-1),
             (Code::Down, _) | (Code::Char('j'), false) => t.move_by(1),
             (Code::PageUp, _) | (Code::Char('b'), true) => t.page(-1),
@@ -1941,7 +1966,8 @@ impl App {
             Source::Forwards
             | Source::History { .. }
             | Source::HelmHistory { .. }
-            | Source::CanI { .. } => vec![],
+            | Source::CanI { .. }
+            | Source::AppHistory { .. } => vec![],
             Source::AppResources { .. } => self.open_app_resource(),
             Source::Kind { kind, .. } if is_argo_apps(kind) => self.open_app_resources_row(),
             Source::Helm { .. } => self.open_helm_history(),
@@ -2839,6 +2865,19 @@ fn sort_column(columns: &[String], key: char) -> Option<usize> {
 }
 
 /// Kinds whose `enter` lists the pods they select.
+/// `h` opens an app's history: in the Applications table, or on a child
+/// app among an app's resources.
+fn app_history_here(view: &TableView) -> bool {
+    match &view.source {
+        Source::Kind { kind, .. } => is_argo_apps(kind),
+        Source::AppResources { .. } => view
+            .table
+            .selected()
+            .is_some_and(|r| r.cells.first().is_some_and(|k| k == "Application")),
+        _ => false,
+    }
+}
+
 fn is_argo_apps(kind: &KindInfo) -> bool {
     kind.group == "argoproj.io" && kind.plural == "applications"
 }
@@ -2996,6 +3035,7 @@ const HELP: [(&str, HelpFirst, &[&str]); 3] = [
             "  ctrl-l         on a deployment: roll back to the revision before",
             "  h              on a deployment, statefulset, daemonset: its revisions",
             "  x              xray: how the object relates, as a tree (:xray <kind> [ns|all])",
+            "  h              on an Argo CD app: what it deployed; c, C copy compare, commit links",
             "  :can-i         what you may do with the kind on top; :can-i delete pods [ns|all]",
             "  :config        the settings in effect and where each comes from (e edits)",
             "  :whatsnew      what changed in each version",

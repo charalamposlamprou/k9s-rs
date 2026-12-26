@@ -234,6 +234,12 @@ impl Runner {
                     task.abort();
                 }
             }
+            Effect::AppHistory { id, app } => {
+                tokio::spawn(async move {
+                    let history = cluster.app_history(&app).await.map_err(|e| format!("{e:#}"));
+                    let _ = tx.send(Event::AppHistory(id, history));
+                });
+            }
             Effect::AppResources { id, app } => {
                 tokio::spawn(async move {
                     let resources = cluster.app_resources(&app).await.map_err(|e| format!("{e:#}"));

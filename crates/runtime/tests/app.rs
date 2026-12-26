@@ -1696,3 +1696,26 @@ async fn enter_on_an_app_lists_its_resources_and_opens_them() {
     assert_eq!(h.app.crumbs(), ["deployments"]);
     assert_eq!(h.app.top_table().unwrap().table.filter_text(), "^web$");
 }
+
+#[tokio::test]
+async fn h_on_an_app_lists_deploys_and_c_copies_the_compare_link() {
+    let mut h = Harness::demo().await;
+    h.command("app argocd").await;
+    h.typed("h").await;
+    assert_eq!(h.app.crumbs(), ["applications", "history"]);
+    let rows: Vec<String> =
+        h.app.top_table().unwrap().table.visible().map(|r| r.cells[1].clone()).collect();
+    assert_eq!(rows, ["◆ 75e500a", "3b2c1d0", "3b2c1d0"]);
+    let effects = h.app.update(app::Event::Key(Key::char('c')));
+    assert_eq!(
+        effects,
+        [app::Effect::Copy(
+            "https://github.com/example/shop-config/compare/3b2c1d0e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b9c...75e500a1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f7".into()
+        )]
+    );
+    let effects = h.app.update(app::Event::Key(Key::char('C')));
+    assert_eq!(
+        effects,
+        [app::Effect::Copy("https://github.com/example/shop-config/commit/75e500a1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f7".into())]
+    );
+}
