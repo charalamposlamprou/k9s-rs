@@ -10,19 +10,19 @@ expression: text(&render(&app))
  CPU:      12%       <5> jobs                        <ctrl-c> Quit              
  MEM:      41%                                                                  
 ┌──────────────────────────────────── Help ────────────────────────────────────┐
-│ Navigation                                                                   │
-│   ↑ ↓ j k        move                                                        │
-│   g G            first, last                                                 │
-│   pgup pgdn      page                                                        │
-│   home end       first, last                                                 │
-│   enter          open                                                        │
-│   esc            back, clear filter                                          │
-│                                                                              │
-│ Views                                                                        │
-│   :<kind> [ns]   browse a kind (pods, deploy, svc, CRDs...)                  │
-│   :ctx           contexts                                                    │
-│   :ns            namespaces                                                  │
-│   [ ]            back, forward through the commands typed                    │
-│   -              the view before, and back again                             │
+│ Tables                                                                       │
+│   enter          open: a workload's pods, a pod's containers, a node's pods  │
+│   d  y           describe, YAML                                              │
+│   l  p           logs, previous logs of a pod                                │
+│   s              shell into a pod's container; elsewhere scale               │
+│   E              events about the object                                     │
+│   J              jump to the owner (pod to replica set to deployment)        │
+│   shift-f        port-forward a pod; :pf lists them, ctrl-d stops one        │
+│   /<regex>       filter;  /!x  hides matches;  /-f x  fuzzy names            │
+│   /-l app=web    label selector, sent to the server (esc clears it)          │
+│   ctrl-z         faults only                                                 │
+│   N A S P C M    sort by name, age, status, namespace, CPU, memory           │
+│   ← →            scroll columns sideways                                     │
+│   space          mark                                                        │
 └──────────────────────────────────────────────────────────────────────────────┘
  <pods> <help>

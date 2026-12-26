@@ -349,6 +349,38 @@ pub struct TextView {
     pub error: Option<String>,
     /// Secret data shown decoded.
     pub decoded: bool,
+    /// The `/` search: case-insensitive, matched once when it changes.
+    pub filter: String,
+    /// Indices of the lines that match the search; all lines without one.
+    shown: Option<Vec<usize>>,
+}
+
+impl TextView {
+    /// How many lines are shown: all, or those matching the search.
+    pub fn shown_len(&self) -> usize {
+        self.shown.as_ref().map_or(self.lines.len(), Vec::len)
+    }
+
+    /// The shown lines from `skip`, at most `take`.
+    pub fn shown_lines(&self, skip: usize, take: usize) -> Vec<&str> {
+        match &self.shown {
+            Some(shown) => {
+                shown.iter().skip(skip).take(take).map(|&i| self.lines[i].as_str()).collect()
+            }
+            None => self.lines.iter().skip(skip).take(take).map(String::as_str).collect(),
+        }
+    }
+
+    fn set_filter(&mut self, text: &str) {
+        self.filter = text.to_string();
+        self.scroll = 0;
+        self.shown = (!text.is_empty()).then(|| {
+            let text = text.to_lowercase();
+            (0..self.lines.len())
+                .filter(|&i| self.lines[i].to_lowercase().contains(&text))
+                .collect()
+        });
+    }
 }
 
 /// Lines to start a log view with.
@@ -819,7 +851,7 @@ impl App {
                 self.open_prompt(PromptMode::Command);
                 return vec![];
             }
-            Code::Char('/') if self.top_table().is_some() => {
+            Code::Char('/') if matches!(self.top(), Some(View::Table(_) | View::Text(_))) => {
                 self.open_prompt(PromptMode::Filter);
                 return vec![];
             }
@@ -927,7 +959,7 @@ impl App {
         let Some(View::Text(view)) = self.stack.last_mut() else {
             return vec![];
         };
-        let max = view.lines.len().saturating_sub(rows);
+        let max = view.shown_len().saturating_sub(rows);
         let scroll = |v: &mut TextView, delta: isize| {
             v.scroll = (v.scroll as isize + delta).clamp(0, max as isize) as usize;
         };
@@ -958,6 +990,7 @@ impl App {
                 return vec![Effect::Yaml { id, object, decode }];
             }
             (Code::Char('F'), false) => self.toggle_fullscreen(),
+            (Code::Esc, _) if !view.filter.is_empty() => view.set_filter(""),
             (Code::Esc, _) if self.fullscreen => self.toggle_fullscreen(),
             (Code::Esc, _) => return self.pop(),
             _ => {}
@@ -1042,7 +1075,11 @@ impl App {
 
     fn open_prompt(&mut self, mode: PromptMode) {
         let input = match mode {
-            PromptMode::Filter => self.top_table().map(|t| t.table.filter_text().to_string()),
+            PromptMode::Filter => match self.stack.last() {
+                Some(View::Table(t)) => Some(t.table.filter_text().to_string()),
+                Some(View::Text(t)) => Some(t.filter.clone()),
+                _ => None,
+            },
             PromptMode::Command => None,
         };
         self.prompt = Some(Prompt {
@@ -1137,8 +1174,10 @@ impl App {
     }
 
     fn set_filter(&mut self, text: &str) {
-        if let Some(View::Table(t)) = self.stack.last_mut() {
-            t.table.set_filter(text);
+        match self.stack.last_mut() {
+            Some(View::Table(t)) => t.table.set_filter(text),
+            Some(View::Text(t)) => t.set_filter(text),
+            _ => {}
         }
     }
 
@@ -1746,11 +1785,22 @@ impl App {
             loading: true,
             error: None,
             decoded: false,
+            filter: String::new(),
+            shown: None,
         }));
         match kind {
             TextKind::Describe => vec![Effect::Describe { id, object }],
             TextKind::Yaml => vec![Effect::Yaml { id, object, decode: false }],
             TextKind::Help => vec![],
+        }
+    }
+
+    /// The help section for what is on screen.
+    fn help_first(&self) -> HelpFirst {
+        match self.stack.last() {
+            Some(View::Logs(_)) => HelpFirst::Logs,
+            Some(View::Text(_)) => HelpFirst::Documents,
+            _ => HelpFirst::Tables,
         }
     }
 
@@ -1763,11 +1813,13 @@ impl App {
             id,
             kind: TextKind::Help,
             object: None,
-            lines: help_lines(),
+            lines: help_lines(self.help_first()),
             scroll: 0,
             loading: false,
             error: None,
             decoded: false,
+            filter: String::new(),
+            shown: None,
         }));
     }
 
@@ -2077,56 +2129,96 @@ fn is_pods(kind: &KindInfo) -> bool {
     kind.plural == "pods" && kind.group.is_empty()
 }
 
-fn help_lines() -> Vec<String> {
-    [
-        "Navigation",
-        "  ↑ ↓ j k        move",
-        "  g G            first, last",
-        "  pgup pgdn      page",
-        "  home end       first, last",
-        "  enter          open",
-        "  esc            back, clear filter",
-        "",
-        "Views",
-        "  :<kind> [ns]   browse a kind (pods, deploy, svc, CRDs...)",
-        "  :ctx           contexts",
-        "  :ns            namespaces",
-        "  [ ]            back, forward through the commands typed",
-        "  -              the view before, and back again",
-        "  :pulses        the cluster at a glance",
-        "  F              describe, YAML, logs, events alone; esc or F again",
-        "  ctrl-e         compact: no header, in every view",
-        "  d  y           describe, YAML",
-        "  l  p           logs, previous logs of a pod",
-        "  s              shell into a pod's container (exit to come back)",
-        "  shift-f        port-forward a pod; :pf lists them, ctrl-d stops one",
-        "  E              events about the object",
-        "  J              jump to the owner (pod to replica set to deployment)",
-        "  0-9            namespace: all, the recent ones",
-        "",
+/// Which help section a view's keys are in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HelpFirst {
+    Tables,
+    Documents,
+    Logs,
+}
+
+const HELP: [(&str, HelpFirst, &[&str]); 3] = [
+    (
         "Tables",
-        "  /<regex>       filter",
-        "  /-l app=web    label selector, sent to the server (esc clears it)",
-        "  ctrl-z         faults only",
-        "  N A S P C M    sort by name, age, status, namespace, CPU, memory",
-        "  space          mark",
-        "  ctrl-space     mark from the last mark to here",
-        "  ctrl-\\         clear the marks",
-        "  c              copy the name (or the marked names, or a view's text)",
-        "  ctrl-d         delete the marked rows, or this one (asks first)",
-        "  s              scale a deployment or stateful set",
-        "  r              rollout restart (deployments, stateful and daemon sets)",
-        "",
+        HelpFirst::Tables,
+        &[
+            "  enter          open: a workload's pods, a pod's containers, a node's pods",
+            "  d  y           describe, YAML",
+            "  l  p           logs, previous logs of a pod",
+            "  s              shell into a pod's container; elsewhere scale",
+            "  E              events about the object",
+            "  J              jump to the owner (pod to replica set to deployment)",
+            "  shift-f        port-forward a pod; :pf lists them, ctrl-d stops one",
+            "  /<regex>       filter;  /!x  hides matches;  /-f x  fuzzy names",
+            "  /-l app=web    label selector, sent to the server (esc clears it)",
+            "  ctrl-z         faults only",
+            "  N A S P C M    sort by name, age, status, namespace, CPU, memory",
+            "  ← →            scroll columns sideways",
+            "  space          mark",
+            "  ctrl-space     mark from the last mark to here",
+            "  ctrl-\\         clear the marks",
+            "  c              copy the name (or the marked names)",
+            "  ctrl-d         delete the marked rows, or this one (asks first)",
+            "  r              rollout restart (deployments, stateful and daemon sets)",
+            "  0-9            namespace: all, the recent ones",
+        ],
+    ),
+    (
+        "Documents (describe, YAML, help)",
+        HelpFirst::Documents,
+        &[
+            "  /text          keep the lines with it; esc clears",
+            "  c              copy the text",
+            "  x              in a secret's YAML: decode, or encode again",
+        ],
+    ),
+    (
         "Logs",
-        "  f              follow, pause",
-        "  w  t           wrap, timestamps",
-        "  p              previous run",
-        "  c              another container",
-        "",
-        "  q  ctrl-c      quit",
-    ]
-    .map(String::from)
-    .to_vec()
+        HelpFirst::Logs,
+        &[
+            "  f              follow, pause",
+            "  w  t           wrap, timestamps",
+            "  p              previous run",
+            "  c              another container",
+        ],
+    ),
+];
+
+const HELP_GLOBAL: &[&str] = &[
+    "  ↑ ↓ j k        move",
+    "  g G            first, last (home, end)",
+    "  pgup pgdn      page",
+    "  esc            back, clear filter",
+    "  :<kind> [ns]   browse a kind: pods, deploy, svc, CRDs; add /filter, labels",
+    "  :ctx [name]    contexts, or switch to one",
+    "  :ns  :pulses   namespaces; the cluster at a glance",
+    "  :pf            port-forwards",
+    "  [ ]            back, forward through the commands typed",
+    "  -              the view before, and back again",
+    "  F              describe, YAML, logs, events alone; esc or F again",
+    "  ctrl-e         compact: no header, in every view",
+    "  ?              this help;  /  searches it",
+    "  q  ctrl-c      quit",
+];
+
+/// The help, the section for `first` on top.
+fn help_lines(first: HelpFirst) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut section = |title: &str, keys: &[&str]| {
+        if !lines.is_empty() {
+            lines.push(String::new());
+        }
+        lines.push(title.to_string());
+        lines.extend(keys.iter().map(|k| k.to_string()));
+    };
+    for (title, _, keys) in HELP.iter().filter(|(_, w, _)| *w == first) {
+        section(title, keys);
+    }
+    section("Global", HELP_GLOBAL);
+    for (title, _, keys) in HELP.iter().filter(|(_, w, _)| *w != first) {
+        section(title, keys);
+    }
+    lines
 }
 
 #[cfg(test)]

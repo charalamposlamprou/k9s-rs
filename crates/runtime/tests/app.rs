@@ -1221,3 +1221,40 @@ async fn nodes_count_their_pods_while_open() {
     h.command("po").await;
     assert_eq!(h.runner.open_streams(), 1, "the pod count's watch stopped with the nodes table");
 }
+
+fn text(h: &Harness) -> &app::TextView {
+    match h.app.top() {
+        Some(View::Text(t)) => t,
+        other => panic!("not a text view: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn help_opens_on_the_current_views_keys_and_slash_searches_it() {
+    let mut h = Harness::demo().await;
+    h.typed("?").await;
+    assert_eq!(text(&h).lines[0], "Tables");
+    h.typed("/marks").await;
+    h.press(Code::Enter).await;
+    assert_eq!(text(&h).shown_lines(0, 10), ["  ctrl-\\         clear the marks"]);
+    h.press(Code::Esc).await;
+    assert!(text(&h).filter.is_empty(), "esc clears the search first");
+    assert_eq!(h.app.crumbs(), ["pods", "help"]);
+    h.press(Code::Esc).await;
+    h.typed("/web-5f6d8c-7").await;
+    h.press(Code::Enter).await;
+    h.typed("l").await;
+    h.typed("?").await;
+    assert_eq!(text(&h).lines[0], "Logs");
+}
+
+#[tokio::test]
+async fn slash_searches_describe() {
+    let mut h = Harness::demo().await;
+    h.typed("/web-5f6d8c-7").await;
+    h.press(Code::Enter).await;
+    h.typed("d").await;
+    h.typed("/image").await;
+    h.press(Code::Enter).await;
+    assert_eq!(text(&h).shown_lines(0, 10), ["    Image:      nginx:1.27"]);
+}

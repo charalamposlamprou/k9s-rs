@@ -6,6 +6,11 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- `?` opens on the current view's keys (tables, documents or logs), then
+  the rest; `/` searches help, describe and YAML, keeping the matching
+  lines.
+
 ## [0.4.13] - 2026-12-26
 
 ### Added
