@@ -3,6 +3,7 @@
 //! state. No I/O happens here.
 
 pub mod actions;
+mod helm;
 pub mod keys;
 pub mod layout;
 mod nodes;
@@ -65,6 +66,8 @@ pub enum Event {
     RollbackPlan(Id, Result<Rollback, String>),
     History(Id, Result<Vec<model::feed::Revision>, String>),
     Xray(Id, Result<Vec<model::feed::XrayNode>, String>),
+    /// Helm releases or a release's revisions.
+    Helm(Id, Result<Vec<model::feed::HelmRelease>, String>),
     /// A workload's or service's label selector, for its pods.
     Selector(Id, Result<Option<String>, String>),
     /// A port-forward is listening, or could not start.
@@ -112,6 +115,19 @@ pub enum Effect {
         kind: String,
         namespace: Option<String>,
         name: Option<String>,
+    },
+    HelmReleases {
+        id: Id,
+        namespace: Option<String>,
+    },
+    HelmHistory {
+        id: Id,
+        namespace: String,
+        name: String,
+    },
+    HelmDoc {
+        id: Id,
+        helm: HelmRef,
     },
     Yaml {
         id: Id,
@@ -274,6 +290,17 @@ pub enum Source {
     Contexts,
     /// The running port-forwards.
     Forwards,
+    /// Helm releases (`:helm`), read once; `None` for all namespaces.
+    Helm {
+        namespace: Option<String>,
+        id: Id,
+    },
+    /// A Helm release's revisions.
+    HelmHistory {
+        namespace: String,
+        name: String,
+        id: Id,
+    },
     /// A workload's revisions (`h`), read once.
     History {
         object: ObjectRef,
@@ -420,6 +447,8 @@ pub enum TextKind {
     Yaml,
     Help,
     Explain,
+    /// A Helm revision's manifest, notes or values.
+    Helm,
 }
 
 #[derive(Debug, Clone)]
@@ -437,9 +466,39 @@ pub struct TextView {
     pub filter: String,
     /// Indices of the lines that match the search; all lines without one.
     shown: Option<Vec<usize>>,
+    /// What a Helm document shows.
+    pub helm: Option<HelmRef>,
+}
+
+/// A Helm revision's document: which, and whether values are shown as
+/// they are.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HelmRef {
+    pub namespace: String,
+    pub name: String,
+    pub revision: i64,
+    pub doc: model::feed::HelmDoc,
+    pub reveal: bool,
 }
 
 impl TextView {
+    /// A text view still loading.
+    pub(crate) fn empty(id: Id, kind: TextKind) -> TextView {
+        TextView {
+            id,
+            kind,
+            object: None,
+            lines: vec![],
+            scroll: 0,
+            loading: true,
+            error: None,
+            decoded: false,
+            filter: String::new(),
+            shown: None,
+            helm: None,
+        }
+    }
+
     /// How many lines are shown: all, or those matching the search.
     pub fn shown_len(&self) -> usize {
         self.shown.as_ref().map_or(self.lines.len(), Vec::len)
@@ -590,13 +649,19 @@ impl View {
                 Source::Contexts => "contexts".into(),
                 Source::Containers { .. } => "containers".into(),
                 Source::Forwards => "port-forwards".into(),
-                Source::History { .. } => "history".into(),
+                Source::History { .. } | Source::HelmHistory { .. } => "history".into(),
+                Source::Helm { .. } => "helm".into(),
             },
             View::Text(t) => match t.kind {
                 TextKind::Describe => "describe".into(),
                 TextKind::Yaml => "yaml".into(),
                 TextKind::Help => "help".into(),
                 TextKind::Explain => "explain".into(),
+                TextKind::Helm => match t.helm.as_ref().map(|h| h.doc) {
+                    Some(model::feed::HelmDoc::Manifest) => "manifest".into(),
+                    Some(model::feed::HelmDoc::Notes) => "notes".into(),
+                    _ => "values".into(),
+                },
             },
             View::Logs(_) => "logs".into(),
             View::Pulses(_) => "pulses".into(),
@@ -864,6 +929,10 @@ impl App {
                 vec![]
             }
             Event::Selector(id, result) => self.selector_event(id, result),
+            Event::Helm(id, result) => {
+                self.helm_event(id, result);
+                vec![]
+            }
             Event::Xray(id, result) => {
                 self.xray_event(id, result);
                 vec![]
@@ -923,6 +992,10 @@ impl App {
                 Source::Contexts => vec![("enter", "Switch")],
                 Source::Forwards => vec![("ctrl-d", "Stop")],
                 Source::History { .. } => vec![("c", "Copy images")],
+                Source::Helm { .. } => vec![("enter", "History")],
+                Source::HelmHistory { .. } => {
+                    vec![("m", "Manifest"), ("n", "Notes"), ("v", "Values"), ("c", "Copy revision")]
+                }
                 Source::Containers { purpose: ContainerUse::Logs, .. } => vec![("enter", "Logs")],
                 Source::Containers { purpose: ContainerUse::PreviousLogs, .. } => {
                     vec![("enter", "Prev logs")]
@@ -1001,6 +1074,13 @@ impl App {
                     vec![("↑↓", "Scroll"), ("home", "Top"), ("end", "Bottom"), ("c", "Copy")];
                 if secret {
                     hints.push(("x", if t.decoded { "Encode" } else { "Decode" }));
+                }
+                if let Some(helm) = &t.helm {
+                    hints.push(("x", if helm.reveal { "Mask" } else { "Reveal" }));
+                    if matches!(helm.doc, model::feed::HelmDoc::Values { .. }) {
+                        hints.push(("a", "User/computed"));
+                    }
+                    hints.push(("r", "Refresh"));
                 }
                 if t.kind == TextKind::Explain {
                     hints.push(("r", "Refresh"));
@@ -1173,6 +1253,22 @@ impl App {
             (Code::Char('c'), false) if matches!(view.source, Source::History { .. }) => {
                 return self.copy_images();
             }
+            (Code::Char('h'), false) if matches!(view.source, Source::Helm { .. }) => {
+                return self.open_helm_history();
+            }
+            (Code::Char('c'), false) if matches!(view.source, Source::HelmHistory { .. }) => {
+                return self.copy_revision();
+            }
+            (Code::Char(c @ ('m' | 'n' | 'v')), false)
+                if matches!(view.source, Source::HelmHistory { .. }) =>
+            {
+                let doc = match c {
+                    'm' => model::feed::HelmDoc::Manifest,
+                    'n' => model::feed::HelmDoc::Notes,
+                    _ => model::feed::HelmDoc::Values { computed: false },
+                };
+                return self.open_helm_doc(doc);
+            }
             (Code::Char('c'), false) => return self.copy_names(),
             (Code::Char('h'), false) if view_has_history(&view.source) => {
                 return self.open_history();
@@ -1218,6 +1314,18 @@ impl App {
                 let what = if view.kind == TextKind::Yaml { "YAML" } else { "text" };
                 self.flash_info(format!("Copied the {what}"));
                 return vec![Effect::Copy(text)];
+            }
+            (Code::Char(c @ ('x' | 'a' | 'r')), false) if view.kind == TextKind::Helm => {
+                let Some(mut helm) = view.helm.clone() else { return vec![] };
+                match (c, helm.doc) {
+                    ('x', _) => helm.reveal = !helm.reveal,
+                    ('a', model::feed::HelmDoc::Values { computed }) => {
+                        helm.doc = model::feed::HelmDoc::Values { computed: !computed }
+                    }
+                    ('a', _) => return vec![],
+                    _ => {}
+                }
+                return self.reload_helm_doc(helm);
             }
             (Code::Char('r'), false) if view.kind == TextKind::Explain => {
                 let Some(object) = view.object.clone() else { return vec![] };
@@ -1473,6 +1581,7 @@ impl App {
             }
             "pulses" | "pulse" | "pu" => return self.open_pulses(),
             "xray" | "x" => return self.xray_command(words.next(), words.next()),
+            "helm" | "charts" => return self.open_helm(words.next()),
             "pf" | "portforwards" | "port-forwards" => {
                 self.open_forwards();
                 return vec![];
@@ -1685,7 +1794,8 @@ impl App {
             return vec![];
         };
         match &view.source {
-            Source::Forwards | Source::History { .. } => vec![],
+            Source::Forwards | Source::History { .. } | Source::HelmHistory { .. } => vec![],
+            Source::Helm { .. } => self.open_helm_history(),
             Source::Contexts => {
                 let name = row.name.clone();
                 self.switch_context(name)
@@ -1825,6 +1935,7 @@ impl App {
         // Newest first: by revision, descending.
         view.table.sort_by(0);
         view.table.sort_by(0);
+        view.table.top();
         if let Source::History { revisions: kept, .. } = &mut view.source {
             *kept = revisions;
         }
@@ -2235,12 +2346,14 @@ impl App {
             decoded: false,
             filter: String::new(),
             shown: None,
+            helm: None,
         }));
         match kind {
             TextKind::Describe => vec![Effect::Describe { id, object }],
             TextKind::Yaml => vec![Effect::Yaml { id, object, decode: false }],
             TextKind::Explain => vec![Effect::Explain { id, object }],
-            TextKind::Help => vec![],
+            // Opened by `open_helm_doc`, never for an object.
+            TextKind::Help | TextKind::Helm => vec![],
         }
     }
 
@@ -2269,6 +2382,7 @@ impl App {
             decoded: false,
             filter: String::new(),
             shown: None,
+            helm: None,
         }));
     }
 
@@ -2718,6 +2832,7 @@ const HELP: [(&str, HelpFirst, &[&str]); 3] = [
             "  ctrl-l         on a deployment: roll back to the revision before",
             "  h              on a deployment, statefulset, daemonset: its revisions",
             "  x              xray: how the object relates, as a tree (:xray <kind> [ns|all])",
+            "  :helm [ns|-A]  Helm releases; enter: revisions; m n v: manifest, notes, values",
             "  b              on a pvc: browse it read-only in a helper pod",
             "  0-9            namespace: all, the recent ones",
         ],

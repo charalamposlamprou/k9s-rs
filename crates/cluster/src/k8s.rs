@@ -3,6 +3,7 @@
 mod describe;
 mod discovery;
 mod explain;
+mod helm;
 mod logs;
 mod quantity;
 mod watch;
@@ -15,8 +16,8 @@ use futures::stream::BoxStream;
 use kube::Client;
 use kube::config::{Config, KubeConfigOptions, Kubeconfig};
 use model::feed::{
-    ClusterInfo, Explained, LogEvent, LogRequest, Metric, MetricsOf, ObjectRef, Revision, Rollback,
-    Scope, Usage, WatchEvent, XrayNode,
+    ClusterInfo, Explained, HelmDoc, HelmRelease, LogEvent, LogRequest, Metric, MetricsOf,
+    ObjectRef, Revision, Rollback, Scope, Usage, WatchEvent, XrayNode,
 };
 use model::kinds::{KindInfo, Registry};
 use std::path::Path;
@@ -111,6 +112,28 @@ impl KubeCluster {
             name: service.into(),
         };
         self.get(&object).await
+    }
+
+    /// Helm's records (Secrets labelled `owner=helm`), as list rows.
+    async fn helm_records(
+        &self,
+        namespace: Option<&str>,
+        name: Option<&str>,
+    ) -> Result<Vec<HelmRelease>> {
+        let base = match namespace {
+            Some(ns) => format!("/api/v1/namespaces/{ns}/secrets"),
+            None => "/api/v1/secrets".to_string(),
+        };
+        let mut selector = "owner=helm".to_string();
+        if let Some(name) = name {
+            selector.push_str(&format!(",name={name}"));
+        }
+        let uri = format!("{base}?labelSelector={}", watch::encode(&selector));
+        let records = self
+            .list_json(&uri)
+            .await
+            .map_err(|e| anyhow!("can't read Helm's records (secrets): {}", short_error(&e)))?;
+        Ok(records.iter().map(helm::summary).collect())
     }
 
     /// The namespace's (or every namespace's) objects Xray links, each list
@@ -604,6 +627,49 @@ impl Cluster for KubeCluster {
             Vec::new()
         });
         Ok(describe::describe(&value, &events, now()))
+    }
+
+    async fn helm_releases(&self, namespace: Option<&str>) -> Result<Vec<HelmRelease>> {
+        let all = self.helm_records(namespace, None).await?;
+        let mut latest: std::collections::BTreeMap<(String, String), HelmRelease> =
+            Default::default();
+        for r in all {
+            let key = (r.namespace.clone(), r.name.clone());
+            if latest.get(&key).is_none_or(|l| l.revision < r.revision) {
+                latest.insert(key, r);
+            }
+        }
+        Ok(latest.into_values().filter(|r| r.status != "uninstalled").collect())
+    }
+
+    async fn helm_history(&self, namespace: &str, name: &str) -> Result<Vec<HelmRelease>> {
+        let mut all = self.helm_records(Some(namespace), Some(name)).await?;
+        all.sort_by_key(|r| std::cmp::Reverse(r.revision));
+        Ok(all)
+    }
+
+    async fn helm_doc(
+        &self,
+        namespace: &str,
+        name: &str,
+        revision: i64,
+        doc: HelmDoc,
+        reveal: bool,
+    ) -> Result<String> {
+        let uri =
+            format!("/api/v1/namespaces/{namespace}/secrets/sh.helm.release.v1.{name}.v{revision}");
+        let request = http::Request::get(uri).body(Vec::new())?;
+        let wait = std::time::Duration::from_secs(5);
+        let secret: serde_json::Value = tokio::time::timeout(wait, self.client.request(request))
+            .await
+            .context("reading the record timed out")?
+            .with_context(|| format!("reading {name} revision {revision}"))?;
+        let release = helm::decode(&secret)?;
+        match doc {
+            HelmDoc::Manifest => Ok(helm::manifest(&release, reveal)),
+            HelmDoc::Notes => Ok(helm::notes(&release, reveal)),
+            HelmDoc::Values { computed } => helm::values(&release, computed, reveal),
+        }
     }
 
     async fn xray(

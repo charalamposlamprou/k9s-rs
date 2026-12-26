@@ -6,6 +6,10 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- `:helm` lists Helm releases and their revisions from Helm's own records,
+  with each revision's manifest, notes and values, secrets masked.
+
 ## [0.6.0] - 2026-12-26
 
 ### Added

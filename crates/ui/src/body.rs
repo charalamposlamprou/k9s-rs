@@ -58,6 +58,8 @@ fn table_title(view: &TableView, now: i64, theme: &Theme) -> Line<'static> {
         app::Source::Contexts => "Contexts".to_string(),
         app::Source::Containers { pod, .. } => format!("Containers({pod})"),
         app::Source::Forwards => "PortForwards".to_string(),
+        app::Source::Helm { .. } => "Helm".to_string(),
+        app::Source::HelmHistory { name, .. } => format!("History(helm/{name})"),
         app::Source::History { object, .. } => {
             format!(
                 "History({}/{})",
@@ -110,7 +112,12 @@ fn text_title(view: &TextView, theme: &Theme) -> Line<'static> {
         TextKind::Yaml => "YAML",
         TextKind::Help => "Help",
         TextKind::Explain => "Explain",
+        TextKind::Helm => "Helm",
     };
+    if let Some(helm) = &view.helm {
+        let style = if helm.reveal { Theme::bold(theme.warn) } else { Theme::bold(theme.title) };
+        return Line::from(vec![Span::raw(" "), Span::styled(helm.title(), style), Span::raw(" ")]);
+    }
     let mut spans = vec![Span::raw(" "), Span::styled(name, Theme::bold(theme.title))];
     if let Some(object) = &view.object {
         let path = match &object.namespace {
