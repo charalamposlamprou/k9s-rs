@@ -47,6 +47,7 @@ Object contents, secrets included, are never written to it.
 | `0` … `5` | all namespaces, or a favourite namespace |
 | `↑` `↓` `j` `k`, `pgup` `pgdn`, `home` `end` | move |
 | `/regex` | filter rows; `esc` clears it |
+| `/-l app=web` | label selector, sent to the server; `esc` clears it |
 | `ctrl-z` | faults only (warning and error rows) |
 | `shift`+letter | sort by the column starting with that letter; again to reverse |
 | `space` | mark a row |
