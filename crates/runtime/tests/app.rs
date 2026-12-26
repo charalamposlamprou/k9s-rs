@@ -1770,3 +1770,26 @@ async fn argo_apps_sync_and_rollouts_promote_after_asking_unless_read_only() {
     assert!(ro.app.dialog.is_none());
     assert_eq!(ro.app.flash.as_ref().unwrap().text, "kind-dev is read-only: nothing is changed");
 }
+
+#[tokio::test]
+async fn dialogs_on_an_object_argo_cd_manages_say_what_argo_will_do() {
+    let mut h = Harness::demo().await;
+    h.command("deploy").await;
+    h.typed("/^web").await;
+    h.press(Code::Enter).await;
+    h.key(Key::ctrl('d')).await;
+    let d = h.app.dialog.as_ref().expect("a dialog");
+    assert_eq!(d.lines[1], "Argo CD app shop-web (self-heal) will recreate it.");
+    h.press(Code::Esc).await;
+    h.typed("r").await;
+    assert_eq!(
+        h.app.dialog.as_ref().unwrap().lines[1],
+        "Argo CD app shop-web (self-heal) will undo this."
+    );
+    h.press(Code::Esc).await;
+    h.press(Code::Esc).await; // clears the filter
+    h.typed("/^api").await;
+    h.press(Code::Enter).await;
+    h.key(Key::ctrl('d')).await;
+    assert!(!h.app.dialog.as_ref().unwrap().lines.iter().any(|l| l.contains("Argo CD")));
+}

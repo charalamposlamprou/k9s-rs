@@ -6,6 +6,11 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- Objects an Argo CD app manages say so: a note in their explain, a line
+  in delete, scale, restart and rollback confirmations, and a comment on
+  top in the editor.
+
 ## [0.8.5] - 2026-12-26
 
 ### Added
