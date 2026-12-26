@@ -98,6 +98,7 @@ Object contents, secrets included, are never written to it.
 | `/-l app=web` | label selector, sent to the server; `esc` clears it |
 | `ctrl-z` | faults only (warning and error rows) |
 | `N` `A` `S` `P` `C` `M` | sort by name, age, status, namespace, CPU, memory; again to reverse |
+| `←` / `→` | scroll columns out of sight sideways (`‹` / `›` in the header); NAME and NAMESPACE stay |
 | `space` | mark a row |
 | `s` | elsewhere: scale (deployments, stateful sets, anything with a scale subresource) |
 | `r` | rollout restart (deployments, stateful sets, daemon sets) |

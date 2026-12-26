@@ -6,6 +6,14 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- `←` / `→` scroll a table's columns sideways, NAME and NAMESPACE pinned;
+  `‹` in the header says columns are scrolled away on the left.
+
+### Fixed
+- With NAME sorted, its sort arrow no longer stopped NAME being the column
+  cut last.
+
 ## [0.4.8] - 2026-12-26
 
 ### Added

@@ -499,3 +499,28 @@ mod pulses {
         assert_eq!(b[(x, y)].fg, Color::Indexed(203));
     }
 }
+
+mod scroll {
+    use app::keys::{Code, Key};
+
+    use crate::testing::{demo_with, press, render, text};
+
+    #[test]
+    fn right_scrolls_hidden_columns_into_sight_80x24() {
+        let (mut app, fake) = demo_with(80, 24);
+        press(
+            &mut app,
+            &fake,
+            &[Key::new(Code::Right), Key::new(Code::Right), Key::new(Code::Right)],
+        );
+        let t = text(&render(&app));
+        let header = t.lines().nth(8).unwrap();
+        assert!(header.starts_with("│‹NAME"), "{header}");
+        assert!(
+            header.contains("IP") && header.contains("NODE") && header.contains("AGE"),
+            "{header}"
+        );
+        assert!(!header.contains("READY"), "{header}");
+        insta::assert_snapshot!(t);
+    }
+}

@@ -2,7 +2,7 @@
 //! table drawn inside it.
 
 use app::{App, TableView, TextKind, TextView, View};
-use model::columns::{GAP, Layout, cut, fit, width};
+use model::columns::{GAP, Layout, cut, fit_from, width};
 use model::table::format_age;
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Rect};
@@ -122,10 +122,15 @@ pub(crate) fn draw_table(frame: &mut Frame, area: Rect, view: &TableView, now: i
             None => name.clone(),
         })
         .collect();
-    let layout = fit(&names, table.widths(), room);
+    let layout = fit_from(&names, table.widths(), room, table.col_offset());
     let mut lines = Vec::with_capacity(area.height as usize);
 
-    let mut header = vec![Span::raw(" ")];
+    // The mark column shows `‹` when columns are scrolled away on the left.
+    let mut header = vec![if layout.skipped {
+        Span::styled("‹", Theme::bold(theme.key))
+    } else {
+        Span::raw(" ")
+    }];
     for (i, col) in layout.columns.iter().enumerate() {
         let name = cut(&names[col.index], col.width);
         header.push(Span::styled(pad(&name, col.width, &layout, i), theme.value()));

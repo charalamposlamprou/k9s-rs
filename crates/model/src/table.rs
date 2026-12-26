@@ -88,6 +88,8 @@ pub struct Table {
     recent: Option<(usize, f64)>,
     /// Widest cell per column among the filtered rows.
     widths: Vec<usize>,
+    /// Unpinned columns scrolled out of sight on the left.
+    col_offset: usize,
 }
 
 impl Table {
@@ -175,6 +177,18 @@ impl Table {
 
     pub fn filter_text(&self) -> &str {
         &self.filter_text
+    }
+
+    /// Unpinned columns scrolled away on the left (`←` `→`).
+    pub fn col_offset(&self) -> usize {
+        self.col_offset
+    }
+
+    /// Scrolls the unpinned columns, keeping at least one in sight.
+    pub fn scroll_columns(&mut self, delta: isize) {
+        let unpinned = self.columns.iter().filter(|c| !crate::columns::pinned(c)).count();
+        let max = unpinned.saturating_sub(1) as isize;
+        self.col_offset = (self.col_offset as isize + delta).clamp(0, max) as usize;
     }
 
     /// Rows per health over the whole table, counted once per batch:
