@@ -40,6 +40,8 @@ struct State {
     usage: Option<Usage>,
     watch_calls: Vec<(String, Scope)>,
     deleted: Vec<ObjectRef>,
+    /// Deleted with no grace period.
+    killed: Vec<ObjectRef>,
     scaled: Vec<(ObjectRef, u32)>,
     restarted: Vec<ObjectRef>,
     /// Names whose delete fails, to test errors.
@@ -129,6 +131,11 @@ impl FakeCluster {
     /// Scale calls so far.
     pub fn scaled(&self) -> Vec<(ObjectRef, u32)> {
         self.state.lock().unwrap().scaled.clone()
+    }
+
+    /// Objects deleted with no grace period.
+    pub fn killed(&self) -> Vec<ObjectRef> {
+        self.state.lock().unwrap().killed.clone()
     }
 
     /// Makes deleting `name` fail.
@@ -321,13 +328,16 @@ impl Cluster for FakeCluster {
     }
 
     /// Removes the row and tells open watches, like the server would.
-    async fn delete(&self, object: &ObjectRef) -> Result<()> {
+    async fn delete(&self, object: &ObjectRef, now: bool) -> Result<()> {
         let uid = {
             let mut s = self.state.lock().unwrap();
             if s.undeletable.contains(&object.name) {
                 return Err(anyhow!("forbidden: cannot delete {}", object.name));
             }
             s.deleted.push(object.clone());
+            if now {
+                s.killed.push(object.clone());
+            }
             let Some((_, rows)) = s.tables.get_mut(&object.kind) else { return Ok(()) };
             let i =
                 rows.iter().position(|r| r.name == object.name && r.namespace == object.namespace);

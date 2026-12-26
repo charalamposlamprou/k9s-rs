@@ -13,6 +13,8 @@ use crate::{App, Effect, Forward, Id, Source, TableView, View};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
     Delete(Vec<ObjectRef>),
+    /// Delete pods with no grace period.
+    Kill(Vec<ObjectRef>),
     /// The replica count is the dialog's input.
     Scale(ObjectRef),
     Restart(ObjectRef),
@@ -59,7 +61,7 @@ impl Dialog {
 
     /// Deletes something: drawn in the error colour.
     pub fn destructive(&self) -> bool {
-        matches!(self.action, Action::Delete(_))
+        matches!(self.action, Action::Delete(_) | Action::Kill(_))
     }
 
     /// The label of the go-ahead key.
@@ -78,7 +80,8 @@ const LISTED: usize = 5;
 
 impl App {
     /// `ctrl-d`: delete the marked rows, or the selected one.
-    pub(crate) fn ask_delete(&mut self) -> Vec<Effect> {
+    /// `ctrl-d` (or `ctrl-k`, `kill`: pods with no grace period).
+    pub(crate) fn ask_delete(&mut self, kill: bool) -> Vec<Effect> {
         let Some(View::Table(view)) = self.stack.last() else { return vec![] };
         if matches!(view.source, Source::Forwards) {
             return self.stop_forward();
@@ -109,17 +112,21 @@ impl App {
             .collect();
         let singular = kind.singular();
         let production = is_production(&self.info.context);
+        let verb = if kill { "Kill" } else { "Delete" };
         let (mut lines, expect) = if let [one] = objects.as_slice() {
-            let line = format!("Delete {singular} {}?", path(one));
+            let line = format!("{verb} {singular} {}?", path(one));
             (vec![line], production.then(|| one.name.clone()))
         } else {
-            let mut lines = vec![format!("Delete {} {}?", objects.len(), kind.plural)];
+            let mut lines = vec![format!("{verb} {} {}?", objects.len(), kind.plural)];
             lines.extend(objects.iter().take(LISTED).map(|o| format!("  {}", path(o))));
             if objects.len() > LISTED {
                 lines.push(format!("  and {} more", objects.len() - LISTED));
             }
             (lines, production.then(|| objects.len().to_string()))
         };
+        if kill {
+            lines.push("No grace period: the containers stop at once.".into());
+        }
         if let Some(expect) = &expect {
             lines.push(String::new());
             lines.push(format!(
@@ -128,9 +135,9 @@ impl App {
             ));
         }
         self.dialog = Some(Dialog {
-            title: "Delete".into(),
+            title: verb.into(),
             lines,
-            action: Action::Delete(objects),
+            action: if kill { Action::Kill(objects) } else { Action::Delete(objects) },
             expect,
             number: false,
             ports: false,
@@ -250,12 +257,13 @@ impl App {
 
     fn run_action(&mut self, dialog: Dialog) -> Vec<Effect> {
         let id = self.next_id();
+        let now = matches!(dialog.action, Action::Kill(_));
         match dialog.action {
-            Action::Delete(objects) => {
+            Action::Delete(objects) | Action::Kill(objects) => {
                 if let Some(View::Table(view)) = self.stack.last_mut() {
                     view.table.clear_marks();
                 }
-                vec![Effect::Delete { id, objects }]
+                vec![Effect::Delete { id, objects, now }]
             }
             Action::Restart(object) => vec![Effect::Restart { id, object }],
             Action::Forward { namespace, pod } => {

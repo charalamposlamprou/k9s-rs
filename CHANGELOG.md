@@ -6,6 +6,10 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- `ctrl-k` kills pods: delete with a grace period of 0, after the same
+  confirmation as delete.
+
 ## [0.4.22] - 2026-12-26
 
 ### Added

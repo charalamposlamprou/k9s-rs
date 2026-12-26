@@ -331,14 +331,18 @@ impl Cluster for KubeCluster {
         Ok(())
     }
 
-    async fn delete(&self, object: &ObjectRef) -> Result<()> {
+    async fn delete(&self, object: &ObjectRef, now: bool) -> Result<()> {
         let kind = self.kind(&object.kind)?;
         let uri = format!("{}/{}", watch::path(&kind, object.namespace.as_deref()), object.name);
-        let body = serde_json::to_vec(&serde_json::json!({
+        let mut options = serde_json::json!({
             "kind": "DeleteOptions",
             "apiVersion": "v1",
             "propagationPolicy": "Background"
-        }))?;
+        });
+        if now {
+            options["gracePeriodSeconds"] = 0.into();
+        }
+        let body = serde_json::to_vec(&options)?;
         let request = http::Request::delete(uri)
             .header(http::header::CONTENT_TYPE, "application/json")
             .body(body)?;

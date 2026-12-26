@@ -102,9 +102,9 @@ pub fn run(app: &mut App, fake: &cluster::fake::FakeCluster, effects: Vec<Effect
                 block_on(fake.scale(&object, replicas)).unwrap();
                 app.update(Event::Done(id, Ok(format!("Scaled {} to {replicas}", object.name))));
             }
-            Effect::Delete { id, objects } => {
+            Effect::Delete { id, objects, now } => {
                 for object in &objects {
-                    block_on(fake.delete(object)).unwrap();
+                    block_on(fake.delete(object, now)).unwrap();
                 }
                 app.update(Event::Done(id, Ok(format!("Deleted {}", objects[0].name))));
             }
