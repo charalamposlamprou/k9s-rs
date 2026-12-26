@@ -1394,3 +1394,45 @@ async fn ctrl_k_kills_pods_with_no_grace_period_after_asking() {
     h.key(Key::ctrl('k')).await;
     assert!(h.app.dialog.is_none(), "only pods are killed");
 }
+
+#[tokio::test]
+async fn u_cordons_and_r_drains_a_node_after_asking() {
+    let fake = fake::demo();
+    let mut h = on("kind-dev", fake.clone(), false).await;
+    h.command("nodes").await;
+    h.typed("u").await;
+    assert_eq!(h.app.dialog.as_ref().unwrap().title, "Cordon");
+    h.typed("y").await;
+    h.typed("r").await;
+    assert_eq!(h.app.dialog.as_ref().unwrap().title, "Drain");
+    h.typed("y").await;
+    assert_eq!(fake.node_calls(), ["cordon kind-control-plane", "drain kind-control-plane"]);
+    assert!(h.app.flash.as_ref().unwrap().text.starts_with("Drained kind-control-plane"));
+}
+
+#[tokio::test]
+async fn a_cordoned_node_offers_to_uncordon_and_production_drains_are_typed() {
+    let fake = fake::demo();
+    let mut h = on("prod-eu", fake.clone(), false).await;
+    h.command("nodes").await;
+    let id = match &h.app.top_table().unwrap().source {
+        Source::Kind { watch, .. } => *watch,
+        _ => unreachable!(),
+    };
+    let row = Row::new(
+        "uid-node-kind-worker",
+        None,
+        "kind-worker",
+        ["kind-worker", "Ready,SchedulingDisabled", "<none>", "6h", "v1.31.0"]
+            .map(String::from)
+            .to_vec(),
+    );
+    h.feed(Event::Watch(id, WatchEvent::Changes { upserts: vec![row], deletes: vec![] }));
+    h.typed("/SchedulingDisabled").await;
+    h.press(Code::Enter).await;
+    h.typed("u").await;
+    assert_eq!(h.app.dialog.as_ref().unwrap().title, "Uncordon");
+    h.press(Code::Esc).await;
+    h.typed("r").await;
+    assert_eq!(h.app.dialog.as_ref().unwrap().expect.as_deref(), Some("kind-worker"));
+}

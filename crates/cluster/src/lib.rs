@@ -67,6 +67,14 @@ pub trait Cluster: Send + Sync {
     /// One connection to `port` on the pod, for a port-forward.
     async fn connect(&self, namespace: &str, pod: &str, port: u16) -> Result<Box<dyn Duplex>>;
 
+    /// Marks a node unschedulable (`on`), or schedulable again.
+    async fn cordon(&self, node: &str, on: bool) -> Result<()>;
+
+    /// `kubectl drain`: cordon, then evict every pod on the node except
+    /// DaemonSet and static ones, and delete finished pods. Pods that could
+    /// not go (a disruption budget, say) are named in the error.
+    async fn drain(&self, node: &str) -> Result<String>;
+
     /// Sets the replicas through the `scale` subresource.
     async fn scale(&self, object: &ObjectRef, replicas: u32) -> Result<()>;
 }

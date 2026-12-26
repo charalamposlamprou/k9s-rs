@@ -6,6 +6,10 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- On nodes: `u` cordons or uncordons, `r` drains (cordon, evict all but
+  DaemonSet and static pods, delete finished ones), each after asking.
+
 ## [0.4.23] - 2026-12-26
 
 ### Added

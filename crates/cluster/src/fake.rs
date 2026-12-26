@@ -44,6 +44,8 @@ struct State {
     killed: Vec<ObjectRef>,
     scaled: Vec<(ObjectRef, u32)>,
     restarted: Vec<ObjectRef>,
+    /// Cordon calls (node, on) and drains, in order.
+    node_calls: Vec<String>,
     /// Names whose delete fails, to test errors.
     undeletable: Vec<String>,
 }
@@ -121,6 +123,11 @@ impl FakeCluster {
     /// Objects deleted so far.
     pub fn deleted(&self) -> Vec<ObjectRef> {
         self.state.lock().unwrap().deleted.clone()
+    }
+
+    /// `cordon <node>`, `uncordon <node>` and `drain <node>`, in order.
+    pub fn node_calls(&self) -> Vec<String> {
+        self.state.lock().unwrap().node_calls.clone()
     }
 
     /// Restart calls so far.
@@ -259,6 +266,17 @@ impl Cluster for FakeCluster {
                 })
                 .collect(),
         ))
+    }
+
+    async fn cordon(&self, node: &str, on: bool) -> Result<()> {
+        let call = format!("{} {node}", if on { "cordon" } else { "uncordon" });
+        self.state.lock().unwrap().node_calls.push(call);
+        Ok(())
+    }
+
+    async fn drain(&self, node: &str) -> Result<String> {
+        self.state.lock().unwrap().node_calls.push(format!("drain {node}"));
+        Ok(format!("Drained {node}: 3 evicted, 0 finished deleted"))
     }
 
     async fn restart(&self, object: &ObjectRef) -> Result<()> {

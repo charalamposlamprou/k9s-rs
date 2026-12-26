@@ -151,6 +151,15 @@ pub enum Effect {
         id: Id,
         object: ObjectRef,
     },
+    Cordon {
+        id: Id,
+        node: String,
+        on: bool,
+    },
+    Drain {
+        id: Id,
+        node: String,
+    },
     Quit,
 }
 
@@ -872,6 +881,10 @@ impl App {
                     if !self.readonly && kind.restartable() {
                         hints.push(("r", "Restart"));
                     }
+                    if !self.readonly && kind.plural == "nodes" && kind.group.is_empty() {
+                        hints.push(("u", "Cordon"));
+                        hints.push(("r", "Drain"));
+                    }
                     if !self.readonly && kind.can("delete") {
                         hints.push(("ctrl-d", "Delete"));
                         if is_pods(kind) {
@@ -1027,6 +1040,8 @@ impl App {
             (Code::Char('d'), true) => return self.ask_delete(false),
             (Code::Char('k'), true) if view_is_pods(&view.source) => return self.ask_delete(true),
             (Code::Char('s'), false) => return self.shell_or_scale(),
+            (Code::Char('r'), false) if view_is_nodes(&view.source) => return self.ask_drain(),
+            (Code::Char('u'), false) if view_is_nodes(&view.source) => return self.ask_cordon(),
             (Code::Char('r'), false) => return self.ask_restart(),
             (Code::Char('c'), false) => return self.copy_names(),
             (Code::Esc, _) => {
@@ -2353,6 +2368,10 @@ fn container_names(table: &Table) -> Vec<String> {
     names
 }
 
+fn view_is_nodes(source: &Source) -> bool {
+    matches!(source, Source::Kind { kind, .. } if kind.plural == "nodes" && kind.group.is_empty())
+}
+
 fn view_is_pods(source: &Source) -> bool {
     matches!(source, Source::Kind { kind, .. } if is_pods(kind))
 }
@@ -2403,6 +2422,7 @@ const HELP: [(&str, HelpFirst, &[&str]); 3] = [
             "  ctrl-d         delete the marked rows, or this one (asks first)",
             "  ctrl-k         kill pods: delete with no grace period (asks first)",
             "  r              rollout restart (deployments, stateful and daemon sets)",
+            "  u  r           on a node: cordon or uncordon; drain",
             "  0-9            namespace: all, the recent ones",
         ],
     ),

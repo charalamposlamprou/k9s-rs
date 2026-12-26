@@ -80,6 +80,14 @@ impl Cluster for Disconnected {
         bail!(WHY)
     }
 
+    async fn cordon(&self, _node: &str, _on: bool) -> Result<()> {
+        bail!(WHY)
+    }
+
+    async fn drain(&self, _node: &str) -> Result<String> {
+        bail!(WHY)
+    }
+
     async fn scale(&self, _object: &ObjectRef, _replicas: u32) -> Result<()> {
         bail!(WHY)
     }
