@@ -139,6 +139,7 @@ findings, `2` an error. Colour is on for a terminal unless `NO_COLOR` is set
 | `ctrl-d` | delete the marked rows, or the selected one (asks first; in a "prod" context, type the name or the count) |
 | `d`, `y` | describe, YAML |
 | `X` | explain: what is wrong with the object, worst first, in groups (containers, scheduling, owner and rollout, volumes, node): crash loops with the exit code's meaning (out of memory with the limits, killed by the liveness probe, SIGTERM) and the last output, image pulls, config errors, recent and older restarts, readiness probes and what they check, why a pod can't be scheduled in numbers and names (requests against the largest node, a nodeSelector label no node has, cordoned nodes, taints not tolerated), claims not bound, stuck rollouts, failed jobs and cron runs, node conditions; any other kind lists its warnings. The last hour's warning events follow as evidence. `r` refreshes |
+| `h` | on a Deployment, StatefulSet or DaemonSet: its revisions, newest first (REVISION, AGE, IMAGES, PODS, STATE with `◆ current`), from the ReplicaSets or ControllerRevisions it owns; `c` copies the selected revision's images, one per line. After a rollback the reused ReplicaSet keeps its own age |
 | `e` | edit in `$KUBE_EDITOR`, `$EDITOR` or `vi`; a refused change reopens the editor with the reason, saving it unchanged gives up |
 | `x` | in a secret's YAML: decode, or encode again |
 | `E` | events about the selected object |

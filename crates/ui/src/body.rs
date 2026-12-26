@@ -56,6 +56,13 @@ fn table_title(view: &TableView, now: i64, theme: &Theme) -> Line<'static> {
         app::Source::Contexts => "Contexts".to_string(),
         app::Source::Containers { pod, .. } => format!("Containers({pod})"),
         app::Source::Forwards => "PortForwards".to_string(),
+        app::Source::History { object, .. } => {
+            format!(
+                "History({}/{})",
+                object.kind.split('.').next().unwrap_or_default(),
+                object.name
+            )
+        }
     };
     let mut spans = vec![Span::raw(" "), Span::styled(name, Theme::bold(theme.title))];
     if let Some(ns) = view.namespace() {

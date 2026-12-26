@@ -62,6 +62,7 @@ pub enum Event {
     Metrics(Id, Option<Vec<Metric>>),
     /// What `ctrl-l` would roll back to, or why it can't.
     RollbackPlan(Id, Result<Rollback, String>),
+    History(Id, Result<Vec<model::feed::Revision>, String>),
     /// A workload's or service's label selector, for its pods.
     Selector(Id, Result<Option<String>, String>),
     /// A port-forward is listening, or could not start.
@@ -97,6 +98,10 @@ pub enum Effect {
         object: ObjectRef,
     },
     Explain {
+        id: Id,
+        object: ObjectRef,
+    },
+    History {
         id: Id,
         object: ObjectRef,
     },
@@ -261,6 +266,12 @@ pub enum Source {
     Contexts,
     /// The running port-forwards.
     Forwards,
+    /// A workload's revisions (`h`), read once.
+    History {
+        object: ObjectRef,
+        id: Id,
+        revisions: Vec<model::feed::Revision>,
+    },
     /// Picking a container for logs or a shell.
     Containers {
         namespace: String,
@@ -570,6 +581,7 @@ impl View {
                 Source::Contexts => "contexts".into(),
                 Source::Containers { .. } => "containers".into(),
                 Source::Forwards => "port-forwards".into(),
+                Source::History { .. } => "history".into(),
             },
             View::Text(t) => match t.kind {
                 TextKind::Describe => "describe".into(),
@@ -842,6 +854,10 @@ impl App {
                 vec![]
             }
             Event::Selector(id, result) => self.selector_event(id, result),
+            Event::History(id, result) => {
+                self.history_event(id, result);
+                vec![]
+            }
             Event::RollbackPlan(id, result) => {
                 self.rollback_plan_event(id, result);
                 vec![]
@@ -892,6 +908,7 @@ impl App {
             Some(View::Table(t)) => match &t.source {
                 Source::Contexts => vec![("enter", "Switch")],
                 Source::Forwards => vec![("ctrl-d", "Stop")],
+                Source::History { .. } => vec![("c", "Copy images")],
                 Source::Containers { purpose: ContainerUse::Logs, .. } => vec![("enter", "Logs")],
                 Source::Containers { purpose: ContainerUse::PreviousLogs, .. } => {
                     vec![("enter", "Prev logs")]
@@ -947,6 +964,14 @@ impl App {
                     }
                     if kind.plural != "events" {
                         hints.push(("X", "Explain"));
+                    }
+                    if kind.group == "apps"
+                        && matches!(
+                            kind.plural.as_str(),
+                            "deployments" | "statefulsets" | "daemonsets"
+                        )
+                    {
+                        hints.push(("h", "History"));
                     }
                     hints.push(("space", "Mark"));
                     hints
@@ -1116,7 +1141,13 @@ impl App {
                 return self.ask_rollback();
             }
             (Code::Char('r'), false) => return self.ask_restart(),
+            (Code::Char('c'), false) if matches!(view.source, Source::History { .. }) => {
+                return self.copy_images();
+            }
             (Code::Char('c'), false) => return self.copy_names(),
+            (Code::Char('h'), false) if view_has_history(&view.source) => {
+                return self.open_history();
+            }
             (Code::Esc, _) => {
                 // A selector typed with /-l clears first; one that came with a
                 // drill-down (`about`) goes with the view.
@@ -1622,7 +1653,7 @@ impl App {
             return vec![];
         };
         match &view.source {
-            Source::Forwards => vec![],
+            Source::Forwards | Source::History { .. } => vec![],
             Source::Contexts => {
                 let name = row.name.clone();
                 self.switch_context(name)
@@ -1693,6 +1724,93 @@ impl App {
     }
 
     /// `c`: the marked rows' names, one per line, or the selected row's.
+    /// `h` on a workload: its revisions, newest first.
+    fn open_history(&mut self) -> Vec<Effect> {
+        let Some(View::Table(view)) = self.stack.last() else { return vec![] };
+        let (Some(kind), Some(row)) = (view.kind(), view.table.selected()) else { return vec![] };
+        let object = ObjectRef {
+            kind: kind.qualified(),
+            namespace: row.namespace.clone(),
+            name: row.name.clone(),
+        };
+        let id = self.next_id();
+        let columns = ["REVISION", "AGE", "IMAGES", "PODS", "STATE"];
+        self.stack.push(View::Table(TableView {
+            source: Source::History { object: object.clone(), id, revisions: vec![] },
+            table: Table::new(columns.map(String::from).to_vec()),
+            stale: None,
+            stale_since: None,
+            loading: true,
+            extras: Vec::new(),
+            aux_watch: None,
+        }));
+        self.resize_viewports();
+        vec![Effect::History { id, object }]
+    }
+
+    fn history_event(&mut self, id: Id, result: Result<Vec<model::feed::Revision>, String>) {
+        let Some(view) = self.stack.iter_mut().find_map(|v| match v {
+            View::Table(t) if matches!(&t.source, Source::History { id: i, .. } if *i == id) => {
+                Some(t)
+            }
+            _ => None,
+        }) else {
+            return;
+        };
+        view.loading = false;
+        let revisions = match result {
+            Ok(revisions) => revisions,
+            Err(e) => {
+                self.flash_error(format!("history: {e}"));
+                return;
+            }
+        };
+        let namespace = view.namespace().map(String::from);
+        let rows: Vec<Row> = revisions
+            .iter()
+            .map(|r| {
+                let images = match r.images.as_slice() {
+                    [] => "-".to_string(),
+                    [one] => one.clone(),
+                    [first, rest @ ..] => format!("{first} +{}", rest.len()),
+                };
+                let pods =
+                    r.pods.map_or("-".to_string(), |(ready, want)| format!("{ready}/{want}"));
+                let state = if r.current { "◆ current" } else { "old" };
+                let n = r.revision.to_string();
+                let mut row = Row::new(
+                    n.clone(),
+                    namespace.clone(),
+                    n.clone(),
+                    vec![n, String::new(), images, pods, state.into()],
+                );
+                row.created = r.created;
+                row
+            })
+            .collect();
+        view.table.clear();
+        view.table.apply(rows, &[]);
+        // Newest first: by revision, descending.
+        view.table.sort_by(0);
+        view.table.sort_by(0);
+        if let Source::History { revisions: kept, .. } = &mut view.source {
+            *kept = revisions;
+        }
+    }
+
+    /// `c` in a history: the selected revision's images, one per line.
+    fn copy_images(&mut self) -> Vec<Effect> {
+        let Some(View::Table(view)) = self.stack.last() else { return vec![] };
+        let Source::History { revisions, .. } = &view.source else { return vec![] };
+        let Some(row) = view.table.selected() else { return vec![] };
+        let Some(r) = revisions.iter().find(|r| r.revision.to_string() == row.name) else {
+            return vec![];
+        };
+        let text = r.images.join("\n");
+        self.flash_info(format!("Copied the images of revision {}", r.revision));
+        vec![Effect::Copy(text)]
+    }
+
     fn copy_names(&mut self) -> Vec<Effect> {
         let Some(View::Table(view)) = self.stack.last() else { return vec![] };
         let marked: Vec<&str> = view.table.marked().map(|r| r.name.as_str()).collect();
@@ -2473,6 +2591,11 @@ fn container_names(table: &Table) -> Vec<String> {
     names
 }
 
+fn view_has_history(source: &Source) -> bool {
+    matches!(source, Source::Kind { kind, .. }
+        if kind.group == "apps" && matches!(kind.plural.as_str(), "deployments" | "statefulsets" | "daemonsets"))
+}
+
 fn view_is_pvcs(source: &Source) -> bool {
     matches!(source, Source::Kind { kind, .. } if kind.plural == "persistentvolumeclaims" && kind.group.is_empty())
 }
@@ -2550,6 +2673,7 @@ const HELP: [(&str, HelpFirst, &[&str]); 3] = [
             "  u  r           on a node: cordon or uncordon; drain",
             "  t              on a cronjob: run it now (asks first)",
             "  ctrl-l         on a deployment: roll back to the revision before",
+            "  h              on a deployment, statefulset, daemonset: its revisions",
             "  b              on a pvc: browse it read-only in a helper pod",
             "  0-9            namespace: all, the recent ones",
         ],
