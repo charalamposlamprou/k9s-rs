@@ -4,6 +4,7 @@
 
 mod access;
 pub mod actions;
+mod argo;
 pub mod docs;
 mod helm;
 pub mod keys;
@@ -68,6 +69,7 @@ pub enum Event {
     RollbackPlan(Id, Result<Rollback, String>),
     History(Id, Result<Vec<model::feed::Revision>, String>),
     Xray(Id, Result<Vec<model::feed::XrayNode>, String>),
+    AppResources(Id, Result<model::feed::AppResources, String>),
     /// Answers to `:can-i`, in the order asked.
     CanI(Id, Vec<model::feed::Access>),
     /// Helm releases or a release's revisions.
@@ -131,6 +133,10 @@ pub enum Effect {
     CanI {
         id: Id,
         checks: Vec<model::feed::AccessCheck>,
+    },
+    AppResources {
+        id: Id,
+        app: ObjectRef,
     },
     HelmHistory {
         id: Id,
@@ -306,6 +312,13 @@ pub enum Source {
     Contexts,
     /// The running port-forwards.
     Forwards,
+    /// The resources an Argo CD Application manages, read again every few
+    /// seconds while shown.
+    AppResources {
+        app: ObjectRef,
+        id: Id,
+        resources: model::feed::AppResources,
+    },
     /// What the user may do with a kind (`:can-i`).
     CanI {
         id: Id,
@@ -380,6 +393,8 @@ const COMMANDS: [&[&str]; 10] = [
 const PING_TICKS: u64 = 10;
 /// How a health check failure reads, to tell it from a watch's own error.
 const NOT_ANSWERING: &str = "server not answering";
+/// Ticks between reads of an app's resources while they are shown.
+const APP_RESOURCES_TICKS: u64 = 5;
 /// Ticks between metrics polls (metrics-server has no watch).
 const METRICS_TICKS: u64 = 15;
 
@@ -689,6 +704,7 @@ impl View {
                 Source::History { .. } | Source::HelmHistory { .. } => "history".into(),
                 Source::Helm { .. } => "helm".into(),
                 Source::CanI { .. } => "can-i".into(),
+                Source::AppResources { .. } => "resources".into(),
             },
             View::Text(t) => match t.kind {
                 TextKind::Describe => "describe".into(),
@@ -914,6 +930,9 @@ impl App {
                 if self.ticks.is_multiple_of(METRICS_TICKS) {
                     effects.extend(self.top_table().and_then(metrics_effect));
                 }
+                if self.ticks.is_multiple_of(APP_RESOURCES_TICKS) {
+                    effects.extend(self.refresh_app_resources());
+                }
                 effects
             }
             Event::Info(Ok(info)) => {
@@ -995,6 +1014,10 @@ impl App {
                 vec![]
             }
             Event::Selector(id, result) => self.selector_event(id, result),
+            Event::AppResources(id, result) => {
+                self.app_resources_event(id, result);
+                vec![]
+            }
             Event::CanI(id, answers) => {
                 self.can_i_event(id, answers);
                 vec![]
@@ -1064,6 +1087,14 @@ impl App {
                 Source::History { .. } => vec![("c", "Copy images")],
                 Source::Helm { .. } => vec![("enter", "History")],
                 Source::CanI { .. } => vec![],
+                Source::AppResources { .. } => vec![
+                    ("enter", "Open"),
+                    ("d", "Describe"),
+                    ("y", "YAML"),
+                    ("X", "Explain"),
+                    ("l", "Logs"),
+                    ("r", "Refresh"),
+                ],
                 Source::HelmHistory { .. } => {
                     vec![
                         ("m", "Manifest"),
@@ -1306,6 +1337,11 @@ impl App {
                 }
             }
             (Code::Char(c @ '0'..='9'), false) => return self.namespace_key(c),
+            (Code::Char(c @ ('d' | 'y' | 'X' | 'l' | 'r')), false)
+                if matches!(view.source, Source::AppResources { .. }) =>
+            {
+                return self.app_resource_key(c);
+            }
             (Code::Enter, _) => return self.enter(),
             (Code::Char('d'), false) => return self.open_text(TextKind::Describe),
             (Code::Char('y'), false) => return self.open_text(TextKind::Yaml),
@@ -1906,6 +1942,8 @@ impl App {
             | Source::History { .. }
             | Source::HelmHistory { .. }
             | Source::CanI { .. } => vec![],
+            Source::AppResources { .. } => self.open_app_resource(),
+            Source::Kind { kind, .. } if is_argo_apps(kind) => self.open_app_resources_row(),
             Source::Helm { .. } => self.open_helm_history(),
             Source::Contexts => {
                 let name = row.name.clone();
@@ -2138,6 +2176,16 @@ impl App {
         }
         let namespace = row.namespace.clone().unwrap_or_default();
         let pod = row.name.clone();
+        self.ask_containers_of(namespace, pod, purpose)
+    }
+
+    /// Asks for a pod's containers, then does `purpose` with them.
+    pub(crate) fn ask_containers_of(
+        &mut self,
+        namespace: String,
+        pod: String,
+        purpose: ContainerUse,
+    ) -> Vec<Effect> {
         let id = self.next_id();
         self.pending_containers = Some((id, namespace.clone(), pod.clone(), purpose));
         vec![Effect::Containers { id, namespace, pod }]
@@ -2791,6 +2839,10 @@ fn sort_column(columns: &[String], key: char) -> Option<usize> {
 }
 
 /// Kinds whose `enter` lists the pods they select.
+fn is_argo_apps(kind: &KindInfo) -> bool {
+    kind.group == "argoproj.io" && kind.plural == "applications"
+}
+
 fn selects_pods(kind: &KindInfo) -> bool {
     match kind.group.as_str() {
         "apps" => matches!(

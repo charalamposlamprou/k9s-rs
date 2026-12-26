@@ -181,6 +181,15 @@ HEALTH, REVISION (a commit's first 7), AUTO-SYNC (`on`, `on+prune+heal`,
 row an error until one succeeds; Degraded or Missing is an error, Progressing,
 Suspended or OutOfSync a warning.
 
+`enter` on an app shows the resources it manages (KIND, NAMESPACE, NAME,
+SYNC, HEALTH, MESSAGE), read again every 5 s while shown (`r` now). A Rollout
+among them shows its progress before Argo CD's message (`canary step 1/3 ·
+50% · CanaryPauseStep`). There `enter` opens the resource's own table filtered
+to it (a child app: its resources), `d`, `y` and `X` describe, show and
+explain it, `l` opens a pod's logs. A resource that doesn't exist yet says so;
+an app deployed to another cluster lists its resources and says which cluster
+they're in, without opening them.
+
 When `rollouts.argoproj.io` is served, `:rollouts` (or `:ro`) lists Argo
 Rollouts: STRATEGY, STATUS (Paused amber, Degraded red), the canary's STEP and
 WEIGHT, READY and IMAGE. `enter` shows a Rollout's pods, as for a Deployment.

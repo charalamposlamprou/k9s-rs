@@ -1672,3 +1672,27 @@ async fn argo_apps_are_coloured_by_health_sync_and_last_sync() {
         model::health::Health::Warn
     );
 }
+
+#[tokio::test]
+async fn enter_on_an_app_lists_its_resources_and_opens_them() {
+    let mut h = Harness::demo().await;
+    h.command("app argocd").await;
+    h.press(Code::Enter).await;
+    assert_eq!(h.app.crumbs(), ["applications", "resources"]);
+    let mut names = h.names();
+    names.sort();
+    assert_eq!(names, ["cart-settings", "checkout-canary", "web"]);
+    h.typed("/cart").await;
+    h.press(Code::Enter).await;
+    h.press(Code::Enter).await;
+    assert_eq!(
+        h.app.flash.as_ref().unwrap().text,
+        "ConfigMap shop/cart-settings doesn't exist yet"
+    );
+    h.press(Code::Esc).await;
+    h.typed("/Deploy").await;
+    h.press(Code::Enter).await;
+    h.press(Code::Enter).await;
+    assert_eq!(h.app.crumbs(), ["deployments"]);
+    assert_eq!(h.app.top_table().unwrap().table.filter_text(), "^web$");
+}

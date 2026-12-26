@@ -72,6 +72,25 @@ pub struct ClusterInfo {
     pub server_version: String,
 }
 
+/// One resource an Argo CD Application manages, from its status.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppResource {
+    pub group: String,
+    pub kind: String,
+    pub namespace: Option<String>,
+    pub name: String,
+    pub sync: String,
+    pub health: String,
+    pub message: String,
+}
+
+/// An app's resources, and the cluster they are in when it isn't this one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppResources {
+    pub resources: Vec<AppResource>,
+    pub remote: Option<String>,
+}
+
 /// One `:can-i` question: may I `verb` the resource (or its subresource)?
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccessCheck {
