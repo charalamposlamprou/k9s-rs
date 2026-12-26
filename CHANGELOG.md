@@ -6,6 +6,10 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- `h` on an Argo CD app lists what it deployed; `c` and `C` copy the
+  compare and commit links.
+
 ## [0.8.1] - 2026-12-26
 
 ### Added

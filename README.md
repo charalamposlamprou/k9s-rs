@@ -190,6 +190,17 @@ explain it, `l` opens a pod's logs. A resource that doesn't exist yet says so;
 an app deployed to another cluster lists its resources and says which cluster
 they're in, without opening them.
 
+`h` on an app (in its table, or a child app among an app's resources) lists
+what Argo CD deployed, newest first, from the app's `status.history`:
+DEPLOYED, REVISION (a commit's first 7; a multi-source app's first, then
+`+N`), BY (`automated` or the user), TOOK and SOURCE (`<path or chart> @
+<targetRevision>`); `◆` marks the newest deploy when it is the revision the
+app is synced to. It follows the app. `c` copies the compare link from the
+previous deploy of a different revision (same repo), else the commit link;
+`C` copies the commit link. Links are made for GitHub and GitLab hosts (https,
+`git@host:` and `ssh://` URLs, credentials dropped); for a chart, a digest or
+another host the revision itself is copied, saying why.
+
 When `rollouts.argoproj.io` is served, `:rollouts` (or `:ro`) lists Argo
 Rollouts: STRATEGY, STATUS (Paused amber, Degraded red), the canary's STEP and
 WEIGHT, READY and IMAGE. `enter` shows a Rollout's pods, as for a Deployment.

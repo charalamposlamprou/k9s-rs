@@ -180,6 +180,60 @@ pub fn resources(app: &Value) -> model::feed::AppResources {
     model::feed::AppResources { resources, remote }
 }
 
+/// What the app deployed, newest first, from `status.history`.
+pub fn history(app: &Value) -> Vec<model::feed::ArgoDeploy> {
+    let time =
+        |v: &Value| v.as_str()?.parse::<k8s_openapi::jiff::Timestamp>().ok().map(|t| t.as_second());
+    let synced_to = s(app, &["status", "sync", "revision"]).to_string();
+    let mut out: Vec<model::feed::ArgoDeploy> = app["status"]["history"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|h| {
+            let revisions: Vec<String> = match h["revisions"].as_array().filter(|r| !r.is_empty()) {
+                Some(revs) => revs.iter().filter_map(|r| r.as_str().map(String::from)).collect(),
+                None => vec![s(h, &["revision"]).to_string()],
+            };
+            let source = if h["source"].is_object() {
+                h["source"].clone()
+            } else {
+                h["sources"].as_array().and_then(|s| s.first()).cloned().unwrap_or_default()
+            };
+            let what = [s(&source, &["path"]), s(&source, &["chart"])]
+                .into_iter()
+                .find(|w| !w.is_empty())
+                .unwrap_or("");
+            let target = s(&source, &["targetRevision"]);
+            let by = &h["initiatedBy"];
+            let by = if by["automated"] == true {
+                "automated".to_string()
+            } else {
+                or_dash(s(by, &["username"]))
+            };
+            let deployed = time(&h["deployedAt"]);
+            let took = deployed.zip(time(&h["deployStartedAt"])).map(|(end, start)| end - start);
+            model::feed::ArgoDeploy {
+                id: h["id"].as_i64().unwrap_or(0),
+                revisions,
+                deployed,
+                by,
+                took,
+                source: format!("{} @ {}", or_dash(what), or_dash(target)),
+                repo: s(&source, &["repoURL"]).to_string(),
+                chart: !s(&source, &["chart"]).is_empty(),
+                synced: false,
+            }
+        })
+        .collect();
+    out.sort_by_key(|d| std::cmp::Reverse(d.id));
+    if let Some(newest) = out.first_mut()
+        && newest.revisions.first() == Some(&synced_to)
+    {
+        newest.synced = true;
+    }
+    out
+}
+
 /// `canary step 1/4 · 20% · CanaryPauseStep`.
 pub fn rollout_progress(rollout: &Value) -> String {
     let mut parts = Vec::new();
@@ -279,6 +333,26 @@ mod tests {
             "status": {"currentStepIndex": 1, "pauseConditions": [{"reason": "CanaryPauseStep"}]}
         });
         assert_eq!(rollout_progress(&ro), "canary step 1/3 · 20% · CanaryPauseStep");
+    }
+
+    #[test]
+    fn history_is_newest_first_with_who_and_how_long() {
+        let app = json!({"status": {
+            "sync": {"revision": "bbb"},
+            "history": [
+                {"id": 1, "revision": "aaa", "deployedAt": "2026-12-26T08:00:00Z", "deployStartedAt": "2026-12-26T07:59:40Z",
+                 "initiatedBy": {"automated": true}, "source": {"repoURL": "r", "path": "apps/web", "targetRevision": "main"}},
+                {"id": 2, "revision": "bbb", "deployedAt": "2026-12-26T10:00:00Z", "initiatedBy": {"username": "admin"},
+                 "source": {"repoURL": "r", "chart": "web", "targetRevision": "1.2.0"}}
+            ]
+        }});
+        let h = history(&app);
+        assert_eq!((h[0].id, h[0].by.as_str(), h[0].synced, h[0].chart), (2, "admin", true, true));
+        assert_eq!(h[0].source, "web @ 1.2.0");
+        assert_eq!(
+            (h[1].by.as_str(), h[1].took, h[1].source.as_str()),
+            ("automated", Some(20), "apps/web @ main")
+        );
     }
 
     #[test]

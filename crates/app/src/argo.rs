@@ -1,6 +1,6 @@
 //! Argo CD Applications: the resources an app manages, opened from it.
 
-use model::feed::{AppResource, AppResources, ObjectRef};
+use model::feed::{AppResource, AppResources, ArgoDeploy, ObjectRef};
 use model::kinds::KindInfo;
 use model::table::{Row, Table};
 
@@ -45,8 +45,130 @@ impl App {
             Some(View::Table(TableView {
                 source: Source::AppResources { app, id, .. }, ..
             })) => Some(Effect::AppResources { id: *id, app: app.clone() }),
+            Some(View::Table(TableView { source: Source::AppHistory { app, id, .. }, .. })) => {
+                Some(Effect::AppHistory { id: *id, app: app.clone() })
+            }
             _ => None,
         }
+    }
+
+    /// `h` on an app: its deploys, newest first.
+    pub(crate) fn open_app_history(&mut self) -> Vec<Effect> {
+        let Some(View::Table(view)) = self.stack.last() else { return vec![] };
+        let Some(row) = view.table.selected() else { return vec![] };
+        let kind = match view.kind() {
+            Some(k) => k.qualified(),
+            None => "applications.argoproj.io".into(),
+        };
+        let app = ObjectRef { kind, namespace: row.namespace.clone(), name: row.name.clone() };
+        let id = self.next_id();
+        let columns = ["DEPLOYED", "REVISION", "BY", "TOOK", "SOURCE"];
+        self.stack.push(View::Table(TableView {
+            source: Source::AppHistory { app: app.clone(), id, deploys: vec![] },
+            table: Table::new(columns.map(String::from).to_vec()),
+            stale: None,
+            stale_since: None,
+            loading: true,
+            extras: Vec::new(),
+            aux_watch: None,
+        }));
+        self.resize_viewports();
+        vec![Effect::AppHistory { id, app }]
+    }
+
+    pub(crate) fn app_history_event(&mut self, id: Id, result: Result<Vec<ArgoDeploy>, String>) {
+        let Some(view) = self.stack.iter_mut().find_map(|v| match v {
+            View::Table(t) if matches!(&t.source, Source::AppHistory { id: i, .. } if *i == id) => {
+                Some(t)
+            }
+            _ => None,
+        }) else {
+            return;
+        };
+        view.loading = false;
+        let deploys = match result {
+            Ok(deploys) => deploys,
+            Err(e) => {
+                view.stale = Some(e);
+                return;
+            }
+        };
+        view.stale = None;
+        let rows: Vec<Row> = deploys
+            .iter()
+            .map(|d| {
+                let first = d.revisions.first().map(|r| short(r)).unwrap_or_else(|| "-".into());
+                let more = if d.revisions.len() > 1 {
+                    format!(" +{}", d.revisions.len() - 1)
+                } else {
+                    String::new()
+                };
+                let mark = if d.synced { "◆ " } else { "" };
+                let took = d.took.map(|t| format!("{t}s")).unwrap_or_else(|| "-".into());
+                let id = format!("{:06}", d.id);
+                let cells = vec![
+                    String::new(),
+                    format!("{mark}{first}{more}"),
+                    d.by.clone(),
+                    took,
+                    d.source.clone(),
+                ];
+                let mut row = Row::new(id.clone(), None, id, cells);
+                row.created = d.deployed;
+                row
+            })
+            .collect();
+        let selected = view.table.selected().map(|r| r.uid.clone());
+        view.table.clear();
+        view.table.apply(rows, &[]);
+        // Newest first: by DEPLOYED, youngest first.
+        if view.table.sort().is_none() {
+            view.table.sort_by(0);
+        }
+        match selected {
+            Some(uid) => view.table.select(&uid),
+            None => view.table.top(),
+        }
+        if let Source::AppHistory { deploys: kept, .. } = &mut view.source {
+            *kept = deploys;
+        }
+    }
+
+    /// `c`: the compare link from the previous deploy of another revision;
+    /// `C` (or the oldest): the commit link. The revision where there is no
+    /// web link, saying why.
+    pub(crate) fn copy_deploy_link(&mut self, commit: bool) -> Vec<Effect> {
+        let Some(View::Table(view)) = self.stack.last() else { return vec![] };
+        let Source::AppHistory { deploys, .. } = &view.source else { return vec![] };
+        let Some(row) = view.table.selected() else { return vec![] };
+        let Some(at) = deploys.iter().position(|d| format!("{:06}", d.id) == row.uid) else {
+            return vec![];
+        };
+        let deploy = deploys[at].clone();
+        let revision = deploy.revisions.first().cloned().unwrap_or_default();
+        let before = deploys[at + 1..]
+            .iter()
+            .find(|d| d.revisions.first() != Some(&revision))
+            .filter(|d| d.repo == deploy.repo)
+            .and_then(|d| d.revisions.first().cloned());
+        let why = if deploy.chart || revision.starts_with("sha256:") {
+            Err("a chart version or digest: no web link".to_string())
+        } else {
+            web_repo(&deploy.repo)
+        };
+        let repo = match why {
+            Ok(repo) => repo,
+            Err(why) => {
+                self.flash_info(format!("Copied revision {revision} ({why})"));
+                return vec![Effect::Copy(revision)];
+            }
+        };
+        let (link, what) = match before {
+            Some(old) if !commit => (repo.compare(&old, &revision), "compare link"),
+            _ => (repo.commit(&revision), "commit link"),
+        };
+        self.flash_info(format!("Copied the {what}"));
+        vec![Effect::Copy(link)]
     }
 
     pub(crate) fn app_resources_event(&mut self, id: Id, result: Result<AppResources, String>) {
@@ -193,5 +315,70 @@ impl App {
             }
             _ => vec![],
         }
+    }
+}
+
+/// A commit's first 7; a tag or chart version as is.
+fn short(rev: &str) -> String {
+    let hex = rev.len() >= 40 && rev.chars().all(|c| c.is_ascii_hexdigit());
+    if hex { rev[..7].to_string() } else { rev.to_string() }
+}
+
+/// A repository's web pages, on GitHub or GitLab.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct WebRepo {
+    base: String,
+    gitlab: bool,
+}
+
+impl WebRepo {
+    fn compare(&self, old: &str, new: &str) -> String {
+        let dash = if self.gitlab { "/-" } else { "" };
+        format!("{}{dash}/compare/{old}...{new}", self.base)
+    }
+
+    fn commit(&self, sha: &str) -> String {
+        let dash = if self.gitlab { "/-" } else { "" };
+        format!("{}{dash}/commit/{sha}", self.base)
+    }
+}
+
+/// `https://host/owner/repo` from an https, `git@host:` or `ssh://` URL,
+/// without credentials; only hosts with `github` or `gitlab` in the name.
+pub(crate) fn web_repo(url: &str) -> Result<WebRepo, String> {
+    let url = url.trim().trim_end_matches('/').trim_end_matches(".git");
+    let (host, path) = if let Some(rest) = url.strip_prefix("git@") {
+        rest.split_once(':').ok_or_else(|| format!("can't read {url}"))?
+    } else {
+        let rest =
+            url.split_once("://").map(|(_, r)| r).ok_or_else(|| format!("can't read {url}"))?;
+        let rest = rest.rsplit_once('@').map_or(rest, |(_, r)| r);
+        rest.split_once('/').ok_or_else(|| format!("can't read {url}"))?
+    };
+    let host = host.split(':').next().unwrap_or(host);
+    let gitlab = host.contains("gitlab");
+    if !gitlab && !host.contains("github") {
+        return Err(format!("no web link for {host}"));
+    }
+    Ok(WebRepo { base: format!("https://{host}/{}", path.trim_start_matches('/')), gitlab })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repo_urls_become_web_links_without_credentials() {
+        let gh = web_repo("https://user:token@github.com/example/shop.git").unwrap();
+        assert_eq!(gh.compare("a", "b"), "https://github.com/example/shop/compare/a...b");
+        assert_eq!(gh.commit("b"), "https://github.com/example/shop/commit/b");
+        let ssh = web_repo("git@gitlab.example.com:team/shop.git").unwrap();
+        assert_eq!(ssh.commit("b"), "https://gitlab.example.com/team/shop/-/commit/b");
+        let ssh2 = web_repo("ssh://git@github.example.com:22/org/repo").unwrap();
+        assert_eq!(ssh2.commit("x"), "https://github.example.com/org/repo/commit/x");
+        assert_eq!(
+            web_repo("https://bitbucket.org/a/b").unwrap_err(),
+            "no web link for bitbucket.org"
+        );
     }
 }

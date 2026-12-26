@@ -72,6 +72,27 @@ pub struct ClusterInfo {
     pub server_version: String,
 }
 
+/// One deploy of an Argo CD Application, from its `status.history`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArgoDeploy {
+    pub id: i64,
+    /// Every source's revision, in source order.
+    pub revisions: Vec<String>,
+    /// When the sync finished, in Unix seconds.
+    pub deployed: Option<i64>,
+    /// `automated` or the user.
+    pub by: String,
+    /// Seconds the sync took.
+    pub took: Option<i64>,
+    /// `<path or chart> @ <targetRevision>` of the first source.
+    pub source: String,
+    pub repo: String,
+    /// A Helm chart's version, not a commit.
+    pub chart: bool,
+    /// The newest deploy, when it is the revision the app is synced to.
+    pub synced: bool,
+}
+
 /// One resource an Argo CD Application manages, from its status.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppResource {

@@ -17,9 +17,9 @@ use futures::stream::BoxStream;
 use kube::Client;
 use kube::config::{Config, KubeConfigOptions, Kubeconfig};
 use model::feed::{
-    Access, AccessCheck, AppResources, ClusterInfo, Explained, HelmDoc, HelmRelease, LogEvent,
-    LogRequest, Metric, MetricsOf, ObjectRef, Revision, Rollback, Scope, Usage, WatchEvent,
-    XrayNode,
+    Access, AccessCheck, AppResources, ArgoDeploy, ClusterInfo, Explained, HelmDoc, HelmRelease,
+    LogEvent, LogRequest, Metric, MetricsOf, ObjectRef, Revision, Rollback, Scope, Usage,
+    WatchEvent, XrayNode,
 };
 use model::kinds::{KindInfo, Registry};
 use std::path::Path;
@@ -629,6 +629,10 @@ impl Cluster for KubeCluster {
             Vec::new()
         });
         Ok(describe::describe(&value, &events, now()))
+    }
+
+    async fn app_history(&self, app: &ObjectRef) -> Result<Vec<ArgoDeploy>> {
+        Ok(argo::history(&self.get(app).await?))
     }
 
     async fn app_resources(&self, app: &ObjectRef) -> Result<AppResources> {

@@ -98,7 +98,9 @@ impl Table {
     pub fn new(columns: Vec<String>) -> Self {
         let mut table = Table {
             classifier: Classifier::new(&columns),
-            age_column: columns.iter().position(|c| c.eq_ignore_ascii_case("AGE")),
+            age_column: columns
+                .iter()
+                .position(|c| c.eq_ignore_ascii_case("AGE") || c.eq_ignore_ascii_case("DEPLOYED")),
             columns,
             ..Table::default()
         };

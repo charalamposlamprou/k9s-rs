@@ -12,9 +12,9 @@ use tokio::sync::broadcast;
 use tokio_stream::wrappers::BroadcastStream;
 
 use model::feed::{
-    Access, AccessCheck, AppResources, ClusterInfo, Explained, HelmDoc, HelmRelease, LogEvent,
-    LogRequest, Metric, MetricsOf, ObjectRef, Revision, Rollback, Scope, Usage, WatchEvent,
-    XrayNode,
+    Access, AccessCheck, AppResources, ArgoDeploy, ClusterInfo, Explained, HelmDoc, HelmRelease,
+    LogEvent, LogRequest, Metric, MetricsOf, ObjectRef, Revision, Rollback, Scope, Usage,
+    WatchEvent, XrayNode,
 };
 use model::kinds::KindInfo;
 use model::table::Row;
@@ -215,6 +215,26 @@ impl Cluster for FakeCluster {
     async fn yaml(&self, object: &ObjectRef, _decode: bool) -> Result<String> {
         let s = self.state.lock().unwrap();
         s.yamls.get(object).cloned().ok_or_else(|| anyhow!("{} not found", object.name))
+    }
+
+    /// Three deploys, the newest synced; the middle one re-synced the oldest.
+    async fn app_history(&self, _app: &ObjectRef) -> Result<Vec<ArgoDeploy>> {
+        let d = |id: i64, rev: &str, by: &str, synced: bool| ArgoDeploy {
+            id,
+            revisions: vec![rev.into()],
+            deployed: Some(1_700_000_000 + id * 3600),
+            by: by.into(),
+            took: Some(12),
+            source: "apps/web @ main".into(),
+            repo: "https://github.com/example/shop-config.git".into(),
+            chart: false,
+            synced,
+        };
+        Ok(vec![
+            d(3, "75e500a1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f7", "admin", true),
+            d(2, "3b2c1d0e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b9c", "automated", false),
+            d(1, "3b2c1d0e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b9c", "automated", false),
+        ])
     }
 
     /// Two resources, one of them missing, and a Rollout.
