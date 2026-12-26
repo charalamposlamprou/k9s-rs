@@ -9,6 +9,9 @@ All notable changes to this project are documented here. The format follows
 ## [0.4.2] - 2026-12-26
 
 ### Added
+- `k9s-rs completion zsh|bash|fish` prints a shell completion script.
+
+### Added
 - `--kubeconfig`, `--config`, `--log-file` and `--log-level` (also
   `K9SRS_LOG`), as in kpilot.
 
