@@ -73,6 +73,10 @@ pub fn run(app: &mut App, fake: &cluster::fake::FakeCluster, effects: Vec<Effect
                 let text = block_on(fake.yaml(&object, decode)).map_err(|e| e.to_string());
                 app.update(Event::Text(id, text));
             }
+            Effect::Metrics { id, of, namespace } => {
+                let metrics = block_on(fake.metrics(of, namespace.as_deref())).unwrap();
+                app.update(Event::Metrics(id, metrics));
+            }
             Effect::Selector { id, object } => {
                 let selector = block_on(fake.selector(&object)).map_err(|e| e.to_string());
                 let effects = app.update(Event::Selector(id, selector));

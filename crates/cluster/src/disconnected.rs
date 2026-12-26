@@ -3,7 +3,9 @@
 use anyhow::{Result, bail};
 use async_trait::async_trait;
 use futures::stream::{self, BoxStream, StreamExt};
-use model::feed::{ClusterInfo, LogEvent, LogRequest, ObjectRef, Scope, Usage, WatchEvent};
+use model::feed::{
+    ClusterInfo, LogEvent, LogRequest, Metric, MetricsOf, ObjectRef, Scope, Usage, WatchEvent,
+};
 use model::kinds::KindInfo;
 
 use crate::{Cluster, Duplex, Session};
@@ -43,6 +45,14 @@ impl Cluster for Disconnected {
     }
 
     async fn usage(&self) -> Result<Option<Usage>> {
+        Ok(None)
+    }
+
+    async fn metrics(
+        &self,
+        _of: MetricsOf,
+        _namespace: Option<&str>,
+    ) -> Result<Option<Vec<Metric>>> {
         Ok(None)
     }
 

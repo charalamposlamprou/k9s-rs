@@ -9,7 +9,9 @@ mod session;
 use anyhow::Result;
 use async_trait::async_trait;
 use futures::stream::BoxStream;
-use model::feed::{ClusterInfo, LogEvent, LogRequest, ObjectRef, Scope, Usage, WatchEvent};
+use model::feed::{
+    ClusterInfo, LogEvent, LogRequest, Metric, MetricsOf, ObjectRef, Scope, Usage, WatchEvent,
+};
 use model::kinds::KindInfo;
 
 pub use disconnected::Disconnected;
@@ -38,6 +40,10 @@ pub trait Cluster: Send + Sync {
 
     /// `None` when metrics-server is not installed.
     async fn usage(&self) -> Result<Option<Usage>>;
+
+    /// Each pod's (in `namespace`, or all) or node's use now; `None` without
+    /// metrics-server.
+    async fn metrics(&self, of: MetricsOf, namespace: Option<&str>) -> Result<Option<Vec<Metric>>>;
 
     /// Deletes the object, letting its dependents go in the background as
     /// kubectl does.

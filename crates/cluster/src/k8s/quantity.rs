@@ -6,9 +6,53 @@ use k8s_openapi::api::core::v1::Node;
 use kube::Client;
 use kube::api::{Api, DynamicObject, ListParams};
 use kube::core::{ApiResource, GroupVersionKind};
-use model::feed::Usage;
+use model::feed::{Metric, MetricsOf, Usage};
 
 const METRICS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Pod or node metrics now, or `None` without metrics-server.
+pub async fn metrics(
+    client: &Client,
+    of: MetricsOf,
+    namespace: Option<&str>,
+) -> Result<Option<Vec<Metric>>> {
+    let (kind, plural) = match of {
+        MetricsOf::Pods => ("PodMetrics", "pods"),
+        MetricsOf::Nodes => ("NodeMetrics", "nodes"),
+    };
+    let gvk = GroupVersionKind::gvk("metrics.k8s.io", "v1beta1", kind);
+    let resource = ApiResource::from_gvk_with_plural(&gvk, plural);
+    let api: Api<DynamicObject> = match (of, namespace) {
+        (MetricsOf::Pods, Some(ns)) => Api::namespaced_with(client.clone(), ns, &resource),
+        _ => Api::all_with(client.clone(), &resource),
+    };
+    let listed = tokio::time::timeout(METRICS_TIMEOUT, api.list(&ListParams::default())).await;
+    let Ok(Ok(list)) = listed else { return Ok(None) };
+    Ok(Some(list.items.iter().map(metric).collect()))
+}
+
+/// One item of a metrics list: a node's `usage`, or the sum of a pod's
+/// containers'.
+fn metric(item: &DynamicObject) -> Metric {
+    let sum = |usages: Vec<&serde_json::Value>| {
+        usages.iter().fold((0.0, 0.0), |(c, m), u| {
+            (
+                c + u["cpu"].as_str().and_then(cpu).unwrap_or(0.0),
+                m + u["memory"].as_str().and_then(bytes).unwrap_or(0.0),
+            )
+        })
+    };
+    let (cores, mem) = match item.data["containers"].as_array() {
+        Some(containers) => sum(containers.iter().map(|c| &c["usage"]).collect()),
+        None => sum(vec![&item.data["usage"]]),
+    };
+    Metric {
+        namespace: item.metadata.namespace.clone(),
+        name: item.metadata.name.clone().unwrap_or_default(),
+        cpu_millis: (cores * 1000.0).round() as u64,
+        mem_bytes: mem.round() as u64,
+    }
+}
 
 pub async fn usage(client: &Client) -> Result<Option<Usage>> {
     let gvk = GroupVersionKind::gvk("metrics.k8s.io", "v1beta1", "NodeMetrics");
@@ -109,6 +153,22 @@ mod tests {
         assert_eq!(bytes("1G"), Some(1e9));
         assert_eq!(bytes("1e3"), Some(1000.0));
         assert_eq!(bytes("lots"), None);
+    }
+
+    #[test]
+    fn pod_metrics_sum_their_containers() {
+        let item: DynamicObject = serde_json::from_value(serde_json::json!({
+            "apiVersion": "metrics.k8s.io/v1beta1", "kind": "PodMetrics",
+            "metadata": {"name": "db-0", "namespace": "shop"},
+            "containers": [
+                {"name": "db", "usage": {"cpu": "250m", "memory": "100Mi"}},
+                {"name": "metrics", "usage": {"cpu": "1500000n", "memory": "28Mi"}}
+            ]
+        }))
+        .unwrap();
+        let m = metric(&item);
+        assert_eq!((m.cpu_millis, m.mem_bytes), (252, 128 * 1024 * 1024));
+        assert_eq!(m.namespace.as_deref(), Some("shop"));
     }
 
     #[test]
