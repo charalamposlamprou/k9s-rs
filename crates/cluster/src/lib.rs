@@ -37,4 +37,7 @@ pub trait Cluster: Send + Sync {
     /// Deletes the object, letting its dependents go in the background as
     /// kubectl does.
     async fn delete(&self, object: &ObjectRef) -> Result<()>;
+
+    /// Sets the replicas through the `scale` subresource.
+    async fn scale(&self, object: &ObjectRef, replicas: u32) -> Result<()>;
 }

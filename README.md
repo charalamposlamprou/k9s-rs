@@ -11,7 +11,7 @@ works like classic k9s; the code is an independent implementation.
 - A frame costs the same with 50 rows or 5,000: rows are formatted once,
   when the watch delivers them, and only the rows on screen are drawn.
 
-Status: early. Delete is in; scale, restart, shell, port-forward and the
+Status: early. Delete and scale are in; restart, shell, port-forward and the
 cluster overview come next; see the [changelog](CHANGELOG.md).
 
 ## Install
@@ -50,6 +50,7 @@ Object contents, secrets included, are never written to it.
 | `ctrl-z` | faults only (warning and error rows) |
 | `shift`+letter | sort by the column starting with that letter; again to reverse |
 | `space` | mark a row |
+| `s` | scale (deployments, stateful sets, anything with a scale subresource) |
 | `ctrl-d` | delete the marked rows, or the selected one (asks first; in a "prod" context, type the name or the count) |
 | `d`, `y` | describe, YAML |
 | `x` | in a secret's YAML: decode, or encode again |

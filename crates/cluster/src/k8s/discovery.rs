@@ -48,7 +48,16 @@ pub fn kinds_of(group: &str, version: &str, list: &APIResourceList) -> Vec<KindI
     list.resources
         .iter()
         .filter(|r| !r.name.contains('/'))
-        .map(|r| kind_of(group, version, r))
+        .map(|r| {
+            let mut kind = kind_of(group, version, r);
+            let prefix = format!("{}/", r.name);
+            kind.subresources = list
+                .resources
+                .iter()
+                .filter_map(|s| s.name.strip_prefix(&prefix).map(String::from))
+                .collect();
+            kind
+        })
         .collect()
 }
 
@@ -61,6 +70,7 @@ fn kind_of(group: &str, version: &str, r: &APIResource) -> KindInfo {
         short_names: r.short_names.clone().unwrap_or_default(),
         namespaced: r.namespaced,
         verbs: r.verbs.clone(),
+        subresources: Vec::new(),
     }
 }
 
@@ -88,6 +98,7 @@ mod tests {
             ("apps", "v1", "deployments")
         );
         assert_eq!(k.short_names, ["deploy"]);
+        assert!(k.scalable(), "deployments/scale is a subresource");
         assert!(k.namespaced && k.can("watch"));
     }
 }

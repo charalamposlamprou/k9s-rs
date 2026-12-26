@@ -38,6 +38,7 @@ struct State {
     usage: Option<Usage>,
     watch_calls: Vec<(String, Scope)>,
     deleted: Vec<ObjectRef>,
+    scaled: Vec<(ObjectRef, u32)>,
     /// Names whose delete fails, to test errors.
     undeletable: Vec<String>,
 }
@@ -115,6 +116,11 @@ impl FakeCluster {
     /// Objects deleted so far.
     pub fn deleted(&self) -> Vec<ObjectRef> {
         self.state.lock().unwrap().deleted.clone()
+    }
+
+    /// Scale calls so far.
+    pub fn scaled(&self) -> Vec<(ObjectRef, u32)> {
+        self.state.lock().unwrap().scaled.clone()
     }
 
     /// Makes deleting `name` fail.
@@ -212,6 +218,11 @@ impl Cluster for FakeCluster {
         Ok(self.state.lock().unwrap().usage)
     }
 
+    async fn scale(&self, object: &ObjectRef, replicas: u32) -> Result<()> {
+        self.state.lock().unwrap().scaled.push((object.clone(), replicas));
+        Ok(())
+    }
+
     /// Removes the row and tells open watches, like the server would.
     async fn delete(&self, object: &ObjectRef) -> Result<()> {
         let uid = {
@@ -245,6 +256,11 @@ pub fn builtin_kinds() -> Vec<KindInfo> {
                 short_names: short.iter().map(|s| s.to_string()).collect(),
                 namespaced,
                 verbs: all.iter().map(|v| v.to_string()).collect(),
+                subresources: if matches!(plural, "deployments" | "statefulsets") {
+                    vec!["scale".to_string()]
+                } else {
+                    vec![]
+                },
             }
         };
     vec![

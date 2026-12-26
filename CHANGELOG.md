@@ -10,6 +10,9 @@ All notable changes to this project are documented here. The format follows
 - Delete with `ctrl-d`: the marked rows, or the selected one, after a
   confirm dialog. In a context whose name contains "prod" the name (or, for
   several, the count) must be typed. Read-only contexts never get a dialog.
+- Scale with `s` on anything with a scale subresource (deployments,
+  stateful sets, CRDs that have one): the current count is prefilled and
+  replaced by the first digit typed.
 
 ## [0.1.0] - 2026-12-26
 

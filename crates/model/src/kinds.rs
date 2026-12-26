@@ -15,11 +15,18 @@ pub struct KindInfo {
     pub short_names: Vec<String>,
     pub namespaced: bool,
     pub verbs: Vec<String>,
+    /// Subresources such as `scale`, `status`, `log`.
+    pub subresources: Vec<String>,
 }
 
 impl KindInfo {
     pub fn can(&self, verb: &str) -> bool {
         self.verbs.iter().any(|v| v == verb)
+    }
+
+    /// Has a `scale` subresource.
+    pub fn scalable(&self) -> bool {
+        self.subresources.iter().any(|s| s == "scale")
     }
 
     pub fn singular(&self) -> String {
@@ -142,6 +149,7 @@ mod tests {
             short_names: short.iter().map(|s| s.to_string()).collect(),
             namespaced,
             verbs: vec!["list".into(), "watch".into(), "get".into(), "delete".into()],
+            subresources: vec![],
         }
     }
 
