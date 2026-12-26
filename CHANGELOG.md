@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.7] - 2026-12-26
+
 ### Added
 - `:` commands take a namespace (`all` or `-A`), a `/filter` and a label
   selector in any order (`:po shop /web app=web`); `:ctx NAME` switches
@@ -151,7 +153,8 @@ All notable changes to this project are documented here. The format follows
   that carry response bodies or headers are capped whatever `K9SRS_LOG`
   says.
 
-[Unreleased]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.4.6...HEAD
+[Unreleased]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.4.7...HEAD
+[0.4.7]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.4.6...v0.4.7
 [0.4.6]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.4.5...v0.4.6
 [0.4.5]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.4.4...v0.4.5
 [0.4.4]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.4.3...v0.4.4
