@@ -54,8 +54,12 @@ impl Input {
     }
 }
 
+/// The state file and what it holds.
+type State = (Option<std::path::PathBuf>, std::collections::HashMap<String, app::Remembered>);
+
 struct Term<'t> {
     terminal: &'t mut DefaultTerminal,
+    state: State,
     app: App,
     runner: Runner,
     input: Input,
@@ -68,16 +72,16 @@ pub async fn run(
     app: App,
     runner: Runner,
     first: Vec<Effect>,
-    events_tx: UnboundedSender<Event>,
-    mut events: UnboundedReceiver<Event>,
+    (events_tx, mut events): (UnboundedSender<Event>, UnboundedReceiver<Event>),
     theme: Theme,
+    state: State,
 ) -> Result<()> {
     let (stop_tx, stop) = mpsc::unbounded_channel::<Stop>();
     let input = spawn_input(events_tx, stop_tx.clone());
     spawn_signals(stop_tx);
 
     let size = terminal.size()?;
-    let mut term = Term { terminal, app, runner, input, stop, quit: false };
+    let mut term = Term { terminal, state, app, runner, input, stop, quit: false };
     term.apply(Event::Resize { width: size.width, height: size.height }).await;
     for effect in first {
         term.quit |= !term.runner.run(effect);
@@ -117,6 +121,15 @@ impl Term<'_> {
                 // in the runner.
                 let done = match effect {
                     Effect::Copy(text) => clipboard::copy(&text).err().map(Err),
+                    Effect::Remember { context, state } => {
+                        self.state.1.insert(context, state);
+                        if let Some(path) = &self.state.0
+                            && let Err(e) = crate::state::save(path, &self.state.1)
+                        {
+                            tracing::warn!("saving {}: {e}", path.display());
+                        }
+                        None
+                    }
                     Effect::Shell { namespace, pod, container } => {
                         Some(self.shell(&namespace, &pod, &container).await)
                     }

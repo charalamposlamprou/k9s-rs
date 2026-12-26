@@ -117,7 +117,9 @@ Skin names: `label`, `value`, `key`, `dim`, `border`, `title`, `namespace`,
 `crumb_current_bg`, `crumb_fg`.
 
 The namespace to start in is `-A`, else `-n`, else the context's
-`namespace`, else the top-level one, else the kubeconfig's. Unknown keys or
+`namespace`, else the top-level one, else the one you were last in on that
+context, else the kubeconfig's. The last namespace and the recent ones (the
+`1`–`5` keys) are remembered per context in `~/.local/state/k9s-rs/state.toml`. Unknown keys or
 bad values are reported when the app starts and otherwise ignored.
 
 ## Secrets

@@ -857,3 +857,47 @@ async fn pulses_follow_the_namespace_keys_and_describe_warnings() {
     h.typed("d").await;
     assert_eq!(h.app.crumbs(), ["pulses", "describe"]);
 }
+
+fn remembered(ns: Option<&str>, favourites: &[&str]) -> app::Remembered {
+    app::Remembered {
+        namespace: ns.map(String::from),
+        favourites: favourites.iter().map(|s| s.to_string()).collect(),
+    }
+}
+
+#[tokio::test]
+async fn namespace_changes_are_remembered_for_the_context() {
+    let mut h = Harness::demo().await;
+    let effects = h.app.update(Event::Key(Key::char('0')));
+    let saved: Vec<_> = effects
+        .iter()
+        .filter_map(|e| match e {
+            app::Effect::Remember { context, state } => Some((context.clone(), state.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(saved, [("kind-dev".to_string(), remembered(None, &["shop"]))]);
+    let again = h.app.update(Event::Tick { now: 0 });
+    assert!(!again.iter().any(|e| matches!(e, app::Effect::Remember { .. })), "only on a change");
+}
+
+#[tokio::test]
+async fn switching_context_brings_back_its_namespace() {
+    let mut startup = Startup {
+        contexts: vec!["kind-dev".into(), "prod-eu".into()],
+        context: "kind-dev".into(),
+        namespace: Some("shop".into()),
+        view: "pods".into(),
+        ..Startup::default()
+    };
+    startup
+        .remembered
+        .insert("prod-eu".into(), remembered(Some("kube-system"), &["kube-system", "default"]));
+    let mut h = Harness::new(fake::demo(), startup).await;
+    h.command("ctx").await;
+    h.press(Code::Down).await;
+    h.press(Code::Enter).await;
+    assert_eq!(h.app.namespace.as_deref(), Some("kube-system"));
+    assert_eq!(h.app.favourites, ["kube-system", "default"]);
+    assert_eq!(h.names(), ["coredns-6f6b679f8f-x2v9d"]);
+}

@@ -3,6 +3,7 @@ mod clipboard;
 mod config;
 mod keymap;
 mod logging;
+mod state;
 mod term;
 
 use std::process::ExitCode;
@@ -77,15 +78,22 @@ async fn run(cli: Cli) -> Result<()> {
         });
         (Arc::new(cluster) as Arc<dyn Cluster>, contexts, context, namespace, connect)
     };
+    let state_path = state::default_path();
+    let remembered = state_path.as_deref().map(state::load).unwrap_or_default();
+    let mut favourites: Vec<String> =
+        remembered.get(&context).map(|r| r.favourites.clone()).unwrap_or_default();
+    favourites.extend(config.favourites.iter().cloned());
     let startup = Startup {
         contexts,
-        namespace: config.namespace(&cli, &context, &default_namespace),
+        namespace: config.namespace(&cli, &context, remembered.get(&context), &default_namespace),
         context,
         readonly: cli.readonly || config.readonly,
         readonly_contexts: config.readonly_contexts(),
         aliases: config.aliases.clone().into_iter().collect(),
         view: config.view.clone().unwrap_or_else(|| "pods".into()),
-        favourites: config.favourites.clone(),
+        favourites,
+        remembered: remembered.clone(),
+        context_namespaces: config.context_namespaces(),
         notice,
         version: env!("CARGO_PKG_VERSION").into(),
     };
@@ -99,7 +107,9 @@ async fn run(cli: Cli) -> Result<()> {
         term::restore();
         default_hook(info);
     }));
-    let result = term::run(&mut terminal, app, runner, first, events_tx, events, theme).await;
+    let state = (state_path, remembered);
+    let result =
+        term::run(&mut terminal, app, runner, first, (events_tx, events), theme, state).await;
     term::restore();
     // Dropping the terminal would show the cursor again and `eprintln!` when
     // that fails, which panics once the terminal is gone. restore() already

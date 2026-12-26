@@ -7,6 +7,8 @@ pub mod keys;
 pub mod layout;
 pub mod pulses;
 
+use std::collections::HashMap;
+
 use model::feed::{ClusterInfo, LogEvent, LogRequest, ObjectRef, Scope, Usage, WatchEvent};
 use model::kinds::{KindInfo, Registry, Suggestion};
 use model::logs::LogBuffer;
@@ -98,6 +100,12 @@ pub enum Effect {
         local: u16,
         remote: u16,
     },
+    /// Save what to remember for a context (the binary writes the state
+    /// file).
+    Remember {
+        context: String,
+        state: Remembered,
+    },
     /// Hand the terminal to a shell in the container until it ends.
     Shell {
         namespace: String,
@@ -139,6 +147,18 @@ pub struct Startup {
     pub notice: Option<String>,
     /// The program's version, for the header.
     pub version: String,
+    /// What was last used per context, from the state file.
+    pub remembered: HashMap<String, Remembered>,
+    /// Namespaces the config sets per context.
+    pub context_namespaces: HashMap<String, String>,
+}
+
+/// What is remembered per context between runs: the namespace last used
+/// (`None` for all) and the recent ones behind the `1`–`5` keys.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Remembered {
+    pub namespace: Option<String>,
+    pub favourites: Vec<String>,
 }
 
 /// What a container is picked for.
@@ -354,6 +374,8 @@ pub struct App {
     default_view: String,
     always_readonly: bool,
     readonly_contexts: Vec<String>,
+    remembered: HashMap<String, Remembered>,
+    context_namespaces: HashMap<String, String>,
     aliases: Vec<(String, String)>,
     /// The last namespaced kind browsed, reopened after picking a namespace.
     last_kind: String,
@@ -384,6 +406,8 @@ impl App {
             readonly: startup.readonly || startup.readonly_contexts.contains(&startup.context),
             always_readonly: startup.readonly,
             readonly_contexts: startup.readonly_contexts,
+            remembered: startup.remembered,
+            context_namespaces: startup.context_namespaces,
             version: startup.version.clone(),
             width: 80,
             height: 24,
@@ -408,6 +432,22 @@ impl App {
     }
 
     pub fn update(&mut self, event: Event) -> Vec<Effect> {
+        let mut effects = self.handle(event);
+        // Whatever changed the namespace or the recent ones, remember it.
+        if !self.info.context.is_empty() {
+            let now = Remembered {
+                namespace: self.namespace.clone(),
+                favourites: self.favourites.clone(),
+            };
+            if self.remembered.get(&self.info.context) != Some(&now) {
+                self.remembered.insert(self.info.context.clone(), now.clone());
+                effects.push(Effect::Remember { context: self.info.context.clone(), state: now });
+            }
+        }
+        effects
+    }
+
+    fn handle(&mut self, event: Event) -> Vec<Effect> {
         match event {
             Event::Key(key) => self.key(key),
             Event::Resize { width, height } => {
@@ -993,6 +1033,7 @@ impl App {
                     return vec![];
                 }
                 self.info = ClusterInfo { context: name.clone(), ..ClusterInfo::default() };
+                self.use_context_namespace(&name);
                 let mut effects = self.clear_stack();
                 effects.push(Effect::SwitchContext(name));
                 effects
@@ -1380,6 +1421,21 @@ impl App {
     fn next_id(&mut self) -> Id {
         self.next_id += 1;
         self.next_id
+    }
+
+    /// On switching to `context`: its namespace from the config, else the
+    /// one remembered for it; its recent namespaces come along.
+    fn use_context_namespace(&mut self, context: &str) {
+        let remembered = self.remembered.get(context).cloned();
+        if let Some(r) = &remembered {
+            self.favourites = r.favourites.clone();
+        }
+        if let Some(ns) = self.context_namespaces.get(context).cloned() {
+            self.namespace = Some(ns.clone());
+            self.remember(&ns);
+        } else if let Some(r) = remembered {
+            self.namespace = r.namespace;
+        }
     }
 
     fn remember(&mut self, ns: &str) {
