@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-26
+
 ### Added
 - `h` on a deployment, statefulset or daemonset lists its revisions with
   their images; `c` copies a revision's images.
@@ -320,7 +322,8 @@ All notable changes to this project are documented here. The format follows
   that carry response bodies or headers are capped whatever `K9SRS_LOG`
   says.
 
-[Unreleased]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.5.1...HEAD
+[0.5.1]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.4.29...v0.5.0
 [0.4.29]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.4.28...v0.4.29
 [0.4.28]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.4.27...v0.4.28
