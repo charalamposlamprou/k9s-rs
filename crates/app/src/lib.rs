@@ -661,8 +661,12 @@ impl App {
             (Code::Char('r'), false) => return self.ask_restart(),
             (Code::Char('c'), false) => return self.copy_names(),
             (Code::Esc, _) => {
+                let labelled =
+                    matches!(&view.source, Source::Kind { scope, .. } if scope.labels.is_some());
                 if !t.filter_text().is_empty() {
                     t.set_filter("");
+                } else if labelled {
+                    return self.set_labels(None);
                 } else if t.marked().next().is_some() {
                     t.clear_marks();
                 } else {
@@ -745,6 +749,9 @@ impl App {
                     }
                     return self.command(&input);
                 }
+                if let Some(labels) = label_selector(&prompt.input) {
+                    return self.set_labels(labels);
+                }
             }
             Code::Tab | Code::Right => {
                 if let Some(ghost) = self.ghost() {
@@ -776,6 +783,9 @@ impl App {
             return;
         };
         match prompt.mode {
+            // A label selector is sent to the server on enter, not matched
+            // against rows as it is typed.
+            PromptMode::Filter if label_selector(&prompt.input).is_some() => self.set_filter(""),
             PromptMode::Filter => {
                 let input = prompt.input.clone();
                 self.set_filter(&input);
@@ -922,6 +932,20 @@ impl App {
         }));
         self.resize_viewports();
         vec![Effect::Watch { id, kind, scope }]
+    }
+
+    /// Watches the current kind again with a label selector (or none).
+    fn set_labels(&mut self, labels: Option<String>) -> Vec<Effect> {
+        let Some(View::Table(view)) = self.stack.last() else { return vec![] };
+        let Source::Kind { kind, scope, about, .. } = &view.source else { return vec![] };
+        let (kind, mut scope, about) = (kind.clone(), scope.clone(), about.clone());
+        if scope.labels == labels {
+            return vec![];
+        }
+        scope.labels = labels;
+        let mut effects = self.pop_view();
+        effects.extend(self.push_scoped(kind, scope, about));
+        effects
     }
 
     /// `e`: the events about the selected object.
@@ -1361,6 +1385,17 @@ impl App {
     }
 }
 
+/// `-l app=web` in the filter prompt: the selector, or `None` to clear it
+/// (`-l` alone). Not a label filter: `None` outside.
+fn label_selector(input: &str) -> Option<Option<String>> {
+    let rest = input.trim().strip_prefix("-l")?;
+    if !(rest.is_empty() || rest.starts_with(' ')) {
+        return None;
+    }
+    let rest = rest.trim();
+    Some((!rest.is_empty()).then(|| rest.to_string()))
+}
+
 fn view_is_pods(source: &Source) -> bool {
     matches!(source, Source::Kind { kind, .. } if is_pods(kind))
 }
@@ -1401,6 +1436,7 @@ fn help_lines() -> Vec<String> {
         "",
         "Tables",
         "  /<regex>       filter",
+        "  /-l app=web    label selector, sent to the server (esc clears it)",
         "  ctrl-z         faults only",
         "  shift+letter   sort by the column starting with it",
         "  space          mark",
@@ -1419,4 +1455,18 @@ fn help_lines() -> Vec<String> {
     ]
     .map(String::from)
     .to_vec()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn label_selectors_in_the_filter_prompt() {
+        assert_eq!(label_selector("-l app=web"), Some(Some("app=web".into())));
+        assert_eq!(label_selector("  -l   tier in (a,b) "), Some(Some("tier in (a,b)".into())));
+        assert_eq!(label_selector("-l"), Some(None));
+        assert_eq!(label_selector("-lapp"), None);
+        assert_eq!(label_selector("web"), None);
+    }
 }

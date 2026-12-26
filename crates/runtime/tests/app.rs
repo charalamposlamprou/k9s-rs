@@ -791,3 +791,29 @@ async fn a_port_in_use_is_reported_and_dropped() {
     assert_eq!(flash.level, app::Level::Error, "{}", flash.text);
     assert!(h.app.forwards.is_empty());
 }
+
+#[tokio::test]
+async fn label_filters_go_to_the_server_and_esc_clears_them() {
+    let fake = fake::demo();
+    let mut h = Harness::new(
+        fake.clone(),
+        Startup {
+            context: "kind-dev".into(),
+            namespace: Some("shop".into()),
+            view: "pods".into(),
+            ..Startup::default()
+        },
+    )
+    .await;
+    h.typed("/-l app=web").await;
+    assert_eq!(h.names().len(), 12, "nothing is matched as the selector is typed");
+    h.press(Code::Enter).await;
+    let (_, scope) = fake.watch_calls().last().cloned().unwrap();
+    assert_eq!(scope.labels.as_deref(), Some("app=web"));
+    assert_eq!(scope.namespace.as_deref(), Some("shop"));
+    assert_eq!(h.runner.open_streams(), 1, "the old watch stopped");
+    h.press(Code::Esc).await;
+    let (_, scope) = fake.watch_calls().last().cloned().unwrap();
+    assert_eq!(scope.labels, None);
+    assert_eq!(h.app.crumbs(), ["pods"], "esc cleared the selector, not the view");
+}

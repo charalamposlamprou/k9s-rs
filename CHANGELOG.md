@@ -26,6 +26,8 @@ All notable changes to this project are documented here. The format follows
   the container ports, listening on localhost only. `:pf` lists the running
   forwards and `ctrl-d` there stops one. Allowed in read-only contexts,
   since nothing in the cluster changes.
+- Label filter: `/-l app=web` watches again with that label selector,
+  shown in the title; `esc` clears it.
 
 ## [0.1.0] - 2026-12-26
 
