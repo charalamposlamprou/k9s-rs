@@ -39,6 +39,7 @@ struct State {
     watch_calls: Vec<(String, Scope)>,
     deleted: Vec<ObjectRef>,
     scaled: Vec<(ObjectRef, u32)>,
+    restarted: Vec<ObjectRef>,
     /// Names whose delete fails, to test errors.
     undeletable: Vec<String>,
 }
@@ -116,6 +117,11 @@ impl FakeCluster {
     /// Objects deleted so far.
     pub fn deleted(&self) -> Vec<ObjectRef> {
         self.state.lock().unwrap().deleted.clone()
+    }
+
+    /// Restart calls so far.
+    pub fn restarted(&self) -> Vec<ObjectRef> {
+        self.state.lock().unwrap().restarted.clone()
     }
 
     /// Scale calls so far.
@@ -216,6 +222,11 @@ impl Cluster for FakeCluster {
 
     async fn usage(&self) -> Result<Option<Usage>> {
         Ok(self.state.lock().unwrap().usage)
+    }
+
+    async fn restart(&self, object: &ObjectRef) -> Result<()> {
+        self.state.lock().unwrap().restarted.push(object.clone());
+        Ok(())
     }
 
     async fn scale(&self, object: &ObjectRef, replicas: u32) -> Result<()> {

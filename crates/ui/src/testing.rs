@@ -83,6 +83,10 @@ pub fn run(app: &mut App, fake: &cluster::fake::FakeCluster, effects: Vec<Effect
                     app.update(Event::Log(id, event));
                 }
             }
+            Effect::Restart { id, object } => {
+                block_on(fake.restart(&object)).unwrap();
+                app.update(Event::Done(id, Ok(format!("Restarted {}", object.name))));
+            }
             Effect::Scale { id, object, replicas } => {
                 block_on(fake.scale(&object, replicas)).unwrap();
                 app.update(Event::Done(id, Ok(format!("Scaled {} to {replicas}", object.name))));

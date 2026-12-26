@@ -24,6 +24,12 @@ impl KindInfo {
         self.verbs.iter().any(|v| v == verb)
     }
 
+    /// Rolls out pods from a template: `rollout restart` works on it.
+    pub fn restartable(&self) -> bool {
+        self.group == "apps"
+            && matches!(self.plural.as_str(), "deployments" | "statefulsets" | "daemonsets")
+    }
+
     /// Has a `scale` subresource.
     pub fn scalable(&self) -> bool {
         self.subresources.iter().any(|s| s == "scale")

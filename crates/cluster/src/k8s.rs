@@ -106,6 +106,15 @@ impl KubeCluster {
     }
 }
 
+/// The patch `kubectl rollout restart` sends.
+fn restart_patch(now: &str) -> serde_json::Value {
+    serde_json::json!({
+        "spec": {"template": {"metadata": {"annotations": {
+            "kubectl.kubernetes.io/restartedAt": now
+        }}}}
+    })
+}
+
 fn event_line(e: &serde_json::Value) -> describe::EventLine {
     let time = ["lastTimestamp", "eventTime", "firstTimestamp"]
         .iter()
@@ -170,6 +179,22 @@ impl Cluster for KubeCluster {
         quantity::usage(&self.client).await
     }
 
+    async fn restart(&self, object: &ObjectRef) -> Result<()> {
+        let kind = self.kind(&object.kind)?;
+        let uri = format!("{}/{}", watch::path(&kind, object.namespace.as_deref()), object.name);
+        let now = k8s_openapi::jiff::Timestamp::now().to_string();
+        let body = serde_json::to_vec(&restart_patch(&now))?;
+        let request = http::Request::patch(uri)
+            .header(http::header::CONTENT_TYPE, "application/merge-patch+json")
+            .body(body)?;
+        let _: serde_json::Value = self
+            .client
+            .request(request)
+            .await
+            .with_context(|| format!("restarting {}", object.name))?;
+        Ok(())
+    }
+
     async fn scale(&self, object: &ObjectRef, replicas: u32) -> Result<()> {
         let kind = self.kind(&object.kind)?;
         let path = watch::path(&kind, object.namespace.as_deref());
@@ -203,5 +228,19 @@ impl Cluster for KubeCluster {
             .await
             .with_context(|| format!("deleting {}", object.name))?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_restart_patch_stamps_the_template() {
+        let p = restart_patch("2026-12-26T13:00:00Z");
+        assert_eq!(
+            p["spec"]["template"]["metadata"]["annotations"]["kubectl.kubernetes.io/restartedAt"],
+            "2026-12-26T13:00:00Z"
+        );
     }
 }
