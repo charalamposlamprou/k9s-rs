@@ -666,6 +666,18 @@ impl Cluster for KubeCluster {
             .with_context(|| format!("reading {name} revision {revision}"))?;
         let release = helm::decode(&secret)?;
         match doc {
+            HelmDoc::Compare { from } => {
+                let uri = format!(
+                    "/api/v1/namespaces/{namespace}/secrets/sh.helm.release.v1.{name}.v{from}"
+                );
+                let request = http::Request::get(uri).body(Vec::new())?;
+                let older: serde_json::Value =
+                    tokio::time::timeout(wait, self.client.request(request))
+                        .await
+                        .context("reading the record timed out")?
+                        .with_context(|| format!("reading {name} revision {from}"))?;
+                Ok(helm::compare(&helm::decode(&older)?, &release, reveal))
+            }
             HelmDoc::Manifest => Ok(helm::manifest(&release, reveal)),
             HelmDoc::Notes => Ok(helm::notes(&release, reveal)),
             HelmDoc::Values { computed } => helm::values(&release, computed, reveal),

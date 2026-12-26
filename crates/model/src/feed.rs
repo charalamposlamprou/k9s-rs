@@ -97,6 +97,10 @@ pub enum HelmDoc {
     Values {
         computed: bool,
     },
+    /// What changed from revision `from` to this one.
+    Compare {
+        from: i64,
+    },
 }
 
 /// One line of an Xray tree (`x`), in order; `depth` 0 is a root.

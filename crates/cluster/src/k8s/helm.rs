@@ -163,6 +163,160 @@ pub fn values(release: &Value, computed: bool, reveal: bool) -> Result<String> {
     Ok(yaml_serde::to_string(&v)?)
 }
 
+/// What changed from release `a` to `b`: the values set, by path, then
+/// the manifest, by object. Masked unless `reveal`; a change only in
+/// masked values says so.
+pub fn compare(a: &Value, b: &Value, reveal: bool) -> String {
+    let mut out = vec![format!(
+        "compare: {} rev {} → {}",
+        b["name"].as_str().unwrap_or_default(),
+        a["version"].as_i64().unwrap_or(0),
+        b["version"].as_i64().unwrap_or(0)
+    )];
+    let mut changed = false;
+
+    // Values, by path; what changed from the raw values, shown masked.
+    let shown = |v: &Value| {
+        let mut v = v.clone();
+        if !reveal {
+            mask(&mut v, false);
+        }
+        let mut flat = Vec::new();
+        flatten("", &v, &mut flat);
+        flat
+    };
+    let (mut raw_a, mut raw_b) = (Vec::new(), Vec::new());
+    flatten("", &a["config"], &mut raw_a);
+    flatten("", &b["config"], &mut raw_b);
+    let (shown_a, shown_b) = (shown(&a["config"]), shown(&b["config"]));
+    let get = |list: &[(String, String)], k: &str| {
+        list.iter().find(|(p, _)| p == k).map(|(_, v)| v.clone())
+    };
+    let mut paths: Vec<&String> = raw_a.iter().chain(&raw_b).map(|(p, _)| p).collect();
+    paths.sort();
+    paths.dedup();
+    let mut values = Vec::new();
+    for p in paths {
+        let (old, new) = (get(&raw_a, p), get(&raw_b, p));
+        if old == new {
+            continue;
+        }
+        if let Some(v) = get(&shown_a, p).filter(|_| old.is_some()) {
+            values.push(format!("- {p}: {v}"));
+        }
+        if let Some(v) = get(&shown_b, p).filter(|_| new.is_some()) {
+            values.push(format!("+ {p}: {v}"));
+        }
+    }
+    if !values.is_empty() {
+        changed = true;
+        out.push(String::new());
+        out.push("Values (user)".into());
+        out.extend(values.into_iter().map(|l| format!("  {l}")));
+    }
+
+    // The manifest, by object.
+    let objects = |release: &Value, reveal: bool| -> Vec<(String, String)> {
+        let text = manifest(release, reveal);
+        split_docs(&text)
+            .into_iter()
+            .filter_map(|doc| {
+                let v: Value = yaml_serde::from_str(doc).ok()?;
+                let kind = v["kind"].as_str()?;
+                let name = v["metadata"]["name"].as_str()?;
+                let ns = v["metadata"]["namespace"]
+                    .as_str()
+                    .map(|n| format!("{n}/"))
+                    .unwrap_or_default();
+                Some((format!("{kind} {ns}{name}"), doc.trim_matches('\n').to_string()))
+            })
+            .collect()
+    };
+    let (raw_a, raw_b) = (objects(a, true), objects(b, true));
+    let (shown_a, shown_b) = (objects(a, reveal), objects(b, reveal));
+    let mut keys: Vec<&String> = raw_a.iter().chain(&raw_b).map(|(k, _)| k).collect();
+    keys.sort();
+    keys.dedup();
+    let mut manifest_lines = Vec::new();
+    for key in keys {
+        match (get(&raw_a, key), get(&raw_b, key)) {
+            (Some(x), Some(y)) if x == y => {}
+            (Some(_), None) => manifest_lines.push(format!("{key}: removed")),
+            (None, Some(_)) => manifest_lines.push(format!("{key}: added")),
+            _ => {
+                let (x, y) = (
+                    get(&shown_a, key).unwrap_or_default(),
+                    get(&shown_b, key).unwrap_or_default(),
+                );
+                if x == y {
+                    manifest_lines.push(format!("{key}: values changed (x shows them)"));
+                } else {
+                    manifest_lines.push(format!("{key}:"));
+                    manifest_lines.extend(line_diff(&x, &y).into_iter().map(|l| format!("  {l}")));
+                }
+            }
+        }
+    }
+    if !manifest_lines.is_empty() {
+        changed = true;
+        out.push(String::new());
+        out.push("Manifest".into());
+        out.extend(manifest_lines.into_iter().map(|l| format!("  {l}")));
+    }
+    if !changed {
+        out.push(String::new());
+        out.push("No differences.".into());
+    }
+    out.join("\n")
+}
+
+/// Leaves by dotted path (`db.password`), lists by index (`args[1]`).
+fn flatten(prefix: &str, v: &Value, out: &mut Vec<(String, String)>) {
+    match v {
+        Value::Object(map) if !map.is_empty() => {
+            for (k, child) in map {
+                let p = if prefix.is_empty() { k.clone() } else { format!("{prefix}.{k}") };
+                flatten(&p, child, out);
+            }
+        }
+        Value::Array(items) if !items.is_empty() => {
+            for (i, child) in items.iter().enumerate() {
+                flatten(&format!("{prefix}[{i}]"), child, out);
+            }
+        }
+        Value::Null if prefix.is_empty() => {}
+        Value::String(s) => out.push((prefix.to_string(), s.clone())),
+        other => out.push((prefix.to_string(), other.to_string())),
+    }
+}
+
+/// The changed lines between two texts, `-` and `+`, by longest common
+/// subsequence.
+fn line_diff(a: &str, b: &str) -> Vec<String> {
+    let (a, b): (Vec<&str>, Vec<&str>) = (a.lines().collect(), b.lines().collect());
+    let mut lcs = vec![vec![0usize; b.len() + 1]; a.len() + 1];
+    for i in (0..a.len()).rev() {
+        for j in (0..b.len()).rev() {
+            lcs[i][j] =
+                if a[i] == b[j] { lcs[i + 1][j + 1] + 1 } else { lcs[i + 1][j].max(lcs[i][j + 1]) };
+        }
+    }
+    let (mut i, mut j, mut out) = (0, 0, Vec::new());
+    while i < a.len() || j < b.len() {
+        if i < a.len() && j < b.len() && a[i] == b[j] {
+            i += 1;
+            j += 1;
+        } else if i < a.len() && (j == b.len() || lcs[i + 1][j] >= lcs[i][j + 1]) {
+            out.push(format!("- {}", a[i]));
+            i += 1;
+        } else {
+            out.push(format!("+ {}", b[j]));
+            j += 1;
+        }
+    }
+    out
+}
+
 /// Helm's merge: maps merge, anything else is replaced, `null` removes.
 fn merge(base: &mut Value, over: &Value) {
     match (base, over) {
@@ -503,6 +657,40 @@ mod tests {
         assert!(computed.contains("host: db") && computed.contains("tag: '2.0'"), "{computed}");
         assert!(!computed.contains("replicas"), "null removes: {computed}");
         assert!(values(&release(), false, true).unwrap().contains("hunter2pass"));
+    }
+
+    #[test]
+    fn compare_lists_values_by_path_and_objects_by_diff() {
+        let a = release();
+        let mut b = release();
+        b["version"] = 4.into();
+        b["config"]["image"]["tag"] = "2.1".into();
+        b["config"]["db"]["password"] = "other-secret".into();
+        let changed = a["manifest"].as_str().unwrap().replace("aHVudGVy", "b3RoZXI=");
+        b["manifest"] = Value::String(changed + "\n---\nkind: ConfigMap\nmetadata:\n  name: extra");
+        let text = compare(&a, &b, false);
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines[0], "compare: web rev 0 → 4");
+        assert!(
+            lines.contains(&"  - db.password: ••••") && lines.contains(&"  + db.password: ••••"),
+            "{text}"
+        );
+        assert!(
+            lines.contains(&"  - image.tag: 2.0") && lines.contains(&"  + image.tag: 2.1"),
+            "{text}"
+        );
+        assert!(lines.contains(&"  ConfigMap extra: added"), "{text}");
+        assert!(lines.contains(&"  Secret web: values changed (x shows them)"), "{text}");
+        let shown = compare(&a, &b, true);
+        assert!(shown.contains("+   password: b3RoZXI="), "{shown}");
+        assert!(compare(&a, &a, false).ends_with("No differences."));
+    }
+
+    #[test]
+    fn a_changed_line_reads_old_then_new() {
+        assert_eq!(line_diff("a\nb\nc", "a\nB\nc"), ["- b", "+ B"]);
+        assert_eq!(line_diff("a", "a\nb"), ["+ b"]);
+        assert_eq!(line_diff("a\nb", "b"), ["- a"]);
     }
 
     #[test]

@@ -660,6 +660,7 @@ impl View {
                 TextKind::Helm => match t.helm.as_ref().map(|h| h.doc) {
                     Some(model::feed::HelmDoc::Manifest) => "manifest".into(),
                     Some(model::feed::HelmDoc::Notes) => "notes".into(),
+                    Some(model::feed::HelmDoc::Compare { .. }) => "compare".into(),
                     _ => "values".into(),
                 },
             },
@@ -994,7 +995,13 @@ impl App {
                 Source::History { .. } => vec![("c", "Copy images")],
                 Source::Helm { .. } => vec![("enter", "History")],
                 Source::HelmHistory { .. } => {
-                    vec![("m", "Manifest"), ("n", "Notes"), ("v", "Values"), ("c", "Copy revision")]
+                    vec![
+                        ("m", "Manifest"),
+                        ("n", "Notes"),
+                        ("v", "Values"),
+                        ("D", "Compare"),
+                        ("c", "Copy revision"),
+                    ]
                 }
                 Source::Containers { purpose: ContainerUse::Logs, .. } => vec![("enter", "Logs")],
                 Source::Containers { purpose: ContainerUse::PreviousLogs, .. } => {
@@ -1258,6 +1265,9 @@ impl App {
             }
             (Code::Char('c'), false) if matches!(view.source, Source::HelmHistory { .. }) => {
                 return self.copy_revision();
+            }
+            (Code::Char('D'), false) if matches!(view.source, Source::HelmHistory { .. }) => {
+                return self.open_helm_compare();
             }
             (Code::Char(c @ ('m' | 'n' | 'v')), false)
                 if matches!(view.source, Source::HelmHistory { .. }) =>
@@ -2833,6 +2843,7 @@ const HELP: [(&str, HelpFirst, &[&str]); 3] = [
             "  h              on a deployment, statefulset, daemonset: its revisions",
             "  x              xray: how the object relates, as a tree (:xray <kind> [ns|all])",
             "  :helm [ns|-A]  Helm releases; enter: revisions; m n v: manifest, notes, values",
+            "                 D compares a revision with the one before, or two marked ones",
             "  b              on a pvc: browse it read-only in a helper pod",
             "  0-9            namespace: all, the recent ones",
         ],
