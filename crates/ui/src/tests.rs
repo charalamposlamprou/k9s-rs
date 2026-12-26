@@ -36,16 +36,9 @@ fn header_colours() {
     assert_eq!(b[(x, y)].fg, Color::Indexed(214), "labels are orange");
     let (x, y) = find(&b, "kind-dev").unwrap();
     assert_eq!(b[(x, y)].fg, Color::White);
-    assert!(
-        b[(x, y)].modifier.contains(Modifier::BOLD),
-        "values are bold"
-    );
+    assert!(b[(x, y)].modifier.contains(Modifier::BOLD), "values are bold");
     let (x, y) = find(&b, "<1>").unwrap();
-    assert_eq!(
-        b[(x, y)].fg,
-        Color::Indexed(170),
-        "namespace keys are magenta"
-    );
+    assert_eq!(b[(x, y)].fg, Color::Indexed(170), "namespace keys are magenta");
     let (x, y) = find(&b, "<space>").unwrap();
     assert_eq!(b[(x, y)].fg, Color::Indexed(33));
     let (x, y) = find(&b, "Describe").unwrap();
@@ -148,11 +141,7 @@ mod table {
         app.update(Event::Key(Key::new(Code::Enter)));
         let t = text(&render(&app));
         assert!(
-            t.lines()
-                .last()
-                .unwrap()
-                .trim_end()
-                .ends_with("no resource named \"nope\""),
+            t.lines().last().unwrap().trim_end().ends_with("no resource named \"nope\""),
             "{t}"
         );
     }
@@ -168,17 +157,12 @@ mod table {
             "uid-x",
             Some("shop".into()),
             "aaa-young",
-            ["aaa-young", "1/1", "Running", "0", "10.0.0.1", "n1", "2d"]
-                .map(String::from)
-                .to_vec(),
+            ["aaa-young", "1/1", "Running", "0", "10.0.0.1", "n1", "2d"].map(String::from).to_vec(),
         )
         .with_created(Some(1_000_000));
         app.update(Event::Watch(
             id,
-            model::feed::WatchEvent::Changes {
-                upserts: vec![row],
-                deletes: vec![],
-            },
+            model::feed::WatchEvent::Changes { upserts: vec![row], deletes: vec![] },
         ));
         app.update(Event::Tick { now: 1_000_330 });
         let t = text(&render(&app));
@@ -200,10 +184,7 @@ mod table {
         let t = text(&render(&demo_app(80, 24)));
         let header = t.lines().nth(8).unwrap();
         assert!(header.contains('›'), "{header}");
-        assert!(
-            t.contains("checkout-6c4f9b-lw8rd"),
-            "names are not cut at 80 columns"
-        );
+        assert!(t.contains("checkout-6c4f9b-lw8rd"), "names are not cut at 80 columns");
     }
 }
 

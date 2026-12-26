@@ -86,8 +86,7 @@ impl FakeCluster {
     pub fn with_logs(self, namespace: &str, pod: &str, container: &str, lines: &[&str]) -> Self {
         let lines = lines.iter().map(|l| l.to_string()).collect();
         self.with(|s| {
-            s.logs
-                .insert((namespace.into(), pod.into(), container.into()), lines);
+            s.logs.insert((namespace.into(), pod.into(), container.into()), lines);
         })
     }
 
@@ -104,11 +103,7 @@ impl FakeCluster {
 
     /// Sends `event` to open log streams of a container.
     pub fn push_log(&self, namespace: &str, pod: &str, container: &str, event: LogEvent) {
-        let key = (
-            namespace.to_string(),
-            pod.to_string(),
-            container.to_string(),
-        );
+        let key = (namespace.to_string(), pod.to_string(), container.to_string());
         if let Some(tx) = self.state.lock().unwrap().log_senders.get(&key) {
             let _ = tx.send(event);
         }
@@ -137,28 +132,18 @@ impl Cluster for FakeCluster {
     fn watch(&self, kind: &KindInfo, namespace: Option<&str>) -> BoxStream<'static, WatchEvent> {
         let key = kind.qualified();
         let mut s = self.state.lock().unwrap();
-        s.watch_calls
-            .push((key.clone(), namespace.map(String::from)));
+        s.watch_calls.push((key.clone(), namespace.map(String::from)));
         let (columns, rows) = s.tables.get(&key).cloned().unwrap_or_default();
-        let rx = s
-            .watchers
-            .entry(key)
-            .or_insert_with(|| broadcast::channel(256).0)
-            .subscribe();
+        let rx = s.watchers.entry(key).or_insert_with(|| broadcast::channel(256).0).subscribe();
         let ns = namespace.map(String::from);
-        let rows = rows
-            .into_iter()
-            .filter(|r| in_namespace(r, ns.as_deref()))
-            .collect();
+        let rows = rows.into_iter().filter(|r| in_namespace(r, ns.as_deref())).collect();
         let first = stream::iter([WatchEvent::Columns(columns), WatchEvent::Replace(rows)]);
         let rest = BroadcastStream::new(rx).filter_map(move |e| {
             let ns = ns.clone();
             async move {
                 match e.ok()? {
                     WatchEvent::Replace(rows) => Some(WatchEvent::Replace(
-                        rows.into_iter()
-                            .filter(|r| in_namespace(r, ns.as_deref()))
-                            .collect(),
+                        rows.into_iter().filter(|r| in_namespace(r, ns.as_deref())).collect(),
                     )),
                     WatchEvent::Changes { upserts, deletes } => Some(WatchEvent::Changes {
                         upserts: upserts
@@ -176,26 +161,17 @@ impl Cluster for FakeCluster {
 
     async fn describe(&self, object: &ObjectRef) -> Result<String> {
         let s = self.state.lock().unwrap();
-        s.texts
-            .get(object)
-            .cloned()
-            .ok_or_else(|| anyhow!("{} not found", object.name))
+        s.texts.get(object).cloned().ok_or_else(|| anyhow!("{} not found", object.name))
     }
 
     async fn yaml(&self, object: &ObjectRef, _decode: bool) -> Result<String> {
         let s = self.state.lock().unwrap();
-        s.yamls
-            .get(object)
-            .cloned()
-            .ok_or_else(|| anyhow!("{} not found", object.name))
+        s.yamls.get(object).cloned().ok_or_else(|| anyhow!("{} not found", object.name))
     }
 
     async fn containers(&self, namespace: &str, pod: &str) -> Result<Vec<String>> {
         let s = self.state.lock().unwrap();
-        Ok(s.containers
-            .get(&(namespace.into(), pod.into()))
-            .cloned()
-            .unwrap_or_default())
+        Ok(s.containers.get(&(namespace.into(), pod.into())).cloned().unwrap_or_default())
     }
 
     fn logs(&self, request: LogRequest) -> BoxStream<'static, LogEvent> {
@@ -211,14 +187,8 @@ impl Cluster for FakeCluster {
         if !request.follow {
             return first.chain(stream::iter([LogEvent::Ended])).boxed();
         }
-        let rx = s
-            .log_senders
-            .entry(key)
-            .or_insert_with(|| broadcast::channel(256).0)
-            .subscribe();
-        first
-            .chain(BroadcastStream::new(rx).filter_map(|e| async move { e.ok() }))
-            .boxed()
+        let rx = s.log_senders.entry(key).or_insert_with(|| broadcast::channel(256).0).subscribe();
+        first.chain(BroadcastStream::new(rx).filter_map(|e| async move { e.ok() })).boxed()
     }
 
     async fn usage(&self) -> Result<Option<Usage>> {
@@ -228,9 +198,7 @@ impl Cluster for FakeCluster {
 
 /// Kinds of a plain cluster, for tests.
 pub fn builtin_kinds() -> Vec<KindInfo> {
-    let all = [
-        "get", "list", "watch", "create", "update", "patch", "delete",
-    ];
+    let all = ["get", "list", "watch", "create", "update", "patch", "delete"];
     let k =
         |group: &str, version: &str, kind: &str, plural: &str, short: &[&str], namespaced: bool| {
             KindInfo {
@@ -262,30 +230,12 @@ pub fn builtin_kinds() -> Vec<KindInfo> {
 pub fn demo() -> FakeCluster {
     let pod =
         |name: &str, ready: &str, status: &str, restarts: &str, ip: &str, node: &str, age: &str| {
-            let cells = [name, ready, status, restarts, ip, node, age]
-                .map(String::from)
-                .to_vec();
+            let cells = [name, ready, status, restarts, ip, node, age].map(String::from).to_vec();
             Row::new(format!("uid-{name}"), Some("shop".into()), name, cells)
         };
     let pods = vec![
-        pod(
-            "api-7f9c6d-2xk4q",
-            "1/1",
-            "Running",
-            "0",
-            "10.244.0.12",
-            "kind-worker",
-            "3h",
-        ),
-        pod(
-            "api-7f9c6d-9mzpt",
-            "1/1",
-            "Running",
-            "0",
-            "10.244.0.13",
-            "kind-worker2",
-            "3h",
-        ),
+        pod("api-7f9c6d-2xk4q", "1/1", "Running", "0", "10.244.0.12", "kind-worker", "3h"),
+        pod("api-7f9c6d-9mzpt", "1/1", "Running", "0", "10.244.0.13", "kind-worker2", "3h"),
         pod(
             "cart-5d8b7c-hq2lx",
             "0/1",
@@ -304,78 +254,14 @@ pub fn demo() -> FakeCluster {
             "kind-worker2",
             "2h",
         ),
-        pod(
-            "db-0",
-            "2/2",
-            "Running",
-            "0",
-            "10.244.0.30",
-            "kind-worker",
-            "5h",
-        ),
-        pod(
-            "gateway-84d5c7-p7v2n",
-            "1/1",
-            "Running",
-            "1",
-            "10.244.0.14",
-            "kind-worker2",
-            "3h",
-        ),
-        pod(
-            "migrate-28411-zq9fj",
-            "0/1",
-            "Completed",
-            "0",
-            "10.244.0.40",
-            "kind-worker",
-            "1h",
-        ),
-        pod(
-            "payments-77bd4f-k3m8s",
-            "0/1",
-            "Pending",
-            "0",
-            "<none>",
-            "<none>",
-            "12m",
-        ),
-        pod(
-            "report-28411-x8c2d",
-            "0/1",
-            "Error",
-            "0",
-            "10.244.0.41",
-            "kind-worker2",
-            "1h",
-        ),
-        pod(
-            "search-9c7d5f-m2wq7",
-            "0/1",
-            "OOMKilled",
-            "4",
-            "10.244.0.23",
-            "kind-worker",
-            "40m",
-        ),
-        pod(
-            "web-5f6d8c-7tq9b",
-            "1/1",
-            "Running",
-            "0",
-            "10.244.0.15",
-            "kind-worker",
-            "3h",
-        ),
-        pod(
-            "web-5f6d8c-rx4hn",
-            "1/1",
-            "Running",
-            "0",
-            "10.244.0.16",
-            "kind-worker2",
-            "3h",
-        ),
+        pod("db-0", "2/2", "Running", "0", "10.244.0.30", "kind-worker", "5h"),
+        pod("gateway-84d5c7-p7v2n", "1/1", "Running", "1", "10.244.0.14", "kind-worker2", "3h"),
+        pod("migrate-28411-zq9fj", "0/1", "Completed", "0", "10.244.0.40", "kind-worker", "1h"),
+        pod("payments-77bd4f-k3m8s", "0/1", "Pending", "0", "<none>", "<none>", "12m"),
+        pod("report-28411-x8c2d", "0/1", "Error", "0", "10.244.0.41", "kind-worker2", "1h"),
+        pod("search-9c7d5f-m2wq7", "0/1", "OOMKilled", "4", "10.244.0.23", "kind-worker", "40m"),
+        pod("web-5f6d8c-7tq9b", "1/1", "Running", "0", "10.244.0.15", "kind-worker", "3h"),
+        pod("web-5f6d8c-rx4hn", "1/1", "Running", "0", "10.244.0.16", "kind-worker2", "3h"),
     ];
     let mut dns = pod(
         "coredns-6f6b679f8f-x2v9d",
@@ -404,13 +290,7 @@ pub fn demo() -> FakeCluster {
             format!("uid-dp-{name}"),
             Some("shop".into()),
             name,
-            vec![
-                name.into(),
-                ready.into(),
-                "2".into(),
-                "2".into(),
-                "3h".into(),
-            ],
+            vec![name.into(), ready.into(), "2".into(), "2".into(), "3h".into()],
         )
     };
     let secret_ref = ObjectRef {
@@ -473,19 +353,11 @@ mod tests {
     use super::*;
 
     fn pod(ns: &str, name: &str) -> Row {
-        Row::new(
-            format!("uid-{name}"),
-            Some(ns.into()),
-            name,
-            vec![name.into(), "Running".into()],
-        )
+        Row::new(format!("uid-{name}"), Some(ns.into()), name, vec![name.into(), "Running".into()])
     }
 
     fn pods_kind() -> KindInfo {
-        builtin_kinds()
-            .into_iter()
-            .find(|k| k.plural == "pods")
-            .unwrap()
+        builtin_kinds().into_iter().find(|k| k.plural == "pods").unwrap()
     }
 
     fn fake() -> FakeCluster {
@@ -500,18 +372,9 @@ mod tests {
     async fn a_watch_sends_columns_then_the_list_in_its_namespace() {
         let f = fake();
         let mut w = f.watch(&pods_kind(), Some("shop"));
-        assert_eq!(
-            w.next().await,
-            Some(WatchEvent::Columns(vec!["NAME".into(), "STATUS".into()]))
-        );
-        assert_eq!(
-            w.next().await,
-            Some(WatchEvent::Replace(vec![pod("shop", "web")]))
-        );
-        assert_eq!(
-            f.watch_calls(),
-            [("pods".to_string(), Some("shop".to_string()))]
-        );
+        assert_eq!(w.next().await, Some(WatchEvent::Columns(vec!["NAME".into(), "STATUS".into()])));
+        assert_eq!(w.next().await, Some(WatchEvent::Replace(vec![pod("shop", "web")])));
+        assert_eq!(f.watch_calls(), [("pods".to_string(), Some("shop".to_string()))]);
     }
 
     #[tokio::test]
@@ -530,15 +393,9 @@ mod tests {
         f.push("pods", WatchEvent::Stale("connection reset".into()));
         assert_eq!(
             w.next().await,
-            Some(WatchEvent::Changes {
-                upserts: vec![pod("shop", "api")],
-                deletes: vec![]
-            })
+            Some(WatchEvent::Changes { upserts: vec![pod("shop", "api")], deletes: vec![] })
         );
-        assert_eq!(
-            w.next().await,
-            Some(WatchEvent::Stale("connection reset".into()))
-        );
+        assert_eq!(w.next().await, Some(WatchEvent::Stale("connection reset".into())));
     }
 
     #[tokio::test]
@@ -552,13 +409,7 @@ mod tests {
             ..LogRequest::default()
         };
         let got: Vec<_> = f.logs(req).collect().await;
-        assert_eq!(
-            got,
-            [
-                LogEvent::Lines(vec!["b".into(), "c".into()]),
-                LogEvent::Ended
-            ]
-        );
+        assert_eq!(got, [LogEvent::Lines(vec!["b".into(), "c".into()]), LogEvent::Ended]);
     }
 
     #[tokio::test]
@@ -579,11 +430,8 @@ mod tests {
 
     #[tokio::test]
     async fn missing_objects_are_errors() {
-        let obj = ObjectRef {
-            kind: "pods".into(),
-            namespace: Some("shop".into()),
-            name: "nope".into(),
-        };
+        let obj =
+            ObjectRef { kind: "pods".into(), namespace: Some("shop".into()), name: "nope".into() };
         assert!(fake().describe(&obj).await.is_err());
     }
 }

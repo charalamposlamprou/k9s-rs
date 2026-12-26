@@ -29,11 +29,7 @@ impl Health {
     }
 
     fn worst(self, other: Health) -> Health {
-        if other.rank() > self.rank() {
-            other
-        } else {
-            self
-        }
+        if other.rank() > self.rank() { other } else { self }
     }
 }
 
@@ -77,20 +73,12 @@ impl Classifier {
 /// A STATUS cell may list several words (`Ready,SchedulingDisabled`); the
 /// worst one wins.
 fn status_health(status: &str) -> Health {
-    status
-        .split(',')
-        .map(|word| word_health(word.trim()))
-        .reduce(Health::worst)
-        .unwrap_or_default()
+    status.split(',').map(|word| word_health(word.trim())).reduce(Health::worst).unwrap_or_default()
 }
 
 fn word_health(word: &str) -> Health {
     if let Some(rest) = word.strip_prefix("Init:") {
-        return if is_fraction(rest) {
-            Health::Warn
-        } else {
-            word_health(rest)
-        };
+        return if is_fraction(rest) { Health::Warn } else { word_health(rest) };
     }
     match word {
         "Completed" | "Complete" | "Succeeded" => Health::Done,
@@ -120,8 +108,7 @@ fn ready_health(ready: &str) -> Health {
 }
 
 fn is_fraction(s: &str) -> bool {
-    s.split_once('/')
-        .is_some_and(|(a, b)| a.parse::<u64>().is_ok() && b.parse::<u64>().is_ok())
+    s.split_once('/').is_some_and(|(a, b)| a.parse::<u64>().is_ok() && b.parse::<u64>().is_ok())
 }
 
 #[cfg(test)]
@@ -148,13 +135,7 @@ mod tests {
 
     #[test]
     fn waiting_pods_warn() {
-        for s in [
-            "Pending",
-            "ContainerCreating",
-            "PodInitializing",
-            "Init:0/2",
-            "Terminating",
-        ] {
+        for s in ["Pending", "ContainerCreating", "PodInitializing", "Init:0/2", "Terminating"] {
             assert_eq!(h(POD, &["a", "0/1", s, "0", "1h"]), Health::Warn, "{s}");
         }
     }
@@ -203,10 +184,7 @@ mod tests {
         let st = &["NAME", "STATUS", "AGE"];
         assert_eq!(h(st, &["n", "Ready", "1h"]), Health::Ok);
         assert_eq!(h(st, &["n", "NotReady", "1h"]), Health::Error);
-        assert_eq!(
-            h(st, &["n", "Ready,SchedulingDisabled", "1h"]),
-            Health::Warn
-        );
+        assert_eq!(h(st, &["n", "Ready,SchedulingDisabled", "1h"]), Health::Warn);
         assert_eq!(h(st, &["v", "Bound", "1h"]), Health::Ok);
         assert_eq!(h(st, &["v", "Lost", "1h"]), Health::Error);
         assert_eq!(h(st, &["ns", "Active", "1h"]), Health::Ok);
@@ -215,14 +193,8 @@ mod tests {
     #[test]
     fn warning_events_warn() {
         let cols = &["LAST SEEN", "TYPE", "REASON", "OBJECT", "MESSAGE"];
-        assert_eq!(
-            h(cols, &["1m", "Warning", "BackOff", "pod/a", "x"]),
-            Health::Warn
-        );
-        assert_eq!(
-            h(cols, &["1m", "Normal", "Pulled", "pod/a", "x"]),
-            Health::Ok
-        );
+        assert_eq!(h(cols, &["1m", "Warning", "BackOff", "pod/a", "x"]), Health::Warn);
+        assert_eq!(h(cols, &["1m", "Normal", "Pulled", "pod/a", "x"]), Health::Ok);
     }
 
     #[test]

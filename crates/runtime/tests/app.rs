@@ -30,16 +30,8 @@ impl Harness {
         };
         let runner = Runner::new(Arc::new(fake), connect, tx);
         let (app, effects) = App::new(startup);
-        let mut h = Harness {
-            app,
-            runner,
-            events,
-            quit: false,
-        };
-        h.feed(Event::Resize {
-            width: 120,
-            height: 30,
-        });
+        let mut h = Harness { app, runner, events, quit: false };
+        h.feed(Event::Resize { width: 120, height: 30 });
         h.run(effects);
         h.settle().await;
         h
@@ -108,14 +100,7 @@ impl Harness {
     }
 
     fn selected(&self) -> String {
-        self.app
-            .top_table()
-            .unwrap()
-            .table
-            .selected()
-            .unwrap()
-            .name
-            .clone()
+        self.app.top_table().unwrap().table.selected().unwrap().name.clone()
     }
 }
 
@@ -139,6 +124,13 @@ async fn commands_switch_kind_by_short_name_alias_or_plural() {
     assert_eq!(h.runner.open_streams(), 1, "the pods watch stopped");
     h.command("po").await;
     assert_eq!(h.app.crumbs(), ["pods"]);
+}
+
+#[tokio::test]
+async fn enter_on_a_prefix_runs_the_selected_suggestion() {
+    let mut h = Harness::demo().await;
+    h.command("dep").await;
+    assert_eq!(h.app.crumbs(), ["deployments"]);
 }
 
 #[tokio::test]
@@ -179,11 +171,7 @@ async fn filter_narrows_live_and_esc_clears() {
     assert_eq!(h.names().len(), 2, "the filter stays after enter");
     h.press(Code::Esc).await;
     assert_eq!(h.names().len(), 12);
-    assert_eq!(
-        h.app.crumbs(),
-        ["pods"],
-        "esc cleared the filter, not the view"
-    );
+    assert_eq!(h.app.crumbs(), ["pods"], "esc cleared the filter, not the view");
 }
 
 #[tokio::test]
@@ -205,14 +193,8 @@ async fn live_changes_and_stale_watches() {
         Source::Kind { watch, .. } => *watch,
         Source::Contexts => unreachable!(),
     };
-    h.feed(Event::Watch(
-        id,
-        WatchEvent::Stale("connection reset".into()),
-    ));
-    assert_eq!(
-        h.app.top_table().unwrap().stale.as_deref(),
-        Some("connection reset")
-    );
+    h.feed(Event::Watch(id, WatchEvent::Stale("connection reset".into())));
+    assert_eq!(h.app.top_table().unwrap().stale.as_deref(), Some("connection reset"));
     let row = Row::new(
         "uid-new",
         Some("shop".into()),
@@ -221,10 +203,7 @@ async fn live_changes_and_stale_watches() {
     );
     h.feed(Event::Watch(
         id,
-        WatchEvent::Changes {
-            upserts: vec![row],
-            deletes: vec!["uid-db-0".into()],
-        },
+        WatchEvent::Changes { upserts: vec![row], deletes: vec!["uid-db-0".into()] },
     ));
     assert!(h.app.top_table().unwrap().stale.is_none(), "recovered");
     assert!(h.names().contains(&"new-pod".to_string()));
@@ -246,10 +225,7 @@ async fn pushed_watch_events_reach_the_table() {
     .await;
     fake.push(
         "pods",
-        WatchEvent::Changes {
-            upserts: vec![],
-            deletes: vec!["uid-api-7f9c6d-2xk4q".into()],
-        },
+        WatchEvent::Changes { upserts: vec![], deletes: vec!["uid-api-7f9c6d-2xk4q".into()] },
     );
     h.settle().await;
     assert_eq!(h.names().len(), 11);
@@ -262,15 +238,11 @@ async fn describe_and_yaml_push_views_and_esc_returns() {
     h.press(Code::Enter).await;
     h.press(Code::Enter).await;
     assert_eq!(h.app.crumbs(), ["pods", "describe"]);
-    let Some(View::Text(t)) = h.app.top() else {
-        panic!()
-    };
+    let Some(View::Text(t)) = h.app.top() else { panic!() };
     assert_eq!(t.lines[0], "Name:         web-5f6d8c-7tq9b");
     h.press(Code::Esc).await;
     h.typed("y").await;
-    let Some(View::Text(t)) = h.app.top() else {
-        panic!()
-    };
+    let Some(View::Text(t)) = h.app.top() else { panic!() };
     assert_eq!((t.kind, t.lines[1].as_str()), (TextKind::Yaml, "kind: Pod"));
     h.press(Code::Esc).await;
     assert_eq!(h.app.crumbs(), ["pods"]);
@@ -282,9 +254,7 @@ async fn describe_and_yaml_push_views_and_esc_returns() {
 async fn describe_errors_show_in_the_view() {
     let mut h = Harness::demo().await;
     h.typed("d").await; // api-7f9c6d-2xk4q has no describe text in the fake
-    let Some(View::Text(t)) = h.app.top() else {
-        panic!()
-    };
+    let Some(View::Text(t)) = h.app.top() else { panic!() };
     assert!(t.error.as_ref().unwrap().contains("not found"));
 }
 
@@ -342,11 +312,7 @@ async fn marks_and_cursor_survive_updates() {
     let t = h.app.top_table().unwrap();
     assert_eq!(t.table.marked().count(), 1);
     h.press(Code::Esc).await;
-    assert_eq!(
-        h.app.top_table().unwrap().table.marked().count(),
-        0,
-        "esc clears marks"
-    );
+    assert_eq!(h.app.top_table().unwrap().table.marked().count(), 0, "esc clears marks");
 }
 
 #[tokio::test]

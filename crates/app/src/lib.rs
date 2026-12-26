@@ -45,21 +45,10 @@ pub enum Effect {
     Discover,
     Info,
     Usage,
-    Watch {
-        id: Id,
-        kind: KindInfo,
-        namespace: Option<String>,
-    },
+    Watch { id: Id, kind: KindInfo, namespace: Option<String> },
     Unwatch(Id),
-    Describe {
-        id: Id,
-        object: ObjectRef,
-    },
-    Yaml {
-        id: Id,
-        object: ObjectRef,
-        decode: bool,
-    },
+    Describe { id: Id, object: ObjectRef },
+    Yaml { id: Id, object: ObjectRef, decode: bool },
     SwitchContext(String),
     Quit,
 }
@@ -80,11 +69,7 @@ pub struct Startup {
 
 #[derive(Debug, Clone)]
 pub enum Source {
-    Kind {
-        kind: KindInfo,
-        namespace: Option<String>,
-        watch: Id,
-    },
+    Kind { kind: KindInfo, namespace: Option<String>, watch: Id },
     Contexts,
 }
 
@@ -108,9 +93,9 @@ impl TableView {
 
     pub fn namespace(&self) -> Option<&str> {
         match &self.source {
-            Source::Kind {
-                kind, namespace, ..
-            } if kind.namespaced => Some(namespace.as_deref().unwrap_or("all")),
+            Source::Kind { kind, namespace, .. } if kind.namespaced => {
+                Some(namespace.as_deref().unwrap_or("all"))
+            }
             _ => None,
         }
     }
@@ -236,10 +221,7 @@ impl App {
         registry.set_aliases(startup.aliases.clone());
         let mut app = App {
             registry,
-            info: ClusterInfo {
-                context: startup.context.clone(),
-                ..ClusterInfo::default()
-            },
+            info: ClusterInfo { context: startup.context.clone(), ..ClusterInfo::default() },
             usage: None,
             contexts: startup.contexts,
             namespace: startup.namespace.clone(),
@@ -258,12 +240,7 @@ impl App {
             ticks: 0,
             discovered: false,
         };
-        for ns in startup
-            .favourites
-            .iter()
-            .rev()
-            .chain(startup.namespace.iter())
-        {
+        for ns in startup.favourites.iter().rev().chain(startup.namespace.iter()) {
             app.remember(ns);
         }
         (app, vec![Effect::Info, Effect::Discover, Effect::Usage])
@@ -284,11 +261,7 @@ impl App {
                 if self.flash.as_ref().is_some_and(|f| f.expires <= self.ticks) {
                     self.flash = None;
                 }
-                if self.ticks.is_multiple_of(USAGE_TICKS) {
-                    vec![Effect::Usage]
-                } else {
-                    vec![]
-                }
+                if self.ticks.is_multiple_of(USAGE_TICKS) { vec![Effect::Usage] } else { vec![] }
             }
             Event::Info(Ok(info)) => {
                 self.info = info;
@@ -529,7 +502,18 @@ impl App {
                 let prompt = self.prompt.clone().expect("prompt is open");
                 self.close_prompt();
                 if prompt.mode == PromptMode::Command {
-                    let input = prompt.input.trim().to_string();
+                    let mut input = prompt.input.trim().to_string();
+                    // A prefix that names nothing runs the selected suggestion.
+                    let first = input.split_whitespace().next().unwrap_or("");
+                    if self.registry.resolve(first).is_none()
+                        && let Some(s) = prompt.suggestions.get(prompt.selected)
+                    {
+                        let rest = input.split_once(' ').map(|(_, r)| r.to_string());
+                        input = match rest {
+                            Some(rest) => format!("{} {rest}", s.suggestion.name),
+                            None => s.suggestion.name.clone(),
+                        };
+                    }
                     return self.command(&input);
                 }
             }
@@ -690,17 +674,9 @@ impl App {
         if kind.namespaced {
             self.last_kind = kind.qualified();
         }
-        let namespace = if kind.namespaced {
-            self.namespace.clone()
-        } else {
-            None
-        };
+        let namespace = if kind.namespaced { self.namespace.clone() } else { None };
         let id = self.next_id();
-        let source = Source::Kind {
-            kind: kind.clone(),
-            namespace: namespace.clone(),
-            watch: id,
-        };
+        let source = Source::Kind { kind: kind.clone(), namespace: namespace.clone(), watch: id };
         self.stack.push(View::Table(TableView {
             source,
             table: Table::default(),
@@ -708,11 +684,7 @@ impl App {
             loading: true,
         }));
         self.resize_viewports();
-        vec![Effect::Watch {
-            id,
-            kind,
-            namespace,
-        }]
+        vec![Effect::Watch { id, kind, namespace }]
     }
 
     fn enter(&mut self) -> Vec<Effect> {
@@ -728,10 +700,7 @@ impl App {
                 if name == self.info.context {
                     return vec![];
                 }
-                self.info = ClusterInfo {
-                    context: name.clone(),
-                    ..ClusterInfo::default()
-                };
+                self.info = ClusterInfo { context: name.clone(), ..ClusterInfo::default() };
                 let mut effects = self.clear_stack();
                 effects.push(Effect::SwitchContext(name));
                 effects
@@ -796,11 +765,7 @@ impl App {
         }));
         match kind {
             TextKind::Describe => vec![Effect::Describe { id, object }],
-            TextKind::Yaml => vec![Effect::Yaml {
-                id,
-                object,
-                decode: false,
-            }],
+            TextKind::Yaml => vec![Effect::Yaml { id, object, decode: false }],
             TextKind::Help => vec![],
         }
     }
@@ -910,19 +875,11 @@ impl App {
     }
 
     fn flash_info(&mut self, text: String) {
-        self.flash = Some(Flash {
-            text,
-            level: Level::Info,
-            expires: self.ticks + FLASH_TICKS,
-        });
+        self.flash = Some(Flash { text, level: Level::Info, expires: self.ticks + FLASH_TICKS });
     }
 
     fn flash_error(&mut self, text: String) {
-        self.flash = Some(Flash {
-            text,
-            level: Level::Error,
-            expires: self.ticks + FLASH_TICKS,
-        });
+        self.flash = Some(Flash { text, level: Level::Error, expires: self.ticks + FLASH_TICKS });
     }
 }
 

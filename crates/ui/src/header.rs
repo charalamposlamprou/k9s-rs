@@ -34,25 +34,12 @@ struct Hints {
 
 impl Hints {
     fn key_width(&self) -> usize {
-        self.entries
-            .iter()
-            .map(|(k, _)| width(k) + 2)
-            .max()
-            .unwrap_or(0)
+        self.entries.iter().map(|(k, _)| width(k) + 2).max().unwrap_or(0)
     }
 
     fn width(&self) -> usize {
-        let labels = self
-            .entries
-            .iter()
-            .map(|(_, l)| width(l))
-            .max()
-            .unwrap_or(0);
-        if self.entries.is_empty() {
-            0
-        } else {
-            self.key_width() + 1 + labels + GAP
-        }
+        let labels = self.entries.iter().map(|(_, l)| width(l)).max().unwrap_or(0);
+        if self.entries.is_empty() { 0 } else { self.key_width() + 1 + labels + GAP }
     }
 
     fn line(&self, row: usize) -> Line<'static> {
@@ -72,26 +59,12 @@ impl Hints {
 pub fn draw(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
     let available = area.width as usize;
     let mut context = context_rows(app);
-    let value_width = context
-        .iter()
-        .map(|(_, v)| width(v))
-        .max()
-        .unwrap_or(0)
-        .min(MAX_VALUE_WIDTH);
+    let value_width = context.iter().map(|(_, v)| width(v)).max().unwrap_or(0).min(MAX_VALUE_WIDTH);
     let mut context_width = MARGIN + LABEL_WIDTH + value_width + GAP;
 
-    let namespaces = Hints {
-        entries: namespace_hints(app),
-        key_color: theme.namespace,
-    };
-    let actions = Hints {
-        entries: owned(app.view_hints()),
-        key_color: theme.key,
-    };
-    let globals = Hints {
-        entries: owned(app.global_hints()),
-        key_color: theme.key,
-    };
+    let namespaces = Hints { entries: namespace_hints(app), key_color: theme.namespace };
+    let actions = Hints { entries: owned(app.view_hints()), key_color: theme.key };
+    let globals = Hints { entries: owned(app.global_hints()), key_color: theme.key };
     let logo_width = LOGO.iter().map(|l| width(l)).max().unwrap_or(0) + 1;
 
     let mut show_logo = true;
@@ -117,12 +90,7 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
         let w = (w as u16).min(area.right().saturating_sub(x));
         frame.render_widget(
             Paragraph::new(lines),
-            Rect {
-                x,
-                y: area.y,
-                width: w,
-                height: area.height,
-            },
+            Rect { x, y: area.y, width: w, height: area.height },
         );
         x += w;
     };
@@ -144,10 +112,8 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
         put(frame, column.width(), lines);
     }
     if show_logo {
-        let lines: Vec<Line> = LOGO
-            .iter()
-            .map(|l| Line::styled(*l, Theme::bold(theme.logo)))
-            .collect();
+        let lines: Vec<Line> =
+            LOGO.iter().map(|l| Line::styled(*l, Theme::bold(theme.logo))).collect();
         let logo_area = Rect {
             x: area.right().saturating_sub(logo_width as u16),
             y: area.y,
@@ -160,16 +126,10 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
 
 fn context_rows(app: &App) -> Vec<(&'static str, String)> {
     let or_na = |s: &str| {
-        if s.is_empty() {
-            "n/a".to_string()
-        } else {
-            s.to_string()
-        }
+        if s.is_empty() { "n/a".to_string() } else { s.to_string() }
     };
     let usage = |pick: fn(&model::feed::Usage) -> u8| {
-        app.usage
-            .as_ref()
-            .map_or_else(|| "n/a".to_string(), |u| format!("{}%", pick(u)))
+        app.usage.as_ref().map_or_else(|| "n/a".to_string(), |u| format!("{}%", pick(u)))
     };
     vec![
         ("Context:", or_na(&app.info.context)),
@@ -191,9 +151,5 @@ fn namespace_hints(app: &App) -> Vec<(String, String)> {
 }
 
 fn owned(hints: Vec<(&str, &str)>) -> Vec<(String, String)> {
-    hints
-        .into_iter()
-        .take(MAX_HINTS)
-        .map(|(k, l)| (k.to_string(), l.to_string()))
-        .collect()
+    hints.into_iter().take(MAX_HINTS).map(|(k, l)| (k.to_string(), l.to_string())).collect()
 }

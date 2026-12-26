@@ -29,12 +29,7 @@ impl Runner {
         connect: Connect,
         events: UnboundedSender<Event>,
     ) -> Self {
-        Runner {
-            cluster: Arc::new(RwLock::new(cluster)),
-            connect,
-            events,
-            streams: HashMap::new(),
-        }
+        Runner { cluster: Arc::new(RwLock::new(cluster)), connect, events, streams: HashMap::new() }
     }
 
     fn cluster(&self) -> Arc<dyn Cluster> {
@@ -68,11 +63,7 @@ impl Runner {
                     let _ = tx.send(Event::Usage(usage));
                 });
             }
-            Effect::Watch {
-                id,
-                kind,
-                namespace,
-            } => {
+            Effect::Watch { id, kind, namespace } => {
                 let mut stream = cluster.watch(&kind, namespace.as_deref());
                 let task = tokio::spawn(async move {
                     while let Some(event) = stream.next().await {
@@ -90,19 +81,13 @@ impl Runner {
             }
             Effect::Describe { id, object } => {
                 tokio::spawn(async move {
-                    let text = cluster
-                        .describe(&object)
-                        .await
-                        .map_err(|e| format!("{e:#}"));
+                    let text = cluster.describe(&object).await.map_err(|e| format!("{e:#}"));
                     let _ = tx.send(Event::Text(id, text));
                 });
             }
             Effect::Yaml { id, object, decode } => {
                 tokio::spawn(async move {
-                    let text = cluster
-                        .yaml(&object, decode)
-                        .await
-                        .map_err(|e| format!("{e:#}"));
+                    let text = cluster.yaml(&object, decode).await.map_err(|e| format!("{e:#}"));
                     let _ = tx.send(Event::Text(id, text));
                 });
             }
