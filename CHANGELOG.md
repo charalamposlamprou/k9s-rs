@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-26
+
 ### Added
 - `X` explains what is wrong with an object, worst first, with the recent
   warning events as evidence; `k9s-rs explain` prints the same report and
@@ -314,7 +316,8 @@ All notable changes to this project are documented here. The format follows
   that carry response bodies or headers are capped whatever `K9SRS_LOG`
   says.
 
-[Unreleased]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.4.29...HEAD
+[Unreleased]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.4.29...v0.5.0
 [0.4.29]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.4.28...v0.4.29
 [0.4.28]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.4.27...v0.4.28
 [0.4.27]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.4.26...v0.4.27
