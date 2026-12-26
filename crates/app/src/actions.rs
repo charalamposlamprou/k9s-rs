@@ -157,7 +157,7 @@ impl App {
             input: String::new(),
             prefilled: false,
         });
-        vec![]
+        self.argo_check()
     }
 
     /// `r`: rollout restart. Typed out in production, like a delete: every
@@ -200,7 +200,7 @@ impl App {
             input: String::new(),
             prefilled: false,
         });
-        vec![]
+        self.argo_check()
     }
 
     /// The node under the cursor, unless read-only (then say so).
@@ -299,17 +299,17 @@ impl App {
         &mut self,
         id: Id,
         result: Result<model::feed::Rollback, String>,
-    ) {
-        let Some((pending, object)) = self.pending_rollback.take() else { return };
+    ) -> Vec<Effect> {
+        let Some((pending, object)) = self.pending_rollback.take() else { return vec![] };
         if pending != id {
             self.pending_rollback = Some((pending, object));
-            return;
+            return vec![];
         }
         let plan = match result {
             Ok(plan) => plan,
             Err(e) => {
                 self.flash_warn(format!("no rollback: {e}"));
-                return;
+                return vec![];
             }
         };
         let mut lines = vec![
@@ -339,6 +339,36 @@ impl App {
             input: String::new(),
             prefilled: false,
         });
+        self.argo_check()
+    }
+
+    /// With a confirmation open on one object, asks whether an Argo CD app
+    /// manages it (only when the cluster serves Applications).
+    fn argo_check(&mut self) -> Vec<Effect> {
+        let Some(dialog) = &self.dialog else { return vec![] };
+        let (object, delete) = match &dialog.action {
+            Action::Delete(o) | Action::Kill(o) if o.len() == 1 => (o[0].clone(), true),
+            Action::Scale(o) | Action::Restart(o) | Action::Rollback(o, _) => (o.clone(), false),
+            _ => return vec![],
+        };
+        if self.registry.resolve("applications.argoproj.io").is_none() {
+            return vec![];
+        }
+        let id = self.next_id();
+        self.pending_managed = Some((id, delete));
+        vec![Effect::ManagedBy { id, object }]
+    }
+
+    /// The answer: a line in the dialog, if it is still open, saying what
+    /// Argo CD will do. A warning only; the dialog still asks.
+    pub(crate) fn managed_event(&mut self, id: Id, managed: Option<model::feed::ManagedBy>) {
+        let Some((pending, delete)) = self.pending_managed.take() else { return };
+        if pending != id {
+            return;
+        }
+        if let (Some(m), Some(dialog)) = (managed, self.dialog.as_mut()) {
+            dialog.lines.insert(1, m.warning(delete));
+        }
     }
 
     /// `u` on a node: cordon it, or uncordon it if it is cordoned.
@@ -423,7 +453,7 @@ impl App {
             input: current.to_string(),
             prefilled: true,
         });
-        vec![]
+        self.argo_check()
     }
 
     pub(crate) fn dialog_key(&mut self, key: Key) -> Vec<Effect> {

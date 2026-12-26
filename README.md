@@ -255,6 +255,19 @@ apply (`web isn't paused`, `… has no update to abort`, `… is aborted; retry 
 first`) or when read-only, and changes only the version read (three tries if
 the controller keeps rewriting it).
 
+**Managed by Argo CD:** an object whose tracking annotation
+(`argocd.argoproj.io/tracking-id`) or label (`app.kubernetes.io/instance`)
+names an app, and which that app lists among its resources, is managed by it
+(the label alone says nothing: Helm sets it too; a pod never is; nor is an
+object of an app on another cluster). Its explain says so in a note that
+doesn't count (`managed by Argo CD app web (self-heal on): changes made here
+are undone within seconds`). The confirmations to delete, kill, scale, restart
+or roll back such an object say what Argo CD will do (`Argo CD app web
+(self-heal) will undo this.`, `… will recreate it.` for a delete, or `This
+makes Argo CD app web OutOfSync.`), and `e` puts it as the editor's first
+comment line. A warning only; the lookup takes at most a second, and only
+when the cluster serves Applications.
+
 `scripts/dev-argo.sh` adds minimal Argo CRDs and a few Applications and a
 Rollout to the dev cluster (no Argo running; `down` removes them).
 

@@ -252,6 +252,7 @@ impl Term<'_> {
     async fn edit(&mut self, object: &model::feed::ObjectRef) -> Result<String, String> {
         let cluster = self.runner.cluster();
         let mut text = cluster.edit_source(object).await.map_err(|e| format!("edit: {e:#}"))?;
+        let managed = cluster.managed_by(object).await.map(|m| m.edit_comment());
         let path = std::env::temp_dir().join(format!(
             "k9s-rs-edit-{}-{}.yaml",
             std::process::id(),
@@ -262,6 +263,10 @@ impl Term<'_> {
         let mut error: Option<String> = None;
         let result = loop {
             let mut file = String::new();
+            if let Some(line) = &managed {
+                file.push_str(line);
+                file.push('\n');
+            }
             if let Some(e) = &error {
                 file.push_str("# The server refused the change:\n");
                 for line in e.lines() {

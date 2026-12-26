@@ -18,8 +18,8 @@ use kube::Client;
 use kube::config::{Config, KubeConfigOptions, Kubeconfig};
 use model::feed::{
     Access, AccessCheck, AppResources, ArgoDeploy, ArgoOp, ClusterInfo, Explained, HelmDoc,
-    HelmRelease, LogEvent, LogRequest, Metric, MetricsOf, ObjectRef, Revision, Rollback, Scope,
-    Usage, WatchEvent, XrayNode,
+    HelmRelease, LogEvent, LogRequest, ManagedBy, Metric, MetricsOf, ObjectRef, Revision, Rollback,
+    Scope, Usage, WatchEvent, XrayNode,
 };
 use model::kinds::{KindInfo, Registry};
 use std::path::Path;
@@ -722,6 +722,19 @@ impl Cluster for KubeCluster {
         Ok(describe::describe(&value, &events, now()))
     }
 
+    async fn managed_by(&self, object: &ObjectRef) -> Option<ManagedBy> {
+        let apps = self.kind("applications.argoproj.io").ok()?;
+        let lookup = async {
+            let value = self.get(object).await.ok()?;
+            let (ns, name) = argo::tracked_app(&value)?;
+            let selector = watch::encode(&format!("metadata.name={name}"));
+            let uri = format!("{}?fieldSelector={selector}", watch::path(&apps, ns.as_deref()));
+            let found = self.list_json(&uri).await.ok()?;
+            found.iter().find_map(|app| argo::manages(app, &value))
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(1), lookup).await.ok().flatten()
+    }
+
     async fn argo_op(&self, object: &ObjectRef, op: ArgoOp) -> Result<String> {
         let kind = self.kind(&object.kind)?;
         let base = format!("{}/{}", watch::path(&kind, object.namespace.as_deref()), object.name);
@@ -1072,7 +1085,10 @@ impl Cluster for KubeCluster {
     async fn explain(&self, object: &ObjectRef) -> Result<Explained> {
         let value = self.get(object).await?;
         let facts = self.explain_facts(value).await?;
-        let report = explain::explain(&facts);
+        let mut report = explain::explain(&facts);
+        if let Some(m) = self.managed_by(object).await {
+            report.findings.push(explain::Finding::note(m.note()));
+        }
         Ok(Explained { findings: report.count(), lines: report.lines() })
     }
 

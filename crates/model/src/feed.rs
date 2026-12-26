@@ -72,6 +72,49 @@ pub struct ClusterInfo {
     pub server_version: String,
 }
 
+/// The Argo CD app that manages an object: it tracks it and lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManagedBy {
+    pub app: String,
+    pub self_heal: bool,
+}
+
+impl ManagedBy {
+    /// What a change here leads to, for a confirmation: a delete is undone
+    /// by recreating, anything else by reverting.
+    pub fn warning(&self, delete: bool) -> String {
+        match (self.self_heal, delete) {
+            (true, true) => format!("Argo CD app {} (self-heal) will recreate it.", self.app),
+            (true, false) => format!("Argo CD app {} (self-heal) will undo this.", self.app),
+            (false, _) => format!("This makes Argo CD app {} OutOfSync.", self.app),
+        }
+    }
+
+    /// The note explain adds.
+    pub fn note(&self) -> String {
+        if self.self_heal {
+            format!(
+                "managed by Argo CD app {} (self-heal on): changes made here are undone within seconds",
+                self.app
+            )
+        } else {
+            format!(
+                "managed by Argo CD app {}: changes here make it OutOfSync until the next sync",
+                self.app
+            )
+        }
+    }
+
+    /// The editor's first comment line.
+    pub fn edit_comment(&self) -> String {
+        if self.self_heal {
+            format!("# Argo CD app {} (self-heal on) will undo changes made here.", self.app)
+        } else {
+            format!("# Saving this makes Argo CD app {} OutOfSync.", self.app)
+        }
+    }
+}
+
 /// What `r`, `R`, `s`, `t` ask of an Argo CD app, and `p`, `ctrl-p`, `a`,
 /// `r` of an Argo Rollout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

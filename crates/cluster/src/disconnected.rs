@@ -5,8 +5,8 @@ use async_trait::async_trait;
 use futures::stream::{self, BoxStream, StreamExt};
 use model::feed::{
     Access, AccessCheck, AppResources, ArgoDeploy, ArgoOp, ClusterInfo, Explained, HelmDoc,
-    HelmRelease, LogEvent, LogRequest, Metric, MetricsOf, ObjectRef, Revision, Rollback, Scope,
-    Usage, WatchEvent, XrayNode,
+    HelmRelease, LogEvent, LogRequest, ManagedBy, Metric, MetricsOf, ObjectRef, Revision, Rollback,
+    Scope, Usage, WatchEvent, XrayNode,
 };
 use model::kinds::KindInfo;
 
@@ -36,6 +36,10 @@ impl Cluster for Disconnected {
 
     async fn yaml(&self, _object: &ObjectRef, _decode: bool) -> Result<String> {
         bail!(WHY)
+    }
+
+    async fn managed_by(&self, _object: &ObjectRef) -> Option<ManagedBy> {
+        None
     }
 
     async fn argo_op(&self, _object: &ObjectRef, _op: ArgoOp) -> Result<String> {

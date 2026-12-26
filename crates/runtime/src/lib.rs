@@ -164,6 +164,12 @@ impl Runner {
                     let _ = tx.send(Event::Done(id, result));
                 });
             }
+            Effect::ManagedBy { id, object } => {
+                tokio::spawn(async move {
+                    let managed = cluster.managed_by(&object).await;
+                    let _ = tx.send(Event::ManagedBy(id, managed));
+                });
+            }
             Effect::ArgoOp { id, object, op } => {
                 tokio::spawn(async move {
                     let result = cluster.argo_op(&object, op).await.map_err(|e| format!("{e:#}"));

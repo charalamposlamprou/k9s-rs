@@ -68,6 +68,8 @@ pub enum Event {
     /// What `ctrl-l` would roll back to, or why it can't.
     RollbackPlan(Id, Result<Rollback, String>),
     History(Id, Result<Vec<model::feed::Revision>, String>),
+    /// The Argo CD app managing the object a dialog is about.
+    ManagedBy(Id, Option<model::feed::ManagedBy>),
     Xray(Id, Result<Vec<model::feed::XrayNode>, String>),
     AppResources(Id, Result<model::feed::AppResources, String>),
     AppHistory(Id, Result<Vec<model::feed::ArgoDeploy>, String>),
@@ -234,6 +236,11 @@ pub enum Effect {
         id: Id,
         node: String,
         on: bool,
+    },
+    /// Which Argo CD app, if any, manages the object.
+    ManagedBy {
+        id: Id,
+        object: ObjectRef,
     },
     /// Ask Argo CD or Argo Rollouts to act.
     ArgoOp {
@@ -841,6 +848,8 @@ pub struct App {
     pub fullscreen: bool,
     /// Pod watches behind the PODS column of nodes tables, by watch id.
     node_pods: HashMap<Id, nodes::NodePods>,
+    /// A managed-by lookup for the open dialog: (id, whether it deletes).
+    pending_managed: Option<(Id, bool)>,
     /// The first view named nothing in the cached kinds, so pods opened.
     start_fallback: bool,
     /// A one-question `:can-i`: (id, how to say the question).
@@ -890,6 +899,7 @@ impl App {
             pending_rollback: None,
             pending_can_i: None,
             start_fallback: false,
+            pending_managed: None,
             node_pods: HashMap::new(),
             compact: false,
             fullscreen: false,
@@ -1067,8 +1077,9 @@ impl App {
                 self.history_event(id, result);
                 vec![]
             }
-            Event::RollbackPlan(id, result) => {
-                self.rollback_plan_event(id, result);
+            Event::RollbackPlan(id, result) => self.rollback_plan_event(id, result),
+            Event::ManagedBy(id, managed) => {
+                self.managed_event(id, managed);
                 vec![]
             }
             Event::Metrics(id, metrics) => {

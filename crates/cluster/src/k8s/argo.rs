@@ -362,6 +362,46 @@ mod tests {
     }
 }
 
+/// The app an object's tracking names: the `argocd.argoproj.io/tracking-id`
+/// annotation (`app:group/Kind:ns/name`, `ns_app` for apps elsewhere), else
+/// the `app.kubernetes.io/instance` label (which Helm sets too, so the app
+/// must also list the object). Pods never are: their owners are.
+pub fn tracked_app(object: &Value) -> Option<(Option<String>, String)> {
+    if s(object, &["kind"]) == "Pod" {
+        return None;
+    }
+    let meta = &object["metadata"];
+    let name = meta["annotations"]["argocd.argoproj.io/tracking-id"]
+        .as_str()
+        .and_then(|t| t.split(':').next())
+        .or_else(|| meta["labels"]["app.kubernetes.io/instance"].as_str())?;
+    Some(match name.split_once('_') {
+        Some((ns, app)) => (Some(ns.to_string()), app.to_string()),
+        None => (None, name.to_string()),
+    })
+}
+
+/// Whether `app` (in this cluster) lists the object among its resources,
+/// and whether it self-heals.
+pub fn manages(app: &Value, object: &Value) -> Option<model::feed::ManagedBy> {
+    let list = resources(app);
+    if list.remote.is_some() {
+        return None;
+    }
+    let api = s(object, &["apiVersion"]);
+    let group = api.split_once('/').map_or("", |(g, _)| g);
+    let listed = list.resources.iter().any(|r| {
+        r.kind == s(object, &["kind"])
+            && r.group == group
+            && r.name == s(object, &["metadata", "name"])
+            && r.namespace.as_deref() == object["metadata"]["namespace"].as_str()
+    });
+    listed.then(|| model::feed::ManagedBy {
+        app: s(app, &["metadata", "name"]).to_string(),
+        self_heal: auto_sync(app).contains("heal"),
+    })
+}
+
 /// The merge patch for an app operation, or why it doesn't apply.
 pub fn app_patch(app: &Value, op: model::feed::ArgoOp) -> Result<Value, String> {
     use model::feed::ArgoOp;
@@ -680,6 +720,31 @@ pub fn drift_lines(what: &str, secret: bool, result: Result<Vec<Change>, String>
         }
     }
     out
+}
+
+#[cfg(test)]
+mod managed_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn an_object_is_managed_when_tracked_and_listed() {
+        let deploy = json!({"apiVersion": "apps/v1", "kind": "Deployment",
+            "metadata": {"name": "web", "namespace": "shop", "annotations": {"argocd.argoproj.io/tracking-id": "shop-web:apps/Deployment:shop/web"}}});
+        assert_eq!(tracked_app(&deploy), Some((None, "shop-web".into())));
+        let app = json!({"metadata": {"name": "shop-web"}, "spec": {"syncPolicy": {"automated": {"selfHeal": true}}},
+            "status": {"resources": [{"kind": "Deployment", "group": "apps", "namespace": "shop", "name": "web"}]}});
+        let m = manages(&app, &deploy).unwrap();
+        assert!(m.self_heal);
+        assert_eq!(m.warning(false), "Argo CD app shop-web (self-heal) will undo this.");
+        let other = json!({"apiVersion": "apps/v1", "kind": "Deployment", "metadata": {"name": "cart", "namespace": "shop",
+            "labels": {"app.kubernetes.io/instance": "shop-web"}}});
+        assert!(manages(&app, &other).is_none(), "the label alone says nothing");
+        let pod = json!({"kind": "Pod", "metadata": {"labels": {"app.kubernetes.io/instance": "shop-web"}}});
+        assert_eq!(tracked_app(&pod), None);
+        let elsewhere = json!({"kind": "Service", "metadata": {"annotations": {"argocd.argoproj.io/tracking-id": "team_api:/Service:shop/api"}}});
+        assert_eq!(tracked_app(&elsewhere), Some((Some("team".into()), "api".into())));
+    }
 }
 
 #[cfg(test)]
