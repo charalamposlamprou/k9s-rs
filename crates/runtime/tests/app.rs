@@ -242,7 +242,7 @@ async fn describe_and_yaml_push_views_and_esc_returns() {
     let mut h = Harness::demo().await;
     h.typed("/web-5f6d8c-7").await;
     h.press(Code::Enter).await;
-    h.press(Code::Enter).await;
+    h.typed("d").await;
     assert_eq!(h.app.crumbs(), ["pods", "describe"]);
     let Some(View::Text(t)) = h.app.top() else { panic!() };
     assert_eq!(t.lines[0], "Name:         web-5f6d8c-7tq9b");
@@ -965,4 +965,65 @@ async fn an_unknown_first_view_says_so_and_opens_pods() {
     .await;
     assert_eq!(h.app.crumbs(), ["pods"]);
     assert!(h.app.flash.as_ref().unwrap().text.contains("nope"));
+}
+
+#[tokio::test]
+async fn enter_on_a_deployment_lists_the_pods_it_selects() {
+    let fake = fake::demo();
+    let mut h = Harness::new(
+        fake.clone(),
+        Startup {
+            context: "kind-dev".into(),
+            namespace: Some("shop".into()),
+            view: "deploy".into(),
+            ..Startup::default()
+        },
+    )
+    .await;
+    h.press(Code::Enter).await; // api
+    assert_eq!(h.app.crumbs(), ["deployments", "pods"]);
+    let Source::Kind { scope, about, .. } = &h.app.top_table().unwrap().source else { panic!() };
+    assert_eq!(scope.labels.as_deref(), Some("app=api"));
+    assert_eq!(scope.namespace.as_deref(), Some("shop"));
+    assert_eq!(about.as_deref(), Some("deployment/api"));
+    h.press(Code::Esc).await;
+    assert_eq!(h.app.crumbs(), ["deployments"]);
+}
+
+#[tokio::test]
+async fn enter_on_a_node_lists_its_pods_everywhere() {
+    let fake = fake::demo();
+    let mut h = Harness::new(
+        fake.clone(),
+        Startup {
+            context: "kind-dev".into(),
+            namespace: Some("shop".into()),
+            view: "nodes".into(),
+            ..Startup::default()
+        },
+    )
+    .await;
+    h.press(Code::Enter).await;
+    let (kind, scope) = fake.watch_calls().last().cloned().unwrap();
+    assert_eq!(kind, "pods");
+    assert_eq!(
+        (scope.namespace, scope.fields.as_deref()),
+        (None, Some("spec.nodeName=kind-control-plane"))
+    );
+    assert_eq!(h.app.crumbs(), ["nodes", "pods"]);
+}
+
+#[tokio::test]
+async fn enter_on_a_pod_shows_its_containers_then_logs() {
+    let mut h = Harness::demo().await;
+    h.typed("/web-5f6d8c-7").await;
+    h.press(Code::Enter).await;
+    h.press(Code::Enter).await;
+    assert_eq!(h.app.crumbs(), ["pods", "containers"], "even with one container");
+    assert_eq!(h.names(), ["web"]);
+    h.press(Code::Enter).await;
+    assert_eq!(h.app.crumbs(), ["pods", "containers", "logs"]);
+    h.press(Code::Esc).await;
+    h.typed("p").await;
+    assert!(logs(&h).previous, "p on a container: previous logs");
 }

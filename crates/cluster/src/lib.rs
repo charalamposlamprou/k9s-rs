@@ -51,6 +51,10 @@ pub trait Cluster: Send + Sync {
     /// is one, else sh.
     async fn shell(&self, namespace: &str, pod: &str, container: &str) -> Result<Session>;
 
+    /// The label selector of a workload or service, as `a=b,c in (d)`, or
+    /// `None` when it selects nothing.
+    async fn selector(&self, object: &ObjectRef) -> Result<Option<String>>;
+
     /// The ports the pod's containers declare.
     async fn ports(&self, namespace: &str, pod: &str) -> Result<Vec<u16>>;
 

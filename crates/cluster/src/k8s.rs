@@ -121,6 +121,38 @@ impl KubeCluster {
     }
 }
 
+/// `spec.selector` as a label selector: a service's plain map, or a
+/// workload's `matchLabels` and `matchExpressions`.
+pub fn selector_of(object: &serde_json::Value) -> Option<String> {
+    let selector = &object["spec"]["selector"];
+    let pairs = |map: &serde_json::Value| -> Vec<String> {
+        map.as_object()
+            .map(|m| {
+                m.iter().map(|(k, v)| format!("{k}={}", v.as_str().unwrap_or_default())).collect()
+            })
+            .unwrap_or_default()
+    };
+    let mut parts =
+        if selector.get("matchLabels").is_some() || selector.get("matchExpressions").is_some() {
+            pairs(&selector["matchLabels"])
+        } else {
+            pairs(selector)
+        };
+    for e in selector["matchExpressions"].as_array().into_iter().flatten() {
+        let key = e["key"].as_str().unwrap_or_default();
+        let values: Vec<&str> =
+            e["values"].as_array().into_iter().flatten().filter_map(|v| v.as_str()).collect();
+        parts.push(match e["operator"].as_str().unwrap_or_default() {
+            "In" => format!("{key} in ({})", values.join(",")),
+            "NotIn" => format!("{key} notin ({})", values.join(",")),
+            "Exists" => key.to_string(),
+            "DoesNotExist" => format!("!{key}"),
+            _ => continue,
+        });
+    }
+    (!parts.is_empty()).then(|| parts.join(","))
+}
+
 /// The patch `kubectl rollout restart` sends.
 fn restart_patch(now: &str) -> serde_json::Value {
     serde_json::json!({
@@ -236,6 +268,10 @@ impl Cluster for KubeCluster {
         Ok(crate::Session { input: Box::pin(input), output: Box::pin(output), resize, done })
     }
 
+    async fn selector(&self, object: &ObjectRef) -> Result<Option<String>> {
+        Ok(selector_of(&self.get(object).await?))
+    }
+
     async fn ports(&self, namespace: &str, pod: &str) -> Result<Vec<u16>> {
         let pods: kube::Api<k8s_openapi::api::core::v1::Pod> =
             kube::Api::namespaced(self.client.clone(), namespace);
@@ -312,6 +348,21 @@ impl Cluster for KubeCluster {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selectors_of_services_and_workloads() {
+        let svc = serde_json::json!({"spec": {"selector": {"app": "web", "tier": "front"}}});
+        assert_eq!(selector_of(&svc).as_deref(), Some("app=web,tier=front"));
+        let deploy = serde_json::json!({"spec": {"selector": {
+            "matchLabels": {"app": "web"},
+            "matchExpressions": [
+                {"key": "env", "operator": "In", "values": ["a", "b"]},
+                {"key": "canary", "operator": "DoesNotExist"}
+            ]
+        }}});
+        assert_eq!(selector_of(&deploy).as_deref(), Some("app=web,env in (a,b),!canary"));
+        assert_eq!(selector_of(&serde_json::json!({"spec": {}})), None);
+    }
 
     #[test]
     fn the_restart_patch_stamps_the_template() {

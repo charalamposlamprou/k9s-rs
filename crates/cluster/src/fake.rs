@@ -261,6 +261,11 @@ impl Cluster for FakeCluster {
         })
     }
 
+    /// Workloads and services select `app=<name>`.
+    async fn selector(&self, object: &ObjectRef) -> Result<Option<String>> {
+        Ok(Some(format!("app={}", object.name)))
+    }
+
     async fn ports(&self, _namespace: &str, pod: &str) -> Result<Vec<u16>> {
         Ok(if pod.starts_with("web") { vec![80] } else { vec![] })
     }

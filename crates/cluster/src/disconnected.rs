@@ -58,6 +58,10 @@ impl Cluster for Disconnected {
         bail!(WHY)
     }
 
+    async fn selector(&self, _object: &ObjectRef) -> Result<Option<String>> {
+        bail!(WHY)
+    }
+
     async fn ports(&self, _namespace: &str, _pod: &str) -> Result<Vec<u16>> {
         bail!(WHY)
     }
