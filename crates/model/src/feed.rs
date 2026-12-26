@@ -72,6 +72,15 @@ pub struct ClusterInfo {
     pub server_version: String,
 }
 
+/// Where `ctrl-l` would take a Deployment: the revision before the current
+/// one and the images it ran.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rollback {
+    pub current: i64,
+    pub revision: i64,
+    pub images: Vec<String>,
+}
+
 /// What metrics-server says one pod or node uses now.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Metric {

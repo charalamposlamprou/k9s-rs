@@ -1448,3 +1448,17 @@ async fn t_runs_a_cronjob_after_asking() {
     assert_eq!(fake.node_calls(), ["trigger nightly-report"]);
     assert_eq!(h.app.flash.as_ref().unwrap().text, "Started job nightly-report-manual-1");
 }
+
+#[tokio::test]
+async fn ctrl_l_rolls_a_deployment_back_after_naming_the_revision() {
+    let fake = fake::demo();
+    let mut h = on("kind-dev", fake.clone(), false).await;
+    h.command("deploy").await;
+    h.key(Key::ctrl('l')).await;
+    let d = h.app.dialog.as_ref().expect("a dialog");
+    assert_eq!(d.lines[0], "Roll back deployment shop/api to revision 2 (now 3)?");
+    assert_eq!(d.lines[1], "Images: web:1.0");
+    h.typed("y").await;
+    assert_eq!(fake.node_calls(), ["rollback api to 2"]);
+    assert_eq!(h.app.flash.as_ref().unwrap().text, "Rolled back api to revision 2");
+}

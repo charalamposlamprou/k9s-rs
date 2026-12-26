@@ -23,6 +23,7 @@ pub enum Action {
         on: bool,
     },
     Trigger(ObjectRef),
+    Rollback(ObjectRef, model::feed::Rollback),
     Drain(String),
     /// The ports are the dialog's input.
     Forward {
@@ -240,6 +241,71 @@ impl App {
         vec![]
     }
 
+    /// `ctrl-l` on a deployment: first work out where it would go.
+    pub(crate) fn ask_rollback(&mut self) -> Vec<Effect> {
+        let Some(View::Table(view)) = self.stack.last() else { return vec![] };
+        let Some(row) = view.table.selected() else { return vec![] };
+        let object = ObjectRef {
+            kind: "deployments.apps".into(),
+            namespace: row.namespace.clone(),
+            name: row.name.clone(),
+        };
+        if self.readonly {
+            self.flash_warn(format!("{} is read-only: nothing is rolled back", self.info.context));
+            return vec![];
+        }
+        let id = self.next_id();
+        self.pending_rollback = Some((id, object.clone()));
+        vec![Effect::RollbackPlan { id, object }]
+    }
+
+    /// The rollback target is known: ask, naming the revision and images.
+    pub(crate) fn rollback_plan_event(
+        &mut self,
+        id: Id,
+        result: Result<model::feed::Rollback, String>,
+    ) {
+        let Some((pending, object)) = self.pending_rollback.take() else { return };
+        if pending != id {
+            self.pending_rollback = Some((pending, object));
+            return;
+        }
+        let plan = match result {
+            Ok(plan) => plan,
+            Err(e) => {
+                self.flash_warn(format!("no rollback: {e}"));
+                return;
+            }
+        };
+        let mut lines = vec![
+            format!(
+                "Roll back deployment {} to revision {} (now {})?",
+                path(&object),
+                plan.revision,
+                plan.current
+            ),
+            format!("Images: {}", plan.images.join(", ")),
+        ];
+        let expect = is_production(&self.info.context).then(|| object.name.clone());
+        if let Some(expect) = &expect {
+            lines.push(String::new());
+            lines.push(format!(
+                "{} is a production context. Type {expect} to confirm.",
+                self.info.context
+            ));
+        }
+        self.dialog = Some(Dialog {
+            title: "Rollback".into(),
+            lines,
+            action: Action::Rollback(object, plan),
+            expect,
+            number: false,
+            ports: false,
+            input: String::new(),
+            prefilled: false,
+        });
+    }
+
     /// `u` on a node: cordon it, or uncordon it if it is cordoned.
     pub(crate) fn ask_cordon(&mut self) -> Vec<Effect> {
         let Some((node, cordoned)) = self.node_for("cordoning") else { return vec![] };
@@ -368,6 +434,7 @@ impl App {
             Action::Restart(object) => vec![Effect::Restart { id, object }],
             Action::Cordon { node, on } => vec![Effect::Cordon { id, node, on }],
             Action::Trigger(object) => vec![Effect::Trigger { id, object }],
+            Action::Rollback(object, plan) => vec![Effect::Rollback { id, object, plan }],
             Action::Drain(node) => vec![Effect::Drain { id, node }],
             Action::Forward { namespace, pod } => {
                 let (local, remote) =

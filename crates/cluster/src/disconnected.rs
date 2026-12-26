@@ -4,7 +4,8 @@ use anyhow::{Result, bail};
 use async_trait::async_trait;
 use futures::stream::{self, BoxStream, StreamExt};
 use model::feed::{
-    ClusterInfo, LogEvent, LogRequest, Metric, MetricsOf, ObjectRef, Scope, Usage, WatchEvent,
+    ClusterInfo, LogEvent, LogRequest, Metric, MetricsOf, ObjectRef, Rollback, Scope, Usage,
+    WatchEvent,
 };
 use model::kinds::KindInfo;
 
@@ -81,6 +82,14 @@ impl Cluster for Disconnected {
     }
 
     async fn trigger(&self, _cronjob: &ObjectRef) -> Result<String> {
+        bail!(WHY)
+    }
+
+    async fn rollback_plan(&self, _deployment: &ObjectRef) -> Result<Rollback> {
+        bail!(WHY)
+    }
+
+    async fn rollback(&self, _deployment: &ObjectRef, _plan: &Rollback) -> Result<()> {
         bail!(WHY)
     }
 

@@ -10,7 +10,8 @@ use anyhow::Result;
 use async_trait::async_trait;
 use futures::stream::BoxStream;
 use model::feed::{
-    ClusterInfo, LogEvent, LogRequest, Metric, MetricsOf, ObjectRef, Scope, Usage, WatchEvent,
+    ClusterInfo, LogEvent, LogRequest, Metric, MetricsOf, ObjectRef, Rollback, Scope, Usage,
+    WatchEvent,
 };
 use model::kinds::KindInfo;
 
@@ -70,6 +71,14 @@ pub trait Cluster: Send + Sync {
     /// Runs a CronJob now: a Job from its template, named
     /// `<cronjob>-manual-<time>` and owned by it. Returns the Job's name.
     async fn trigger(&self, cronjob: &ObjectRef) -> Result<String>;
+
+    /// The revision a Deployment would roll back to; an error when paused
+    /// or there is none.
+    async fn rollback_plan(&self, deployment: &ObjectRef) -> Result<Rollback>;
+
+    /// Rolls back to `plan`'s revision, refusing if another rollout landed
+    /// since it was worked out.
+    async fn rollback(&self, deployment: &ObjectRef, plan: &Rollback) -> Result<()>;
 
     /// Marks a node unschedulable (`on`), or schedulable again.
     async fn cordon(&self, node: &str, on: bool) -> Result<()>;

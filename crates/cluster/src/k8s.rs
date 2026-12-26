@@ -13,7 +13,8 @@ use futures::stream::BoxStream;
 use kube::Client;
 use kube::config::{Config, KubeConfigOptions, Kubeconfig};
 use model::feed::{
-    ClusterInfo, LogEvent, LogRequest, Metric, MetricsOf, ObjectRef, Scope, Usage, WatchEvent,
+    ClusterInfo, LogEvent, LogRequest, Metric, MetricsOf, ObjectRef, Rollback, Scope, Usage,
+    WatchEvent,
 };
 use model::kinds::{KindInfo, Registry};
 use std::path::Path;
@@ -92,6 +93,29 @@ impl KubeCluster {
 }
 
 impl KubeCluster {
+    /// The ReplicaSets a Deployment owns.
+    async fn replica_sets(&self, deploy: &serde_json::Value) -> Result<Vec<serde_json::Value>> {
+        let ns = deploy["metadata"]["namespace"].as_str().context("no namespace")?;
+        let uid = deploy["metadata"]["uid"].as_str().context("no uid")?;
+        let request = http::Request::get(format!("/apis/apps/v1/namespaces/{ns}/replicasets"))
+            .body(Vec::new())?;
+        let list: serde_json::Value =
+            self.client.request(request).await.context("listing replica sets")?;
+        Ok(list["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|s| {
+                s["metadata"]["ownerReferences"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|o| o["uid"] == uid)
+            })
+            .cloned()
+            .collect())
+    }
+
     fn kind(&self, name: &str) -> Result<KindInfo> {
         let registry = self.registry.read().expect("registry lock");
         registry.resolve(name).cloned().ok_or_else(|| anyhow!("unknown kind {name:?}"))
@@ -154,6 +178,30 @@ fn job_from_cronjob(cronjob: &serde_json::Value, stamp: &str) -> Result<serde_js
         },
         "spec": template["spec"]
     }))
+}
+
+fn revision(object: &serde_json::Value) -> Option<i64> {
+    object["metadata"]["annotations"]["deployment.kubernetes.io/revision"].as_str()?.parse().ok()
+}
+
+/// The ReplicaSet with the highest revision below the Deployment's.
+fn rollback_plan(deploy: &serde_json::Value, sets: &[serde_json::Value]) -> Result<Rollback> {
+    let name = deploy["metadata"]["name"].as_str().unwrap_or_default();
+    anyhow::ensure!(deploy["spec"]["paused"] != true, "{name} is paused: resume it first");
+    let current = revision(deploy).context("no revision yet")?;
+    let (revision, set) = sets
+        .iter()
+        .filter_map(|s| Some((revision(s)?, s)))
+        .filter(|(r, _)| *r < current)
+        .max_by_key(|(r, _)| *r)
+        .with_context(|| format!("{name} has no earlier revision"))?;
+    let images = set["spec"]["template"]["spec"]["containers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|c| c["image"].as_str().map(String::from))
+        .collect();
+    Ok(Rollback { current, revision, images })
 }
 
 /// Pods a drain leaves alone: DaemonSet pods (they would come straight
@@ -372,6 +420,46 @@ impl Cluster for KubeCluster {
         Ok(name)
     }
 
+    async fn rollback_plan(&self, deployment: &ObjectRef) -> Result<Rollback> {
+        let deploy = self.get(deployment).await?;
+        let sets = self.replica_sets(&deploy).await?;
+        rollback_plan(&deploy, &sets)
+    }
+
+    async fn rollback(&self, deployment: &ObjectRef, plan: &Rollback) -> Result<()> {
+        let mut deploy = self.get(deployment).await?;
+        let sets = self.replica_sets(&deploy).await?;
+        // Work it out again: another rollout may have landed since.
+        let now = rollback_plan(&deploy, &sets)?;
+        anyhow::ensure!(
+            now.current == plan.current,
+            "another rollout landed (revision {}); not rolled back",
+            now.current
+        );
+        let set = sets
+            .iter()
+            .find(|s| revision(s) == Some(plan.revision))
+            .context("the revision is gone")?;
+        let mut template = set["spec"]["template"].clone();
+        if let Some(labels) = template["metadata"]["labels"].as_object_mut() {
+            labels.remove("pod-template-hash");
+        }
+        deploy["spec"]["template"] = template;
+        let kind = self.kind(&deployment.kind)?;
+        let uri =
+            format!("{}/{}", watch::path(&kind, deployment.namespace.as_deref()), deployment.name);
+        // A PUT with the resourceVersion read: refused if it changed meanwhile.
+        let request = http::Request::put(uri)
+            .header(http::header::CONTENT_TYPE, "application/json")
+            .body(serde_json::to_vec(&deploy)?)?;
+        let _: serde_json::Value = self
+            .client
+            .request(request)
+            .await
+            .with_context(|| format!("rolling back {}", deployment.name))?;
+        Ok(())
+    }
+
     async fn cordon(&self, node: &str, on: bool) -> Result<()> {
         let request = http::Request::patch(format!("/api/v1/nodes/{node}"))
             .header(http::header::CONTENT_TYPE, "application/merge-patch+json")
@@ -503,6 +591,29 @@ mod tests {
                 .unwrap()
                 .len()
                 <= 63
+        );
+    }
+
+    #[test]
+    fn rollback_picks_the_highest_earlier_revision() {
+        let rs = |rev: &str, image: &str| {
+            serde_json::json!({
+                "metadata": {"annotations": {"deployment.kubernetes.io/revision": rev}},
+                "spec": {"template": {"spec": {"containers": [{"image": image}]}}}
+            })
+        };
+        let deploy = serde_json::json!({
+            "metadata": {"name": "web", "annotations": {"deployment.kubernetes.io/revision": "5"}},
+            "spec": {}
+        });
+        let plan = rollback_plan(&deploy, &[rs("3", "web:1"), rs("4", "web:2"), rs("5", "web:3")])
+            .unwrap();
+        assert_eq!(plan, Rollback { current: 5, revision: 4, images: vec!["web:2".into()] });
+        assert!(rollback_plan(&deploy, &[rs("5", "web:3")]).is_err(), "nothing earlier");
+        let mut paused = deploy.clone();
+        paused["spec"]["paused"] = true.into();
+        assert!(
+            rollback_plan(&paused, &[rs("4", "web:2")]).unwrap_err().to_string().contains("paused")
         );
     }
 

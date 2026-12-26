@@ -142,6 +142,23 @@ impl Runner {
                     let _ = tx.send(Event::Done(id, result));
                 });
             }
+            Effect::RollbackPlan { id, object } => {
+                tokio::spawn(async move {
+                    let plan = cluster.rollback_plan(&object).await.map_err(|e| format!("{e:#}"));
+                    let _ = tx.send(Event::RollbackPlan(id, plan));
+                });
+            }
+            Effect::Rollback { id, object, plan } => {
+                tokio::spawn(async move {
+                    let result = match cluster.rollback(&object, &plan).await {
+                        Ok(()) => {
+                            Ok(format!("Rolled back {} to revision {}", object.name, plan.revision))
+                        }
+                        Err(e) => Err(format!("Rollback failed: {e:#}")),
+                    };
+                    let _ = tx.send(Event::Done(id, result));
+                });
+            }
             Effect::Trigger { id, object } => {
                 tokio::spawn(async move {
                     let result = match cluster.trigger(&object).await {

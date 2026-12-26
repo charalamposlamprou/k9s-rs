@@ -6,6 +6,11 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- `ctrl-l` on a deployment rolls back to the revision before, naming it and
+  its images first; a paused deployment, or a rollout landing meanwhile,
+  is refused.
+
 ## [0.4.25] - 2026-12-26
 
 ### Added
