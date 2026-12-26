@@ -11,7 +11,7 @@ use futures::stream::BoxStream;
 use model::feed::{ClusterInfo, LogEvent, LogRequest, ObjectRef, Scope, Usage, WatchEvent};
 use model::kinds::KindInfo;
 
-pub use session::Session;
+pub use session::{Duplex, Session};
 
 #[async_trait]
 pub trait Cluster: Send + Sync {
@@ -48,6 +48,12 @@ pub trait Cluster: Send + Sync {
     /// An interactive shell in a container, on a terminal: bash where there
     /// is one, else sh.
     async fn shell(&self, namespace: &str, pod: &str, container: &str) -> Result<Session>;
+
+    /// The ports the pod's containers declare.
+    async fn ports(&self, namespace: &str, pod: &str) -> Result<Vec<u16>>;
+
+    /// One connection to `port` on the pod, for a port-forward.
+    async fn connect(&self, namespace: &str, pod: &str, port: u16) -> Result<Box<dyn Duplex>>;
 
     /// Sets the replicas through the `scale` subresource.
     async fn scale(&self, object: &ObjectRef, replicas: u32) -> Result<()>;

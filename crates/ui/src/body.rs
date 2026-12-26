@@ -43,6 +43,7 @@ fn table_title(view: &TableView, theme: &Theme) -> Line<'static> {
         app::Source::Kind { kind, .. } => kind.display(),
         app::Source::Contexts => "Contexts".to_string(),
         app::Source::Containers { pod, .. } => format!("Containers({pod})"),
+        app::Source::Forwards => "PortForwards".to_string(),
     };
     let mut spans = vec![Span::raw(" "), Span::styled(name, Theme::bold(theme.title))];
     if let Some(ns) = view.namespace() {

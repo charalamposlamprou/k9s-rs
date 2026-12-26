@@ -45,6 +45,9 @@ pub enum Event {
     Log(Id, LogEvent),
     /// An action finished: what to flash.
     Done(Id, Result<String, String>),
+    Ports(Id, Result<Vec<u16>, String>),
+    /// A port-forward is listening, or could not start.
+    Forwarding(Id, Result<(), String>),
     ContextSwitched(Result<(), String>),
 }
 
@@ -81,6 +84,19 @@ pub enum Effect {
     SwitchContext(String),
     /// Text for the clipboard.
     Copy(String),
+    Ports {
+        id: Id,
+        namespace: String,
+        pod: String,
+    },
+    /// Listen on localhost:`local` and forward each connection to the pod.
+    Forward {
+        id: Id,
+        namespace: String,
+        pod: String,
+        local: u16,
+        remote: u16,
+    },
     /// Hand the terminal to a shell in the container until it ends.
     Shell {
         namespace: String,
@@ -141,6 +157,8 @@ pub enum Source {
         watch: Id,
     },
     Contexts,
+    /// The running port-forwards.
+    Forwards,
     /// Picking a container for logs or a shell.
     Containers {
         namespace: String,
@@ -258,6 +276,7 @@ impl View {
                 Source::Kind { kind, .. } => kind.plural.clone(),
                 Source::Contexts => "contexts".into(),
                 Source::Containers { .. } => "containers".into(),
+                Source::Forwards => "port-forwards".into(),
             },
             View::Text(t) => match t.kind {
                 TextKind::Describe => "describe".into(),
@@ -315,6 +334,8 @@ pub struct App {
     /// Namespace keys 1 to 5, most recent first.
     pub favourites: Vec<String>,
     pub stack: Vec<View>,
+    /// Port-forwards started this session.
+    pub forwards: Vec<Forward>,
     pub prompt: Option<Prompt>,
     /// An action waiting to be confirmed.
     pub dialog: Option<actions::Dialog>,
@@ -333,6 +354,8 @@ pub struct App {
     next_id: Id,
     /// A containers request for `l`: (id, namespace, pod).
     pending_containers: Option<(Id, String, String, ContainerUse)>,
+    /// A ports request for `shift-f`: (id, namespace, pod).
+    pending_ports: Option<(Id, String, String)>,
     ticks: u64,
     discovered: bool,
 }
@@ -363,6 +386,8 @@ impl App {
             last_kind: startup.view,
             next_id: 1,
             pending_containers: None,
+            pending_ports: None,
+            forwards: Vec::new(),
             ticks: 0,
             discovered: false,
         };
@@ -449,6 +474,14 @@ impl App {
                 self.done_event(id, result);
                 vec![]
             }
+            Event::Ports(id, result) => {
+                self.ports_event(id, result);
+                vec![]
+            }
+            Event::Forwarding(id, result) => {
+                self.forwarding_event(id, result);
+                vec![]
+            }
         }
     }
 
@@ -482,6 +515,7 @@ impl App {
         match self.stack.last() {
             Some(View::Table(t)) => match &t.source {
                 Source::Contexts => vec![("enter", "Switch")],
+                Source::Forwards => vec![("ctrl-d", "Stop")],
                 Source::Containers { purpose: ContainerUse::Logs, .. } => vec![("enter", "Logs")],
                 Source::Containers { purpose: ContainerUse::Shell, .. } => vec![("enter", "Shell")],
                 Source::Kind { kind, .. }
@@ -606,6 +640,9 @@ impl App {
             (Code::Char('z'), true) => {
                 let on = !t.faults_only();
                 t.set_faults_only(on);
+            }
+            (Code::Char('F'), false) if view_is_pods(&view.source) => {
+                return self.ask_ports();
             }
             (Code::Char(c), false) if c.is_ascii_uppercase() => {
                 let column = t.columns().iter().position(|h| h.starts_with(c));
@@ -820,6 +857,10 @@ impl App {
         match word {
             "q" | "q!" | "quit" => return vec![Effect::Quit],
             "ctx" | "context" | "contexts" => return self.open_contexts(),
+            "pf" | "portforwards" | "port-forwards" => {
+                self.open_forwards();
+                return vec![];
+            }
             _ => {}
         }
         let Some(kind) = self.registry.resolve(word).cloned() else {
@@ -911,6 +952,7 @@ impl App {
             return vec![];
         };
         match &view.source {
+            Source::Forwards => vec![],
             Source::Contexts => {
                 let name = row.name.clone();
                 if name == self.info.context {
@@ -1319,6 +1361,20 @@ impl App {
     }
 }
 
+fn view_is_pods(source: &Source) -> bool {
+    matches!(source, Source::Kind { kind, .. } if is_pods(kind))
+}
+
+/// One port-forward: localhost:`local` to `remote` on the pod.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Forward {
+    pub id: Id,
+    pub namespace: String,
+    pub pod: String,
+    pub local: u16,
+    pub remote: u16,
+}
+
 fn is_pods(kind: &KindInfo) -> bool {
     kind.plural == "pods" && kind.group.is_empty()
 }
@@ -1339,6 +1395,7 @@ fn help_lines() -> Vec<String> {
         "  d  y           describe, YAML",
         "  l              logs of a pod",
         "  s              shell into a pod's container (exit to come back)",
+        "  shift-f        port-forward a pod; :pf lists them, ctrl-d stops one",
         "  e              events about the object",
         "  0-5            namespace: all, favourites",
         "",

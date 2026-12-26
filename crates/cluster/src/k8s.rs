@@ -221,6 +221,43 @@ impl Cluster for KubeCluster {
         Ok(crate::Session { input: Box::pin(input), output: Box::pin(output), resize, done })
     }
 
+    async fn ports(&self, namespace: &str, pod: &str) -> Result<Vec<u16>> {
+        let pods: kube::Api<k8s_openapi::api::core::v1::Pod> =
+            kube::Api::namespaced(self.client.clone(), namespace);
+        let pod = pods.get(pod).await.with_context(|| format!("getting {pod}"))?;
+        let containers = pod.spec.map(|s| s.containers).unwrap_or_default();
+        Ok(containers
+            .iter()
+            .flat_map(|c| c.ports.iter().flatten())
+            .filter_map(|p| u16::try_from(p.container_port).ok())
+            .collect())
+    }
+
+    async fn connect(
+        &self,
+        namespace: &str,
+        pod: &str,
+        port: u16,
+    ) -> Result<Box<dyn crate::Duplex>> {
+        let pods: kube::Api<k8s_openapi::api::core::v1::Pod> =
+            kube::Api::namespaced(self.client.clone(), namespace);
+        let mut forwarder = pods
+            .portforward(pod, &[port])
+            .await
+            .with_context(|| format!("forwarding to {pod}:{port}"))?;
+        let stream = forwarder.take_stream(port).context("no stream for the port")?;
+        let errors = forwarder.take_error(port);
+        tokio::spawn(async move {
+            if let Some(errors) = errors
+                && let Some(e) = errors.await
+            {
+                tracing::warn!("port-forward: {e}");
+            }
+            let _ = forwarder.join().await;
+        });
+        Ok(Box::new(stream))
+    }
+
     async fn scale(&self, object: &ObjectRef, replicas: u32) -> Result<()> {
         let kind = self.kind(&object.kind)?;
         let path = watch::path(&kind, object.namespace.as_deref());

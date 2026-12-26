@@ -135,6 +135,16 @@ impl Runner {
                     let _ = tx.send(Event::Done(id, result));
                 });
             }
+            Effect::Ports { id, namespace, pod } => {
+                tokio::spawn(async move {
+                    let ports = cluster.ports(&namespace, &pod).await.map_err(|e| format!("{e:#}"));
+                    let _ = tx.send(Event::Ports(id, ports));
+                });
+            }
+            Effect::Forward { id, namespace, pod, local, remote } => {
+                let task = tokio::spawn(forward(cluster, tx, id, namespace, pod, local, remote));
+                self.streams.insert(id, task.abort_handle());
+            }
             Effect::Stop(id) => {
                 if let Some(task) = self.streams.remove(&id) {
                     task.abort();
@@ -176,6 +186,45 @@ impl Runner {
     /// Open streams, for tests.
     pub fn open_streams(&self) -> usize {
         self.streams.len()
+    }
+}
+
+/// Listens on localhost:`local`; each connection gets its own stream to the
+/// pod. Stopping the task drops the connections with it.
+async fn forward(
+    cluster: Arc<dyn Cluster>,
+    tx: UnboundedSender<Event>,
+    id: Id,
+    namespace: String,
+    pod: String,
+    local: u16,
+    remote: u16,
+) {
+    let listener = match tokio::net::TcpListener::bind(("127.0.0.1", local)).await {
+        Ok(listener) => listener,
+        Err(e) => {
+            let _ = tx.send(Event::Forwarding(id, Err(format!("localhost:{local}: {e}"))));
+            return;
+        }
+    };
+    let _ = tx.send(Event::Forwarding(id, Ok(())));
+    let mut connections = tokio::task::JoinSet::new();
+    loop {
+        tokio::select! {
+            accepted = listener.accept() => {
+                let Ok((mut socket, _)) = accepted else { continue };
+                let (cluster, namespace, pod) = (cluster.clone(), namespace.clone(), pod.clone());
+                connections.spawn(async move {
+                    match cluster.connect(&namespace, &pod, remote).await {
+                        Ok(mut stream) => {
+                            let _ = tokio::io::copy_bidirectional(&mut socket, &mut stream).await;
+                        }
+                        Err(e) => tracing::warn!("port-forward to {pod}:{remote}: {e:#}"),
+                    }
+                });
+            }
+            Some(_) = connections.join_next(), if !connections.is_empty() => {}
+        }
     }
 }
 

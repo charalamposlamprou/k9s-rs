@@ -437,6 +437,17 @@ mod dialog {
     }
 
     #[test]
+    fn port_forward_80x24() {
+        let (mut app, fake) = demo_with(80, 24);
+        press(&mut app, &fake, &chars("/web-5f6d8c-7"));
+        press(&mut app, &fake, &[Key::new(app::keys::Code::Enter)]);
+        let effects = app.update(app::Event::Key(Key::char('F')));
+        let [app::Effect::Ports { id, .. }] = effects.as_slice() else { panic!("{effects:?}") };
+        app.update(app::Event::Ports(*id, Ok(vec![80, 9090])));
+        insta::assert_snapshot!(text(&render(&app)));
+    }
+
+    #[test]
     fn the_dialog_border_is_red_and_the_typed_answer_turns_green() {
         let (mut app, fake) = demo_with(80, 24);
         app.info.context = "prod-eu".into();

@@ -5,7 +5,9 @@
 use model::feed::ObjectRef;
 
 use crate::keys::{Code, Key};
-use crate::{App, Effect, Id, Source, View};
+use model::table::{Row, Table};
+
+use crate::{App, Effect, Forward, Id, Source, TableView, View};
 
 /// What a dialog will do when confirmed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -14,6 +16,11 @@ pub enum Action {
     /// The replica count is the dialog's input.
     Scale(ObjectRef),
     Restart(ObjectRef),
+    /// The ports are the dialog's input.
+    Forward {
+        namespace: String,
+        pod: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -25,6 +32,8 @@ pub struct Dialog {
     pub expect: Option<String>,
     /// The input is a number (replicas), not a confirmation.
     pub number: bool,
+    /// The input is `local:remote` ports.
+    pub ports: bool,
     pub input: String,
     /// The input is the prefilled value: the first digit typed replaces it
     /// rather than adding to it.
@@ -37,12 +46,15 @@ impl Dialog {
         if self.number {
             return self.input.parse::<u32>().is_ok();
         }
+        if self.ports {
+            return parse_ports(&self.input).is_some();
+        }
         self.expect.as_ref().is_none_or(|e| self.input == *e)
     }
 
     /// The dialog has an input line: typed confirmations and numbers.
     pub fn typed(&self) -> bool {
-        self.expect.is_some() || self.number
+        self.expect.is_some() || self.number || self.ports
     }
 
     /// Deletes something: drawn in the error colour.
@@ -68,6 +80,9 @@ impl App {
     /// `ctrl-d`: delete the marked rows, or the selected one.
     pub(crate) fn ask_delete(&mut self) -> Vec<Effect> {
         let Some(View::Table(view)) = self.stack.last() else { return vec![] };
+        if matches!(view.source, Source::Forwards) {
+            return self.stop_forward();
+        }
         let Source::Kind { kind, .. } = &view.source else { return vec![] };
         if self.readonly {
             self.flash_warn(format!("{} is read-only: nothing is deleted", self.info.context));
@@ -118,6 +133,7 @@ impl App {
             action: Action::Delete(objects),
             expect,
             number: false,
+            ports: false,
             input: String::new(),
             prefilled: false,
         });
@@ -160,6 +176,7 @@ impl App {
             action: Action::Restart(object),
             expect,
             number: false,
+            ports: false,
             input: String::new(),
             prefilled: false,
         });
@@ -194,6 +211,7 @@ impl App {
             action: Action::Scale(object),
             expect: None,
             number: true,
+            ports: false,
             input: current.to_string(),
             prefilled: true,
         });
@@ -218,6 +236,7 @@ impl App {
                 dialog.input.pop();
             }
             Code::Char(c) if dialog.number && !c.is_ascii_digit() => {}
+            Code::Char(c) if dialog.ports && !(c.is_ascii_digit() || c == ':') => {}
             Code::Char(c) if typed && !key.ctrl => {
                 if std::mem::take(&mut dialog.prefilled) {
                     dialog.input.clear();
@@ -239,11 +258,146 @@ impl App {
                 vec![Effect::Delete { id, objects }]
             }
             Action::Restart(object) => vec![Effect::Restart { id, object }],
+            Action::Forward { namespace, pod } => {
+                let (local, remote) =
+                    parse_ports(&dialog.input).expect("ready() checked the ports");
+                if self.forwards.iter().any(|f| f.local == local) {
+                    self.flash_error(format!("localhost:{local} is already forwarded"));
+                    return vec![];
+                }
+                self.forwards.push(Forward {
+                    id,
+                    namespace: namespace.clone(),
+                    pod: pod.clone(),
+                    local,
+                    remote,
+                });
+                self.refresh_forwards();
+                vec![Effect::Forward { id, namespace, pod, local, remote }]
+            }
             Action::Scale(object) => {
                 let replicas = dialog.input.parse().expect("ready() checked the number");
                 vec![Effect::Scale { id, object, replicas }]
             }
         }
+    }
+
+    /// `shift-f` on a pod: look up its ports, then ask which to forward.
+    pub(crate) fn ask_ports(&mut self) -> Vec<Effect> {
+        let Some(View::Table(view)) = self.stack.last() else { return vec![] };
+        let Some(row) = view.table.selected() else { return vec![] };
+        let namespace = row.namespace.clone().unwrap_or_default();
+        let pod = row.name.clone();
+        let id = self.next_id();
+        self.pending_ports = Some((id, namespace.clone(), pod.clone()));
+        vec![Effect::Ports { id, namespace, pod }]
+    }
+
+    pub(crate) fn ports_event(&mut self, id: Id, result: Result<Vec<u16>, String>) {
+        let Some((pending, namespace, pod)) = self.pending_ports.take() else { return };
+        if pending != id {
+            self.pending_ports = Some((pending, namespace, pod));
+            return;
+        }
+        let ports = match result {
+            Ok(ports) => ports,
+            Err(e) => {
+                self.flash_error(format!("ports of {pod}: {e}"));
+                return;
+            }
+        };
+        let mut lines = vec![
+            format!("Forward a local port to {namespace}/{pod}"),
+            "as local:remote".to_string(),
+        ];
+        if !ports.is_empty() {
+            let list: Vec<String> = ports.iter().map(u16::to_string).collect();
+            lines.push(format!("Container ports: {}", list.join(", ")));
+        }
+        let input = ports.first().map(|p| format!("{p}:{p}")).unwrap_or_default();
+        self.dialog = Some(Dialog {
+            title: "Port-forward".into(),
+            lines,
+            action: Action::Forward { namespace, pod },
+            expect: None,
+            number: false,
+            ports: true,
+            prefilled: !input.is_empty(),
+            input,
+        });
+    }
+
+    pub(crate) fn forwarding_event(&mut self, id: Id, result: Result<(), String>) {
+        let Some(forward) = self.forwards.iter().find(|f| f.id == id).cloned() else { return };
+        match result {
+            Ok(()) => self.flash_info(format!(
+                "Forwarding localhost:{} to {}/{}:{}",
+                forward.local, forward.namespace, forward.pod, forward.remote
+            )),
+            Err(e) => {
+                self.forwards.retain(|f| f.id != id);
+                self.refresh_forwards();
+                self.flash_error(format!("port-forward to {}: {e}", forward.pod));
+            }
+        }
+    }
+
+    /// `:pf`: the running port-forwards.
+    pub(crate) fn open_forwards(&mut self) {
+        if !matches!(self.stack.last(), Some(View::Table(t)) if matches!(t.source, Source::Forwards))
+        {
+            let table =
+                Table::new(["NAMESPACE", "POD", "LOCAL", "REMOTE"].map(String::from).to_vec());
+            self.stack.push(View::Table(TableView {
+                source: Source::Forwards,
+                table,
+                stale: None,
+                loading: false,
+            }));
+            self.resize_viewports();
+        }
+        self.refresh_forwards();
+    }
+
+    /// Rebuilds the port-forwards view, wherever it is on the stack.
+    fn refresh_forwards(&mut self) {
+        let rows: Vec<Row> = self
+            .forwards
+            .iter()
+            .map(|f| {
+                let cells = vec![
+                    f.namespace.clone(),
+                    f.pod.clone(),
+                    f.local.to_string(),
+                    f.remote.to_string(),
+                ];
+                Row::new(f.id.to_string(), Some(f.namespace.clone()), f.pod.clone(), cells)
+            })
+            .collect();
+        for view in &mut self.stack {
+            if let View::Table(t) = view
+                && matches!(t.source, Source::Forwards)
+            {
+                t.table.clear();
+                t.table.apply(rows.clone(), &[]);
+            }
+        }
+    }
+
+    /// `ctrl-d` in the port-forwards view: stop one. Nothing in the cluster
+    /// changes, so it does not ask.
+    fn stop_forward(&mut self) -> Vec<Effect> {
+        let Some(View::Table(view)) = self.stack.last() else { return vec![] };
+        let Some(id) = view.table.selected().and_then(|r| r.uid.parse::<Id>().ok()) else {
+            return vec![];
+        };
+        let Some(forward) = self.forwards.iter().find(|f| f.id == id).cloned() else {
+            return vec![];
+        };
+        self.forwards.retain(|f| f.id != id);
+        self.refresh_forwards();
+        self.flash_info(format!("Stopped forwarding localhost:{}", forward.local));
+        vec![Effect::Stop(id)]
     }
 
     pub(crate) fn done_event(&mut self, _id: Id, result: Result<String, String>) {
@@ -252,6 +406,13 @@ impl App {
             Err(message) => self.flash_error(message),
         }
     }
+}
+
+/// `8080:80`, or `80` for the same port on both ends.
+pub fn parse_ports(input: &str) -> Option<(u16, u16)> {
+    let (local, remote) = input.split_once(':').unwrap_or((input, input));
+    let (local, remote) = (local.parse::<u16>().ok()?, remote.parse::<u16>().ok()?);
+    (local > 0 && remote > 0).then_some((local, remote))
 }
 
 /// The replicas asked for: READY `2/3` gives 3, else a REPLICAS or
@@ -294,6 +455,7 @@ mod tests {
             action: Action::Delete(vec![]),
             expect: Some("web-1".into()),
             number: false,
+            ports: false,
             input: "web-".into(),
             prefilled: false,
         };
@@ -307,6 +469,15 @@ mod tests {
         assert!(d.ready());
         d.input.clear();
         assert!(!d.ready(), "a number is needed");
+    }
+
+    #[test]
+    fn ports_parse() {
+        assert_eq!(parse_ports("8080:80"), Some((8080, 80)));
+        assert_eq!(parse_ports("80"), Some((80, 80)));
+        assert_eq!(parse_ports("0:80"), None);
+        assert_eq!(parse_ports("70000:80"), None);
+        assert_eq!(parse_ports("80:"), None);
     }
 
     #[test]
