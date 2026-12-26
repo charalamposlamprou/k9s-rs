@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.11] - 2026-12-26
+
 ### Added
 - CPU and MEM columns for pods and nodes when metrics-server is there,
   polled every 15 s while the table is on top, kept through watch updates,
@@ -179,7 +181,8 @@ All notable changes to this project are documented here. The format follows
   that carry response bodies or headers are capped whatever `K9SRS_LOG`
   says.
 
-[Unreleased]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.4.10...HEAD
+[Unreleased]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.4.11...HEAD
+[0.4.11]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.4.10...v0.4.11
 [0.4.10]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.4.9...v0.4.10
 [0.4.9]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.4.8...v0.4.9
 [0.4.8]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.4.7...v0.4.8
