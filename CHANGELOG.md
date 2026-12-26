@@ -6,6 +6,10 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- `F` shows describe, YAML, logs or events alone (`esc` or `F` restores);
+  `ctrl-e` hides the header in every view.
+
 ## [0.4.12] - 2026-12-26
 
 ### Added

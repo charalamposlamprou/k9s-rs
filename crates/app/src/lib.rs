@@ -496,6 +496,10 @@ pub struct App {
     /// The command behind the current view and the one before, for `-`.
     current_view: Option<String>,
     previous_view: Option<String>,
+    /// `ctrl-e`: no header in any view.
+    pub compact: bool,
+    /// `F`: describe, YAML, logs or events alone.
+    pub fullscreen: bool,
     /// Pod watches behind the PODS column of nodes tables, by watch id.
     node_pods: HashMap<Id, nodes::NodePods>,
     /// A ports request for `shift-f`: (id, namespace, pod).
@@ -537,6 +541,8 @@ impl App {
             pending_containers: None,
             pending_ports: None,
             node_pods: HashMap::new(),
+            compact: false,
+            fullscreen: false,
             history: Vec::new(),
             history_pos: 0,
             current_view: None,
@@ -797,6 +803,11 @@ impl App {
         if key == Key::ctrl('c') {
             return vec![Effect::Quit];
         }
+        if key == Key::ctrl('e') && self.dialog.is_none() && self.prompt.is_none() {
+            self.compact = !self.compact;
+            self.resize_viewports();
+            return vec![];
+        }
         if self.dialog.is_some() {
             return self.dialog_key(key);
         }
@@ -858,6 +869,14 @@ impl App {
                 let on = !t.faults_only();
                 t.set_faults_only(on);
             }
+            (Code::Char('F'), false) if fullscreen_kind(&view.source) => {
+                self.toggle_fullscreen();
+                return vec![];
+            }
+            (Code::Esc, _) if self.fullscreen => {
+                self.toggle_fullscreen();
+                return vec![];
+            }
             (Code::Char('F'), false) if view_is_pods(&view.source) => {
                 return self.ask_ports();
             }
@@ -904,7 +923,7 @@ impl App {
     }
 
     fn text_key(&mut self, key: Key) -> Vec<Effect> {
-        let rows = layout::body_inner_rows(self.height, false) as usize;
+        let rows = layout::body_inner_rows(self.height, self.chrome(), false) as usize;
         let Some(View::Text(view)) = self.stack.last_mut() else {
             return vec![];
         };
@@ -938,6 +957,8 @@ impl App {
                 }
                 return vec![Effect::Yaml { id, object, decode }];
             }
+            (Code::Char('F'), false) => self.toggle_fullscreen(),
+            (Code::Esc, _) if self.fullscreen => self.toggle_fullscreen(),
             (Code::Esc, _) => return self.pop(),
             _ => {}
         }
@@ -1597,7 +1618,7 @@ impl App {
     }
 
     fn logs_key(&mut self, key: Key) -> Vec<Effect> {
-        let rows = layout::body_inner_rows(self.height, false) as usize;
+        let rows = layout::body_inner_rows(self.height, self.chrome(), false) as usize;
         let Some(View::Logs(view)) = self.stack.last_mut() else { return vec![] };
         let last_top = view.buffer.len().saturating_sub(rows);
         let scroll = |v: &mut LogView, delta: isize| {
@@ -1642,6 +1663,8 @@ impl App {
                 effects.push(Effect::Containers { id, namespace, pod });
                 return effects;
             }
+            (Code::Char('F'), false) => self.toggle_fullscreen(),
+            (Code::Esc, _) if self.fullscreen => self.toggle_fullscreen(),
             (Code::Esc, _) => return self.pop(),
             _ => {}
         }
@@ -1756,7 +1779,30 @@ impl App {
         self.pop_view()
     }
 
+    /// Which rows around the body are drawn now.
+    pub fn chrome(&self) -> layout::Chrome {
+        let fullscreen_view = match self.stack.last() {
+            Some(View::Text(_) | View::Logs(_)) => true,
+            Some(View::Table(t)) => fullscreen_kind(&t.source),
+            _ => false,
+        };
+        if self.fullscreen && fullscreen_view {
+            layout::Chrome::FULLSCREEN
+        } else if self.compact {
+            layout::Chrome::COMPACT
+        } else {
+            layout::Chrome::FULL
+        }
+    }
+
+    /// `F`: the view alone, and back.
+    fn toggle_fullscreen(&mut self) {
+        self.fullscreen = !self.fullscreen;
+        self.resize_viewports();
+    }
+
     fn pop_view(&mut self) -> Vec<Effect> {
+        self.fullscreen = false;
         match self.stack.pop() {
             Some(View::Table(t)) => {
                 if let Some(aux) = t.aux_watch {
@@ -1904,7 +1950,7 @@ impl App {
     }
 
     fn resize_viewports(&mut self) {
-        let rows = layout::table_rows(self.height, self.prompt.is_some());
+        let rows = layout::table_rows(self.height, self.chrome(), self.prompt.is_some());
         for view in &mut self.stack {
             if let View::Table(t) = view {
                 t.table.set_viewport(rows);
@@ -2008,6 +2054,11 @@ fn metrics_effect(view: &TableView) -> Option<Effect> {
     Some(Effect::Metrics { id: *watch, of, namespace: scope.namespace.clone() })
 }
 
+/// Tables that `F` makes fullscreen: events.
+fn fullscreen_kind(source: &Source) -> bool {
+    matches!(source, Source::Kind { kind, .. } if kind.plural == "events")
+}
+
 fn view_is_pods(source: &Source) -> bool {
     matches!(source, Source::Kind { kind, .. } if is_pods(kind))
 }
@@ -2043,6 +2094,8 @@ fn help_lines() -> Vec<String> {
         "  [ ]            back, forward through the commands typed",
         "  -              the view before, and back again",
         "  :pulses        the cluster at a glance",
+        "  F              describe, YAML, logs, events alone; esc or F again",
+        "  ctrl-e         compact: no header, in every view",
         "  d  y           describe, YAML",
         "  l  p           logs, previous logs of a pod",
         "  s              shell into a pod's container (exit to come back)",

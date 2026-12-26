@@ -148,10 +148,10 @@ impl App {
 
     /// Rows for the warnings table on screen.
     pub(crate) fn pulse_viewports(&mut self) {
-        let (width, height) = (self.width, self.height);
+        let (width, height, chrome) = (self.width, self.height, self.chrome());
         for view in &mut self.stack {
             if let View::Pulses(p) = view {
-                let rows = layout::pulse_warning_rows(width, height, p.tiles.len());
+                let rows = layout::pulse_warning_rows(width, height, chrome, p.tiles.len());
                 p.warnings.table.set_viewport(rows);
             }
         }
