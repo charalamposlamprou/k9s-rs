@@ -267,3 +267,25 @@ fn b_browses_a_pvc_in_a_helper_pod_and_cleans_up() {
     s.send(b"q");
     assert!(s.wait_exit(Duration::from_secs(5)).expect("exit").success());
 }
+
+#[test]
+fn after_an_upgrade_a_notice_points_at_whatsnew_once() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("k9s-rs")).unwrap();
+    std::fs::write(dir.path().join("k9s-rs/state.toml"), "version = \"0.0.1\"\n").unwrap();
+    let state = dir.path().to_str().unwrap();
+    let mut s = Session::start_with_env(&[], &[("XDG_STATE_HOME", state)]);
+    let notice = format!("updated to v{}", env!("CARGO_PKG_VERSION"));
+    assert!(s.wait_for(&notice, Duration::from_secs(10)), "{}", plain(&s.seen));
+    s.send(b":whatsnew\r");
+    assert!(s.wait_for("(current)", Duration::from_secs(5)), "{}", plain(&s.seen));
+    s.send(b"q");
+    assert!(s.wait_exit(Duration::from_secs(5)).expect("exit").success());
+
+    let mut again = Session::start_with_env(&[], &[("XDG_STATE_HOME", state)]);
+    assert!(again.wait_for("Pods(shop)", Duration::from_secs(10)));
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(!plain(&again.seen).contains(&notice), "only once");
+    again.send(b"q");
+    assert!(again.wait_exit(Duration::from_secs(5)).expect("exit").success());
+}

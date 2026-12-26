@@ -21,6 +21,7 @@ pub fn lines<'a>(view: &'a TextView, rows: usize, theme: &Theme) -> Vec<Line<'a>
             TextKind::Help => help_line(line, theme),
             TextKind::Explain => explain_line(line, theme),
             TextKind::Helm => yaml_line(line, theme),
+            TextKind::Config | TextKind::WhatsNew => help_line(line, theme),
         })
         .collect()
 }

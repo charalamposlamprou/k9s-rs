@@ -148,6 +148,26 @@ impl Config {
         }
     }
 
+    /// What `:config` shows.
+    pub fn info(&self, path: Option<&Path>, cli_readonly: bool) -> app::docs::ConfigInfo {
+        app::docs::ConfigInfo {
+            path: path.map(|p| p.display().to_string()),
+            exists: path.is_some_and(Path::exists),
+            cli_readonly,
+            readonly: self.readonly,
+            namespace: self.namespace.clone(),
+            view: self.view.clone(),
+            favourites: self.favourites.clone(),
+            contexts: self
+                .contexts
+                .iter()
+                .map(|(name, c)| (name.clone(), c.readonly, c.namespace.clone()))
+                .collect(),
+            aliases: self.aliases.clone().into_iter().collect(),
+            skin: self.skin.keys().cloned().collect(),
+        }
+    }
+
     /// Namespaces the config sets per context.
     pub fn context_namespaces(&self) -> std::collections::HashMap<String, String> {
         self.contexts

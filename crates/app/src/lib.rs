@@ -4,6 +4,7 @@
 
 mod access;
 pub mod actions;
+pub mod docs;
 mod helm;
 pub mod keys;
 pub mod layout;
@@ -108,6 +109,10 @@ pub enum Effect {
     Explain {
         id: Id,
         object: ObjectRef,
+    },
+    /// Hand the terminal to an editor on the config file.
+    EditConfig {
+        path: String,
     },
     History {
         id: Id,
@@ -261,6 +266,10 @@ pub struct Startup {
     pub remembered: HashMap<String, Remembered>,
     /// Namespaces the config sets per context.
     pub context_namespaces: HashMap<String, String>,
+    /// What the config file says, for `:config`.
+    pub config: docs::ConfigInfo,
+    /// The CHANGELOG compiled in, for `:whatsnew`.
+    pub changelog: String,
 }
 
 /// What is remembered per context between runs: the namespace last used
@@ -352,6 +361,20 @@ pub struct Extra {
     pub cells: HashMap<(Option<String>, String), String>,
     pub missing: &'static str,
 }
+/// The `:` commands that aren't kinds, each with its other spellings.
+const COMMANDS: [&[&str]; 10] = [
+    &["ctx", "context", "contexts"],
+    &["pulses", "pulse", "pu"],
+    &["pf", "portforwards", "port-forwards"],
+    &["xray", "x"],
+    &["helm", "charts"],
+    &["can-i", "cani"],
+    &["config"],
+    &["whatsnew", "changelog"],
+    &["help", "h"],
+    &["quit", "q", "q!"],
+];
+
 /// Ticks between health checks: an idle watch never notices a server that
 /// stopped answering.
 const PING_TICKS: u64 = 10;
@@ -461,6 +484,8 @@ pub enum TextKind {
     Explain,
     /// A Helm revision's manifest, notes or values.
     Helm,
+    Config,
+    WhatsNew,
 }
 
 #[derive(Debug, Clone)]
@@ -670,6 +695,8 @@ impl View {
                 TextKind::Yaml => "yaml".into(),
                 TextKind::Help => "help".into(),
                 TextKind::Explain => "explain".into(),
+                TextKind::Config => "config".into(),
+                TextKind::WhatsNew => "whatsnew".into(),
                 TextKind::Helm => match t.helm.as_ref().map(|h| h.doc) {
                     Some(model::feed::HelmDoc::Manifest) => "manifest".into(),
                     Some(model::feed::HelmDoc::Notes) => "notes".into(),
@@ -747,6 +774,8 @@ pub struct App {
     readonly_contexts: Vec<String>,
     remembered: HashMap<String, Remembered>,
     context_namespaces: HashMap<String, String>,
+    config_info: docs::ConfigInfo,
+    changelog: String,
     aliases: Vec<(String, String)>,
     /// The last namespaced kind browsed, reopened after picking a namespace.
     last_kind: String,
@@ -799,6 +828,8 @@ impl App {
             readonly_contexts: startup.readonly_contexts,
             remembered: startup.remembered,
             context_namespaces: startup.context_namespaces,
+            config_info: startup.config,
+            changelog: startup.changelog,
             version: startup.version.clone(),
             width: 80,
             height: 24,
@@ -1113,6 +1144,9 @@ impl App {
                 if t.kind == TextKind::Explain {
                     hints.push(("r", "Refresh"));
                 }
+                if t.kind == TextKind::Config {
+                    hints.push(("e", "Edit"));
+                }
                 hints
             }
             Some(View::Logs(l)) => {
@@ -1358,6 +1392,10 @@ impl App {
                 }
                 return self.reload_helm_doc(helm);
             }
+            (Code::Char('e'), false) if view.kind == TextKind::Config => {
+                let Some(path) = self.config_info.path.clone() else { return vec![] };
+                return vec![Effect::EditConfig { path }];
+            }
             (Code::Char('r'), false) if view.kind == TextKind::Explain => {
                 let Some(object) = view.object.clone() else { return vec![] };
                 view.loading = true;
@@ -1409,6 +1447,7 @@ impl App {
                     // A prefix that names nothing runs the selected suggestion.
                     let first = input.split_whitespace().next().unwrap_or("");
                     if self.registry.resolve(first).is_none()
+                        && !COMMANDS.iter().any(|words| words.contains(&first))
                         && let Some(s) = prompt.suggestions.get(prompt.selected)
                     {
                         let rest = input.split_once(' ').map(|(_, r)| r.to_string());
@@ -1543,10 +1582,21 @@ impl App {
             return;
         }
         let word = input.trim().to_string();
-        let suggestions = self
-            .registry
-            .suggest(&word)
+        let commands = COMMANDS
+            .iter()
+            .filter(|words| !word.is_empty() && words[0].starts_with(&word))
+            .map(|words| Suggestion {
+                name: words[0].to_string(),
+                alias: None,
+                kind: "command".into(),
+            });
+        // A command typed in full comes first.
+        let (exact, others): (Vec<Suggestion>, Vec<Suggestion>) =
+            commands.partition(|c| c.name == word);
+        let suggestions = exact
             .into_iter()
+            .chain(self.registry.suggest(&word))
+            .chain(others)
             .map(|suggestion| {
                 let count = self.stack.iter().find_map(|v| match v {
                     View::Table(t)
@@ -1606,6 +1656,8 @@ impl App {
                 self.push_help();
                 return vec![];
             }
+            "config" => return self.open_config(),
+            "whatsnew" | "changelog" => return self.open_whatsnew(),
             _ if !self.connected => {
                 self.flash_warn("pick a context first: enter on a row, or :ctx".into());
                 return vec![];
@@ -2388,7 +2440,7 @@ impl App {
             TextKind::Yaml => vec![Effect::Yaml { id, object, decode: false }],
             TextKind::Explain => vec![Effect::Explain { id, object }],
             // Opened by `open_helm_doc`, never for an object.
-            TextKind::Help | TextKind::Helm => vec![],
+            TextKind::Help | TextKind::Helm | TextKind::Config | TextKind::WhatsNew => vec![],
         }
     }
 
@@ -2868,6 +2920,8 @@ const HELP: [(&str, HelpFirst, &[&str]); 3] = [
             "  h              on a deployment, statefulset, daemonset: its revisions",
             "  x              xray: how the object relates, as a tree (:xray <kind> [ns|all])",
             "  :can-i         what you may do with the kind on top; :can-i delete pods [ns|all]",
+            "  :config        the settings in effect and where each comes from (e edits)",
+            "  :whatsnew      what changed in each version",
             "  :helm [ns|-A]  Helm releases; enter: revisions; m n v: manifest, notes, values",
             "                 D compares a revision with the one before, or two marked ones",
             "  b              on a pvc: browse it read-only in a helper pod",

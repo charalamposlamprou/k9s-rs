@@ -145,6 +145,7 @@ impl Term<'_> {
                         Some(self.shell(&namespace, &pod, &container).await)
                     }
                     Effect::Edit { object } => Some(self.edit(&object).await),
+                    Effect::EditConfig { path } => Some(self.edit_config(&path).await),
                     Effect::Browse { namespace, pvc } => Some(self.browse(&namespace, &pvc).await),
                     effect => {
                         self.quit |= !self.runner.run(effect);
@@ -223,6 +224,27 @@ impl Term<'_> {
             (Ok(_), Err(e)) => Err(format!("Browsed {pvc}, but deleting {pod} failed: {e:#}")),
             (Ok(_), Ok(())) => Ok(format!("Browsed {pvc}; helper pod deleted")),
         }
+    }
+
+    /// `e` in `:config`: the file in the user's editor (created if missing).
+    async fn edit_config(&mut self, path: &str) -> Result<String, String> {
+        let path = std::path::PathBuf::from(path);
+        let before = std::fs::read_to_string(&path).ok();
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        }
+        self.input.switch(PAUSED).await;
+        self.leave_terminal(true);
+        let result = run_editor(&path).await;
+        self.enter_terminal(true);
+        self.input.switch(KEYS).await;
+        result?;
+        let after = std::fs::read_to_string(&path).ok();
+        Ok(if after == before {
+            format!("{} unchanged", path.display())
+        } else {
+            format!("Saved {}; it applies on the next start", path.display())
+        })
     }
 
     /// `kubectl edit`: the object in the user's editor until the server

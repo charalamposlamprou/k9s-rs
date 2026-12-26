@@ -51,7 +51,8 @@ impl Runner {
             | Effect::Shell { .. }
             | Effect::Remember { .. }
             | Effect::Edit { .. }
-            | Effect::Browse { .. } => {}
+            | Effect::Browse { .. }
+            | Effect::EditConfig { .. } => {}
             Effect::Info => {
                 tokio::spawn(async move {
                     let info = cluster.info().await.map_err(|e| format!("{e:#}"));
