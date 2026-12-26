@@ -1,0 +1,34 @@
+---
+source: crates/ui/src/tests.rs
+expression: text(&render(&app))
+---
+ Context:  kind-dev  <0> all          <d> Describe  <:>      Command                             _   ___                
+ Cluster:  kind-dev  <1> shop         <y> YAML      </>      Filter                             | |_/ _ \ ___   _ _ ___ 
+ User:     kind-dev  <2> default                    <?>      Help                               | / /\_, (_-<__| '_(_-< 
+ k9s-rs:   0.1.0     <3> kube-system                <ctrl-z> Faults                             |_\_\ /_//__/__|_| /__/ 
+ K8s Rev:  v1.31.0   <4> monitoring                 <esc>    Back                                                       
+ CPU:      12%       <5> jobs                       <ctrl-c> Quit                                                       
+ MEM:      41%                                                                                                          
+┌────────────────────────────────────────────────── Events(shop)[3] ───────────────────────────────────────────────────┐
+│ LAST SEEN↑  TYPE     REASON   OBJECT                     MESSAGE                                                     │
+│ 30s         Warning  Failed   pod/checkout-6c4f9b-lw8rd  Failed to pull image                                        │
+│ 2m          Warning  BackOff  pod/cart-5d8b7c-hq2lx      Back-off restarting failed container                        │
+│ 3h          Normal   Pulled   pod/web-5f6d8c-7tq9b       Container image already present                             │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+ <events>

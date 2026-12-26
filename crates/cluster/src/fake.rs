@@ -11,7 +11,7 @@ use futures::stream::{self, BoxStream};
 use tokio::sync::broadcast;
 use tokio_stream::wrappers::BroadcastStream;
 
-use model::feed::{ClusterInfo, LogEvent, LogRequest, ObjectRef, Usage, WatchEvent};
+use model::feed::{ClusterInfo, LogEvent, LogRequest, ObjectRef, Scope, Usage, WatchEvent};
 use model::kinds::KindInfo;
 use model::table::Row;
 
@@ -36,7 +36,7 @@ struct State {
     logs: HashMap<(String, String, String), Vec<String>>,
     log_senders: HashMap<(String, String, String), broadcast::Sender<LogEvent>>,
     usage: Option<Usage>,
-    watch_calls: Vec<(String, Option<String>)>,
+    watch_calls: Vec<(String, Scope)>,
 }
 
 impl FakeCluster {
@@ -109,8 +109,8 @@ impl FakeCluster {
         }
     }
 
-    /// Every `watch` call so far, as (kind, namespace).
-    pub fn watch_calls(&self) -> Vec<(String, Option<String>)> {
+    /// Every `watch` call so far, as (kind, scope).
+    pub fn watch_calls(&self) -> Vec<(String, Scope)> {
         self.state.lock().unwrap().watch_calls.clone()
     }
 }
@@ -129,14 +129,18 @@ impl Cluster for FakeCluster {
         Ok(self.state.lock().unwrap().kinds.clone())
     }
 
-    fn watch(&self, kind: &KindInfo, namespace: Option<&str>) -> BoxStream<'static, WatchEvent> {
+    fn watch(&self, kind: &KindInfo, scope: &Scope) -> BoxStream<'static, WatchEvent> {
         let key = kind.qualified();
+        let namespace = scope.namespace.as_deref();
         let mut s = self.state.lock().unwrap();
-        s.watch_calls.push((key.clone(), namespace.map(String::from)));
+        s.watch_calls.push((key.clone(), scope.clone()));
         let (columns, rows) = s.tables.get(&key).cloned().unwrap_or_default();
         let rx = s.watchers.entry(key).or_insert_with(|| broadcast::channel(256).0).subscribe();
         let ns = namespace.map(String::from);
-        let rows = rows.into_iter().filter(|r| in_namespace(r, ns.as_deref())).collect();
+        let rows = rows
+            .into_iter()
+            .filter(|r| in_namespace(r, ns.as_deref()) && matches_fields(r, scope))
+            .collect();
         let first = stream::iter([WatchEvent::Columns(columns), WatchEvent::Replace(rows)]);
         let rest = BroadcastStream::new(rx).filter_map(move |e| {
             let ns = ns.clone();
@@ -223,6 +227,21 @@ pub fn builtin_kinds() -> Vec<KindInfo> {
         k("apps", "v1", "StatefulSet", "statefulsets", &["sts"], true),
         k("batch", "v1", "Job", "jobs", &[], true),
     ]
+}
+
+fn event(uid: &str, seen: &str, kind: &str, reason: &str, object: &str, message: &str) -> Row {
+    let cells = [seen, kind, reason, object, message].map(String::from).to_vec();
+    Row::new(uid, Some("shop".into()), uid, cells)
+}
+
+/// The fake's stand-in for field selectors: `involvedObject.name=x` keeps
+/// rows whose cells mention `x`.
+fn matches_fields(row: &Row, scope: &Scope) -> bool {
+    let Some(fields) = &scope.fields else { return true };
+    fields
+        .split(',')
+        .filter_map(|f| f.strip_prefix("involvedObject.name="))
+        .all(|name| row.cells.iter().any(|c| c.ends_with(&format!("/{name}"))))
 }
 
 /// A small shop cluster with healthy and broken pods, used by app tests and
@@ -333,6 +352,15 @@ pub fn demo() -> FakeCluster {
             "apiVersion: v1\nkind: Pod\nmetadata:\n  name: web-5f6d8c-7tq9b\n  namespace: shop\nspec:\n  containers:\n  - image: nginx:1.27\n    name: web\nstatus:\n  phase: Running",
         )
         .with_yaml(secret_ref, "apiVersion: v1\nkind: Secret\nmetadata:\n  name: db-creds\n  namespace: shop\ndata:\n  password: '********'\ntype: Opaque")
+        .with_table(
+            "events",
+            &["LAST SEEN", "TYPE", "REASON", "OBJECT", "MESSAGE"],
+            vec![
+                event("ev-1", "2m", "Warning", "BackOff", "pod/cart-5d8b7c-hq2lx", "Back-off restarting failed container"),
+                event("ev-2", "30s", "Warning", "Failed", "pod/checkout-6c4f9b-lw8rd", "Failed to pull image"),
+                event("ev-3", "3h", "Normal", "Pulled", "pod/web-5f6d8c-7tq9b", "Container image already present"),
+            ],
+        )
         .with_containers("shop", "db-0", &["postgres", "metrics"])
         .with_containers("shop", "web-5f6d8c-7tq9b", &["web"])
         .with_logs(
@@ -360,6 +388,10 @@ mod tests {
         builtin_kinds().into_iter().find(|k| k.plural == "pods").unwrap()
     }
 
+    fn shop() -> Scope {
+        Scope { namespace: Some("shop".into()), ..Scope::default() }
+    }
+
     fn fake() -> FakeCluster {
         FakeCluster::new().with_kinds(builtin_kinds()).with_table(
             "pods",
@@ -371,16 +403,16 @@ mod tests {
     #[tokio::test]
     async fn a_watch_sends_columns_then_the_list_in_its_namespace() {
         let f = fake();
-        let mut w = f.watch(&pods_kind(), Some("shop"));
+        let mut w = f.watch(&pods_kind(), &shop());
         assert_eq!(w.next().await, Some(WatchEvent::Columns(vec!["NAME".into(), "STATUS".into()])));
         assert_eq!(w.next().await, Some(WatchEvent::Replace(vec![pod("shop", "web")])));
-        assert_eq!(f.watch_calls(), [("pods".to_string(), Some("shop".to_string()))]);
+        assert_eq!(f.watch_calls(), [("pods".to_string(), shop())]);
     }
 
     #[tokio::test]
     async fn pushed_changes_reach_open_watches_filtered_by_namespace() {
         let f = fake();
-        let mut w = f.watch(&pods_kind(), Some("shop"));
+        let mut w = f.watch(&pods_kind(), &shop());
         w.next().await;
         w.next().await;
         f.push(

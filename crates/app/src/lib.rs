@@ -5,7 +5,7 @@
 pub mod keys;
 pub mod layout;
 
-use model::feed::{ClusterInfo, LogEvent, LogRequest, ObjectRef, Usage, WatchEvent};
+use model::feed::{ClusterInfo, LogEvent, LogRequest, ObjectRef, Scope, Usage, WatchEvent};
 use model::kinds::{KindInfo, Registry, Suggestion};
 use model::logs::LogBuffer;
 use model::table::{Row, Table};
@@ -51,7 +51,7 @@ pub enum Effect {
     Watch {
         id: Id,
         kind: KindInfo,
-        namespace: Option<String>,
+        scope: Scope,
     },
     /// Stops a watch or a log stream.
     Stop(Id),
@@ -91,11 +91,15 @@ pub struct Startup {
     pub favourites: Vec<String>,
 }
 
+// One per view on the stack; boxing would buy nothing.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone)]
 pub enum Source {
     Kind {
         kind: KindInfo,
-        namespace: Option<String>,
+        scope: Scope,
+        /// The object a scoped view is about, for the title: `pod/web-1`.
+        about: Option<String>,
         watch: Id,
     },
     Contexts,
@@ -126,8 +130,8 @@ impl TableView {
 
     pub fn namespace(&self) -> Option<&str> {
         match &self.source {
-            Source::Kind { kind, namespace, .. } if kind.namespaced => {
-                Some(namespace.as_deref().unwrap_or("all"))
+            Source::Kind { kind, scope, .. } if kind.namespaced => {
+                Some(scope.namespace.as_deref().unwrap_or("all"))
             }
             _ => None,
         }
@@ -429,11 +433,18 @@ impl App {
                 {
                     vec![("enter", "Use"), ("d", "Describe"), ("y", "YAML")]
                 }
-                Source::Kind { kind, .. } if is_pods(kind) => {
-                    vec![("d", "Describe"), ("y", "YAML"), ("l", "Logs"), ("space", "Mark")]
+                Source::Kind { kind, .. } if is_pods(kind) => vec![
+                    ("d", "Describe"),
+                    ("y", "YAML"),
+                    ("l", "Logs"),
+                    ("e", "Events"),
+                    ("space", "Mark"),
+                ],
+                Source::Kind { kind, .. } if kind.plural == "events" => {
+                    vec![("d", "Describe"), ("y", "YAML")]
                 }
                 Source::Kind { .. } => {
-                    vec![("d", "Describe"), ("y", "YAML"), ("space", "Mark")]
+                    vec![("d", "Describe"), ("y", "YAML"), ("e", "Events"), ("space", "Mark")]
                 }
             },
             Some(View::Text(t)) => {
@@ -537,6 +548,7 @@ impl App {
             (Code::Char('d'), false) => return self.open_text(TextKind::Describe),
             (Code::Char('y'), false) => return self.open_text(TextKind::Yaml),
             (Code::Char('l'), false) => return self.ask_containers(),
+            (Code::Char('e'), false) => return self.open_events(),
             (Code::Esc, _) => {
                 if !t.filter_text().is_empty() {
                     t.set_filter("");
@@ -775,8 +787,12 @@ impl App {
             self.last_kind = kind.qualified();
         }
         let namespace = if kind.namespaced { self.namespace.clone() } else { None };
+        self.push_scoped(kind, Scope { namespace, ..Scope::default() }, None)
+    }
+
+    fn push_scoped(&mut self, kind: KindInfo, scope: Scope, about: Option<String>) -> Vec<Effect> {
         let id = self.next_id();
-        let source = Source::Kind { kind: kind.clone(), namespace: namespace.clone(), watch: id };
+        let source = Source::Kind { kind: kind.clone(), scope: scope.clone(), about, watch: id };
         self.stack.push(View::Table(TableView {
             source,
             table: Table::default(),
@@ -784,7 +800,27 @@ impl App {
             loading: true,
         }));
         self.resize_viewports();
-        vec![Effect::Watch { id, kind, namespace }]
+        vec![Effect::Watch { id, kind, scope }]
+    }
+
+    /// `e`: the events about the selected object.
+    fn open_events(&mut self) -> Vec<Effect> {
+        let Some(View::Table(view)) = self.stack.last() else { return vec![] };
+        let (Some(kind), Some(row)) = (view.kind(), view.table.selected()) else { return vec![] };
+        if kind.plural == "events" {
+            return vec![];
+        }
+        let Some(events) = self.registry.resolve("events").cloned() else { return vec![] };
+        let scope = Scope {
+            namespace: row.namespace.clone(),
+            labels: None,
+            fields: Some(format!(
+                "involvedObject.name={},involvedObject.kind={}",
+                row.name, kind.kind
+            )),
+        };
+        let about = format!("{}/{}", kind.kind.to_lowercase(), row.name);
+        self.push_scoped(events, scope, Some(about))
     }
 
     fn enter(&mut self) -> Vec<Effect> {
@@ -980,9 +1016,11 @@ impl App {
         let Some(View::Table(view)) = self.stack.last() else {
             return vec![];
         };
-        let Some(kind) = view.kind().filter(|k| k.namespaced).cloned() else {
+        let Source::Kind { kind, scope, about, .. } = &view.source else { return vec![] };
+        if !kind.namespaced {
             return vec![];
-        };
+        }
+        let (kind, mut scope, about) = (kind.clone(), scope.clone(), about.clone());
         let ns = match c.to_digit(10).unwrap_or(0) as usize {
             0 => None,
             n => match self.favourites.get(n - 1) {
@@ -993,9 +1031,10 @@ impl App {
         if let Some(ns) = &ns {
             self.remember(ns);
         }
-        self.namespace = ns;
+        self.namespace = ns.clone();
+        scope.namespace = ns;
         let mut effects = self.pop_view();
-        effects.extend(self.push_kind(kind));
+        effects.extend(self.push_scoped(kind, scope, about));
         effects
     }
 
@@ -1162,6 +1201,7 @@ fn help_lines() -> Vec<String> {
         "  :ns            namespaces",
         "  d  y           describe, YAML",
         "  l              logs of a pod",
+        "  e              events about the object",
         "  0-5            namespace: all, favourites",
         "",
         "Tables",

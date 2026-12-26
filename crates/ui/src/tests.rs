@@ -372,3 +372,25 @@ mod logs {
         assert!(last.ends_with("line 9999"), "{last}");
     }
 }
+
+mod events {
+    use app::keys::{Code, Key};
+
+    use crate::testing::{chars, demo_with, press, render, text};
+
+    #[test]
+    fn events_about_a_pod_80x24() {
+        let (mut app, fake) = demo_with(80, 24);
+        press(&mut app, &fake, &chars("/cart"));
+        press(&mut app, &fake, &[Key::new(Code::Enter), Key::char('e')]);
+        insta::assert_snapshot!(text(&render(&app)));
+    }
+
+    #[test]
+    fn events_120x30() {
+        let (mut app, fake) = demo_with(120, 30);
+        press(&mut app, &fake, &chars(":events"));
+        press(&mut app, &fake, &[Key::new(Code::Enter)]);
+        insta::assert_snapshot!(text(&render(&app)));
+    }
+}

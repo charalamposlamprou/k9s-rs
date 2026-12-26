@@ -64,6 +64,14 @@ fn table_title(view: &TableView, theme: &Theme) -> Line<'static> {
     if table.faults_only() {
         spans.push(Span::styled(" <faults>", Theme::fg(theme.warn)));
     }
+    if let app::Source::Kind { about: Some(about), .. } = &view.source {
+        spans.push(Span::styled(format!(" <{about}>"), Theme::fg(theme.namespace)));
+    }
+    if let app::Source::Kind { scope, .. } = &view.source
+        && let Some(labels) = &scope.labels
+    {
+        spans.push(Span::styled(format!(" <-l {labels}>"), Theme::fg(theme.label)));
+    }
     if view.stale.is_some() {
         spans.push(Span::styled(" [stale]", Theme::bold(theme.error)));
     }

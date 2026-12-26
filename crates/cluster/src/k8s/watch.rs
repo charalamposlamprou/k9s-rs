@@ -8,7 +8,7 @@ use futures::AsyncBufReadExt;
 use futures::stream::{BoxStream, StreamExt};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use kube::Client;
-use model::feed::WatchEvent;
+use model::feed::{Scope, WatchEvent};
 use model::kinds::KindInfo;
 use model::table::Row;
 use serde::Deserialize;
@@ -198,12 +198,28 @@ fn parse_event(line: &str) -> Result<Event, String> {
 
 /// Lists every page. Returns the first page's table shape, all rows and the
 /// list's resource version.
-async fn list(client: &Client, path: &str) -> kube::Result<(TableObject, Vec<TableRow>, String)> {
+/// `&labelSelector=…&fieldSelector=…` for the scope, already encoded.
+pub fn selectors(scope: &Scope) -> String {
+    let mut out = String::new();
+    if let Some(labels) = scope.labels.as_deref().filter(|s| !s.is_empty()) {
+        out.push_str(&format!("&labelSelector={}", encode(labels)));
+    }
+    if let Some(fields) = scope.fields.as_deref().filter(|s| !s.is_empty()) {
+        out.push_str(&format!("&fieldSelector={}", encode(fields)));
+    }
+    out
+}
+
+async fn list(
+    client: &Client,
+    path: &str,
+    selectors: &str,
+) -> kube::Result<(TableObject, Vec<TableRow>, String)> {
     let mut next: Option<String> = None;
     let mut first: Option<TableObject> = None;
     let mut rows = Vec::new();
     loop {
-        let mut uri = format!("{path}?limit={PAGE}");
+        let mut uri = format!("{path}?limit={PAGE}{selectors}");
         if let Some(token) = &next {
             uri.push_str(&format!("&continue={}", encode(token)));
         }
@@ -220,18 +236,15 @@ async fn list(client: &Client, path: &str) -> kube::Result<(TableObject, Vec<Tab
     Ok((first, rows, version))
 }
 
-pub fn watch(
-    client: Client,
-    kind: KindInfo,
-    namespace: Option<String>,
-) -> BoxStream<'static, WatchEvent> {
-    let path = path(&kind, namespace.as_deref());
-    let all_namespaces = kind.namespaced && namespace.is_none();
+pub fn watch(client: Client, kind: KindInfo, scope: Scope) -> BoxStream<'static, WatchEvent> {
+    let path = path(&kind, scope.namespace.as_deref());
+    let selectors = selectors(&scope);
+    let all_namespaces = kind.namespaced && scope.namespace.is_none();
     async_stream::stream! {
         let mut backoff = Duration::from_secs(1);
         let mut shown: Option<Columns> = None;
         'relist: loop {
-            let (shape, rows, mut version) = match list(&client, &path).await {
+            let (shape, rows, mut version) = match list(&client, &path, &selectors).await {
                 Ok(listed) => listed,
                 Err(e) => {
                     tracing::warn!("list {path}: {e}");
@@ -252,7 +265,7 @@ pub fn watch(
 
             loop {
                 let uri = format!(
-                    "{path}?watch=1&resourceVersion={version}&timeoutSeconds={WATCH_TIMEOUT_SECS}"
+                    "{path}?watch=1&resourceVersion={version}&timeoutSeconds={WATCH_TIMEOUT_SECS}{selectors}"
                 );
                 let body = match client.request_stream(request(uri)).await {
                     Ok(body) => body,
@@ -425,6 +438,20 @@ mod tests {
         }))
         .unwrap();
         assert!(t.rows.is_empty());
+    }
+
+    #[test]
+    fn selectors_go_in_the_query() {
+        let scope = Scope {
+            namespace: None,
+            labels: Some("app=web".into()),
+            fields: Some("involvedObject.name=web-1".into()),
+        };
+        assert_eq!(
+            selectors(&scope),
+            "&labelSelector=app%3Dweb&fieldSelector=involvedObject.name%3Dweb-1"
+        );
+        assert_eq!(selectors(&Scope::default()), "");
     }
 
     #[test]

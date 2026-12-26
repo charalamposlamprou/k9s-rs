@@ -5,8 +5,8 @@ expression: "text(&render(&typed(120, 30, \":s\")))"
  Context:  kind-dev  <0> all          <d>     Describe  <:>      Command                         _   ___                
  Cluster:  kind-dev  <1> shop         <y>     YAML      </>      Filter                         | |_/ _ \ ___   _ _ ___ 
  User:     kind-dev  <2> default      <l>     Logs      <?>      Help                           | / /\_, (_-<__| '_(_-< 
- k9s-rs:   0.1.0     <3> kube-system  <space> Mark      <ctrl-z> Faults                         |_\_\ /_//__/__|_| /__/ 
- K8s Rev:  v1.31.0   <4> monitoring                     <esc>    Back                                                   
+ k9s-rs:   0.1.0     <3> kube-system  <e>     Events    <ctrl-z> Faults                         |_\_\ /_//__/__|_| /__/ 
+ K8s Rev:  v1.31.0   <4> monitoring   <space> Mark      <esc>    Back                                                   
  CPU:      12%       <5> jobs                           <ctrl-c> Quit                                                   
  MEM:      41%                                                                                                          
 ┌──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐

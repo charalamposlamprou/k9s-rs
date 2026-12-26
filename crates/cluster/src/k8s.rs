@@ -12,7 +12,7 @@ use async_trait::async_trait;
 use futures::stream::BoxStream;
 use kube::Client;
 use kube::config::{Config, KubeConfigOptions, Kubeconfig};
-use model::feed::{ClusterInfo, LogEvent, LogRequest, ObjectRef, Usage, WatchEvent};
+use model::feed::{ClusterInfo, LogEvent, LogRequest, ObjectRef, Scope, Usage, WatchEvent};
 use model::kinds::{KindInfo, Registry};
 use std::sync::RwLock;
 
@@ -141,8 +141,8 @@ impl Cluster for KubeCluster {
         Ok(kinds)
     }
 
-    fn watch(&self, kind: &KindInfo, namespace: Option<&str>) -> BoxStream<'static, WatchEvent> {
-        watch::watch(self.client.clone(), kind.clone(), namespace.map(String::from))
+    fn watch(&self, kind: &KindInfo, scope: &Scope) -> BoxStream<'static, WatchEvent> {
+        watch::watch(self.client.clone(), kind.clone(), scope.clone())
     }
 
     async fn describe(&self, object: &ObjectRef) -> Result<String> {

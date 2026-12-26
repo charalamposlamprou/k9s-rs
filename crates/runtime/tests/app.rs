@@ -432,3 +432,30 @@ async fn l_does_nothing_outside_pods() {
     h.typed("l").await;
     assert_eq!(h.app.crumbs(), ["deployments"]);
 }
+
+#[tokio::test]
+async fn e_shows_the_events_about_the_selected_object() {
+    let mut h = Harness::demo().await;
+    h.typed("/cart").await;
+    h.press(Code::Enter).await;
+    h.typed("e").await;
+    assert_eq!(h.app.crumbs(), ["pods", "events"]);
+    assert_eq!(h.names(), ["ev-1"]);
+    let Source::Kind { scope, about, .. } = &h.app.top_table().unwrap().source else { panic!() };
+    assert_eq!(
+        scope.fields.as_deref(),
+        Some("involvedObject.name=cart-5d8b7c-hq2lx,involvedObject.kind=Pod")
+    );
+    assert_eq!(about.as_deref(), Some("pod/cart-5d8b7c-hq2lx"));
+    h.press(Code::Esc).await;
+    assert_eq!(h.app.crumbs(), ["pods"]);
+}
+
+#[tokio::test]
+async fn the_events_view_lists_newest_first_and_warnings_warn() {
+    let mut h = Harness::demo().await;
+    h.command("ev").await;
+    assert_eq!(h.names(), ["ev-2", "ev-1", "ev-3"]);
+    let t = h.app.top_table().unwrap();
+    assert_eq!(t.table.selected().unwrap().health, model::health::Health::Warn);
+}

@@ -43,3 +43,5 @@ All notable changes to this project are documented here. The format follows
   container picker for pods with several; the level word coloured and
   timestamps dim. Bounded to 10,000 lines, resumed after the last
   timestamp when the stream drops, and only the lines on screen are drawn.
+- Events: `:events` newest first with warnings highlighted, and `e` on any
+  row for the events about that object.
