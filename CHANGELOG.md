@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.25] - 2026-12-26
+
 ### Added
 - `t` on a cronjob runs it now (a Job from its template, owned by it).
   The dev cluster has a cron job to try it on.
@@ -273,7 +275,8 @@ All notable changes to this project are documented here. The format follows
   that carry response bodies or headers are capped whatever `K9SRS_LOG`
   says.
 
-[Unreleased]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.4.24...HEAD
+[Unreleased]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.4.25...HEAD
+[0.4.25]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.4.24...v0.4.25
 [0.4.24]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.4.23...v0.4.24
 [0.4.23]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.4.22...v0.4.23
 [0.4.22]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.4.21...v0.4.22
