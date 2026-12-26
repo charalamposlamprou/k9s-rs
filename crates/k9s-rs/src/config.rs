@@ -9,9 +9,14 @@
 //! [aliases]
 //! dp = "deployments"
 //!
-//! [contexts."prod-eu"]
+//! [[context]]                  # matched by glob; per key, the first that sets it wins
+//! match = "*prod*"
 //! readonly = true
 //! namespace = "payments"
+//! alias = "payments-eu"         # a short name shown for the context
+//!
+//! [contexts."kind-dev"]         # an exact name, as before (checked first)
+//! namespace = "shop"
 //!
 //! [skin]
 //! label = 214                   # 256-colour index, or white/black/reset
@@ -37,14 +42,65 @@ pub struct Config {
     pub readonly: bool,
     pub aliases: BTreeMap<String, String>,
     pub contexts: BTreeMap<String, ContextConfig>,
+    /// `[[context]]` sections, matched by glob on the context's name.
+    pub context: Vec<ContextSection>,
     pub skin: BTreeMap<String, ColorValue>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct ContextConfig {
-    pub readonly: bool,
+    pub readonly: Option<bool>,
     pub namespace: Option<String>,
+    pub alias: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct ContextSection {
+    #[serde(rename = "match")]
+    pub pattern: String,
+    #[serde(flatten)]
+    pub settings: ContextConfig,
+}
+
+/// What the config says for one context, each key from the first section
+/// that sets it (an exact `[contexts."name"]` first, then `[[context]]`
+/// globs in order), and where it came from.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ContextSettings {
+    pub readonly: Option<(bool, String)>,
+    pub namespace: Option<(String, String)>,
+    pub alias: Option<(String, String)>,
+}
+
+/// `*` any run of characters, `?` one; the rest literal.
+pub fn glob(pattern: &str, text: &str) -> bool {
+    fn go(p: &[char], t: &[char]) -> bool {
+        match (p.first(), t.first()) {
+            (None, None) => true,
+            (Some('*'), _) => go(&p[1..], t) || (!t.is_empty() && go(p, &t[1..])),
+            (Some('?'), Some(_)) => go(&p[1..], &t[1..]),
+            (Some(a), Some(b)) if a == b => go(&p[1..], &t[1..]),
+            _ => false,
+        }
+    }
+    let (p, t): (Vec<char>, Vec<char>) = (pattern.chars().collect(), text.chars().collect());
+    go(&p, &t)
+}
+
+/// The short name shown for a context without an alias: an EKS ARN's
+/// cluster, a GKE context's cluster, a kind context's cluster.
+pub fn short_context(name: &str) -> String {
+    if let Some(rest) = name.strip_prefix("arn:aws:eks:")
+        && let Some((_, cluster)) = rest.rsplit_once("cluster/")
+    {
+        return cluster.to_string();
+    }
+    if name.starts_with("gke_") && name.matches('_').count() >= 3 {
+        return name.splitn(4, '_').nth(3).unwrap_or(name).to_string();
+    }
+    name.strip_prefix("kind-").unwrap_or(name).to_string()
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq)]
@@ -77,9 +133,9 @@ pub fn default_path() -> Option<PathBuf> {
     Some(base.join("k9s-rs").join("config.toml"))
 }
 
-const KEYS: [&str; 7] =
-    ["namespace", "view", "favourites", "readonly", "aliases", "contexts", "skin"];
-const CONTEXT_KEYS: [&str; 2] = ["readonly", "namespace"];
+const KEYS: [&str; 8] =
+    ["namespace", "view", "favourites", "readonly", "aliases", "contexts", "context", "skin"];
+const CONTEXT_KEYS: [&str; 3] = ["readonly", "namespace", "alias"];
 
 /// The config at `path`, and what is wrong with it. A missing file is the
 /// default config; a broken one is too, with the error as the warning, so a
@@ -118,6 +174,18 @@ fn parse(text: &str) -> Result<(Config, Vec<String>), String> {
             }
         }
     }
+    if let Some(sections) = table.get("context").and_then(|c| c.as_array()) {
+        for (i, section) in sections.iter().enumerate() {
+            for key in section.as_table().into_iter().flat_map(|t| t.keys()) {
+                if key != "match" && !CONTEXT_KEYS.contains(&key.as_str()) {
+                    unknown.push(format!("context {}: {key}", i + 1));
+                }
+            }
+            if section.get("match").is_none() {
+                return Err(format!("context {}: no match = \"<glob>\"", i + 1));
+            }
+        }
+    }
     let config = toml::Value::Table(table).try_into::<Config>().map_err(|e| e.to_string())?;
     Ok((config, unknown))
 }
@@ -139,7 +207,7 @@ impl Config {
         let configured = cli
             .namespace
             .clone()
-            .or_else(|| self.contexts.get(context).and_then(|c| c.namespace.clone()))
+            .or_else(|| self.for_context(context).namespace.map(|(ns, _)| ns))
             .or_else(|| self.namespace.clone());
         match (configured, remembered) {
             (Some(ns), _) => Some(ns),
@@ -149,7 +217,12 @@ impl Config {
     }
 
     /// What `:config` shows.
-    pub fn info(&self, path: Option<&Path>, cli_readonly: bool) -> app::docs::ConfigInfo {
+    pub fn info(
+        &self,
+        path: Option<&Path>,
+        cli_readonly: bool,
+        contexts: &[String],
+    ) -> app::docs::ConfigInfo {
         app::docs::ConfigInfo {
             path: path.map(|p| p.display().to_string()),
             exists: path.is_some_and(Path::exists),
@@ -158,27 +231,108 @@ impl Config {
             namespace: self.namespace.clone(),
             view: self.view.clone(),
             favourites: self.favourites.clone(),
-            contexts: self
-                .contexts
+            sections: self.sections(),
+            per_context: contexts
                 .iter()
-                .map(|(name, c)| (name.clone(), c.readonly, c.namespace.clone()))
+                .map(|c| {
+                    let s = self.for_context(c);
+                    (
+                        c.clone(),
+                        app::docs::ContextInfo {
+                            readonly: s.readonly,
+                            namespace: s.namespace,
+                            alias: s.alias,
+                        },
+                    )
+                })
                 .collect(),
             aliases: self.aliases.clone().into_iter().collect(),
             skin: self.skin.keys().cloned().collect(),
         }
     }
 
-    /// Namespaces the config sets per context.
-    pub fn context_namespaces(&self) -> std::collections::HashMap<String, String> {
-        self.contexts
+    /// Each context section, described for `:config`.
+    fn sections(&self) -> Vec<String> {
+        let describe = |c: &ContextConfig| {
+            let mut what = Vec::new();
+            if let Some(ro) = c.readonly {
+                what.push(format!("readonly {ro}"));
+            }
+            if let Some(ns) = &c.namespace {
+                what.push(format!("namespace {ns}"));
+            }
+            if let Some(a) = &c.alias {
+                what.push(format!("alias {a}"));
+            }
+            what.join(", ")
+        };
+        let exact =
+            self.contexts.iter().map(|(name, c)| format!("[contexts.\"{name}\"]  {}", describe(c)));
+        let globs = self.context.iter().enumerate().map(|(i, s)| {
+            format!("context {} (match = \"{}\")  {}", i + 1, s.pattern, describe(&s.settings))
+        });
+        exact.chain(globs).collect()
+    }
+
+    /// The settings for `context`, each from the first section that sets it.
+    pub fn for_context(&self, context: &str) -> ContextSettings {
+        let mut sections: Vec<(String, &ContextConfig)> = Vec::new();
+        if let Some(exact) = self.contexts.get(context) {
+            sections.push((format!("[contexts.\"{context}\"]"), exact));
+        }
+        for (i, s) in self.context.iter().enumerate() {
+            if glob(&s.pattern, context) {
+                sections
+                    .push((format!("context {} (match = \"{}\")", i + 1, s.pattern), &s.settings));
+            }
+        }
+        let mut out = ContextSettings::default();
+        for (from, s) in sections {
+            if out.readonly.is_none() {
+                out.readonly = s.readonly.map(|r| (r, from.clone()));
+            }
+            if out.namespace.is_none() {
+                out.namespace = s.namespace.clone().map(|n| (n, from.clone()));
+            }
+            if out.alias.is_none() {
+                out.alias = s.alias.clone().map(|a| (a, from.clone()));
+            }
+        }
+        out
+    }
+
+    /// Namespaces the config sets, for each of `contexts`.
+    pub fn context_namespaces(
+        &self,
+        contexts: &[String],
+    ) -> std::collections::HashMap<String, String> {
+        contexts
             .iter()
-            .filter_map(|(name, c)| c.namespace.clone().map(|ns| (name.clone(), ns)))
+            .filter_map(|c| Some((c.clone(), self.for_context(c).namespace?.0)))
             .collect()
     }
 
-    /// Contexts that are read-only by config.
-    pub fn readonly_contexts(&self) -> Vec<String> {
-        self.contexts.iter().filter(|(_, c)| c.readonly).map(|(name, _)| name.clone()).collect()
+    /// Those of `contexts` the config makes read-only.
+    pub fn readonly_contexts(&self, contexts: &[String]) -> Vec<String> {
+        contexts
+            .iter()
+            .filter(|c| self.for_context(c).readonly.is_some_and(|(r, _)| r))
+            .cloned()
+            .collect()
+    }
+
+    /// What each of `contexts` is shown as: its alias, else a short name
+    /// when that is shorter.
+    pub fn context_labels(&self, contexts: &[String]) -> std::collections::HashMap<String, String> {
+        contexts
+            .iter()
+            .map(|c| {
+                (
+                    c.clone(),
+                    self.for_context(c).alias.map(|(a, _)| a).unwrap_or_else(|| short_context(c)),
+                )
+            })
+            .collect()
     }
 
     /// The theme with the skin's colours applied; unknown names are errors.
@@ -220,18 +374,69 @@ mod tests {
         let c: Config = toml::from_str(FULL).unwrap();
         assert_eq!(c.view.as_deref(), Some("deploy"));
         assert_eq!(c.aliases["dp"], "deployments");
-        assert_eq!(c.readonly_contexts(), ["prod-eu"]);
+        assert_eq!(c.readonly_contexts(&["prod-eu".into(), "dev".into()]), ["prod-eu"]);
         let theme = c.theme().unwrap();
         assert_eq!(theme.label, Color::Indexed(208));
         assert_eq!(theme.cursor_fg, Color::White);
     }
 
     #[test]
+    fn context_sections_match_by_glob_and_the_first_to_set_a_key_wins() {
+        let c: Config = toml::from_str(
+            r#"
+            [contexts."prod-eu"]
+            namespace = "payments"
+
+            [[context]]
+            match = "*prod*"
+            readonly = true
+            namespace = "ops"
+            alias = "prod"
+
+            [[context]]
+            match = "*"
+            readonly = false
+            alias = "anything"
+        "#,
+        )
+        .unwrap();
+        let s = c.for_context("prod-eu");
+        assert_eq!(s.namespace, Some(("payments".into(), "[contexts.\"prod-eu\"]".into())));
+        assert_eq!(s.readonly.map(|r| r.0), Some(true));
+        assert_eq!(s.alias.map(|a| a.0).as_deref(), Some("prod"));
+        let dev = c.for_context("kind-dev");
+        assert_eq!(dev.readonly.map(|r| r.0), Some(false));
+        assert_eq!(c.readonly_contexts(&["prod-eu".into(), "kind-dev".into()]), ["prod-eu"]);
+    }
+
+    #[test]
+    fn globs_and_short_names() {
+        assert!(
+            glob("*prod*", "eu-prod-1") && glob("kind-?ev", "kind-dev") && !glob("prod", "prod-eu")
+        );
+        assert_eq!(
+            short_context("arn:aws:eks:eu-west-1:123456789012:cluster/payments"),
+            "payments"
+        );
+        assert_eq!(short_context("gke_my-project_europe-west1_shop"), "shop");
+        assert_eq!(short_context("kind-dev"), "dev");
+        assert_eq!(short_context("minikube"), "minikube");
+    }
+
+    #[test]
+    fn a_context_section_without_match_is_an_error() {
+        assert!(
+            parse("[[context]]\nreadonly = true\n").unwrap_err().contains("context 1: no match")
+        );
+    }
+
+    #[test]
     fn unknown_keys_are_named_not_fatal() {
         let (c, unknown) =
-            parse("view = 'svc'\n[[context]]\nmatch = 'x'\n[contexts.a]\nro = true").unwrap();
+            parse("view = 'svc'\n[[context]]\nmatch = 'x'\nbadge = 1\n[contexts.a]\nro = true")
+                .unwrap();
         assert_eq!(c.view.as_deref(), Some("svc"));
-        assert_eq!(unknown, ["context", "contexts.a.ro"]);
+        assert_eq!(unknown, ["contexts.a.ro", "context 1: badge"]);
     }
 
     #[test]

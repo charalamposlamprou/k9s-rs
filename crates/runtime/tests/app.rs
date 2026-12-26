@@ -1619,7 +1619,14 @@ async fn config_shows_the_settings_in_effect_and_e_edits_the_file() {
     let config = app::docs::ConfigInfo {
         path: Some("/home/u/.config/k9s-rs/config.toml".into()),
         exists: true,
-        contexts: vec![("kind-dev".into(), false, Some("shop".into()))],
+        per_context: [(
+            "kind-dev".to_string(),
+            app::docs::ContextInfo {
+                namespace: Some(("shop".into(), "[contexts.\"kind-dev\"]".into())),
+                ..Default::default()
+            },
+        )]
+        .into(),
         ..Default::default()
     };
     let mut h = Harness::new(
