@@ -9,3 +9,12 @@ publish = false
 workspace = true
 
 [dependencies]
+anyhow = "1.0.105"
+async-trait = "0.1.92"
+futures = "0.3.34"
+model = { version = "0.1.0", path = "../model" }
+tokio = { version = "1.55.0", features = ["sync", "macros", "rt"] }
+tokio-stream = { version = "0.1.19", features = ["sync"] }
+
+[dev-dependencies]
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "time"] }
