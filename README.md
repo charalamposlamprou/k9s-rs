@@ -296,6 +296,7 @@ skin = "high-contrast"             # a skin for these contexts
 namespace = "shop"
 
 skin = "classic"                   # classic | dark | light | high-contrast
+update_check = true                # look for a newer release once a day
 # or colours over a skin, 256-colour indexes or white/black/reset:
 # [skin]
 # base = "light"
@@ -317,6 +318,18 @@ The namespace to start in is `-A`, else `-n`, else the context's
 context, else the kubeconfig's. The last namespace and the recent ones (the
 `1`–`5` keys) are remembered per context in `~/.local/state/k9s-rs/state.toml`. Unknown keys or
 bad values are reported when the app starts and otherwise ignored.
+
+### Update notice
+
+Once a day at most, in the background, k9s-rs asks GitHub's API for the latest
+release (`api.github.com/repos/charalamposlamprou/k9s-rs/releases/latest`,
+3 s timeout, through the proxy `HTTPS_PROXY`/`ALL_PROXY` names). When it is
+newer, the header's version reads `0.8.10 → 0.9.0` and `:config` says
+`Newer release: v0.9.0 — brew upgrade k9s-rs`. The last check and its answer
+are kept in `update.toml` beside `state.toml`, so the notice shows at once on
+later starts. Failures are silent and nothing waits for it. `update_check =
+false` in the config, or `K9SRS_NO_UPDATE_CHECK` set, turns it off; it is
+also skipped when stdout isn't a terminal.
 
 ### Credential plugins
 

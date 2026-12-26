@@ -156,7 +156,13 @@ fn context_rows(app: &App) -> Vec<(&'static str, String)> {
         ("Context:", context),
         ("Cluster:", or_na(&app.info.cluster)),
         ("User:", or_na(&app.info.user)),
-        ("k9s-rs:", or_na(&app.version)),
+        (
+            "k9s-rs:",
+            match &app.newer {
+                Some(newer) => format!("{} → {newer}", or_na(&app.version)),
+                None => or_na(&app.version),
+            },
+        ),
         ("K8s Rev:", or_na(&app.info.server_version)),
         ("CPU:", usage(|u| u.cpu)),
         ("MEM:", usage(|u| u.mem)),

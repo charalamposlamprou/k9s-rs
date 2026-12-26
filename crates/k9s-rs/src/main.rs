@@ -7,6 +7,7 @@ mod keymap;
 mod logging;
 mod state;
 mod term;
+mod update;
 
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -201,6 +202,14 @@ async fn run(cli: Cli) -> Result<()> {
     // The last discovery goes first, so the first view opens at once.
     if let Some(kinds) = cached {
         let _ = events_tx.send(app::Event::Discovered(Ok(kinds)));
+    }
+    // A newer release, looked for once a day, in the background.
+    let check = config.update_check.unwrap_or(true)
+        && std::env::var_os("K9SRS_NO_UPDATE_CHECK").is_none()
+        && std::io::IsTerminal::is_terminal(&std::io::stdout())
+        && !cli.demo;
+    if let (true, Some(path)) = (check, update::path()) {
+        update::spawn(env!("CARGO_PKG_VERSION"), path, events_tx.clone());
     }
     let runner = Runner::new(cluster, connect, events_tx.clone());
     let (app, first) = App::new(startup);

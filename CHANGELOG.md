@@ -6,6 +6,11 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- A newer release shows in the header (`0.8.10 → 0.9.0`) and in `:config`,
+  checked once a day in the background (`update_check = false` or
+  `K9SRS_NO_UPDATE_CHECK` turn it off).
+
 ## [0.8.10] - 2026-12-26
 
 ### Added

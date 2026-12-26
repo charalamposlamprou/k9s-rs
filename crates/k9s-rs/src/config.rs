@@ -49,6 +49,8 @@ pub struct Config {
     pub skin: Skin,
     /// `[[guardrail]]` rules.
     pub guardrail: Vec<Guardrail>,
+    /// Look for a newer release once a day (default on).
+    pub update_check: Option<bool>,
 }
 
 /// One `[[guardrail]]`: which changes it refuses (`deny`) or wants the
@@ -167,7 +169,7 @@ pub fn default_path() -> Option<PathBuf> {
     Some(base.join("k9s-rs").join("config.toml"))
 }
 
-const KEYS: [&str; 9] = [
+const KEYS: [&str; 10] = [
     "namespace",
     "view",
     "favourites",
@@ -177,6 +179,7 @@ const KEYS: [&str; 9] = [
     "context",
     "skin",
     "guardrail",
+    "update_check",
 ];
 const CONTEXT_KEYS: [&str; 4] = ["readonly", "namespace", "alias", "skin"];
 

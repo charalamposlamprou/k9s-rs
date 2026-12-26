@@ -147,7 +147,10 @@ pub fn version_tuple(v: &str) -> Vec<u64> {
 
 impl App {
     pub(crate) fn open_config(&mut self) -> Vec<Effect> {
-        let lines = self.config_info.lines(&self.info.context);
+        let mut lines = self.config_info.lines(&self.info.context);
+        if let Some(newer) = &self.newer {
+            lines.insert(1, format!("Newer release: v{newer} — brew upgrade k9s-rs"));
+        }
         self.push_document(TextKind::Config, lines);
         vec![]
     }
