@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.8.4] - 2026-12-26
+
 ### Added
 - `X` explains Argo CD apps (failed syncs, out-of-sync and drifted
   resources, degraded ones down to the pod) and Argo Rollouts (paused step,
@@ -399,7 +401,8 @@ All notable changes to this project are documented here. The format follows
   that carry response bodies or headers are capped whatever `K9SRS_LOG`
   says.
 
-[Unreleased]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.3...HEAD
+[Unreleased]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.4...HEAD
+[0.8.4]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.3...v0.8.4
 [0.8.3]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.2...v0.8.3
 [0.8.2]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.1...v0.8.2
 [0.8.1]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.0...v0.8.1
