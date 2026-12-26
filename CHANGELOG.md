@@ -6,6 +6,9 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- The README shows the shell installer (`curl … | sh`).
+
 ## [0.2.0] - 2026-12-26
 
 ### Added
