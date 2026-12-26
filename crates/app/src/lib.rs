@@ -872,7 +872,9 @@ impl App {
                 self.open_prompt(PromptMode::Command);
                 return vec![];
             }
-            Code::Char('/') if matches!(self.top(), Some(View::Table(_) | View::Text(_))) => {
+            Code::Char('/')
+                if matches!(self.top(), Some(View::Table(_) | View::Text(_) | View::Logs(_))) =>
+            {
                 self.open_prompt(PromptMode::Filter);
                 return vec![];
             }
@@ -1099,6 +1101,7 @@ impl App {
             PromptMode::Filter => match self.stack.last() {
                 Some(View::Table(t)) => Some(t.table.filter_text().to_string()),
                 Some(View::Text(t)) => Some(t.filter.clone()),
+                Some(View::Logs(l)) => Some(l.buffer.filter_text().to_string()),
                 _ => None,
             },
             PromptMode::Command => None,
@@ -1198,6 +1201,10 @@ impl App {
         match self.stack.last_mut() {
             Some(View::Table(t)) => t.table.set_filter(text),
             Some(View::Text(t)) => t.set_filter(text),
+            Some(View::Logs(l)) => {
+                l.buffer.set_filter(text);
+                l.scroll = 0;
+            }
             _ => {}
         }
     }
@@ -1683,7 +1690,7 @@ impl App {
     fn logs_key(&mut self, key: Key) -> Vec<Effect> {
         let rows = layout::body_inner_rows(self.height, self.chrome(), false) as usize;
         let Some(View::Logs(view)) = self.stack.last_mut() else { return vec![] };
-        let last_top = view.buffer.len().saturating_sub(rows);
+        let last_top = view.buffer.visible_len().saturating_sub(rows);
         let scroll = |v: &mut LogView, delta: isize| {
             let from = if v.follow { last_top } else { v.scroll };
             v.follow = false;
@@ -1704,6 +1711,15 @@ impl App {
                 view.scroll = last_top;
             }
             (Code::Char('w'), false) => view.wrap = !view.wrap,
+            (Code::Char('!'), false) => {
+                let on = !view.buffer.errors_only();
+                view.buffer.set_errors_only(on);
+                view.scroll = 0;
+            }
+            (Code::Esc, _) if !view.buffer.filter_text().is_empty() => {
+                view.buffer.set_filter("");
+            }
+            (Code::Esc, _) if view.buffer.errors_only() => view.buffer.set_errors_only(false),
             (Code::Char('t'), false) => view.timestamps = !view.timestamps,
             (Code::Char('p'), false) => {
                 let old = view.id;
@@ -1743,12 +1759,12 @@ impl App {
         };
         match event {
             LogEvent::Lines(lines) => {
-                let dropped = view.buffer.dropped();
+                let dropped = view.buffer.shown_dropped();
                 for line in &lines {
                     view.buffer.push(line);
                 }
                 // A paused view stays on the same lines as old ones drop.
-                view.scroll = view.scroll.saturating_sub(view.buffer.dropped() - dropped);
+                view.scroll = view.scroll.saturating_sub(view.buffer.shown_dropped() - dropped);
                 view.stale = None;
             }
             LogEvent::Stale(reason) => view.stale = Some(reason),
@@ -2269,6 +2285,7 @@ const HELP: [(&str, HelpFirst, &[&str]); 3] = [
         &[
             "  f              follow, pause",
             "  w  t           wrap, timestamps",
+            "  /text  !       keep matching lines; only warnings and errors",
             "  p              previous run",
             "  c              another container",
         ],

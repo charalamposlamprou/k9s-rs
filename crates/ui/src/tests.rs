@@ -572,3 +572,22 @@ mod chrome {
         insta::assert_snapshot!(t);
     }
 }
+
+mod logs_filter {
+    use app::keys::{Code, Key};
+
+    use crate::testing::{chars, demo_with, press, render, text};
+
+    #[test]
+    fn warnings_and_errors_only_80x24() {
+        let (mut app, fake) = demo_with(80, 24);
+        press(&mut app, &fake, &chars("/web-5f6d8c-7"));
+        press(&mut app, &fake, &[Key::new(Code::Enter), Key::char('l'), Key::char('!')]);
+        let t = text(&render(&app));
+        assert!(
+            t.contains("<!>") && t.contains("WARN slow") && !t.contains("INFO starting"),
+            "{t}"
+        );
+        insta::assert_snapshot!(t);
+    }
+}

@@ -131,7 +131,9 @@ Object contents, secrets included, are never written to it.
 | `q`, `ctrl-c` | quit |
 
 In the logs view: `f` follow or pause, `w` wrap, `t` timestamps, `p` the
-previous run of the container, `c` another container, arrows to scroll.
+previous run of the container, `c` another container, arrows to scroll,
+`/text` keep matching lines, `!` only warnings and errors (by the level word,
+a logfmt `level=` or a JSON `"level"`); `esc` clears them.
 
 ## Config
 

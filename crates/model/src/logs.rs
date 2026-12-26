@@ -3,6 +3,8 @@
 
 use std::collections::VecDeque;
 
+use regex::{Regex, RegexBuilder};
+
 /// Lines kept per log view; older ones are dropped.
 pub const MAX_LINES: usize = 10_000;
 
@@ -51,6 +53,16 @@ fn is_timestamp(s: &str) -> bool {
 /// The first level word among the first few words: `ERROR`, `[warn]`,
 /// `level=info`, `W1226` is not one.
 fn find_level(text: &str) -> Option<(LogLevel, usize, usize)> {
+    // A JSON line's `"level"` (or `"lvl"`, `"severity"`) decides.
+    if text.trim_start().starts_with('{') {
+        for key in ["\"level\":", "\"lvl\":", "\"severity\":"] {
+            let Some(at) = text.find(key) else { continue };
+            let rest = &text[at + key.len()..];
+            let start = at + key.len() + rest.find('"')? + 1;
+            let end = start + text[start..].find('"')?;
+            return level_of(&text[start..end]).map(|l| (l, start, end));
+        }
+    }
     let mut words = 0;
     let mut i = 0;
     let bytes = text.as_bytes();
@@ -68,16 +80,20 @@ fn find_level(text: &str) -> Option<(LogLevel, usize, usize)> {
         if word.eq_ignore_ascii_case("level") && bytes.get(i) == Some(&b'=') {
             continue;
         }
-        let level = match word.to_ascii_uppercase().as_str() {
-            "ERROR" | "ERR" | "FATAL" | "PANIC" | "CRITICAL" => LogLevel::Error,
-            "WARN" | "WARNING" => LogLevel::Warn,
-            "INFO" => LogLevel::Info,
-            "DEBUG" | "TRACE" => LogLevel::Debug,
-            _ => continue,
-        };
+        let Some(level) = level_of(word) else { continue };
         return Some((level, start, i));
     }
     None
+}
+
+fn level_of(word: &str) -> Option<LogLevel> {
+    Some(match word.to_ascii_uppercase().as_str() {
+        "ERROR" | "ERR" | "FATAL" | "PANIC" | "CRITICAL" => LogLevel::Error,
+        "WARN" | "WARNING" => LogLevel::Warn,
+        "INFO" => LogLevel::Info,
+        "DEBUG" | "TRACE" => LogLevel::Debug,
+        _ => return None,
+    })
 }
 
 #[derive(Debug, Clone, Default)]
@@ -85,15 +101,39 @@ pub struct LogBuffer {
     lines: VecDeque<LogLine>,
     /// Lines dropped from the front so far, so a paused view can stay put.
     dropped: usize,
+    /// The `/` filter and its text.
+    filter: Option<Regex>,
+    filter_text: String,
+    /// `!`: warnings and errors only.
+    errors_only: bool,
+    /// With a filter: the absolute numbers (`dropped` + index) of the lines
+    /// it keeps, matched once as each line arrives.
+    shown: Option<VecDeque<usize>>,
+    /// Shown lines dropped from the front so far.
+    shown_dropped: usize,
 }
 
 impl LogBuffer {
     pub fn push(&mut self, raw: &str) {
         if self.lines.len() == MAX_LINES {
             self.lines.pop_front();
+            if let Some(shown) = &mut self.shown
+                && shown.front() == Some(&self.dropped)
+            {
+                shown.pop_front();
+                self.shown_dropped += 1;
+            } else if self.shown.is_none() {
+                self.shown_dropped += 1;
+            }
             self.dropped += 1;
         }
-        self.lines.push_back(LogLine::parse(raw));
+        let line = LogLine::parse(raw);
+        let number = self.dropped + self.lines.len();
+        let keep = self.keeps(&line);
+        if keep && let Some(shown) = &mut self.shown {
+            shown.push_back(number);
+        }
+        self.lines.push_back(line);
     }
 
     pub fn len(&self) -> usize {
@@ -119,6 +159,73 @@ impl LogBuffer {
 
     pub fn clear(&mut self) {
         self.lines.clear();
+        if let Some(shown) = &mut self.shown {
+            shown.clear();
+        }
+    }
+
+    /// `/`: keep the lines the case-insensitive regex (else the plain text)
+    /// matches; empty keeps all.
+    pub fn set_filter(&mut self, text: &str) {
+        self.filter_text = text.to_string();
+        self.filter = (!text.is_empty()).then(|| {
+            let build = |p: &str| RegexBuilder::new(p).case_insensitive(true).build();
+            build(text).or_else(|_| build(&regex::escape(text))).expect("escaped regex")
+        });
+        self.rematch();
+    }
+
+    pub fn filter_text(&self) -> &str {
+        &self.filter_text
+    }
+
+    /// `!`: warnings and errors only.
+    pub fn set_errors_only(&mut self, on: bool) {
+        self.errors_only = on;
+        self.rematch();
+    }
+
+    pub fn errors_only(&self) -> bool {
+        self.errors_only
+    }
+
+    /// Lines shown: all, or those the filters keep.
+    pub fn visible_len(&self) -> usize {
+        self.shown.as_ref().map_or(self.lines.len(), VecDeque::len)
+    }
+
+    /// The `i`th shown line.
+    pub fn visible(&self, i: usize) -> Option<&LogLine> {
+        match &self.shown {
+            Some(shown) => self.lines.get(shown.get(i)? - self.dropped),
+            None => self.lines.get(i),
+        }
+    }
+
+    /// Shown lines dropped from the front so far, so a paused view can stay
+    /// on the same lines.
+    pub fn shown_dropped(&self) -> usize {
+        self.shown_dropped
+    }
+
+    fn keeps(&self, line: &LogLine) -> bool {
+        let level_ok = !self.errors_only
+            || matches!(line.level, Some((LogLevel::Error | LogLevel::Warn, _, _)));
+        level_ok && self.filter.as_ref().is_none_or(|f| f.is_match(&line.text))
+    }
+
+    /// Matches every line again after the filters changed.
+    fn rematch(&mut self) {
+        self.shown_dropped = 0;
+        self.shown = (self.filter.is_some() || self.errors_only).then(|| {
+            let dropped = self.dropped;
+            self.lines
+                .iter()
+                .enumerate()
+                .filter(|(_, l)| self.keeps(l))
+                .map(|(i, _)| dropped + i)
+                .collect()
+        });
     }
 }
 
@@ -157,6 +264,41 @@ mod tests {
     #[test]
     fn tabs_become_spaces() {
         assert_eq!(LogLine::parse("a\tb").text, "a    b");
+    }
+
+    #[test]
+    fn json_lines_take_their_level_field() {
+        let l = LogLine::parse(r#"{"ts":1,"level":"warn","msg":"slow"}"#);
+        let (level, a, b) = l.level.unwrap();
+        assert_eq!((level, &l.text[a..b]), (LogLevel::Warn, "warn"));
+    }
+
+    #[test]
+    fn filters_keep_matching_lines_and_follow_new_ones() {
+        let mut b = LogBuffer::default();
+        for l in ["INFO start", "WARN slow", "ERROR boom", "INFO done"] {
+            b.push(l);
+        }
+        b.set_errors_only(true);
+        assert_eq!(b.visible_len(), 2);
+        b.set_filter("boom");
+        assert_eq!((b.visible_len(), b.visible(0).unwrap().text.as_str()), (1, "ERROR boom"));
+        b.push("ERROR boom again");
+        assert_eq!(b.visible_len(), 2, "new lines are matched as they come");
+        b.set_filter("");
+        b.set_errors_only(false);
+        assert_eq!(b.visible_len(), 5);
+    }
+
+    #[test]
+    fn filtered_lines_drop_with_the_buffer() {
+        let mut b = LogBuffer::default();
+        b.set_filter("keep");
+        for i in 0..MAX_LINES + 2 {
+            b.push(if i < 2 { "keep early" } else { "other" });
+        }
+        assert_eq!(b.visible_len(), 0, "both kept lines were the first dropped");
+        assert_eq!(b.shown_dropped(), 2);
     }
 
     #[test]
