@@ -2,12 +2,12 @@
 source: crates/ui/src/tests.rs
 expression: text(&render(&app))
 ---
- Context:  kind-dev  <0> all          <d>     Describe  <:>      Command        
- Cluster:  kind-dev  <1> shop         <y>     YAML      </>      Filter         
- User:     kind-dev  <2> default      <l>     Logs      <?>      Help           
- k9s-rs:   0.1.0     <3> kube-system  <e>     Events    <ctrl-z> Faults         
- K8s Rev:  v1.31.0   <4> monitoring   <space> Mark      <esc>    Back           
- CPU:      12%       <5> jobs                           <ctrl-c> Quit           
+ Context:  kind-dev  <0> all          <d>      Describe  <:>      Command       
+ Cluster:  kind-dev  <1> shop         <y>      YAML      </>      Filter        
+ User:     kind-dev  <2> default      <l>      Logs      <?>      Help          
+ k9s-rs:   0.1.0     <3> kube-system  <e>      Events    <ctrl-z> Faults        
+ K8s Rev:  v1.31.0   <4> monitoring   <ctrl-d> Delete    <esc>    Back          
+ CPU:      12%       <5> jobs         <space>  Mark      <ctrl-c> Quit          
  MEM:      41%                                                                  
 ┌─────────────────────── Pods(shop)[4/12] </a> <faults> ───────────────────────┐
 │ NAME                   READY↓  STATUS            RESTARTS  IP           ›    │

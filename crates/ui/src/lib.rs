@@ -3,6 +3,7 @@
 
 mod body;
 mod crumbs;
+mod dialog;
 mod header;
 mod logs;
 mod prompt;
@@ -27,6 +28,7 @@ pub fn draw(frame: &mut Frame, app: &App, theme: &Theme) {
     }
     let body = Rect { y: area.y + top, height: area.height - top - CRUMB_ROWS, ..area };
     body::draw(frame, body, app, theme);
+    dialog::draw(frame, body, app, theme);
     if prompt > 0 {
         let area = Rect { y: area.y + HEADER_ROWS, height: PROMPT_ROWS, ..area };
         prompt::draw(frame, area, body, app, theme);

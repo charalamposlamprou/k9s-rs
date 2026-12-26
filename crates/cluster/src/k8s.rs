@@ -169,4 +169,23 @@ impl Cluster for KubeCluster {
     async fn usage(&self) -> Result<Option<Usage>> {
         quantity::usage(&self.client).await
     }
+
+    async fn delete(&self, object: &ObjectRef) -> Result<()> {
+        let kind = self.kind(&object.kind)?;
+        let uri = format!("{}/{}", watch::path(&kind, object.namespace.as_deref()), object.name);
+        let body = serde_json::to_vec(&serde_json::json!({
+            "kind": "DeleteOptions",
+            "apiVersion": "v1",
+            "propagationPolicy": "Background"
+        }))?;
+        let request = http::Request::delete(uri)
+            .header(http::header::CONTENT_TYPE, "application/json")
+            .body(body)?;
+        let _: serde_json::Value = self
+            .client
+            .request(request)
+            .await
+            .with_context(|| format!("deleting {}", object.name))?;
+        Ok(())
+    }
 }

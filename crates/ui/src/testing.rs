@@ -83,6 +83,12 @@ pub fn run(app: &mut App, fake: &cluster::fake::FakeCluster, effects: Vec<Effect
                     app.update(Event::Log(id, event));
                 }
             }
+            Effect::Delete { id, objects } => {
+                for object in &objects {
+                    block_on(fake.delete(object)).unwrap();
+                }
+                app.update(Event::Done(id, Ok(format!("Deleted {}", objects[0].name))));
+            }
             _ => {}
         }
     }

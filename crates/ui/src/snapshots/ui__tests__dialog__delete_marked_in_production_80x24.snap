@@ -1,0 +1,28 @@
+---
+source: crates/ui/src/tests.rs
+expression: text(&render(&app))
+---
+ Context:  prod-eu   <0> all          <d>      Describe  <:>      Command       
+ Cluster:  kind-dev  <1> shop         <y>      YAML      </>      Filter        
+ User:     kind-dev  <2> default      <l>      Logs      <?>      Help          
+ k9s-rs:   0.1.0     <3> kube-system  <e>      Events    <ctrl-z> Faults        
+ K8s Rev:  v1.31.0   <4> monitoring   <ctrl-d> Delete    <esc>    Back          
+ CPU:      12%       <5> jobs         <space>  Mark      <ctrl-c> Quit          
+ MEM:      41%                                                                  
+┌───────────┌────────────────────── Delete ───────────────────────┐────────────┐
+│ NAME↑     │ Delete 7 pods?                                      │      ›     │
+│✓api-7f9c6d│   shop/api-7f9c6d-2xk4q                             │0.12        │
+│✓api-7f9c6d│   shop/api-7f9c6d-9mzpt                             │0.13        │
+│✓cart-5d8b7│   shop/cart-5d8b7c-hq2lx                            │0.21        │
+│✓checkout-6│   shop/checkout-6c4f9b-lw8rd                        │0.22        │
+│✓db-0      │   shop/db-0                                         │0.30        │
+│✓gateway-84│   and 2 more                                        │0.14        │
+│✓migrate-28│                                                     │0.40        │
+│ payments-7│ prod-eu is a production context. Type 7 to confirm. │            │
+│ report-284│                                                     │0.41        │
+│ search-9c7│ > 7                                                 │0.23        │
+│ web-5f6d8c│                                                     │0.15        │
+│ web-5f6d8c│ <enter> Delete  <esc> Cancel                        │0.16        │
+│           └─────────────────────────────────────────────────────┘            │
+└──────────────────────────────────────────────────────────────────────────────┘
+ <pods>
