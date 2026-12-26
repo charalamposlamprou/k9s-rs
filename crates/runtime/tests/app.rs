@@ -1292,3 +1292,20 @@ async fn logs_filter_with_slash_and_bang() {
     assert!(!logs(&h).buffer.errors_only());
     assert_eq!(h.app.crumbs(), ["pods", "logs"], "esc cleared the filters before leaving");
 }
+
+#[tokio::test]
+async fn number_keys_pick_a_log_time_window() {
+    let mut h = Harness::demo().await;
+    h.typed("/web-5f6d8c-7").await;
+    h.press(Code::Enter).await;
+    h.typed("l").await;
+    let effects = h.app.update(Event::Key(Key::char('2')));
+    let request = effects.iter().find_map(|e| match e {
+        app::Effect::Logs { request, .. } => Some(request.clone()),
+        _ => None,
+    });
+    assert_eq!(request.and_then(|r| r.since_seconds), Some(300));
+    assert_eq!(logs(&h).since.map(|(_, l)| l), Some("5m"));
+    h.typed("0").await;
+    assert_eq!(logs(&h).since, None);
+}
