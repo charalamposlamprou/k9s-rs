@@ -17,6 +17,7 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
         Some(View::Text(t)) => text_title(t, theme),
         Some(View::Logs(l)) => crate::logs::title(l, theme),
         Some(View::Pulses(p)) => crate::pulses::title(p, theme),
+        Some(View::Xray(x)) => crate::xray::title(x, theme),
         None => Line::default(),
     };
     let block = Block::new()
@@ -45,6 +46,7 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
             frame.render_widget(Paragraph::new(lines), inner);
         }
         Some(View::Pulses(p)) => crate::pulses::draw(frame, inner, p, app.now, theme),
+        Some(View::Xray(x)) => crate::xray::draw(frame, inner, x, theme),
         None => {}
     }
 }

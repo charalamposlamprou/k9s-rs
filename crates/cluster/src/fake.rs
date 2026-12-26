@@ -13,7 +13,7 @@ use tokio_stream::wrappers::BroadcastStream;
 
 use model::feed::{
     ClusterInfo, Explained, LogEvent, LogRequest, Metric, MetricsOf, ObjectRef, Revision, Rollback,
-    Scope, Usage, WatchEvent,
+    Scope, Usage, WatchEvent, XrayNode,
 };
 use model::kinds::KindInfo;
 use model::table::Row;
@@ -214,6 +214,34 @@ impl Cluster for FakeCluster {
     async fn yaml(&self, object: &ObjectRef, _decode: bool) -> Result<String> {
         let s = self.state.lock().unwrap();
         s.yamls.get(object).cloned().ok_or_else(|| anyhow!("{} not found", object.name))
+    }
+
+    /// A small fixed tree under whatever was asked for.
+    async fn xray(
+        &self,
+        kind: &str,
+        namespace: Option<&str>,
+        name: Option<&str>,
+    ) -> Result<Vec<XrayNode>> {
+        use model::health::Health;
+        let ns = namespace.map(String::from);
+        let n = |depth, kind: &str, name: &str, info: &str, health, how: Option<&str>| XrayNode {
+            depth,
+            kind: kind.into(),
+            name: name.into(),
+            namespace: ns.clone(),
+            info: info.into(),
+            health,
+            how: how.map(String::from),
+        };
+        let root = kind.split('.').next().unwrap_or_default();
+        Ok(vec![
+            n(0, root, name.unwrap_or("api"), "1/2", Health::Warn, None),
+            n(1, "Pod", "api-1", "0/1 CrashLoopBackOff", Health::Error, None),
+            n(2, "Container", "app", "CrashLoopBackOff", Health::Error, None),
+            n(3, "Secret", "db-creds", "", Health::Ok, Some("env")),
+            n(1, "Pod", "api-2", "1/1 Running", Health::Ok, None),
+        ])
     }
 
     /// Three revisions; the newest runs.

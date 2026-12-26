@@ -6,6 +6,7 @@ mod explain;
 mod logs;
 mod quantity;
 mod watch;
+mod xray;
 mod yaml;
 
 use anyhow::{Context as _, Result, anyhow};
@@ -15,7 +16,7 @@ use kube::Client;
 use kube::config::{Config, KubeConfigOptions, Kubeconfig};
 use model::feed::{
     ClusterInfo, Explained, LogEvent, LogRequest, Metric, MetricsOf, ObjectRef, Revision, Rollback,
-    Scope, Usage, WatchEvent,
+    Scope, Usage, WatchEvent, XrayNode,
 };
 use model::kinds::{KindInfo, Registry};
 use std::path::Path;
@@ -110,6 +111,64 @@ impl KubeCluster {
             name: service.into(),
         };
         self.get(&object).await
+    }
+
+    /// The namespace's (or every namespace's) objects Xray links, each list
+    /// at most 5 s; lists that fail are named, the tree built from the rest.
+    async fn xray_lists(&self, namespace: Option<&str>) -> (xray::Lists, Vec<String>) {
+        let path = |group: &str, plural: &str| {
+            let base =
+                if group.is_empty() { "/api/v1".to_string() } else { format!("/apis/{group}") };
+            match namespace {
+                Some(ns) => format!("{base}/namespaces/{ns}/{plural}"),
+                None => format!("{base}/{plural}"),
+            }
+        };
+        let get = |group: &'static str, plural: &'static str| {
+            let uri = path(group, plural);
+            async move {
+                let wait = std::time::Duration::from_secs(5);
+                match tokio::time::timeout(wait, self.list_json(&uri)).await {
+                    Ok(Ok(items)) => Ok(items),
+                    Ok(Err(e)) => Err(format!("can't list {plural}: {}", short_error(&e))),
+                    Err(_) => Err(format!("can't list {plural}: timed out")),
+                }
+            }
+        };
+        let (pods, rs, svc, deploy, sts, ds, jobs, cj) = futures::join!(
+            get("", "pods"),
+            get("apps/v1", "replicasets"),
+            get("", "services"),
+            get("apps/v1", "deployments"),
+            get("apps/v1", "statefulsets"),
+            get("apps/v1", "daemonsets"),
+            get("batch/v1", "jobs"),
+            get("batch/v1", "cronjobs"),
+        );
+        let mut refused = Vec::new();
+        let mut take = |r: Result<Vec<serde_json::Value>, String>, kind: &str| match r {
+            Ok(mut items) => {
+                for item in &mut items {
+                    item["kind"] = kind.into();
+                }
+                items
+            }
+            Err(why) => {
+                refused.push(why);
+                Vec::new()
+            }
+        };
+        let lists = xray::Lists {
+            pods: take(pods, "Pod"),
+            replica_sets: take(rs, "ReplicaSet"),
+            services: take(svc, "Service"),
+            deployments: take(deploy, "Deployment"),
+            stateful_sets: take(sts, "StatefulSet"),
+            daemon_sets: take(ds, "DaemonSet"),
+            jobs: take(jobs, "Job"),
+            cron_jobs: take(cj, "CronJob"),
+        };
+        (lists, refused)
     }
 
     /// `items` of a list at `uri`.
@@ -402,6 +461,14 @@ fn service_target_port(svc: &serde_json::Value, pod: &serde_json::Value, port: u
     }
 }
 
+/// `forbidden`, `not found`: the server's reason without kube's wrapping.
+fn short_error(e: &anyhow::Error) -> String {
+    match e.root_cause().downcast_ref::<kube::Error>() {
+        Some(kube::Error::Api(status)) if !status.reason.is_empty() => status.reason.to_lowercase(),
+        _ => format!("{e:#}"),
+    }
+}
+
 /// The images of a pod template's containers.
 fn images(template: &serde_json::Value) -> Vec<String> {
     template["spec"]["containers"]
@@ -537,6 +604,54 @@ impl Cluster for KubeCluster {
             Vec::new()
         });
         Ok(describe::describe(&value, &events, now()))
+    }
+
+    async fn xray(
+        &self,
+        kind: &str,
+        namespace: Option<&str>,
+        name: Option<&str>,
+    ) -> Result<Vec<XrayNode>> {
+        let info = self.kind(kind)?;
+        let namespace = if info.namespaced { namespace } else { None };
+        let roots = match name {
+            Some(name) => {
+                let object = ObjectRef {
+                    kind: info.qualified(),
+                    namespace: namespace.map(String::from),
+                    name: name.into(),
+                };
+                vec![self.get(&object).await?]
+            }
+            None => {
+                let mut items = self.list_json(&watch::path(&info, namespace)).await?;
+                items.sort_by(|a, b| {
+                    a["metadata"]["name"].as_str().cmp(&b["metadata"]["name"].as_str())
+                });
+                // A list's items carry no kind.
+                for item in &mut items {
+                    item["kind"] = info.kind.clone().into();
+                }
+                items
+            }
+        };
+        let (lists, refused) = self.xray_lists(namespace).await;
+        let mut out: Vec<XrayNode> = refused
+            .into_iter()
+            .map(|why| XrayNode {
+                depth: 0,
+                kind: String::new(),
+                name: why,
+                namespace: None,
+                info: String::new(),
+                health: model::health::Health::Warn,
+                how: None,
+            })
+            .collect();
+        for root in &roots {
+            out.extend(xray::tree(root, &lists));
+        }
+        Ok(out)
     }
 
     async fn history(&self, workload: &ObjectRef) -> Result<Vec<Revision>> {

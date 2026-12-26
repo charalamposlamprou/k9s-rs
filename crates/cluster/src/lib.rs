@@ -11,7 +11,7 @@ use async_trait::async_trait;
 use futures::stream::BoxStream;
 use model::feed::{
     ClusterInfo, Explained, LogEvent, LogRequest, Metric, MetricsOf, ObjectRef, Revision, Rollback,
-    Scope, Usage, WatchEvent,
+    Scope, Usage, WatchEvent, XrayNode,
 };
 use model::kinds::KindInfo;
 
@@ -33,6 +33,15 @@ pub trait Cluster: Send + Sync {
 
     /// The object as YAML. Secret data stays base64 unless `decode`.
     async fn yaml(&self, object: &ObjectRef, decode: bool) -> Result<String>;
+
+    /// Xray trees: the object's (`name`), or one per object of the kind in
+    /// the namespace (all namespaces with `None`).
+    async fn xray(
+        &self,
+        kind: &str,
+        namespace: Option<&str>,
+        name: Option<&str>,
+    ) -> Result<Vec<XrayNode>>;
 
     /// A Deployment's, StatefulSet's or DaemonSet's revisions, newest first.
     async fn history(&self, workload: &ObjectRef) -> Result<Vec<Revision>>;

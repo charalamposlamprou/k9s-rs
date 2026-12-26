@@ -233,6 +233,12 @@ impl Runner {
                     task.abort();
                 }
             }
+            Effect::Xray { id, kind, namespace, name } => {
+                tokio::spawn(async move {
+                    let tree = cluster.xray(&kind, namespace.as_deref(), name.as_deref()).await;
+                    let _ = tx.send(Event::Xray(id, tree.map_err(|e| format!("{e:#}"))));
+                });
+            }
             Effect::History { id, object } => {
                 tokio::spawn(async move {
                     let history = cluster.history(&object).await.map_err(|e| format!("{e:#}"));

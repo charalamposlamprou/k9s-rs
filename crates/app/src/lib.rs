@@ -7,6 +7,7 @@ pub mod keys;
 pub mod layout;
 mod nodes;
 pub mod pulses;
+pub mod xray;
 
 use std::collections::HashMap;
 
@@ -63,6 +64,7 @@ pub enum Event {
     /// What `ctrl-l` would roll back to, or why it can't.
     RollbackPlan(Id, Result<Rollback, String>),
     History(Id, Result<Vec<model::feed::Revision>, String>),
+    Xray(Id, Result<Vec<model::feed::XrayNode>, String>),
     /// A workload's or service's label selector, for its pods.
     Selector(Id, Result<Option<String>, String>),
     /// A port-forward is listening, or could not start.
@@ -104,6 +106,12 @@ pub enum Effect {
     History {
         id: Id,
         object: ObjectRef,
+    },
+    Xray {
+        id: Id,
+        kind: String,
+        namespace: Option<String>,
+        name: Option<String>,
     },
     Yaml {
         id: Id,
@@ -570,6 +578,7 @@ pub enum View {
     Text(TextView),
     Logs(LogView),
     Pulses(pulses::PulsesView),
+    Xray(xray::XrayView),
 }
 
 impl View {
@@ -591,6 +600,7 @@ impl View {
             },
             View::Logs(_) => "logs".into(),
             View::Pulses(_) => "pulses".into(),
+            View::Xray(_) => "xray".into(),
         }
     }
 }
@@ -854,6 +864,10 @@ impl App {
                 vec![]
             }
             Event::Selector(id, result) => self.selector_event(id, result),
+            Event::Xray(id, result) => {
+                self.xray_event(id, result);
+                vec![]
+            }
             Event::History(id, result) => {
                 self.history_event(id, result);
                 vec![]
@@ -965,6 +979,9 @@ impl App {
                     if kind.plural != "events" {
                         hints.push(("X", "Explain"));
                     }
+                    if xray::xray_kind(&kind.plural, &kind.group) {
+                        hints.push(("x", "Xray"));
+                    }
                     if kind.group == "apps"
                         && matches!(
                             kind.plural.as_str(),
@@ -1004,6 +1021,13 @@ impl App {
                 hints
             }
             Some(View::Pulses(_)) => vec![("↑↓", "Warnings"), ("d", "Describe"), ("y", "YAML")],
+            Some(View::Xray(_)) => vec![
+                ("enter", "Describe"),
+                ("y", "YAML"),
+                ("X", "Explain"),
+                ("l", "Logs"),
+                ("r", "Refresh"),
+            ],
             None => vec![],
         }
     }
@@ -1042,7 +1066,10 @@ impl App {
                 return vec![];
             }
             Code::Char('/')
-                if matches!(self.top(), Some(View::Table(_) | View::Text(_) | View::Logs(_))) =>
+                if matches!(
+                    self.top(),
+                    Some(View::Table(_) | View::Text(_) | View::Logs(_) | View::Xray(_))
+                ) =>
             {
                 self.open_prompt(PromptMode::Filter);
                 return vec![];
@@ -1064,6 +1091,7 @@ impl App {
             Some(View::Text(_)) => self.text_key(key),
             Some(View::Logs(_)) => self.logs_key(key),
             Some(View::Pulses(_)) => self.pulses_key(key),
+            Some(View::Xray(_)) => self.xray_key(key),
             None => vec![],
         }
     }
@@ -1123,6 +1151,7 @@ impl App {
             (Code::Char('l'), false) => return self.ask_containers(ContainerUse::Logs),
             (Code::Char('p'), false) => return self.ask_containers(ContainerUse::PreviousLogs),
             (Code::Char('E'), false) => return self.open_events(),
+            (Code::Char('x'), false) => return self.open_xray_row(),
             (Code::Char('X'), false) => return self.open_text(TextKind::Explain),
             (Code::Char('e'), false) => return self.ask_edit(),
             (Code::Char('J'), false) => return self.jump_to_owner(),
@@ -1302,6 +1331,7 @@ impl App {
                 Some(View::Table(t)) => Some(t.table.filter_text().to_string()),
                 Some(View::Text(t)) => Some(t.filter.clone()),
                 Some(View::Logs(l)) => Some(l.buffer.filter_text().to_string()),
+                Some(View::Xray(x)) => Some(x.filter.clone()),
                 _ => None,
             },
             PromptMode::Command => None,
@@ -1401,6 +1431,7 @@ impl App {
         match self.stack.last_mut() {
             Some(View::Table(t)) => t.table.set_filter(text),
             Some(View::Text(t)) => t.set_filter(text),
+            Some(View::Xray(x)) => x.set_filter(text),
             Some(View::Logs(l)) => {
                 l.buffer.set_filter(text);
                 l.scroll = 0;
@@ -1441,6 +1472,7 @@ impl App {
                 return vec![];
             }
             "pulses" | "pulse" | "pu" => return self.open_pulses(),
+            "xray" | "x" => return self.xray_command(words.next(), words.next()),
             "pf" | "portforwards" | "port-forwards" => {
                 self.open_forwards();
                 return vec![];
@@ -1969,6 +2001,17 @@ impl App {
             loading: false,
         }));
         self.resize_viewports();
+    }
+
+    /// Logs of a pod's `container` (all of them with `None`), from Xray.
+    pub(crate) fn open_logs_of(
+        &mut self,
+        namespace: String,
+        pod: String,
+        container: Option<String>,
+        containers: Vec<String>,
+    ) -> Vec<Effect> {
+        self.open_logs(namespace, pod, container, containers, false)
     }
 
     /// Opens logs of `container`, or of every container when `None`.
@@ -2674,6 +2717,7 @@ const HELP: [(&str, HelpFirst, &[&str]); 3] = [
             "  t              on a cronjob: run it now (asks first)",
             "  ctrl-l         on a deployment: roll back to the revision before",
             "  h              on a deployment, statefulset, daemonset: its revisions",
+            "  x              xray: how the object relates, as a tree (:xray <kind> [ns|all])",
             "  b              on a pvc: browse it read-only in a helper pod",
             "  0-9            namespace: all, the recent ones",
         ],
