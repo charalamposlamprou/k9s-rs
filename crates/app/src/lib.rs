@@ -501,7 +501,12 @@ impl App {
                 }
                 self.discovered = true;
                 let view = self.default_view.clone();
-                self.command(&view)
+                let mut effects = self.command(&view);
+                // A first view that names nothing still opens something.
+                if self.stack.is_empty() {
+                    effects.extend(self.command("pods"));
+                }
+                effects
             }
             Event::Discovered(Err(e)) => {
                 self.flash_error(format!("discovery failed: {e}"));

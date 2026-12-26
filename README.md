@@ -50,6 +50,7 @@ k9s-rs -n shop              # start in a namespace
 k9s-rs -A                   # start in all namespaces
 k9s-rs --readonly           # never change the cluster
 k9s-rs ctx                  # pick a context first
+k9s-rs deploy -A            # open deployments first, in all namespaces
 ```
 
 With `k9s-rs ctx`, or when the kubeconfig has no usable current context,

@@ -7,6 +7,11 @@ pub struct Cli {
     #[command(subcommand)]
     pub command: Option<Command>,
 
+    /// The view to open first: any resource name, short name or alias, e.g.
+    /// `deploy` (default: the config's `view`, else pods).
+    #[arg(value_name = "RESOURCE")]
+    pub resource: Option<String>,
+
     /// Kubeconfig context to use instead of the current one.
     #[arg(long, global = true)]
     pub context: Option<String>,
@@ -53,6 +58,14 @@ mod tests {
         let cli = Cli::parse_from(["k9s-rs", "ctx", "--readonly"]);
         assert_eq!(cli.command, Some(Command::Ctx));
         assert!(cli.readonly);
+    }
+
+    #[test]
+    fn a_resource_opens_first() {
+        let cli = Cli::parse_from(["k9s-rs", "deploy", "-A"]);
+        assert_eq!((cli.resource.as_deref(), cli.all_namespaces), (Some("deploy"), true));
+        assert_eq!(cli.command, None);
+        assert_eq!(Cli::parse_from(["k9s-rs", "ctx"]).resource, None, "ctx is the subcommand");
     }
 
     #[test]
