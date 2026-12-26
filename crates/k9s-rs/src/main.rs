@@ -26,7 +26,7 @@ fn main() -> ExitCode {
     let runtime = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
         Ok(rt) => rt,
         Err(e) => {
-            eprintln!("k9s-rs: {e}");
+            report(&e.to_string());
             return ExitCode::FAILURE;
         }
     };
@@ -37,43 +37,79 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             tracing::error!("{e:#}");
-            eprintln!("k9s-rs: {e:#}");
+            report(&format!("{e:#}"));
             ExitCode::FAILURE
         }
     }
 }
 
+/// An error on stderr; never panics, even with stderr gone.
+fn report(message: &str) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr(), "k9s-rs: {message}");
+}
+
 async fn run(cli: Cli) -> Result<()> {
-    let config = match config::default_path() {
-        Some(path) => config::load(&path)?,
-        None => config::Config::default(),
+    let (config, mut notice) = match config::default_path() {
+        Some(path) => config::load(&path),
+        None => (config::Config::default(), None),
     };
-    let theme = config.theme()?;
-    let cluster = KubeCluster::connect(cli.context.as_deref()).await?;
-    let (contexts, _) = k8s::contexts().unwrap_or_default();
-    let context = cluster.context().to_string();
+    let theme = config.theme().unwrap_or_else(|e| {
+        notice = Some(format!("config: {e:#}"));
+        ui::Theme::default()
+    });
+    if let Some(notice) = &notice {
+        tracing::warn!("{notice}");
+    }
+    let (cluster, contexts, context, default_namespace, connect) = if cli.demo {
+        demo()
+    } else {
+        let cluster = KubeCluster::connect(cli.context.as_deref()).await?;
+        let (contexts, _) = k8s::contexts().unwrap_or_default();
+        let context = cluster.context().to_string();
+        let namespace = cluster.default_namespace().to_string();
+        let connect: Connect = Arc::new(|context| {
+            Box::pin(async move {
+                let cluster = KubeCluster::connect(Some(&context)).await?;
+                Ok(Arc::new(cluster) as Arc<dyn Cluster>)
+            })
+        });
+        (Arc::new(cluster) as Arc<dyn Cluster>, contexts, context, namespace, connect)
+    };
     let startup = Startup {
         contexts,
-        namespace: config.namespace(&cli, &context, cluster.default_namespace()),
+        namespace: config.namespace(&cli, &context, &default_namespace),
         context,
         readonly: cli.readonly || config.readonly,
         readonly_contexts: config.readonly_contexts(),
         aliases: config.aliases.clone().into_iter().collect(),
         view: config.view.clone().unwrap_or_else(|| "pods".into()),
         favourites: config.favourites.clone(),
+        notice,
     };
-    let connect: Connect = Arc::new(|context| {
-        Box::pin(async move {
-            let cluster = KubeCluster::connect(Some(&context)).await?;
-            Ok(Arc::new(cluster) as Arc<dyn Cluster>)
-        })
-    });
     let (events_tx, events) = tokio::sync::mpsc::unbounded_channel();
-    let runner = Runner::new(Arc::new(cluster), connect, events_tx.clone());
+    let runner = Runner::new(cluster, connect, events_tx.clone());
     let (app, first) = App::new(startup);
 
-    let mut terminal = ratatui::init();
+    let mut terminal = ratatui::try_init()?;
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        term::restore();
+        default_hook(info);
+    }));
     let result = term::run(&mut terminal, app, runner, first, events_tx, events, theme).await;
-    ratatui::restore();
+    term::restore();
+    // Dropping the terminal would show the cursor again and `eprintln!` when
+    // that fails, which panics once the terminal is gone. restore() already
+    // showed it.
+    std::mem::forget(terminal);
     result
+}
+
+/// The built-in demo cluster, standing in for every context.
+fn demo() -> (Arc<dyn Cluster>, Vec<String>, String, String, Connect) {
+    let connect: Connect =
+        Arc::new(|_| Box::pin(async { Ok(Arc::new(cluster::fake::demo()) as Arc<dyn Cluster>) }));
+    let contexts = vec!["kind-dev".to_string(), "prod-eu".to_string()];
+    (Arc::new(cluster::fake::demo()), contexts, "kind-dev".into(), "shop".into(), connect)
 }

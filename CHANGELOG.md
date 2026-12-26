@@ -47,4 +47,10 @@ All notable changes to this project are documented here. The format follows
   row for the events about that object.
 - Config file `~/.config/k9s-rs/config.toml`: aliases, default namespace
   and view, namespace favourites, per-context read-only and namespace, and
-  a skin of 256-colour indexes. Read-only shows on the crumbs line.
+  a skin of 256-colour indexes. Read-only shows on the crumbs line. A bad
+  or unknown config is a warning on start, never a failure.
+
+### Fixed
+- Exiting after the terminal went away aborted: giving the terminal back
+  printed with `eprintln!`, which panics on a dead terminal. A pty test
+  now covers quitting and hang-ups.

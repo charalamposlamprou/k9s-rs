@@ -19,6 +19,8 @@ pub type Id = u64;
 const MAX_FAVOURITES: usize = 5;
 /// Ticks (seconds) a flash message stays.
 const FLASH_TICKS: u64 = 5;
+/// Ticks a start-up notice stays.
+const NOTICE_TICKS: u64 = 15;
 /// Ticks between metrics refreshes.
 const USAGE_TICKS: u64 = 30;
 
@@ -92,6 +94,8 @@ pub struct Startup {
     /// The kind opened first, e.g. `pods`.
     pub view: String,
     pub favourites: Vec<String>,
+    /// Shown as a warning when the app starts, e.g. a config problem.
+    pub notice: Option<String>,
 }
 
 // One per view on the stack; boxing would buy nothing.
@@ -329,6 +333,9 @@ impl App {
         };
         for ns in startup.favourites.iter().rev().chain(startup.namespace.iter()) {
             app.remember(ns);
+        }
+        if let Some(notice) = startup.notice {
+            app.flash = Some(Flash { text: notice, level: Level::Warn, expires: NOTICE_TICKS });
         }
         (app, vec![Effect::Info, Effect::Discover, Effect::Usage])
     }
