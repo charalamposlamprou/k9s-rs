@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-26
+
 ### Changed
 - Keys follow kpilot: `E` for an object's events (was `e`, kept free for
   edit), `p` for a pod's previous logs, `g` / `G` for first and last, and
@@ -106,7 +108,8 @@ All notable changes to this project are documented here. The format follows
   that carry response bodies or headers are capped whatever `K9SRS_LOG`
   says.
 
-[Unreleased]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/charalamposlamprou/k9s-rs/releases/tag/v0.1.0
