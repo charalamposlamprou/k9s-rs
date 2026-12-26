@@ -234,6 +234,12 @@ impl Runner {
                     task.abort();
                 }
             }
+            Effect::Drift { id, app, object } => {
+                tokio::spawn(async move {
+                    let lines = cluster.drift(&app, &object).await.map(|l| l.join("\n"));
+                    let _ = tx.send(Event::Text(id, lines.map_err(|e| format!("{e:#}"))));
+                });
+            }
             Effect::AppHistory { id, app } => {
                 tokio::spawn(async move {
                     let history = cluster.app_history(&app).await.map_err(|e| format!("{e:#}"));

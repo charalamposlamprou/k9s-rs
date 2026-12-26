@@ -1719,3 +1719,24 @@ async fn h_on_an_app_lists_deploys_and_c_copies_the_compare_link() {
         [app::Effect::Copy("https://github.com/example/shop-config/commit/75e500a1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f7".into())]
     );
 }
+
+#[tokio::test]
+async fn d_on_an_apps_resource_shows_its_drift_and_diff_says_where_it_works() {
+    let mut h = Harness::demo().await;
+    h.command("diff").await;
+    assert_eq!(
+        h.app.flash.as_ref().unwrap().text,
+        ":diff works on an Argo CD app's resources (enter on an app)"
+    );
+    h.command("app argocd").await;
+    h.press(Code::Enter).await;
+    h.typed("/Deploy").await;
+    h.press(Code::Enter).await;
+    h.typed("D").await;
+    assert_eq!(h.app.crumbs(), ["applications", "resources", "drift"]);
+    let Some(app::View::Text(t)) = h.app.stack.last() else { panic!("a text view") };
+    assert_eq!(t.lines[0], "drift: web · 1 field changed outside git");
+    h.typed("r").await;
+    let Some(app::View::Text(t)) = h.app.stack.last() else { panic!("a text view") };
+    assert!(!t.loading && t.lines.len() == 5);
+}

@@ -22,6 +22,7 @@ pub fn lines<'a>(view: &'a TextView, rows: usize, theme: &Theme) -> Vec<Line<'a>
             TextKind::Explain => explain_line(line, theme),
             TextKind::Helm => yaml_line(line, theme),
             TextKind::Config | TextKind::WhatsNew => help_line(line, theme),
+            TextKind::Drift => drift_line(line, theme),
         })
         .collect()
 }
@@ -67,6 +68,20 @@ fn explain_line<'a>(line: &'a str, theme: &Theme) -> Line<'a> {
         return Line::styled(format!(" {line}"), Theme::bold(theme.title));
     }
     Line::from(vec![Span::raw(" ")].into_iter().chain(words(line, theme)).collect::<Vec<_>>())
+}
+
+/// `-` what Argo CD applied, `+` what is live, the title and paths bold.
+fn drift_line<'a>(line: &'a str, theme: &Theme) -> Line<'a> {
+    if line.starts_with("- ") {
+        return Line::styled(format!(" {line}"), Theme::fg(theme.error));
+    }
+    if line.starts_with("+ ") {
+        return Line::styled(format!(" {line}"), Theme::fg(theme.ok));
+    }
+    if !line.is_empty() && !line.starts_with(' ') {
+        return Line::styled(format!(" {line}"), Theme::bold(theme.title));
+    }
+    Line::raw(format!(" {line}"))
 }
 
 fn yaml_line<'a>(line: &'a str, theme: &Theme) -> Line<'a> {

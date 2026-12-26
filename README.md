@@ -201,6 +201,25 @@ previous deploy of a different revision (same repo), else the commit link;
 `git@host:` and `ssh://` URLs, credentials dropped); for a chart, a digest or
 another host the revision itself is copied, saying why.
 
+`D` on a resource among an app's resources (or `:diff`) shows what changed
+outside git: each field Argo CD set whose live value differs, with what Argo
+CD applied (`-`) and what it is now (`+`), compared with the record its apply
+leaves on the object (`kubectl.kubernetes.io/last-applied-configuration`), so
+no Argo CD login is needed:
+
+```
+spec.template.spec.containers[name=web].image
+-  nginx:1.27-alpine      (what Argo CD applied)
++  nginx:1.28-alpine      (live now)
+```
+
+Only fields Argo CD set count (defaults the API server added aren't drift,
+nor `500m` against `0.5`, nor containers in another order, nor the app's
+`ignoreDifferences` JSON pointers). A Secret's values are never shown, only
+which fields changed. Without a record (server-side apply, Replace) it says
+there's nothing to compare; a resource not created yet says so. `r` compares
+again.
+
 When `rollouts.argoproj.io` is served, `:rollouts` (or `:ro`) lists Argo
 Rollouts: STRATEGY, STATUS (Paused amber, Degraded red), the canary's STEP and
 WEIGHT, READY and IMAGE. `enter` shows a Rollout's pods, as for a Deployment.

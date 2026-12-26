@@ -361,3 +361,276 @@ mod tests {
         assert_eq!(short_revision("v1.2.0"), "v1.2.0");
     }
 }
+
+/// One field Argo CD set whose live value differs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Change {
+    /// `spec.template.spec.containers[name=web].image`.
+    pub path: String,
+    pub applied: String,
+    pub live: String,
+}
+
+const RECORD: &str = "kubectl.kubernetes.io/last-applied-configuration";
+
+/// What changed outside git: the fields in Argo CD's apply record whose
+/// live value differs, skipping JSON pointers the app ignores. `Err` says
+/// why there is nothing to compare.
+pub fn drift(live: &Value, ignore: &[String]) -> Result<Vec<Change>, String> {
+    let record = live["metadata"]["annotations"][RECORD]
+        .as_str()
+        .ok_or("no apply record on it (server-side apply or Replace): nothing to compare")?;
+    let applied: Value =
+        serde_json::from_str(record).map_err(|_| "its apply record doesn't parse".to_string())?;
+    let mut out = Vec::new();
+    walk(&applied, live, "", "", ignore, &mut out);
+    Ok(out)
+}
+
+/// `path` is shown; `pointer` is the JSON pointer matched against ignores.
+fn walk(
+    applied: &Value,
+    live: &Value,
+    path: &str,
+    pointer: &str,
+    ignore: &[String],
+    out: &mut Vec<Change>,
+) {
+    if ignore.iter().any(|i| pointer == i || pointer.starts_with(&format!("{i}/"))) {
+        return;
+    }
+    match applied {
+        Value::Object(map) => {
+            for (k, v) in map {
+                if path.is_empty() && matches!(k.as_str(), "status" | "apiVersion" | "kind") {
+                    continue;
+                }
+                if path == "metadata" && k == "annotations" {
+                    // Argo CD's own and the record itself aren't drift.
+                    let mut v = v.clone();
+                    if let Some(m) = v.as_object_mut() {
+                        m.remove(RECORD);
+                        m.remove("argocd.argoproj.io/tracking-id");
+                    }
+                    walk(
+                        &v,
+                        &live[k],
+                        &join(path, k),
+                        &format!("{pointer}/{}", escape(k)),
+                        ignore,
+                        out,
+                    );
+                    continue;
+                }
+                let child_path = join(path, k);
+                walk(
+                    v,
+                    &live[k.as_str()],
+                    &child_path,
+                    &format!("{pointer}/{}", escape(k)),
+                    ignore,
+                    out,
+                );
+            }
+        }
+        Value::Array(items) if items.iter().all(|i| i["name"].is_string()) && !items.is_empty() => {
+            // Lists of named things: matched by name, whatever their order.
+            for item in items {
+                let name = item["name"].as_str().unwrap_or_default();
+                let (index, found) = live
+                    .as_array()
+                    .and_then(|l| {
+                        l.iter().enumerate().find(|(_, x)| x["name"].as_str() == Some(name))
+                    })
+                    .map_or((0, &Value::Null), |(i, x)| (i, x));
+                if found.is_null() {
+                    out.push(Change {
+                        path: format!("{path}[name={name}]"),
+                        applied: show(item),
+                        live: "(none)".into(),
+                    });
+                    continue;
+                }
+                walk(
+                    item,
+                    found,
+                    &format!("{path}[name={name}]"),
+                    &format!("{pointer}/{index}"),
+                    ignore,
+                    out,
+                );
+            }
+        }
+        _ => {
+            if !same(applied, live, path) {
+                out.push(Change {
+                    path: path.to_string(),
+                    applied: show(applied),
+                    live: show(live),
+                });
+            }
+        }
+    }
+}
+
+/// Equal, or the same quantity (`500m` and `0.5`, `1Gi` and `1024Mi`).
+fn same(applied: &Value, live: &Value, path: &str) -> bool {
+    if applied == live {
+        return true;
+    }
+    let (Some(a), Some(l)) = (scalar(applied), scalar(live)) else { return false };
+    if a == l {
+        return true;
+    }
+    if path.contains("resources.") {
+        if let (Some(x), Some(y)) = (super::quantity::cpu(&a), super::quantity::cpu(&l)) {
+            return (x - y).abs() < 1e-9;
+        }
+        if let (Some(x), Some(y)) = (super::quantity::bytes(&a), super::quantity::bytes(&l)) {
+            return (x - y).abs() < 0.5;
+        }
+    }
+    false
+}
+
+fn scalar(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        Value::Bool(b) => Some(b.to_string()),
+        _ => None,
+    }
+}
+
+fn show(v: &Value) -> String {
+    match v {
+        Value::Null => "(none)".into(),
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    }
+}
+
+fn join(path: &str, key: &str) -> String {
+    if path.is_empty() { key.to_string() } else { format!("{path}.{key}") }
+}
+
+fn escape(key: &str) -> String {
+    key.replace('~', "~0").replace('/', "~1")
+}
+
+/// The JSON pointers an app's `ignoreDifferences` leave out for an object.
+pub fn ignored(
+    app: &Value,
+    group: &str,
+    kind: &str,
+    namespace: Option<&str>,
+    name: &str,
+) -> Vec<String> {
+    app["spec"]["ignoreDifferences"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|d| {
+            s(d, &["group"]) == group
+                && s(d, &["kind"]) == kind
+                && (s(d, &["name"]).is_empty() || s(d, &["name"]) == name)
+                && (s(d, &["namespace"]).is_empty() || Some(s(d, &["namespace"])) == namespace)
+        })
+        .flat_map(|d| d["jsonPointers"].as_array().cloned().unwrap_or_default())
+        .filter_map(|p| p.as_str().map(String::from))
+        .collect()
+}
+
+/// The drift document: a title with the count, then each field with what
+/// Argo CD applied and what it is now. A Secret's values are never shown.
+pub fn drift_lines(what: &str, secret: bool, result: Result<Vec<Change>, String>) -> Vec<String> {
+    let changes = match result {
+        Ok(changes) => changes,
+        Err(why) => return vec![format!("drift: {what}"), String::new(), why],
+    };
+    let n = changes.len();
+    let mut out = vec![format!(
+        "drift: {what} · {n} field{} changed outside git",
+        if n == 1 { "" } else { "s" }
+    )];
+    if changes.is_empty() {
+        out.push(String::new());
+        out.push("Nothing changed outside git: every field Argo CD set is as applied.".into());
+    }
+    for c in changes {
+        out.push(String::new());
+        out.push(c.path);
+        if secret {
+            out.push("   (a Secret: the values aren't shown)".into());
+        } else {
+            out.push(format!("-  {}      (what Argo CD applied)", c.applied));
+            out.push(format!("+  {}      (live now)", c.live));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod drift_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn live(applied: Value, live_spec: Value) -> Value {
+        json!({
+            "metadata": {"name": "web", "annotations": {RECORD: applied.to_string(), "deployment.kubernetes.io/revision": "3"}},
+            "spec": live_spec
+        })
+    }
+
+    #[test]
+    fn only_fields_argo_set_count_and_containers_match_by_name() {
+        let applied = json!({"apiVersion": "apps/v1", "kind": "Deployment", "metadata": {"name": "web"},
+        "spec": {"replicas": 2, "template": {"spec": {"containers": [
+            {"name": "web", "image": "web:1", "resources": {"requests": {"cpu": "500m", "memory": "1Gi"}}},
+            {"name": "side", "image": "side:1"}
+        ]}}}});
+        let now = live(
+            applied,
+            json!({"replicas": 5, "revisionHistoryLimit": 10, "template": {"spec": {"containers": [
+                {"name": "side", "image": "side:1"},
+                {"name": "web", "image": "nginx:1.27", "imagePullPolicy": "IfNotPresent", "resources": {"requests": {"cpu": "0.5", "memory": "1024Mi"}}}
+            ]}}}),
+        );
+        let changes = drift(&now, &[]).unwrap();
+        let paths: Vec<&str> = changes.iter().map(|c| c.path.as_str()).collect();
+        assert_eq!(paths, ["spec.replicas", "spec.template.spec.containers[name=web].image"]);
+        assert_eq!(
+            (changes[1].applied.as_str(), changes[1].live.as_str()),
+            ("web:1", "nginx:1.27")
+        );
+        let ignoring = drift(&now, &["/spec/replicas".to_string()]).unwrap();
+        assert_eq!(ignoring.len(), 1, "ignoreDifferences leaves replicas out");
+    }
+
+    #[test]
+    fn without_a_record_there_is_nothing_to_compare() {
+        assert!(drift(&json!({"metadata": {}}), &[]).unwrap_err().contains("nothing to compare"));
+    }
+
+    #[test]
+    fn secret_values_are_never_shown() {
+        let c = vec![Change {
+            path: "data.password".into(),
+            applied: "aHVudGVy".into(),
+            live: "b3RoZXI=".into(),
+        }];
+        let lines = drift_lines("Secret shop/db", true, Ok(c));
+        assert_eq!(lines[0], "drift: Secret shop/db · 1 field changed outside git");
+        assert!(!lines.iter().any(|l| l.contains("aHVudGVy") || l.contains("b3RoZXI=")));
+    }
+
+    #[test]
+    fn ignore_differences_are_matched_by_kind_and_name() {
+        let app = json!({"spec": {"ignoreDifferences": [
+            {"group": "apps", "kind": "Deployment", "jsonPointers": ["/spec/replicas"]},
+            {"group": "", "kind": "ConfigMap", "name": "other", "jsonPointers": ["/data"]}
+        ]}});
+        assert_eq!(ignored(&app, "apps", "Deployment", Some("shop"), "web"), ["/spec/replicas"]);
+        assert!(ignored(&app, "", "ConfigMap", Some("shop"), "web").is_empty());
+    }
+}
