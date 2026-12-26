@@ -22,7 +22,7 @@ expression: text(&render(&app))
 │   :ctx           contexts                                                    │
 │   :ns            namespaces                                                  │
 │   d  y           describe, YAML                                              │
+│   l              logs of a pod                                               │
 │   0-5            namespace: all, favourites                                  │
-│                                                                              │
 └──────────────────────────────────────────────────────────────────────────────┘
  <pods> <help>

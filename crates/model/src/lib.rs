@@ -5,4 +5,5 @@ pub mod columns;
 pub mod feed;
 pub mod health;
 pub mod kinds;
+pub mod logs;
 pub mod table;

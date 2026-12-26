@@ -2,13 +2,14 @@
 
 mod describe;
 mod discovery;
+mod logs;
 mod quantity;
 mod watch;
 mod yaml;
 
 use anyhow::{Context as _, Result, anyhow};
 use async_trait::async_trait;
-use futures::stream::{self, BoxStream, StreamExt};
+use futures::stream::BoxStream;
 use kube::Client;
 use kube::config::{Config, KubeConfigOptions, Kubeconfig};
 use model::feed::{ClusterInfo, LogEvent, LogRequest, ObjectRef, Usage, WatchEvent};
@@ -157,12 +158,12 @@ impl Cluster for KubeCluster {
         Ok(yaml::to_yaml(self.get(object).await?, decode))
     }
 
-    async fn containers(&self, _namespace: &str, _pod: &str) -> Result<Vec<String>> {
-        Err(anyhow!("containers are not implemented yet"))
+    async fn containers(&self, namespace: &str, pod: &str) -> Result<Vec<String>> {
+        logs::containers(self.client.clone(), namespace, pod).await
     }
 
-    fn logs(&self, _request: LogRequest) -> BoxStream<'static, LogEvent> {
-        stream::iter([LogEvent::Stale("logs are not implemented yet".into())]).boxed()
+    fn logs(&self, request: LogRequest) -> BoxStream<'static, LogEvent> {
+        logs::logs(self.client.clone(), request)
     }
 
     async fn usage(&self) -> Result<Option<Usage>> {

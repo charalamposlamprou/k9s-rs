@@ -5,8 +5,9 @@
 pub mod keys;
 pub mod layout;
 
-use model::feed::{ClusterInfo, ObjectRef, Usage, WatchEvent};
+use model::feed::{ClusterInfo, LogEvent, LogRequest, ObjectRef, Usage, WatchEvent};
 use model::kinds::{KindInfo, Registry, Suggestion};
+use model::logs::LogBuffer;
 use model::table::{Row, Table};
 
 use keys::{Code, Key};
@@ -37,6 +38,8 @@ pub enum Event {
     Discovered(Result<Vec<KindInfo>, String>),
     Watch(Id, WatchEvent),
     Text(Id, Result<String, String>),
+    Containers(Id, Result<Vec<String>, String>),
+    Log(Id, LogEvent),
     ContextSwitched(Result<(), String>),
 }
 
@@ -45,10 +48,31 @@ pub enum Effect {
     Discover,
     Info,
     Usage,
-    Watch { id: Id, kind: KindInfo, namespace: Option<String> },
-    Unwatch(Id),
-    Describe { id: Id, object: ObjectRef },
-    Yaml { id: Id, object: ObjectRef, decode: bool },
+    Watch {
+        id: Id,
+        kind: KindInfo,
+        namespace: Option<String>,
+    },
+    /// Stops a watch or a log stream.
+    Stop(Id),
+    Containers {
+        id: Id,
+        namespace: String,
+        pod: String,
+    },
+    Logs {
+        id: Id,
+        request: LogRequest,
+    },
+    Describe {
+        id: Id,
+        object: ObjectRef,
+    },
+    Yaml {
+        id: Id,
+        object: ObjectRef,
+        decode: bool,
+    },
     SwitchContext(String),
     Quit,
 }
@@ -69,8 +93,17 @@ pub struct Startup {
 
 #[derive(Debug, Clone)]
 pub enum Source {
-    Kind { kind: KindInfo, namespace: Option<String>, watch: Id },
+    Kind {
+        kind: KindInfo,
+        namespace: Option<String>,
+        watch: Id,
+    },
     Contexts,
+    /// Picking a container for logs.
+    Containers {
+        namespace: String,
+        pod: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -87,7 +120,7 @@ impl TableView {
     pub fn kind(&self) -> Option<&KindInfo> {
         match &self.source {
             Source::Kind { kind, .. } => Some(kind),
-            Source::Contexts => None,
+            _ => None,
         }
     }
 
@@ -103,7 +136,7 @@ impl TableView {
     fn watch_id(&self) -> Option<Id> {
         match self.source {
             Source::Kind { watch, .. } => Some(watch),
-            Source::Contexts => None,
+            _ => None,
         }
     }
 }
@@ -128,12 +161,50 @@ pub struct TextView {
     pub decoded: bool,
 }
 
+/// Lines to start a log view with.
+const LOG_TAIL: i64 = 1000;
+
+#[derive(Debug, Clone)]
+pub struct LogView {
+    pub id: Id,
+    pub namespace: String,
+    pub pod: String,
+    pub container: String,
+    /// The pod has other containers to pick from.
+    pub several: bool,
+    pub buffer: LogBuffer,
+    /// Keep the newest lines in view.
+    pub follow: bool,
+    pub wrap: bool,
+    pub timestamps: bool,
+    /// The previous run of a restarted container.
+    pub previous: bool,
+    /// Index of the top line when not following.
+    pub scroll: usize,
+    pub stale: Option<String>,
+    pub ended: bool,
+}
+
+impl LogView {
+    fn request(&self) -> LogRequest {
+        LogRequest {
+            namespace: self.namespace.clone(),
+            pod: self.pod.clone(),
+            container: Some(self.container.clone()),
+            follow: !self.previous,
+            previous: self.previous,
+            tail: Some(LOG_TAIL),
+        }
+    }
+}
+
 // A handful of views sit on the stack; boxing would buy nothing.
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone)]
 pub enum View {
     Table(TableView),
     Text(TextView),
+    Logs(LogView),
 }
 
 impl View {
@@ -143,12 +214,14 @@ impl View {
             View::Table(t) => match &t.source {
                 Source::Kind { kind, .. } => kind.plural.clone(),
                 Source::Contexts => "contexts".into(),
+                Source::Containers { .. } => "containers".into(),
             },
             View::Text(t) => match t.kind {
                 TextKind::Describe => "describe".into(),
                 TextKind::Yaml => "yaml".into(),
                 TextKind::Help => "help".into(),
             },
+            View::Logs(_) => "logs".into(),
         }
     }
 }
@@ -211,6 +284,8 @@ pub struct App {
     /// The last namespaced kind browsed, reopened after picking a namespace.
     last_kind: String,
     next_id: Id,
+    /// A containers request for `l`: (id, namespace, pod).
+    pending_containers: Option<(Id, String, String)>,
     ticks: u64,
     discovered: bool,
 }
@@ -237,6 +312,7 @@ impl App {
             aliases: startup.aliases,
             last_kind: startup.view,
             next_id: 1,
+            pending_containers: None,
             ticks: 0,
             discovered: false,
         };
@@ -300,6 +376,11 @@ impl App {
                 self.text_event(id, result);
                 vec![]
             }
+            Event::Containers(id, result) => self.containers_event(id, result),
+            Event::Log(id, event) => {
+                self.log_event(id, event);
+                vec![]
+            }
             Event::ContextSwitched(Ok(())) => {
                 self.discovered = false;
                 self.flash_info(format!("Switched to {}", self.info.context));
@@ -342,10 +423,14 @@ impl App {
         match self.stack.last() {
             Some(View::Table(t)) => match &t.source {
                 Source::Contexts => vec![("enter", "Switch")],
+                Source::Containers { .. } => vec![("enter", "Logs")],
                 Source::Kind { kind, .. }
                     if kind.plural == "namespaces" && kind.group.is_empty() =>
                 {
                     vec![("enter", "Use"), ("d", "Describe"), ("y", "YAML")]
+                }
+                Source::Kind { kind, .. } if is_pods(kind) => {
+                    vec![("d", "Describe"), ("y", "YAML"), ("l", "Logs"), ("space", "Mark")]
                 }
                 Source::Kind { .. } => {
                     vec![("d", "Describe"), ("y", "YAML"), ("space", "Mark")]
@@ -358,6 +443,19 @@ impl App {
                 if secret {
                     hints.push(("x", if t.decoded { "Encode" } else { "Decode" }));
                 }
+                hints
+            }
+            Some(View::Logs(l)) => {
+                let mut hints = vec![
+                    ("f", if l.follow { "Pause" } else { "Follow" }),
+                    ("w", "Wrap"),
+                    ("t", "Timestamps"),
+                    ("p", if l.previous { "Current" } else { "Previous" }),
+                ];
+                if l.several {
+                    hints.push(("c", "Container"));
+                }
+                hints.push(("↑↓", "Scroll"));
                 hints
             }
             None => vec![],
@@ -403,6 +501,7 @@ impl App {
         match self.stack.last() {
             Some(View::Table(_)) => self.table_key(key),
             Some(View::Text(_)) => self.text_key(key),
+            Some(View::Logs(_)) => self.logs_key(key),
             None => vec![],
         }
     }
@@ -437,6 +536,7 @@ impl App {
             (Code::Enter, _) => return self.enter(),
             (Code::Char('d'), false) => return self.open_text(TextKind::Describe),
             (Code::Char('y'), false) => return self.open_text(TextKind::Yaml),
+            (Code::Char('l'), false) => return self.ask_containers(),
             (Code::Esc, _) => {
                 if !t.filter_text().is_empty() {
                     t.set_filter("");
@@ -712,7 +812,166 @@ impl App {
                 let last = self.last_kind.clone();
                 self.command(&last)
             }
+            Source::Containers { namespace, pod } => {
+                let several = view.table.total() > 1;
+                let (namespace, pod, container) =
+                    (namespace.clone(), pod.clone(), row.name.clone());
+                self.open_logs(namespace, pod, container, several)
+            }
             Source::Kind { .. } => self.open_text(TextKind::Describe),
+        }
+    }
+
+    // ----- logs -----
+
+    /// `l` on a pod: find its containers first.
+    fn ask_containers(&mut self) -> Vec<Effect> {
+        let Some(View::Table(view)) = self.stack.last() else { return vec![] };
+        let (Some(kind), Some(row)) = (view.kind(), view.table.selected()) else { return vec![] };
+        if !is_pods(kind) {
+            return vec![];
+        }
+        let namespace = row.namespace.clone().unwrap_or_default();
+        let pod = row.name.clone();
+        let id = self.next_id();
+        self.pending_containers = Some((id, namespace.clone(), pod.clone()));
+        vec![Effect::Containers { id, namespace, pod }]
+    }
+
+    fn containers_event(&mut self, id: Id, result: Result<Vec<String>, String>) -> Vec<Effect> {
+        let Some((pending, namespace, pod)) = self.pending_containers.take() else { return vec![] };
+        if pending != id {
+            self.pending_containers = Some((pending, namespace, pod));
+            return vec![];
+        }
+        match result {
+            Err(e) => {
+                self.flash_error(format!("containers of {pod}: {e}"));
+                vec![]
+            }
+            Ok(containers) if containers.is_empty() => {
+                self.flash_error(format!("{pod} has no containers"));
+                vec![]
+            }
+            Ok(mut containers) if containers.len() == 1 => {
+                let container = containers.remove(0);
+                self.open_logs(namespace, pod, container, false)
+            }
+            Ok(containers) => {
+                self.push_container_picker(namespace, pod, containers);
+                vec![]
+            }
+        }
+    }
+
+    fn push_container_picker(&mut self, namespace: String, pod: String, containers: Vec<String>) {
+        let mut table = Table::new(vec!["NAME".to_string()]);
+        let rows =
+            containers.into_iter().map(|c| Row::new(c.clone(), None, c.clone(), vec![c])).collect();
+        table.apply(rows, &[]);
+        let source = Source::Containers { namespace, pod };
+        self.stack.push(View::Table(TableView { source, table, stale: None, loading: false }));
+        self.resize_viewports();
+    }
+
+    fn open_logs(
+        &mut self,
+        namespace: String,
+        pod: String,
+        container: String,
+        several: bool,
+    ) -> Vec<Effect> {
+        let id = self.next_id();
+        let view = LogView {
+            id,
+            namespace,
+            pod,
+            container,
+            several,
+            buffer: LogBuffer::default(),
+            follow: true,
+            wrap: false,
+            timestamps: false,
+            previous: false,
+            scroll: 0,
+            stale: None,
+            ended: false,
+        };
+        let request = view.request();
+        self.stack.push(View::Logs(view));
+        vec![Effect::Logs { id, request }]
+    }
+
+    fn logs_key(&mut self, key: Key) -> Vec<Effect> {
+        let rows = layout::body_inner_rows(self.height, false) as usize;
+        let Some(View::Logs(view)) = self.stack.last_mut() else { return vec![] };
+        let last_top = view.buffer.len().saturating_sub(rows);
+        let scroll = |v: &mut LogView, delta: isize| {
+            let from = if v.follow { last_top } else { v.scroll };
+            v.follow = false;
+            v.scroll = (from as isize + delta).clamp(0, last_top as isize) as usize;
+        };
+        match (key.code, key.ctrl) {
+            (Code::Up, _) | (Code::Char('k'), false) => scroll(view, -1),
+            (Code::Down, _) | (Code::Char('j'), false) => scroll(view, 1),
+            (Code::PageUp, _) | (Code::Char('b'), true) => scroll(view, -(rows as isize)),
+            (Code::PageDown, _) | (Code::Char('f'), true) => scroll(view, rows as isize),
+            (Code::Home, _) => {
+                view.follow = false;
+                view.scroll = 0;
+            }
+            (Code::End, _) => view.follow = true,
+            (Code::Char('f'), false) => {
+                view.follow = !view.follow;
+                view.scroll = last_top;
+            }
+            (Code::Char('w'), false) => view.wrap = !view.wrap,
+            (Code::Char('t'), false) => view.timestamps = !view.timestamps,
+            (Code::Char('p'), false) => {
+                let old = view.id;
+                view.previous = !view.previous;
+                view.buffer.clear();
+                view.ended = false;
+                view.stale = None;
+                view.follow = true;
+                let id = self.next_id();
+                let Some(View::Logs(view)) = self.stack.last_mut() else { return vec![] };
+                view.id = id;
+                return vec![Effect::Stop(old), Effect::Logs { id, request: view.request() }];
+            }
+            (Code::Char('c'), false) if view.several => {
+                let (namespace, pod) = (view.namespace.clone(), view.pod.clone());
+                let mut effects = self.pop_view();
+                let id = self.next_id();
+                self.pending_containers = Some((id, namespace.clone(), pod.clone()));
+                effects.push(Effect::Containers { id, namespace, pod });
+                return effects;
+            }
+            (Code::Esc, _) => return self.pop(),
+            _ => {}
+        }
+        vec![]
+    }
+
+    fn log_event(&mut self, id: Id, event: LogEvent) {
+        let Some(view) = self.stack.iter_mut().find_map(|v| match v {
+            View::Logs(l) if l.id == id => Some(l),
+            _ => None,
+        }) else {
+            return;
+        };
+        match event {
+            LogEvent::Lines(lines) => {
+                let dropped = view.buffer.dropped();
+                for line in &lines {
+                    view.buffer.push(line);
+                }
+                // A paused view stays on the same lines as old ones drop.
+                view.scroll = view.scroll.saturating_sub(view.buffer.dropped() - dropped);
+                view.stale = None;
+            }
+            LogEvent::Stale(reason) => view.stale = Some(reason),
+            LogEvent::Ended => view.ended = true,
         }
     }
 
@@ -797,7 +1056,8 @@ impl App {
 
     fn pop_view(&mut self) -> Vec<Effect> {
         match self.stack.pop() {
-            Some(View::Table(t)) => t.watch_id().map(Effect::Unwatch).into_iter().collect(),
+            Some(View::Table(t)) => t.watch_id().map(Effect::Stop).into_iter().collect(),
+            Some(View::Logs(l)) => vec![Effect::Stop(l.id)],
             _ => vec![],
         }
     }
@@ -883,6 +1143,10 @@ impl App {
     }
 }
 
+fn is_pods(kind: &KindInfo) -> bool {
+    kind.plural == "pods" && kind.group.is_empty()
+}
+
 fn help_lines() -> Vec<String> {
     [
         "Navigation",
@@ -897,6 +1161,7 @@ fn help_lines() -> Vec<String> {
         "  :ctx           contexts",
         "  :ns            namespaces",
         "  d  y           describe, YAML",
+        "  l              logs of a pod",
         "  0-5            namespace: all, favourites",
         "",
         "Tables",
@@ -904,6 +1169,12 @@ fn help_lines() -> Vec<String> {
         "  ctrl-z         faults only",
         "  shift+letter   sort by the column starting with it",
         "  space          mark",
+        "",
+        "Logs",
+        "  f              follow, pause",
+        "  w  t           wrap, timestamps",
+        "  p              previous run",
+        "  c              another container",
         "",
         "  q  ctrl-c      quit",
     ]

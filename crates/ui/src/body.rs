@@ -15,6 +15,7 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
     let title = match app.top() {
         Some(View::Table(t)) => table_title(t, theme),
         Some(View::Text(t)) => text_title(t, theme),
+        Some(View::Logs(l)) => crate::logs::title(l, theme),
         None => Line::default(),
     };
     let block = Block::new()
@@ -28,15 +29,20 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
     match app.top() {
         Some(View::Table(t)) => draw_table(frame, inner, t, app.now, theme),
         Some(View::Text(t)) => draw_text(frame, inner, t, theme),
+        Some(View::Logs(l)) => {
+            let lines = crate::logs::lines(l, inner.height as usize, inner.width as usize, theme);
+            frame.render_widget(Paragraph::new(lines), inner);
+        }
         None => {}
     }
 }
 
 /// ` Pods(shop)[12] `, or ` Pods(shop)[5/12] </web> ` when filtered.
 fn table_title(view: &TableView, theme: &Theme) -> Line<'static> {
-    let name = match view.kind() {
-        Some(kind) => kind.display(),
-        None => "Contexts".to_string(),
+    let name = match &view.source {
+        app::Source::Kind { kind, .. } => kind.display(),
+        app::Source::Contexts => "Contexts".to_string(),
+        app::Source::Containers { pod, .. } => format!("Containers({pod})"),
     };
     let mut spans = vec![Span::raw(" "), Span::styled(name, Theme::bold(theme.title))];
     if let Some(ns) = view.namespace() {

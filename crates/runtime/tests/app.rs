@@ -6,7 +6,7 @@ use std::time::Duration;
 use app::keys::{Code, Key};
 use app::{App, Event, Source, Startup, TextKind, View};
 use cluster::fake::{self, FakeCluster};
-use model::feed::WatchEvent;
+use model::feed::{LogEvent, WatchEvent};
 use model::table::Row;
 use runtime::{Connect, Runner};
 use tokio::sync::mpsc;
@@ -191,7 +191,7 @@ async fn live_changes_and_stale_watches() {
     let mut h = Harness::demo().await;
     let id = match &h.app.top_table().unwrap().source {
         Source::Kind { watch, .. } => *watch,
-        Source::Contexts => unreachable!(),
+        _ => unreachable!(),
     };
     h.feed(Event::Watch(id, WatchEvent::Stale("connection reset".into())));
     assert_eq!(h.app.top_table().unwrap().stale.as_deref(), Some("connection reset"));
@@ -340,4 +340,95 @@ async fn flash_messages_expire() {
         h.feed(Event::Tick { now: 0 });
     }
     assert!(h.app.flash.is_none());
+}
+
+fn logs(h: &Harness) -> &app::LogView {
+    match h.app.top() {
+        Some(View::Logs(l)) => l,
+        other => panic!("not a log view: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn l_opens_the_logs_of_a_single_container_pod() {
+    let mut h = Harness::demo().await;
+    h.typed("/web-5f6d8c-7").await;
+    h.press(Code::Enter).await;
+    h.typed("l").await;
+    assert_eq!(h.app.crumbs(), ["pods", "logs"]);
+    let l = logs(&h);
+    assert_eq!((l.container.as_str(), l.buffer.len(), l.follow), ("web", 4, true));
+    assert_eq!(l.buffer.get(3).unwrap().text, "ERROR upstream timed out");
+}
+
+#[tokio::test]
+async fn several_containers_ask_which_one() {
+    let mut h = Harness::demo().await;
+    h.typed("/db-0").await;
+    h.press(Code::Enter).await;
+    h.typed("l").await;
+    assert_eq!(h.app.crumbs(), ["pods", "containers"]);
+    assert_eq!(h.names(), ["metrics", "postgres"]);
+    h.press(Code::Enter).await;
+    assert_eq!(h.app.crumbs(), ["pods", "containers", "logs"]);
+    assert_eq!(logs(&h).container, "metrics");
+    assert!(logs(&h).several);
+}
+
+#[tokio::test]
+async fn followed_logs_take_new_lines_and_stop_on_esc() {
+    let fake = fake::demo();
+    let mut h = Harness::new(
+        fake.clone(),
+        Startup {
+            context: "kind-dev".into(),
+            namespace: Some("shop".into()),
+            view: "pods".into(),
+            ..Startup::default()
+        },
+    )
+    .await;
+    h.typed("/web-5f6d8c-7").await;
+    h.press(Code::Enter).await;
+    h.typed("l").await;
+    let streams = h.runner.open_streams();
+    fake.push_log(
+        "shop",
+        "web-5f6d8c-7tq9b",
+        "web",
+        LogEvent::Lines(vec!["2026-12-26T10:07:00Z INFO again".into()]),
+    );
+    h.settle().await;
+    assert_eq!(logs(&h).buffer.len(), 5);
+    fake.push_log("shop", "web-5f6d8c-7tq9b", "web", LogEvent::Stale("connection reset".into()));
+    h.settle().await;
+    assert!(logs(&h).stale.is_some());
+    h.press(Code::Esc).await;
+    assert_eq!(h.runner.open_streams(), streams - 1, "the log stream stopped");
+}
+
+#[tokio::test]
+async fn log_keys_toggle_and_scroll() {
+    let mut h = Harness::demo().await;
+    h.typed("/web-5f6d8c-7").await;
+    h.press(Code::Enter).await;
+    h.typed("l").await;
+    h.typed("wt").await;
+    let l = logs(&h);
+    assert!(l.wrap && l.timestamps && l.follow);
+    h.press(Code::Up).await;
+    assert!(!logs(&h).follow, "scrolling pauses");
+    h.press(Code::End).await;
+    assert!(logs(&h).follow);
+    h.typed("p").await;
+    let l = logs(&h);
+    assert!(l.previous && l.buffer.len() == 4, "previous restarts the stream");
+}
+
+#[tokio::test]
+async fn l_does_nothing_outside_pods() {
+    let mut h = Harness::demo().await;
+    h.command("deploy").await;
+    h.typed("l").await;
+    assert_eq!(h.app.crumbs(), ["deployments"]);
 }
