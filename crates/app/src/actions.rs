@@ -18,6 +18,11 @@ pub enum Action {
     /// The replica count is the dialog's input.
     Scale(ObjectRef),
     Restart(ObjectRef),
+    Cordon {
+        node: String,
+        on: bool,
+    },
+    Drain(String),
     /// The ports are the dialog's input.
     Forward {
         namespace: String,
@@ -61,7 +66,7 @@ impl Dialog {
 
     /// Deletes something: drawn in the error colour.
     pub fn destructive(&self) -> bool {
-        matches!(self.action, Action::Delete(_) | Action::Kill(_))
+        matches!(self.action, Action::Delete(_) | Action::Kill(_) | Action::Drain(_))
     }
 
     /// The label of the go-ahead key.
@@ -190,6 +195,71 @@ impl App {
         vec![]
     }
 
+    /// The node under the cursor, unless read-only (then say so).
+    fn node_for(&mut self, what: &str) -> Option<(String, bool)> {
+        let Some(View::Table(view)) = self.stack.last() else { return None };
+        let row = view.table.selected()?;
+        let status = view.table.columns().iter().position(|c| c == "STATUS");
+        let cordoned =
+            status.and_then(|i| row.cells.get(i)).is_some_and(|s| s.contains("SchedulingDisabled"));
+        let node = row.name.clone();
+        if self.readonly {
+            self.flash_warn(format!("{} is read-only: no {what}", self.info.context));
+            return None;
+        }
+        Some((node, cordoned))
+    }
+
+    /// `u` on a node: cordon it, or uncordon it if it is cordoned.
+    pub(crate) fn ask_cordon(&mut self) -> Vec<Effect> {
+        let Some((node, cordoned)) = self.node_for("cordoning") else { return vec![] };
+        let (title, line) = if cordoned {
+            ("Uncordon", format!("Uncordon node {node}? New pods may be scheduled on it again."))
+        } else {
+            ("Cordon", format!("Cordon node {node}? No new pods are scheduled on it."))
+        };
+        self.dialog = Some(Dialog {
+            title: title.into(),
+            lines: vec![line],
+            action: Action::Cordon { node, on: !cordoned },
+            expect: None,
+            number: false,
+            ports: false,
+            input: String::new(),
+            prefilled: false,
+        });
+        vec![]
+    }
+
+    /// `r` on a node: drain it, typed out in production.
+    pub(crate) fn ask_drain(&mut self) -> Vec<Effect> {
+        let Some((node, _)) = self.node_for("drains") else { return vec![] };
+        let mut lines = vec![
+            format!("Drain node {node}?"),
+            "It is cordoned, its pods are evicted (not DaemonSet or static ones)".into(),
+            "and finished pods are deleted. Disruption budgets are respected.".into(),
+        ];
+        let expect = is_production(&self.info.context).then(|| node.clone());
+        if let Some(expect) = &expect {
+            lines.push(String::new());
+            lines.push(format!(
+                "{} is a production context. Type {expect} to confirm.",
+                self.info.context
+            ));
+        }
+        self.dialog = Some(Dialog {
+            title: "Drain".into(),
+            lines,
+            action: Action::Drain(node),
+            expect,
+            number: false,
+            ports: false,
+            input: String::new(),
+            prefilled: false,
+        });
+        vec![]
+    }
+
     /// `s`: scale a kind with a `scale` subresource, asking for the count.
     pub(crate) fn ask_scale(&mut self) -> Vec<Effect> {
         let Some(View::Table(view)) = self.stack.last() else { return vec![] };
@@ -266,6 +336,8 @@ impl App {
                 vec![Effect::Delete { id, objects, now }]
             }
             Action::Restart(object) => vec![Effect::Restart { id, object }],
+            Action::Cordon { node, on } => vec![Effect::Cordon { id, node, on }],
+            Action::Drain(node) => vec![Effect::Drain { id, node }],
             Action::Forward { namespace, pod } => {
                 let (local, remote) =
                     parse_ports(&dialog.input).expect("ready() checked the ports");

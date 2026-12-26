@@ -123,6 +123,16 @@ impl KubeCluster {
     }
 }
 
+/// Pods a drain leaves alone: DaemonSet pods (they would come straight
+/// back) and static pods (their mirror can't be evicted).
+fn drain_skips(pod: &k8s_openapi::api::core::v1::Pod) -> bool {
+    let meta = &pod.metadata;
+    let daemon = meta.owner_references.iter().flatten().any(|o| o.kind == "DaemonSet");
+    let mirror =
+        meta.annotations.as_ref().is_some_and(|a| a.contains_key("kubernetes.io/config.mirror"));
+    daemon || mirror
+}
+
 /// `spec.selector` as a label selector: a service's plain map, or a
 /// workload's `matchLabels` and `matchExpressions`.
 pub fn selector_of(object: &serde_json::Value) -> Option<String> {
@@ -313,6 +323,57 @@ impl Cluster for KubeCluster {
             let _ = forwarder.join().await;
         });
         Ok(Box::new(stream))
+    }
+
+    async fn cordon(&self, node: &str, on: bool) -> Result<()> {
+        let request = http::Request::patch(format!("/api/v1/nodes/{node}"))
+            .header(http::header::CONTENT_TYPE, "application/merge-patch+json")
+            .body(serde_json::to_vec(&serde_json::json!({"spec": {"unschedulable": on}}))?)?;
+        let _: serde_json::Value =
+            self.client.request(request).await.with_context(|| format!("cordoning {node}"))?;
+        Ok(())
+    }
+
+    async fn drain(&self, node: &str) -> Result<String> {
+        use k8s_openapi::api::core::v1::Pod;
+        use kube::api::{EvictParams, ListParams};
+        self.cordon(node, true).await?;
+        let pods: kube::Api<Pod> = kube::Api::all(self.client.clone());
+        let on_node =
+            pods.list(&ListParams::default().fields(&format!("spec.nodeName={node}"))).await?;
+        let (mut evicted, mut deleted, mut failed) = (0, 0, Vec::new());
+        for pod in on_node.items {
+            let (name, ns) = (
+                pod.metadata.name.clone().unwrap_or_default(),
+                pod.metadata.namespace.clone().unwrap_or_default(),
+            );
+            if drain_skips(&pod) {
+                continue;
+            }
+            let api: kube::Api<Pod> = kube::Api::namespaced(self.client.clone(), &ns);
+            let phase = pod.status.as_ref().and_then(|s| s.phase.as_deref()).unwrap_or_default();
+            let result = if matches!(phase, "Succeeded" | "Failed") {
+                api.delete(&name, &Default::default()).await.map(|_| deleted += 1)
+            } else {
+                api.evict(&name, &EvictParams::default()).await.map(|_| evicted += 1)
+            };
+            if let Err(e) = result {
+                let why = match e {
+                    kube::Error::Api(status) => status.message.clone(),
+                    other => other.to_string(),
+                };
+                failed.push(format!("{ns}/{name}: {why}"));
+            }
+        }
+        if failed.is_empty() {
+            Ok(format!("Drained {node}: {evicted} evicted, {deleted} finished deleted"))
+        } else {
+            anyhow::bail!(
+                "{} of the pods on {node} could not go; first: {}",
+                failed.len(),
+                failed[0]
+            )
+        }
     }
 
     async fn scale(&self, object: &ObjectRef, replicas: u32) -> Result<()> {

@@ -131,6 +131,23 @@ impl Runner {
                     let _ = tx.send(Event::Done(id, result));
                 });
             }
+            Effect::Cordon { id, node, on } => {
+                tokio::spawn(async move {
+                    let result = match cluster.cordon(&node, on).await {
+                        Ok(()) => {
+                            Ok(format!("{} {node}", if on { "Cordoned" } else { "Uncordoned" }))
+                        }
+                        Err(e) => Err(format!("Cordon failed: {e:#}")),
+                    };
+                    let _ = tx.send(Event::Done(id, result));
+                });
+            }
+            Effect::Drain { id, node } => {
+                tokio::spawn(async move {
+                    let result = cluster.drain(&node).await.map_err(|e| format!("Drain: {e:#}"));
+                    let _ = tx.send(Event::Done(id, result));
+                });
+            }
             Effect::Restart { id, object } => {
                 tokio::spawn(async move {
                     let result = match cluster.restart(&object).await {
