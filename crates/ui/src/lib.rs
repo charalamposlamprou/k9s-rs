@@ -4,6 +4,7 @@
 mod body;
 mod crumbs;
 mod header;
+mod prompt;
 pub mod theme;
 
 use app::App;
@@ -31,6 +32,14 @@ pub fn draw(frame: &mut Frame, app: &App, theme: &Theme) {
         ..area
     };
     body::draw(frame, body, app, theme);
+    if prompt > 0 {
+        let area = Rect {
+            y: area.y + HEADER_ROWS,
+            height: PROMPT_ROWS,
+            ..area
+        };
+        prompt::draw(frame, area, body, app, theme);
+    }
     let crumbs = Rect {
         y: area.bottom() - CRUMB_ROWS,
         height: CRUMB_ROWS,

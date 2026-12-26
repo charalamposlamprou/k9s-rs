@@ -21,3 +21,5 @@ All notable changes to this project are documented here. The format follows
 - Body box with a centred title (`Pods(shop)[12]`, `[5/12] </regex>`,
   `<faults>`, `[stale]`), health-coloured rows, a full-width cursor row,
   sort arrows, and crumbs with flash messages.
+- `:` and `/` prompt box with a greyed completion, and a suggestion list
+  (name, alias, kind, count).
