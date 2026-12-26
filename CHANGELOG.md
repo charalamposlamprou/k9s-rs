@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.7.2] - 2026-12-26
+
 ### Added
 - `:can-i` shows what you may do with the kind on top; `:can-i <verb>
   <resource> [ns|all]` answers one question.
@@ -345,7 +347,8 @@ All notable changes to this project are documented here. The format follows
   that carry response bodies or headers are capped whatever `K9SRS_LOG`
   says.
 
-[Unreleased]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.7.1...HEAD
+[Unreleased]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.7.2...HEAD
+[0.7.2]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.7.1...v0.7.2
 [0.7.1]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.5.1...v0.6.0
