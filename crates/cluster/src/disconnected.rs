@@ -80,6 +80,10 @@ impl Cluster for Disconnected {
         bail!(WHY)
     }
 
+    async fn trigger(&self, _cronjob: &ObjectRef) -> Result<String> {
+        bail!(WHY)
+    }
+
     async fn cordon(&self, _node: &str, _on: bool) -> Result<()> {
         bail!(WHY)
     }

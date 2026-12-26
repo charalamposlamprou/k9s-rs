@@ -123,6 +123,39 @@ impl KubeCluster {
     }
 }
 
+/// The Job `kubectl create job --from=cronjob/…` makes: the CronJob's job
+/// template, marked as started by hand and owned by the CronJob.
+fn job_from_cronjob(cronjob: &serde_json::Value, stamp: &str) -> Result<serde_json::Value> {
+    let meta = &cronjob["metadata"];
+    let name = meta["name"].as_str().context("cronjob without a name")?;
+    let template = &cronjob["spec"]["jobTemplate"];
+    // Job names are DNS labels: at most 63 characters.
+    let suffix = format!("-manual-{stamp}");
+    let prefix: String = name.chars().take(63 - suffix.len()).collect();
+    let mut annotations =
+        template["metadata"]["annotations"].as_object().cloned().unwrap_or_default();
+    annotations.insert("cronjob.kubernetes.io/instantiate".into(), "manual".into());
+    Ok(serde_json::json!({
+        "apiVersion": "batch/v1",
+        "kind": "Job",
+        "metadata": {
+            "name": format!("{}{suffix}", prefix.trim_end_matches('-')),
+            "namespace": meta["namespace"],
+            "labels": template["metadata"]["labels"],
+            "annotations": annotations,
+            "ownerReferences": [{
+                "apiVersion": "batch/v1",
+                "kind": "CronJob",
+                "name": name,
+                "uid": meta["uid"],
+                "controller": true,
+                "blockOwnerDeletion": true
+            }]
+        },
+        "spec": template["spec"]
+    }))
+}
+
 /// Pods a drain leaves alone: DaemonSet pods (they would come straight
 /// back) and static pods (their mirror can't be evicted).
 fn drain_skips(pod: &k8s_openapi::api::core::v1::Pod) -> bool {
@@ -325,6 +358,20 @@ impl Cluster for KubeCluster {
         Ok(Box::new(stream))
     }
 
+    async fn trigger(&self, cronjob: &ObjectRef) -> Result<String> {
+        let source = self.get(cronjob).await?;
+        let stamp = k8s_openapi::jiff::Timestamp::now().strftime("%Y%m%d%H%M%S").to_string();
+        let job = job_from_cronjob(&source, &stamp)?;
+        let name = job["metadata"]["name"].as_str().unwrap_or_default().to_string();
+        let ns = cronjob.namespace.as_deref().context("a cronjob has a namespace")?;
+        let request = http::Request::post(format!("/apis/batch/v1/namespaces/{ns}/jobs"))
+            .header(http::header::CONTENT_TYPE, "application/json")
+            .body(serde_json::to_vec(&job)?)?;
+        let _: serde_json::Value =
+            self.client.request(request).await.with_context(|| format!("creating {name}"))?;
+        Ok(name)
+    }
+
     async fn cordon(&self, node: &str, on: bool) -> Result<()> {
         let request = http::Request::patch(format!("/api/v1/nodes/{node}"))
             .header(http::header::CONTENT_TYPE, "application/merge-patch+json")
@@ -433,6 +480,30 @@ mod tests {
         }}});
         assert_eq!(selector_of(&deploy).as_deref(), Some("app=web,env in (a,b),!canary"));
         assert_eq!(selector_of(&serde_json::json!({"spec": {}})), None);
+    }
+
+    #[test]
+    fn a_manual_job_comes_from_the_cronjobs_template() {
+        let cj = serde_json::json!({
+            "metadata": {"name": "nightly-report", "namespace": "shop", "uid": "cj-1"},
+            "spec": {"jobTemplate": {
+                "metadata": {"labels": {"app": "report"}},
+                "spec": {"template": {"spec": {"containers": [{"name": "r", "image": "busybox"}]}}}
+            }}
+        });
+        let job = job_from_cronjob(&cj, "20261226120000").unwrap();
+        assert_eq!(job["metadata"]["name"], "nightly-report-manual-20261226120000");
+        assert_eq!(job["metadata"]["annotations"]["cronjob.kubernetes.io/instantiate"], "manual");
+        assert_eq!(job["metadata"]["ownerReferences"][0]["uid"], "cj-1");
+        assert_eq!(job["spec"]["template"]["spec"]["containers"][0]["image"], "busybox");
+        let long = serde_json::json!({"metadata": {"name": "x".repeat(70), "namespace": "a", "uid": "u"}, "spec": {"jobTemplate": {}}});
+        assert!(
+            job_from_cronjob(&long, "20261226120000").unwrap()["metadata"]["name"]
+                .as_str()
+                .unwrap()
+                .len()
+                <= 63
+        );
     }
 
     #[test]

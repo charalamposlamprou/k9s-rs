@@ -6,6 +6,10 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- `t` on a cronjob runs it now (a Job from its template, owned by it).
+  The dev cluster has a cron job to try it on.
+
 ## [0.4.24] - 2026-12-26
 
 ### Fixed

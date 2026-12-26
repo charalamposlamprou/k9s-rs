@@ -6,7 +6,8 @@
 #
 # Workloads, in namespace "shop": a healthy deployment, a crash loop, an
 # image pull error, a pending pod, an OOMKilled pod, a failed job, a
-# completed job, a two-container pod and a pod logging INFO/WARN/ERROR.
+# completed job, a cron job, a two-container pod and a pod logging
+# INFO/WARN/ERROR.
 set -euo pipefail
 
 NAME=${K9SRS_DEV_CLUSTER:-k9srs-dev}
@@ -100,6 +101,19 @@ spec:
       restartPolicy: Never
       containers:
       - {name: migrate, image: busybox:1.37, command: [sh, -c, "echo migrated"]}
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata: {name: nightly-report, namespace: shop}
+spec:
+  schedule: "0 3 * * *"
+  jobTemplate:
+    spec:
+      template:
+        spec:
+          restartPolicy: Never
+          containers:
+          - {name: report, image: busybox:1.37, command: [sh, -c, "echo report done"]}
 ---
 apiVersion: v1
 kind: Pod
