@@ -20,7 +20,7 @@ use keys::{Code, Key};
 /// gone are dropped.
 pub type Id = u64;
 
-const MAX_FAVOURITES: usize = 5;
+const MAX_FAVOURITES: usize = 9;
 /// Ticks (seconds) a flash message stays.
 const FLASH_TICKS: u64 = 5;
 /// Commands kept for `[` and `]`.
@@ -750,6 +750,9 @@ impl App {
                 t.toggle_mark();
                 t.move_by(1);
             }
+            (Code::Char(' '), true) => t.mark_range(),
+            // ctrl-\ comes as ctrl-4 from most terminals.
+            (Code::Char('\\' | '4'), true) => t.clear_marks(),
             (Code::Char('z'), true) => {
                 let on = !t.faults_only();
                 t.set_faults_only(on);
@@ -762,7 +765,7 @@ impl App {
                     t.sort_by(column);
                 }
             }
-            (Code::Char(c @ '0'..='5'), false) => return self.namespace_key(c),
+            (Code::Char(c @ '0'..='9'), false) => return self.namespace_key(c),
             (Code::Enter, _) => return self.enter(),
             (Code::Char('d'), false) => return self.open_text(TextKind::Describe),
             (Code::Char('y'), false) => return self.open_text(TextKind::Yaml),
@@ -1884,7 +1887,7 @@ fn help_lines() -> Vec<String> {
         "  shift-f        port-forward a pod; :pf lists them, ctrl-d stops one",
         "  E              events about the object",
         "  J              jump to the owner (pod to replica set to deployment)",
-        "  0-5            namespace: all, favourites",
+        "  0-9            namespace: all, the recent ones",
         "",
         "Tables",
         "  /<regex>       filter",
@@ -1892,6 +1895,8 @@ fn help_lines() -> Vec<String> {
         "  ctrl-z         faults only",
         "  N A S P C M    sort by name, age, status, namespace, CPU, memory",
         "  space          mark",
+        "  ctrl-space     mark from the last mark to here",
+        "  ctrl-\\         clear the marks",
         "  c              copy the name (or the marked names, or a view's text)",
         "  ctrl-d         delete the marked rows, or this one (asks first)",
         "  s              scale a deployment or stateful set",

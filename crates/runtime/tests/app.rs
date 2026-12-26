@@ -1126,3 +1126,15 @@ async fn the_prompt_offers_recent_commands_then_namespaces() {
     h.typed("s").await;
     assert_eq!(h.app.ghost().as_deref(), Some("hop"));
 }
+
+#[tokio::test]
+async fn ctrl_space_marks_a_range_and_ctrl_backslash_clears() {
+    let mut h = Harness::demo().await;
+    h.typed(" ").await; // api-…2xk4q, cursor moves on
+    h.press(Code::Down).await;
+    h.press(Code::Down).await;
+    h.key(Key::ctrl(' ')).await;
+    assert_eq!(h.app.top_table().unwrap().table.marked().count(), 4);
+    h.key(Key::ctrl('4')).await;
+    assert_eq!(h.app.top_table().unwrap().table.marked().count(), 0);
+}

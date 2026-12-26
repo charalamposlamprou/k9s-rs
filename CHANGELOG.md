@@ -6,6 +6,10 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- `ctrl-space` marks from the last mark to the cursor; `ctrl-\` clears the
+  marks; `0`–`9` pick namespaces (nine recent ones are kept).
+
 ## [0.4.9] - 2026-12-26
 
 ### Added
