@@ -23,6 +23,8 @@ pub type Id = u64;
 const MAX_FAVOURITES: usize = 5;
 /// Ticks (seconds) a flash message stays.
 const FLASH_TICKS: u64 = 5;
+/// Commands kept for `[` and `]`.
+const MAX_HISTORY: usize = 50;
 /// Ticks a start-up notice stays.
 const NOTICE_TICKS: u64 = 15;
 /// Ticks between metrics refreshes.
@@ -398,6 +400,12 @@ pub struct App {
     pending_containers: Option<(Id, String, String, ContainerUse)>,
     /// A selector request for `enter` on a workload: (id, namespace, about).
     pending_selector: Option<(Id, Option<String>, String)>,
+    /// Resource commands typed at `:`, oldest first, and where `[` `]` are.
+    history: Vec<String>,
+    history_pos: usize,
+    /// The command behind the current view and the one before, for `-`.
+    current_view: Option<String>,
+    previous_view: Option<String>,
     /// A ports request for `shift-f`: (id, namespace, pod).
     pending_ports: Option<(Id, String, String)>,
     ticks: u64,
@@ -436,6 +444,10 @@ impl App {
             next_id: 1,
             pending_containers: None,
             pending_ports: None,
+            history: Vec::new(),
+            history_pos: 0,
+            current_view: None,
+            previous_view: None,
             pending_selector: None,
             forwards: Vec::new(),
             ticks: 0,
@@ -704,6 +716,11 @@ impl App {
                 return vec![];
             }
             Code::Char('q') if !key.ctrl => return vec![Effect::Quit],
+            Code::Char('[') if !key.ctrl => return self.step_history(-1),
+            Code::Char(']') if !key.ctrl => return self.step_history(1),
+            Code::Char('-') if !key.ctrl && !matches!(self.top(), Some(View::Logs(_))) => {
+                return self.toggle_view();
+            }
             _ => {}
         }
         match self.stack.last() {
@@ -849,7 +866,7 @@ impl App {
                             None => s.suggestion.name.clone(),
                         };
                     }
-                    return self.command(&input);
+                    return self.typed_command(&input);
                 }
                 if let Some(labels) = label_selector(&prompt.input) {
                     return self.set_labels(labels);
@@ -998,7 +1015,46 @@ impl App {
         }
         let mut effects = self.clear_stack();
         effects.extend(self.push_kind(kind));
+        // For `-`: the view before this one.
+        if self.current_view.as_deref() != Some(input) {
+            self.previous_view = self.current_view.replace(input.to_string());
+        }
         effects
+    }
+
+    /// A command typed at `:`: run, and kept in the history when it opened a
+    /// view.
+    fn typed_command(&mut self, input: &str) -> Vec<Effect> {
+        let before = self.current_view.clone();
+        let effects = self.command(input);
+        if self.current_view != before || self.current_view.as_deref() == Some(input) {
+            self.history.retain(|h| h != input);
+            self.history.push(input.to_string());
+            if self.history.len() > MAX_HISTORY {
+                self.history.remove(0);
+            }
+            self.history_pos = self.history.len() - 1;
+        }
+        effects
+    }
+
+    /// `[` and `]`: the previous or next command in the history.
+    fn step_history(&mut self, delta: isize) -> Vec<Effect> {
+        let target = self.history_pos as isize + delta;
+        if target < 0 || target as usize >= self.history.len() {
+            return vec![];
+        }
+        self.history_pos = target as usize;
+        let input = self.history[self.history_pos].clone();
+        self.command(&input)
+    }
+
+    /// `-`: back to the view before the last move, and again to return.
+    fn toggle_view(&mut self) -> Vec<Effect> {
+        match self.previous_view.clone() {
+            Some(input) => self.command(&input),
+            None => vec![],
+        }
     }
 
     fn open_contexts(&mut self) -> Vec<Effect> {
@@ -1714,6 +1770,8 @@ fn help_lines() -> Vec<String> {
         "  :<kind> [ns]   browse a kind (pods, deploy, svc, CRDs...)",
         "  :ctx           contexts",
         "  :ns            namespaces",
+        "  [ ]            back, forward through the commands typed",
+        "  -              the view before, and back again",
         "  :pulses        the cluster at a glance",
         "  d  y           describe, YAML",
         "  l  p           logs, previous logs of a pod",

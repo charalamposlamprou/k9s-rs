@@ -6,13 +6,17 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
-## [0.4.5] - 2026-12-26
+### Added
+- `[` / `]` step back and forward through the commands typed at `:`; `-`
+  toggles to the view before the last move.
 
-## [0.4.4] - 2026-12-26
+## [0.4.5] - 2026-12-26
 
 ### Added
 - `J` jumps to the selected object's owner (pod to replica set to
   deployment), shown alone; `esc` comes back.
+
+## [0.4.4] - 2026-12-26
 
 ### Added
 - `enter` opens what a row holds, as in kpilot: a deployment's, stateful
@@ -22,10 +26,10 @@ All notable changes to this project are documented here. The format follows
 
 ## [0.4.3] - 2026-12-26
 
-## [0.4.2] - 2026-12-26
-
 ### Added
 - `k9s-rs completion zsh|bash|fish` prints a shell completion script.
+
+## [0.4.2] - 2026-12-26
 
 ### Added
 - `--kubeconfig`, `--config`, `--log-file` and `--log-level` (also
