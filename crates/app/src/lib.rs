@@ -156,6 +156,10 @@ pub enum Effect {
         node: String,
         on: bool,
     },
+    Trigger {
+        id: Id,
+        object: ObjectRef,
+    },
     Drain {
         id: Id,
         node: String,
@@ -881,6 +885,9 @@ impl App {
                     if !self.readonly && kind.restartable() {
                         hints.push(("r", "Restart"));
                     }
+                    if !self.readonly && kind.plural == "cronjobs" && kind.group == "batch" {
+                        hints.push(("t", "Trigger"));
+                    }
                     if !self.readonly && kind.plural == "nodes" && kind.group.is_empty() {
                         hints.push(("u", "Cordon"));
                         hints.push(("r", "Drain"));
@@ -1042,6 +1049,9 @@ impl App {
             (Code::Char('s'), false) => return self.shell_or_scale(),
             (Code::Char('r'), false) if view_is_nodes(&view.source) => return self.ask_drain(),
             (Code::Char('u'), false) if view_is_nodes(&view.source) => return self.ask_cordon(),
+            (Code::Char('t'), false) if view_is_cronjobs(&view.source) => {
+                return self.ask_trigger();
+            }
             (Code::Char('r'), false) => return self.ask_restart(),
             (Code::Char('c'), false) => return self.copy_names(),
             (Code::Esc, _) => {
@@ -2368,6 +2378,10 @@ fn container_names(table: &Table) -> Vec<String> {
     names
 }
 
+fn view_is_cronjobs(source: &Source) -> bool {
+    matches!(source, Source::Kind { kind, .. } if kind.plural == "cronjobs" && kind.group == "batch")
+}
+
 fn view_is_nodes(source: &Source) -> bool {
     matches!(source, Source::Kind { kind, .. } if kind.plural == "nodes" && kind.group.is_empty())
 }
@@ -2423,6 +2437,7 @@ const HELP: [(&str, HelpFirst, &[&str]); 3] = [
             "  ctrl-k         kill pods: delete with no grace period (asks first)",
             "  r              rollout restart (deployments, stateful and daemon sets)",
             "  u  r           on a node: cordon or uncordon; drain",
+            "  t              on a cronjob: run it now (asks first)",
             "  0-9            namespace: all, the recent ones",
         ],
     ),

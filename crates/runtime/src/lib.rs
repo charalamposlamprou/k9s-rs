@@ -142,6 +142,15 @@ impl Runner {
                     let _ = tx.send(Event::Done(id, result));
                 });
             }
+            Effect::Trigger { id, object } => {
+                tokio::spawn(async move {
+                    let result = match cluster.trigger(&object).await {
+                        Ok(job) => Ok(format!("Started job {job}")),
+                        Err(e) => Err(format!("Trigger failed: {e:#}")),
+                    };
+                    let _ = tx.send(Event::Done(id, result));
+                });
+            }
             Effect::Drain { id, node } => {
                 tokio::spawn(async move {
                     let result = cluster.drain(&node).await.map_err(|e| format!("Drain: {e:#}"));

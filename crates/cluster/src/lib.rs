@@ -67,6 +67,10 @@ pub trait Cluster: Send + Sync {
     /// One connection to `port` on the pod, for a port-forward.
     async fn connect(&self, namespace: &str, pod: &str, port: u16) -> Result<Box<dyn Duplex>>;
 
+    /// Runs a CronJob now: a Job from its template, named
+    /// `<cronjob>-manual-<time>` and owned by it. Returns the Job's name.
+    async fn trigger(&self, cronjob: &ObjectRef) -> Result<String>;
+
     /// Marks a node unschedulable (`on`), or schedulable again.
     async fn cordon(&self, node: &str, on: bool) -> Result<()>;
 

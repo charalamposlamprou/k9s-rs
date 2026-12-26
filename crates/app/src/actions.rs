@@ -22,6 +22,7 @@ pub enum Action {
         node: String,
         on: bool,
     },
+    Trigger(ObjectRef),
     Drain(String),
     /// The ports are the dialog's input.
     Forward {
@@ -210,6 +211,35 @@ impl App {
         Some((node, cordoned))
     }
 
+    /// `t` on a cronjob: run it now, as a Job from its template.
+    pub(crate) fn ask_trigger(&mut self) -> Vec<Effect> {
+        let Some(View::Table(view)) = self.stack.last() else { return vec![] };
+        let Some(row) = view.table.selected() else { return vec![] };
+        let object = ObjectRef {
+            kind: "cronjobs.batch".into(),
+            namespace: row.namespace.clone(),
+            name: row.name.clone(),
+        };
+        if self.readonly {
+            self.flash_warn(format!("{} is read-only: nothing is run", self.info.context));
+            return vec![];
+        }
+        self.dialog = Some(Dialog {
+            title: "Trigger".into(),
+            lines: vec![
+                format!("Run cronjob {} now?", path(&object)),
+                format!("A Job named {}-manual-<time> is created from its template.", object.name),
+            ],
+            action: Action::Trigger(object),
+            expect: None,
+            number: false,
+            ports: false,
+            input: String::new(),
+            prefilled: false,
+        });
+        vec![]
+    }
+
     /// `u` on a node: cordon it, or uncordon it if it is cordoned.
     pub(crate) fn ask_cordon(&mut self) -> Vec<Effect> {
         let Some((node, cordoned)) = self.node_for("cordoning") else { return vec![] };
@@ -337,6 +367,7 @@ impl App {
             }
             Action::Restart(object) => vec![Effect::Restart { id, object }],
             Action::Cordon { node, on } => vec![Effect::Cordon { id, node, on }],
+            Action::Trigger(object) => vec![Effect::Trigger { id, object }],
             Action::Drain(node) => vec![Effect::Drain { id, node }],
             Action::Forward { namespace, pod } => {
                 let (local, remote) =

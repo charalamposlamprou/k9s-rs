@@ -44,7 +44,7 @@ struct State {
     killed: Vec<ObjectRef>,
     scaled: Vec<(ObjectRef, u32)>,
     restarted: Vec<ObjectRef>,
-    /// Cordon calls (node, on) and drains, in order.
+    /// Node and CronJob actions, in order.
     node_calls: Vec<String>,
     /// Names whose delete fails, to test errors.
     undeletable: Vec<String>,
@@ -125,7 +125,8 @@ impl FakeCluster {
         self.state.lock().unwrap().deleted.clone()
     }
 
-    /// `cordon <node>`, `uncordon <node>` and `drain <node>`, in order.
+    /// `cordon <node>`, `uncordon <node>`, `drain <node>` and
+    /// `trigger <cronjob>`, in order.
     pub fn node_calls(&self) -> Vec<String> {
         self.state.lock().unwrap().node_calls.clone()
     }
@@ -268,6 +269,12 @@ impl Cluster for FakeCluster {
         ))
     }
 
+    async fn trigger(&self, cronjob: &ObjectRef) -> Result<String> {
+        let job = format!("{}-manual-1", cronjob.name);
+        self.state.lock().unwrap().node_calls.push(format!("trigger {}", cronjob.name));
+        Ok(job)
+    }
+
     async fn cordon(&self, node: &str, on: bool) -> Result<()> {
         let call = format!("{} {node}", if on { "cordon" } else { "uncordon" });
         self.state.lock().unwrap().node_calls.push(call);
@@ -399,6 +406,7 @@ pub fn builtin_kinds() -> Vec<KindInfo> {
         k("apps", "v1", "Deployment", "deployments", &["deploy"], true),
         k("apps", "v1", "StatefulSet", "statefulsets", &["sts"], true),
         k("batch", "v1", "Job", "jobs", &[], true),
+        k("batch", "v1", "CronJob", "cronjobs", &["cj"], true),
     ]
 }
 
@@ -567,6 +575,16 @@ pub fn demo() -> FakeCluster {
             ],
         )
         .with_table("statefulsets.apps", &["NAME", "READY", "AGE"], vec![])
+        .with_table(
+            "cronjobs.batch",
+            &["NAME", "SCHEDULE", "SUSPEND", "ACTIVE", "LAST SCHEDULE", "AGE"],
+            vec![Row::new(
+                "uid-cj",
+                Some("shop".into()),
+                "nightly-report",
+                ["nightly-report", "0 3 * * *", "False", "0", "9h", "6h"].map(String::from).to_vec(),
+            )],
+        )
         .with_containers("shop", "db-0", &["postgres", "metrics"])
         .with_containers("shop", "web-5f6d8c-7tq9b", &["web"])
         .with_logs(

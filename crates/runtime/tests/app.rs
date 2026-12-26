@@ -1436,3 +1436,15 @@ async fn a_cordoned_node_offers_to_uncordon_and_production_drains_are_typed() {
     h.typed("r").await;
     assert_eq!(h.app.dialog.as_ref().unwrap().expect.as_deref(), Some("kind-worker"));
 }
+
+#[tokio::test]
+async fn t_runs_a_cronjob_after_asking() {
+    let fake = fake::demo();
+    let mut h = on("kind-dev", fake.clone(), false).await;
+    h.command("cj").await;
+    h.typed("t").await;
+    assert_eq!(h.app.dialog.as_ref().unwrap().lines[0], "Run cronjob shop/nightly-report now?");
+    h.typed("y").await;
+    assert_eq!(fake.node_calls(), ["trigger nightly-report"]);
+    assert_eq!(h.app.flash.as_ref().unwrap().text, "Started job nightly-report-manual-1");
+}
