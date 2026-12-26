@@ -318,6 +318,26 @@ context, else the kubeconfig's. The last namespace and the recent ones (the
 `1`–`5` keys) are remembered per context in `~/.local/state/k9s-rs/state.toml`. Unknown keys or
 bad values are reported when the app starts and otherwise ignored.
 
+### Credential plugins
+
+A kubeconfig user with an `exec` credential plugin (`aws eks get-token`,
+kubelogin, gke-gcloud-auth-plugin) never gets the terminal: k9s-rs runs it as
+if the kubeconfig said `interactiveMode: Never` (in memory; the file isn't
+changed), its input closed and its output captured. k9s-rs never logs in and
+never prompts. When the plugin fails, k9s-rs stays on the context and says what
+to run until it works:
+
+- `AWS credentials expired or missing: run aws sso login --profile P` when the
+  plugin is `aws`, its profile (its `--profile`, else `AWS_PROFILE` in its env,
+  else in yours) is an SSO one in `~/.aws/config` (or `AWS_CONFIG_FILE`), and
+  the plugin's message is a credential one (or empty);
+- `AWS credentials expired or missing: <the plugin's first line>` for other
+  AWS credential failures;
+- `credentials: <the plugin's first line>` for anything else.
+
+Log in in another terminal: k9s-rs tries again every 10 seconds and connects by
+itself (`✓ connected to <context>`). The plugin's output is never logged.
+
 ### Guardrails
 
 `[[guardrail]]` sections stop or slow down changes before any dialog opens:

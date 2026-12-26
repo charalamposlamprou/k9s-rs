@@ -292,6 +292,9 @@ pub struct Startup {
     /// Start on the contexts table, connected to nothing, and say why:
     /// `k9s-rs ctx`, or no usable current context.
     pub pick_context: Option<String>,
+    /// The context's credentials failed: stay on it, say why, and try to
+    /// connect again every few seconds.
+    pub retry_connect: Option<String>,
     /// What was last used per context, from the state file.
     pub remembered: HashMap<String, Remembered>,
     /// Namespaces the config sets per context.
@@ -431,6 +434,8 @@ const COMMANDS: [&[&str]; 11] = [
 const PING_TICKS: u64 = 10;
 /// How a health check failure reads, to tell it from a watch's own error.
 const NOT_ANSWERING: &str = "server not answering";
+/// Ticks between attempts to connect while the first discovery fails.
+const RETRY_TICKS: u64 = 10;
 /// Ticks between reads of an app's resources while they are shown.
 const APP_RESOURCES_TICKS: u64 = 5;
 /// Ticks between metrics polls (metrics-server has no watch).
@@ -865,6 +870,11 @@ pub struct App {
     node_pods: HashMap<Id, nodes::NodePods>,
     /// A managed-by lookup for the open dialog: (id, whether it deletes).
     pending_managed: Option<(Id, bool)>,
+    /// The first discovery failed; it is tried again every `RETRY_TICKS`.
+    retrying: bool,
+    /// Connecting to this context failed on its credentials; tried again
+    /// every `RETRY_TICKS`.
+    connect_retry: Option<String>,
     /// The first view named nothing in the cached kinds, so pods opened.
     start_fallback: bool,
     /// A one-question `:can-i`: (id, how to say the question).
@@ -923,6 +933,8 @@ impl App {
             pending_rollback: None,
             pending_can_i: None,
             start_fallback: false,
+            retrying: false,
+            connect_retry: None,
             pending_managed: None,
             node_pods: HashMap::new(),
             compact: false,
@@ -942,6 +954,12 @@ impl App {
         }
         if let Some(notice) = startup.notice {
             app.flash = Some(Flash { text: notice, level: Level::Warn, expires: NOTICE_TICKS });
+        }
+        if let Some(why) = startup.retry_connect {
+            app.connected = false;
+            app.connect_retry = Some(app.info.context.clone());
+            app.connect_failed(why);
+            return (app, vec![]);
         }
         if let Some(why) = startup.pick_context {
             app.connected = false;
@@ -993,6 +1011,14 @@ impl App {
                 if self.ticks.is_multiple_of(METRICS_TICKS) {
                     effects.extend(self.top_table().and_then(metrics_effect));
                 }
+                if let Some(context) = &self.connect_retry
+                    && self.ticks.is_multiple_of(RETRY_TICKS)
+                {
+                    effects.push(Effect::SwitchContext(context.clone()));
+                }
+                if self.retrying && self.ticks.is_multiple_of(RETRY_TICKS) {
+                    effects.extend([Effect::Info, Effect::Discover]);
+                }
                 if self.ticks.is_multiple_of(APP_RESOURCES_TICKS) {
                     effects.extend(self.refresh_app_resources());
                 }
@@ -1018,6 +1044,12 @@ impl App {
                     r
                 };
                 let view = self.default_view.clone();
+                if std::mem::take(&mut self.retrying) {
+                    self.flash_info(format!(
+                        "✓ connected to {}",
+                        self.context_label(&self.info.context)
+                    ));
+                }
                 if self.discovered {
                     // The cached kinds lacked the first view (a CRD added
                     // since): open it now, if pods is still all there is.
@@ -1041,7 +1073,25 @@ impl App {
                 effects
             }
             Event::Discovered(Err(e)) => {
-                self.flash_error(format!("discovery failed: {e}"));
+                // Not connected yet (credentials, say): try again every few
+                // seconds, the reason kept on screen until it works.
+                if !self.discovered
+                    || self.retrying
+                    || e.starts_with("AWS credentials")
+                    || e.starts_with("credentials:")
+                {
+                    self.retrying = true;
+                    self.flash = Some(Flash {
+                        text: format!(
+                            "can't connect to {}: {e}",
+                            self.context_label(&self.info.context)
+                        ),
+                        level: Level::Error,
+                        expires: self.ticks + RETRY_TICKS + 2,
+                    });
+                } else {
+                    self.flash_error(format!("discovery failed: {e}"));
+                }
                 vec![]
             }
             Event::Watch(id, event) => {
@@ -1069,7 +1119,25 @@ impl App {
                     .cloned()
                     .unwrap_or_else(|| self.default_skin.clone());
                 self.flash_info(format!("Switched to {}", self.context_label(&self.info.context)));
+                if self.connect_retry.take().is_some() {
+                    self.flash_info(format!(
+                        "✓ connected to {}",
+                        self.context_label(&self.info.context)
+                    ));
+                }
                 vec![Effect::Info, Effect::Discover, Effect::Usage]
+            }
+            Event::ContextSwitched(Err(e))
+                if self.connect_retry.is_some()
+                    || e.contains("AWS credentials")
+                    || e.contains("credentials:") =>
+            {
+                self.connect_retry = Some(self.info.context.clone());
+                let why = e.rsplit(": AWS").next().map_or(e.clone(), |rest| {
+                    if e.contains(": AWS") { format!("AWS{rest}") } else { e.clone() }
+                });
+                self.connect_failed(why);
+                vec![]
             }
             Event::ContextSwitched(Err(e)) => {
                 // Stay on the picker to try another.
@@ -2907,6 +2975,15 @@ impl App {
     }
 
     // ----- helpers -----
+
+    /// Why connecting failed, kept on screen until the next attempt.
+    fn connect_failed(&mut self, why: String) {
+        self.flash = Some(Flash {
+            text: format!("can't connect to {}: {why}", self.context_label(&self.info.context)),
+            level: Level::Error,
+            expires: self.ticks + RETRY_TICKS + 2,
+        });
+    }
 
     /// The skin drawn now.
     pub fn skin(&self) -> &str {

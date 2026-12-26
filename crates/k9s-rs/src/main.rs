@@ -58,6 +58,13 @@ fn main() -> ExitCode {
     }
 }
 
+/// What to do about a failed credential plugin, when that is what failed.
+fn credentials(e: &anyhow::Error) -> Option<String> {
+    e.chain()
+        .map(|c| c.to_string())
+        .find(|m| m.starts_with("AWS credentials") || m.starts_with("credentials:"))
+}
+
 /// An error on stderr; never panics, even with stderr gone.
 pub(crate) fn report(message: &str) {
     use std::io::Write;
@@ -78,6 +85,7 @@ async fn run(cli: Cli) -> Result<()> {
     }
     let picking = cli.command == Some(Command::Ctx);
     let mut pick: Option<String> = None;
+    let mut retry: Option<String> = None;
     let (cluster, contexts, context, default_namespace, connect) = if cli.demo {
         if picking {
             pick = Some("pick a context".into());
@@ -107,6 +115,13 @@ async fn run(cli: Cli) -> Result<()> {
         } else {
             match KubeCluster::connect(cli.context.as_deref(), cli.kubeconfig.as_deref()).await {
                 Ok(cluster) => Some(cluster),
+                // Credentials: stay on the context and try again until they
+                // work (k9s-rs never logs in). Anything else: the picker.
+                Err(e) if credentials(&e).is_some() => {
+                    tracing::warn!("{e:#}");
+                    retry = credentials(&e);
+                    None
+                }
                 // No usable context: start on the picker rather than fail.
                 Err(e) => {
                     tracing::warn!("{e:#}");
@@ -123,7 +138,10 @@ async fn run(cli: Cli) -> Result<()> {
             }
             None => {
                 let cluster = Arc::new(cluster::Disconnected) as Arc<dyn Cluster>;
-                (cluster, contexts, wanted.unwrap_or_default(), "default".into(), connect)
+                let context = wanted.unwrap_or_default();
+                let namespace = k8s::context_namespace(cli.kubeconfig.as_deref(), &context)
+                    .unwrap_or_else(|| "default".into());
+                (cluster, contexts, context, namespace, connect)
             }
         }
     };
@@ -176,6 +194,7 @@ async fn run(cli: Cli) -> Result<()> {
         changelog: include_str!("../../../CHANGELOG.md").into(),
         notice,
         pick_context: pick,
+        retry_connect: retry,
         version: env!("CARGO_PKG_VERSION").into(),
     };
     let (events_tx, events) = tokio::sync::mpsc::unbounded_channel();
