@@ -11,7 +11,8 @@ pub mod pulses;
 use std::collections::HashMap;
 
 use model::feed::{
-    ClusterInfo, LogEvent, LogRequest, Metric, MetricsOf, ObjectRef, Scope, Usage, WatchEvent,
+    ClusterInfo, LogEvent, LogRequest, Metric, MetricsOf, ObjectRef, Rollback, Scope, Usage,
+    WatchEvent,
 };
 use model::kinds::{KindInfo, Registry, Suggestion};
 use model::logs::LogBuffer;
@@ -59,6 +60,8 @@ pub enum Event {
     /// Metrics for the table whose watch is `Id`; `None` without
     /// metrics-server.
     Metrics(Id, Option<Vec<Metric>>),
+    /// What `ctrl-l` would roll back to, or why it can't.
+    RollbackPlan(Id, Result<Rollback, String>),
     /// A workload's or service's label selector, for its pods.
     Selector(Id, Result<Option<String>, String>),
     /// A port-forward is listening, or could not start.
@@ -159,6 +162,16 @@ pub enum Effect {
     Trigger {
         id: Id,
         object: ObjectRef,
+    },
+    /// Work out a Deployment's rollback, for the dialog.
+    RollbackPlan {
+        id: Id,
+        object: ObjectRef,
+    },
+    Rollback {
+        id: Id,
+        object: ObjectRef,
+        plan: Rollback,
     },
     Drain {
         id: Id,
@@ -632,6 +645,8 @@ pub struct App {
     pub fullscreen: bool,
     /// Pod watches behind the PODS column of nodes tables, by watch id.
     node_pods: HashMap<Id, nodes::NodePods>,
+    /// A rollback plan request for `ctrl-l`: (id, the deployment).
+    pending_rollback: Option<(Id, ObjectRef)>,
     /// A ports request for `shift-f`: (id, namespace, pod).
     pending_ports: Option<(Id, String, String)>,
     ticks: u64,
@@ -670,6 +685,7 @@ impl App {
             next_id: 1,
             pending_containers: None,
             pending_ports: None,
+            pending_rollback: None,
             node_pods: HashMap::new(),
             compact: false,
             fullscreen: false,
@@ -805,6 +821,10 @@ impl App {
                 vec![]
             }
             Event::Selector(id, result) => self.selector_event(id, result),
+            Event::RollbackPlan(id, result) => {
+                self.rollback_plan_event(id, result);
+                vec![]
+            }
             Event::Metrics(id, metrics) => {
                 self.metrics_event(id, metrics);
                 vec![]
@@ -1051,6 +1071,9 @@ impl App {
             (Code::Char('u'), false) if view_is_nodes(&view.source) => return self.ask_cordon(),
             (Code::Char('t'), false) if view_is_cronjobs(&view.source) => {
                 return self.ask_trigger();
+            }
+            (Code::Char('l'), true) if view_is_deployments(&view.source) => {
+                return self.ask_rollback();
             }
             (Code::Char('r'), false) => return self.ask_restart(),
             (Code::Char('c'), false) => return self.copy_names(),
@@ -2378,6 +2401,10 @@ fn container_names(table: &Table) -> Vec<String> {
     names
 }
 
+fn view_is_deployments(source: &Source) -> bool {
+    matches!(source, Source::Kind { kind, .. } if kind.plural == "deployments" && kind.group == "apps")
+}
+
 fn view_is_cronjobs(source: &Source) -> bool {
     matches!(source, Source::Kind { kind, .. } if kind.plural == "cronjobs" && kind.group == "batch")
 }
@@ -2438,6 +2465,7 @@ const HELP: [(&str, HelpFirst, &[&str]); 3] = [
             "  r              rollout restart (deployments, stateful and daemon sets)",
             "  u  r           on a node: cordon or uncordon; drain",
             "  t              on a cronjob: run it now (asks first)",
+            "  ctrl-l         on a deployment: roll back to the revision before",
             "  0-9            namespace: all, the recent ones",
         ],
     ),

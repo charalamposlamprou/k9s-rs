@@ -12,7 +12,8 @@ use tokio::sync::broadcast;
 use tokio_stream::wrappers::BroadcastStream;
 
 use model::feed::{
-    ClusterInfo, LogEvent, LogRequest, Metric, MetricsOf, ObjectRef, Scope, Usage, WatchEvent,
+    ClusterInfo, LogEvent, LogRequest, Metric, MetricsOf, ObjectRef, Rollback, Scope, Usage,
+    WatchEvent,
 };
 use model::kinds::KindInfo;
 use model::table::Row;
@@ -273,6 +274,17 @@ impl Cluster for FakeCluster {
         let job = format!("{}-manual-1", cronjob.name);
         self.state.lock().unwrap().node_calls.push(format!("trigger {}", cronjob.name));
         Ok(job)
+    }
+
+    /// Every deployment is at revision 3 and rolls back to 2, `web:1.0`.
+    async fn rollback_plan(&self, _deployment: &ObjectRef) -> Result<Rollback> {
+        Ok(Rollback { current: 3, revision: 2, images: vec!["web:1.0".into()] })
+    }
+
+    async fn rollback(&self, deployment: &ObjectRef, plan: &Rollback) -> Result<()> {
+        let call = format!("rollback {} to {}", deployment.name, plan.revision);
+        self.state.lock().unwrap().node_calls.push(call);
+        Ok(())
     }
 
     async fn cordon(&self, node: &str, on: bool) -> Result<()> {
