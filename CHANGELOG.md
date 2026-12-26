@@ -6,6 +6,10 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- Discovery is cached per context, so the first view (CRDs included)
+  opens before discovery answers.
+
 ## [0.4.15] - 2026-12-26
 
 ### Added

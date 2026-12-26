@@ -113,6 +113,12 @@ pub async fn run(
 impl Term<'_> {
     /// Runs one event through the app and carries out what it asks.
     async fn apply(&mut self, event: Event) {
+        if let Event::Discovered(Ok(kinds)) = &event
+            && !self.app.info.context.is_empty()
+            && let Some(dir) = crate::cache::dir()
+        {
+            crate::cache::save(&crate::cache::path(&dir, &self.app.info.context), kinds);
+        }
         let mut effects = self.app.update(event);
         while !effects.is_empty() {
             let mut more = Vec::new();

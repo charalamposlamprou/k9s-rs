@@ -81,6 +81,10 @@ last rows, dimmed, the title says `⟳ reconnecting <age>`, and the header
 `✗ unreachable`; once it answers again every watch starts afresh. A refusal
 (a forbidden namespace) says `[no access]` and shows the server's reason.
 
+Discovery is cached in `~/.cache/k9s-rs/<context>/` (or under
+`$XDG_CACHE_HOME`), so the first view, a CRD included, opens before discovery
+answers; a fresh discovery replaces it as soon as it does.
+
 The log goes to `~/.local/state/k9s-rs/k9s-rs.log` (or under
 `$XDG_STATE_HOME`), never to the terminal; set `K9SRS_LOG=debug` for more.
 Object contents, secrets included, are never written to it.

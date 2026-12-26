@@ -1,3 +1,4 @@
+mod cache;
 mod cli;
 mod clipboard;
 mod config;
@@ -120,6 +121,9 @@ async fn run(cli: Cli) -> Result<()> {
             }
         }
     };
+    let cached = (pick.is_none() && !cli.demo)
+        .then(|| cache::dir().and_then(|d| cache::load(&cache::path(&d, &context))))
+        .flatten();
     let state_path = state::default_path();
     let remembered = state_path.as_deref().map(state::load).unwrap_or_default();
     let mut favourites: Vec<String> =
@@ -141,6 +145,10 @@ async fn run(cli: Cli) -> Result<()> {
         version: env!("CARGO_PKG_VERSION").into(),
     };
     let (events_tx, events) = tokio::sync::mpsc::unbounded_channel();
+    // The last discovery goes first, so the first view opens at once.
+    if let Some(kinds) = cached {
+        let _ = events_tx.send(app::Event::Discovered(Ok(kinds)));
+    }
     let runner = Runner::new(cluster, connect, events_tx.clone());
     let (app, first) = App::new(startup);
 
