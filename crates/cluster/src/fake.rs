@@ -12,9 +12,9 @@ use tokio::sync::broadcast;
 use tokio_stream::wrappers::BroadcastStream;
 
 use model::feed::{
-    Access, AccessCheck, AppResources, ArgoDeploy, ClusterInfo, Explained, HelmDoc, HelmRelease,
-    LogEvent, LogRequest, Metric, MetricsOf, ObjectRef, Revision, Rollback, Scope, Usage,
-    WatchEvent, XrayNode,
+    Access, AccessCheck, AppResources, ArgoDeploy, ArgoOp, ClusterInfo, Explained, HelmDoc,
+    HelmRelease, LogEvent, LogRequest, Metric, MetricsOf, ObjectRef, Revision, Rollback, Scope,
+    Usage, WatchEvent, XrayNode,
 };
 use model::kinds::KindInfo;
 use model::table::Row;
@@ -215,6 +215,11 @@ impl Cluster for FakeCluster {
     async fn yaml(&self, object: &ObjectRef, _decode: bool) -> Result<String> {
         let s = self.state.lock().unwrap();
         s.yamls.get(object).cloned().ok_or_else(|| anyhow!("{} not found", object.name))
+    }
+
+    async fn argo_op(&self, object: &ObjectRef, op: ArgoOp) -> Result<String> {
+        self.state.lock().unwrap().node_calls.push(format!("{op:?} {}", object.name));
+        Ok(format!("{op:?} {}", object.name))
     }
 
     /// The image changed by hand.

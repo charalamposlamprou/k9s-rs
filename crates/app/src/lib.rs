@@ -235,6 +235,12 @@ pub enum Effect {
         node: String,
         on: bool,
     },
+    /// Ask Argo CD or Argo Rollouts to act.
+    ArgoOp {
+        id: Id,
+        object: ObjectRef,
+        op: model::feed::ArgoOp,
+    },
     Trigger {
         id: Id,
         object: ObjectRef,
@@ -1194,6 +1200,22 @@ impl App {
                     if xray::xray_kind(&kind.plural, &kind.group) {
                         hints.push(("x", "Xray"));
                     }
+                    if !self.readonly && is_argo_apps(kind) {
+                        hints.extend([
+                            ("r", "Refresh"),
+                            ("R", "Hard refresh"),
+                            ("s", "Sync"),
+                            ("t", "Terminate"),
+                        ]);
+                    }
+                    if !self.readonly && kind.group == "argoproj.io" && kind.plural == "rollouts" {
+                        hints.extend([
+                            ("p", "Promote"),
+                            ("ctrl-p", "Full promote"),
+                            ("a", "Abort"),
+                            ("r", "Retry"),
+                        ]);
+                    }
                     if kind.group == "apps"
                         && matches!(
                             kind.plural.as_str(),
@@ -1330,8 +1352,13 @@ impl App {
         };
         let history_here = app_history_here(view);
         let app_history = matches!(view.source, Source::AppHistory { .. });
+        let argo_op = match key.code {
+            Code::Char(c) => argo_op_for(view, c, key.ctrl),
+            _ => None,
+        };
         let t = &mut view.table;
         match (key.code, key.ctrl) {
+            _ if argo_op.is_some() => return self.ask_argo(argo_op.expect("checked")),
             (Code::Char(c @ ('c' | 'C')), false) if app_history => {
                 return self.copy_deploy_link(c == 'C');
             }
@@ -2994,6 +3021,40 @@ fn view_is_deployments(source: &Source) -> bool {
     matches!(source, Source::Kind { kind, .. } if kind.plural == "deployments" && kind.group == "apps")
 }
 
+/// The Argo operation a key asks for here: `r` `R` `s` `t` on apps, `p`
+/// `ctrl-p` `a` `r` on Rollouts (`p` `ctrl-p` `a` on one among an app's
+/// resources, where `r` refreshes the list).
+fn argo_op_for(view: &TableView, c: char, ctrl: bool) -> Option<model::feed::ArgoOp> {
+    use model::feed::ArgoOp;
+    let rollout_row = matches!(view.source, Source::AppResources { .. })
+        && view.table.selected().is_some_and(|r| r.cells.first().is_some_and(|k| k == "Rollout"));
+    match &view.source {
+        Source::Kind { kind, .. } if is_argo_apps(kind) => match (c, ctrl) {
+            ('r', false) => Some(ArgoOp::Refresh),
+            ('R', false) => Some(ArgoOp::HardRefresh),
+            ('s', false) => Some(ArgoOp::Sync),
+            ('t', false) => Some(ArgoOp::Terminate),
+            _ => None,
+        },
+        Source::Kind { kind, .. } if kind.group == "argoproj.io" && kind.plural == "rollouts" => {
+            match (c, ctrl) {
+                ('p', false) => Some(ArgoOp::Promote),
+                ('p', true) => Some(ArgoOp::FullPromote),
+                ('a', false) => Some(ArgoOp::Abort),
+                ('r', false) => Some(ArgoOp::Retry),
+                _ => None,
+            }
+        }
+        _ if rollout_row => match (c, ctrl) {
+            ('p', false) => Some(ArgoOp::Promote),
+            ('p', true) => Some(ArgoOp::FullPromote),
+            ('a', false) => Some(ArgoOp::Abort),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 fn view_is_cronjobs(source: &Source) -> bool {
     matches!(source, Source::Kind { kind, .. } if kind.plural == "cronjobs" && kind.group == "batch")
 }
@@ -3067,6 +3128,8 @@ const HELP: [(&str, HelpFirst, &[&str]); 3] = [
             "  x              xray: how the object relates, as a tree (:xray <kind> [ns|all])",
             "  h              on an Argo CD app: what it deployed; c, C copy compare, commit links",
             "  D              on an app's resource: what changed outside git (also :diff)",
+            "  r R s t        on an Argo CD app: refresh, hard refresh, sync, terminate the sync",
+            "  p ctrl-p a r   on an Argo Rollout: promote, full promote, abort, retry",
             "  :can-i         what you may do with the kind on top; :can-i delete pods [ns|all]",
             "  :config        the settings in effect and where each comes from (e edits)",
             "  :whatsnew      what changed in each version",

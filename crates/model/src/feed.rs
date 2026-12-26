@@ -72,6 +72,20 @@ pub struct ClusterInfo {
     pub server_version: String,
 }
 
+/// What `r`, `R`, `s`, `t` ask of an Argo CD app, and `p`, `ctrl-p`, `a`,
+/// `r` of an Argo Rollout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArgoOp {
+    Refresh,
+    HardRefresh,
+    Sync,
+    Terminate,
+    Promote,
+    FullPromote,
+    Abort,
+    Retry,
+}
+
 /// One deploy of an Argo CD Application, from its `status.history`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ArgoDeploy {

@@ -232,9 +232,28 @@ it is paused and until when (`paused at step 1/4 (20%), until promoted`), why
 it aborted with the failed analysis metric, and what is wrong with its pods.
 `k9s-rs explain app/<name> -n <ns>` prints the same report.
 
+On an app, `r` refreshes (Argo CD compares it with git again: the
+`argocd.argoproj.io/refresh: normal` annotation), `R` hard-refreshes (`hard`:
+the manifests are generated again), `s` syncs to each source's
+`targetRevision`, pruning only if the automated policy prunes, with its sync
+options and retry, and `t` terminates the running sync. Each asks first
+(`Sync OutOfSync app argocd/cart to each source's targetRevision? prune:
+off`), acts on the selected app only, and is refused when read-only. A sync
+while an operation runs is refused, as is a terminate with none running; both
+are checked again right before the change, which is made only to the version
+checked.
+
 When `rollouts.argoproj.io` is served, `:rollouts` (or `:ro`) lists Argo
 Rollouts: STRATEGY, STATUS (Paused amber, Degraded red), the canary's STEP and
 WEIGHT, READY and IMAGE. `enter` shows a Rollout's pods, as for a Deployment.
+`p` promotes it past its pause (a canary's pause step, or a pause by hand),
+`ctrl-p` fully promotes it (all traffic to the new version), `a` aborts its
+update (traffic back to the stable version) and `r` retries an aborted one; `p`,
+`ctrl-p` and `a` work on its row among an app's resources too. Each asks first
+(`Promote rollout shop/web past step 1/4 (20%)?`), is refused when it doesn't
+apply (`web isn't paused`, `… has no update to abort`, `… is aborted; retry it
+first`) or when read-only, and changes only the version read (three tries if
+the controller keeps rewriting it).
 
 `scripts/dev-argo.sh` adds minimal Argo CRDs and a few Applications and a
 Rollout to the dev cluster (no Argo running; `down` removes them).

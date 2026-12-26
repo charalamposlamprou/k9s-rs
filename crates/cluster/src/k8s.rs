@@ -17,9 +17,9 @@ use futures::stream::BoxStream;
 use kube::Client;
 use kube::config::{Config, KubeConfigOptions, Kubeconfig};
 use model::feed::{
-    Access, AccessCheck, AppResources, ArgoDeploy, ClusterInfo, Explained, HelmDoc, HelmRelease,
-    LogEvent, LogRequest, Metric, MetricsOf, ObjectRef, Revision, Rollback, Scope, Usage,
-    WatchEvent, XrayNode,
+    Access, AccessCheck, AppResources, ArgoDeploy, ArgoOp, ClusterInfo, Explained, HelmDoc,
+    HelmRelease, LogEvent, LogRequest, Metric, MetricsOf, ObjectRef, Revision, Rollback, Scope,
+    Usage, WatchEvent, XrayNode,
 };
 use model::kinds::{KindInfo, Registry};
 use std::path::Path;
@@ -720,6 +720,60 @@ impl Cluster for KubeCluster {
             Vec::new()
         });
         Ok(describe::describe(&value, &events, now()))
+    }
+
+    async fn argo_op(&self, object: &ObjectRef, op: ArgoOp) -> Result<String> {
+        let kind = self.kind(&object.kind)?;
+        let base = format!("{}/{}", watch::path(&kind, object.namespace.as_deref()), object.name);
+        let patch = |uri: String, body: serde_json::Value| -> Result<http::Request<Vec<u8>>> {
+            Ok(http::Request::patch(uri)
+                .header(http::header::CONTENT_TYPE, "application/merge-patch+json")
+                .body(serde_json::to_vec(&body)?)?)
+        };
+        // Read, check, change only the version read; a Rollout the
+        // controller keeps rewriting gets three tries.
+        let mut last_error = None;
+        for _ in 0..3 {
+            let current = self.get(object).await?;
+            let version = current["metadata"]["resourceVersion"].clone();
+            let sent = if kind.kind == "Application" {
+                let body = argo::app_patch(&current, op).map_err(|why| anyhow!(why))?;
+                self.client.request::<serde_json::Value>(patch(base.clone(), body)?).await
+            } else {
+                let (spec, mut status) =
+                    argo::rollout_patch(&current, op).map_err(|why| anyhow!(why))?;
+                status["metadata"] = serde_json::json!({"resourceVersion": version});
+                // The status subresource where the CRD has one, else the object.
+                let mut sent = self
+                    .client
+                    .request::<serde_json::Value>(patch(format!("{base}/status"), status.clone())?)
+                    .await;
+                if matches!(&sent, Err(kube::Error::Api(s)) if s.code == 404) {
+                    sent = self
+                        .client
+                        .request::<serde_json::Value>(patch(base.clone(), status)?)
+                        .await;
+                }
+                match (sent, spec) {
+                    (Ok(_), Some(spec)) => {
+                        self.client.request::<serde_json::Value>(patch(base.clone(), spec)?).await
+                    }
+                    (sent, _) => sent,
+                }
+            };
+            match sent {
+                Ok(_) => {
+                    let ro = (kind.kind == "Rollout").then_some(&current);
+                    return Ok(argo::op_message(op, &object.name, ro));
+                }
+                Err(kube::Error::Api(s)) if s.code == 409 => {
+                    last_error = Some(anyhow!("{} kept changing: {}", object.name, s.message))
+                }
+                Err(kube::Error::Api(s)) => anyhow::bail!("{}", s.message),
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Err(last_error.unwrap_or_else(|| anyhow!("{} kept changing", object.name)))
     }
 
     async fn drift(&self, app: &ObjectRef, resource: &ObjectRef) -> Result<Vec<String>> {
