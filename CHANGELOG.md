@@ -6,6 +6,12 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- A server that stops answering is noticed (a check every 10 s): tables
+  keep their rows dimmed, say `⟳ reconnecting <age>`, the header says
+  `✗ unreachable`, and every watch restarts when it answers again. A refused
+  watch says `[no access]` and shows the server's reason in full.
+
 ## [0.4.14] - 2026-12-26
 
 ### Added

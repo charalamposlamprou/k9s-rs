@@ -13,7 +13,7 @@ use crate::theme::Theme;
 
 pub fn draw(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
     let title = match app.top() {
-        Some(View::Table(t)) => table_title(t, theme),
+        Some(View::Table(t)) => table_title(t, app.now, theme),
         Some(View::Text(t)) => text_title(t, theme),
         Some(View::Logs(l)) => crate::logs::title(l, theme),
         Some(View::Pulses(p)) => crate::pulses::title(p, theme),
@@ -40,7 +40,7 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
 }
 
 /// ` Pods(shop)[12] `, or ` Pods(shop)[5/12] </web> ` when filtered.
-fn table_title(view: &TableView, theme: &Theme) -> Line<'static> {
+fn table_title(view: &TableView, now: i64, theme: &Theme) -> Line<'static> {
     let name = match &view.source {
         app::Source::Kind { kind, .. } => kind.display(),
         app::Source::Contexts => "Contexts".to_string(),
@@ -75,8 +75,11 @@ fn table_title(view: &TableView, theme: &Theme) -> Line<'static> {
     {
         spans.push(Span::styled(format!(" <-l {labels}>"), Theme::fg(theme.label)));
     }
-    if view.stale.is_some() {
-        spans.push(Span::styled(" [stale]", Theme::bold(theme.error)));
+    if view.forbidden() {
+        spans.push(Span::styled(" [no access]", Theme::bold(theme.error)));
+    } else if view.stale.is_some() {
+        let since = view.stale_since.map(|s| format_age(now - s)).unwrap_or_default();
+        spans.push(Span::styled(format!(" ⟳ reconnecting {since}"), Theme::bold(theme.warn)));
     }
     spans.push(Span::raw(" "));
     Line::from(spans)
@@ -141,7 +144,15 @@ pub(crate) fn draw_table(frame: &mut Frame, area: Rect, view: &TableView, now: i
     }
     lines.push(Line::from(header));
 
-    if table.is_empty() {
+    let lost = view.stale.is_some() && !view.forbidden();
+    if view.forbidden() {
+        // The server's reason, in full.
+        let reason = view.stale.as_deref().unwrap_or_default();
+        let room = (area.width as usize).saturating_sub(2).max(10);
+        for chunk in wrap(reason, room) {
+            lines.push(Line::styled(format!(" {chunk}"), Theme::fg(theme.error)));
+        }
+    } else if table.is_empty() {
         let note = if view.loading {
             "Loading…"
         } else if table.total() > 0 {
@@ -155,7 +166,14 @@ pub(crate) fn draw_table(frame: &mut Frame, area: Rect, view: &TableView, now: i
     for row in table.visible() {
         let selected = cursor == Some(row.uid.as_str());
         let marked = table.is_marked(&row.uid);
-        let style = if selected { theme.cursor() } else { theme.health(row.health) };
+        // A watch that lost the server keeps its last rows, dimmed.
+        let style = if selected {
+            theme.cursor()
+        } else if lost {
+            Theme::fg(theme.dim)
+        } else {
+            theme.health(row.health)
+        };
         let mut text = String::with_capacity(room + 1);
         text.push(if marked { '✓' } else { ' ' });
         for (i, col) in layout.columns.iter().enumerate() {
@@ -182,6 +200,26 @@ pub(crate) fn draw_table(frame: &mut Frame, area: Rect, view: &TableView, now: i
         lines.push(line);
     }
     frame.render_widget(Paragraph::new(lines), area);
+}
+
+/// `text` broken into lines of at most `width` characters, at spaces where
+/// it can.
+fn wrap(text: &str, width: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    for word in text.split_whitespace() {
+        if !line.is_empty() && line.chars().count() + 1 + word.chars().count() > width {
+            lines.push(std::mem::take(&mut line));
+        }
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        line.push_str(word);
+    }
+    if !line.is_empty() {
+        lines.push(line);
+    }
+    lines
 }
 
 /// A cell padded to its column, with the gap after all but the last.

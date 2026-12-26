@@ -1258,3 +1258,19 @@ async fn slash_searches_describe() {
     h.press(Code::Enter).await;
     assert_eq!(text(&h).shown_lines(0, 10), ["    Image:      nginx:1.27"]);
 }
+
+#[tokio::test]
+async fn a_failed_health_check_marks_tables_and_recovery_restarts_watches() {
+    let mut h = Harness::demo().await;
+    h.feed(Event::Tick { now: 500 });
+    h.feed(Event::Pong(Err("no answer in 5s".into())));
+    let t = h.app.top_table().unwrap();
+    assert!(t.stale.as_deref().unwrap().starts_with("server not answering"));
+    assert!(h.app.unreachable());
+    h.feed(Event::Pong(Ok(())));
+    h.settle().await;
+    let t = h.app.top_table().unwrap();
+    assert!(t.stale.is_none() && t.stale_since.is_none(), "the watch was started again");
+    assert_eq!(h.names().len(), 12);
+    assert_eq!(h.runner.open_streams(), 1);
+}

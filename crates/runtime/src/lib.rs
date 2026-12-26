@@ -11,6 +11,9 @@ use futures::future::BoxFuture;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::task::AbortHandle;
 
+/// How long a health check waits for the server.
+const PING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Builds a cluster client for a kubeconfig context.
 pub type Connect =
     Arc<dyn Fn(String) -> BoxFuture<'static, anyhow::Result<Arc<dyn Cluster>>> + Send + Sync>;
@@ -49,6 +52,16 @@ impl Runner {
                 tokio::spawn(async move {
                     let info = cluster.info().await.map_err(|e| format!("{e:#}"));
                     let _ = tx.send(Event::Info(info));
+                });
+            }
+            Effect::Ping => {
+                tokio::spawn(async move {
+                    let answer = match tokio::time::timeout(PING_TIMEOUT, cluster.info()).await {
+                        Ok(Ok(_)) => Ok(()),
+                        Ok(Err(e)) => Err(format!("{e:#}")),
+                        Err(_) => Err(format!("no answer in {}s", PING_TIMEOUT.as_secs())),
+                    };
+                    let _ = tx.send(Event::Pong(answer));
                 });
             }
             Effect::Discover => {

@@ -18,6 +18,8 @@ const GAP: usize = 2;
 /// Blank column on the left edge.
 const MARGIN: usize = 1;
 const MAX_HINTS: usize = 6;
+/// After the context when every watch has lost the server.
+const UNREACHABLE: &str = " ✗ unreachable";
 
 const LOGO: [&str; 4] = [
     "  _   ___",
@@ -59,7 +61,9 @@ impl Hints {
 pub fn draw(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
     let available = area.width as usize;
     let mut context = context_rows(app);
-    let value_width = context.iter().map(|(_, v)| width(v)).max().unwrap_or(0).min(MAX_VALUE_WIDTH);
+    let marker = if app.unreachable() { width(UNREACHABLE) } else { 0 };
+    let value_width =
+        context.iter().map(|(_, v)| width(v)).max().unwrap_or(0).min(MAX_VALUE_WIDTH + marker);
     let mut context_width = MARGIN + LABEL_WIDTH + value_width + GAP;
 
     let namespaces = Hints { entries: namespace_hints(app), key_color: theme.namespace };
@@ -99,11 +103,21 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
     let lines = context
         .iter()
         .map(|(label, value)| {
-            Line::from(vec![
+            let mut spans = vec![
                 Span::raw(" ".repeat(MARGIN)),
                 Span::styled(format!("{label:<LABEL_WIDTH$}"), Theme::fg(theme.label)),
-                Span::styled(cut(value, value_room), theme.value()),
-            ])
+            ];
+            // The context's marker keeps its own colour, and the name is cut
+            // rather than the marker.
+            match value.strip_suffix(UNREACHABLE) {
+                Some(context) => {
+                    let room = value_room.saturating_sub(width(UNREACHABLE));
+                    spans.push(Span::styled(cut(context, room), theme.value()));
+                    spans.push(Span::styled(UNREACHABLE, Theme::bold(theme.error)));
+                }
+                None => spans.push(Span::styled(cut(value, value_room), theme.value())),
+            }
+            Line::from(spans)
         })
         .collect();
     put(frame, context_width, lines);
@@ -131,8 +145,12 @@ fn context_rows(app: &App) -> Vec<(&'static str, String)> {
     let usage = |pick: fn(&model::feed::Usage) -> u8| {
         app.usage.as_ref().map_or_else(|| "n/a".to_string(), |u| format!("{}%", pick(u)))
     };
+    let mut context = or_na(&app.info.context);
+    if app.unreachable() {
+        context.push_str(UNREACHABLE);
+    }
     vec![
-        ("Context:", or_na(&app.info.context)),
+        ("Context:", context),
         ("Cluster:", or_na(&app.info.cluster)),
         ("User:", or_na(&app.info.user)),
         ("k9s-rs:", or_na(&app.version)),
