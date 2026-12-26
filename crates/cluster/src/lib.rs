@@ -46,8 +46,8 @@ pub trait Cluster: Send + Sync {
     async fn metrics(&self, of: MetricsOf, namespace: Option<&str>) -> Result<Option<Vec<Metric>>>;
 
     /// Deletes the object, letting its dependents go in the background as
-    /// kubectl does.
-    async fn delete(&self, object: &ObjectRef) -> Result<()>;
+    /// kubectl does; `now` skips the grace period (a pod's kill).
+    async fn delete(&self, object: &ObjectRef, now: bool) -> Result<()>;
 
     /// `kubectl rollout restart`: stamps the pod template so its pods are
     /// replaced.

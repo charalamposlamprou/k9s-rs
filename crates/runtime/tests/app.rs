@@ -1376,3 +1376,21 @@ async fn l_on_a_pod_with_several_containers_shows_them_all_and_c_cycles() {
     h.press(Code::Esc).await;
     assert_eq!(h.runner.open_streams(), 1, "every stream stopped");
 }
+
+#[tokio::test]
+async fn ctrl_k_kills_pods_with_no_grace_period_after_asking() {
+    let fake = fake::demo();
+    let mut h = on("kind-dev", fake.clone(), false).await;
+    h.key(Key::ctrl('k')).await;
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(
+        (d.title.as_str(), d.lines[0].as_str()),
+        ("Kill", "Kill pod shop/api-7f9c6d-2xk4q?")
+    );
+    h.typed("y").await;
+    assert_eq!(fake.killed()[0].name, "api-7f9c6d-2xk4q");
+    assert_eq!(h.app.flash.as_ref().unwrap().text, "Killed api-7f9c6d-2xk4q");
+    h.command("deploy").await;
+    h.key(Key::ctrl('k')).await;
+    assert!(h.app.dialog.is_none(), "only pods are killed");
+}

@@ -139,6 +139,8 @@ pub enum Effect {
     Delete {
         id: Id,
         objects: Vec<ObjectRef>,
+        /// No grace period: `ctrl-k` on pods.
+        now: bool,
     },
     Scale {
         id: Id,
@@ -872,6 +874,9 @@ impl App {
                     }
                     if !self.readonly && kind.can("delete") {
                         hints.push(("ctrl-d", "Delete"));
+                        if is_pods(kind) {
+                            hints.push(("ctrl-k", "Kill"));
+                        }
                     }
                     hints.push(("space", "Mark"));
                     hints
@@ -1019,7 +1024,8 @@ impl App {
             (Code::Char('p'), false) => return self.ask_containers(ContainerUse::PreviousLogs),
             (Code::Char('E'), false) => return self.open_events(),
             (Code::Char('J'), false) => return self.jump_to_owner(),
-            (Code::Char('d'), true) => return self.ask_delete(),
+            (Code::Char('d'), true) => return self.ask_delete(false),
+            (Code::Char('k'), true) if view_is_pods(&view.source) => return self.ask_delete(true),
             (Code::Char('s'), false) => return self.shell_or_scale(),
             (Code::Char('r'), false) => return self.ask_restart(),
             (Code::Char('c'), false) => return self.copy_names(),
@@ -2395,6 +2401,7 @@ const HELP: [(&str, HelpFirst, &[&str]); 3] = [
             "  ctrl-\\         clear the marks",
             "  c              copy the name (or the marked names)",
             "  ctrl-d         delete the marked rows, or this one (asks first)",
+            "  ctrl-k         kill pods: delete with no grace period (asks first)",
             "  r              rollout restart (deployments, stateful and daemon sets)",
             "  0-9            namespace: all, the recent ones",
         ],

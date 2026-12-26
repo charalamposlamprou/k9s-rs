@@ -56,7 +56,7 @@ impl Cluster for Disconnected {
         Ok(None)
     }
 
-    async fn delete(&self, _object: &ObjectRef) -> Result<()> {
+    async fn delete(&self, _object: &ObjectRef, _now: bool) -> Result<()> {
         bail!(WHY)
     }
 
