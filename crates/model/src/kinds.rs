@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 
 /// One API resource kind, as discovery reports it.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct KindInfo {
     /// Empty for the core group.
     pub group: String,
