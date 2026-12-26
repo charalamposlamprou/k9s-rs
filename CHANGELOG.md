@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-26
+
 ### Added
 - Delete with `ctrl-d`: the marked rows, or the selected one, after a
   confirm dialog. In a context whose name contains "prod" the name (or, for
@@ -28,6 +30,8 @@ All notable changes to this project are documented here. The format follows
   since nothing in the cluster changes.
 - Label filter: `/-l app=web` watches again with that label selector,
   shown in the title; `esc` clears it.
+- Homebrew: `brew tap charalamposlamprou/k9s-rs https://github.com/charalamposlamprou/k9s-rs`
+  then `brew install k9s-rs`; release archives for macOS and Linux.
 - Pulses (`:pulses`): a tile per kind (pods, deployments, stateful sets,
   daemon sets, jobs, PVCs, nodes) with its count, a bar of health segments
   and `✓ ◐ ✗ ●` counts, and the last hour's warnings below. Live from
@@ -83,5 +87,6 @@ All notable changes to this project are documented here. The format follows
   that carry response bodies or headers are capped whatever `K9SRS_LOG`
   says.
 
-[Unreleased]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/charalamposlamprou/k9s-rs/releases/tag/v0.1.0

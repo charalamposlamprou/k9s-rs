@@ -9,8 +9,8 @@ publish = false
 workspace = true
 
 [dependencies]
-app = { version = "0.1.0", path = "../app" }
-model = { version = "0.1.0", path = "../model" }
+app = { path = "../app" }
+model = { path = "../model" }
 ratatui = "0.30.2"
 unicode-width = "0.2.3"
 
