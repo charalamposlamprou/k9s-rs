@@ -104,6 +104,7 @@ Object contents, secrets included, are never written to it.
 | `d`, `y` | describe, YAML |
 | `x` | in a secret's YAML: decode, or encode again |
 | `E` | events about the selected object |
+| `J` | jump to the owner (pod to replica set to deployment), alone in its view; `esc` comes back |
 | `l` / `p` | logs / previous logs of a pod (a container picker when it has several) |
 | `s` | on a pod: a shell in it (bash, else sh; `exit` comes back) |
 | `enter` | open: a workload's or service's pods (by its selector), a node's pods (every namespace), a pod's containers, a container's logs, a CRD's objects, a namespace, a context; anything else is described |

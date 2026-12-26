@@ -9,6 +9,10 @@ All notable changes to this project are documented here. The format follows
 ## [0.4.4] - 2026-12-26
 
 ### Added
+- `J` jumps to the selected object's owner (pod to replica set to
+  deployment), shown alone; `esc` comes back.
+
+### Added
 - `enter` opens what a row holds, as in kpilot: a deployment's, stateful
   set's, daemon set's, replica set's, job's or service's pods (by its label
   selector), a node's pods in every namespace, a pod's containers (`enter`

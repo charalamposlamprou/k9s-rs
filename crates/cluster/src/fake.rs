@@ -358,6 +358,7 @@ fn matches_fields(row: &Row, scope: &Scope) -> bool {
             row.cells.iter().any(|c| c.ends_with(&format!("/{name}")))
         }
         Some(("type", kind)) => row.cells.iter().any(|c| c == kind),
+        Some(("metadata.name", name)) => row.name == name,
         _ => true,
     })
 }
@@ -411,6 +412,15 @@ pub fn demo() -> FakeCluster {
     );
     dns.namespace = Some("kube-system".into());
     dns.uid = "uid-coredns".into();
+    // One pod with its controller, for jumping to owners.
+    let pods: Vec<Row> = pods
+        .into_iter()
+        .map(|p| {
+            let owner =
+                p.name.starts_with("web-").then(|| ("Deployment".to_string(), "web".to_string()));
+            p.with_owner(owner)
+        })
+        .collect();
     let mut all_pods = pods;
     all_pods.push(dns);
 

@@ -755,6 +755,7 @@ impl App {
             (Code::Char('l'), false) => return self.ask_containers(ContainerUse::Logs),
             (Code::Char('p'), false) => return self.ask_containers(ContainerUse::PreviousLogs),
             (Code::Char('E'), false) => return self.open_events(),
+            (Code::Char('J'), false) => return self.jump_to_owner(),
             (Code::Char('d'), true) => return self.ask_delete(),
             (Code::Char('s'), false) => return self.shell_or_scale(),
             (Code::Char('r'), false) => return self.ask_restart(),
@@ -1058,6 +1059,29 @@ impl App {
         let mut effects = self.pop_view();
         effects.extend(self.push_scoped(kind, scope, about));
         effects
+    }
+
+    /// `J`: the controller that owns the selected object, alone in a view
+    /// of its kind; `esc` comes back.
+    fn jump_to_owner(&mut self) -> Vec<Effect> {
+        let Some(View::Table(view)) = self.stack.last() else { return vec![] };
+        let Some(row) = view.table.selected() else { return vec![] };
+        let Some((kind, name)) = row.owner.clone() else {
+            let what = row.name.clone();
+            self.flash_warn(format!("{what} has no owner"));
+            return vec![];
+        };
+        let Some(owner_kind) = self.registry.by_kind(&kind).cloned() else {
+            self.flash_warn(format!("{kind} is not a kind this cluster serves"));
+            return vec![];
+        };
+        let scope = Scope {
+            namespace: row.namespace.clone().filter(|_| owner_kind.namespaced),
+            labels: None,
+            fields: Some(format!("metadata.name={name}")),
+        };
+        let about = format!("owner of {}", row.name);
+        self.push_scoped(owner_kind, scope, Some(about))
     }
 
     /// `e`: the events about the selected object.
@@ -1696,6 +1720,7 @@ fn help_lines() -> Vec<String> {
         "  s              shell into a pod's container (exit to come back)",
         "  shift-f        port-forward a pod; :pf lists them, ctrl-d stops one",
         "  E              events about the object",
+        "  J              jump to the owner (pod to replica set to deployment)",
         "  0-5            namespace: all, favourites",
         "",
         "Tables",

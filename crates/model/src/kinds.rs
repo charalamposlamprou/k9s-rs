@@ -100,6 +100,12 @@ impl Registry {
         self.aliases = aliases.into_iter().map(|(a, t)| (a.to_lowercase(), t)).collect();
     }
 
+    /// The kind with this `Kind` name (`ReplicaSet`), preferring the core
+    /// and built-in groups.
+    pub fn by_kind(&self, kind: &str) -> Option<&KindInfo> {
+        self.kinds.iter().find(|k| k.kind == kind)
+    }
+
     pub fn kinds(&self) -> &[KindInfo] {
         &self.kinds
     }
