@@ -149,6 +149,11 @@ The workspace is split so the logic is testable without a cluster:
 | `ui` | draws the app state with ratatui; reads, never changes it |
 | `k9s-rs` | the binary: flags, config, terminal loop |
 
+Every merged pull request that changes the program is released: a patch by
+default, or sized with a `release:minor` or `release:major` label;
+`release:skip` merges without a release. Pull requests touching only docs or
+`.github` never release (and docs-only ones skip CI).
+
 Views are covered by insta snapshots at 120×30 and 80×24; 80×24 is the
 smallest supported terminal.
 

@@ -1,0 +1,46 @@
+name: Release on merge
+
+# Every merged pull request that changes the program cuts a release: a patch
+# by default; label the PR release:minor or release:major to size it, or
+# release:skip to merge without one. Pull requests touching only docs or
+# .github never release. scripts/release.sh does the work.
+on:
+  pull_request:
+    types: [closed]
+    branches: [main]
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+      - ".github/**"
+      - "LICENSE"
+      - "Formula/**"
+
+permissions:
+  contents: write # push the version bump and the tag
+  actions: write # dispatch release.yml
+
+# One release at a time, so two merges never compute the same version.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Bump, tag, dispatch
+    if: >
+      github.event.pull_request.merged == true &&
+      !contains(github.event.pull_request.labels.*.name, 'release:skip')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          fetch-tags: true
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
+        run: scripts/release.sh "$PR" "$LABELS"
