@@ -352,6 +352,7 @@ impl App {
                 source: Source::Forwards,
                 table,
                 stale: None,
+                stale_since: None,
                 extras: Vec::new(),
                 aux_watch: None,
                 loading: false,

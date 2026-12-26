@@ -76,6 +76,11 @@ k9s-rs completion fish > ~/.config/fish/completions/k9s-rs.fish
 With `k9s-rs ctx`, or when the kubeconfig has no usable current context,
 k9s-rs starts on the contexts table and connects to the one you pick.
 
+When the API server stops answering (checked every 10 s), tables keep their
+last rows, dimmed, the title says `⟳ reconnecting <age>`, and the header
+`✗ unreachable`; once it answers again every watch starts afresh. A refusal
+(a forbidden namespace) says `[no access]` and shows the server's reason.
+
 The log goes to `~/.local/state/k9s-rs/k9s-rs.log` (or under
 `$XDG_STATE_HOME`), never to the terminal; set `K9SRS_LOG=debug` for more.
 Object contents, secrets included, are never written to it.

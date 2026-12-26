@@ -181,12 +181,33 @@ mod table {
     }
 
     #[test]
-    fn stale_watches_show_in_the_title() {
+    fn a_lost_watch_says_reconnecting_and_dims_its_rows() {
         let mut app = demo_app(80, 24);
+        app.update(Event::Tick { now: 1_000_100 });
         if let Some(app::View::Table(t)) = app.stack.last_mut() {
             t.stale = Some("connection reset".into());
+            t.stale_since = Some(1_000_000);
         }
-        assert!(text(&render(&app)).contains("Pods(shop)[12] [stale]"));
+        let b = render(&app);
+        let t = text(&b);
+        assert!(t.contains("Pods(shop)[12] ⟳ reconnecting 100s"), "{t}");
+        assert!(t.contains("✗ unreachable"), "every watch is lost: {t}");
+        let (x, y) = find(&b, "cart-5d8b7c").unwrap();
+        assert_eq!(b[(x, y)].fg, Color::Indexed(243), "dimmed");
+    }
+
+    #[test]
+    fn a_refused_watch_says_no_access_with_the_reason_80x24() {
+        let mut app = demo_app(80, 24);
+        if let Some(app::View::Table(t)) = app.stack.last_mut() {
+            t.table.clear();
+            t.stale = Some(
+                "pods is forbidden: User \"dev\" cannot list resource \"pods\" in API group \"\" in the namespace \"shop\"".into(),
+            );
+        }
+        let t = text(&render(&app));
+        assert!(t.contains("Pods(shop)[0] [no access]") && !t.contains("unreachable"), "{t}");
+        insta::assert_snapshot!(t);
     }
 
     #[test]

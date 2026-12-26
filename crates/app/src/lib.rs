@@ -45,6 +45,8 @@ pub enum Event {
         now: i64,
     },
     Info(Result<ClusterInfo, String>),
+    /// The answer to a health check: the server answered, or why not.
+    Pong(Result<(), String>),
     Usage(Option<Usage>),
     Discovered(Result<Vec<KindInfo>, String>),
     Watch(Id, WatchEvent),
@@ -68,6 +70,8 @@ pub enum Event {
 pub enum Effect {
     Discover,
     Info,
+    /// Ask the server something small, with a short timeout.
+    Ping,
     Usage,
     Watch {
         id: Id,
@@ -224,6 +228,8 @@ pub struct TableView {
     pub table: Table,
     /// Why the watch is retrying, while it is.
     pub stale: Option<String>,
+    /// When it went stale, in Unix seconds.
+    pub stale_since: Option<i64>,
     /// No list has arrived yet.
     pub loading: bool,
     /// Columns the server does not send, appended in order: CPU and MEM from
@@ -241,10 +247,21 @@ pub struct Extra {
     pub cells: HashMap<(Option<String>, String), String>,
     pub missing: &'static str,
 }
+/// Ticks between health checks: an idle watch never notices a server that
+/// stopped answering.
+const PING_TICKS: u64 = 10;
+/// How a health check failure reads, to tell it from a watch's own error.
+const NOT_ANSWERING: &str = "server not answering";
 /// Ticks between metrics polls (metrics-server has no watch).
 const METRICS_TICKS: u64 = 15;
 
 impl TableView {
+    /// The server refused the watch (a forbidden namespace, say), as opposed
+    /// to not answering.
+    pub fn forbidden(&self) -> bool {
+        self.stale.as_ref().is_some_and(|r| r.to_lowercase().contains("forbidden"))
+    }
+
     /// Pods or nodes: the kinds metrics-server measures.
     fn metrics_of(&self) -> Option<MetricsOf> {
         let kind = self.kind()?;
@@ -635,6 +652,9 @@ impl App {
                 if self.ticks.is_multiple_of(USAGE_TICKS) {
                     effects.push(Effect::Usage);
                 }
+                if self.connected && self.ticks.is_multiple_of(PING_TICKS) {
+                    effects.push(Effect::Ping);
+                }
                 if self.ticks.is_multiple_of(METRICS_TICKS) {
                     effects.extend(self.top_table().and_then(metrics_effect));
                 }
@@ -648,6 +668,7 @@ impl App {
                 self.flash_error(format!("cluster info: {e}"));
                 vec![]
             }
+            Event::Pong(result) => self.pong(result),
             Event::Usage(usage) => {
                 self.usage = usage;
                 vec![]
@@ -1303,6 +1324,7 @@ impl App {
             source: Source::Contexts,
             table,
             stale: None,
+            stale_since: None,
             extras: Vec::new(),
             aux_watch: None,
             loading: false,
@@ -1326,6 +1348,7 @@ impl App {
             source,
             table: Table::default(),
             stale: None,
+            stale_since: None,
             extras: Vec::new(),
             aux_watch: None,
             loading: true,
@@ -1620,6 +1643,7 @@ impl App {
             source,
             table,
             stale: None,
+            stale_since: None,
             extras: Vec::new(),
             aux_watch: None,
             loading: false,
@@ -1831,6 +1855,60 @@ impl App {
         self.pop_view()
     }
 
+    /// A health check came back. A failure marks every table as
+    /// reconnecting; the first success after one restarts every watch, as
+    /// a connection that lived through the outage may be dead.
+    fn pong(&mut self, result: Result<(), String>) -> Vec<Effect> {
+        let now = self.now;
+        match result {
+            Err(e) => {
+                for view in &mut self.stack {
+                    if let View::Table(t) = view
+                        && t.watch_id().is_some()
+                        && t.stale.is_none()
+                    {
+                        t.stale = Some(format!("{NOT_ANSWERING}: {e}"));
+                        t.stale_since = Some(now);
+                    }
+                }
+                vec![]
+            }
+            Ok(()) => {
+                let lost = self.stack.iter().any(|v| {
+                    matches!(v, View::Table(t) if t.stale.as_deref().is_some_and(|r| r.starts_with(NOT_ANSWERING)))
+                });
+                if !lost {
+                    return vec![];
+                }
+                let mut effects = Vec::new();
+                for i in 0..self.stack.len() {
+                    let View::Table(t) = &self.stack[i] else { continue };
+                    let Source::Kind { kind, scope, .. } = &t.source else { continue };
+                    let (kind, scope) = (kind.clone(), scope.clone());
+                    let id = self.next_id();
+                    let View::Table(t) = &mut self.stack[i] else { continue };
+                    if let Source::Kind { watch, .. } = &mut t.source {
+                        effects.push(Effect::Stop(*watch));
+                        *watch = id;
+                    }
+                    effects.push(Effect::Watch { id, kind, scope });
+                }
+                effects
+            }
+        }
+    }
+
+    /// Every watch on screen has lost the server (not just been refused).
+    pub fn unreachable(&self) -> bool {
+        let mut tables = self.stack.iter().filter_map(|v| match v {
+            View::Table(t) if t.watch_id().is_some() => Some(t),
+            _ => None,
+        });
+        let first = tables.next();
+        first.is_some_and(|t| t.stale.is_some() && !t.forbidden())
+            && tables.all(|t| t.stale.is_some() && !t.forbidden())
+    }
+
     /// Which rows around the body are drawn now.
     pub fn chrome(&self) -> layout::Chrome {
         let fullscreen_view = match self.stack.last() {
@@ -1882,6 +1960,16 @@ impl App {
         if self.node_pods_event(id, &event) {
             return vec![];
         }
+        let now = self.now;
+        if !matches!(event, WatchEvent::Stale(_)) {
+            // Rows again: the watch is back.
+            if let Some(view) = self.stack.iter_mut().find_map(|v| match v {
+                View::Table(t) if t.watch_id() == Some(id) => Some(t),
+                _ => None,
+            }) {
+                view.stale_since = None;
+            }
+        }
         let mut warnings = false;
         let Some(view) = self.stack.iter_mut().find_map(|v| match v {
             View::Table(t) if t.watch_id() == Some(id) => Some(t),
@@ -1918,7 +2006,10 @@ impl App {
                 view.table.apply(upserts, &deletes);
                 view.stale = None;
             }
-            WatchEvent::Stale(reason) => view.stale = Some(reason),
+            WatchEvent::Stale(reason) => {
+                view.stale_since.get_or_insert(now);
+                view.stale = Some(reason);
+            }
         }
         vec![]
     }
