@@ -28,3 +28,6 @@ All notable changes to this project are documented here. The format follows
 - Live tables from server-side Table watches (kubectl's columns for any
   kind), batched per arrival; stale watches back off and resume or relist.
   Ages are drawn from creation times, so they stay current.
+- The `k9s-rs` binary: `--context`, `-n`, `-A`, `--readonly`; a terminal
+  loop that draws once per batch of events and exits on quit, on SIGHUP,
+  SIGTERM or SIGINT, or when the terminal goes away.

@@ -42,10 +42,8 @@ impl KubeCluster {
             .find(|c| c.name == name)
             .ok_or_else(|| anyhow!("context {name:?} is not in the kubeconfig"))?;
         let ctx = named.context.clone().unwrap_or_default();
-        let options = KubeConfigOptions {
-            context: Some(name.clone()),
-            ..KubeConfigOptions::default()
-        };
+        let options =
+            KubeConfigOptions { context: Some(name.clone()), ..KubeConfigOptions::default() };
         let config = Config::from_kubeconfig(&options)
             .await
             .with_context(|| format!("loading context {name:?}"))?;
@@ -57,11 +55,12 @@ impl KubeCluster {
             user: ctx.user.unwrap_or_default(),
             server_version: String::new(),
         };
-        Ok(KubeCluster {
-            client,
-            info,
-            namespace,
-        })
+        Ok(KubeCluster { client, info, namespace })
+    }
+
+    /// The context's name, known without asking the server.
+    pub fn context(&self) -> &str {
+        &self.info.context
     }
 
     pub fn default_namespace(&self) -> &str {
@@ -72,15 +71,9 @@ impl KubeCluster {
 #[async_trait]
 impl Cluster for KubeCluster {
     async fn info(&self) -> Result<ClusterInfo> {
-        let version = self
-            .client
-            .apiserver_version()
-            .await
-            .context("asking the server's version")?;
-        Ok(ClusterInfo {
-            server_version: version.git_version,
-            ..self.info.clone()
-        })
+        let version =
+            self.client.apiserver_version().await.context("asking the server's version")?;
+        Ok(ClusterInfo { server_version: version.git_version, ..self.info.clone() })
     }
 
     async fn discover(&self) -> Result<Vec<KindInfo>> {
@@ -88,11 +81,7 @@ impl Cluster for KubeCluster {
     }
 
     fn watch(&self, kind: &KindInfo, namespace: Option<&str>) -> BoxStream<'static, WatchEvent> {
-        watch::watch(
-            self.client.clone(),
-            kind.clone(),
-            namespace.map(String::from),
-        )
+        watch::watch(self.client.clone(), kind.clone(), namespace.map(String::from))
     }
 
     async fn describe(&self, _object: &ObjectRef) -> Result<String> {

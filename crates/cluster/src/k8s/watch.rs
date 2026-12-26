@@ -26,12 +26,21 @@ const EXTRA_COLUMNS: [&str; 2] = ["IP", "Node"];
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TableObject {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_empty")]
     column_definitions: Vec<ColumnDefinition>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_empty")]
     rows: Vec<TableRow>,
     #[serde(default)]
     metadata: ListMeta,
+}
+
+/// Servers send `"rows": null` for an empty list.
+fn null_as_empty<'de, D, T>(d: D) -> Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Ok(Option::<Vec<T>>::deserialize(d)?.unwrap_or_default())
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -80,18 +89,12 @@ impl Columns {
             .filter(|(_, c)| c.priority == 0 || EXTRA_COLUMNS.contains(&c.name.as_str()))
             .map(|(i, _)| i)
             .collect();
-        let mut names: Vec<String> = keep
-            .iter()
-            .map(|&i| table.column_definitions[i].name.to_uppercase())
-            .collect();
+        let mut names: Vec<String> =
+            keep.iter().map(|&i| table.column_definitions[i].name.to_uppercase()).collect();
         if all_namespaces {
             names.insert(0, "NAMESPACE".into());
         }
-        Columns {
-            keep,
-            names,
-            namespace: all_namespaces,
-        }
+        Columns { keep, names, namespace: all_namespaces }
     }
 
     pub fn names(&self) -> &[String] {
@@ -114,11 +117,7 @@ impl Columns {
         if self.namespace {
             cells.push(meta.namespace.clone().unwrap_or_default());
         }
-        cells.extend(
-            self.keep
-                .iter()
-                .map(|&i| row.cells.get(i).map(cell).unwrap_or_default()),
-        );
+        cells.extend(self.keep.iter().map(|&i| row.cells.get(i).map(cell).unwrap_or_default()));
         let created = meta.creation_timestamp.as_ref().map(|t| t.0.as_second());
         Some(Row::new(uid, meta.namespace.clone(), name, cells).with_created(created))
     }
@@ -135,11 +134,7 @@ fn cell(v: &serde_json::Value) -> String {
 fn uid_of(row: &TableRow) -> Option<String> {
     let meta = &row.object.as_ref()?.metadata;
     meta.uid.clone().or_else(|| {
-        Some(format!(
-            "{}/{}",
-            meta.namespace.as_deref().unwrap_or(""),
-            meta.name.as_deref()?
-        ))
+        Some(format!("{}/{}", meta.namespace.as_deref().unwrap_or(""), meta.name.as_deref()?))
     })
 }
 
@@ -191,17 +186,11 @@ fn parse_event(line: &str) -> Result<Event, String> {
         "ADDED" | "MODIFIED" => table(raw.object).map(Event::Upsert),
         "DELETED" => table(raw.object).map(Event::Delete),
         "BOOKMARK" => Ok(Event::Bookmark(
-            raw.object["metadata"]["resourceVersion"]
-                .as_str()
-                .unwrap_or_default()
-                .to_string(),
+            raw.object["metadata"]["resourceVersion"].as_str().unwrap_or_default().to_string(),
         )),
         "ERROR" => Ok(Event::Error(
             raw.object["code"].as_u64().unwrap_or(0) as u16,
-            raw.object["message"]
-                .as_str()
-                .unwrap_or("watch error")
-                .to_string(),
+            raw.object["message"].as_str().unwrap_or("watch error").to_string(),
         )),
         other => Err(format!("unknown watch event {other:?}")),
     }
@@ -339,11 +328,7 @@ pub fn encode(value: &str) -> String {
 }
 
 fn latest_version(table: &TableObject) -> Option<String> {
-    table
-        .rows
-        .iter()
-        .rev()
-        .find_map(|r| r.object.as_ref()?.metadata.resource_version.clone())
+    table.rows.iter().rev().find_map(|r| r.object.as_ref()?.metadata.resource_version.clone())
 }
 
 fn short_error(e: &kube::Error) -> String {
@@ -389,10 +374,7 @@ mod tests {
     #[test]
     fn default_columns_plus_ip_and_node() {
         let c = Columns::pick(&pods_table(), false);
-        assert_eq!(
-            c.names(),
-            ["NAME", "READY", "STATUS", "RESTARTS", "AGE", "IP", "NODE"]
-        );
+        assert_eq!(c.names(), ["NAME", "READY", "STATUS", "RESTARTS", "AGE", "IP", "NODE"]);
     }
 
     #[test]
@@ -405,18 +387,7 @@ mod tests {
             (r.uid.as_str(), r.name.as_str(), r.namespace.as_deref()),
             ("u-1", "web-1", Some("shop"))
         );
-        assert_eq!(
-            r.cells,
-            [
-                "web-1",
-                "1/1",
-                "Running",
-                "0",
-                "3h",
-                "10.0.0.5",
-                "kind-worker"
-            ]
-        );
+        assert_eq!(r.cells, ["web-1", "1/1", "Running", "0", "3h", "10.0.0.5", "kind-worker"]);
         assert_eq!(r.created, Some(1_798_279_200));
     }
 
@@ -439,20 +410,21 @@ mod tests {
             namespaced,
             verbs: vec![],
         };
-        assert_eq!(
-            path(&k("", true), Some("shop")),
-            "/api/v1/namespaces/shop/xs"
-        );
+        assert_eq!(path(&k("", true), Some("shop")), "/api/v1/namespaces/shop/xs");
         assert_eq!(path(&k("", true), None), "/api/v1/xs");
-        assert_eq!(
-            path(&k("apps", true), Some("a")),
-            "/apis/apps/v1/namespaces/a/xs"
-        );
-        assert_eq!(
-            path(&k("", false), Some("shop")),
-            "/api/v1/xs",
-            "cluster-scoped ignores ns"
-        );
+        assert_eq!(path(&k("apps", true), Some("a")), "/apis/apps/v1/namespaces/a/xs");
+        assert_eq!(path(&k("", false), Some("shop")), "/api/v1/xs", "cluster-scoped ignores ns");
+    }
+
+    #[test]
+    fn empty_lists_may_have_null_rows() {
+        let t: TableObject = serde_json::from_value(json!({
+            "kind": "Table",
+            "columnDefinitions": [{"name": "Name", "priority": 0}],
+            "rows": null
+        }))
+        .unwrap();
+        assert!(t.rows.is_empty());
     }
 
     #[test]
@@ -467,15 +439,10 @@ mod tests {
             "cells": ["web-1"], "object": {"metadata": {"name": "web-1", "uid": "u-1", "resourceVersion": "130"}}
         }]}})
         .to_string();
-        let Ok(Event::Upsert(t)) = parse_event(&line) else {
-            panic!("{line}")
-        };
+        let Ok(Event::Upsert(t)) = parse_event(&line) else { panic!("{line}") };
         assert_eq!(latest_version(&t).as_deref(), Some("130"));
         let gone = json!({"type": "ERROR", "object": {"kind": "Status", "code": 410, "message": "too old"}});
-        assert!(matches!(
-            parse_event(&gone.to_string()),
-            Ok(Event::Error(410, _))
-        ));
+        assert!(matches!(parse_event(&gone.to_string()), Ok(Event::Error(410, _))));
         let mark = json!({"type": "BOOKMARK", "object": {"metadata": {"resourceVersion": "140"}}});
         assert!(matches!(parse_event(&mark.to_string()), Ok(Event::Bookmark(v)) if v == "140"));
         assert!(parse_event("{not json").is_err());

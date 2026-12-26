@@ -39,12 +39,7 @@ pub fn demo_app(width: u16, height: u16) -> App {
 /// and the list) of each new watch.
 pub fn run(app: &mut App, fake: &cluster::fake::FakeCluster, effects: Vec<Effect>) {
     for effect in effects {
-        if let Effect::Watch {
-            id,
-            kind,
-            namespace,
-        } = effect
-        {
+        if let Effect::Watch { id, kind, namespace } = effect {
             let events: Vec<_> =
                 block_on(fake.watch(&kind, namespace.as_deref()).take(2).collect());
             for event in events {
@@ -65,11 +60,7 @@ pub fn render(app: &App) -> Buffer {
 pub fn text(buffer: &Buffer) -> String {
     let area = buffer.area;
     (0..area.height)
-        .map(|y| {
-            (0..area.width)
-                .map(|x| buffer[(x, y)].symbol().to_string())
-                .collect::<String>()
-        })
+        .map(|y| (0..area.width).map(|x| buffer[(x, y)].symbol().to_string()).collect::<String>())
         .collect::<Vec<_>>()
         .join("\n")
 }

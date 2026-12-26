@@ -8,19 +8,19 @@ use kube::api::{Api, DynamicObject, ListParams};
 use kube::core::{ApiResource, GroupVersionKind};
 use model::feed::Usage;
 
+const METRICS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 pub async fn usage(client: &Client) -> Result<Option<Usage>> {
     let gvk = GroupVersionKind::gvk("metrics.k8s.io", "v1beta1", "NodeMetrics");
     let resource = ApiResource::from_gvk_with_plural(&gvk, "nodes");
     let metrics: Api<DynamicObject> = Api::all_with(client.clone(), &resource);
-    let Ok(metrics) = metrics.list(&ListParams::default()).await else {
+    let listed = tokio::time::timeout(METRICS_TIMEOUT, metrics.list(&ListParams::default())).await;
+    let Ok(Ok(metrics)) = listed else {
         // No metrics-server: the header says n/a.
         return Ok(None);
     };
     let nodes: Api<Node> = Api::all(client.clone());
-    let nodes = nodes
-        .list(&ListParams::default())
-        .await
-        .context("listing nodes")?;
+    let nodes = nodes.list(&ListParams::default()).await.context("listing nodes")?;
 
     let (mut cpu_used, mut mem_used) = (0.0, 0.0);
     for m in &metrics.items {
@@ -36,18 +36,11 @@ pub async fn usage(client: &Client) -> Result<Option<Usage>> {
         cpu_total += alloc.get("cpu").and_then(|q| cpu(&q.0)).unwrap_or(0.0);
         mem_total += alloc.get("memory").and_then(|q| bytes(&q.0)).unwrap_or(0.0);
     }
-    Ok(Some(Usage {
-        cpu: percent(cpu_used, cpu_total),
-        mem: percent(mem_used, mem_total),
-    }))
+    Ok(Some(Usage { cpu: percent(cpu_used, cpu_total), mem: percent(mem_used, mem_total) }))
 }
 
 fn percent(used: f64, total: f64) -> u8 {
-    if total <= 0.0 {
-        0
-    } else {
-        (used / total * 100.0).round().clamp(0.0, 255.0) as u8
-    }
+    if total <= 0.0 { 0 } else { (used / total * 100.0).round().clamp(0.0, 255.0) as u8 }
 }
 
 /// CPU in cores: `2`, `250m`, `123456789n`, `1500u`.

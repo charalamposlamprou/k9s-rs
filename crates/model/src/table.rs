@@ -158,11 +158,7 @@ impl Table {
             None
         } else {
             let build = |p: &str| RegexBuilder::new(p).case_insensitive(true).build();
-            Some(
-                build(text)
-                    .or_else(|_| build(&regex::escape(text)))
-                    .expect("escaped regex"),
-            )
+            Some(build(text).or_else(|_| build(&regex::escape(text))).expect("escaped regex"))
         };
         self.refresh();
     }
@@ -186,14 +182,8 @@ impl Table {
             return;
         }
         self.sort = Some(match self.sort {
-            Some(s) if s.column == column => Sort {
-                column,
-                descending: !s.descending,
-            },
-            _ => Sort {
-                column,
-                descending: false,
-            },
+            Some(s) if s.column == column => Sort { column, descending: !s.descending },
+            _ => Sort { column, descending: false },
         });
         self.refresh();
     }
@@ -203,14 +193,8 @@ impl Table {
     }
 
     fn default_sort(&self) -> Option<Sort> {
-        let name = self
-            .columns
-            .iter()
-            .position(|c| c.eq_ignore_ascii_case("NAME"))?;
-        Some(Sort {
-            column: name,
-            descending: false,
-        })
+        let name = self.columns.iter().position(|c| c.eq_ignore_ascii_case("NAME"))?;
+        Some(Sort { column: name, descending: false })
     }
 
     /// The number of body rows on screen; set by the app on resize.
@@ -228,9 +212,7 @@ impl Table {
     }
 
     pub fn selected(&self) -> Option<&Row> {
-        self.order
-            .get(self.cursor)
-            .and_then(|uid| self.rows.get(uid))
+        self.order.get(self.cursor).and_then(|uid| self.rows.get(uid))
     }
 
     pub fn move_by(&mut self, delta: isize) {
@@ -257,9 +239,7 @@ impl Table {
     pub fn visible(&self) -> impl Iterator<Item = &Row> {
         let end = (self.offset + self.viewport).min(self.order.len());
         let start = self.offset.min(end);
-        self.order[start..end]
-            .iter()
-            .filter_map(|uid| self.rows.get(uid))
+        self.order[start..end].iter().filter_map(|uid| self.rows.get(uid))
     }
 
     pub fn toggle_mark(&mut self) {
@@ -380,11 +360,7 @@ pub fn format_age(seconds: i64) -> String {
     let s = seconds.max(0);
     let (m, h, d) = (s / 60, s / 3600, s / 86400);
     let with = |big: i64, unit: &str, small: i64, small_unit: &str| {
-        if small == 0 {
-            format!("{big}{unit}")
-        } else {
-            format!("{big}{unit}{small}{small_unit}")
-        }
+        if small == 0 { format!("{big}{unit}") } else { format!("{big}{unit}{small}{small_unit}") }
     };
     match s {
         _ if s < 120 => format!("{s}s"),
@@ -430,15 +406,11 @@ mod tests {
     use super::*;
 
     fn cols() -> Vec<String> {
-        ["NAME", "READY", "STATUS", "RESTARTS", "AGE"]
-            .map(String::from)
-            .to_vec()
+        ["NAME", "READY", "STATUS", "RESTARTS", "AGE"].map(String::from).to_vec()
     }
 
     fn pod(name: &str, ready: &str, status: &str, restarts: &str, age: &str) -> Row {
-        let cells = [name, ready, status, restarts, age]
-            .map(String::from)
-            .to_vec();
+        let cells = [name, ready, status, restarts, age].map(String::from).to_vec();
         Row::new(format!("uid-{name}"), Some("shop".into()), name, cells)
     }
 
@@ -511,10 +483,7 @@ mod tests {
         let mut t = table();
         t.move_by(3);
         assert_eq!(t.selected().unwrap().name, "pay");
-        t.apply(
-            vec![pod("api", "1/1", "Running", "0", "1m")],
-            &["uid-db".into()],
-        );
+        t.apply(vec![pod("api", "1/1", "Running", "0", "1m")], &["uid-db".into()]);
         assert_eq!(t.selected().unwrap().name, "pay");
     }
 
@@ -534,12 +503,7 @@ mod tests {
     fn the_window_follows_the_cursor() {
         let mut t = Table::new(cols());
         t.set_viewport(3);
-        t.apply(
-            (0..10)
-                .map(|i| pod(&format!("p{i}"), "1/1", "Running", "0", "1h"))
-                .collect(),
-            &[],
-        );
+        t.apply((0..10).map(|i| pod(&format!("p{i}"), "1/1", "Running", "0", "1h")).collect(), &[]);
         t.move_by(4);
         assert_eq!((t.cursor(), t.offset()), (4, 2));
         assert_eq!(names(&t), ["p2", "p3", "p4"]);
@@ -558,9 +522,7 @@ mod tests {
         let mut t = Table::new(cols());
         t.set_viewport(20);
         t.apply(
-            (0..5000)
-                .map(|i| pod(&format!("p{i:04}"), "1/1", "Running", "0", "1h"))
-                .collect(),
+            (0..5000).map(|i| pod(&format!("p{i:04}"), "1/1", "Running", "0", "1h")).collect(),
             &[],
         );
         assert_eq!(t.visible().count(), 20);

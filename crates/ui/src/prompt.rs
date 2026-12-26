@@ -19,9 +19,7 @@ pub fn draw(frame: &mut Frame, area: Rect, body: Rect, app: &App, theme: &Theme)
         PromptMode::Command => (":", theme.title),
         PromptMode::Filter => ("/", theme.label),
     };
-    let block = Block::new()
-        .borders(Borders::ALL)
-        .border_style(Theme::fg(color));
+    let block = Block::new().borders(Borders::ALL).border_style(Theme::fg(color));
     let inner = block.inner(area);
     frame.render_widget(block, area);
     let mut spans = vec![
@@ -50,26 +48,12 @@ fn draw_suggestions(frame: &mut Frame, body: Rect, app: &App, theme: &Theme) {
     let start = prompt.selected.saturating_sub(shown - 1);
     let items = &prompt.suggestions[start..start + shown];
 
-    let name_w = items
-        .iter()
-        .map(|s| width(&s.suggestion.name))
-        .max()
-        .unwrap_or(0);
-    let alias_w = items
-        .iter()
-        .map(|s| s.suggestion.alias.as_deref().map_or(0, width))
-        .max()
-        .unwrap_or(0);
-    let kind_w = items
-        .iter()
-        .map(|s| width(&s.suggestion.kind))
-        .max()
-        .unwrap_or(0);
-    let count_w = items
-        .iter()
-        .map(|s| s.count.map_or(0, |c| c.to_string().len()))
-        .max()
-        .unwrap_or(0);
+    let name_w = items.iter().map(|s| width(&s.suggestion.name)).max().unwrap_or(0);
+    let alias_w =
+        items.iter().map(|s| s.suggestion.alias.as_deref().map_or(0, width)).max().unwrap_or(0);
+    let kind_w = items.iter().map(|s| width(&s.suggestion.kind)).max().unwrap_or(0);
+    let count_w =
+        items.iter().map(|s| s.count.map_or(0, |c| c.to_string().len())).max().unwrap_or(0);
     let line_w = 1 + name_w + 2 + alias_w + 2 + kind_w + 2 + count_w + 1;
     // Inside the body box, clear of its border and title.
     let room = Rect {
@@ -83,14 +67,8 @@ fn draw_suggestions(frame: &mut Frame, body: Rect, app: &App, theme: &Theme) {
     if box_h < 3 {
         return;
     }
-    let area = Rect {
-        width: box_w,
-        height: box_h,
-        ..room
-    };
-    let block = Block::new()
-        .borders(Borders::ALL)
-        .border_style(Theme::fg(theme.border));
+    let area = Rect { width: box_w, height: box_h, ..room };
+    let block = Block::new().borders(Borders::ALL).border_style(Theme::fg(theme.border));
     let inner = block.inner(area);
     frame.render_widget(Clear, area);
     frame.render_widget(block, area);

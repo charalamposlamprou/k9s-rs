@@ -34,9 +34,6 @@ impl Key {
     }
 
     pub fn ctrl(c: char) -> Self {
-        Key {
-            code: Code::Char(c),
-            ctrl: true,
-        }
+        Key { code: Code::Char(c), ctrl: true }
     }
 }

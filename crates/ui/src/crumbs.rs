@@ -16,19 +16,12 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
     let mut spans = vec![Span::raw(" ")];
     let mut used = 1;
     for (i, crumb) in crumbs.iter().enumerate() {
-        let bg = if i + 1 == crumbs.len() {
-            theme.crumb_current_bg
-        } else {
-            theme.crumb_bg
-        };
+        let bg = if i + 1 == crumbs.len() { theme.crumb_current_bg } else { theme.crumb_bg };
         let text = format!("<{crumb}>");
         used += width(&text) + 1;
         spans.push(Span::styled(
             text,
-            Style::new()
-                .bg(bg)
-                .fg(theme.crumb_fg)
-                .add_modifier(Modifier::BOLD),
+            Style::new().bg(bg).fg(theme.crumb_fg).add_modifier(Modifier::BOLD),
         ));
         spans.push(Span::raw(" "));
     }

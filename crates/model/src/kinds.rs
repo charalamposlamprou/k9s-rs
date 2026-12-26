@@ -38,19 +38,13 @@ impl KindInfo {
     /// What the table title says: `Pods`, `Deployments`.
     pub fn display(&self) -> String {
         let mut chars = self.plural.chars();
-        chars
-            .next()
-            .map_or_else(String::new, |c| c.to_uppercase().chain(chars).collect())
+        chars.next().map_or_else(String::new, |c| c.to_uppercase().chain(chars).collect())
     }
 
     /// Ties between kinds with the same name go to the core group, then to
     /// a kind that declares short names, then by group name.
     fn rank(&self) -> (bool, bool, &str) {
-        (
-            !self.group.is_empty(),
-            self.short_names.is_empty(),
-            &self.group,
-        )
+        (!self.group.is_empty(), self.short_names.is_empty(), &self.group)
     }
 
     fn named(&self, name: &str) -> bool {
@@ -77,26 +71,14 @@ pub struct Registry {
 
 impl Registry {
     pub fn new(kinds: Vec<KindInfo>) -> Self {
-        let mut kinds: Vec<KindInfo> = kinds
-            .into_iter()
-            .filter(|k| k.can("list") && k.can("watch"))
-            .collect();
-        kinds.sort_by(|a, b| {
-            a.rank()
-                .cmp(&b.rank())
-                .then_with(|| a.plural.cmp(&b.plural))
-        });
-        Registry {
-            kinds,
-            aliases: HashMap::new(),
-        }
+        let mut kinds: Vec<KindInfo> =
+            kinds.into_iter().filter(|k| k.can("list") && k.can("watch")).collect();
+        kinds.sort_by(|a, b| a.rank().cmp(&b.rank()).then_with(|| a.plural.cmp(&b.plural)));
+        Registry { kinds, aliases: HashMap::new() }
     }
 
     pub fn set_aliases(&mut self, aliases: impl IntoIterator<Item = (String, String)>) {
-        self.aliases = aliases
-            .into_iter()
-            .map(|(a, t)| (a.to_lowercase(), t))
-            .collect();
+        self.aliases = aliases.into_iter().map(|(a, t)| (a.to_lowercase(), t)).collect();
     }
 
     pub fn kinds(&self) -> &[KindInfo] {
@@ -116,9 +98,7 @@ impl Registry {
             return Some(k);
         }
         let (short, group) = name.split_once('.')?;
-        self.kinds
-            .iter()
-            .find(|k| k.group == group && k.named(short))
+        self.kinds.iter().find(|k| k.group == group && k.named(short))
     }
 
     /// Kinds whose names, short names or aliases start with `prefix`.
@@ -139,11 +119,7 @@ impl Registry {
             }
             let shadowed = self.kinds[..i].iter().any(|o| o.plural == k.plural);
             out.push(Suggestion {
-                name: if shadowed {
-                    k.qualified()
-                } else {
-                    k.plural.clone()
-                },
+                name: if shadowed { k.qualified() } else { k.plural.clone() },
                 alias: k.short_names.first().cloned(),
                 kind: k.kind.clone(),
             });
@@ -177,13 +153,7 @@ mod tests {
             kind("", "Event", "events", &["ev"], true),
             kind("events.k8s.io", "Event", "events", &["ev"], true),
             kind("", "Namespace", "namespaces", &["ns"], false),
-            kind(
-                "cert-manager.io",
-                "Certificate",
-                "certificates",
-                &["cert", "certs"],
-                true,
-            ),
+            kind("cert-manager.io", "Certificate", "certificates", &["cert", "certs"], true),
             kind("acme.example.com", "Certificate", "certificates", &[], true),
         ]);
         r.set_aliases([
@@ -217,26 +187,14 @@ mod tests {
     #[test]
     fn group_qualified_names_pick_the_group() {
         let r = registry();
-        assert_eq!(
-            resolved(&r, "events.events.k8s.io").unwrap().0,
-            "events.k8s.io"
-        );
-        assert_eq!(
-            resolved(&r, "certificates.acme.example.com").unwrap().0,
-            "acme.example.com"
-        );
-        assert_eq!(
-            resolved(&r, "certificate.cert-manager.io").unwrap().0,
-            "cert-manager.io"
-        );
+        assert_eq!(resolved(&r, "events.events.k8s.io").unwrap().0, "events.k8s.io");
+        assert_eq!(resolved(&r, "certificates.acme.example.com").unwrap().0, "acme.example.com");
+        assert_eq!(resolved(&r, "certificate.cert-manager.io").unwrap().0, "cert-manager.io");
     }
 
     #[test]
     fn among_crds_the_one_with_the_short_name_wins() {
-        assert_eq!(
-            resolved(&registry(), "certificates").unwrap().0,
-            "cert-manager.io"
-        );
+        assert_eq!(resolved(&registry(), "certificates").unwrap().0, "cert-manager.io");
     }
 
     #[test]
@@ -249,11 +207,7 @@ mod tests {
     #[test]
     fn suggestions_match_prefixes_once_per_kind() {
         let r = registry();
-        let s: Vec<_> = r
-            .suggest("de")
-            .into_iter()
-            .map(|s| (s.name, s.alias))
-            .collect();
+        let s: Vec<_> = r.suggest("de").into_iter().map(|s| (s.name, s.alias)).collect();
         assert_eq!(s, [("deployments".to_string(), Some("deploy".to_string()))]);
         let s: Vec<_> = r.suggest("dp").into_iter().map(|s| s.name).collect();
         assert_eq!(s, ["deployments"]);

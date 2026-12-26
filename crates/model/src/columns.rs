@@ -37,13 +37,9 @@ impl Layout {
 /// Fits `headers` whose widest cells are `content` into `width` cells.
 pub fn fit(headers: &[String], content: &[usize], width: usize) -> Layout {
     let header = |i: usize| self::width(&headers[i]);
-    let mut w: Vec<usize> = (0..headers.len())
-        .map(|i| header(i).max(content.get(i).copied().unwrap_or(0)))
-        .collect();
-    let name = headers
-        .iter()
-        .position(|h| h.eq_ignore_ascii_case("NAME"))
-        .unwrap_or(0);
+    let mut w: Vec<usize> =
+        (0..headers.len()).map(|i| header(i).max(content.get(i).copied().unwrap_or(0))).collect();
+    let name = headers.iter().position(|h| h.eq_ignore_ascii_case("NAME")).unwrap_or(0);
     let mut keep: Vec<usize> = (0..headers.len()).collect();
     let mut hidden = false;
     let total = |keep: &[usize], w: &[usize]| {
@@ -88,13 +84,7 @@ pub fn fit(headers: &[String], content: &[usize], width: usize) -> Layout {
     }
 
     Layout {
-        columns: keep
-            .into_iter()
-            .map(|index| Column {
-                index,
-                width: w[index],
-            })
-            .collect(),
+        columns: keep.into_iter().map(|index| Column { index, width: w[index] }).collect(),
         hidden,
     }
 }
@@ -143,10 +133,7 @@ mod tests {
     #[test]
     fn everything_fits_at_its_natural_width() {
         let l = fit(&s(POD), &[21, 5, 16, 8, 11, 12, 3], 120);
-        assert_eq!(
-            shown(&l),
-            [(0, 21), (1, 5), (2, 16), (3, 8), (4, 11), (5, 12), (6, 3)]
-        );
+        assert_eq!(shown(&l), [(0, 21), (1, 5), (2, 16), (3, 8), (4, 11), (5, 12), (6, 3)]);
         assert!(!l.hidden);
     }
 
@@ -181,10 +168,7 @@ mod tests {
         assert_eq!(shown(&l), [(0, 9), (1, 27)]);
         assert!(l.hidden);
         let l = fit(&cols, &[20, 60, 5], 12);
-        assert!(
-            l.columns.iter().any(|c| c.index == 1),
-            "NAME stays even when tiny"
-        );
+        assert!(l.columns.iter().any(|c| c.index == 1), "NAME stays even when tiny");
         assert!(l.used() + MARKER_WIDTH <= 12);
     }
 

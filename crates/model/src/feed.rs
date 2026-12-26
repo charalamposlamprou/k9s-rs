@@ -20,10 +20,7 @@ pub enum WatchEvent {
     /// A complete list, after the first list or a relist: replaces all rows.
     Replace(Vec<Row>),
     /// Changes since the last message.
-    Changes {
-        upserts: Vec<Row>,
-        deletes: Vec<String>,
-    },
+    Changes { upserts: Vec<Row>, deletes: Vec<String> },
     /// The watch broke and is retrying; the rows on screen may be out of date.
     Stale(String),
 }

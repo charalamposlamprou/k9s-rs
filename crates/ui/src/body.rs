@@ -54,10 +54,7 @@ fn table_title(view: &TableView, theme: &Theme) -> Line<'static> {
     };
     spans.push(Span::styled(count, theme.value()));
     if !table.filter_text().is_empty() {
-        spans.push(Span::styled(
-            format!(" </{}>", table.filter_text()),
-            Theme::fg(theme.label),
-        ));
+        spans.push(Span::styled(format!(" </{}>", table.filter_text()), Theme::fg(theme.label)));
     }
     if table.faults_only() {
         spans.push(Span::styled(" <faults>", Theme::fg(theme.warn)));
@@ -115,10 +112,7 @@ fn draw_table(frame: &mut Frame, area: Rect, view: &TableView, now: i64, theme: 
     let mut header = vec![Span::raw(" ")];
     for (i, col) in layout.columns.iter().enumerate() {
         let name = cut(&names[col.index], col.width);
-        header.push(Span::styled(
-            pad(&name, col.width, &layout, i),
-            theme.value(),
-        ));
+        header.push(Span::styled(pad(&name, col.width, &layout, i), theme.value()));
     }
     if layout.hidden {
         header.push(Span::raw(" ".repeat(GAP)));
@@ -140,11 +134,7 @@ fn draw_table(frame: &mut Frame, area: Rect, view: &TableView, now: i64, theme: 
     for row in table.visible() {
         let selected = cursor == Some(row.uid.as_str());
         let marked = table.is_marked(&row.uid);
-        let style = if selected {
-            theme.cursor()
-        } else {
-            theme.health(row.health)
-        };
+        let style = if selected { theme.cursor() } else { theme.health(row.health) };
         let mut text = String::with_capacity(room + 1);
         text.push(if marked { '✓' } else { ' ' });
         for (i, col) in layout.columns.iter().enumerate() {
@@ -154,10 +144,8 @@ fn draw_table(frame: &mut Frame, area: Rect, view: &TableView, now: i64, theme: 
                 }
                 _ => None,
             };
-            let cell = age
-                .as_deref()
-                .or(row.cells.get(col.index).map(String::as_str))
-                .unwrap_or("");
+            let cell =
+                age.as_deref().or(row.cells.get(col.index).map(String::as_str)).unwrap_or("");
             text.push_str(&pad(&cut(cell, col.width), col.width, &layout, i));
         }
         let line = if selected {

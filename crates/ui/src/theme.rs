@@ -72,9 +72,6 @@ impl Theme {
     }
 
     pub fn cursor(&self) -> Style {
-        Style::new()
-            .bg(self.cursor_bg)
-            .fg(self.cursor_fg)
-            .add_modifier(Modifier::BOLD)
+        Style::new().bg(self.cursor_bg).fg(self.cursor_fg).add_modifier(Modifier::BOLD)
     }
 }
