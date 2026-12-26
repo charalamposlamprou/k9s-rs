@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-26
+
 ### Added
 - `D` in a Helm release's revisions compares two revisions: values by path,
   then the manifest by object, secrets masked.
@@ -339,7 +341,8 @@ All notable changes to this project are documented here. The format follows
   that carry response bodies or headers are capped whatever `K9SRS_LOG`
   says.
 
-[Unreleased]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.7.1...HEAD
+[0.7.1]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.5.1...v0.6.0
 [0.5.1]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.5.0...v0.5.1
