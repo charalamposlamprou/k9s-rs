@@ -20,3 +20,7 @@ print_stdout = "warn"
 lto = "thin"
 codegen-units = 1
 strip = true
+
+# The profile cargo-dist builds release archives with.
+[profile.dist]
+inherits = "release"

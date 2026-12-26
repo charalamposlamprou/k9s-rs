@@ -1,8 +1,8 @@
 name: CI
 
+# Pull requests only: main moves by merging green PRs, so checking it again
+# after the merge would repeat the same run.
 on:
-  push:
-    branches: [main]
   pull_request:
 
 env:
