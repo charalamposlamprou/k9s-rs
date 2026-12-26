@@ -6,6 +6,11 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- `X` explains Argo CD apps (failed syncs, out-of-sync and drifted
+  resources, degraded ones down to the pod) and Argo Rollouts (paused step,
+  aborted analysis).
+
 ## [0.8.3] - 2026-12-26
 
 ### Added
