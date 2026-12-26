@@ -6,6 +6,10 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+- A release no longer fails when the previous release's Homebrew formula
+  lands on main while it runs.
+
 ### Added
 - On nodes: `u` cordons or uncordons, `r` drains (cordon, evict all but
   DaemonSet and static pods, delete finished ones), each after asking.
