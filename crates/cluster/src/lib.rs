@@ -2,6 +2,7 @@
 //! implementation and a fake for tests.
 
 pub mod fake;
+pub mod k8s;
 
 use anyhow::Result;
 use async_trait::async_trait;
