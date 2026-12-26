@@ -1503,3 +1503,16 @@ async fn shift_x_explains_the_selected_object_and_r_refreshes() {
     let Some(app::View::Text(t)) = h.app.stack.last() else { panic!("a text view") };
     assert!(!t.loading && t.lines.len() == 5);
 }
+
+#[tokio::test]
+async fn h_lists_a_deployments_revisions_newest_first_and_c_copies_images() {
+    let mut h = Harness::demo().await;
+    h.command("deploy").await;
+    h.typed("h").await;
+    assert_eq!(h.app.crumbs(), ["deployments", "history"]);
+    assert_eq!(h.names(), ["10", "9", "8"]);
+    let row = h.app.top_table().unwrap().table.selected().unwrap().cells.clone();
+    assert_eq!(row[2..], ["web:1.2 +1", "2/2", "◆ current"]);
+    let effects = h.app.update(app::Event::Key(Key::char('c')));
+    assert_eq!(effects, [app::Effect::Copy("web:1.2\nsidecar:3".into())]);
+}

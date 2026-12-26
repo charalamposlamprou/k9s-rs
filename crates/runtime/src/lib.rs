@@ -233,6 +233,12 @@ impl Runner {
                     task.abort();
                 }
             }
+            Effect::History { id, object } => {
+                tokio::spawn(async move {
+                    let history = cluster.history(&object).await.map_err(|e| format!("{e:#}"));
+                    let _ = tx.send(Event::History(id, history));
+                });
+            }
             Effect::Explain { id, object } => {
                 tokio::spawn(async move {
                     let text = cluster.explain(&object).await.map(|e| e.lines.join("\n"));

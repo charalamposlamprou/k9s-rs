@@ -14,8 +14,8 @@ use futures::stream::BoxStream;
 use kube::Client;
 use kube::config::{Config, KubeConfigOptions, Kubeconfig};
 use model::feed::{
-    ClusterInfo, Explained, LogEvent, LogRequest, Metric, MetricsOf, ObjectRef, Rollback, Scope,
-    Usage, WatchEvent,
+    ClusterInfo, Explained, LogEvent, LogRequest, Metric, MetricsOf, ObjectRef, Revision, Rollback,
+    Scope, Usage, WatchEvent,
 };
 use model::kinds::{KindInfo, Registry};
 use std::path::Path;
@@ -402,6 +402,20 @@ fn service_target_port(svc: &serde_json::Value, pod: &serde_json::Value, port: u
     }
 }
 
+/// The images of a pod template's containers.
+fn images(template: &serde_json::Value) -> Vec<String> {
+    template["spec"]["containers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|c| c["image"].as_str().map(String::from))
+        .collect()
+}
+
+fn timestamp(v: &serde_json::Value) -> Option<i64> {
+    v.as_str()?.parse::<k8s_openapi::jiff::Timestamp>().ok().map(|t| t.as_second())
+}
+
 fn revision(object: &serde_json::Value) -> Option<i64> {
     object["metadata"]["annotations"]["deployment.kubernetes.io/revision"].as_str()?.parse().ok()
 }
@@ -523,6 +537,74 @@ impl Cluster for KubeCluster {
             Vec::new()
         });
         Ok(describe::describe(&value, &events, now()))
+    }
+
+    async fn history(&self, workload: &ObjectRef) -> Result<Vec<Revision>> {
+        let object = self.get(workload).await?;
+        let ns = object["metadata"]["namespace"].as_str().unwrap_or_default().to_string();
+        let mut revisions = match object["kind"].as_str() {
+            Some("Deployment") => {
+                let current = revision(&object);
+                self.replica_sets(&object)
+                    .await?
+                    .iter()
+                    .filter_map(|rs| {
+                        let n = revision(rs)?;
+                        let s = &rs["status"];
+                        Some(Revision {
+                            revision: n,
+                            created: timestamp(&rs["metadata"]["creationTimestamp"]),
+                            images: images(&rs["spec"]["template"]),
+                            pods: Some((
+                                s["readyReplicas"].as_i64().unwrap_or(0),
+                                rs["spec"]["replicas"].as_i64().unwrap_or(0),
+                            )),
+                            current: Some(n) == current,
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            }
+            Some(kind @ ("StatefulSet" | "DaemonSet")) => {
+                let uid = object["metadata"]["uid"].clone();
+                let all = self
+                    .list_json(&format!("/apis/apps/v1/namespaces/{ns}/controllerrevisions"))
+                    .await?;
+                let owned: Vec<&serde_json::Value> = all
+                    .iter()
+                    .filter(|r| {
+                        r["metadata"]["ownerReferences"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .any(|o| o["uid"] == uid)
+                    })
+                    .collect();
+                // A StatefulSet names the revision it updates to; a
+                // DaemonSet runs its highest.
+                let update = object["status"]["updateRevision"].as_str().map(String::from);
+                let highest = owned.iter().filter_map(|r| r["revision"].as_i64()).max();
+                owned
+                    .iter()
+                    .filter_map(|r| {
+                        let n = r["revision"].as_i64()?;
+                        let current = match kind {
+                            "StatefulSet" => r["metadata"]["name"].as_str() == update.as_deref(),
+                            _ => Some(n) == highest,
+                        };
+                        Some(Revision {
+                            revision: n,
+                            created: timestamp(&r["metadata"]["creationTimestamp"]),
+                            images: images(&r["data"]["spec"]["template"]),
+                            pods: None,
+                            current,
+                        })
+                    })
+                    .collect()
+            }
+            _ => anyhow::bail!("only deployments, statefulsets and daemonsets have revisions"),
+        };
+        revisions.sort_by_key(|r| std::cmp::Reverse(r.revision));
+        Ok(revisions)
     }
 
     async fn explain(&self, object: &ObjectRef) -> Result<Explained> {

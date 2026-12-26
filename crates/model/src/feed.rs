@@ -72,6 +72,20 @@ pub struct ClusterInfo {
     pub server_version: String,
 }
 
+/// One revision of a workload (`h`): from a Deployment's ReplicaSets or a
+/// StatefulSet's or DaemonSet's ControllerRevisions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Revision {
+    pub revision: i64,
+    /// Unix seconds.
+    pub created: Option<i64>,
+    pub images: Vec<String>,
+    /// Ready and wanted pods, for a ReplicaSet.
+    pub pods: Option<(i64, i64)>,
+    /// The revision the workload runs now.
+    pub current: bool,
+}
+
 /// An explain report (`X`): the lines as shown, and how many findings.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Explained {

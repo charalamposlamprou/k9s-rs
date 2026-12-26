@@ -6,6 +6,10 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- `h` on a deployment, statefulset or daemonset lists its revisions with
+  their images; `c` copies a revision's images.
+
 ## [0.5.0] - 2026-12-26
 
 ### Added

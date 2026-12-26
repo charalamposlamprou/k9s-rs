@@ -12,8 +12,8 @@ use tokio::sync::broadcast;
 use tokio_stream::wrappers::BroadcastStream;
 
 use model::feed::{
-    ClusterInfo, Explained, LogEvent, LogRequest, Metric, MetricsOf, ObjectRef, Rollback, Scope,
-    Usage, WatchEvent,
+    ClusterInfo, Explained, LogEvent, LogRequest, Metric, MetricsOf, ObjectRef, Revision, Rollback,
+    Scope, Usage, WatchEvent,
 };
 use model::kinds::KindInfo;
 use model::table::Row;
@@ -214,6 +214,22 @@ impl Cluster for FakeCluster {
     async fn yaml(&self, object: &ObjectRef, _decode: bool) -> Result<String> {
         let s = self.state.lock().unwrap();
         s.yamls.get(object).cloned().ok_or_else(|| anyhow!("{} not found", object.name))
+    }
+
+    /// Three revisions; the newest runs.
+    async fn history(&self, _workload: &ObjectRef) -> Result<Vec<Revision>> {
+        let r = |revision: i64, images: &[&str], current: bool| Revision {
+            revision,
+            created: Some(1_700_000_000 + revision * 3600),
+            images: images.iter().map(|s| s.to_string()).collect(),
+            pods: Some(if current { (2, 2) } else { (0, 0) }),
+            current,
+        };
+        Ok(vec![
+            r(10, &["web:1.2", "sidecar:3"], true),
+            r(9, &["web:1.1", "sidecar:3"], false),
+            r(8, &["web:1.0"], false),
+        ])
     }
 
     /// A fixed report: one finding on any object.
