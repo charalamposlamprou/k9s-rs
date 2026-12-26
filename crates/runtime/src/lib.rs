@@ -114,6 +114,15 @@ impl Runner {
                     let _ = tx.send(Event::Done(id, result));
                 });
             }
+            Effect::Restart { id, object } => {
+                tokio::spawn(async move {
+                    let result = match cluster.restart(&object).await {
+                        Ok(()) => Ok(format!("Restarted {}", object.name)),
+                        Err(e) => Err(format!("Restart failed: {e:#}")),
+                    };
+                    let _ = tx.send(Event::Done(id, result));
+                });
+            }
             Effect::Scale { id, object, replicas } => {
                 tokio::spawn(async move {
                     let result = match cluster.scale(&object, replicas).await {

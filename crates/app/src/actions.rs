@@ -13,6 +13,7 @@ pub enum Action {
     Delete(Vec<ObjectRef>),
     /// The replica count is the dialog's input.
     Scale(ObjectRef),
+    Restart(ObjectRef),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -123,6 +124,48 @@ impl App {
         vec![]
     }
 
+    /// `r`: rollout restart. Typed out in production, like a delete: every
+    /// pod is replaced.
+    pub(crate) fn ask_restart(&mut self) -> Vec<Effect> {
+        let Some(View::Table(view)) = self.stack.last() else { return vec![] };
+        let Source::Kind { kind, .. } = &view.source else { return vec![] };
+        if !kind.restartable() {
+            return vec![];
+        }
+        if self.readonly {
+            self.flash_warn(format!("{} is read-only: nothing is restarted", self.info.context));
+            return vec![];
+        }
+        let Some(row) = view.table.selected() else { return vec![] };
+        let object = ObjectRef {
+            kind: kind.qualified(),
+            namespace: row.namespace.clone(),
+            name: row.name.clone(),
+        };
+        let mut lines = vec![
+            format!("Restart {} {}?", kind.singular(), path(&object)),
+            "Its pods are replaced, one rollout step at a time.".to_string(),
+        ];
+        let expect = is_production(&self.info.context).then(|| object.name.clone());
+        if let Some(expect) = &expect {
+            lines.push(String::new());
+            lines.push(format!(
+                "{} is a production context. Type {expect} to confirm.",
+                self.info.context
+            ));
+        }
+        self.dialog = Some(Dialog {
+            title: "Restart".into(),
+            lines,
+            action: Action::Restart(object),
+            expect,
+            number: false,
+            input: String::new(),
+            prefilled: false,
+        });
+        vec![]
+    }
+
     /// `s`: scale a kind with a `scale` subresource, asking for the count.
     pub(crate) fn ask_scale(&mut self) -> Vec<Effect> {
         let Some(View::Table(view)) = self.stack.last() else { return vec![] };
@@ -195,6 +238,7 @@ impl App {
                 }
                 vec![Effect::Delete { id, objects }]
             }
+            Action::Restart(object) => vec![Effect::Restart { id, object }],
             Action::Scale(object) => {
                 let replicas = dialog.input.parse().expect("ready() checked the number");
                 vec![Effect::Scale { id, object, replicas }]

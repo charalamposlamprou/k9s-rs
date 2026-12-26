@@ -13,6 +13,8 @@ All notable changes to this project are documented here. The format follows
 - Scale with `s` on anything with a scale subresource (deployments,
   stateful sets, CRDs that have one): the current count is prefilled and
   replaced by the first digit typed.
+- Rollout restart with `r` on deployments, stateful sets and daemon sets,
+  typed out in production contexts like a delete.
 
 ## [0.1.0] - 2026-12-26
 

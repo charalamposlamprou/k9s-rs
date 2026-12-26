@@ -88,6 +88,10 @@ pub enum Effect {
         object: ObjectRef,
         replicas: u32,
     },
+    Restart {
+        id: Id,
+        object: ObjectRef,
+    },
     Quit,
 }
 
@@ -479,6 +483,9 @@ impl App {
                     if !self.readonly && kind.scalable() {
                         hints.push(("s", "Scale"));
                     }
+                    if !self.readonly && kind.restartable() {
+                        hints.push(("r", "Restart"));
+                    }
                     if !self.readonly && kind.can("delete") {
                         hints.push(("ctrl-d", "Delete"));
                     }
@@ -593,6 +600,7 @@ impl App {
             (Code::Char('e'), false) => return self.open_events(),
             (Code::Char('d'), true) => return self.ask_delete(),
             (Code::Char('s'), false) => return self.ask_scale(),
+            (Code::Char('r'), false) => return self.ask_restart(),
             (Code::Esc, _) => {
                 if !t.filter_text().is_empty() {
                     t.set_filter("");
@@ -1259,6 +1267,7 @@ fn help_lines() -> Vec<String> {
         "  space          mark",
         "  ctrl-d         delete the marked rows, or this one (asks first)",
         "  s              scale a deployment or stateful set",
+        "  r              rollout restart (deployments, stateful and daemon sets)",
         "",
         "Logs",
         "  f              follow, pause",

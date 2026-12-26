@@ -653,3 +653,31 @@ async fn readonly_never_scales() {
     assert!(h.app.dialog.is_none());
     assert!(!h.app.view_hints().contains(&("s", "Scale")));
 }
+
+#[tokio::test]
+async fn r_restarts_a_deployment_after_asking() {
+    let fake = fake::demo();
+    let mut h = on("kind-dev", fake.clone(), false).await;
+    h.typed("r").await;
+    assert!(h.app.dialog.is_none(), "pods do not roll out");
+    h.command("deploy").await;
+    h.typed("r").await;
+    assert_eq!(h.app.dialog.as_ref().unwrap().lines[0], "Restart deployment shop/api?");
+    h.typed("y").await;
+    assert_eq!(fake.restarted()[0].name, "api");
+    assert_eq!(h.app.flash.as_ref().unwrap().text, "Restarted api");
+}
+
+#[tokio::test]
+async fn restarts_in_production_are_typed_out() {
+    let fake = fake::demo();
+    let mut h = on("prod-eu", fake.clone(), false).await;
+    h.command("deploy").await;
+    h.typed("r").await;
+    h.typed("y").await;
+    assert!(fake.restarted().is_empty());
+    h.press(Code::Backspace).await;
+    h.typed("api").await;
+    h.press(Code::Enter).await;
+    assert_eq!(fake.restarted().len(), 1);
+}

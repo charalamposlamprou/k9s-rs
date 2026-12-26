@@ -38,6 +38,10 @@ pub trait Cluster: Send + Sync {
     /// kubectl does.
     async fn delete(&self, object: &ObjectRef) -> Result<()>;
 
+    /// `kubectl rollout restart`: stamps the pod template so its pods are
+    /// replaced.
+    async fn restart(&self, object: &ObjectRef) -> Result<()>;
+
     /// Sets the replicas through the `scale` subresource.
     async fn scale(&self, object: &ObjectRef, replicas: u32) -> Result<()>;
 }
