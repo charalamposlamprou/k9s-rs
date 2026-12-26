@@ -220,6 +220,18 @@ which fields changed. Without a record (server-side apply, Replace) it says
 there's nothing to compare; a resource not created yet says so. `r` compares
 again.
 
+`X` on an app explains what is wrong, worst first: a failed sync with the
+resources Argo CD rejected, comparison and spec errors, the resources out of
+sync (and what auto-sync means for them: off, on without self-heal so changes
+outside git stay), degraded resources (up to three workloads explained down to
+the pod's reason and last output), unhealthy child apps, a note per
+out-of-sync resource that drifted (`web: 2 fields changed outside git
+(replicas, image)`), and, when it isn't fine, the last deploy. An app on
+another cluster is explained from its own status. `X` on a Rollout says where
+it is paused and until when (`paused at step 1/4 (20%), until promoted`), why
+it aborted with the failed analysis metric, and what is wrong with its pods.
+`k9s-rs explain app/<name> -n <ns>` prints the same report.
+
 When `rollouts.argoproj.io` is served, `:rollouts` (or `:ro`) lists Argo
 Rollouts: STRATEGY, STATUS (Paused amber, Degraded red), the canary's STEP and
 WEIGHT, READY and IMAGE. `enter` shows a Rollout's pods, as for a Deployment.

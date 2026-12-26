@@ -196,6 +196,78 @@ impl KubeCluster {
         (lists, refused)
     }
 
+    /// What an app's explain reads beyond the app: its degraded workloads,
+    /// explained (three at most), and drift notes for resources out of sync
+    /// (five at most). Nothing for an app on another cluster.
+    fn app_extra<'a>(
+        &'a self,
+        app: &'a serde_json::Value,
+    ) -> futures::future::BoxFuture<'a, Vec<explain::Finding>> {
+        Box::pin(async move {
+            let resources = argo::resources(app);
+            if let Some(cluster) = resources.remote {
+                return vec![explain::Finding::note(format!(
+                    "deployed to cluster {cluster}: explained from its status, its resources not looked up"
+                ))];
+            }
+            let object_of = |r: &model::feed::AppResource| -> Option<ObjectRef> {
+                let kind = self
+                    .registry
+                    .read()
+                    .ok()?
+                    .kinds()
+                    .iter()
+                    .find(|k| k.kind == r.kind && k.group == r.group)?
+                    .qualified();
+                Some(ObjectRef { kind, namespace: r.namespace.clone(), name: r.name.clone() })
+            };
+            let mut out = Vec::new();
+            let workloads = ["Deployment", "StatefulSet", "DaemonSet", "Rollout", "Job", "Pod"];
+            let degraded = resources
+                .resources
+                .iter()
+                .filter(|r| r.health == "Degraded" && workloads.contains(&r.kind.as_str()))
+                .take(3);
+            for r in degraded {
+                let Some(object) = object_of(r) else { continue };
+                let Ok(value) = self.get(&object).await else { continue };
+                let Ok(facts) = self.explain_facts(value).await else { continue };
+                let report = explain::explain(&facts);
+                for f in
+                    report.findings.into_iter().filter(|f| f.level != explain::Level::Info).take(3)
+                {
+                    out.push(f.prefixed(&format!("{} {}: ", r.kind, r.name)));
+                }
+            }
+            let drifting = resources
+                .resources
+                .iter()
+                .filter(|r| r.sync == "OutOfSync" && r.health != "Missing")
+                .take(5);
+            for r in drifting {
+                let Some(object) = object_of(r) else { continue };
+                let Ok(live) = self.get(&object).await else { continue };
+                let ignore = argo::ignored(app, &r.group, &r.kind, r.namespace.as_deref(), &r.name);
+                if let Ok(changes) = argo::drift(&live, &ignore)
+                    && !changes.is_empty()
+                {
+                    let fields: Vec<String> = changes
+                        .iter()
+                        .map(|c| c.path.rsplit('.').next().unwrap_or(&c.path).to_string())
+                        .collect();
+                    let n = changes.len();
+                    out.push(explain::Finding::note(format!(
+                        "{}: {n} field{} changed outside git ({}); D in its resources shows them",
+                        r.name,
+                        if n == 1 { "" } else { "s" },
+                        fields.join(", ")
+                    )));
+                }
+            }
+            out
+        })
+    }
+
     /// `items` of a list at `uri`.
     async fn list_json(&self, uri: &str) -> Result<Vec<serde_json::Value>> {
         let request = http::Request::get(uri).body(Vec::new())?;
@@ -225,6 +297,25 @@ impl KubeCluster {
             "Deployment" | "StatefulSet" | "DaemonSet" | "ReplicaSet" | "Job" => {
                 facts.pods = pods_of(selector_of(&object)).await;
             }
+            "Rollout" => {
+                facts.pods = pods_of(selector_of(&object)).await;
+                let uid = object["metadata"]["uid"].clone();
+                let runs = self
+                    .list_json(&format!("/apis/argoproj.io/v1alpha1/namespaces/{ns}/analysisruns"))
+                    .await
+                    .unwrap_or_default();
+                facts.analysis = runs
+                    .into_iter()
+                    .filter(|r| {
+                        r["metadata"]["ownerReferences"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .any(|o| o["uid"] == uid)
+                    })
+                    .collect();
+            }
+            "Application" => facts.extra = self.app_extra(&object).await,
             "CronJob" => {
                 let uid = object["metadata"]["uid"].clone();
                 let jobs = self

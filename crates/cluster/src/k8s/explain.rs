@@ -23,6 +23,11 @@ pub struct Facts {
     pub jobs: Vec<Value>,
     /// The last lines of crashed or failed containers.
     pub output: Vec<Output>,
+    /// A Rollout's AnalysisRuns.
+    pub analysis: Vec<Value>,
+    /// Findings worked out by reading more objects (an app's degraded
+    /// resources, its drift), added as they are.
+    pub extra: Vec<Finding>,
     pub now: i64,
 }
 
@@ -75,6 +80,17 @@ pub struct Finding {
 impl Finding {
     fn new(level: Level, group: Group, text: impl Into<String>) -> Finding {
         Finding { level, group, text: text.into(), details: vec![] }
+    }
+
+    /// Context that doesn't count as a finding.
+    pub fn note(text: impl Into<String>) -> Finding {
+        Finding::new(Level::Info, Group::Other, text)
+    }
+
+    /// The finding about one of several objects: its text after `prefix`.
+    pub fn prefixed(mut self, prefix: &str) -> Finding {
+        self.text = format!("{prefix}{}", self.text);
+        self
     }
 
     fn with(mut self, details: impl IntoIterator<Item = String>) -> Finding {
@@ -157,6 +173,8 @@ pub fn explain(facts: &Facts) -> Report {
         "Deployment" | "StatefulSet" | "DaemonSet" | "ReplicaSet" => workload(o, facts),
         "Job" => job(o, facts),
         "CronJob" => cronjob(o, facts),
+        "Application" => application(o, facts),
+        "Rollout" => rollout(o, facts),
         "PersistentVolumeClaim" => claim(o, facts),
         "Node" => node(o),
         _ => (format!("{kind}/{name}"), other(facts)),
@@ -725,6 +743,229 @@ fn cronjob(o: &Value, facts: &Facts) -> (String, Vec<Finding>) {
     (headline, out)
 }
 
+// ----- Argo CD and Argo Rollouts -----
+
+fn application(o: &Value, facts: &Facts) -> (String, Vec<Finding>) {
+    let name = str_at(o, &["metadata", "name"]);
+    let st = &o["status"];
+    let sync = str_at(st, &["sync", "status"]);
+    let health = str_at(st, &["health", "status"]);
+    let auto = &o["spec"]["syncPolicy"]["automated"];
+    let auto_on = auto.is_object() && auto["enabled"] != false;
+    let heal = auto_on && auto["selfHeal"] == true;
+    let auto_word = if heal {
+        "auto-sync on, self-heal"
+    } else if auto_on {
+        "auto-sync on"
+    } else {
+        "auto-sync off"
+    };
+    let headline =
+        format!("Application/{name} is {} and {}, {auto_word}", or_none(sync), or_none(health));
+    let mut out = Vec::new();
+    let op = &st["operationState"];
+    if matches!(str_at(op, &["phase"]), "Failed" | "Error") {
+        let rejected = arr(op, &["syncResult", "resources"])
+            .iter()
+            .filter(|r| {
+                matches!(str_at(r, &["status"]), "SyncFailed")
+                    || str_at(r, &["hookPhase"]) == "Failed"
+            })
+            .map(|r| {
+                let ns = str_at(r, &["namespace"]);
+                let path = if ns.is_empty() {
+                    str_at(r, &["name"]).to_string()
+                } else {
+                    format!("{ns}/{}", str_at(r, &["name"]))
+                };
+                format!("{} {path}: {}", str_at(r, &["kind"]), str_at(r, &["message"]))
+            });
+        out.push(
+            Finding::new(
+                Level::Error,
+                Group::Rollout,
+                format!("last sync failed: {}", str_at(op, &["message"])),
+            )
+            .with(rejected),
+        );
+    }
+    for c in arr(st, &["conditions"]) {
+        let kind = str_at(c, &["type"]);
+        if kind.ends_with("Error") || kind.ends_with("Warning") {
+            let level = if kind.ends_with("Error") { Level::Error } else { Level::Warn };
+            out.push(Finding::new(
+                level,
+                Group::Other,
+                format!("{kind}: {}", str_at(c, &["message"])),
+            ));
+        }
+    }
+    let resources = arr(st, &["resources"]);
+    let label = |r: &Value| {
+        let ns = str_at(r, &["namespace"]);
+        if ns.is_empty() {
+            format!("{} {}", str_at(r, &["kind"]), str_at(r, &["name"]))
+        } else {
+            format!("{} {ns}/{}", str_at(r, &["kind"]), str_at(r, &["name"]))
+        }
+    };
+    let out_of_sync: Vec<String> =
+        resources.iter().filter(|r| str_at(r, &["status"]) == "OutOfSync").map(label).collect();
+    if !out_of_sync.is_empty() {
+        let mut details: Vec<String> = out_of_sync.iter().take(5).cloned().collect();
+        if out_of_sync.len() > 5 {
+            details.push(format!("… and {} more", out_of_sync.len() - 5));
+        }
+        details.push(if !auto_on {
+            "auto-sync is off: it stays out of sync until someone syncs it".into()
+        } else if !heal {
+            "auto-sync is on without self-heal: changes made outside git stay".into()
+        } else {
+            "auto-sync with self-heal will bring them back".into()
+        });
+        let n = out_of_sync.len();
+        out.push(
+            Finding::new(
+                Level::Warn,
+                Group::Rollout,
+                format!("{n} resource{} out of sync", if n == 1 { "" } else { "s" }),
+            )
+            .with(details),
+        );
+    }
+    for r in resources {
+        let h = str_at(r, &["health", "status"]);
+        let message = str_at(r, &["health", "message"]);
+        match (str_at(r, &["kind"]), h) {
+            ("Application", "Healthy" | "") => {}
+            ("Application", h) => out.push(Finding::new(
+                Level::Warn,
+                Group::Other,
+                format!("child app {} is {h}", str_at(r, &["name"])),
+            )),
+            ("Rollout", "Suspended") => {}
+            (_, "Degraded" | "Missing") => out.push(Finding::new(
+                Level::Error,
+                Group::Containers,
+                format!("{} is {h}{}", label(r), colon(message)),
+            )),
+            _ => {}
+        }
+    }
+    out.extend(facts.extra.iter().cloned());
+    if sync != "Synced" || health != "Healthy" {
+        let history = arr(st, &["history"]);
+        let mut sorted: Vec<&Value> = history.iter().collect();
+        sorted.sort_by_key(|h| std::cmp::Reverse(h["id"].as_i64()));
+        if let Some(last) = sorted.first() {
+            let rev = |h: &Value| super::argo::short_revision(str_at(h, &["revision"]));
+            let mut text = match time(&last["deployedAt"]) {
+                Some(t) => format!("last deploy {} ago at {}", ago(facts.now - t), rev(last)),
+                None => format!("last deploy at {}", rev(last)),
+            };
+            if let Some(before) = sorted
+                .iter()
+                .skip(1)
+                .find(|h| str_at(h, &["revision"]) != str_at(last, &["revision"]))
+            {
+                let when = time(&before["deployedAt"])
+                    .map(|t| format!(", {} ago", ago(facts.now - t)))
+                    .unwrap_or_default();
+                text.push_str(&format!(" (before: {}{when})", rev(before)));
+            }
+            out.push(Finding::new(Level::Info, Group::Rollout, text));
+        }
+    }
+    (headline, out)
+}
+
+fn rollout(o: &Value, facts: &Facts) -> (String, Vec<Finding>) {
+    let name = str_at(o, &["metadata", "name"]);
+    let st = &o["status"];
+    let phase = match str_at(st, &["phase"]) {
+        "" if st["abort"] == true => "Degraded",
+        "" => "Progressing",
+        p => p,
+    };
+    let want = o["spec"]["replicas"].as_i64().unwrap_or(1);
+    let ready = st["readyReplicas"].as_i64().unwrap_or(0);
+    let progress = super::argo::canary_progress(o);
+    let where_ = progress
+        .as_ref()
+        .map(|(step, weight)| format!(", canary step {step} ({weight})"))
+        .unwrap_or_default();
+    let headline = format!("Rollout/{name} is {phase}{where_}, {ready}/{want} ready");
+    let mut out = Vec::new();
+    if st["abort"] == true {
+        let mut f = Finding::new(
+            Level::Error,
+            Group::Rollout,
+            format!("aborted{}", colon(str_at(st, &["message"]))),
+        );
+        for run in &facts.analysis {
+            if str_at(run, &["status", "phase"]) != "Failed" {
+                continue;
+            }
+            for m in arr(run, &["status", "metricResults"]) {
+                if matches!(str_at(m, &["phase"]), "Failed" | "Error") {
+                    let last = arr(m, &["measurements"]).last().cloned().unwrap_or_default();
+                    let value = str_at(&last, &["value"]);
+                    let message = [str_at(m, &["message"]), str_at(&last, &["message"])]
+                        .into_iter()
+                        .find(|s| !s.is_empty())
+                        .unwrap_or("");
+                    f.details.push(format!(
+                        "analysis {}: metric {} {}{}{}",
+                        str_at(run, &["metadata", "name"]),
+                        str_at(m, &["name"]),
+                        str_at(m, &["phase"]).to_lowercase(),
+                        if value.is_empty() { String::new() } else { format!(" (value {value})") },
+                        colon(message)
+                    ));
+                }
+            }
+        }
+        f.details.push("retry it (r) or fix and roll out again".into());
+        out.push(f);
+    } else if o["spec"]["paused"] == true
+        || !arr(st, &["pauseConditions"]).is_empty()
+        || phase == "Paused"
+    {
+        let steps = arr(o, &["spec", "strategy", "canary", "steps"]);
+        let index = st["currentStepIndex"].as_u64().unwrap_or(0) as usize;
+        let until = match steps.get(index).map(|s| &s["pause"]) {
+            Some(p) if p["duration"].is_null() => "until promoted".to_string(),
+            Some(p) => format!(
+                "for {}",
+                p["duration"]
+                    .as_str()
+                    .map(String::from)
+                    .unwrap_or_else(|| format!("{}s", p["duration"]))
+            ),
+            None if o["spec"]["paused"] == true => "paused by hand, until resumed".to_string(),
+            None => "until promoted".to_string(),
+        };
+        let at = progress
+            .map(|(step, weight)| format!(" at step {step} ({weight})"))
+            .unwrap_or_default();
+        out.push(Finding::new(Level::Warn, Group::Rollout, format!("paused{at}, {until}")));
+    } else if phase == "Degraded" {
+        out.push(Finding::new(
+            Level::Error,
+            Group::Rollout,
+            format!("degraded{}", colon(str_at(st, &["message"]))),
+        ));
+    } else if phase == "Progressing" {
+        out.push(Finding::new(
+            Level::Info,
+            Group::Rollout,
+            format!("progressing{}", colon(str_at(st, &["message"]))),
+        ));
+    }
+    out.extend(pods_findings(facts));
+    (headline, out)
+}
+
 // ----- claims, nodes, the rest -----
 
 fn claim(o: &Value, facts: &Facts) -> (String, Vec<Finding>) {
@@ -1128,6 +1369,70 @@ mod tests {
         assert_eq!(
             lines,
             ["explain configmap/c · 0 findings", "ConfigMap/c", "", "Nothing wrong found."]
+        );
+    }
+
+    #[test]
+    fn an_app_explains_its_failed_sync_out_of_sync_and_degraded_resources() {
+        let app = json!({"kind": "Application", "metadata": {"name": "cart"},
+        "spec": {"syncPolicy": {"automated": {"prune": true}}},
+        "status": {
+            "sync": {"status": "OutOfSync"}, "health": {"status": "Degraded"},
+            "operationState": {"phase": "Failed", "message": "one or more objects failed to apply",
+                "syncResult": {"resources": [{"kind": "Deployment", "namespace": "shop", "name": "cart",
+                    "status": "SyncFailed", "message": "spec.replicas: Invalid value: -1"}]}},
+            "resources": [
+                {"kind": "Deployment", "namespace": "shop", "name": "cart", "status": "OutOfSync",
+                 "health": {"status": "Degraded", "message": "exceeded its progress deadline"}},
+                {"kind": "Application", "name": "child", "status": "Synced", "health": {"status": "Missing"}}
+            ],
+            "history": [{"id": 1, "revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "deployedAt": at(-600)}]
+        }});
+        let report = explain(&Facts { object: app, now: NOW, ..Facts::default() });
+        assert_eq!(report.headline, "Application/cart is OutOfSync and Degraded, auto-sync on");
+        let texts: Vec<&str> = report.findings.iter().map(|f| f.text.as_str()).collect();
+        assert!(
+            texts.contains(&"last sync failed: one or more objects failed to apply"),
+            "{texts:#?}"
+        );
+        assert!(
+            texts.contains(&"Deployment shop/cart is Degraded: exceeded its progress deadline")
+        );
+        assert!(texts.contains(&"child app child is Missing"));
+        assert!(texts.contains(&"last deploy 10m ago at aaaaaaa"), "{texts:#?}");
+        let sync = report.findings.iter().find(|f| f.text == "1 resource out of sync").unwrap();
+        assert!(sync.details.contains(
+            &"auto-sync is on without self-heal: changes made outside git stay".to_string()
+        ));
+        let failed =
+            report.findings.iter().find(|f| f.text.starts_with("last sync failed")).unwrap();
+        assert_eq!(failed.details, ["Deployment shop/cart: spec.replicas: Invalid value: -1"]);
+    }
+
+    #[test]
+    fn a_rollout_says_where_it_is_paused_or_why_it_aborted() {
+        let ro = json!({"kind": "Rollout", "metadata": {"name": "web"},
+            "spec": {"replicas": 2, "strategy": {"canary": {"steps": [{"setWeight": 20}, {"pause": {}}, {"setWeight": 50}, {"pause": {"duration": "60s"}}]}}},
+            "status": {"phase": "Paused", "currentStepIndex": 1, "readyReplicas": 2, "pauseConditions": [{"reason": "CanaryPauseStep"}]}});
+        let report = explain(&Facts { object: ro.clone(), now: NOW, ..Facts::default() });
+        assert_eq!(report.headline, "Rollout/web is Paused, canary step 1/4 (20%), 2/2 ready");
+        assert_eq!(report.findings[0].text, "paused at step 1/4 (20%), until promoted");
+        let mut later = ro.clone();
+        later["status"]["currentStepIndex"] = 3.into();
+        assert_eq!(
+            explain(&Facts { object: later, now: NOW, ..Facts::default() }).findings[0].text,
+            "paused at step 3/4 (50%), for 60s"
+        );
+        let mut aborted = ro;
+        aborted["status"] = json!({"abort": true, "phase": "Degraded", "message": "RolloutAborted: metric \"errors\" assessed Failed"});
+        let run = json!({"metadata": {"name": "web-5-2"}, "status": {"phase": "Failed", "metricResults": [
+            {"name": "errors", "phase": "Failed", "measurements": [{"value": "[0.31]"}]}]}});
+        let report =
+            explain(&Facts { object: aborted, analysis: vec![run], now: NOW, ..Facts::default() });
+        assert!(report.findings[0].text.starts_with("aborted: RolloutAborted"));
+        assert_eq!(
+            report.findings[0].details[0],
+            "analysis web-5-2: metric errors failed (value [0.31])"
         );
     }
 
