@@ -539,6 +539,15 @@ mod dialog {
     }
 
     #[test]
+    fn reveal_secret_80x24() {
+        let (mut app, fake) = demo_with(80, 24);
+        press(&mut app, &fake, &chars(":secrets"));
+        press(&mut app, &fake, &[Key::new(app::keys::Code::Enter)]);
+        press(&mut app, &fake, &chars("yx"));
+        insta::assert_snapshot!(text(&render(&app)));
+    }
+
+    #[test]
     fn port_forward_80x24() {
         let (mut app, fake) = demo_with(80, 24);
         press(&mut app, &fake, &chars("/web-5f6d8c-7"));

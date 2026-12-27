@@ -1802,6 +1802,10 @@ async fn helm_lists_releases_their_revisions_and_masked_values() {
     };
     assert_eq!(text(&h), "db:\n  password: ••••\nrevision: 3");
     h.typed("x").await;
+    assert!(h.app.dialog.is_some() && !text(&h).contains("hunter2"), "x asks first");
+    h.press(Code::Esc).await;
+    assert!(!text(&h).contains("hunter2"));
+    h.typed("xy").await;
     assert!(text(&h).contains("hunter2"), "x reveals");
     h.typed("a").await;
     assert!(text(&h).contains("host: db"), "a shows the computed values");
@@ -2628,7 +2632,7 @@ async fn enter_in_xray_opens_what_the_objects_own_table_would() {
     h.press(Code::Enter).await;
     assert_eq!(h.app.crumbs(), ["deployments", "xray", "yaml"]);
     let Some(View::Text(t)) = h.app.top() else { panic!("yaml") };
-    assert!(!t.decoded && t.lines.iter().any(|l| l.contains("********")), "{:?}", t.lines);
+    assert!(!t.decoded && t.lines.iter().any(|l| l.contains("••••")), "{:?}", t.lines);
     h.press(Code::Esc).await;
     h.typed("d").await;
     assert_eq!(h.app.crumbs(), ["deployments", "xray", "describe"]);
@@ -2733,4 +2737,61 @@ async fn xray_covers_rollouts_and_apps_and_opens_nothing_of_another_cluster() {
         let flash = h.app.flash.as_ref().unwrap();
         assert!(flash.text.contains("Pod shop/web is in cluster prod-eu"), "{}", flash.text);
     }
+}
+
+/// The YAML of the demo's Secret, and its lines.
+async fn secret_yaml() -> Harness {
+    let mut h = Harness::demo().await;
+    h.command("secrets").await;
+    h.typed("y").await;
+    assert_eq!(h.app.crumbs().last().map(String::as_str), Some("yaml"));
+    h
+}
+
+fn yaml_text(h: &Harness) -> String {
+    let Some(View::Text(t)) = h.app.top() else { panic!("a text view") };
+    t.lines.join("\n")
+}
+
+#[tokio::test]
+async fn x_shows_a_secrets_values_only_after_asking_and_x_again_hides_them() {
+    let mut h = secret_yaml().await;
+    assert!(yaml_text(&h).contains("••••"));
+    h.typed("x").await;
+    let dialog = h.app.dialog.clone().expect("x asks first");
+    assert_eq!(dialog.lines[0], "Show the decoded values of secret shop/db-creds?");
+    h.press(Code::Esc).await;
+    assert!(h.app.dialog.is_none() && !yaml_text(&h).contains("hunter2"), "esc shows nothing");
+
+    h.typed("xy").await;
+    assert!(yaml_text(&h).contains("hunter2"));
+    assert!(h.app.view_hints().contains(&("x", "Mask")));
+
+    // Hiding asks nothing, and the values go before the answer comes.
+    let effects = h.app.update(Event::Key(Key::char('x')));
+    assert!(h.app.dialog.is_none() && !yaml_text(&h).contains("hunter2"));
+    h.run(effects);
+    h.settle().await;
+    assert!(yaml_text(&h).contains("••••"));
+}
+
+#[tokio::test]
+async fn read_only_still_shows_a_secrets_values_when_asked() {
+    let mut h = secret_yaml().await;
+    h.app.readonly = true;
+    h.typed("xy").await;
+    assert!(yaml_text(&h).contains("hunter2"), "nothing in the cluster changes");
+}
+
+#[tokio::test]
+async fn a_search_follows_the_text_when_it_is_read_again() {
+    let mut h = secret_yaml().await;
+    let Some(View::Text(t)) = h.app.top() else { panic!("a text view") };
+    let id = t.id;
+    h.app.update(Event::Text(id, Ok("a\nb\nc\nkey: one\nkey: two".into())));
+    h.typed("/key").await;
+    h.press(Code::Enter).await;
+    h.app.update(Event::Text(id, Ok("a\nkey: one".into())));
+    let Some(View::Text(t)) = h.app.top() else { panic!("a text view") };
+    assert_eq!(t.shown_lines(0, 10), ["key: one"]);
 }

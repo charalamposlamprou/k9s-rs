@@ -1,8 +1,10 @@
-//! An object as YAML, without managed fields. Secret data stays base64
-//! unless decoding is asked for.
+//! An object as YAML, without managed fields. A Secret's values are
+//! masked unless decoding is asked for.
 
 use base64::Engine;
 use serde_json::Value;
+
+use super::helm::MASK;
 
 const LAST_APPLIED: &str = "kubectl.kubernetes.io/last-applied-configuration";
 
@@ -16,15 +18,18 @@ pub fn to_yaml(mut object: Value, decode: bool) -> String {
             && !decode
             && let Some(note) = meta.get_mut("annotations").and_then(|a| a.get_mut(LAST_APPLIED))
         {
-            *note = Value::String("<hidden: holds secret data; press x to decode>".into());
+            *note = Value::String("<hidden: holds secret data; press x to reveal>".into());
         }
     }
-    if decode
-        && secret
+    // The core kind only: another API's `Secret` has no `x` to reveal it.
+    if secret
+        && object["apiVersion"] == "v1"
         && let Some(data) = object["data"].as_object_mut()
     {
         for value in data.values_mut() {
-            if let Some(encoded) = value.as_str() {
+            if !decode {
+                *value = Value::String(MASK.into());
+            } else if let Some(encoded) = value.as_str() {
                 let decoded = base64::engine::general_purpose::STANDARD
                     .decode(encoded)
                     .map(|b| String::from_utf8_lossy(&b).into_owned())
@@ -51,11 +56,11 @@ mod tests {
     }
 
     #[test]
-    fn managed_fields_go_and_secrets_stay_encoded() {
+    fn managed_fields_go_and_secret_values_are_masked() {
         let y = to_yaml(secret(), false);
         assert!(!y.contains("managedFields"), "{y}");
-        assert!(y.contains("password: aHVudGVyMg=="), "{y}");
-        assert!(!y.contains("hunter2"));
+        assert!(y.contains("password: ••••"), "{y}");
+        assert!(!y.contains("hunter2") && !y.contains("aHVudGVyMg"), "base64 hides nothing: {y}");
     }
 
     #[test]
@@ -82,9 +87,14 @@ mod tests {
     }
 
     #[test]
-    fn decoding_only_touches_secrets() {
+    fn masking_and_decoding_only_touch_core_secrets() {
         let cm =
             json!({"kind": "ConfigMap", "metadata": {"name": "c"}, "data": {"k": "aHVudGVyMg=="}});
-        assert!(to_yaml(cm, true).contains("k: aHVudGVyMg=="));
+        let mut other = secret();
+        other["apiVersion"] = json!("example.com/v1");
+        for decode in [false, true] {
+            assert!(to_yaml(cm.clone(), decode).contains("k: aHVudGVyMg=="));
+            assert!(to_yaml(other.clone(), decode).contains("password: aHVudGVyMg=="));
+        }
     }
 }

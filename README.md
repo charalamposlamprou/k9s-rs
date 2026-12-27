@@ -185,9 +185,9 @@ findings, `2` an error. Colour is on for a terminal unless `NO_COLOR` is set
 | `:can-i` | what you may do with the kind on top: VERB, RESOURCE, ALLOWED (`yes`, `no`, or `unknown` when the review failed or took over 2 s) and the server's REASON, for get, list, watch, create, update, patch and delete, plus the subresources k9s-rs uses (`exec`, `log`, `portforward`, `eviction` on pods; `scale` on Deployments, StatefulSets and ReplicaSets), in the namespace shown. `:can-i delete pods [ns\|all]` answers one question on the status line (`pods/exec` works too). Access reviews are answered, not stored, so it works read-only |
 | `:config` | the settings in effect for the current context and where each comes from (`--readonly`, a `[contexts."name"]` section, the top level, or the default), the config file's path (or `not created yet`), when it was last reloaded or why it couldn't be, the context sections, aliases and skin; `e` edits the file, which applies when it is saved |
 | `:whatsnew` | what changed in each version, newest first, from the notes compiled in (the running version marked `(current)`); also `:changelog`. After an upgrade a one-time notice says `updated to vX.Y.Z — :whatsnew shows what changed` |
-| `:helm [ns\|-A]` | Helm releases (NAME, NAMESPACE, REVISION, STATUS, CHART, APP VERSION, AGE; uninstalled ones hidden), read from Helm's own records (Secrets labelled `owner=helm`), no `helm` binary. Both lists follow the cluster: a watch that sends the records' names only says when to read again, and `r` does so now. `enter` opens a release's revisions (`◆` on the deployed one; `c` copies the revision); there `m` manifest (Secret data `••••`), `n` notes (values you set that they print `••••`), `v` values you set (what looks like a secret `••••`: by key name such as `password`, `adminPwd`, `DB_PASS`, `apiKey`, env pairs and `--token` flags, or by value: PEM blocks, JWTs, URLs with a password, known token prefixes, password hashes, configs setting such keys, long random tokens); `a` switches to the computed values; `D` compares the revision with the one before (or two marked with `space`): values you set by path (masked as in `v`), then the manifest by object (`added`, `removed`, a line diff, or `values changed (x shows them)` when only masked values did); `x` shows values as they are, `r` reads again. Records are read per view and never logged |
+| `:helm [ns\|-A]` | Helm releases (NAME, NAMESPACE, REVISION, STATUS, CHART, APP VERSION, AGE; uninstalled ones hidden), read from Helm's own records (Secrets labelled `owner=helm`), no `helm` binary. Both lists follow the cluster: a watch that sends the records' names only says when to read again, and `r` does so now. `enter` opens a release's revisions (`◆` on the deployed one; `c` copies the revision); there `m` manifest (Secret data `••••`), `n` notes (values you set that they print `••••`), `v` values you set (what looks like a secret `••••`: by key name such as `password`, `adminPwd`, `DB_PASS`, `apiKey`, env pairs and `--token` flags, or by value: PEM blocks, JWTs, URLs with a password, known token prefixes, password hashes, configs setting such keys, long random tokens); `a` switches to the computed values; `D` compares the revision with the one before (or two marked with `space`): values you set by path (masked as in `v`), then the manifest by object (`added`, `removed`, a line diff, or `values changed (x shows them)` when only masked values did); `x` shows values as they are (asks first), `r` reads again. Records are read per view and never logged |
 | `e` | edit in `$KUBE_EDITOR`, `$EDITOR` or `vi`; a refused change reopens the editor with the reason, saving it unchanged gives up |
-| `x` | in a secret's YAML: decode, or encode again |
+| `x` | in a secret's YAML: show the values decoded (asks first), or mask them again |
 | `E` | events about the selected object |
 | `J` | jump to the owner (pod to replica set to deployment), alone in its view; `esc` comes back |
 | `l` / `p` | logs / previous logs of a pod; with several containers, `l` shows them all in one view (each line marked with its container, earlier lines in time order) and `p` asks which |
@@ -431,10 +431,12 @@ them.
 
 ## Secrets
 
-Secret values are never shown decoded unless you ask: describe shows only
-their sizes, YAML shows them base64-encoded until you press `x`, and the
-`last-applied-configuration` annotation of a secret (which holds its data
-in plain text) stays hidden until then too.
+Secret values are never shown unless you ask: describe shows only their
+sizes, and YAML masks them (`••••`, not base64, which hides nothing) until you
+press `x` and confirm. The `last-applied-configuration` annotation of a secret
+(which holds its data in plain text) stays hidden until then too. `x` again
+masks them. Helm documents work the same way. Editing a secret (`e`) opens it
+in full, base64-encoded, as `kubectl edit` does.
 
 ## Development
 

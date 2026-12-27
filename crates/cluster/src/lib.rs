@@ -36,7 +36,7 @@ pub trait Cluster: Send + Sync {
 
     async fn describe(&self, object: &ObjectRef) -> Result<String>;
 
-    /// The object as YAML. Secret data stays base64 unless `decode`.
+    /// The object as YAML. A Secret's values are masked unless `decode`.
     async fn yaml(&self, object: &ObjectRef, decode: bool) -> Result<String>;
 
     /// The Argo CD app managing the object, if one does: one that tracks it

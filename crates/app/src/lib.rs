@@ -599,7 +599,7 @@ pub struct TextView {
     pub scroll: usize,
     pub loading: bool,
     pub error: Option<String>,
-    /// Secret data shown decoded.
+    /// A Secret's values shown decoded; masked otherwise.
     pub decoded: bool,
     /// The `/` search: case-insensitive, matched once when it changes.
     pub filter: String,
@@ -1441,7 +1441,7 @@ impl App {
                 let mut hints = self.sibling_hints(t);
                 hints.extend([("↑↓", "Scroll"), ("home", "Top"), ("end", "Bottom"), ("c", "Copy")]);
                 if secret {
-                    hints.push(("x", if t.decoded { "Encode" } else { "Decode" }));
+                    hints.push(("x", if t.decoded { "Mask" } else { "Reveal" }));
                 }
                 if let Some(helm) = &t.helm {
                     hints.push(("x", if helm.reveal { "Mask" } else { "Reveal" }));
@@ -1837,10 +1837,10 @@ impl App {
                 self.flash_info(format!("Copied the {what}"));
                 return vec![Effect::Copy(text)];
             }
-            (Code::Char(c @ ('x' | 'a' | 'r')), false) if view.kind == TextKind::Helm => {
+            (Code::Char('x'), false) if view.kind == TextKind::Helm => return self.ask_reveal(),
+            (Code::Char(c @ ('a' | 'r')), false) if view.kind == TextKind::Helm => {
                 let Some(mut helm) = view.helm.clone() else { return vec![] };
                 match (c, helm.doc) {
-                    ('x', _) => helm.reveal = !helm.reveal,
                     ('a', model::feed::HelmDoc::Values { computed }) => {
                         helm.doc = model::feed::HelmDoc::Values { computed: !computed }
                     }
@@ -1873,18 +1873,11 @@ impl App {
                 }
                 return vec![Effect::Explain { id, object }];
             }
-            (Code::Char('x'), false) if view.kind == TextKind::Yaml => {
-                let Some(object) = view.object.clone().filter(|o| o.kind == "secrets") else {
-                    return vec![];
-                };
-                let decode = !view.decoded;
-                view.decoded = decode;
-                view.loading = true;
-                let id = self.next_id();
-                if let Some(View::Text(view)) = self.stack.last_mut() {
-                    view.id = id;
-                }
-                return vec![Effect::Yaml { id, object, decode }];
+            (Code::Char('x'), false)
+                if view.kind == TextKind::Yaml
+                    && view.object.as_ref().is_some_and(|o| o.kind == "secrets") =>
+            {
+                return self.ask_reveal();
             }
             (Code::Char(c @ ('d' | 'y' | 'X' | 'l')), false) => return self.open_sibling(c),
             (Code::Char('F'), false) => self.toggle_fullscreen(),
@@ -3197,7 +3190,7 @@ impl App {
         view.loading = false;
         match result {
             Ok(text) => {
-                view.lines = text.lines().map(String::from).collect();
+                view.replace_lines(text.lines().map(String::from).collect());
                 view.error = None;
             }
             Err(e) => view.error = Some(e),
@@ -3582,7 +3575,7 @@ const HELP: [(&str, HelpFirst, &[&str]); 3] = [
         &[
             "  /text          keep the lines with it; esc clears",
             "  c              copy the text",
-            "  x              in a secret's YAML: decode, or encode again",
+            "  x              in a secret's YAML: show the values (asks first), or mask them",
         ],
     ),
     (

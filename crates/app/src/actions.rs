@@ -42,6 +42,9 @@ pub enum Action {
         pod: String,
         service: bool,
     },
+    /// Show the values a text view masks. Changes nothing in the cluster, so
+    /// read-only allows it.
+    Reveal(Id),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -327,6 +330,57 @@ impl App {
         vec![]
     }
 
+    /// `x` on a Secret's YAML or a Helm document: hides the values at once,
+    /// or asks before showing them.
+    pub(crate) fn ask_reveal(&mut self) -> Vec<Effect> {
+        let Some(View::Text(view)) = self.stack.last() else { return vec![] };
+        let (shown, line) = match (&view.helm, &view.object) {
+            (Some(h), _) => {
+                (h.reveal, format!("Show the masked values of release {}/{}?", h.namespace, h.name))
+            }
+            (None, Some(o)) => {
+                (view.decoded, format!("Show the decoded values of secret {}?", path(o)))
+            }
+            _ => return vec![],
+        };
+        let view = view.id;
+        if shown {
+            return self.reveal(view, false);
+        }
+        self.dialog = Some(Dialog {
+            title: "Reveal".into(),
+            lines: vec![line, "They stay on screen until x hides them or the view closes.".into()],
+            action: Action::Reveal(view),
+            expect: None,
+            number: false,
+            ports: false,
+            input: String::new(),
+            prefilled: false,
+            guard: None,
+        });
+        vec![]
+    }
+
+    /// Reads the text on top again with its values shown or masked.
+    fn reveal(&mut self, view: Id, on: bool) -> Vec<Effect> {
+        let id = self.next_id();
+        let view = match self.stack.last_mut() {
+            Some(View::Text(t)) if t.id == view => t,
+            _ => return vec![],
+        };
+        if !on {
+            // Gone now, not when the cluster answers.
+            view.replace_lines(vec![]);
+        }
+        if let Some(mut helm) = view.helm.clone() {
+            helm.reveal = on;
+            return self.reload_helm_doc(helm);
+        }
+        let Some(object) = view.object.clone() else { return vec![] };
+        (view.id, view.decoded, view.loading) = (id, on, true);
+        vec![Effect::Yaml { id, object, decode: on }]
+    }
+
     /// `ctrl-l` on a deployment: first work out where it would go.
     pub(crate) fn ask_rollback(&mut self) -> Vec<Effect> {
         let Some(View::Table(view)) = self.stack.last() else { return vec![] };
@@ -441,6 +495,7 @@ impl App {
             Action::Forward { namespace, pod, service } => {
                 one("port-forward", &forward_target(namespace, pod, *service))
             }
+            Action::Reveal(_) => None,
         }
     }
 
@@ -718,6 +773,7 @@ impl App {
             Action::Browse { namespace, pvc } => vec![Effect::Browse { namespace, pvc }],
             Action::Drain(node) => vec![Effect::Drain { id, node }],
             Action::Edit(object) => vec![Effect::Edit { object }],
+            Action::Reveal(view) => self.reveal(view, true),
             Action::Shell { namespace, pod } => {
                 self.ask_containers_of(namespace, pod, crate::ContainerUse::Shell)
             }
