@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.8.40] - 2026-12-27
+
 ### Added
 - `:ctx` lists clusters that have a user of the same name but no context, and
   they connect like one.
@@ -729,7 +731,8 @@ All notable changes to this project are documented here. The format follows
   that carry response bodies or headers are capped whatever `K9SRS_LOG`
   says.
 
-[Unreleased]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.39...HEAD
+[Unreleased]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.40...HEAD
+[0.8.40]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.39...v0.8.40
 [0.8.39]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.38...v0.8.39
 [0.8.38]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.37...v0.8.38
 [0.8.37]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.36...v0.8.37
