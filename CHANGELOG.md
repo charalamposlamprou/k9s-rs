@@ -6,6 +6,11 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+- The header shows a view's keys past the sixth in a second column where the
+  terminal is wide enough, ahead of the logo: on pods, Kill, Explain, Xray and
+  Mark.
+
 ## [0.8.16] - 2026-12-27
 
 ### Changed
