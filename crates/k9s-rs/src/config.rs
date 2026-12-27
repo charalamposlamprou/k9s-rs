@@ -183,16 +183,43 @@ const KEYS: [&str; 10] = [
 ];
 const CONTEXT_KEYS: [&str; 4] = ["readonly", "namespace", "alias", "skin"];
 
-/// The config at `path`, and what is wrong with it. A missing file is the
-/// default config; a broken one is too, with the error as the warning, so a
-/// bad config never keeps the app from starting.
-pub fn load(path: &Path) -> (Config, Option<String>) {
-    let text = match std::fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (Config::default(), None),
+/// What the config file holds, `None` when there is none, or why it can't
+/// be read.
+pub type FileText = Result<Option<String>, String>;
+
+pub fn read(path: &Path) -> FileText {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// The config in `text` and the keys it does not know, or all that is wrong
+/// with it, colours included, on one line.
+pub fn check(text: &str) -> Result<(Config, Vec<String>), String> {
+    let (config, unknown) = parse(text).map_err(|e| one_line(&e))?;
+    config.theme().map_err(|e| format!("{e:#}"))?;
+    Ok((config, unknown))
+}
+
+/// A TOML error without the lines that draw where it is.
+fn one_line(error: &str) -> String {
+    let lines: Vec<&str> =
+        error.lines().map(str::trim).filter(|l| !l.is_empty() && !l.contains('|')).collect();
+    lines.join(", ").replace("TOML parse error at ", "")
+}
+
+/// The config read from `path`, and what is wrong with it. A missing file is
+/// the default config; a broken one is too, with the error as the warning,
+/// so a bad config never keeps the app from starting.
+pub fn load(path: &Path, text: &FileText) -> (Config, Option<String>) {
+    let text = match text {
+        Ok(Some(text)) => text,
+        Ok(None) => return (Config::default(), None),
         Err(e) => return (Config::default(), Some(format!("{}: {e}", path.display()))),
     };
-    match parse(&text) {
+    match parse(text) {
         Ok((config, unknown)) if unknown.is_empty() => (config, None),
         Ok((config, unknown)) => {
             let warning =
@@ -278,6 +305,29 @@ impl Config {
         }
     }
 
+    /// What the app takes from the file, at the start and on a reload.
+    pub fn settings(
+        &self,
+        path: Option<&Path>,
+        cli_readonly: bool,
+        contexts: &[String],
+    ) -> app::Settings {
+        app::Settings {
+            readonly: cli_readonly || self.readonly,
+            readonly_contexts: self.readonly_contexts(contexts),
+            aliases: self.aliases.clone().into_iter().collect(),
+            view: self.view.clone(),
+            favourites: self.favourites.clone(),
+            context_namespaces: self.context_namespaces(contexts),
+            context_labels: self.context_labels(contexts),
+            context_skins: self.context_skins(contexts),
+            guardrails: self.guardrails(),
+            skin: self.skin_name(),
+            info: self.info(path, cli_readonly, contexts),
+            warning: None,
+        }
+    }
+
     /// What `:config` shows.
     pub fn info(
         &self,
@@ -287,6 +337,8 @@ impl Config {
     ) -> app::docs::ConfigInfo {
         app::docs::ConfigInfo {
             path: path.map(|p| p.display().to_string()),
+            reloaded: None,
+            reload_error: None,
             exists: path.is_some_and(Path::exists),
             cli_readonly,
             readonly: self.readonly,
@@ -651,8 +703,17 @@ mod tests {
     }
 
     #[test]
+    fn errors_say_where_and_what_on_one_line() {
+        let e = check("view = 'svc'\nreadonly = 3").unwrap_err();
+        assert!(!e.contains('\n') && e.contains("expected a boolean"), "{e}");
+        let e = check("view = 'svc'\naliases = [").unwrap_err();
+        assert!(e.starts_with("line 2, column") && !e.contains('|'), "{e}");
+    }
+
+    #[test]
     fn missing_and_broken_files_give_the_default() {
         let dir = tempfile::tempdir().unwrap();
+        let load = |path: &Path| load(path, &read(path));
         assert_eq!(load(&dir.path().join("nope.toml")), (Config::default(), None));
         let path = dir.path().join("bad.toml");
         std::fs::write(&path, "view = [").unwrap();

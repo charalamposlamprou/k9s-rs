@@ -1,6 +1,8 @@
 //! `:config` and `:whatsnew`: documents about k9s-rs itself.
 
-use crate::{App, Effect, TextKind, TextView, View};
+use model::table::format_age;
+
+use crate::{App, Effect, Flash, Level, NOTICE_TICKS, Settings, TextKind, TextView, View};
 
 /// What the config file says, for `:config`. The binary reads the file;
 /// the app says what is in effect for the context it is on.
@@ -8,6 +10,10 @@ use crate::{App, Effect, TextKind, TextView, View};
 pub struct ConfigInfo {
     pub path: Option<String>,
     pub exists: bool,
+    /// When the file was last read again while running (unix seconds).
+    pub reloaded: Option<i64>,
+    /// Why the file as it is now isn't in effect.
+    pub reload_error: Option<String>,
     /// `--readonly` on the command line.
     pub cli_readonly: bool,
     pub readonly: bool,
@@ -36,23 +42,31 @@ pub struct ContextInfo {
 }
 
 impl ConfigInfo {
-    /// The document for `context`.
-    pub fn lines(&self, context: &str) -> Vec<String> {
+    /// The document for `context`, as of `now`.
+    pub fn lines(&self, context: &str, now: i64) -> Vec<String> {
         let mut out = Vec::new();
         match (&self.path, self.exists) {
             (Some(path), true) => out.push(format!("Config file: {path}")),
             (Some(path), false) => out.push(format!("Config file: {path} (not created yet)")),
             (None, _) => out.push("Config file: none (no home directory)".into()),
         }
+        if let Some(at) = self.reloaded {
+            out.push(format!("Reloaded {} ago", format_age(now - at)));
+        }
+        if let Some(e) = &self.reload_error {
+            out.push(format!("Not reloaded: {e}"));
+            out.push("What follows is from before; fix the file to apply it.".into());
+        }
         out.push(String::new());
         out.push(format!("In effect for context {context}"));
         let section = self.per_context.get(context).cloned().unwrap_or_default();
         let (readonly, from) = if self.cli_readonly {
             (true, "--readonly".to_string())
+        } else if self.readonly {
+            // No context section lifts it.
+            (true, "top level".into())
         } else if let Some((ro, from)) = section.readonly.clone() {
             (ro, from)
-        } else if self.readonly {
-            (true, "top level".into())
         } else {
             (false, "default".into())
         };
@@ -103,7 +117,7 @@ impl ConfigInfo {
             format!("  {}", self.skin.join(", "))
         });
         out.push(String::new());
-        out.push("e edits the file; changes apply on the next start.".into());
+        out.push("e edits the file; changes apply when it is saved.".into());
         out
     }
 }
@@ -146,13 +160,88 @@ pub fn version_tuple(v: &str) -> Vec<u64> {
 }
 
 impl App {
-    pub(crate) fn open_config(&mut self) -> Vec<Effect> {
-        let mut lines = self.config_info.lines(&self.info.context);
+    fn config_lines(&self) -> Vec<String> {
+        let mut lines = self.config_info.lines(&self.info.context, self.now);
         if let Some(newer) = &self.newer {
             lines.insert(1, format!("Newer release: v{newer} — brew upgrade k9s-rs"));
         }
+        lines
+    }
+
+    pub(crate) fn open_config(&mut self) -> Vec<Effect> {
+        let lines = self.config_lines();
         self.push_document(TextKind::Config, lines);
         vec![]
+    }
+
+    /// `:config`, when it is open, kept up to date.
+    pub(crate) fn refresh_config_view(&mut self) {
+        if !matches!(self.top(), Some(View::Text(t)) if t.kind == TextKind::Config) {
+            return;
+        }
+        let lines = self.config_lines();
+        if let Some(View::Text(t)) = self.stack.last_mut() {
+            t.replace_lines(lines);
+        }
+    }
+
+    /// The config file changed. A bad one changes nothing. A good one
+    /// applies at once: views, the namespace and port-forwards stay as they
+    /// are, and `--readonly` holds.
+    pub(crate) fn config_event(&mut self, settings: Result<Box<Settings>, String>) {
+        let settings = match settings {
+            Ok(settings) => *settings,
+            Err(e) => {
+                self.flash = Some(Flash {
+                    text: format!("Config not reloaded: {e}"),
+                    level: Level::Error,
+                    expires: self.ticks + NOTICE_TICKS,
+                });
+                self.config_info.reload_error = Some(e);
+                self.refresh_config_view();
+                return;
+            }
+        };
+        let (was_readonly, skin) = (self.readonly, self.configured_skin());
+        self.always_readonly = self.cli_readonly || settings.readonly;
+        self.readonly_contexts = settings.readonly_contexts;
+        self.readonly = self.always_readonly || self.readonly_contexts.contains(&self.info.context);
+        let stricter = (self.readonly && !was_readonly) || self.guardrails != settings.guardrails;
+        self.guardrails = settings.guardrails;
+        self.registry.set_aliases(settings.aliases.clone());
+        self.aliases = settings.aliases;
+        // One given on the command line stays unless the config's changed.
+        if let Some(view) = settings.view.filter(|v| self.config_info.view.as_ref() != Some(v)) {
+            self.default_view = view;
+        }
+        for ns in settings.favourites {
+            if !self.favourites.contains(&ns) && self.favourites.len() < crate::MAX_FAVOURITES {
+                self.favourites.push(ns);
+            }
+        }
+        self.context_namespaces = settings.context_namespaces;
+        self.context_labels = settings.context_labels;
+        self.context_skins = settings.context_skins;
+        self.default_skin = settings.skin;
+        // One picked with `:skin` stays unless the config's own changed.
+        if self.configured_skin() != skin {
+            self.skin = self.configured_skin();
+        }
+        self.config_info = ConfigInfo {
+            cli_readonly: self.cli_readonly,
+            reloaded: Some(self.now),
+            ..settings.info
+        };
+        // What was asked under the old rules is asked again under the new.
+        let dropped = stricter && self.drop_questions();
+        match settings.warning {
+            Some(warning) => self.flash_warn(format!("Config reloaded; {warning}")),
+            None if dropped => {
+                self.flash_warn("Config reloaded; ask again: the rules changed".into())
+            }
+            None => self.flash_info("Config reloaded".into()),
+        }
+        self.refresh_config_view();
     }
 
     pub(crate) fn open_whatsnew(&mut self) -> Vec<Effect> {
@@ -192,13 +281,13 @@ mod tests {
             aliases: vec![("dp".into(), "deployments".into())],
             ..ConfigInfo::default()
         };
-        let prod = info.lines("prod");
+        let prod = info.lines("prod", 0);
         assert!(
             prod.iter().any(|l| l.starts_with("  readonly") && l.ends_with("[contexts.\"prod\"]")),
             "{prod:#?}"
         );
         assert!(prod.iter().any(|l| l.contains("payments") && l.ends_with("[contexts.\"prod\"]")));
-        let dev = info.lines("dev");
+        let dev = info.lines("dev", 0);
         assert!(
             dev.iter().any(|l| l.starts_with("  readonly")
                 && l.contains("false")
@@ -207,7 +296,7 @@ mod tests {
         assert!(dev.iter().any(|l| l.contains("shop") && l.ends_with("top level")));
         assert!(dev.contains(&"  dp = deployments".to_string()));
         let missing = ConfigInfo { path: Some("/x/config.toml".into()), ..ConfigInfo::default() };
-        assert_eq!(missing.lines("dev")[0], "Config file: /x/config.toml (not created yet)");
+        assert_eq!(missing.lines("dev", 0)[0], "Config file: /x/config.toml (not created yet)");
     }
 
     #[test]

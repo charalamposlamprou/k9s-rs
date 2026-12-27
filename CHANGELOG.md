@@ -6,6 +6,18 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- The config file applies while k9s-rs runs: guardrails, read-only contexts,
+  aliases, skins and context sections, within a second or so of saving. A file
+  with an error leaves the old settings in place and says what is wrong;
+  `:config` shows when it was reloaded. `--readonly` always holds.
+
+### Fixed
+- `:config` said `readonly false` for a context section with `readonly = false`
+  under a top-level `readonly = true`, which was (and is) read-only.
+- `s` in a pod's container list went past `shell` guardrails; they apply there
+  too.
+
 ## [0.8.14] - 2026-12-27
 
 ### Added

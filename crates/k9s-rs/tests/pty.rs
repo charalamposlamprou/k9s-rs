@@ -289,3 +289,27 @@ fn after_an_upgrade_a_notice_points_at_whatsnew_once() {
     again.send(b"q");
     assert!(again.wait_exit(Duration::from_secs(5)).expect("exit").success());
 }
+
+#[test]
+fn a_saved_config_applies_and_a_broken_one_does_not() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let mut s = Session::start_with(&["--config", path.to_str().unwrap()]);
+    assert!(s.wait_for("Pods(shop)", Duration::from_secs(10)));
+    // As editors save: a new file put in place of the old.
+    let save = |text: &str| {
+        let new = dir.path().join("new");
+        std::fs::write(&new, text).unwrap();
+        std::fs::rename(&new, &path).unwrap();
+    };
+    save("[[context]]\nmatch = 'kind-*'\nreadonly = true\n");
+    assert!(s.wait_for("Config reloaded", Duration::from_secs(5)), "{}", plain(&s.seen));
+    assert!(s.wait_for("readonly", Duration::from_secs(5)), "{}", plain(&s.seen));
+    save("readonly = [");
+    assert!(s.wait_for("Config not reloaded: line 1", Duration::from_secs(5)));
+    let from = s.seen.len();
+    s.send(b":config\r");
+    assert!(s.wait_for_after(from, "Not reloaded: line 1", Duration::from_secs(5)));
+    s.send(b"q");
+    assert!(s.wait_exit(Duration::from_secs(5)).expect("exit").success());
+}

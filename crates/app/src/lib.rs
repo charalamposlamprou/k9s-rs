@@ -42,6 +42,8 @@ const USAGE_TICKS: u64 = 30;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
+    /// The config file changed: its settings, or why they can't be used.
+    Config(Result<Box<Settings>, String>),
     Key(Key),
     Resize {
         width: u16,
@@ -279,6 +281,8 @@ pub struct Startup {
     pub context: String,
     /// `None` for all namespaces.
     pub namespace: Option<String>,
+    /// `--readonly`: no reload of the config lifts it.
+    pub cli_readonly: bool,
     /// `--readonly`, or the config's `readonly`.
     pub readonly: bool,
     /// Contexts the config makes read-only.
@@ -312,6 +316,26 @@ pub struct Startup {
     pub config: docs::ConfigInfo,
     /// The CHANGELOG compiled in, for `:whatsnew`.
     pub changelog: String,
+}
+
+/// The part of `Startup` that comes from the config file, read again when
+/// the file changes.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Settings {
+    /// `--readonly`, or the config's `readonly`.
+    pub readonly: bool,
+    pub readonly_contexts: Vec<String>,
+    pub aliases: Vec<(String, String)>,
+    pub view: Option<String>,
+    pub favourites: Vec<String>,
+    pub context_namespaces: HashMap<String, String>,
+    pub context_labels: HashMap<String, String>,
+    pub context_skins: HashMap<String, String>,
+    pub guardrails: Vec<guard::Rule>,
+    pub skin: String,
+    pub info: docs::ConfigInfo,
+    /// What the file holds that was ignored.
+    pub warning: Option<String>,
 }
 
 /// What is remembered per context between runs: the namespace last used
@@ -616,6 +640,14 @@ impl TextView {
         }
     }
 
+    /// New lines for the same document: the search and the scroll stay.
+    pub(crate) fn replace_lines(&mut self, lines: Vec<String>) {
+        self.lines = lines;
+        let (filter, scroll) = (std::mem::take(&mut self.filter), self.scroll);
+        self.set_filter(&filter);
+        self.scroll = scroll.min(self.shown_len().saturating_sub(1));
+    }
+
     fn set_filter(&mut self, text: &str) {
         self.filter = text.to_string();
         self.scroll = 0;
@@ -840,6 +872,7 @@ pub struct App {
     /// Unix seconds as of the last tick; ages are drawn against it.
     pub now: i64,
     default_view: String,
+    cli_readonly: bool,
     always_readonly: bool,
     readonly_contexts: Vec<String>,
     remembered: HashMap<String, Remembered>,
@@ -911,8 +944,11 @@ impl App {
             prompt: None,
             dialog: None,
             flash: None,
-            readonly: startup.readonly || startup.readonly_contexts.contains(&startup.context),
-            always_readonly: startup.readonly,
+            readonly: startup.cli_readonly
+                || startup.readonly
+                || startup.readonly_contexts.contains(&startup.context),
+            cli_readonly: startup.cli_readonly,
+            always_readonly: startup.cli_readonly || startup.readonly,
             readonly_contexts: startup.readonly_contexts,
             remembered: startup.remembered,
             context_namespaces: startup.context_namespaces,
@@ -1009,6 +1045,7 @@ impl App {
                 if self.flash.as_ref().is_some_and(|f| f.expires <= self.ticks) {
                     self.flash = None;
                 }
+                self.refresh_config_view();
                 let mut effects = Vec::new();
                 if self.ticks.is_multiple_of(USAGE_TICKS) {
                     effects.push(Effect::Usage);
@@ -1123,11 +1160,7 @@ impl App {
                 self.connected = true;
                 self.readonly =
                     self.always_readonly || self.readonly_contexts.contains(&self.info.context);
-                self.skin = self
-                    .context_skins
-                    .get(&self.info.context)
-                    .cloned()
-                    .unwrap_or_else(|| self.default_skin.clone());
+                self.skin = self.configured_skin();
                 self.flash_info(format!("Switched to {}", self.context_label(&self.info.context)));
                 if self.connect_retry.take().is_some() {
                     self.flash_info(format!(
@@ -1136,6 +1169,10 @@ impl App {
                     ));
                 }
                 vec![Effect::Info, Effect::Discover, Effect::Usage]
+            }
+            Event::Config(settings) => {
+                self.config_event(settings);
+                vec![]
             }
             Event::NewRelease(version) => {
                 self.newer = Some(version);
@@ -2377,7 +2414,14 @@ impl App {
                 self.flash_warn(format!("{} is read-only: no shells", self.info.context));
                 vec![]
             }
-            _ => vec![Effect::Shell { namespace, pod, container }],
+            _ => {
+                let shell =
+                    actions::Action::Shell { namespace: namespace.clone(), pod: pod.clone() };
+                if let Some(effects) = self.guard_unasked(shell) {
+                    return effects;
+                }
+                vec![Effect::Shell { namespace, pod, container }]
+            }
         }
     }
 
@@ -3005,6 +3049,12 @@ impl App {
             level: Level::Error,
             expires: self.ticks + RETRY_TICKS + 2,
         });
+    }
+
+    /// The skin the config gives the current context.
+    fn configured_skin(&self) -> String {
+        let skin = self.context_skins.get(&self.info.context);
+        skin.unwrap_or(&self.default_skin).clone()
     }
 
     /// The skin drawn now.
