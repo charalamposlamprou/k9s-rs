@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.8.31] - 2026-12-27
+
 ### Fixed
 - The view's own section at the top of `?` left out the number keys. It now names
   every namespace on `0` to `9`, of which the header has room for `0` to `6`, and
@@ -657,7 +659,8 @@ All notable changes to this project are documented here. The format follows
   that carry response bodies or headers are capped whatever `K9SRS_LOG`
   says.
 
-[Unreleased]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.30...HEAD
+[Unreleased]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.31...HEAD
+[0.8.31]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.30...v0.8.31
 [0.8.30]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.29...v0.8.30
 [0.8.29]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.28...v0.8.29
 [0.8.28]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.27...v0.8.28
