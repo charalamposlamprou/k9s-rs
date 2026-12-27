@@ -3,13 +3,18 @@ use ratatui::style::{Color, Modifier};
 use crate::testing::{demo_app, find, render, text};
 
 #[test]
-fn header_gives_way_logo_first_then_globals_then_actions() {
-    // Demo widths: context 21, namespaces 17, actions 19, globals 18, logo 25.
+fn header_gives_way_logo_first_then_more_actions_then_globals_then_actions() {
+    // Demo widths: context 21, namespaces 17, actions 19 and 18, globals 18,
+    // logo 25.
     let at = |w: u16| text(&render(&demo_app(w, 24)));
-    let all = at(100);
+    let all = at(118);
     assert!(all.contains("| |_/ _") && all.contains("<ctrl-c>") && all.contains("<ctrl-d>"));
-    let no_logo = at(99);
-    assert!(!no_logo.contains("| |_/ _") && no_logo.contains("<ctrl-c>"));
+    assert!(all.contains("<ctrl-k>") && all.contains("<space>"));
+    let no_logo = at(117);
+    assert!(!no_logo.contains("| |_/ _") && no_logo.contains("<ctrl-k>"));
+    assert!(at(93).contains("<ctrl-k>"));
+    let one_column = at(92);
+    assert!(!one_column.contains("<ctrl-k>") && one_column.contains("<ctrl-c>"));
     let no_globals = at(74);
     assert!(!no_globals.contains("<ctrl-c>") && no_globals.contains("<ctrl-d>"));
     let no_actions = at(56);

@@ -1,6 +1,7 @@
-//! The 7-row header: the context block, three hint columns and the logo.
-//! When the width runs short they give way in order: the logo, the global
-//! keys, the view's actions, then the context block shrinks to Context,
+//! The 7-row header: the context block, the namespaces, the view's actions
+//! (in two columns when there are many), the global keys and the logo. When
+//! the width runs short they give way in order: the logo, the second column
+//! of actions, the global keys, the actions, then the context block shrinks to Context,
 //! Cluster and K8s Rev.
 
 use app::App;
@@ -67,18 +68,24 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
     let mut context_width = MARGIN + LABEL_WIDTH + value_width + GAP;
 
     let namespaces = Hints { entries: namespace_hints(app), key_color: theme.namespace };
-    let actions = Hints { entries: owned(app.view_hints()), key_color: theme.key };
+    let mut first = owned(app.view_hints());
+    let mut second = first.split_off(first.len().min(MAX_HINTS));
+    second.truncate(MAX_HINTS);
+    let actions = Hints { entries: first, key_color: theme.key };
+    let more = Hints { entries: second, key_color: theme.key };
     let globals = Hints { entries: owned(app.global_hints()), key_color: theme.key };
     let logo_width = LOGO.iter().map(|l| width(l)).max().unwrap_or(0) + 1;
 
     let mut show_logo = true;
-    let mut columns = vec![namespaces, actions, globals];
+    let mut columns = vec![namespaces, actions, more, globals];
     let used = |ctx: usize, cols: &[Hints], logo: bool| {
         ctx + cols.iter().map(Hints::width).sum::<usize>() + if logo { logo_width } else { 0 }
     };
     while used(context_width, &columns, show_logo) > available {
         if show_logo {
             show_logo = false;
+        } else if columns.len() == 4 {
+            columns.remove(2);
         } else if columns.len() > 1 {
             columns.pop();
         } else {
@@ -178,5 +185,5 @@ fn namespace_hints(app: &App) -> Vec<(String, String)> {
 }
 
 fn owned(hints: Vec<(&str, &str)>) -> Vec<(String, String)> {
-    hints.into_iter().take(MAX_HINTS).map(|(k, l)| (k.to_string(), l.to_string())).collect()
+    hints.into_iter().map(|(k, l)| (k.to_string(), l.to_string())).collect()
 }
