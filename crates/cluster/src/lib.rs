@@ -34,7 +34,7 @@ pub trait Cluster: Send + Sync {
     /// with `None`), without reading them.
     async fn count(&self, kind: &KindInfo, namespace: Option<&str>) -> Result<usize>;
 
-    async fn describe(&self, object: &ObjectRef) -> Result<String>;
+    async fn describe(&self, object: &ObjectRef, decode: bool) -> Result<String>;
 
     /// The object as YAML. A Secret's values are masked unless `decode`.
     async fn yaml(&self, object: &ObjectRef, decode: bool) -> Result<String>;

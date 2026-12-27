@@ -131,6 +131,8 @@ pub enum Effect {
     Describe {
         id: Id,
         object: ObjectRef,
+        /// Show a Secret's values, not their sizes.
+        decode: bool,
     },
     Explain {
         id: Id,
@@ -639,6 +641,12 @@ impl TextView {
             helm: None,
             app: None,
         }
+    }
+
+    /// A Secret's describe or YAML, whose values `x` shows.
+    fn masks_secret(&self) -> bool {
+        matches!(self.kind, TextKind::Describe | TextKind::Yaml)
+            && self.object.as_ref().is_some_and(|o| o.kind == "secrets")
     }
 
     /// How many lines are shown: all, or those matching the search.
@@ -1436,15 +1444,17 @@ impl App {
                 }
             },
             Some(View::Text(t)) => {
-                let secret = t.kind == TextKind::Yaml
-                    && t.object.as_ref().is_some_and(|o| o.kind == "secrets");
-                let mut hints = self.sibling_hints(t);
-                hints.extend([("↑↓", "Scroll"), ("home", "Top"), ("end", "Bottom"), ("c", "Copy")]);
-                if secret {
+                // First, as the header has no room for the last ones.
+                let mut hints = vec![];
+                if t.masks_secret() {
                     hints.push(("x", if t.decoded { "Mask" } else { "Reveal" }));
                 }
                 if let Some(helm) = &t.helm {
                     hints.push(("x", if helm.reveal { "Mask" } else { "Reveal" }));
+                }
+                hints.extend(self.sibling_hints(t));
+                hints.extend([("↑↓", "Scroll"), ("home", "Top"), ("end", "Bottom"), ("c", "Copy")]);
+                if let Some(helm) = &t.helm {
                     if matches!(helm.doc, model::feed::HelmDoc::Values { .. }) {
                         hints.push(("a", "User/computed"));
                     }
@@ -1873,12 +1883,7 @@ impl App {
                 }
                 return vec![Effect::Explain { id, object }];
             }
-            (Code::Char('x'), false)
-                if view.kind == TextKind::Yaml
-                    && view.object.as_ref().is_some_and(|o| o.kind == "secrets") =>
-            {
-                return self.ask_reveal();
-            }
+            (Code::Char('x'), false) if view.masks_secret() => return self.ask_reveal(),
             (Code::Char(c @ ('d' | 'y' | 'X' | 'l')), false) => return self.open_sibling(c),
             (Code::Char('F'), false) => self.toggle_fullscreen(),
             (Code::Esc, _) if !view.filter.is_empty() => view.set_filter(""),
@@ -2948,7 +2953,7 @@ impl App {
             app: None,
         }));
         match kind {
-            TextKind::Describe => vec![Effect::Describe { id, object }],
+            TextKind::Describe => vec![Effect::Describe { id, object, decode: false }],
             TextKind::Yaml => vec![Effect::Yaml { id, object, decode: false }],
             TextKind::Explain => vec![Effect::Explain { id, object }],
             // Opened by `open_helm_doc`, never for an object.
@@ -3575,7 +3580,7 @@ const HELP: [(&str, HelpFirst, &[&str]); 3] = [
         &[
             "  /text          keep the lines with it; esc clears",
             "  c              copy the text",
-            "  x              in a secret's YAML: show the values (asks first), or mask them",
+            "  x              on a secret: show the values (asks first), or mask them",
         ],
     ),
     (

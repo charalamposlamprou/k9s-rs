@@ -547,6 +547,20 @@ mod dialog {
         insta::assert_snapshot!(text(&render(&app)));
     }
 
+    /// The key that shows the values is on screen even at the smallest size.
+    #[test]
+    fn a_secret_says_how_to_show_its_values() {
+        let (mut app, fake) = demo_with(80, 24);
+        press(&mut app, &fake, &chars(":secrets"));
+        press(&mut app, &fake, &[Key::new(app::keys::Code::Enter)]);
+        for view in ["d", "y"] {
+            press(&mut app, &fake, &chars(view));
+            let screen = text(&render(&app));
+            assert!(screen.contains("<x>    Reveal"), "{screen}");
+            press(&mut app, &fake, &[Key::new(app::keys::Code::Esc)]);
+        }
+    }
+
     #[test]
     fn port_forward_80x24() {
         let (mut app, fake) = demo_with(80, 24);

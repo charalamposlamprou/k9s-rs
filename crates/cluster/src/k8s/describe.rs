@@ -1,6 +1,6 @@
 //! A description of any object, built from its JSON: what it is and how it
-//! does, then its conditions and events. Secret values are never shown, only
-//! their sizes.
+//! does, then its conditions and events. A Secret's values show as their sizes
+//! unless decoding is asked for.
 
 mod kinds;
 mod parts;
@@ -21,11 +21,11 @@ pub struct EventLine {
     pub message: String,
 }
 
-pub fn describe(object: &Value, events: &[EventLine], now: i64) -> String {
+pub fn describe(object: &Value, events: &[EventLine], now: i64, decode: bool) -> String {
     if object["kind"] == "Pod" && object["apiVersion"] == "v1" {
         return pod::describe(object, events, now);
     }
-    kinds::describe(object, events, now)
+    kinds::describe_with(object, events, now, decode)
 }
 
 /// `key:` padded so its value starts at `column`, at `indent` levels of two
@@ -173,16 +173,23 @@ mod tests {
     }
 
     #[test]
-    fn secrets_show_sizes_never_values() {
+    fn secrets_show_sizes_and_values_only_when_asked() {
         let secret = json!({
             "apiVersion": "v1", "kind": "Secret",
             "metadata": {"name": "db-creds", "namespace": "shop"},
             "type": "Opaque",
-            "data": {"password": "bm90LWEtcmVhbC1wYXNzd29yZA==", "username": "c2hvcA=="}
+            "data": {"password": "bm90LWEtcmVhbC1wYXNzd29yZA==", "username": "c2hvcA==",
+                "cert": "b25lCnR3bwo=", "raw": "//79", "none": ""}
         });
-        let text = describe(&secret, &[], 0);
+        let text = describe(&secret, &[], 0, false);
         assert!(text.contains("password:  19 bytes"), "{text}");
         assert!(text.contains("username:  4 bytes"));
         assert!(!text.contains("bm90") && !text.contains("not-a-real"));
+
+        let text = describe(&secret, &[], 0, true);
+        assert!(text.contains("  password:  not-a-real-password\n"), "{text}");
+        assert!(text.contains("  cert:\n    one\n    two\n"), "{text}");
+        assert!(text.contains("  raw:  3 bytes, not text\n"), "{text}");
+        assert!(text.contains("  none:\n"), "{text}");
     }
 }

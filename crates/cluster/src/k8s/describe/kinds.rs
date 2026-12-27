@@ -1,6 +1,7 @@
 //! The descriptions of the kinds with facts worth picking out; any other
 //! object shows its status, then the rest of its fields.
 
+use base64::Engine as _;
 use serde_json::Value;
 
 use super::parts::{
@@ -9,7 +10,13 @@ use super::parts::{
 };
 use super::{EventLine, base64_len, nested, scalar, title};
 
-pub fn describe(object: &Value, events: &[EventLine], now: i64) -> String {
+#[cfg(test)]
+fn describe(object: &Value, events: &[EventLine], now: i64) -> String {
+    describe_with(object, events, now, false)
+}
+
+/// `decode` shows a Secret's values instead of their sizes.
+pub fn describe_with(object: &Value, events: &[EventLine], now: i64, decode: bool) -> String {
     let (meta, spec, status) = (&object["metadata"], &object["spec"], &object["status"]);
     let group = object["apiVersion"].as_str().and_then(|v| v.split_once('/')).map_or("", |v| v.0);
     let mut out = Vec::new();
@@ -35,7 +42,7 @@ pub fn describe(object: &Value, events: &[EventLine], now: i64) -> String {
         ("", "Node") => node(&mut out, meta, spec, status),
         ("", "PersistentVolumeClaim") => claim(&mut out, spec, status),
         ("", "ConfigMap") => config_map(&mut out, object),
-        ("", "Secret") => secret(&mut out, object),
+        ("", "Secret") => secret(&mut out, object, decode),
         _ => other(&mut out, object),
     }
     // A Rollout can take its template from a Deployment.
@@ -297,7 +304,16 @@ fn claim(out: &mut Vec<String>, spec: &Value, status: &Value) {
     field(out, 0, "Volume Mode", text(&spec["volumeMode"]));
 }
 
-/// One-line values beside their key, longer ones under it.
+/// A one-line value beside its key, a longer one under it.
+fn data_value(out: &mut Vec<String>, key: &str, value: &str) {
+    if value.trim_end().lines().count() > 1 {
+        out.push(format!("  {key}:"));
+        out.extend(value.trim_end().lines().map(|l| format!("    {}", l.replace('\t', "    "))));
+    } else {
+        out.push(format!("  {key}:  {}", one_line(value)).trim_end().to_string());
+    }
+}
+
 fn config_map(out: &mut Vec<String>, object: &Value) {
     if object["immutable"] == true {
         field(out, 0, "Immutable", "Yes".into());
@@ -308,30 +324,31 @@ fn config_map(out: &mut Vec<String>, object: &Value) {
         out.push("  <none>".into());
     }
     for (key, value) in data.into_iter().flatten() {
-        let value = value.as_str().unwrap_or("");
-        if value.trim_end().lines().count() > 1 {
-            out.push(format!("  {key}:"));
-            out.extend(
-                value.trim_end().lines().map(|l| format!("    {}", l.replace('\t', "    "))),
-            );
-        } else {
-            out.push(format!("  {key}:  {}", one_line(value)).trim_end().to_string());
-        }
+        data_value(out, key, value.as_str().unwrap_or(""));
     }
     for (key, value) in binary.into_iter().flatten() {
         out.push(format!("  {key}:  {} bytes", value.as_str().map_or(0, base64_len)));
     }
 }
 
-/// The size of each value, never the value.
-fn secret(out: &mut Vec<String>, object: &Value) {
+/// The size of each value, or the values when asked.
+fn secret(out: &mut Vec<String>, object: &Value, decode: bool) {
     field(out, 0, "Type", text(&object["type"]));
     section(out, "Data");
     match object["data"].as_object().filter(|d| !d.is_empty()) {
         Some(data) => {
             for (key, value) in data {
-                let size = value.as_str().map_or(0, base64_len);
-                out.push(format!("  {key}:  {size} bytes"));
+                let value = value.as_str().unwrap_or("");
+                let size = base64_len(value);
+                if !decode {
+                    out.push(format!("  {key}:  {size} bytes"));
+                    continue;
+                }
+                let bytes = base64::engine::general_purpose::STANDARD.decode(value);
+                match bytes.ok().and_then(|b| String::from_utf8(b).ok()) {
+                    Some(text) => data_value(out, key, &text),
+                    None => out.push(format!("  {key}:  {size} bytes, not text")),
+                }
             }
         }
         None => out.push("  <none>".into()),

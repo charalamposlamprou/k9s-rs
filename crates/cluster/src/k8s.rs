@@ -918,13 +918,13 @@ impl Cluster for KubeCluster {
         Ok(counted(&list))
     }
 
-    async fn describe(&self, object: &ObjectRef) -> Result<String> {
+    async fn describe(&self, object: &ObjectRef, decode: bool) -> Result<String> {
         let value = self.get(object).await?;
         let events = self.events_about(&value).await.unwrap_or_else(|e| {
             tracing::debug!("events for {}: {e:#}", object.name);
             Vec::new()
         });
-        Ok(describe::describe(&value, &events, now()))
+        Ok(describe::describe(&value, &events, now(), decode))
     }
 
     async fn managed_by(&self, object: &ObjectRef) -> Option<ManagedBy> {

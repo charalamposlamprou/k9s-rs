@@ -34,7 +34,7 @@ impl Cluster for Disconnected {
         bail!(WHY)
     }
 
-    async fn describe(&self, _object: &ObjectRef) -> Result<String> {
+    async fn describe(&self, _object: &ObjectRef, _decode: bool) -> Result<String> {
         bail!(WHY)
     }
 

@@ -330,7 +330,7 @@ impl App {
         vec![]
     }
 
-    /// `x` on a Secret's YAML or a Helm document: hides the values at once,
+    /// `x` on a Secret's describe or YAML, or a Helm document: hides the values at once,
     /// or asks before showing them.
     pub(crate) fn ask_reveal(&mut self) -> Vec<Effect> {
         let Some(View::Text(view)) = self.stack.last() else { return vec![] };
@@ -378,7 +378,10 @@ impl App {
         }
         let Some(object) = view.object.clone() else { return vec![] };
         (view.id, view.decoded, view.loading) = (id, on, true);
-        vec![Effect::Yaml { id, object, decode: on }]
+        match view.kind {
+            crate::TextKind::Describe => vec![Effect::Describe { id, object, decode: on }],
+            _ => vec![Effect::Yaml { id, object, decode: on }],
+        }
     }
 
     /// `ctrl-l` on a deployment: first work out where it would go.

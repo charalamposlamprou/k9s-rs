@@ -237,9 +237,10 @@ impl Cluster for FakeCluster {
         Ok(rows.iter().filter(here).count())
     }
 
-    async fn describe(&self, object: &ObjectRef) -> Result<String> {
+    async fn describe(&self, object: &ObjectRef, decode: bool) -> Result<String> {
         let s = self.state.lock().unwrap();
-        s.texts.get(object).cloned().ok_or_else(|| anyhow!("{} not found", object.name))
+        let text = s.texts.get(object).ok_or_else(|| anyhow!("{} not found", object.name))?;
+        Ok(if decode { text.replace("7 bytes", "hunter2") } else { text.clone() })
     }
 
     async fn yaml(&self, object: &ObjectRef, decode: bool) -> Result<String> {
@@ -852,6 +853,10 @@ pub fn demo() -> FakeCluster {
             web,
             "apiVersion: v1\nkind: Pod\nmetadata:\n  name: web-5f6d8c-7tq9b\n  namespace: shop\nspec:\n  containers:\n  - image: nginx:1.27\n    name: web\nstatus:\n  phase: Running",
         )
+        .with_describe(
+            secret_ref.clone(),
+            "Name:               db-creds\nNamespace:          shop\nType:               Opaque\n\nData:\n  password:  7 bytes\n\nEvents:\n  <none>",
+        )
         .with_yaml(secret_ref, "apiVersion: v1\nkind: Secret\nmetadata:\n  name: db-creds\n  namespace: shop\ndata:\n  password: '••••'\ntype: Opaque")
         .with_table(
             "events",
@@ -1049,6 +1054,6 @@ mod tests {
     async fn missing_objects_are_errors() {
         let obj =
             ObjectRef { kind: "pods".into(), namespace: Some("shop".into()), name: "nope".into() };
-        assert!(fake().describe(&obj).await.is_err());
+        assert!(fake().describe(&obj, false).await.is_err());
     }
 }

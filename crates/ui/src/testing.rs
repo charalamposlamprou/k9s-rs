@@ -65,8 +65,8 @@ pub fn run(app: &mut App, fake: &cluster::fake::FakeCluster, effects: Vec<Effect
                     app.update(Event::Watch(id, event));
                 }
             }
-            Effect::Describe { id, object } => {
-                let text = block_on(fake.describe(&object)).map_err(|e| e.to_string());
+            Effect::Describe { id, object, decode } => {
+                let text = block_on(fake.describe(&object, decode)).map_err(|e| e.to_string());
                 app.update(Event::Text(id, text));
             }
             Effect::Yaml { id, object, decode } => {

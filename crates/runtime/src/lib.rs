@@ -327,9 +327,10 @@ impl Runner {
                     let _ = tx.send(Event::Text(id, text.map_err(|e| format!("{e:#}"))));
                 });
             }
-            Effect::Describe { id, object } => {
+            Effect::Describe { id, object, decode } => {
                 tokio::spawn(async move {
-                    let text = cluster.describe(&object).await.map_err(|e| format!("{e:#}"));
+                    let text =
+                        cluster.describe(&object, decode).await.map_err(|e| format!("{e:#}"));
                     let _ = tx.send(Event::Text(id, text));
                 });
             }
