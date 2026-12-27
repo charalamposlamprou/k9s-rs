@@ -107,7 +107,7 @@ k9s-rs completion fish > ~/.config/fish/completions/k9s-rs.fish
 | `--context NAME` | kubeconfig context (default: the current one) |
 | `-n, --namespace NS` | namespace to start in |
 | `-A, --all-namespaces` | start in all namespaces |
-| `--readonly` | disable every action that changes the cluster |
+| `--readonly` | disable every action that changes the cluster: the app doesn't offer them and the client refuses them too |
 | `--kubeconfig PATH` | kubeconfig file (default: `$KUBECONFIG`, then `~/.kube/config`) |
 | `--config PATH` | config file (default: `~/.config/k9s-rs/config.toml`) |
 | `--log-file PATH` | log file (default: `~/.local/state/k9s-rs/k9s-rs.log`) |

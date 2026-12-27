@@ -18,6 +18,8 @@ pub struct Disconnected;
 
 #[async_trait]
 impl Cluster for Disconnected {
+    fn allow_changes(&self, _context: Option<&str>) {}
+
     async fn info(&self) -> Result<ClusterInfo> {
         bail!(WHY)
     }

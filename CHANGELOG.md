@@ -6,6 +6,11 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+- Read-only (`--readonly`, or a context's `readonly`) holds in the connection to
+  the cluster too: whatever the app asks for, only reads, port-forwards and access
+  reviews go through. Shells are refused there as well.
+
 ## [0.8.40] - 2026-12-27
 
 ### Added

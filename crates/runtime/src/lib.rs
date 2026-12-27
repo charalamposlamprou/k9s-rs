@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use app::{Effect, Event, Id};
+use app::{App, Effect, Event, Id};
 use cluster::{Cluster, Contexts};
 use futures::StreamExt;
 use futures::future::BoxFuture;
@@ -71,6 +71,12 @@ impl Runner {
     /// The cluster in use now; it changes with the context.
     pub fn cluster(&self) -> Arc<dyn Cluster> {
         self.cluster.read().expect("cluster lock").clone()
+    }
+
+    /// Tells the cluster in use whether `app` lets it be changed. Called after
+    /// every event, before what that asks for is run.
+    pub fn permit(&self, app: &App) {
+        self.cluster().allow_changes(app.changes_allowed_in());
     }
 
     /// Starts `effect`. Returns false for `Quit`.

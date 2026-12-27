@@ -1062,6 +1062,15 @@ pub struct App {
 }
 
 impl App {
+    /// The context that may be changed now, if the one in use may be. While
+    /// switching to another it is that one's rules that count.
+    pub fn changes_allowed_in(&self) -> Option<&str> {
+        let context = &self.info.context;
+        let readonly =
+            self.readonly || self.always_readonly || self.readonly_contexts.contains(context);
+        (!readonly).then_some(context.as_str())
+    }
+
     pub fn new(startup: Startup) -> (App, Vec<Effect>) {
         let mut registry = Registry::default();
         registry.set_aliases(startup.aliases.clone());

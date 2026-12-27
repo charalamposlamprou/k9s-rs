@@ -152,6 +152,7 @@ impl Term<'_> {
             crate::cache::save(&crate::cache::path(&dir, &self.app.info.context), kinds);
         }
         let mut effects = self.app.update(event);
+        self.runner.permit(&self.app);
         while !effects.is_empty() {
             let mut more = Vec::new();
             for effect in effects {
@@ -181,6 +182,7 @@ impl Term<'_> {
                 };
                 if let Some(result) = done {
                     more.extend(self.app.update(Event::Done(0, result)));
+                    self.runner.permit(&self.app);
                 }
             }
             effects = more;

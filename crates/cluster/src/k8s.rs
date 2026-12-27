@@ -2,6 +2,7 @@
 
 mod argo;
 mod auth;
+mod changes;
 mod describe;
 mod discovery;
 mod explain;
@@ -19,6 +20,7 @@ use anyhow::{Context as _, Result, anyhow};
 use async_trait::async_trait;
 use futures::stream::BoxStream;
 use kube::Client;
+use kube::client::{Body, ClientBuilder};
 use kube::config::{Config, KubeConfigOptions, Kubeconfig};
 use model::feed::{
     Access, AccessCheck, AppResources, ArgoDeploy, ArgoOp, ClusterInfo, Explained, HelmDoc,
@@ -28,7 +30,8 @@ use model::feed::{
 use model::kinds::{KindInfo, Registry};
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::{Mutex, RwLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 
 use crate::Cluster;
 
@@ -105,6 +108,8 @@ const HELM_PATIENCE: std::time::Duration = std::time::Duration::from_secs(6 * 60
 
 pub struct KubeCluster {
     client: Client,
+    /// Whether changes are let through; `client` refuses them otherwise.
+    changes: Arc<AtomicBool>,
     info: ClusterInfo,
     /// The kubeconfig it was read from, and what that said of the cluster.
     kubeconfig: Option<std::path::PathBuf>,
@@ -166,9 +171,21 @@ impl KubeCluster {
             .await
             .with_context(|| format!("loading context {name:?}"))?;
         let namespace = config.default_namespace.clone();
-        let client = Client::try_from(config)
+        let changes = Arc::new(AtomicBool::new(false));
+        let allowed = changes.clone();
+        let gate = tower::filter::FilterLayer::new(move |request: http::Request<Body>| {
+            let (method, path) = (request.method(), request.uri().path());
+            if allowed.load(Ordering::SeqCst) || !changes::is_change(method, path) {
+                return Ok(request);
+            }
+            tracing::warn!("read-only: refused {method} {path}");
+            Err(changes::READ_ONLY)
+        });
+        let client = ClientBuilder::try_from(config)
             .map_err(|e| credential_error(plugin.as_ref(), e.into()))
-            .context("building the client")?;
+            .context("building the client")?
+            .with_layer(&gate)
+            .build();
         let info = ClusterInfo {
             context: name,
             cluster: ctx.cluster,
@@ -179,6 +196,7 @@ impl KubeCluster {
             kubeconfig: path.map(Path::to_path_buf),
             address,
             client,
+            changes,
             info,
             namespace,
             registry: RwLock::default(),
@@ -1025,6 +1043,17 @@ fn now() -> i64 {
 
 #[async_trait]
 impl Cluster for KubeCluster {
+    fn allow_changes(&self, context: Option<&str>) {
+        let on = context == Some(self.info.context.as_str());
+        if self.changes.swap(on, Ordering::SeqCst) != on {
+            tracing::info!(
+                "{}: changes {}",
+                self.info.context,
+                if on { "allowed" } else { "refused" }
+            );
+        }
+    }
+
     async fn info(&self) -> Result<ClusterInfo> {
         let version = self
             .client
@@ -1689,6 +1718,8 @@ impl Cluster for KubeCluster {
     }
 
     async fn helm_rollback(&self, namespace: &str, name: &str, plan: &HelmRollback) -> Result<()> {
+        // `helm` has a client of its own.
+        anyhow::ensure!(self.changes.load(Ordering::SeqCst), changes::READ_ONLY);
         // Listed again: only what was shown is confirmed.
         let all = self.helm_history(namespace, name).await?;
         let newest = all.iter().map(|r| r.revision).max();
@@ -2019,5 +2050,111 @@ mod tests {
             p["spec"]["template"]["metadata"]["annotations"]["kubectl.kubernetes.io/restartedAt"],
             "2026-12-26T13:00:00Z"
         );
+    }
+
+    /// A server that answers `{}` and keeps the requests it got.
+    async fn server() -> (u16, std::sync::Arc<Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let got = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let seen = got.clone();
+        tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                let seen = seen.clone();
+                tokio::spawn(async move {
+                    let mut socket = BufReader::new(socket);
+                    let (mut first, mut length) = (String::new(), 0);
+                    socket.read_line(&mut first).await.unwrap();
+                    loop {
+                        let mut line = String::new();
+                        socket.read_line(&mut line).await.unwrap();
+                        if let Some(n) = line.to_lowercase().strip_prefix("content-length:") {
+                            length = n.trim().parse().unwrap();
+                        }
+                        if line.trim().is_empty() {
+                            break;
+                        }
+                    }
+                    socket.read_exact(&mut vec![0; length]).await.unwrap();
+                    seen.lock().unwrap().push(first.trim_end_matches(" HTTP/1.1\r\n").to_string());
+                    let body =
+                        r#"{"metadata":{"name":"x","namespace":"shop","uid":"u"},"items":[]}"#;
+                    let answer = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(answer.as_bytes()).await;
+                });
+            }
+        });
+        (port, got)
+    }
+
+    #[tokio::test]
+    async fn nothing_but_reads_leaves_a_read_only_cluster() {
+        let (port, got) = server().await;
+        let path = std::env::temp_dir().join(format!("k9s-rs-read-only-{}", std::process::id()));
+        let config = format!(
+            "clusters: [{{name: c, cluster: {{server: 'http://127.0.0.1:{port}'}}}}]\n\
+             contexts: [{{name: dev, context: {{cluster: c, user: u}}}}]\n\
+             users: [{{name: u, user: {{}}}}]\n"
+        );
+        std::fs::write(&path, config).unwrap();
+        let c = KubeCluster::connect(Some("dev"), Some(&path)).await.unwrap();
+        let _ = std::fs::remove_file(&path);
+        *c.registry.write().unwrap() = Registry::new(crate::fake::builtin_kinds());
+        let object = |kind: &str| ObjectRef {
+            kind: kind.into(),
+            namespace: Some("shop".into()),
+            name: "web".into(),
+        };
+        let (pod, deploy) = (object("pods"), object("deployments.apps"));
+        let changes = || {
+            let got = std::mem::take(&mut *got.lock().unwrap());
+            got.into_iter().filter(|r| !r.starts_with("GET ")).collect::<Vec<_>>()
+        };
+        let refused = |what: &str, e: Option<anyhow::Error>| {
+            let e = format!("{:#}", e.unwrap_or_else(|| panic!("{what} went through")));
+            assert!(e.contains(changes::READ_ONLY), "{what}: {e}");
+        };
+        let yaml = "apiVersion: v1\nkind: Pod\nmetadata: {name: web, namespace: shop}\n";
+        let plan = Rollback { current: 2, revision: 1, images: vec![] };
+        let helm = HelmRollback {
+            newest: 2,
+            status: "deployed".into(),
+            revision: 1,
+            charts: Default::default(),
+            changes: vec![],
+        };
+
+        // From the start, and while another context is the one allowed.
+        for other in [false, true] {
+            if other {
+                c.allow_changes(Some("prod"));
+            }
+            refused("delete", c.delete(&pod, false).await.err());
+            refused("kill", c.delete(&pod, true).await.err());
+            refused("cordon", c.cordon("node-1", true).await.err());
+            refused("drain", c.drain("node-1").await.err());
+            refused("scale", c.scale(&deploy, 3).await.err());
+            refused("restart", c.restart(&deploy).await.err());
+            refused("replace", c.replace(&pod, yaml).await.err());
+            refused("browse", c.browse_pod("shop", "data").await.err());
+            refused("shell", c.shell("shop", "web", "app").await.err());
+            refused("helm", c.helm_rollback("shop", "web", &helm).await.err());
+            // These read first, and what they get here may not suit them.
+            let _ = c.rollback(&deploy, &plan).await;
+            let _ = c.trigger(&object("cronjobs.batch")).await;
+            assert_eq!(changes(), Vec::<String>::new());
+            c.get(&pod).await.expect("reads work");
+        }
+
+        c.allow_changes(Some("dev"));
+        c.delete(&pod, false).await.unwrap();
+        assert_eq!(changes(), ["DELETE /api/v1/namespaces/shop/pods/web"]);
+        c.allow_changes(None);
+        refused("delete", c.delete(&pod, false).await.err());
+        assert_eq!(changes(), Vec::<String>::new());
     }
 }

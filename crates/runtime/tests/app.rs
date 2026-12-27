@@ -67,6 +67,7 @@ impl Harness {
 
     fn feed(&mut self, event: Event) {
         let effects = self.app.update(event);
+        self.runner.permit(&self.app);
         self.run(effects);
     }
 
@@ -4066,5 +4067,56 @@ mod contexts {
         h.run(effects);
         h.settle().await;
         assert!(h.app.dialog.is_none());
+    }
+}
+
+/// The cluster itself refuses changes where the app is read-only.
+mod changes_allowed {
+    use super::*;
+
+    #[tokio::test]
+    async fn only_in_a_context_that_isnt_read_only() {
+        let fake = fake::demo();
+        let startup = Startup {
+            contexts: vec!["kind-dev".into(), "prod-eu".into()],
+            context: "kind-dev".into(),
+            view: "pods".into(),
+            readonly_contexts: vec!["prod-eu".into()],
+            ..Startup::default()
+        };
+        let mut h = Harness::new(fake.clone(), startup).await;
+        assert_eq!(fake.changes().as_deref(), Some("kind-dev"));
+        // From the key on, before the other cluster is there.
+        h.typed(":ctx prod-eu").await;
+        let effects = h.app.update(Event::Key(Key::new(Code::Enter)));
+        h.runner.permit(&h.app);
+        assert_eq!(fake.changes(), None);
+        let named = |name: &str| {
+            let context = name.into();
+            fake.clone().with_info(model::feed::ClusterInfo { context, ..Default::default() })
+        };
+        named("prod-eu");
+        h.run(effects);
+        h.settle().await;
+        assert_eq!(fake.changes(), None);
+        named("kind-dev");
+        h.command("ctx kind-dev").await;
+        assert_eq!(fake.changes().as_deref(), Some("kind-dev"));
+    }
+
+    #[tokio::test]
+    async fn a_reload_and_the_command_line_count_too() {
+        let fake = fake::demo();
+        let mut h = on("kind-dev", fake.clone(), false).await;
+        assert_eq!(fake.changes().as_deref(), Some("kind-dev"));
+        let rules = |readonly| {
+            Event::Config(Ok(Box::new(app::Settings { readonly, ..Default::default() })))
+        };
+        h.feed(rules(true));
+        assert_eq!(fake.changes(), None);
+        h.feed(rules(false));
+        assert_eq!(fake.changes().as_deref(), Some("kind-dev"));
+        on("kind-dev", fake.clone(), true).await;
+        assert_eq!(fake.changes(), None);
     }
 }

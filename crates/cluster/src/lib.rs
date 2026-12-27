@@ -33,6 +33,10 @@ pub trait Contexts: Send + Sync {
 
 #[async_trait]
 pub trait Cluster: Send + Sync {
+    /// Changes are let through if this cluster is the one of `context`, and
+    /// refused otherwise, as they are until this is first called.
+    fn allow_changes(&self, context: Option<&str>);
+
     async fn info(&self) -> Result<ClusterInfo>;
 
     /// The server the kubeconfig names for this context by now, when that
