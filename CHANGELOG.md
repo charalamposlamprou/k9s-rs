@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.8.38] - 2026-12-27
+
 ### Added
 - A CRD added while k9s-rs runs can be opened within a few seconds, without a
   restart. Without the right to watch CRDs, a name k9s-rs doesn't know makes it
@@ -710,7 +712,8 @@ All notable changes to this project are documented here. The format follows
   that carry response bodies or headers are capped whatever `K9SRS_LOG`
   says.
 
-[Unreleased]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.37...HEAD
+[Unreleased]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.38...HEAD
+[0.8.38]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.37...v0.8.38
 [0.8.37]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.36...v0.8.37
 [0.8.36]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.35...v0.8.36
 [0.8.35]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.34...v0.8.35
