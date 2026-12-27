@@ -228,8 +228,9 @@ then to one pod at a time; `/` matches the role and the pod's whole name too.
 The view follows the workload: a new pod joins once its container starts, one
 that is deleted leaves, and a canary that is promoted becomes `stable`, each
 with a note between the lines. Init containers are left out; `l` on the pod has
-them. At most 20 containers are followed, those of the newest pods, each role in
-turn; the title says when that isn't all (`20 of 34 pods`). `p` is for one pod's logs only.
+them. At most 20 containers are followed, those of the newest pods that have
+started, each role in turn; the title says when that isn't all (`20 of 34
+pods`). A pod that can't start says why. `p` is for one pod's logs only.
 
 ## Argo CD and Argo Rollouts
 

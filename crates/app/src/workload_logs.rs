@@ -2,10 +2,10 @@
 //! line marked with its pod, and in an Argo Rollout with the pod's role. Pods
 //! join and leave while the view is open.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use model::feed::{LogEvent, LogPod, LogRequest, ObjectRef};
-use model::logs::{LogOnly, LogPodRef};
+use model::logs::{LogBuffer, LogOnly, LogPodRef};
 
 use crate::{App, Effect, Id, LogView, View};
 
@@ -14,6 +14,8 @@ const MAX_STREAMS: usize = 20;
 /// Lines each starts with, so that all of them fit the buffer.
 const TAIL: i64 = 400;
 
+/// Ticks left for the pods' first lines to come.
+const HOLD: u64 = 2;
 /// The most of a pod's and of a container's name a line starts with.
 const NAME: usize = 16;
 const CONTAINER: usize = 12;
@@ -32,6 +34,12 @@ pub struct Workload {
     /// The last line's time of each container left out for newer pods, not to
     /// show its lines twice when it is back.
     left_at: HashMap<(String, String), String>,
+    /// The pods that can't start, by uid, with each reason told already: it
+    /// goes back and forth between a few.
+    stuck: HashSet<(String, String)>,
+    /// Those to tell of at this tick: before the first lines of the others
+    /// they would be off the screen at once.
+    held: Option<(u64, Vec<(LogPod, String)>)>,
     /// How wide the marks in front of the lines are now.
     pub mark_width: usize,
 }
@@ -110,6 +118,8 @@ impl Workload {
             total: 0,
             seen: vec![],
             left_at: HashMap::new(),
+            stuck: HashSet::new(),
+            held: None,
             mark_width: 0,
         }
     }
@@ -170,19 +180,27 @@ impl Workload {
         self.followed() > 1
     }
 
+    fn tell_stuck(&self, buffer: &mut LogBuffer, pod: LogPod, why: &str) {
+        let p = Followed::new(pod, &self.pods);
+        buffer.push_note_of(Some(&p.of()), &format!("{}: {why}", p.label()));
+    }
+
     /// Every container followed has stopped for good.
     fn ended(&self) -> bool {
-        self.pods.iter().all(|p| {
-            p.pod.started.len() == p.pod.containers.len() && p.ended.len() == p.streams.len()
-        })
+        !self.pods.is_empty()
+            && self.pods.iter().all(|p| {
+                p.pod.started.len() == p.pod.containers.len() && p.ended.len() == p.streams.len()
+            })
     }
 
     /// The pods to follow: those whose containers fit the limit, and always
     /// one. The newest first, but of each role in turn: many canaries don't
-    /// leave out every stable pod they are compared with.
+    /// leave out every stable pod they are compared with. One that hasn't
+    /// started has nothing to show, and takes no place from one that runs.
     fn pick(mut pods: Vec<LogPod>) -> Vec<LogPod> {
         let newest =
             |a: &LogPod, b: &LogPod| b.created.cmp(&a.created).then_with(|| a.name.cmp(&b.name));
+        pods.retain(|p| !p.started.is_empty());
         pods.sort_by(newest);
         let mut turns: HashMap<Option<String>, usize> = HashMap::new();
         pods.sort_by_cached_key(|p| {
@@ -295,6 +313,8 @@ impl LogView {
         workload.total = pods.len();
         let exists: Vec<(String, String)> =
             pods.iter().map(|p| (p.uid.clone(), p.name.clone())).collect();
+        let stuck: Vec<(LogPod, String)> =
+            pods.iter().filter_map(|p| Some((p.clone(), p.waiting.clone()?))).collect();
         let picked = Workload::pick(pods);
         let mut effects = Vec::new();
         let buffer = &mut self.buffer;
@@ -322,7 +342,7 @@ impl LogView {
         for pod in picked {
             let same = |p: &&mut Followed| p.pod.uid == pod.uid && p.pod.name == pod.name;
             let known = workload.pods.iter_mut().find(same);
-            let p = match known {
+            match known {
                 Some(p) => {
                     let before = p.label();
                     // The first it is told of needs no telling.
@@ -331,7 +351,6 @@ impl LogView {
                     if role && let Some(now) = &p.pod.role {
                         buffer.push_note_of(Some(&p.of()), &format!("{before} is now {now}"));
                     }
-                    p
                 }
                 None => {
                     let p = Followed::new(pod, &workload.pods);
@@ -342,19 +361,31 @@ impl LogView {
                         workload.seen.push(p.pod.name.clone());
                     }
                     workload.pods.push(p);
-                    workload.pods.last_mut().expect("just pushed")
                 }
-            };
-            if let Some(why) = p.pod.waiting.clone()
-                && !p.told.contains(&why)
-            {
-                buffer.push_note_of(Some(&p.of()), &format!("{}: {why}", p.label()));
-                p.told.push(why);
+            }
+        }
+        for (pod, why) in stuck {
+            if !workload.stuck.insert((pod.uid.clone(), why.clone())) {
+                continue;
+            }
+            match &mut workload.held {
+                Some((_, held)) if !workload.pods.is_empty() => held.push((pod, why)),
+                _ => workload.tell_stuck(buffer, pod, &why),
             }
         }
         workload.mark_width = workload.widest_mark();
         effects.extend(self.follow_started(next_id));
         effects
+    }
+
+    /// Tells of the pods held back until the first lines were in.
+    fn tell_held(&mut self, tick: u64) {
+        let Some(workload) = &mut self.workload else { return };
+        if let Some((_, held)) = workload.held.take_if(|(at, _)| *at <= tick) {
+            for (pod, why) in held {
+                workload.tell_stuck(&mut self.buffer, pod, &why);
+            }
+        }
     }
 
     /// An event of one of the pods' streams.
@@ -417,13 +448,32 @@ impl LogView {
     }
 }
 
+/// Logs asked for, until the workload's pods are known.
+#[derive(Debug)]
+pub(crate) struct AskedLogs {
+    id: Id,
+    object: ObjectRef,
+    /// The views open then.
+    from: Vec<String>,
+}
+
 impl App {
+    /// Once a second.
+    pub(crate) fn workload_tick(&mut self) {
+        for view in &mut self.stack {
+            if let View::Logs(l) = view {
+                l.tell_held(self.ticks);
+            }
+        }
+    }
+
     /// `l` on a workload or a Service: asks which pods it has.
     pub(crate) fn ask_workload_logs(&mut self, object: ObjectRef) -> Vec<Effect> {
         let id = self.next_id();
         // Asked again before the first answer came: only the last counts.
-        let before = self.pending_workload.replace((id, object.clone()));
-        let mut effects: Vec<Effect> = before.map(|(id, _)| Effect::Stop(id)).into_iter().collect();
+        let asked = AskedLogs { id, object: object.clone(), from: self.crumbs() };
+        let before = self.pending_workload.replace(asked);
+        let mut effects: Vec<Effect> = before.map(|a| Effect::Stop(a.id)).into_iter().collect();
         effects.push(Effect::LogPods { id, object });
         effects
     }
@@ -433,7 +483,12 @@ impl App {
         id: Id,
         result: Result<Vec<LogPod>, String>,
     ) -> Vec<Effect> {
-        if let Some((_, object)) = self.pending_workload.take_if(|(pending, _)| *pending == id) {
+        if let Some(asked) = self.pending_workload.take_if(|asked| asked.id == id) {
+            // Somewhere else by now: not on top of that.
+            if asked.from != self.crumbs() {
+                return vec![Effect::Stop(id)];
+            }
+            let object = asked.object;
             let name = object.name.clone();
             return match result {
                 Ok(pods) if pods.is_empty() => {
@@ -442,7 +497,9 @@ impl App {
                 }
                 Ok(pods) => {
                     let mut view = LogView::new(object.namespace.unwrap_or_default(), name);
-                    (view.id, view.workload) = (id, Some(Workload::new(id)));
+                    let mut workload = Workload::new(id);
+                    workload.held = Some((self.ticks + HOLD, vec![]));
+                    (view.id, view.workload) = (id, Some(workload));
                     let effects = view.set_pods(pods, &mut self.next_id);
                     self.stack.push(View::Logs(view));
                     effects

@@ -3,6 +3,7 @@
 //! it.
 
 use std::collections::{BTreeMap, HashSet};
+use std::time::Duration;
 
 use futures::stream::{self, BoxStream, StreamExt};
 use k8s_openapi::api::core::v1::Pod;
@@ -16,6 +17,9 @@ use model::kinds::KindInfo;
 use serde_json::Value;
 
 use super::{selector_of, xray};
+
+/// Longer than the longest wait between two tries of a broken watch.
+const QUIET: Duration = Duration::from_secs(45);
 
 enum Change {
     Pod(Result<Box<Event<Pod>>, String>),
@@ -34,7 +38,7 @@ pub fn log_pods(
     let pods: Api<Pod> = Api::namespaced(client, &namespace);
     let is_rollout = kind.kind == "Rollout" && kind.group == "argoproj.io";
     async_stream::stream! {
-        let mut owner = match owners.get(&object.name).await {
+        let owner = match owners.get(&object.name).await {
             Ok(owner) => serde_json::to_value(owner).unwrap_or_default(),
             Err(e) => {
                 yield Err(message(&e));
@@ -66,27 +70,52 @@ pub fn log_pods(
         } else {
             stream::empty().boxed()
         };
-        let mut changes = stream::select(pods.boxed(), rollout);
+        let mut lists = follow(stream::select(pods.boxed(), rollout).boxed(), owner, is_rollout);
+        while let Some(list) = lists.next().await {
+            yield list;
+        }
+    }
+    .boxed()
+}
+
+/// The pods after each change that matters. A watch that broke says why; it
+/// says nothing when it works again, so without another word for a while the
+/// pods are told as they were.
+fn follow(
+    mut changes: BoxStream<'static, Change>,
+    mut owner: Value,
+    is_rollout: bool,
+) -> BoxStream<'static, Result<Vec<LogPod>, String>> {
+    async_stream::stream! {
         let mut found = Found::default();
         let mut last: Option<Result<Vec<LogPod>, String>> = None;
-        while let Some(change) = changes.next().await {
-            let now = match change {
-                Change::Pod(Err(e)) => Err(e),
-                Change::Pod(Ok(event)) => {
-                    found.apply(*event);
-                    if !found.listed {
-                        continue;
-                    }
-                    Ok(found.log_pods(is_rollout.then_some(&owner)))
+        loop {
+            let broken = matches!(last, Some(Err(_))) && found.listed;
+            let change = if broken {
+                match tokio::time::timeout(QUIET, changes.next()).await {
+                    Ok(change) => change.map(Some),
+                    Err(_) => Some(None),
                 }
-                Change::Rollout(value) => {
-                    owner = value;
-                    if !found.listed {
-                        continue;
-                    }
-                    Ok(found.log_pods(Some(&owner)))
-                }
+            } else {
+                changes.next().await.map(Some)
             };
+            let Some(change) = change else { return };
+            match change {
+                Some(Change::Pod(Err(e))) => {
+                    if last.as_ref() != Some(&Err(e.clone())) {
+                        last = Some(Err(e.clone()));
+                        yield Err(e);
+                    }
+                    continue;
+                }
+                Some(Change::Pod(Ok(event))) => found.apply(*event),
+                Some(Change::Rollout(value)) => owner = value,
+                None => {}
+            }
+            if !found.listed {
+                continue;
+            }
+            let now = Ok(found.log_pods(is_rollout.then_some(&owner)));
             if last.as_ref() != Some(&now) {
                 last = Some(now.clone());
                 yield now;
@@ -325,6 +354,28 @@ mod tests {
         assert_eq!(names(&found), ["b", "c"]);
         found.apply(Event::InitDone);
         assert_eq!(names(&found), ["c"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_watch_that_works_again_without_a_word_is_told_of() {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let changes = stream::unfold(rx, |mut rx| async { rx.recv().await.map(|c| (c, rx)) });
+        let mut lists = follow(changes.boxed(), json!({}), false);
+        let event = |e| Change::Pod(Ok(Box::new(e)));
+        for e in [Event::Init, Event::InitApply(pod("a", "aaa", json!({}))), Event::InitDone] {
+            tx.send(event(e)).ok().unwrap();
+        }
+        assert_eq!(lists.next().await.unwrap().unwrap().len(), 1);
+        for _ in 0..2 {
+            tx.send(Change::Pod(Err("refused".into()))).ok().unwrap();
+        }
+        assert_eq!(lists.next().await, Some(Err("refused".into())), "once");
+        // It is tried again meanwhile and nothing changed.
+        let began = tokio::time::Instant::now();
+        assert_eq!(lists.next().await.unwrap().unwrap().len(), 1);
+        assert!(began.elapsed() >= QUIET);
+        let more = tokio::time::timeout(QUIET * 3, lists.next()).await;
+        assert!(more.is_err(), "nor again while it works");
     }
 
     #[test]

@@ -3155,6 +3155,7 @@ mod workload_logs {
         logs(&fake, "web-1-aaaaa", &["2026-12-27T10:00:01Z a"]);
         logs(&fake, "web-2-bbbbb", &["2026-12-27T10:00:05Z b"]);
         let mut h = open(&fake, vec![pod("web-1-aaaaa", None, 1)]).await;
+        ticks(&mut h, 2).await;
         let streams = h.runner.open_streams();
         // Created, but its container hasn't started: nothing to follow yet.
         let mut coming = pod("web-2-bbbbb", None, 2);
@@ -3162,7 +3163,9 @@ mod workload_logs {
         let web = object("deployments.apps", "web");
         fake.set_log_pods(web.clone(), vec![pod("web-1-aaaaa", None, 1), coming.clone()]);
         h.settle().await;
-        assert_eq!(shown(&h), ["aaaaa| a", "— bbbbb joined —"]);
+        assert_eq!(shown(&h), ["aaaaa| a"]);
+        let w = view(&h).workload.as_ref().unwrap();
+        assert_eq!((w.followed(), w.total()), (1, 2), "the title says one is missing");
         assert_eq!(h.runner.open_streams(), streams);
 
         coming.waiting = Some("ImagePullBackOff".into());
@@ -3175,7 +3178,9 @@ mod workload_logs {
             vec![pod("web-1-aaaaa", None, 1), pod("web-2-bbbbb", None, 2)],
         );
         h.settle().await;
-        assert!(shown(&h).contains(&"bbbbb| b".into()), "{:?}", shown(&h));
+        let lines = shown(&h);
+        assert!(lines.contains(&"bbbbb| b".into()), "{lines:?}");
+        assert!(lines.contains(&"— bbbbb joined —".into()), "{lines:?}");
         assert_eq!(h.runner.open_streams(), streams + 1);
 
         // Gone: what it said last still comes, then its stream ends.
@@ -3230,6 +3235,96 @@ mod workload_logs {
             names.push(view(&h).shown());
         }
         assert_eq!(names.iter().filter(|n| n.starts_with("stable pod")).count(), 10, "{names:?}");
+    }
+
+    /// A bad image on a large Deployment: its pods have nothing to show, and
+    /// those that run still do.
+    #[tokio::test]
+    async fn pods_that_have_not_started_do_not_leave_out_those_that_run() {
+        let fake = fake::demo();
+        let mut pods: Vec<LogPod> =
+            (0..30).map(|i| pod(&format!("web-1-run{i:02}"), None, i)).collect();
+        let mut h = open(&fake, pods.clone()).await;
+        let streams = h.runner.open_streams();
+        pods.extend((0..25).map(|i| LogPod {
+            started: vec![],
+            waiting: Some("ImagePullBackOff".into()),
+            ..pod(&format!("web-2-bad{i:02}"), None, 100 + i)
+        }));
+        fake.set_log_pods(object("deployments.apps", "web"), pods);
+        h.settle().await;
+        ticks(&mut h, 2).await;
+        assert_eq!(h.runner.open_streams(), streams);
+        let lines = shown(&h);
+        assert!(!lines.iter().any(|l| l.contains("left out")), "{lines:?}");
+        // What is wrong with them is told all the same.
+        assert!(lines.contains(&"— bad24: ImagePullBackOff —".into()), "{lines:?}");
+        let w = view(&h).workload.as_ref().unwrap();
+        assert_eq!((w.followed(), w.total()), (20, 55));
+    }
+
+    #[tokio::test]
+    async fn why_a_pod_cannot_start_is_told_once_and_after_the_first_lines() {
+        let fake = fake::demo();
+        logs(&fake, "web-1-aaaaa", &["2026-12-27T10:00:01Z a", "2026-12-27T10:00:02Z b"]);
+        let running = pod("web-1-aaaaa", None, 1);
+        let stuck = |why: &str| LogPod {
+            started: vec![],
+            waiting: Some(why.into()),
+            ..pod("web-2-bbbbb", None, 2)
+        };
+        let mut h = open(&fake, vec![running.clone(), stuck("ErrImagePull")]).await;
+        assert_eq!(shown(&h), ["aaaaa| a", "aaaaa| b"]);
+        ticks(&mut h, 2).await;
+        assert_eq!(shown(&h).last().unwrap(), "— bbbbb: ErrImagePull —");
+        // Back and forth, with lines between.
+        for why in ["ImagePullBackOff", "ErrImagePull", "ImagePullBackOff"] {
+            let web = object("deployments.apps", "web");
+            fake.set_log_pods(web, vec![running.clone(), stuck(why)]);
+            h.settle().await;
+            let line = LogEvent::Lines(vec!["2026-12-27T10:00:03Z tick".into()]);
+            fake.push_log("shop", "web-1-aaaaa", "app", line);
+            h.settle().await;
+        }
+        let notes = shown(&h).iter().filter(|l| l.contains("bbbbb")).count();
+        assert_eq!(notes, 2, "{:?}", shown(&h));
+
+        // Nothing else to show: said at once.
+        let h = open(&fake::demo(), vec![stuck("ImagePullBackOff")]).await;
+        assert_eq!(shown(&h), ["— bbbbb: ImagePullBackOff —"]);
+        assert!(!view(&h).ended);
+    }
+
+    #[tokio::test]
+    async fn logs_asked_for_do_not_open_on_top_of_another_view() {
+        let fake = fake::demo();
+        fake.set_log_pods(object("deployments.apps", "web"), vec![pod("web-1-aaaaa", None, 1)]);
+        let mut h = Harness::with(fake).await;
+        h.command("deploy /web").await;
+        let effects = h.app.update(Event::Key(Key::char('l')));
+        let [app::Effect::LogPods { id, .. }] = effects.as_slice() else { panic!("{effects:?}") };
+        h.command("secrets").await;
+        let effects = h.app.update(Event::LogPods(*id, Ok(vec![pod("web-1-aaaaa", None, 1)])));
+        assert_eq!(effects, [app::Effect::Stop(*id)]);
+        assert_eq!(h.app.crumbs(), ["secrets"]);
+    }
+
+    /// Pods that finished keep their place: the older ones don't follow.
+    #[tokio::test]
+    async fn a_finished_jobs_newest_pods_stay() {
+        let fake = fake::demo();
+        let pods: Vec<LogPod> =
+            (0..40).map(|i| pod(&format!("web-1-job{i:02}"), None, i)).collect();
+        let mut h = open(&fake, pods.clone()).await;
+        for i in 20..40 {
+            fake.push_log("shop", &format!("web-1-job{i:02}"), "app", LogEvent::Ended);
+        }
+        h.settle().await;
+        fake.set_log_pods(object("deployments.apps", "web"), pods);
+        h.settle().await;
+        let w = view(&h).workload.as_ref().unwrap();
+        assert_eq!((w.followed(), w.total()), (20, 40));
+        assert!(view(&h).ended);
     }
 
     #[tokio::test]

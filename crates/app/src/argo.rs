@@ -223,7 +223,7 @@ impl App {
     }
 
     /// The selected resource, its kind, and why it can't be opened.
-    fn selected_resource(&self) -> Result<(AppResource, KindInfo), String> {
+    pub(crate) fn selected_resource(&self) -> Result<(AppResource, KindInfo), String> {
         let Some(View::Table(view)) = self.stack.last() else { return Err(String::new()) };
         let Source::AppResources { resources, .. } = &view.source else {
             return Err(String::new());
@@ -334,7 +334,7 @@ impl App {
                 self.ask_workload_logs(ObjectRef { kind, namespace, name })
             }
             'l' => {
-                self.flash_warn("logs are a pod's: enter opens this one's table".into());
+                self.flash_warn("it has no logs: enter opens its table".into());
                 vec![]
             }
             _ => vec![],

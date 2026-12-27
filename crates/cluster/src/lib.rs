@@ -107,11 +107,11 @@ pub trait Cluster: Send + Sync {
 
     fn logs(&self, request: LogRequest) -> BoxStream<'static, LogEvent>;
 
-    /// `None` when metrics-server is not installed.
     /// The pods of a workload or Service, all of them each time one of them
     /// changes what its logs need. The stream retries on its own, saying why.
     fn log_pods(&self, object: &ObjectRef) -> BoxStream<'static, Result<Vec<LogPod>, String>>;
 
+    /// `None` when metrics-server is not installed.
     async fn usage(&self) -> Result<Option<Usage>>;
 
     /// Each pod's (in `namespace`, or all) or node's use now; `None` without

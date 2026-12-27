@@ -961,7 +961,7 @@ pub struct App {
     /// A containers request for `l`: (id, namespace, pod).
     pending_containers: Option<(Id, String, String, ContainerUse)>,
     /// The workload whose logs were asked for, until its pods are known.
-    pending_workload: Option<(Id, ObjectRef)>,
+    pending_workload: Option<workload_logs::AskedLogs>,
     /// A selector request for `enter` on a workload: (id, namespace, about).
     pending_selector: Option<(Id, Option<String>, String)>,
     /// Resource commands typed at `:`, oldest first, and where `[` `]` are.
@@ -1126,6 +1126,7 @@ impl App {
                     self.flash = None;
                 }
                 self.refresh_config_view();
+                self.workload_tick();
                 let mut effects = Vec::new();
                 if self.ticks.is_multiple_of(USAGE_TICKS) {
                     effects.push(Effect::Usage);
@@ -1393,8 +1394,8 @@ impl App {
                         ("y", "YAML"),
                         ("X", "Explain"),
                     ];
-                    let row = t.table.selected();
-                    if row.is_some_and(|r| r.cells.first().is_some_and(|k| has_logs(k))) {
+                    let found = self.selected_resource();
+                    if found.is_ok_and(|(_, k)| is_pods(&k) || selects_pods(&k)) {
                         hints.push(("l", "Logs"));
                     }
                     if !on_rollout(t) {
@@ -3635,21 +3636,6 @@ fn opens(kind: &KindInfo) -> &'static str {
 /// The texts that are views of one object, with keys between them.
 fn has_siblings(kind: TextKind) -> bool {
     matches!(kind, TextKind::Describe | TextKind::Yaml | TextKind::Explain)
-}
-
-/// The kinds, by name, whose `l` opens logs among an app's resources.
-fn has_logs(kind: &str) -> bool {
-    matches!(
-        kind,
-        "Pod"
-            | "Deployment"
-            | "StatefulSet"
-            | "DaemonSet"
-            | "ReplicaSet"
-            | "Job"
-            | "Service"
-            | "Rollout"
-    )
 }
 
 fn is_pods(kind: &KindInfo) -> bool {
