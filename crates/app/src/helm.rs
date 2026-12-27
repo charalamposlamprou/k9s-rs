@@ -239,6 +239,14 @@ impl App {
             format!("Chart: {now} → {then}")
         });
         lines.extend(plan.changes.iter().cloned());
+        // Not refused: it is also the way out of a release that is stuck.
+        if plan.status.starts_with("pending-") {
+            lines.push(format!(
+                "Revision {} is {}: helm may still be at it.",
+                plan.newest, plan.status
+            ));
+            lines.push("Go on only if it isn't.".into());
+        }
         lines.push(format!("Helm runs its hooks and makes it revision {}.", plan.newest + 1));
         lines.push("Stored data isn't rolled back.".into());
         let expect = is_production(&self.info.context).then(|| name.clone());

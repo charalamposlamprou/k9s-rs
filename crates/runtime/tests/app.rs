@@ -3532,6 +3532,38 @@ mod helm_rollback {
     }
 
     #[tokio::test]
+    async fn an_upgrade_that_may_still_run_is_warned_of() {
+        for (status, warns) in [
+            ("pending-upgrade", true),
+            ("pending-rollback", true),
+            ("deployed", false),
+            ("failed", false),
+        ] {
+            let mut h = on("kind-dev", fake::demo(), false).await;
+            revisions(&mut h, 1).await;
+            let effects = h.app.update(Event::Key(Key::ctrl('l')));
+            let [app::Effect::HelmRollbackPlan { id, .. }] = effects.as_slice() else {
+                panic!("{effects:?}")
+            };
+            let chart = "web-1.0.0".to_string();
+            let plan = model::feed::HelmRollback {
+                newest: 3,
+                status: status.into(),
+                revision: 1,
+                charts: (chart.clone(), chart),
+                changes: vec![],
+            };
+            h.feed(Event::HelmRollbackPlan(*id, Ok(plan)));
+            let lines = h.app.dialog.clone().unwrap().lines;
+            let said = [
+                format!("Revision 3 is {status}: helm may still be at it."),
+                "Go on only if it isn't.".into(),
+            ];
+            assert_eq!(said.iter().all(|s| lines.contains(s)), warns, "{status}: {lines:?}");
+        }
+    }
+
+    #[tokio::test]
     async fn the_newest_revision_and_read_only_are_refused() {
         let mut h = on("kind-dev", fake::demo(), false).await;
         revisions(&mut h, 3).await;

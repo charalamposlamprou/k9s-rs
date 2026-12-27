@@ -5,12 +5,13 @@
 //! first checks that they still lead to the server k9s-rs is connected to.
 
 use std::ffi::OsString;
-use std::fs;
+use std::fs::{self, File, OpenOptions};
 use std::io::Read as _;
-use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -42,6 +43,26 @@ pub fn server_of(kubeconfig: &Kubeconfig, context: &str) -> Option<String> {
     kubeconfig.clusters.iter().find(|c| c.name == *cluster)?.cluster.as_ref()?.server.clone()
 }
 
+/// A `helm` that was started, and where it writes its errors.
+struct Running {
+    child: Child,
+    said: File,
+}
+
+/// A file with no name for `helm`'s stderr, to write and to read. Not a pipe:
+/// when k9s-rs quits, `helm` would be killed by the next warning it prints,
+/// and the release would stay locked.
+fn unnamed_file() -> std::io::Result<(File, File)> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let path = std::env::temp_dir().join(format!("k9s-rs-helm-said-{}-{n}", std::process::id()));
+    let write = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path)?;
+    let read = File::open(&path);
+    // Open, it stays until both are closed.
+    fs::remove_file(&path)?;
+    Ok((write, read?))
+}
+
 impl HelmCli<'_> {
     /// `helm`, when it is there and the context still leads to `server`.
     pub fn ready(&self, server: &str) -> Result<PathBuf> {
@@ -61,16 +82,8 @@ impl HelmCli<'_> {
         Ok(helm)
     }
 
-    /// Runs it to its end; the error is what `helm` said. After `patience`
-    /// it is left to go on: stopped halfway, a release stays locked.
-    pub fn rollback(
-        &self,
-        helm: &Path,
-        namespace: &str,
-        name: &str,
-        revision: i64,
-        patience: Duration,
-    ) -> Result<()> {
+    fn start(&self, helm: &Path, namespace: &str, name: &str, revision: i64) -> Result<Running> {
+        let (write, said) = unnamed_file().context("a file for what helm says")?;
         let mut command = Command::new(helm);
         command.args(["rollback", "--kube-context", self.context, "--namespace", namespace]);
         if let Some(path) = self.kubeconfig {
@@ -82,18 +95,30 @@ impl HelmCli<'_> {
         }
         // Where the records k9s-rs shows are.
         command.env("HELM_DRIVER", "secret");
-        command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
+        command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(write);
         // In a group of its own: closing the terminal doesn't stop it.
         command.process_group(0);
-        let mut child = command.spawn().context("running helm")?;
-        let mut pipe = child.stderr.take();
+        let child = command.spawn().context("running helm")?;
+        Ok(Running { child, said })
+    }
+
+    /// Runs it to its end; the error is what `helm` said. After `patience`
+    /// it is left to go on: stopped halfway, a release stays locked.
+    pub fn rollback(
+        &self,
+        helm: &Path,
+        namespace: &str,
+        name: &str,
+        revision: i64,
+        patience: Duration,
+    ) -> Result<()> {
+        let Running { mut child, mut said } = self.start(helm, namespace, name, revision)?;
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            let mut said = Vec::new();
-            if let Some(pipe) = &mut pipe {
-                let _ = pipe.read_to_end(&mut said);
-            }
-            let _ = tx.send((child.wait(), String::from_utf8_lossy(&said).into_owned()));
+            let status = child.wait();
+            let mut text = Vec::new();
+            let _ = said.read_to_end(&mut text);
+            let _ = tx.send((status, String::from_utf8_lossy(&text).into_owned()));
         });
         let Ok((status, said)) = rx.recv_timeout(patience) else {
             bail!("helm is still at it: the revisions show how it ends");
@@ -185,6 +210,23 @@ mod tests {
         assert_eq!(e.to_string(), "helm: release: not found");
         let e = Dir::new("mute", Some("exit 3")).run("dev", SERVER, PATIENCE).unwrap_err();
         assert!(e.to_string().contains("exit status: 3"), "{e}");
+    }
+
+    /// It prints warnings, even when all goes well: with nobody there to read
+    /// them it mustn't end before the release is unlocked.
+    #[test]
+    fn it_finishes_though_it_prints_after_k9s_rs_has_quit() {
+        let script = "sleep 1\necho 'W1227 would violate PodSecurity' >&2\necho done > finished";
+        let dir = Dir::new("quit", Some(script));
+        let config = dir.0.join("config");
+        let cli = HelmCli { kubeconfig: Some(&config), context: "dev", search: None };
+        // What quitting does: everything held of it is closed.
+        drop(cli.start(&dir.0.join("bin/helm"), "shop", "web", 2).unwrap());
+        let by = std::time::Instant::now() + Duration::from_secs(8);
+        while !dir.0.join("finished").exists() && std::time::Instant::now() < by {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(dir.0.join("finished").exists());
     }
 
     #[test]
