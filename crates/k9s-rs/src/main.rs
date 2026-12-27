@@ -5,6 +5,7 @@ mod config;
 mod explain;
 mod keymap;
 mod logging;
+mod reload;
 mod state;
 mod term;
 mod update;
@@ -73,8 +74,10 @@ pub(crate) fn report(message: &str) {
 }
 
 async fn run(cli: Cli) -> Result<()> {
-    let (config, mut notice) = match cli.config.clone().or_else(config::default_path) {
-        Some(path) => config::load(&path),
+    let config_path = cli.config.clone().or_else(config::default_path);
+    let config_text = config_path.as_deref().map_or(Ok(None), config::read);
+    let (config, mut notice) = match &config_path {
+        Some(path) => config::load(path, &config_text),
         None => (config::Config::default(), None),
     };
     if let Err(e) = config.theme() {
@@ -167,31 +170,30 @@ async fn run(cli: Cli) -> Result<()> {
             tracing::warn!("saving the version: {e}");
         }
     }
-    let config_path = cli.config.clone().or_else(config::default_path);
     let mut favourites: Vec<String> =
         remembered.get(&context).map(|r| r.favourites.clone()).unwrap_or_default();
     favourites.extend(config.favourites.iter().cloned());
-    let readonly_contexts = config.readonly_contexts(&contexts);
-    let context_namespaces = config.context_namespaces(&contexts);
-    let context_labels = config.context_labels(&contexts);
-    let context_skins = config.context_skins(&contexts);
-    let config_info = config.info(config_path.as_deref(), cli.readonly, &contexts);
+    let settings = config.settings(config_path.as_deref(), cli.readonly, &contexts);
+    let reload = config_path
+        .as_deref()
+        .map(|path| reload::Reload::new(path, config_text, cli.readonly, contexts.clone()));
     let startup = Startup {
         contexts,
         namespace: config.namespace(&cli, &context, remembered.get(&context), &default_namespace),
         context,
-        readonly: cli.readonly || config.readonly,
-        readonly_contexts,
-        aliases: config.aliases.clone().into_iter().collect(),
-        view: cli.resource.clone().or_else(|| config.view.clone()).unwrap_or_else(|| "pods".into()),
+        cli_readonly: cli.readonly,
+        readonly: settings.readonly,
+        readonly_contexts: settings.readonly_contexts,
+        aliases: settings.aliases,
+        view: cli.resource.clone().or(settings.view).unwrap_or_else(|| "pods".into()),
         favourites,
         remembered: remembered.clone(),
-        context_namespaces,
-        context_labels,
-        context_skins,
-        guardrails: config.guardrails(),
-        skin: config.skin_name(),
-        config: config_info,
+        context_namespaces: settings.context_namespaces,
+        context_labels: settings.context_labels,
+        context_skins: settings.context_skins,
+        guardrails: settings.guardrails,
+        skin: settings.skin,
+        config: settings.info,
         changelog: include_str!("../../../CHANGELOG.md").into(),
         notice,
         pick_context: pick,
@@ -221,8 +223,9 @@ async fn run(cli: Cli) -> Result<()> {
         default_hook(info);
     }));
     let state = (state_path, remembered);
+    let look = (themes, reload);
     let result =
-        term::run(&mut terminal, app, runner, first, (events_tx, events), themes, state).await;
+        term::run(&mut terminal, app, runner, first, (events_tx, events), look, state).await;
     term::restore();
     // Dropping the terminal would show the cursor again and `eprintln!` when
     // that fails, which panics once the terminal is gone. restore() already

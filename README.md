@@ -142,7 +142,7 @@ findings, `2` an error. Colour is on for a terminal unless `NO_COLOR` is set
 | `h` | on a Deployment, StatefulSet or DaemonSet: its revisions, newest first (REVISION, AGE, IMAGES, PODS, STATE with `◆ current`), from the ReplicaSets or ControllerRevisions it owns; `c` copies the selected revision's images, one per line. After a rollback the reused ReplicaSet keeps its own age |
 | `x` | Xray: how the object relates, as a tree. Down from a Deployment, StatefulSet, DaemonSet, ReplicaSet, Job, CronJob, Pod or Service: the Services selecting it, ReplicaSets (`current`/`old`, old empty ones folded), Jobs, pods, containers and what each uses (ConfigMaps and Secrets by name from `env`, `envFrom`, volumes, projected and CSI; the ServiceAccount, `imagePullSecrets`, claims). Up from a Secret, ConfigMap, PVC or ServiceAccount: every workload and pod that uses it, and how. Lines are coloured by state; `enter`/`d` describe, `y` YAML, `X` explain, `l` logs, `/` filters (keeping what matches are under), `ctrl-z` unhealthy only, `r` reads again. `:xray <kind> [ns\|all]` shows a tree per object. A snapshot; Secrets are never listed |
 | `:can-i` | what you may do with the kind on top: VERB, RESOURCE, ALLOWED (`yes`, `no`, or `unknown` when the review failed or took over 2 s) and the server's REASON, for get, list, watch, create, update, patch and delete, plus the subresources k9s-rs uses (`exec`, `log`, `portforward`, `eviction` on pods; `scale` on Deployments, StatefulSets and ReplicaSets), in the namespace shown. `:can-i delete pods [ns\|all]` answers one question on the status line (`pods/exec` works too). Access reviews are answered, not stored, so it works read-only |
-| `:config` | the settings in effect for the current context and where each comes from (`--readonly`, a `[contexts."name"]` section, the top level, or the default), the config file's path (or `not created yet`), the context sections, aliases and skin; `e` edits the file (applies on the next start) |
+| `:config` | the settings in effect for the current context and where each comes from (`--readonly`, a `[contexts."name"]` section, the top level, or the default), the config file's path (or `not created yet`), when it was last reloaded or why it couldn't be, the context sections, aliases and skin; `e` edits the file, which applies when it is saved |
 | `:whatsnew` | what changed in each version, newest first, from the notes compiled in (the running version marked `(current)`); also `:changelog`. After an upgrade a one-time notice says `updated to vX.Y.Z — :whatsnew shows what changed` |
 | `:helm [ns\|-A]` | Helm releases (NAME, NAMESPACE, REVISION, STATUS, CHART, APP VERSION, AGE; uninstalled ones hidden), read from Helm's own records (Secrets labelled `owner=helm`), no `helm` binary. `enter` opens a release's revisions (`◆` on the deployed one; `c` copies the revision); there `m` manifest (Secret data `••••`), `n` notes (values you set that they print `••••`), `v` values you set (what looks like a secret `••••`: by key name such as `password`, `adminPwd`, `DB_PASS`, `apiKey`, env pairs and `--token` flags, or by value: PEM blocks, JWTs, URLs with a password, known token prefixes, password hashes, configs setting such keys, long random tokens); `a` switches to the computed values; `D` compares the revision with the one before (or two marked with `space`): values you set by path (masked as in `v`), then the manifest by object (`added`, `removed`, a line diff, or `values changed (x shows them)` when only masked values did); `x` shows values as they are, `r` reads again. Records are read per view and never logged |
 | `e` | edit in `$KUBE_EDITOR`, `$EDITOR` or `vi`; a refused change reopens the editor with the reason, saving it unchanged gives up |
@@ -281,6 +281,8 @@ namespace = "shop"                 # where to start
 view = "deploy"                    # the first view (any kind, or "pulses")
 favourites = ["default", "kube-system"]   # namespace keys 1-5
 readonly = false
+skin = "classic"                   # classic | dark | light | high-contrast
+update_check = true                # look for a newer release once a day
 
 [aliases]
 dp = "deployments"
@@ -296,13 +298,20 @@ skin = "high-contrast"             # a skin for these contexts
 [contexts."kind-dev"]              # one context by its exact name (checked first)
 namespace = "shop"
 
-skin = "classic"                   # classic | dark | light | high-contrast
-update_check = true                # look for a newer release once a day
-# or colours over a skin, 256-colour indexes or white/black/reset:
+# instead of skin = "…", colours over a skin, 256-colour indexes or white/black/reset:
 # [skin]
 # base = "light"
 # label = 214
 ```
+
+The file is read again when it changes and applies within a second or so:
+read-only contexts, guardrails, aliases, skins and context names at once; a
+context's `namespace` and the first `view` on the next context switch. Open
+views, the namespace you are in and port-forwards stay as they are. A file
+with an error (or a deleted one) changes nothing: the old settings hold, the
+error shows, and `:config` keeps it. A reload never lifts `--readonly`, and a
+confirmation open while the rules change has to be asked for again.
+`update_check` and the top-level `namespace` count when k9s-rs starts.
 
 `:skin` names the skins and `:skin <name>` switches to one until the next
 context switch, when the context's own skin (else the top-level one) applies

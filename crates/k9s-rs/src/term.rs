@@ -18,6 +18,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use ui::Theme;
 
+use crate::reload::Reload;
 use crate::{clipboard, keymap};
 
 /// Why the loop should stop without a key: a signal or a dead terminal.
@@ -76,7 +77,7 @@ pub async fn run(
     runner: Runner,
     first: Vec<Effect>,
     (events_tx, mut events): (UnboundedSender<Event>, UnboundedReceiver<Event>),
-    themes: HashMap<String, Theme>,
+    (mut themes, mut reload): (HashMap<String, Theme>, Option<Reload>),
     state: State,
 ) -> Result<()> {
     let (stop_tx, stop) = mpsc::unbounded_channel::<Stop>();
@@ -106,6 +107,18 @@ pub async fn run(
                 while let Ok(event) = events.try_recv() {
                     term.apply(event).await;
                 }
+            }
+            Some(text) = async { reload.as_mut()?.changes.recv().await }, if reload.is_some() => {
+                let Some(reload) = &reload else { continue };
+                let settings = reload.settings(text).map(|(settings, new)| {
+                    themes = new;
+                    Box::new(settings)
+                });
+                match &settings {
+                    Ok(_) => tracing::info!("config reloaded"),
+                    Err(e) => tracing::warn!("config not reloaded: {e}"),
+                }
+                term.apply(Event::Config(settings)).await;
             }
             _ = ticker.tick() => term.apply(Event::Tick { now: now() }).await,
             Some(Stop(why)) = term.stop.recv() => {
@@ -245,7 +258,8 @@ impl Term<'_> {
         Ok(if after == before {
             format!("{} unchanged", path.display())
         } else {
-            format!("Saved {}; it applies on the next start", path.display())
+            // The reload says how it went, within a second.
+            format!("Saved {}", path.display())
         })
     }
 

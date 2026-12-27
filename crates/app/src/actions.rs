@@ -465,6 +465,30 @@ impl App {
         }
     }
 
+    /// Closes an open dialog or a container picker for a shell, and forgets
+    /// those still being prepared; whether there were any.
+    pub(crate) fn drop_questions(&mut self) -> bool {
+        let shell = |p: &(crate::Id, String, String, crate::ContainerUse)| {
+            p.3 == crate::ContainerUse::Shell
+        };
+        let picking = self.pending_containers.take_if(|p| shell(p)).is_some();
+        let rollback = self.pending_rollback.take().is_some();
+        let ports = self.pending_ports.take().is_some();
+        self.pending_managed = None;
+        let views = self.stack.len();
+        self.stack.retain(|v| {
+            !matches!(
+                v,
+                View::Table(t) if matches!(
+                    t.source,
+                    Source::Containers { purpose: crate::ContainerUse::Shell, .. }
+                )
+            )
+        });
+        let picking = picking || self.stack.len() < views;
+        self.dialog.take().is_some() || picking || rollback || ports
+    }
+
     /// The guardrails on a dialog just opened: a deny closes it, saying why;
     /// a typed confirmation makes it wait for the name (or the count), after
     /// the number or ports where it asks for those.

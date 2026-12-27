@@ -2156,3 +2156,159 @@ async fn failed_credentials_keep_the_context_and_retry_until_they_work() {
     }
     assert!(retried.contains(&app::Effect::SwitchContext("eks-pay".into())), "{retried:?}");
 }
+
+/// A config read again: `change` over the defaults.
+fn reloaded(change: impl FnOnce(&mut app::Settings)) -> Event {
+    let mut settings = app::Settings { skin: "classic".into(), ..Default::default() };
+    change(&mut settings);
+    Event::Config(Ok(Box::new(settings)))
+}
+
+fn deny(action: &str) -> app::guard::Rule {
+    app::guard::Rule {
+        actions: vec![action.into()],
+        deny: true,
+        reason: Some("no".into()),
+        ..Default::default()
+    }
+}
+
+fn flash(h: &Harness) -> &str {
+    h.app.flash.as_ref().map_or("", |f| f.text.as_str())
+}
+
+#[tokio::test]
+async fn a_reload_applies_at_once_and_leaves_the_view_alone() {
+    let mut h = Harness::demo().await;
+    h.typed("jj").await;
+    let selected = h.app.top_table().unwrap().table.selected().unwrap().name.clone();
+    let streams = h.runner.open_streams();
+    h.feed(reloaded(|s| {
+        s.aliases = vec![("dp".into(), "deployments".into())];
+        s.guardrails = vec![deny("delete")];
+        s.context_skins = [("kind-dev".to_string(), "dark".to_string())].into();
+        s.context_labels = [("kind-dev".to_string(), "my dev".to_string())].into();
+        s.context_namespaces = [("kind-dev".to_string(), "other".to_string())].into();
+    }));
+    assert_eq!(flash(&h), "Config reloaded");
+    assert_eq!((h.app.skin(), h.app.context_label("kind-dev").as_str()), ("dark", "my dev"));
+    assert_eq!(h.app.namespace.as_deref(), Some("shop"), "the namespace stays");
+    assert_eq!(h.app.top_table().unwrap().table.selected().unwrap().name, selected);
+    assert_eq!(h.runner.open_streams(), streams);
+    h.key(Key::ctrl('d')).await;
+    assert_eq!(flash(&h), "blocked by guardrail: no");
+    h.command("dp").await;
+    assert_eq!(h.app.crumbs(), ["deployments"]);
+    // `:skin` holds until the config's own skin changes.
+    h.command("skin light").await;
+    h.feed(reloaded(|s| {
+        s.context_skins = [("kind-dev".to_string(), "dark".to_string())].into();
+    }));
+    assert_eq!(h.app.skin(), "light");
+    h.feed(reloaded(|_| {}));
+    assert_eq!(h.app.skin(), "classic");
+}
+
+#[tokio::test]
+async fn a_reload_makes_a_context_readonly_and_closes_what_was_asked() {
+    let mut h = Harness::demo().await;
+    h.key(Key::ctrl('d')).await;
+    assert!(h.app.dialog.is_some());
+    h.feed(reloaded(|_| {}));
+    assert!(h.app.dialog.is_some(), "the same rules: the question stands");
+    h.feed(reloaded(|s| s.readonly_contexts = vec!["kind-dev".into()]));
+    assert!(h.app.readonly && h.app.dialog.is_none());
+    assert_eq!(flash(&h), "Config reloaded; ask again: the rules changed");
+    h.feed(reloaded(|_| {}));
+    assert!(!h.app.readonly, "the config's own readonly goes with it");
+
+    h.key(Key::ctrl('d')).await;
+    h.feed(reloaded(|s| s.guardrails = vec![deny("delete")]));
+    assert!(h.app.dialog.is_none(), "a new guardrail is asked first");
+
+    // A rollback still being worked out must not come up under the old rules.
+    h.command("deploy").await;
+    h.feed(reloaded(|_| {}));
+    let effects = h.app.update(Event::Key(Key::ctrl('l')));
+    assert!(matches!(effects[..], [app::Effect::RollbackPlan { .. }]), "{effects:?}");
+    h.feed(reloaded(|s| s.readonly = true));
+    for effect in effects {
+        h.runner.run(effect);
+    }
+    h.settle().await;
+    assert!(h.app.dialog.is_none());
+}
+
+#[tokio::test]
+async fn no_reload_lifts_readonly_from_the_command_line() {
+    let fake = fake::demo();
+    let mut h = Harness::new(
+        fake.clone(),
+        Startup {
+            contexts: vec!["kind-dev".into()],
+            context: "kind-dev".into(),
+            namespace: Some("shop".into()),
+            view: "pods".into(),
+            cli_readonly: true,
+            ..Startup::default()
+        },
+    )
+    .await;
+    assert!(h.app.readonly);
+    h.feed(reloaded(|_| {}));
+    assert!(h.app.readonly);
+    h.key(Key::ctrl('d')).await;
+    assert!(h.app.dialog.is_none());
+    h.command("config").await;
+    let Some(View::Text(t)) = h.app.top() else { panic!("not :config") };
+    assert!(t.lines.iter().any(|l| l.contains("true") && l.ends_with("--readonly")), "{t:#?}");
+}
+
+#[tokio::test]
+async fn a_broken_config_keeps_the_old_settings_and_config_says_so() {
+    let mut h = Harness::demo().await;
+    h.feed(Event::Tick { now: 1000 });
+    h.feed(reloaded(|s| s.guardrails = vec![deny("delete")]));
+    h.command("config").await;
+    let line = |h: &Harness, start: &str| {
+        let Some(View::Text(t)) = h.app.top() else { panic!("not :config") };
+        t.lines.iter().find(|l| l.starts_with(start)).cloned()
+    };
+    h.feed(Event::Tick { now: 1005 });
+    assert_eq!(line(&h, "Reloaded").as_deref(), Some("Reloaded 5s ago"), "while it is open");
+    h.feed(Event::Config(Err("line 3, column 1, unclosed array".into())));
+    assert_eq!(flash(&h), "Config not reloaded: line 3, column 1, unclosed array");
+    assert_eq!(
+        line(&h, "Not reloaded").as_deref(),
+        Some("Not reloaded: line 3, column 1, unclosed array")
+    );
+    h.press(Code::Esc).await;
+    h.key(Key::ctrl('d')).await;
+    assert_eq!(flash(&h), "blocked by guardrail: no", "the old guardrail holds");
+    h.feed(reloaded(|_| {}));
+    h.command("config").await;
+    assert_eq!(line(&h, "Not reloaded"), None);
+}
+
+#[tokio::test]
+async fn a_shell_picker_does_not_outlive_the_rules_it_was_opened_under() {
+    let mut h = Harness::demo().await;
+    h.typed("/db-0").await;
+    h.press(Code::Enter).await;
+    h.typed("s").await;
+    assert_eq!(h.app.crumbs(), ["pods", "containers"]);
+    h.feed(reloaded(|s| s.readonly = true));
+    assert_eq!(h.app.crumbs(), ["pods"], "the picker closed");
+}
+
+#[tokio::test]
+async fn a_shell_from_the_container_list_minds_the_guardrails() {
+    let mut h = guarded(&fake::demo(), "pods", "shell", true).await;
+    h.typed("/db-0").await;
+    h.press(Code::Enter).await;
+    h.press(Code::Enter).await;
+    assert_eq!(h.app.crumbs(), ["pods", "containers"]);
+    let effects = h.app.update(Event::Key(Key::char('s')));
+    assert!(effects.is_empty(), "{effects:?}");
+    assert_eq!(flash(&h), "blocked by guardrail: slow down");
+}
