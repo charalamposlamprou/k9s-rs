@@ -304,7 +304,8 @@ fn a_saved_config_applies_and_a_broken_one_does_not() {
     };
     save("[[context]]\nmatch = 'kind-*'\nreadonly = true\n");
     assert!(s.wait_for("Config reloaded", Duration::from_secs(5)), "{}", plain(&s.seen));
-    assert!(s.wait_for("readonly", Duration::from_secs(5)), "{}", plain(&s.seen));
+    // Shown once the message above it is gone, after five seconds.
+    assert!(s.wait_for("readonly", Duration::from_secs(10)), "{}", plain(&s.seen));
     save("readonly = [");
     assert!(s.wait_for("Config not reloaded: line 1", Duration::from_secs(5)));
     let from = s.seen.len();
