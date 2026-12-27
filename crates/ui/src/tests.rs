@@ -597,6 +597,18 @@ mod dialog {
     }
 
     #[test]
+    fn helm_rollback_80x24() {
+        let (mut app, fake) = demo_with(80, 24);
+        press(&mut app, &fake, &chars(":helm"));
+        let enter = Key::new(app::keys::Code::Enter);
+        press(&mut app, &fake, &[enter]);
+        press(&mut app, &fake, &[enter]);
+        press(&mut app, &fake, &chars("G"));
+        press(&mut app, &fake, &[Key::ctrl('l')]);
+        insta::assert_snapshot!(text(&render(&app)));
+    }
+
+    #[test]
     fn reveal_secret_80x24() {
         let (mut app, fake) = demo_with(80, 24);
         press(&mut app, &fake, &chars(":secrets"));

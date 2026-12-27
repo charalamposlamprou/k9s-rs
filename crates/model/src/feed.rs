@@ -288,6 +288,19 @@ pub struct Rollback {
     pub images: Vec<String>,
 }
 
+/// What rolling a Helm release back to `revision` would do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HelmRollback {
+    /// The newest revision now, and its status.
+    pub newest: i64,
+    pub status: String,
+    pub revision: i64,
+    /// The chart now and then.
+    pub charts: (String, String),
+    /// How many values and which objects change, never a value.
+    pub changes: Vec<String>,
+}
+
 /// What metrics-server says one pod or node uses now.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Metric {
