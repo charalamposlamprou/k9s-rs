@@ -633,9 +633,9 @@ impl Cluster for FakeCluster {
         Ok(if pod.starts_with("web") { vec![80] } else { vec![] })
     }
 
-    async fn browse_pod(&self, _namespace: &str, pvc: &str) -> Result<String> {
+    async fn browse_pod(&self, _namespace: &str, pvc: &str) -> Result<(String, bool)> {
         self.state.lock().unwrap().node_calls.push(format!("browse {pvc}"));
-        Ok(format!("k9s-rs-browse-{pvc}"))
+        Ok((format!("k9s-rs-browse-{pvc}"), false))
     }
 
     async fn service_ports(&self, _namespace: &str, _service: &str) -> Result<Vec<u16>> {

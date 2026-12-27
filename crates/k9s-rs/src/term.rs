@@ -220,13 +220,19 @@ impl Term<'_> {
             write!(out, "\r\nk9s-rs: starting a helper pod with {namespace}/{pvc} at /data...\r\n");
         let _ = out.flush();
         let cluster = self.runner.cluster();
-        let pod = match cluster.browse_pod(namespace, pvc).await {
+        let (pod, nobody) = match cluster.browse_pod(namespace, pvc).await {
             Ok(pod) => pod,
             Err(e) => {
                 self.enter_terminal(false);
                 return Err(format!("browse failed: {e:#}"));
             }
         };
+        if nobody {
+            let _ = write!(
+                out,
+                "k9s-rs: this namespace refuses root, so files only root may read can't be opened\r\n"
+            );
+        }
         let shell = self.shell(namespace, &pod, "browse").await;
         let object = model::feed::ObjectRef {
             kind: "pods".into(),
