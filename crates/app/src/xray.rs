@@ -314,6 +314,9 @@ impl App {
         let namespace = match scope {
             Some("all" | "-A") => None,
             Some(ns) => Some(ns.to_string()),
+            // Argo CD keeps its apps in a namespace of its own, not where
+            // they deploy.
+            None if info.group == ARGO && info.plural == "applications" => None,
             None => self.namespace.clone(),
         };
         self.push_xray(info.qualified(), namespace, None, None)

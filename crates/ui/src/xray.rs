@@ -48,6 +48,14 @@ pub fn draw(frame: &mut Frame, area: Rect, view: &XrayView, theme: &Theme) {
         );
         return;
     }
+    if view.shown_len() == 0 && view.filter.is_empty() && !view.faults {
+        let text = match &view.namespace {
+            Some(ns) => format!(" Nothing in {ns}. `:xray {} all` looks everywhere.", view.title()),
+            None => " Nothing to show.".to_string(),
+        };
+        frame.render_widget(Paragraph::new(Line::styled(text, Theme::fg(theme.dim))), area);
+        return;
+    }
     let rows = area.height as usize;
     let lines: Vec<Line> = view
         .shown()

@@ -2509,6 +2509,22 @@ async fn enter_in_xray_opens_what_the_objects_own_table_would() {
 }
 
 #[tokio::test]
+async fn xray_of_apps_looks_in_every_namespace_unless_told() {
+    let mut h = on("kind-dev", fake::demo(), false).await;
+    h.app.namespace = Some("shop".into());
+    let namespace = |h: &Harness| match h.app.top() {
+        Some(View::Xray(x)) => x.namespace.clone(),
+        _ => panic!("no xray"),
+    };
+    h.command("xray apps").await;
+    assert_eq!(namespace(&h), None);
+    h.command("xray apps argocd").await;
+    assert_eq!(namespace(&h).as_deref(), Some("argocd"));
+    h.command("xray deploy").await;
+    assert_eq!(namespace(&h).as_deref(), Some("shop"));
+}
+
+#[tokio::test]
 async fn xray_covers_rollouts_and_apps_and_opens_nothing_of_another_cluster() {
     use model::health::Health;
     let fake = fake::demo();

@@ -6,6 +6,12 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+- `:xray apps` shows the Argo CD apps of every namespace: they live in Argo
+  CD's own, so it was empty from anywhere else. `:xray apps <ns>` still picks
+  one.
+- An Xray with nothing to show says so, and how to look everywhere.
+
 ## [0.8.22] - 2026-12-27
 
 ### Changed
