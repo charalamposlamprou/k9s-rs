@@ -63,13 +63,32 @@ impl Runner {
                     let _ = tx.send(Event::Info(info));
                 });
             }
-            Effect::Ping => {
+            Effect::Ping { context } => {
+                let connect = self.connect.clone();
+                let slot = self.cluster.clone();
                 tokio::spawn(async move {
                     let answer = match tokio::time::timeout(PING_TIMEOUT, cluster.info()).await {
                         Ok(Ok(_)) => Ok(()),
                         Ok(Err(e)) => Err(format!("{e:#}")),
                         Err(_) => Err(format!("no answer in {}s", PING_TIMEOUT.as_secs())),
                     };
+                    if answer.is_err()
+                        && let Some(server) = cluster.moved()
+                    {
+                        match connect(context).await {
+                            Ok(new) => {
+                                let mut slot = slot.write().expect("cluster lock");
+                                // Not over a context switched to meanwhile.
+                                if Arc::ptr_eq(&*slot, &cluster) {
+                                    *slot = new;
+                                    let _ = tx.send(Event::Moved(server));
+                                }
+                                return;
+                            }
+                            // Not up yet: the next check tries again.
+                            Err(e) => tracing::info!("the cluster moved to {server}: {e:#}"),
+                        }
+                    }
                     let _ = tx.send(Event::Pong(answer));
                 });
             }

@@ -23,6 +23,7 @@ const CONTAINER: usize = 12;
 /// The workload whose pods a log view shows.
 #[derive(Debug, Clone)]
 pub struct Workload {
+    object: ObjectRef,
     /// The stream that says which pods there are.
     watch: Id,
     /// The pods followed, the oldest first.
@@ -111,8 +112,9 @@ fn end_of(name: &str, most: usize) -> String {
 }
 
 impl Workload {
-    fn new(watch: Id) -> Workload {
+    fn new(object: ObjectRef, watch: Id) -> Workload {
         Workload {
+            object,
             watch,
             pods: vec![],
             total: 0,
@@ -134,6 +136,12 @@ impl Workload {
 
     pub fn followed(&self) -> usize {
         self.present().count()
+    }
+
+    /// Which pods there are, asked of another cluster.
+    pub(crate) fn ask_again(&self) -> [Effect; 2] {
+        let object = self.object.clone();
+        [Effect::Stop(self.watch), Effect::LogPods { id: self.watch, object }]
     }
 
     pub(crate) fn watch_id(&self) -> Id {
@@ -496,8 +504,9 @@ impl App {
                     vec![Effect::Stop(id)]
                 }
                 Ok(pods) => {
-                    let mut view = LogView::new(object.namespace.unwrap_or_default(), name);
-                    let mut workload = Workload::new(id);
+                    let namespace = object.namespace.clone().unwrap_or_default();
+                    let mut view = LogView::new(namespace, name);
+                    let mut workload = Workload::new(object, id);
                     workload.held = Some((self.ticks + HOLD, vec![]));
                     (view.id, view.workload) = (id, Some(workload));
                     let effects = view.set_pods(pods, &mut self.next_id);

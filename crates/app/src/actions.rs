@@ -899,7 +899,7 @@ impl App {
     }
 
     /// Rebuilds the port-forwards view, wherever it is on the stack.
-    fn refresh_forwards(&mut self) {
+    pub(crate) fn refresh_forwards(&mut self) {
         let rows: Vec<Row> = self
             .forwards
             .iter()

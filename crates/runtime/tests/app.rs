@@ -3483,3 +3483,82 @@ mod workload_logs {
         assert_eq!(marks, ["db-0| x", "single| x", "…-0| x", "…-1| x"]);
     }
 }
+
+/// The kubeconfig names another server for the context by now.
+mod moved {
+    use model::feed::{LogPod, ObjectRef};
+
+    use super::*;
+
+    const SERVER: &str = "https://127.0.0.1:7443";
+
+    async fn check(h: &mut Harness) {
+        h.run(vec![app::Effect::Ping { context: "kind-dev".into() }]);
+        h.settle().await;
+    }
+
+    #[tokio::test]
+    async fn a_cluster_made_again_is_connected_to_and_the_views_stay() {
+        let fake = fake::demo();
+        let mut h = Harness::with(fake.clone()).await;
+        h.typed("/web").await;
+        h.press(Code::Enter).await;
+        h.typed("E").await;
+        let before = h.runner.cluster();
+        let (watches, streams) = (fake.watch_calls().len(), h.runner.open_streams());
+
+        // It answers: the kubeconfig doesn't matter.
+        check(&mut h).await;
+        assert!(Arc::ptr_eq(&before, &h.runner.cluster()));
+
+        fake.set_moved(Some(SERVER));
+        check(&mut h).await;
+        assert!(!Arc::ptr_eq(&before, &h.runner.cluster()));
+        assert_eq!(h.app.crumbs(), ["pods", "events"]);
+        assert_eq!(fake.watch_calls().len(), watches + 2, "both tables");
+        assert_eq!(h.runner.open_streams(), streams, "and the old watches stopped");
+        h.press(Code::Esc).await;
+        assert_eq!(h.app.top_table().unwrap().table.filter_text(), "web");
+    }
+
+    #[tokio::test]
+    async fn what_else_follows_the_cluster_starts_again_too() {
+        let fake = fake::demo();
+        let web = ObjectRef {
+            kind: "deployments.apps".into(),
+            namespace: Some("shop".into()),
+            name: "web".into(),
+        };
+        let pod = LogPod {
+            name: "web-1-aaaaa".into(),
+            containers: vec!["app".into()],
+            started: vec!["app".into()],
+            ..LogPod::default()
+        };
+        fake.set_log_pods(web, vec![pod]);
+        for steps in
+            [&["no"][..], &["pulses"], &["deploy /web", "l"], &["po /web-5", "l"], &["helm"]]
+        {
+            let mut h = Harness::with(fake.clone()).await;
+            h.command(steps[0]).await;
+            for step in &steps[1..] {
+                h.typed(step).await;
+            }
+            let (crumbs, streams) = (h.app.crumbs(), h.runner.open_streams());
+            let effects = h.app.update(Event::Moved(SERVER.into()));
+            let stops: std::collections::HashSet<_> = effects
+                .iter()
+                .filter_map(|e| match e {
+                    app::Effect::Stop(id) => Some(*id),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(stops.len(), streams, "{steps:?}: every stream is of the old cluster");
+            let flash = &h.app.flash.as_ref().unwrap().text;
+            assert!(flash.contains("reconnected to") && flash.contains(SERVER), "{flash}");
+            h.run(effects);
+            h.settle().await;
+            assert_eq!((h.app.crumbs(), h.runner.open_streams()), (crumbs, streams), "{steps:?}");
+        }
+    }
+}

@@ -121,6 +121,11 @@ last rows, dimmed, the title says `⟳ reconnecting <age>`, and the header
 `✗ unreachable`; once it answers again every watch starts afresh. A refusal
 (a forbidden namespace) says `[no access]` and shows the server's reason.
 
+While the server doesn't answer, the kubeconfig is read again too. When it
+names another server or certificate authority for the context (a kind cluster
+made again, say), k9s-rs connects to that one and keeps the views, the namespace
+and the filters. Port-forwards are stopped, as the pods they led to are gone.
+
 Discovery is cached in `~/.cache/k9s-rs/<context>/` (or under
 `$XDG_CACHE_HOME`), so the first view, a CRD included, opens before discovery
 answers; a fresh discovery replaces it as soon as it does.
