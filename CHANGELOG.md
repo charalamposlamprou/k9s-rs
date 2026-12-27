@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.8.16] - 2026-12-27
+
 ### Changed
 - `:helm`, a release's revisions and Xray update by themselves when something
   changes, keeping the cursor, scroll, sort, filter and marks. When the server
@@ -516,7 +518,8 @@ All notable changes to this project are documented here. The format follows
   that carry response bodies or headers are capped whatever `K9SRS_LOG`
   says.
 
-[Unreleased]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.15...HEAD
+[Unreleased]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.16...HEAD
+[0.8.16]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.15...v0.8.16
 [0.8.15]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.14...v0.8.15
 [0.8.14]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.13...v0.8.14
 [0.8.13]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.12...v0.8.13
