@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.8.30] - 2026-12-27
+
 ### Added
 - `?` starts with every key of the view it was opened on.
 
@@ -650,7 +652,8 @@ All notable changes to this project are documented here. The format follows
   that carry response bodies or headers are capped whatever `K9SRS_LOG`
   says.
 
-[Unreleased]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.29...HEAD
+[Unreleased]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.30...HEAD
+[0.8.30]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.29...v0.8.30
 [0.8.29]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.28...v0.8.29
 [0.8.28]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.27...v0.8.28
 [0.8.27]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.26...v0.8.27
