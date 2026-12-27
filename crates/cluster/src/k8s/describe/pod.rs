@@ -116,7 +116,7 @@ mod tests {
             happened("Normal", "Pulled", 420, 15, "Container image already present"),
             happened("Warning", "BackOff", 120, 58, "Back-off restarting failed container"),
         ];
-        insta::assert_snapshot!(super::super::describe(&pod, &events, NOW));
+        insta::assert_snapshot!(super::super::describe(&pod, &events, NOW, false));
     }
 
     #[test]

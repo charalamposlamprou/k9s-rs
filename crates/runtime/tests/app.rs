@@ -2748,7 +2748,7 @@ async fn secret_yaml() -> Harness {
     h
 }
 
-fn yaml_text(h: &Harness) -> String {
+fn text_of(h: &Harness) -> String {
     let Some(View::Text(t)) = h.app.top() else { panic!("a text view") };
     t.lines.join("\n")
 }
@@ -2756,23 +2756,23 @@ fn yaml_text(h: &Harness) -> String {
 #[tokio::test]
 async fn x_shows_a_secrets_values_only_after_asking_and_x_again_hides_them() {
     let mut h = secret_yaml().await;
-    assert!(yaml_text(&h).contains("••••"));
+    assert!(text_of(&h).contains("••••"));
     h.typed("x").await;
     let dialog = h.app.dialog.clone().expect("x asks first");
     assert_eq!(dialog.lines[0], "Show the decoded values of secret shop/db-creds?");
     h.press(Code::Esc).await;
-    assert!(h.app.dialog.is_none() && !yaml_text(&h).contains("hunter2"), "esc shows nothing");
+    assert!(h.app.dialog.is_none() && !text_of(&h).contains("hunter2"), "esc shows nothing");
 
     h.typed("xy").await;
-    assert!(yaml_text(&h).contains("hunter2"));
+    assert!(text_of(&h).contains("hunter2"));
     assert!(h.app.view_hints().contains(&("x", "Mask")));
 
     // Hiding asks nothing, and the values go before the answer comes.
     let effects = h.app.update(Event::Key(Key::char('x')));
-    assert!(h.app.dialog.is_none() && !yaml_text(&h).contains("hunter2"));
+    assert!(h.app.dialog.is_none() && !text_of(&h).contains("hunter2"));
     h.run(effects);
     h.settle().await;
-    assert!(yaml_text(&h).contains("••••"));
+    assert!(text_of(&h).contains("••••"));
 }
 
 #[tokio::test]
@@ -2780,7 +2780,7 @@ async fn read_only_still_shows_a_secrets_values_when_asked() {
     let mut h = secret_yaml().await;
     h.app.readonly = true;
     h.typed("xy").await;
-    assert!(yaml_text(&h).contains("hunter2"), "nothing in the cluster changes");
+    assert!(text_of(&h).contains("hunter2"), "nothing in the cluster changes");
 }
 
 #[tokio::test]
@@ -2794,4 +2794,24 @@ async fn a_search_follows_the_text_when_it_is_read_again() {
     h.app.update(Event::Text(id, Ok("a\nkey: one".into())));
     let Some(View::Text(t)) = h.app.top() else { panic!("a text view") };
     assert_eq!(t.shown_lines(0, 10), ["key: one"]);
+}
+
+#[tokio::test]
+async fn x_in_a_secrets_describe_shows_the_values_after_asking() {
+    let mut h = Harness::demo().await;
+    h.command("secrets").await;
+    h.press(Code::Enter).await;
+    assert_eq!(h.app.crumbs().last().map(String::as_str), Some("describe"));
+    assert!(text_of(&h).contains("password:  7 bytes"));
+    assert!(h.app.view_hints().contains(&("x", "Reveal")));
+    h.typed("x").await;
+    assert!(h.app.dialog.is_some() && !text_of(&h).contains("hunter2"));
+    h.typed("y").await;
+    assert!(text_of(&h).contains("password:  hunter2"));
+    h.typed("x").await;
+    assert!(text_of(&h).contains("password:  7 bytes"));
+    // Another kind's describe has nothing to show.
+    h.command("po").await;
+    h.typed("dx").await;
+    assert!(h.app.dialog.is_none() && !h.app.view_hints().iter().any(|(k, _)| *k == "x"));
 }

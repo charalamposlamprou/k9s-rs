@@ -6,6 +6,14 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- `x` in a secret's describe shows its values, after asking; before, only the
+  YAML could show them.
+
+### Fixed
+- The header names the `x` key on a secret and in Helm documents; it was cut off
+  for lack of room.
+
 ## [0.8.28] - 2026-12-27
 
 ### Changed
