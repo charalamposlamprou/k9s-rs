@@ -6,6 +6,16 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+- A secret's YAML masks its values (`••••`) instead of showing them
+  base64-encoded, which anyone can decode.
+- `x` asks before it shows the values of a secret or a Helm document; `x` again
+  masks them at once.
+
+### Fixed
+- A crash when a text with a `/` search active was read again and came back
+  shorter, such as a secret going from decoded to encoded.
+
 ## [0.8.27] - 2026-12-27
 
 ### Fixed

@@ -242,9 +242,10 @@ impl Cluster for FakeCluster {
         s.texts.get(object).cloned().ok_or_else(|| anyhow!("{} not found", object.name))
     }
 
-    async fn yaml(&self, object: &ObjectRef, _decode: bool) -> Result<String> {
+    async fn yaml(&self, object: &ObjectRef, decode: bool) -> Result<String> {
         let s = self.state.lock().unwrap();
-        s.yamls.get(object).cloned().ok_or_else(|| anyhow!("{} not found", object.name))
+        let text = s.yamls.get(object).ok_or_else(|| anyhow!("{} not found", object.name))?;
+        Ok(if decode { text.replace("••••", "hunter2") } else { text.clone() })
     }
 
     /// The demo's `web` deployment belongs to shop-web, with self-heal.
@@ -851,7 +852,7 @@ pub fn demo() -> FakeCluster {
             web,
             "apiVersion: v1\nkind: Pod\nmetadata:\n  name: web-5f6d8c-7tq9b\n  namespace: shop\nspec:\n  containers:\n  - image: nginx:1.27\n    name: web\nstatus:\n  phase: Running",
         )
-        .with_yaml(secret_ref, "apiVersion: v1\nkind: Secret\nmetadata:\n  name: db-creds\n  namespace: shop\ndata:\n  password: '********'\ntype: Opaque")
+        .with_yaml(secret_ref, "apiVersion: v1\nkind: Secret\nmetadata:\n  name: db-creds\n  namespace: shop\ndata:\n  password: '••••'\ntype: Opaque")
         .with_table(
             "events",
             &["LAST SEEN", "TYPE", "REASON", "OBJECT", "MESSAGE"],
