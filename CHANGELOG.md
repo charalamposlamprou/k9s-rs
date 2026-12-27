@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.8.18] - 2026-12-27
+
 ### Fixed
 - `enter` on a container in Xray opens its logs; it did nothing.
 
@@ -528,7 +530,8 @@ All notable changes to this project are documented here. The format follows
   that carry response bodies or headers are capped whatever `K9SRS_LOG`
   says.
 
-[Unreleased]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.17...HEAD
+[Unreleased]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.18...HEAD
+[0.8.18]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.17...v0.8.18
 [0.8.17]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.16...v0.8.17
 [0.8.16]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.15...v0.8.16
 [0.8.15]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.14...v0.8.15
