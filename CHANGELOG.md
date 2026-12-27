@@ -16,6 +16,12 @@ All notable changes to this project are documented here. The format follows
 - `:ctx` reads the kubeconfig each time it opens, so a context added since shows
   without a restart, with the config's rules for it.
 
+## [0.8.35] - 2026-12-27
+
+### Fixed
+- `b` on a PVC works in a namespace that enforces the "restricted" Pod Security
+  standard: refused as root, the helper pod runs as nobody without privileges.
+
 ## [0.8.34] - 2026-12-27
 
 ### Added
@@ -696,7 +702,8 @@ All notable changes to this project are documented here. The format follows
   that carry response bodies or headers are capped whatever `K9SRS_LOG`
   says.
 
-[Unreleased]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.34...HEAD
+[Unreleased]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.35...HEAD
+[0.8.35]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.34...v0.8.35
 [0.8.34]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.33...v0.8.34
 [0.8.33]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.32...v0.8.33
 [0.8.32]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.31...v0.8.32
