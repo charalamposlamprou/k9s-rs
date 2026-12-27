@@ -154,7 +154,7 @@ impl Cluster for Disconnected {
         bail!(WHY)
     }
 
-    async fn browse_pod(&self, _namespace: &str, _pvc: &str) -> Result<String> {
+    async fn browse_pod(&self, _namespace: &str, _pvc: &str) -> Result<(String, bool)> {
         bail!(WHY)
     }
 

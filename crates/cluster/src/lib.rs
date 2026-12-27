@@ -145,8 +145,9 @@ pub trait Cluster: Send + Sync {
 
     /// Starts a helper pod with the claim mounted read-only at /data (on the
     /// node of a running pod already using it), waits until it runs, and
-    /// returns its name. The caller deletes it.
-    async fn browse_pod(&self, namespace: &str, pvc: &str) -> Result<String>;
+    /// returns its name, and whether it runs as nobody because the namespace
+    /// refuses root. The caller deletes it.
+    async fn browse_pod(&self, namespace: &str, pvc: &str) -> Result<(String, bool)>;
 
     /// The ports a service exposes.
     async fn service_ports(&self, namespace: &str, service: &str) -> Result<Vec<u16>>;
