@@ -9,6 +9,9 @@ use ratatui::widgets::Paragraph;
 
 use crate::theme::Theme;
 
+/// What the reason a tree isn't current is cut to, in the title.
+const STALE_WIDTH: usize = 30;
+
 pub fn title(view: &XrayView, theme: &Theme) -> Line<'static> {
     let mut spans = vec![
         Span::raw(" "),
@@ -24,6 +27,10 @@ pub fn title(view: &XrayView, theme: &Theme) -> Line<'static> {
     }
     if view.faults {
         spans.push(Span::styled(" <faults>", Theme::fg(theme.warn)));
+    }
+    if let Some(why) = &view.stale {
+        let why = model::columns::cut(why, STALE_WIDTH);
+        spans.push(Span::styled(format!(" ⟳ not current: {why}"), Theme::bold(theme.warn)));
     }
     spans.push(Span::raw(" "));
     Line::from(spans)

@@ -48,6 +48,11 @@ struct State {
     restarted: Vec<ObjectRef>,
     /// Node and CronJob actions, in order.
     node_calls: Vec<String>,
+    /// What Helm and Xray reads return instead of the fixed answers, and
+    /// how many there were.
+    helm: Option<Result<Vec<HelmRelease>, String>>,
+    xray: Option<Result<Vec<XrayNode>, String>>,
+    reads: usize,
     /// Names whose delete fails, to test errors.
     undeletable: Vec<String>,
 }
@@ -105,6 +110,21 @@ impl FakeCluster {
 
     pub fn with_usage(self, usage: Usage) -> Self {
         self.with(|s| s.usage = Some(usage))
+    }
+
+    /// What Helm reads return from now on.
+    pub fn set_helm(&self, answer: Result<Vec<HelmRelease>, String>) {
+        self.state.lock().unwrap().helm = Some(answer);
+    }
+
+    /// What Xray reads return from now on.
+    pub fn set_xray(&self, answer: Result<Vec<XrayNode>, String>) {
+        self.state.lock().unwrap().xray = Some(answer);
+    }
+
+    /// Helm and Xray reads so far.
+    pub fn reads(&self) -> usize {
+        self.state.lock().unwrap().reads
     }
 
     /// Sends `event` to every open watch on `kind`.
@@ -317,6 +337,13 @@ impl Cluster for FakeCluster {
     }
 
     async fn helm_history(&self, namespace: &str, name: &str) -> Result<Vec<HelmRelease>> {
+        {
+            let mut s = self.state.lock().unwrap();
+            s.reads += 1;
+            if let Some(answer) = s.helm.clone() {
+                return answer.map_err(|e| anyhow!(e));
+            }
+        }
         let r = |revision: i64, status: &str| HelmRelease {
             name: name.into(),
             namespace: namespace.into(),
@@ -366,6 +393,13 @@ impl Cluster for FakeCluster {
         name: Option<&str>,
     ) -> Result<Vec<XrayNode>> {
         use model::health::Health;
+        {
+            let mut s = self.state.lock().unwrap();
+            s.reads += 1;
+            if let Some(answer) = s.xray.clone() {
+                return answer.map_err(|e| anyhow!(e));
+            }
+        }
         let ns = namespace.map(String::from);
         let n = |depth, kind: &str, name: &str, info: &str, health, how: Option<&str>| XrayNode {
             depth,

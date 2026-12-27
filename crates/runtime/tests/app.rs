@@ -2312,3 +2312,131 @@ async fn a_shell_from_the_container_list_minds_the_guardrails() {
     assert!(effects.is_empty(), "{effects:?}");
     assert_eq!(flash(&h), "blocked by guardrail: slow down");
 }
+
+/// Something changed for the watches on `kind`.
+fn touched(fake: &FakeCluster, kind: &str) {
+    let row = Row::new("uid-touched", Some("shop".into()), "touched", vec!["touched".into()]);
+    fake.push(kind, WatchEvent::Changes { upserts: vec![row], deletes: vec![] });
+}
+
+async fn ticks(h: &mut Harness, n: usize) {
+    for _ in 0..n {
+        let now = h.app.now + 1;
+        h.feed(Event::Tick { now });
+        h.settle().await;
+    }
+}
+
+fn release(name: &str, revision: i64, status: &str) -> model::feed::HelmRelease {
+    model::feed::HelmRelease {
+        name: name.into(),
+        namespace: "shop".into(),
+        revision,
+        status: status.into(),
+        chart: "web-1.0.0".into(),
+        app_version: "1".into(),
+        updated: Some(1_700_000_000 + revision),
+        description: String::new(),
+    }
+}
+
+#[tokio::test]
+async fn helm_releases_follow_the_records_and_keep_the_cursor() {
+    let fake = fake::demo();
+    let mut h = on("kind-dev", fake.clone(), false).await;
+    let streams = h.runner.open_streams();
+    fake.set_helm(Ok(vec![release("cart", 1, "deployed")]));
+    h.command("helm").await;
+    let (kind, scope) = fake.watch_calls().pop().unwrap();
+    assert_eq!((kind.as_str(), scope.labels.as_deref()), ("secrets", Some("owner=helm")));
+    ticks(&mut h, 3).await;
+    let read = fake.reads();
+    ticks(&mut h, 30).await;
+    assert_eq!(fake.reads(), read, "nothing changed: nothing is read");
+
+    fake.set_helm(Err("connection reset".into()));
+    touched(&fake, "secrets");
+    h.settle().await;
+    ticks(&mut h, 3).await;
+    let t = h.app.top_table().unwrap();
+    assert_eq!((h.names(), t.stale.as_deref()), (vec!["cart".into()], Some("connection reset")));
+    assert!(h.app.flash.is_none(), "no flash for each failed read");
+
+    // Once the server is back it catches up by itself.
+    fake.set_helm(Ok(vec![release("cart", 2, "failed")]));
+    ticks(&mut h, 16).await;
+    let t = h.app.top_table().unwrap();
+    assert_eq!(t.stale, None);
+    assert_eq!(t.table.selected().unwrap().cells[2..4], ["2", "failed"]);
+    h.press(Code::Esc).await;
+    assert_eq!(h.runner.open_streams(), streams, "its watch stops with the view");
+}
+
+#[tokio::test]
+async fn helm_revisions_update_under_the_cursor_marks_and_sort() {
+    let fake = fake::demo();
+    let mut h = on("kind-dev", fake.clone(), false).await;
+    h.command("helm").await;
+    h.press(Code::Enter).await;
+    assert_eq!(h.names(), ["3", "2", "1"]);
+    h.press(Code::Down).await;
+    h.typed(" ").await; // marks 2, moves to 1
+    let revisions = [(4, "deployed"), (3, "superseded"), (2, "superseded"), (1, "superseded")];
+    fake.set_helm(Ok(revisions.map(|(r, s)| release("web", r, s)).to_vec()));
+    touched(&fake, "secrets");
+    h.settle().await;
+    ticks(&mut h, 3).await;
+    assert_eq!(h.names(), ["4", "3", "2", "1"]);
+    let t = &h.app.top_table().unwrap().table;
+    assert_eq!(t.selected().unwrap().name, "1");
+    assert_eq!(t.marked().map(|r| r.name.clone()).collect::<Vec<_>>(), ["2"]);
+    assert_eq!(t.rows().find(|r| r.name == "4").unwrap().cells[2], "◆ deployed");
+}
+
+#[tokio::test]
+async fn xray_follows_its_objects_and_r_reads_without_blanking() {
+    let fake = fake::demo();
+    let mut h = on("kind-dev", fake.clone(), false).await;
+    h.command("deploy").await;
+    let streams = h.runner.open_streams();
+    h.typed("x").await;
+    assert!(fake.watch_calls().iter().all(|(kind, _)| kind != "secrets"));
+    ticks(&mut h, 3).await;
+    let xray = |h: &Harness| match h.app.top() {
+        Some(View::Xray(x)) => x.clone(),
+        _ => panic!("not xray"),
+    };
+    h.press(Code::End).await;
+    assert_eq!(xray(&h).selected_node().unwrap().name, "api-2");
+    let mut nodes = xray(&h).nodes;
+    nodes.insert(1, model::feed::XrayNode { name: "api-0".into(), ..nodes[1].clone() });
+    fake.set_xray(Ok(nodes));
+    touched(&fake, "pods");
+    h.settle().await;
+    let read = fake.reads();
+    ticks(&mut h, 3).await;
+    assert_eq!(fake.reads(), read + 1);
+    assert_eq!((xray(&h).shown_len(), xray(&h).selected), (6, 5));
+    assert_eq!(xray(&h).selected_node().unwrap().name, "api-2");
+
+    // Under another view it waits, then catches up.
+    h.typed("d").await;
+    touched(&fake, "pods");
+    h.settle().await;
+    ticks(&mut h, 10).await;
+    assert_eq!(fake.reads(), read + 1);
+    h.press(Code::Esc).await;
+    ticks(&mut h, 1).await;
+    assert_eq!(fake.reads(), read + 2);
+
+    fake.set_xray(Err("deployments.apps \"api\" not found".into()));
+    ticks(&mut h, 3).await;
+    h.feed(Event::Key(Key::char('r')));
+    assert!(!xray(&h).loading, "the tree stays while it is read");
+    h.settle().await;
+    let x = xray(&h);
+    assert_eq!((x.shown_len(), x.error), (6, None));
+    assert_eq!(x.stale.as_deref(), Some("deployments.apps \"api\" not found"));
+    h.press(Code::Esc).await;
+    assert_eq!(h.runner.open_streams(), streams);
+}

@@ -6,6 +6,7 @@ mod access;
 pub mod actions;
 mod argo;
 pub mod docs;
+mod follow;
 pub mod guard;
 mod helm;
 pub mod keys;
@@ -905,6 +906,8 @@ pub struct App {
     pub fullscreen: bool,
     /// Pod watches behind the PODS column of nodes tables, by watch id.
     node_pods: HashMap<Id, nodes::NodePods>,
+    /// Helm and Xray views on the stack, and the watches that keep them live.
+    follows: Vec<follow::Follow>,
     /// A managed-by lookup for the open dialog: (id, whether it deletes).
     pending_managed: Option<(Id, bool)>,
     /// The first discovery failed; it is tried again every `RETRY_TICKS`.
@@ -981,6 +984,7 @@ impl App {
             newer: None,
             pending_managed: None,
             node_pods: HashMap::new(),
+            follows: Vec::new(),
             compact: false,
             fullscreen: false,
             history: Vec::new(),
@@ -1057,6 +1061,7 @@ impl App {
                     effects.extend(self.top_table().and_then(metrics_effect));
                 }
                 effects.extend(self.pulse_tick());
+                effects.extend(self.follow_tick());
                 if let Some(context) = &self.connect_retry
                     && self.ticks.is_multiple_of(RETRY_TICKS)
                 {
@@ -1614,6 +1619,11 @@ impl App {
             }
             (Code::Char('l'), true) if view_is_deployments(&view.source) => {
                 return self.ask_rollback();
+            }
+            (Code::Char('r'), false)
+                if matches!(view.source, Source::Helm { .. } | Source::HelmHistory { .. }) =>
+            {
+                return self.follow_now();
             }
             (Code::Char('r'), false) => return self.ask_restart(),
             (Code::Char('c'), false) if matches!(view.source, Source::History { .. }) => {
@@ -2871,7 +2881,7 @@ impl App {
                 if !lost {
                     return vec![];
                 }
-                let mut effects = Vec::new();
+                let mut effects = self.follow_again();
                 for i in 0..self.stack.len() {
                     let View::Table(t) = &self.stack[i] else { continue };
                     let Source::Kind { kind, scope, .. } = &t.source else { continue };
@@ -2924,17 +2934,21 @@ impl App {
 
     fn pop_view(&mut self) -> Vec<Effect> {
         self.fullscreen = false;
-        match self.stack.pop() {
-            Some(View::Table(t)) => {
+        let Some(view) = self.stack.pop() else { return vec![] };
+        let mut effects = self.unfollow(&view);
+        let watches = match view {
+            View::Table(t) => {
                 if let Some(aux) = t.aux_watch {
                     self.node_pods.remove(&aux);
                 }
-                t.watch_id().into_iter().chain(t.aux_watch).map(Effect::Stop).collect()
+                t.watch_id().into_iter().chain(t.aux_watch).collect()
             }
-            Some(View::Logs(l)) => l.ids().into_iter().map(Effect::Stop).collect(),
-            Some(View::Pulses(p)) => p.watch_ids().into_iter().map(Effect::Stop).collect(),
+            View::Logs(l) => l.ids(),
+            View::Pulses(p) => p.watch_ids(),
             _ => vec![],
-        }
+        };
+        effects.extend(watches.into_iter().map(Effect::Stop));
+        effects
     }
 
     fn clear_stack(&mut self) -> Vec<Effect> {
@@ -2948,7 +2962,7 @@ impl App {
     // ----- cluster events -----
 
     fn watch_event(&mut self, id: Id, event: WatchEvent) -> Vec<Effect> {
-        if self.node_pods_event(id, &event) {
+        if self.node_pods_event(id, &event) || self.follow_event(id, &event) {
             return vec![];
         }
         let event = match self.pulse_event(id, event) {

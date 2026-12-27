@@ -1,10 +1,24 @@
-//! Xray (`x`, `:xray`): how objects relate, as a tree. A snapshot, read
-//! when opened and again on `r`; no key changes anything.
+//! Xray (`x`, `:xray`): how objects relate, as a tree, read again when one
+//! of the objects changes and on `r`; no key changes anything.
 
-use model::feed::{ObjectRef, XrayNode};
+use std::collections::HashMap;
+
+use model::feed::{ObjectRef, Scope, XrayNode};
 
 use crate::keys::{Code, Key};
 use crate::{App, Effect, Id, TextKind, View, layout};
+
+/// The kinds a tree is built from; Secrets are never listed.
+const LINKED: [&str; 8] = [
+    "pods",
+    "replicasets",
+    "services",
+    "deployments",
+    "statefulsets",
+    "daemonsets",
+    "jobs",
+    "cronjobs",
+];
 
 #[derive(Debug, Clone)]
 pub struct XrayView {
@@ -16,7 +30,10 @@ pub struct XrayView {
     pub name: Option<String>,
     pub nodes: Vec<XrayNode>,
     pub loading: bool,
+    /// Why there is no tree at all.
     pub error: Option<String>,
+    /// Why the tree shown isn't current: reading it again failed.
+    pub stale: Option<String>,
     /// The `/` filter: matching lines and what they are under.
     pub filter: String,
     /// `ctrl-z`: unhealthy lines and what they are under.
@@ -43,6 +60,7 @@ impl XrayView {
             nodes: vec![],
             loading: true,
             error: None,
+            stale: None,
             filter: String::new(),
             faults: false,
             selected: 0,
@@ -73,11 +91,46 @@ impl XrayView {
         }
     }
 
-    pub(crate) fn set_nodes(&mut self, nodes: Vec<XrayNode>) {
+    /// The tree, read the first time or again, in `rows` lines of screen.
+    /// The cursor stays on its line and at its height on the screen; when
+    /// its line is gone, on the nearest one above that is left.
+    pub(crate) fn set_nodes(&mut self, nodes: Vec<XrayNode>, rows: usize) {
+        let height = self.selected.saturating_sub(self.scroll);
+        let before = self.shown_paths();
         self.nodes = nodes;
         self.loading = false;
         self.error = None;
+        self.stale = None;
         self.refresh();
+        let mut now = HashMap::new();
+        for (i, path) in self.shown_paths().into_iter().enumerate() {
+            now.entry(path).or_insert(i);
+        }
+        let cursor = before.iter().take(self.selected + 1).rev().find_map(|path| now.get(path));
+        if let Some(&i) = cursor {
+            self.selected = i;
+        }
+        let last = self.shown.len().saturating_sub(rows);
+        // Never further than the last page, nor past the cursor.
+        self.scroll = self.selected.saturating_sub(height).min(last);
+        if self.selected >= self.scroll + rows {
+            self.scroll = self.selected + 1 - rows;
+        }
+    }
+
+    /// Each shown line's place in the tree: what it is, under what it is.
+    fn shown_paths(&self) -> Vec<String> {
+        let mut paths: Vec<String> = Vec::with_capacity(self.nodes.len());
+        let mut above: Vec<usize> = Vec::new();
+        for (i, n) in self.nodes.iter().enumerate() {
+            above.truncate(n.depth);
+            let under = above.last().map_or("", |&a| paths[a].as_str());
+            let namespace = n.namespace.as_deref().unwrap_or_default();
+            let how = n.how.as_deref().unwrap_or_default();
+            paths.push(format!("{under}\n{} {namespace}/{} {how}", n.kind, n.name));
+            above.push(i);
+        }
+        self.shown.iter().map(|(i, _)| std::mem::take(&mut paths[*i])).collect()
     }
 
     pub(crate) fn set_filter(&mut self, text: &str) {
@@ -217,16 +270,28 @@ impl App {
         name: Option<String>,
     ) -> Vec<Effect> {
         let id = self.next_id();
-        self.stack.push(View::Xray(XrayView::new(
-            id,
-            kind.clone(),
-            namespace.clone(),
-            name.clone(),
-        )));
-        vec![Effect::Xray { id, kind, namespace, name }]
+        let find = |name: &str| self.registry.kinds().iter().find(|k| k.group_matches(name));
+        let scope = Scope { namespace: namespace.clone(), ..Scope::default() };
+        let mut watches: Vec<_> =
+            LINKED.iter().filter_map(|k| Some((find(k)?.clone(), scope.clone()))).collect();
+        let mut partial = watches.len() < LINKED.len();
+        // What the tree starts from, when that isn't one of them.
+        if !LINKED.contains(&kind.split('.').next().unwrap_or_default()) {
+            match find(&kind).filter(|_| kind != "secrets") {
+                Some(k) => {
+                    let fields = name.as_ref().map(|n| format!("metadata.name={n}"));
+                    watches.push((k.clone(), Scope { fields, ..scope }));
+                }
+                None => partial = true,
+            }
+        }
+        self.stack.push(View::Xray(XrayView::new(id, kind, namespace, name)));
+        self.follow(watches, partial)
     }
 
     pub(crate) fn xray_event(&mut self, id: Id, result: Result<Vec<XrayNode>, String>) {
+        self.follow_answered(id, result.is_ok());
+        let rows = layout::body_inner_rows(self.height, self.chrome(), false) as usize;
         let Some(view) = self.stack.iter_mut().find_map(|v| match v {
             View::Xray(x) if x.id == id => Some(x),
             _ => None,
@@ -234,11 +299,13 @@ impl App {
             return;
         };
         match result {
-            Ok(nodes) => view.set_nodes(nodes),
-            Err(e) => {
+            Ok(nodes) => view.set_nodes(nodes, rows.max(1)),
+            Err(e) if view.loading || view.error.is_some() => {
                 view.loading = false;
                 view.error = Some(e);
             }
+            // The tree stays, marked as not current.
+            Err(e) => view.stale = Some(e),
         }
     }
 
@@ -269,15 +336,7 @@ impl App {
                 view.faults = !view.faults;
                 view.refresh();
             }
-            (Code::Char('r'), false) => {
-                let id = self.next_id();
-                let Some(View::Xray(view)) = self.stack.last_mut() else { return vec![] };
-                view.id = id;
-                view.loading = true;
-                let (kind, namespace, name) =
-                    (view.kind.clone(), view.namespace.clone(), view.name.clone());
-                return vec![Effect::Xray { id, kind, namespace, name }];
-            }
+            (Code::Char('r'), false) => return self.follow_now(),
             (Code::Enter, _) | (Code::Char('d'), false) => {
                 return self.xray_text(TextKind::Describe);
             }
@@ -354,15 +413,18 @@ mod tests {
     fn view() -> XrayView {
         let mut v =
             XrayView::new(1, "deployments.apps".into(), Some("shop".into()), Some("web".into()));
-        v.set_nodes(vec![
-            node(0, "Deployment", "web", Health::Warn),
-            node(1, "Service", "web", Health::Ok),
-            node(1, "Pod", "web-1", Health::Error),
-            node(2, "Container", "app", Health::Error),
-            node(3, "Secret", "db", Health::Ok),
-            node(2, "ServiceAccount", "default", Health::Ok),
-            node(1, "Pod", "web-2", Health::Ok),
-        ]);
+        v.set_nodes(
+            vec![
+                node(0, "Deployment", "web", Health::Warn),
+                node(1, "Service", "web", Health::Ok),
+                node(1, "Pod", "web-1", Health::Error),
+                node(2, "Container", "app", Health::Error),
+                node(3, "Secret", "db", Health::Ok),
+                node(2, "ServiceAccount", "default", Health::Ok),
+                node(1, "Pod", "web-2", Health::Ok),
+            ],
+            10,
+        );
         v
     }
 
@@ -398,6 +460,33 @@ mod tests {
         v.faults = true;
         v.refresh();
         assert_eq!(drawn(&v), ["Deployment web", "└─ Pod web-1", "   └─ Container app"]);
+    }
+
+    #[test]
+    fn a_new_tree_keeps_the_cursor_on_its_line_and_at_its_height() {
+        let mut v = view();
+        (v.selected, v.scroll) = (4, 3); // Secret db, second on the screen
+        let mut nodes = v.nodes.clone();
+        nodes.insert(1, node(1, "Service", "web-admin", Health::Ok));
+        v.set_nodes(nodes.clone(), 3);
+        assert_eq!((v.selected_node().unwrap().name.as_str(), v.scroll), ("db", 4));
+        // Its pod is replaced: the cursor goes to the line above it.
+        nodes.drain(3..7);
+        v.set_nodes(nodes, 3);
+        assert_eq!(v.selected_node().unwrap().kind, "Service");
+        assert_eq!(v.scroll, 1, "no further than the last page");
+    }
+
+    #[test]
+    fn a_new_tree_keeps_the_filter() {
+        let mut v = view();
+        v.set_filter("web-2");
+        v.selected = 1;
+        let mut nodes = v.nodes.clone();
+        nodes.push(node(1, "Pod", "web-3", Health::Ok));
+        v.set_nodes(nodes, 10);
+        assert_eq!(drawn(&v), ["Deployment web", "└─ Pod web-2"]);
+        assert_eq!(v.selected, 1);
     }
 
     #[test]
