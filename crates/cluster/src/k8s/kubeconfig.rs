@@ -116,7 +116,7 @@ pub fn remove(path: Option<&Path>, name: &str, shown: &Removal) -> Result<Vec<Pa
             }
         }
         if value != file.value {
-            let text = yaml_serde::to_string(&value)?;
+            let text = written(&value)?;
             // What is written reads back as what was meant.
             ensure!(yaml_serde::from_str::<Value>(&text)? == value, "nothing changed");
             changes.push((&file.path, &file.text, text));
@@ -140,6 +140,47 @@ pub fn remove(path: Option<&Path>, name: &str, shown: &Removal) -> Result<Vec<Pa
         })?;
     }
     Ok(copies)
+}
+
+/// `value` as YAML that kubectl reads the same: it reads YAML 1.1, where a
+/// bare `yes` is a boolean and `1_000` a number, so such strings are quoted.
+fn written(value: &Value) -> Result<String> {
+    let mut quoted = Vec::new();
+    let mut text = yaml_serde::to_string(&with_stand_ins(value, &mut quoted))?;
+    for (i, string) in quoted.iter().enumerate() {
+        text = text.replace(&stand_in(i), &serde_json::to_string(string)?);
+    }
+    Ok(text)
+}
+
+fn stand_in(i: usize) -> String {
+    format!("k9s-rs-quoted-{i}-")
+}
+
+/// `value` with a stand-in for each string to quote.
+fn with_stand_ins(value: &Value, quoted: &mut Vec<String>) -> Value {
+    match value {
+        Value::String(s) if ambiguous(s) => {
+            quoted.push(s.clone());
+            Value::String(stand_in(quoted.len() - 1))
+        }
+        Value::Sequence(all) => {
+            Value::Sequence(all.iter().map(|v| with_stand_ins(v, quoted)).collect())
+        }
+        Value::Mapping(all) => {
+            let entry = |(k, v)| (with_stand_ins(k, quoted), with_stand_ins(v, quoted));
+            Value::Mapping(all.iter().map(entry).collect())
+        }
+        other => other.clone(),
+    }
+}
+
+/// Whether YAML 1.1 may read `s` as something else; more are quoted than
+/// need it, which changes nothing.
+fn ambiguous(s: &str) -> bool {
+    let words = ["y", "n", "yes", "no", "on", "off", "true", "false", "null", "~", "=", "<<"];
+    s.starts_with(|c: char| c.is_ascii_digit() || "+-.".contains(c))
+        || words.iter().any(|w| s.eq_ignore_ascii_case(w))
 }
 
 /// Over the file in one step, with its permissions; a link stays one.
@@ -391,6 +432,62 @@ extensions:
         }
         assert_eq!(value(&fs::read_to_string(&path).unwrap()), want, "all the rest is there");
         assert_eq!(list(Some(&path)).unwrap().len(), 3);
+    }
+
+    /// kubectl reads YAML 1.1, where these are no strings unless quoted.
+    #[test]
+    fn kubectl_reads_what_is_left() {
+        let words = [
+            "yes",
+            "No",
+            "ON",
+            "off",
+            "y",
+            "N",
+            "true",
+            "null",
+            "~",
+            "1_000",
+            "0x1f",
+            "012",
+            "1e3",
+            ".5",
+            "+1",
+            "-",
+            "=",
+            "<<",
+            "2026-12-27",
+            "1:30",
+            "",
+            "a: b",
+            "two\nlines",
+            "é",
+        ];
+        let env: Vec<_> =
+            words.iter().map(|w| serde_json::json!({"name": "V", "value": w})).collect();
+        let user = serde_json::json!({"name": "odd", "user": {"token": "yes", "exec": {
+            "apiVersion": "client.authentication.k8s.io/v1", "command": "aws", "env": env,
+            "interactiveMode": "Never"}}});
+        let dir = Dir::new("kubectl");
+        let path = dir.file("config", &CONFIG.replace("users:\n", &format!("users:\n- {user}\n")));
+        let shown = removal(Some(&path), "single").unwrap();
+        remove(Some(&path), "single", &shown).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("token: \"yes\"\n") && text.contains("value: \"1_000\"\n"), "{text}");
+        assert!(text.contains("command: aws\n"), "the others stay bare: {text}");
+
+        let mut kubectl = std::process::Command::new("kubectl");
+        kubectl.args(["config", "view", "--raw", "-o", "json", "--kubeconfig"]).arg(&path);
+        // Not everywhere.
+        let Ok(out) = kubectl.output() else { return };
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let seen: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let users = seen["users"].as_array().unwrap();
+        let odd = &users.iter().find(|u| u["name"] == "odd").unwrap()["user"];
+        assert_eq!(odd["token"], "yes");
+        let values: Vec<_> =
+            odd["exec"]["env"].as_array().unwrap().iter().map(|e| e["value"].clone()).collect();
+        assert_eq!(values, words);
     }
 
     #[test]

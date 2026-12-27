@@ -3558,6 +3558,19 @@ mod contexts {
     }
 
     #[tokio::test]
+    async fn marked_ones_are_not_taken_for_the_one_under_the_cursor() {
+        let (mut h, _) = open(&["kind-dev", "old", "older"], &[]).await;
+        h.typed(" ").await;
+        h.key(Key::ctrl('d')).await;
+        assert!(h.app.dialog.is_none());
+        let flash = h.app.flash.as_ref().unwrap().text.clone();
+        assert!(flash.contains("one at a time"), "{flash}");
+        h.key(Key::ctrl('\\')).await;
+        h.key(Key::ctrl('d')).await;
+        assert!(h.app.dialog.is_some());
+    }
+
+    #[tokio::test]
     async fn production_read_only_and_guardrails_hold_there_too() {
         let (mut h, kubeconfig) = open(&["prod-eu"], &[]).await;
         h.key(Key::ctrl('d')).await;

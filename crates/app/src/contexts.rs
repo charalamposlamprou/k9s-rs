@@ -105,10 +105,12 @@ impl App {
             self.flash_warn("read-only: no context is deleted".into());
             return vec![];
         }
-        let Some(name) = self.top_table().and_then(|t| t.table.selected()).map(|r| r.name.clone())
-        else {
+        let Some(table) = self.top_table().map(|t| &t.table) else { return vec![] };
+        if table.marked().next().is_some() {
+            self.flash_warn("contexts are deleted one at a time: ctrl-\\ clears the marks".into());
             return vec![];
-        };
+        }
+        let Some(name) = table.selected().map(|r| r.name.clone()) else { return vec![] };
         vec![Effect::ContextRemoval { name }]
     }
 
