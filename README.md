@@ -4,6 +4,8 @@ A fast, keyboard-driven terminal UI for Kubernetes, written in Rust with
 [ratatui](https://ratatui.rs) and [kube-rs](https://kube.rs). It looks and
 works like classic k9s; the code is an independent implementation.
 
+![The pods table: failing pods in red, a pending one in amber](docs/images/pods.png)
+
 - Every kind the server offers, CRDs included, with kubectl's own columns.
 - Live tables from watches, never polling. A broken watch is marked stale
   and recovers by itself.
@@ -13,6 +15,20 @@ works like classic k9s; the code is an independent implementation.
 
 Status: early, with the views and actions of the original plan in place; see
 the [changelog](CHANGELOG.md).
+
+## Screenshots
+
+**Pulses** (`:pulses`): the cluster's health on one screen, with the last hour's warnings.
+
+![Pulses: each kind counted by health, then the warnings](docs/images/pulses.png)
+
+**Xray** (`x`): how an object relates, here a canary Rollout.
+
+![Xray: a Rollout with its stable and canary ReplicaSets, Services and pods](docs/images/xray.png)
+
+**Commands** (`:`): any kind by name or short name, completed as you type.
+
+![The command prompt completing deployments](docs/images/command.png)
 
 ## Install
 
