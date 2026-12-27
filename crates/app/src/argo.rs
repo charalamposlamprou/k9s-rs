@@ -356,6 +356,15 @@ impl App {
             row.cells.get(i).cloned()
         };
         let object = ObjectRef { kind, namespace: row.namespace.clone(), name: row.name.clone() };
+        // Among an app's resources: not one in another cluster, or missing.
+        if matches!(view.source, Source::AppResources { .. })
+            && let Err(why) = self.selected_resource()
+        {
+            if !why.is_empty() {
+                self.flash_warn(why);
+            }
+            return vec![];
+        }
         let where_ = match &object.namespace {
             Some(ns) => format!("{ns}/{}", object.name),
             None => object.name.clone(),

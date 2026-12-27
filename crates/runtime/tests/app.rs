@@ -1779,6 +1779,85 @@ async fn argo_apps_sync_and_rollouts_promote_after_asking_unless_read_only() {
 }
 
 #[tokio::test]
+async fn r_on_a_rollout_among_an_apps_resources_retries_it_and_refreshes_elsewhere() {
+    let fake = fake::demo();
+    let mut h = on("kind-dev", fake.clone(), false).await;
+    h.command("app argocd").await;
+    h.press(Code::Enter).await;
+    h.typed("/Rollout").await;
+    h.press(Code::Enter).await;
+    assert!(h.app.view_hints().contains(&("r", "Retry")));
+    h.typed("r").await;
+    let d = h.app.dialog.as_ref().expect("a dialog");
+    assert_eq!(d.lines[0], "Retry rollout shop/checkout-canary's aborted update?");
+    h.typed("y").await;
+    assert_eq!(fake.node_calls(), ["Retry checkout-canary"]);
+    h.press(Code::Esc).await;
+    h.typed("/Deploy").await;
+    h.press(Code::Enter).await;
+    assert!(h.app.view_hints().contains(&("r", "Refresh")));
+    let effects = h.app.update(app::Event::Key(Key::char('r')));
+    assert!(matches!(effects.as_slice(), [app::Effect::AppResources { .. }]), "{effects:?}");
+    assert!(h.app.dialog.is_none());
+
+    let mut ro = on("kind-dev", fake::demo(), true).await;
+    ro.command("app argocd").await;
+    ro.press(Code::Enter).await;
+    ro.typed("/Rollout").await;
+    ro.press(Code::Enter).await;
+    ro.typed("r").await;
+    assert!(ro.app.dialog.is_none());
+    assert_eq!(ro.app.flash.as_ref().unwrap().text, "kind-dev is read-only: nothing is changed");
+}
+
+#[tokio::test]
+async fn a_guardrail_on_retry_covers_a_rollout_among_an_apps_resources() {
+    let mut h = Harness::new(
+        fake::demo(),
+        Startup {
+            contexts: vec!["kind-dev".into()],
+            context: "kind-dev".into(),
+            namespace: Some("argocd".into()),
+            view: "applications".into(),
+            guardrails: vec![app::guard::Rule {
+                actions: vec!["retry".into()],
+                type_name: true,
+                reason: Some("look first".into()),
+                ..Default::default()
+            }],
+            ..Startup::default()
+        },
+    )
+    .await;
+    h.press(Code::Enter).await;
+    h.typed("/Rollout").await;
+    h.press(Code::Enter).await;
+    h.typed("r").await;
+    assert_eq!(h.app.dialog.as_ref().unwrap().expect.as_deref(), Some("checkout-canary"));
+}
+
+#[tokio::test]
+async fn rollout_keys_leave_an_app_on_another_cluster_alone() {
+    let mut h = Harness::demo().await;
+    h.command("app argocd").await;
+    h.press(Code::Enter).await;
+    let Source::AppResources { id, resources, .. } = &h.app.top_table().unwrap().source else {
+        panic!("an app's resources")
+    };
+    let (id, mut there) = (*id, resources.clone());
+    there.remote = Some("eu-2".into());
+    h.feed(Event::AppResources(id, Ok(there)));
+    h.typed("/Rollout").await;
+    h.press(Code::Enter).await;
+    h.typed("r").await;
+    assert!(h.app.dialog.is_none(), "a rollout of that name here is another one");
+    assert_eq!(
+        h.app.flash.as_ref().unwrap().text,
+        "Rollout shop/checkout-canary is in cluster eu-2: not opened here"
+    );
+}
+
+#[tokio::test]
 async fn dialogs_on_an_object_argo_cd_manages_say_what_argo_will_do() {
     let mut h = Harness::demo().await;
     h.command("deploy").await;

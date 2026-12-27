@@ -1244,15 +1244,22 @@ impl App {
                 Source::AppHistory { .. } => {
                     vec![("c", "Copy compare link"), ("C", "Copy commit link")]
                 }
-                Source::AppResources { .. } => vec![
-                    ("enter", "Open"),
-                    ("D", "Drift"),
-                    ("d", "Describe"),
-                    ("y", "YAML"),
-                    ("X", "Explain"),
-                    ("l", "Logs"),
-                    ("r", "Refresh"),
-                ],
+                Source::AppResources { .. } => {
+                    let mut hints = vec![
+                        ("enter", "Open"),
+                        ("D", "Drift"),
+                        ("d", "Describe"),
+                        ("y", "YAML"),
+                        ("X", "Explain"),
+                        ("l", "Logs"),
+                    ];
+                    if !on_rollout(t) {
+                        hints.push(("r", "Refresh"));
+                    } else if !self.readonly {
+                        hints.push(("r", "Retry"));
+                    }
+                    hints
+                }
                 Source::HelmHistory { .. } => {
                     vec![
                         ("m", "Manifest"),
@@ -3205,12 +3212,10 @@ fn view_is_deployments(source: &Source) -> bool {
 }
 
 /// The Argo operation a key asks for here: `r` `R` `s` `t` on apps, `p`
-/// `ctrl-p` `a` `r` on Rollouts (`p` `ctrl-p` `a` on one among an app's
-/// resources, where `r` refreshes the list).
+/// `ctrl-p` `a` `r` on Rollouts, in their table or among an app's resources
+/// (where `r` on any other row refreshes the list).
 fn argo_op_for(view: &TableView, c: char, ctrl: bool) -> Option<model::feed::ArgoOp> {
     use model::feed::ArgoOp;
-    let rollout_row = matches!(view.source, Source::AppResources { .. })
-        && view.table.selected().is_some_and(|r| r.cells.first().is_some_and(|k| k == "Rollout"));
     match &view.source {
         Source::Kind { kind, .. } if is_argo_apps(kind) => match (c, ctrl) {
             ('r', false) => Some(ArgoOp::Refresh),
@@ -3219,22 +3224,26 @@ fn argo_op_for(view: &TableView, c: char, ctrl: bool) -> Option<model::feed::Arg
             ('t', false) => Some(ArgoOp::Terminate),
             _ => None,
         },
-        Source::Kind { kind, .. } if kind.group == "argoproj.io" && kind.plural == "rollouts" => {
-            match (c, ctrl) {
-                ('p', false) => Some(ArgoOp::Promote),
-                ('p', true) => Some(ArgoOp::FullPromote),
-                ('a', false) => Some(ArgoOp::Abort),
-                ('r', false) => Some(ArgoOp::Retry),
-                _ => None,
-            }
-        }
-        _ if rollout_row => match (c, ctrl) {
+        _ if on_rollout(view) => match (c, ctrl) {
             ('p', false) => Some(ArgoOp::Promote),
             ('p', true) => Some(ArgoOp::FullPromote),
             ('a', false) => Some(ArgoOp::Abort),
+            ('r', false) => Some(ArgoOp::Retry),
             _ => None,
         },
         _ => None,
+    }
+}
+
+/// The cursor is on a Rollout: any row of their table, or one among an
+/// app's resources.
+fn on_rollout(view: &TableView) -> bool {
+    match &view.source {
+        Source::Kind { kind, .. } => kind.group == "argoproj.io" && kind.plural == "rollouts",
+        Source::AppResources { .. } => {
+            view.table.selected().is_some_and(|r| r.cells.first().is_some_and(|k| k == "Rollout"))
+        }
+        _ => false,
     }
 }
 
@@ -3313,6 +3322,7 @@ const HELP: [(&str, HelpFirst, &[&str]); 3] = [
             "  D              on an app's resource: what changed outside git (also :diff)",
             "  r R s t        on an Argo CD app: refresh, hard refresh, sync, terminate the sync",
             "  p ctrl-p a r   on an Argo Rollout: promote, full promote, abort, retry",
+            "                 (also among an app's resources, where r refreshes other rows)",
             "  :can-i         what you may do with the kind on top; :can-i delete pods [ns|all]",
             "  :config        the settings in effect and where each comes from (e edits)",
             "  :skin [name]   switch the colours: classic, dark, light, high-contrast",
