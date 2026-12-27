@@ -152,6 +152,7 @@ impl Term<'_> {
             crate::cache::save(&crate::cache::path(&dir, &self.app.info.context), kinds);
         }
         let mut effects = self.app.update(event);
+        self.runner.permit(&self.app);
         while !effects.is_empty() {
             let mut more = Vec::new();
             for effect in effects {
@@ -181,6 +182,7 @@ impl Term<'_> {
                 };
                 if let Some(result) = done {
                     more.extend(self.app.update(Event::Done(0, result)));
+                    self.runner.permit(&self.app);
                 }
             }
             effects = more;
@@ -207,7 +209,7 @@ impl Term<'_> {
         let _ = out.flush();
         let result = match self.runner.cluster().shell(namespace, pod, container).await {
             Ok(session) => self.pump(session).await,
-            Err(e) => Err(format!("shell failed: {e:#}")),
+            Err(e) => Err(format!("shell failed: {}", cluster::said(&e))),
         };
         let _ = crossterm::execute!(
             out,
@@ -236,7 +238,7 @@ impl Term<'_> {
             Ok(pod) => pod,
             Err(e) => {
                 self.enter_terminal(false);
-                return Err(format!("browse failed: {e:#}"));
+                return Err(format!("browse failed: {}", cluster::said(&e)));
             }
         };
         if nobody {
@@ -329,7 +331,7 @@ impl Term<'_> {
             match cluster.replace(object, &saved).await {
                 Ok(()) => break Ok(format!("Edited {}", object.name)),
                 Err(e) => {
-                    error = Some(format!("{e:#}"));
+                    error = Some(cluster::said(&e));
                     text = saved;
                 }
             }

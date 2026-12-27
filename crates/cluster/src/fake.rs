@@ -29,6 +29,8 @@ pub struct FakeCluster {
 #[derive(Default)]
 struct State {
     info: ClusterInfo,
+    /// The context changes were last allowed in.
+    changes: Option<String>,
     kinds: Vec<KindInfo>,
     /// By qualified kind name.
     tables: HashMap<String, (Vec<String>, Vec<Row>)>,
@@ -65,6 +67,11 @@ struct State {
 impl FakeCluster {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// The context changes were last allowed in.
+    pub fn changes(&self) -> Option<String> {
+        self.state.lock().unwrap().changes.clone()
     }
 
     fn with(self, f: impl FnOnce(&mut State)) -> Self {
@@ -204,6 +211,13 @@ fn in_namespace(row: &Row, namespace: Option<&str>) -> bool {
 
 #[async_trait]
 impl Cluster for FakeCluster {
+    fn allow_changes(&self, context: &str, allowed: bool) {
+        let mut s = self.state.lock().unwrap();
+        if context == s.info.context {
+            s.changes = allowed.then(|| context.to_string());
+        }
+    }
+
     async fn info(&self) -> Result<ClusterInfo> {
         // Gone from where it was.
         if self.moved().is_some() {

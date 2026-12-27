@@ -31,8 +31,20 @@ pub trait Contexts: Send + Sync {
     fn remove(&self, name: &str, shown: &Removal) -> Result<Vec<std::path::PathBuf>>;
 }
 
+/// The error with its causes, for the user: a cause that says no more than
+/// the one behind it (`ServiceError: x: x`) is left out.
+pub fn said(e: &anyhow::Error) -> String {
+    let all: Vec<String> = e.chain().map(|cause| cause.to_string()).collect();
+    let new = |i: &usize| all.get(i + 1).is_none_or(|next| !all[*i].ends_with(next.as_str()));
+    (0..all.len()).filter(new).map(|i| all[i].as_str()).collect::<Vec<_>>().join(": ")
+}
+
 #[async_trait]
 pub trait Cluster: Send + Sync {
+    /// Whether the cluster of `context` may be changed; another one stays as
+    /// it was. Changes are refused until this first allows them.
+    fn allow_changes(&self, context: &str, allowed: bool);
+
     async fn info(&self) -> Result<ClusterInfo>;
 
     /// The server the kubeconfig names for this context by now, when that

@@ -67,6 +67,7 @@ impl Harness {
 
     fn feed(&mut self, event: Event) {
         let effects = self.app.update(event);
+        self.runner.permit(&self.app);
         self.run(effects);
     }
 
@@ -4066,5 +4067,133 @@ mod contexts {
         h.run(effects);
         h.settle().await;
         assert!(h.app.dialog.is_none());
+    }
+}
+
+/// The cluster itself refuses changes where the app is read-only.
+mod changes_allowed {
+    use super::*;
+
+    #[tokio::test]
+    async fn only_in_a_context_that_isnt_read_only() {
+        let fake = fake::demo();
+        let startup = Startup {
+            contexts: vec!["kind-dev".into(), "prod-eu".into()],
+            context: "kind-dev".into(),
+            view: "pods".into(),
+            readonly_contexts: vec!["prod-eu".into()],
+            ..Startup::default()
+        };
+        let mut h = Harness::new(fake.clone(), startup).await;
+        assert_eq!(fake.changes().as_deref(), Some("kind-dev"));
+        // The other cluster isn't there yet; what runs here may go on.
+        h.typed(":ctx prod-eu").await;
+        let effects = h.app.update(Event::Key(Key::new(Code::Enter)));
+        h.run(effects);
+        h.runner.permit(&h.app);
+        assert_eq!(fake.changes().as_deref(), Some("kind-dev"));
+        let named = |name: &str| {
+            let context = name.into();
+            fake.clone().with_info(model::feed::ClusterInfo { context, ..Default::default() })
+        };
+        named("prod-eu");
+        h.settle().await;
+        assert_eq!(fake.changes(), None);
+        named("kind-dev");
+        h.command("ctx kind-dev").await;
+        assert_eq!(fake.changes().as_deref(), Some("kind-dev"));
+    }
+
+    #[tokio::test]
+    async fn a_reload_and_the_command_line_count_too() {
+        let fake = fake::demo();
+        let mut h = on("kind-dev", fake.clone(), false).await;
+        assert_eq!(fake.changes().as_deref(), Some("kind-dev"));
+        let rules = |readonly| {
+            Event::Config(Ok(Box::new(app::Settings { readonly, ..Default::default() })))
+        };
+        h.feed(rules(true));
+        assert_eq!(fake.changes(), None);
+        h.feed(rules(false));
+        assert_eq!(fake.changes().as_deref(), Some("kind-dev"));
+        on("kind-dev", fake.clone(), true).await;
+        assert_eq!(fake.changes(), None);
+    }
+
+    /// The context's name is on screen, but its cluster isn't there.
+    #[tokio::test]
+    async fn a_switch_that_fails_leaves_nothing_to_act_on() {
+        let fake = fake::demo();
+        let (tx, events) = mpsc::unbounded_channel();
+        let connect: Connect =
+            Arc::new(|_| Box::pin(async { Err(anyhow::anyhow!("no route to it")) }));
+        let runner = Runner::new(Arc::new(fake.clone()), connect, tx);
+        let (app, effects) = App::new(Startup {
+            contexts: vec!["kind-dev".into(), "other".into()],
+            context: "kind-dev".into(),
+            namespace: Some("shop".into()),
+            view: "pods".into(),
+            ..Startup::default()
+        });
+        let mut h = Harness { app, runner, events, quit: false };
+        h.feed(Event::Resize { width: 120, height: 30 });
+        h.run(effects);
+        h.settle().await;
+        assert!(!h.names().is_empty());
+        h.command("ctx other").await;
+        h.command("pods").await;
+        assert!(!h.names().iter().any(|n| n == "db-0"), "a pod of kind-dev: {:?}", h.names());
+        h.key(Key::ctrl('d')).await;
+        h.typed("y").await;
+        assert!(fake.deleted().is_empty());
+        // Asked for again, it is tried again.
+        let effects = {
+            h.typed(":ctx other").await;
+            h.app.update(Event::Key(Key::new(Code::Enter)))
+        };
+        assert!(effects.iter().any(|e| matches!(e, app::Effect::SwitchContext(_))), "{effects:?}");
+    }
+
+    /// Confirmed on one cluster, it is finished there after a switch.
+    #[tokio::test]
+    async fn a_switch_doesnt_stop_what_was_confirmed() {
+        let (old, new) = (fake::demo(), fake::demo());
+        let (tx, events) = mpsc::unbounded_channel();
+        let connect: Connect = {
+            let new = new.clone();
+            Arc::new(move |_| {
+                let new = new.clone();
+                Box::pin(async move { Ok(Arc::new(new) as Arc<dyn cluster::Cluster>) })
+            })
+        };
+        let runner = Runner::new(Arc::new(old.clone()), connect, tx);
+        let (app, effects) = App::new(Startup {
+            contexts: vec!["kind-dev".into(), "prod-eu".into()],
+            context: "kind-dev".into(),
+            namespace: Some("shop".into()),
+            view: "pods".into(),
+            readonly_contexts: vec!["prod-eu".into()],
+            ..Startup::default()
+        });
+        let mut h = Harness { app, runner, events, quit: false };
+        h.feed(Event::Resize { width: 120, height: 30 });
+        h.run(effects);
+        h.settle().await;
+        let all = h.names().len();
+        h.typed(" ").await;
+        h.press(Code::End).await;
+        h.key(Key::ctrl(' ')).await;
+        h.key(Key::ctrl('d')).await;
+        assert!(h.app.dialog.is_some());
+        // No wait between them: the deletes haven't begun.
+        h.feed(Event::Key(Key::char('y')));
+        for c in ":ctx prod-eu".chars() {
+            h.feed(Event::Key(Key::char(c)));
+        }
+        h.feed(Event::Key(Key::new(Code::Enter)));
+        assert!(old.deleted().is_empty());
+        h.settle().await;
+        assert_eq!((old.deleted().len(), new.deleted().len()), (all, 0));
+        assert_eq!(old.changes().as_deref(), Some("kind-dev"), "not closed behind it");
     }
 }

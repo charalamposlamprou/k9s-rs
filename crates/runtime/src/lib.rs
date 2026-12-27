@@ -5,8 +5,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use app::{Effect, Event, Id};
-use cluster::{Cluster, Contexts};
+use app::{App, Effect, Event, Id};
+use cluster::{Cluster, Contexts, said};
 use futures::StreamExt;
 use futures::future::BoxFuture;
 use model::kinds::KindInfo;
@@ -71,6 +71,12 @@ impl Runner {
     /// The cluster in use now; it changes with the context.
     pub fn cluster(&self) -> Arc<dyn Cluster> {
         self.cluster.read().expect("cluster lock").clone()
+    }
+
+    /// Tells the cluster in use whether `app` lets it be changed. Called after
+    /// every event, before what that asks for is run.
+    pub fn permit(&self, app: &App) {
+        self.cluster().allow_changes(&app.info.context, app.changes_allowed());
     }
 
     /// Starts `effect`. Returns false for `Quit`.
@@ -184,7 +190,7 @@ impl Runner {
                     let mut failed = Vec::new();
                     for object in &objects {
                         if let Err(e) = cluster.delete(object, now).await {
-                            failed.push(format!("{}: {e:#}", object.name));
+                            failed.push(format!("{}: {}", object.name, said(&e)));
                         }
                     }
                     let result = match (failed.as_slice(), objects.as_slice()) {
@@ -208,7 +214,7 @@ impl Runner {
                         Ok(()) => {
                             Ok(format!("{} {node}", if on { "Cordoned" } else { "Uncordoned" }))
                         }
-                        Err(e) => Err(format!("Cordon failed: {e:#}")),
+                        Err(e) => Err(format!("Cordon failed: {}", said(&e))),
                     };
                     let _ = tx.send(Event::Done(id, result));
                 });
@@ -224,7 +230,7 @@ impl Runner {
                 tokio::spawn(async move {
                     let result = match cluster.helm_rollback(&namespace, &name, &plan).await {
                         Ok(()) => Ok(format!("Rolled back {name} to revision {}", plan.revision)),
-                        Err(e) => Err(format!("Rollback failed: {e:#}")),
+                        Err(e) => Err(format!("Rollback failed: {}", said(&e))),
                     };
                     let _ = tx.send(Event::Done(id, result));
                 });
@@ -241,7 +247,7 @@ impl Runner {
                         Ok(()) => {
                             Ok(format!("Rolled back {} to revision {}", object.name, plan.revision))
                         }
-                        Err(e) => Err(format!("Rollback failed: {e:#}")),
+                        Err(e) => Err(format!("Rollback failed: {}", said(&e))),
                     };
                     let _ = tx.send(Event::Done(id, result));
                 });
@@ -254,7 +260,7 @@ impl Runner {
             }
             Effect::ArgoOp { id, object, op } => {
                 tokio::spawn(async move {
-                    let result = cluster.argo_op(&object, op).await.map_err(|e| format!("{e:#}"));
+                    let result = cluster.argo_op(&object, op).await.map_err(|e| said(&e));
                     let _ = tx.send(Event::Done(id, result));
                 });
             }
@@ -262,14 +268,15 @@ impl Runner {
                 tokio::spawn(async move {
                     let result = match cluster.trigger(&object).await {
                         Ok(job) => Ok(format!("Started job {job}")),
-                        Err(e) => Err(format!("Trigger failed: {e:#}")),
+                        Err(e) => Err(format!("Trigger failed: {}", said(&e))),
                     };
                     let _ = tx.send(Event::Done(id, result));
                 });
             }
             Effect::Drain { id, node } => {
                 tokio::spawn(async move {
-                    let result = cluster.drain(&node).await.map_err(|e| format!("Drain: {e:#}"));
+                    let result =
+                        cluster.drain(&node).await.map_err(|e| format!("Drain: {}", said(&e)));
                     let _ = tx.send(Event::Done(id, result));
                 });
             }
@@ -277,7 +284,7 @@ impl Runner {
                 tokio::spawn(async move {
                     let result = match cluster.restart(&object).await {
                         Ok(()) => Ok(format!("Restarted {}", object.name)),
-                        Err(e) => Err(format!("Restart failed: {e:#}")),
+                        Err(e) => Err(format!("Restart failed: {}", said(&e))),
                     };
                     let _ = tx.send(Event::Done(id, result));
                 });
@@ -286,7 +293,7 @@ impl Runner {
                 tokio::spawn(async move {
                     let result = match cluster.scale(&object, replicas).await {
                         Ok(()) => Ok(format!("Scaled {} to {replicas}", object.name)),
-                        Err(e) => Err(format!("Scale failed: {e:#}")),
+                        Err(e) => Err(format!("Scale failed: {}", said(&e))),
                     };
                     let _ = tx.send(Event::Done(id, result));
                 });
@@ -438,6 +445,9 @@ impl Runner {
                 }
                 let connect = self.connect.clone();
                 let slot = self.cluster.clone();
+                // Nothing more goes to the one that is left, also when the
+                // other can't be connected; what runs there has its own hold.
+                *slot.write().expect("cluster lock") = Arc::new(cluster::Disconnected);
                 tokio::spawn(async move {
                     let result = match connect(context).await {
                         Ok(cluster) => {
