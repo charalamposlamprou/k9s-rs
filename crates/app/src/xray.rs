@@ -20,6 +20,27 @@ const LINKED: [&str; 8] = [
     "cronjobs",
 ];
 
+/// What `enter` opens on a line: what it does in the kind's own table, or
+/// the YAML of what has nothing under it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Opens {
+    Logs,
+    Containers,
+    Pods,
+    Yaml,
+}
+
+impl Opens {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Opens::Logs => "Logs",
+            Opens::Containers => "Containers",
+            Opens::Pods => "Pods",
+            Opens::Yaml => "YAML",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct XrayView {
     pub id: Id,
@@ -82,10 +103,17 @@ impl XrayView {
         self.shown.get(self.selected).map(|(i, _)| &self.nodes[*i])
     }
 
-    /// The cursor is on a container, which has logs but no describe.
-    pub fn on_container(&self) -> bool {
-        self.selected_node()
-            .is_some_and(|n| matches!(n.kind.as_str(), "Container" | "Init container"))
+    /// What `enter` opens on the cursor's line; `None` on a note.
+    pub(crate) fn opens(&self) -> Option<Opens> {
+        Some(match self.selected_node()?.kind.as_str() {
+            "" => return None,
+            "Container" | "Init container" => Opens::Logs,
+            "Pod" => Opens::Containers,
+            "Deployment" | "StatefulSet" | "DaemonSet" | "ReplicaSet" | "Job" | "Service" => {
+                Opens::Pods
+            }
+            _ => Opens::Yaml,
+        })
     }
 
     /// The crumb's title: `xray(deployments/web)`.
@@ -343,10 +371,8 @@ impl App {
                 view.refresh();
             }
             (Code::Char('r'), false) => return self.follow_now(),
-            (Code::Enter, _) if view.on_container() => return self.xray_logs(),
-            (Code::Enter, _) | (Code::Char('d'), false) => {
-                return self.xray_text(TextKind::Describe);
-            }
+            (Code::Enter, _) => return self.xray_enter(),
+            (Code::Char('d'), false) => return self.xray_text(TextKind::Describe),
             (Code::Char('y'), false) => return self.xray_text(TextKind::Yaml),
             (Code::Char('X'), false) => return self.xray_text(TextKind::Explain),
             (Code::Char('l'), false) => return self.xray_logs(),
@@ -359,6 +385,27 @@ impl App {
             _ => {}
         }
         vec![]
+    }
+
+    fn xray_enter(&mut self) -> Vec<Effect> {
+        let Some(View::Xray(view)) = self.stack.last() else { return vec![] };
+        let (Some(opens), Some(node)) = (view.opens(), view.selected_node()) else {
+            return vec![];
+        };
+        let (namespace, name) = (node.namespace.clone(), node.name.clone());
+        match opens {
+            Opens::Logs => self.xray_logs(),
+            Opens::Containers => self.ask_containers_of(
+                namespace.unwrap_or_default(),
+                name,
+                crate::ContainerUse::List,
+            ),
+            Opens::Pods => match self.registry.by_kind(&node.kind).cloned() {
+                Some(kind) => self.open_pods_of(&kind, namespace, name),
+                None => vec![],
+            },
+            Opens::Yaml => self.xray_text(TextKind::Yaml),
+        }
     }
 
     /// Logs of the line's container, or of its pod.

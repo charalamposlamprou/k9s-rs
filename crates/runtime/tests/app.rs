@@ -1636,11 +1636,11 @@ async fn x_draws_the_tree_and_l_opens_the_container_logs() {
     h.typed("l").await;
     assert_eq!(h.app.crumbs(), ["deployments", "xray", "logs"]);
     h.press(Code::Esc).await;
-    // `enter` does the same on a container, and describes other lines.
+    // `enter` does the same on a container.
     h.command("deploy").await;
     h.typed("x").await;
     h.press(Code::Down).await;
-    assert!(h.app.view_hints().contains(&("enter", "Describe")));
+    assert!(h.app.view_hints().contains(&("enter", "Containers")));
     h.press(Code::Down).await;
     assert!(h.app.view_hints().contains(&("enter", "Logs")));
     h.press(Code::Enter).await;
@@ -2450,4 +2450,58 @@ async fn xray_follows_its_objects_and_r_reads_without_blanking() {
     assert_eq!(x.stale.as_deref(), Some("deployments.apps \"api\" not found"));
     h.press(Code::Esc).await;
     assert_eq!(h.runner.open_streams(), streams);
+}
+
+#[tokio::test]
+async fn enter_in_xray_opens_what_the_objects_own_table_would() {
+    use model::health::Health;
+    let fake = fake::demo();
+    let mut h = on("kind-dev", fake.clone(), false).await;
+    let node = |depth, kind: &str, name: &str| model::feed::XrayNode {
+        depth,
+        kind: kind.into(),
+        name: name.into(),
+        namespace: Some("shop".into()),
+        info: String::new(),
+        health: Health::Ok,
+        how: None,
+    };
+    fake.set_xray(Ok(vec![
+        node(0, "Deployment", "web"),
+        node(1, "Pod", "db-0"),
+        node(2, "Secret", "db-creds"),
+        node(1, "", "2 old ReplicaSets"),
+    ]));
+    h.command("deploy").await;
+    h.typed("x").await;
+    let enter = |h: &Harness| h.app.view_hints().iter().find(|(k, _)| *k == "enter").map(|h| h.1);
+    assert_eq!(enter(&h), Some("Pods"));
+    h.press(Code::Enter).await;
+    assert_eq!(h.app.crumbs(), ["deployments", "xray", "pods"]);
+    let (kind, scope) = fake.watch_calls().pop().unwrap();
+    assert_eq!((kind.as_str(), scope.labels.as_deref()), ("pods", Some("app=web")));
+    h.press(Code::Esc).await;
+
+    h.press(Code::Down).await;
+    assert_eq!(enter(&h), Some("Containers"));
+    h.press(Code::Enter).await;
+    assert_eq!(h.app.crumbs(), ["deployments", "xray", "containers"]);
+    assert_eq!(h.names(), ["metrics", "postgres"]);
+    h.press(Code::Esc).await;
+
+    h.press(Code::Down).await;
+    assert_eq!(enter(&h), Some("YAML"));
+    h.press(Code::Enter).await;
+    assert_eq!(h.app.crumbs(), ["deployments", "xray", "yaml"]);
+    let Some(View::Text(t)) = h.app.top() else { panic!("yaml") };
+    assert!(!t.decoded && t.lines.iter().any(|l| l.contains("********")), "{:?}", t.lines);
+    h.press(Code::Esc).await;
+    h.typed("d").await;
+    assert_eq!(h.app.crumbs(), ["deployments", "xray", "describe"]);
+    h.press(Code::Esc).await;
+
+    h.press(Code::Down).await;
+    assert_eq!(enter(&h), None);
+    h.press(Code::Enter).await;
+    assert_eq!(h.app.crumbs(), ["deployments", "xray"], "a note opens nothing");
 }

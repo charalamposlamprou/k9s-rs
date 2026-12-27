@@ -6,6 +6,11 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+- `enter` in Xray opens what it does in the object's own table: a workload's or
+  Service's pods, a pod's containers, and the YAML of anything else. `d` still
+  describes, and the header says what `enter` opens on each line.
+
 ## [0.8.18] - 2026-12-27
 
 ### Fixed
