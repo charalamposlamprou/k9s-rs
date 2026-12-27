@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.8.13] - 2026-12-27
+
 ### Added
 - Guardrail action `port-forward`, to refuse port-forwards or want the pod's
   or service's name typed.
@@ -476,7 +478,8 @@ All notable changes to this project are documented here. The format follows
   that carry response bodies or headers are capped whatever `K9SRS_LOG`
   says.
 
-[Unreleased]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.12...HEAD
+[Unreleased]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.13...HEAD
+[0.8.13]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.12...v0.8.13
 [0.8.12]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.11...v0.8.12
 [0.8.11]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.10...v0.8.11
 [0.8.10]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.9...v0.8.10
