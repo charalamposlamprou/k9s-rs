@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.8.17] - 2026-12-27
+
 ### Changed
 - The header shows a view's keys past the sixth in a second column where the
   terminal is wide enough, ahead of the logo: on pods, Kill, Explain, Xray and
@@ -523,7 +525,8 @@ All notable changes to this project are documented here. The format follows
   that carry response bodies or headers are capped whatever `K9SRS_LOG`
   says.
 
-[Unreleased]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.16...HEAD
+[Unreleased]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.17...HEAD
+[0.8.17]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.16...v0.8.17
 [0.8.16]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.15...v0.8.16
 [0.8.15]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.14...v0.8.15
 [0.8.14]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.13...v0.8.14
