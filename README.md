@@ -182,7 +182,7 @@ row an error until one succeeds; Degraded or Missing is an error, Progressing,
 Suspended or OutOfSync a warning.
 
 `enter` on an app shows the resources it manages (KIND, NAMESPACE, NAME,
-SYNC, HEALTH, MESSAGE), read again every 5 s while shown (`r` now). A Rollout
+SYNC, HEALTH, MESSAGE), read again every 5 s while shown (`r` now, except on a Rollout). A Rollout
 among them shows its progress before Argo CD's message (`canary step 1/3 ·
 50% · CanaryPauseStep`). There `enter` opens the resource's own table filtered
 to it (a child app: its resources), `d`, `y` and `X` describe, show and
@@ -248,8 +248,9 @@ Rollouts: STRATEGY, STATUS (Paused amber, Degraded red), the canary's STEP and
 WEIGHT, READY and IMAGE. `enter` shows a Rollout's pods, as for a Deployment.
 `p` promotes it past its pause (a canary's pause step, or a pause by hand),
 `ctrl-p` fully promotes it (all traffic to the new version), `a` aborts its
-update (traffic back to the stable version) and `r` retries an aborted one; `p`,
-`ctrl-p` and `a` work on its row among an app's resources too. Each asks first
+update (traffic back to the stable version) and `r` retries an aborted one. All
+four work on its row among an app's resources too (on the other rows there `r`
+reads the list again), unless the app is on another cluster. Each asks first
 (`Promote rollout shop/web past step 1/4 (20%)?`), is refused when it doesn't
 apply (`web isn't paused`, `… has no update to abort`, `… is aborted; retry it
 first`) or when read-only, and changes only the version read (three tries if

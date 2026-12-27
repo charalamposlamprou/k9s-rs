@@ -6,6 +6,15 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+- `r` on a Rollout among an Argo CD app's resources retries it (asking first,
+  guardrail `retry`), as in the Rollouts table; on the other rows it still
+  reads the list again.
+
+### Fixed
+- `p`, `ctrl-p` and `a` on a Rollout of an app deployed to another cluster no
+  longer act on a rollout of the same name in this one.
+
 ## [0.8.11] - 2026-12-26
 
 ### Added
