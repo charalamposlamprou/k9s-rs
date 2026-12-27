@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.8.12] - 2026-12-27
+
 ### Changed
 - `r` on a Rollout among an Argo CD app's resources retries it (asking first,
   guardrail `retry`), as in the Rollouts table; on the other rows it still
@@ -466,7 +468,8 @@ All notable changes to this project are documented here. The format follows
   that carry response bodies or headers are capped whatever `K9SRS_LOG`
   says.
 
-[Unreleased]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.11...HEAD
+[Unreleased]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.12...HEAD
+[0.8.12]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.11...v0.8.12
 [0.8.11]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.10...v0.8.11
 [0.8.10]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.9...v0.8.10
 [0.8.9]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.8...v0.8.9
