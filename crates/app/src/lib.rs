@@ -1460,6 +1460,9 @@ impl App {
                 if opens == Some(xray::Opens::Containers) {
                     hints.push(("l", "Logs"));
                 }
+                if x.on_other_app() {
+                    hints.push(("x", "Xray"));
+                }
                 hints.push(("r", "Refresh"));
                 hints
             }

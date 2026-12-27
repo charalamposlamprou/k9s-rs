@@ -232,6 +232,10 @@ pub struct XrayNode {
     pub health: crate::health::Health,
     /// How it is used: `env`, `volume`, …
     pub how: Option<String>,
+    /// The kind's API group, where the kind alone could mean another one.
+    pub group: Option<String>,
+    /// The cluster it is in, when that isn't this one: nothing opens on it.
+    pub remote: Option<String>,
 }
 
 /// One revision of a workload (`h`): from a Deployment's ReplicaSets or a

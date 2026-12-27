@@ -6,6 +6,17 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- Xray covers Argo Rollouts and Argo CD apps (`x` on a row, `:xray rollouts`,
+  `:xray apps`). A Rollout shows its stable and canary (or active and preview)
+  ReplicaSets with the Services pointed at each; an app shows what it manages,
+  each workload with its own tree. Going up from a Secret, ConfigMap, claim or
+  ServiceAccount finds Rollouts too.
+
+### Fixed
+- `:xray <kind> all` linked objects of different namespaces when their labels
+  or names matched, such as a Service with another namespace's pods.
+
 ## [0.8.19] - 2026-12-27
 
 ### Changed

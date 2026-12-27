@@ -282,7 +282,14 @@ impl KubeCluster {
                 }
             }
         };
-        let (pods, rs, svc, deploy, sts, ds, jobs, cj) = futures::join!(
+        // Only where the CRD is: elsewhere there is nothing to miss.
+        let rollouts = async {
+            if self.kind("rollouts.argoproj.io").is_err() {
+                return Ok(Vec::new());
+            }
+            get("argoproj.io/v1alpha1", "rollouts").await
+        };
+        let (pods, rs, svc, deploy, sts, ds, jobs, cj, ro) = futures::join!(
             get("", "pods"),
             get("apps/v1", "replicasets"),
             get("", "services"),
@@ -291,6 +298,7 @@ impl KubeCluster {
             get("apps/v1", "daemonsets"),
             get("batch/v1", "jobs"),
             get("batch/v1", "cronjobs"),
+            rollouts,
         );
         let mut refused = Vec::new();
         let mut take = |r: Result<Vec<serde_json::Value>, String>, kind: &str| match r {
@@ -314,7 +322,31 @@ impl KubeCluster {
             daemon_sets: take(ds, "DaemonSet"),
             jobs: take(jobs, "Job"),
             cron_jobs: take(cj, "CronJob"),
+            rollouts: take(ro, "Rollout"),
         };
+        (lists, refused)
+    }
+
+    /// The objects apps' workloads are linked with: from each namespace they
+    /// are in, a few at a time, or from all at once when that is many.
+    async fn xray_app_lists(&self, apps: &[serde_json::Value]) -> (xray::Lists, Vec<String>) {
+        use futures::StreamExt;
+        const MANY: usize = 8;
+        let namespaces: std::collections::BTreeSet<String> =
+            apps.iter().flat_map(xray::app_namespaces).collect();
+        if namespaces.len() > MANY {
+            return self.xray_lists(None).await;
+        }
+        let (mut lists, mut refused) = (xray::Lists::default(), Vec::new());
+        let mut reads = futures::stream::iter(namespaces)
+            .map(|ns| async move { self.xray_lists(Some(&ns)).await })
+            .buffered(3);
+        while let Some((more, why)) = reads.next().await {
+            lists.extend(more);
+            refused.extend(why);
+        }
+        refused.sort();
+        refused.dedup();
         (lists, refused)
     }
 
@@ -1151,7 +1183,9 @@ impl Cluster for KubeCluster {
                 items
             }
         };
-        let (lists, refused) = self.xray_lists(namespace).await;
+        let apps = info.group == "argoproj.io" && info.plural == "applications";
+        let (lists, refused) =
+            if apps { self.xray_app_lists(&roots).await } else { self.xray_lists(namespace).await };
         let mut out: Vec<XrayNode> = refused
             .into_iter()
             .map(|why| XrayNode {
@@ -1162,6 +1196,8 @@ impl Cluster for KubeCluster {
                 info: String::new(),
                 health: model::health::Health::Warn,
                 how: None,
+                group: None,
+                remote: None,
             })
             .collect();
         for root in &roots {

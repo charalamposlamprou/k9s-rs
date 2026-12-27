@@ -409,6 +409,8 @@ impl Cluster for FakeCluster {
             info: info.into(),
             health,
             how: how.map(String::from),
+            group: None,
+            remote: None,
         };
         let root = kind.split('.').next().unwrap_or_default();
         Ok(vec![
