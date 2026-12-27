@@ -1,6 +1,9 @@
 //! A kubectl-style description of any object, built from its JSON: the
 //! metadata first, then spec and status as indented key/value pairs, then
-//! the object's events. Secret values are never shown, only their sizes.
+//! the object's events. Secret values are never shown, only their sizes. Pods
+//! have a layout of their own.
+
+mod pod;
 
 use serde_json::Value;
 
@@ -14,6 +17,8 @@ const VALUE_COLUMN: usize = 16;
 pub struct EventLine {
     pub kind: String,
     pub reason: String,
+    /// Unix seconds of the first occurrence.
+    pub first: Option<i64>,
     /// Unix seconds of the last occurrence.
     pub last: Option<i64>,
     pub count: i64,
@@ -21,9 +26,12 @@ pub struct EventLine {
 }
 
 pub fn describe(object: &Value, events: &[EventLine], now: i64) -> String {
+    let kind = object["kind"].as_str().unwrap_or("");
+    if kind == "Pod" && object["apiVersion"] == "v1" {
+        return pod::describe(object, events, now);
+    }
     let mut out = Vec::new();
     let meta = &object["metadata"];
-    let kind = object["kind"].as_str().unwrap_or("");
     field(&mut out, 0, "Name", meta["name"].as_str().unwrap_or(""));
     if let Some(ns) = meta["namespace"].as_str() {
         field(&mut out, 0, "Namespace", ns);
@@ -282,6 +290,7 @@ mod tests {
         let events = vec![EventLine {
             kind: "Normal".into(),
             reason: "Pulled".into(),
+            first: None,
             last: Some(1_798_279_200),
             count: 3,
             message: "Container image already present".into(),

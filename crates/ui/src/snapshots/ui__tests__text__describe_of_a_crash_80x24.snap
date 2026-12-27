@@ -1,0 +1,28 @@
+---
+source: crates/ui/src/tests.rs
+expression: text(&render(&app))
+---
+ Context:  kind-dev  <0> all          <↑↓>   Scroll  <:>      Command           
+ Cluster:  kind-dev  <1> shop         <home> Top     </>      Filter            
+ User:     kind-dev  <2> default      <end>  Bottom  <?>      Help              
+ k9s-rs:   0.1.0     <3> kube-system  <c>    Copy    <ctrl-z> Faults            
+ K8s Rev:  v1.31.0   <4> monitoring                  <esc>    Back              
+ CPU:      12%       <5> jobs                        <ctrl-c> Quit              
+ MEM:      41%                                                                  
+┌────────────────────── Describe(shop/cart-5d8b7c-hq2lx) ──────────────────────┐
+│   Type          Status                                                       │
+│   PodScheduled  True                                                         │
+│   Ready         False                                                        │
+│                                                                              │
+│ Volumes:                                                                     │
+│   config:  ConfigMap cart-flags                                              │
+│                                                                              │
+│ Events:                                                                      │
+│   Type     Reason   Age               Message                                │
+│   Warning  BackOff  2m (x58 over 6h)  Back-off restarting failed container   │
+│                                       cart in pod                            │
+│                                       cart-5d8b7c-hq2lx_shop(f3ddc519-2655-40│
+│                                       3e-b553)                               │
+│   Normal   Pulled   7m (x15 over 6h)  Container image already present        │
+└──────────────────────────────────────────────────────────────────────────────┘
+ <pods> <describe>

@@ -831,7 +831,11 @@ pub fn demo() -> FakeCluster {
         )
         .with_describe(
             web.clone(),
-            "Name:         web-5f6d8c-7tq9b\nNamespace:    shop\nNode:         kind-worker/172.18.0.3\nStatus:       Running\nIP:           10.244.0.15\nContainers:\n  web:\n    Image:      nginx:1.27\n    State:      Running\n    Ready:      True\n    Restarts:   0\nEvents:       <none>",
+            "Name:               web-5f6d8c-7tq9b\nNamespace:          shop\nNode:               kind-worker/172.18.0.3\nLabels:             app=web, pod-template-hash=5f6d8c\nStatus:             Running\nIP:                 10.244.0.15\n\nContainers:\n  web:\n    Image:          nginx:1.27\n    State:          Running\n    Ready:          True\n    Restart Count:  0\n\nConditions:\n  Type   Status\n  Ready  True\n\nVolumes:\n  <none>\n\nEvents:\n  <none>",
+        )
+        .with_describe(
+            ObjectRef { name: "cart-5d8b7c-hq2lx".into(), ..web.clone() },
+            "Name:               cart-5d8b7c-hq2lx\nNamespace:          shop\nStatus:             Running\n\nContainers:\n  cart:\n    Image:          ghcr.io/acme/cart:2.14.0\n    State:          Waiting\n      Reason:       CrashLoopBackOff\n    Last State:     Terminated\n      Reason:       Error\n      Exit Code:    1\n    Ready:          False\n    Restart Count:  14\n    Env:            DB_HOST=db:5432\n                    STRIPE_KEY=<secret stripe/api-key>\n\nConditions:\n  Type          Status\n  PodScheduled  True\n  Ready         False\n\nVolumes:\n  config:  ConfigMap cart-flags\n\nEvents:\n  Type     Reason   Age               Message\n  Warning  BackOff  2m (x58 over 6h)  Back-off restarting failed container cart in pod cart-5d8b7c-hq2lx_shop(f3ddc519-2655-403e-b553)\n  Normal   Pulled   7m (x15 over 6h)  Container image already present",
         )
         .with_yaml(
             web,

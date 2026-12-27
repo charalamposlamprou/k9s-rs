@@ -6,6 +6,14 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+- Describe of a pod shows what matters first: node, status and IP, then each
+  container with its state, last exit, restarts, requests, limits and
+  environment in one place, then conditions, volumes and events, the newest
+  first. From 143 columns on, the last three are beside the containers; long
+  lines wrap instead of being cut. Fields left out, such as tolerations and
+  probes, are in the YAML (`y`). Other kinds are described as before.
+
 ## [0.8.20] - 2026-12-27
 
 ### Added

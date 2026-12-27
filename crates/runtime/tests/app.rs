@@ -245,7 +245,7 @@ async fn describe_and_yaml_push_views_and_esc_returns() {
     h.typed("d").await;
     assert_eq!(h.app.crumbs(), ["pods", "describe"]);
     let Some(View::Text(t)) = h.app.top() else { panic!() };
-    assert_eq!(t.lines[0], "Name:         web-5f6d8c-7tq9b");
+    assert_eq!(t.lines[0], "Name:               web-5f6d8c-7tq9b");
     h.press(Code::Esc).await;
     h.typed("y").await;
     let Some(View::Text(t)) = h.app.top() else { panic!() };
@@ -1361,7 +1361,7 @@ async fn slash_searches_describe() {
     h.typed("d").await;
     h.typed("/image").await;
     h.press(Code::Enter).await;
-    assert_eq!(text(&h).shown_lines(0, 10), ["    Image:      nginx:1.27"]);
+    assert_eq!(text(&h).shown_lines(0, 10), ["    Image:          nginx:1.27"]);
 }
 
 #[tokio::test]

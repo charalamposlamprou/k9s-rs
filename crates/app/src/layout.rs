@@ -29,6 +29,12 @@ pub fn body_inner_rows(height: u16, chrome: Chrome, prompt_open: bool) -> u16 {
     height.saturating_sub(chrome.header + prompt + chrome.crumbs + 2)
 }
 
+/// Characters a line of text has: the body less its borders and the space
+/// before the text.
+pub fn text_width(width: u16) -> usize {
+    width.saturating_sub(3) as usize
+}
+
 /// Table rows on screen: the body less its header row.
 pub fn table_rows(height: u16, chrome: Chrome, prompt_open: bool) -> usize {
     body_inner_rows(height, chrome, prompt_open).saturating_sub(1) as usize

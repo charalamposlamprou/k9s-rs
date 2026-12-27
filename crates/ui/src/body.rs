@@ -286,6 +286,6 @@ fn pad(cell: &str, col_width: usize, layout: &Layout, i: usize) -> String {
 }
 
 fn draw_text(frame: &mut Frame, area: Rect, view: &TextView, theme: &Theme) {
-    let lines = crate::text::lines(view, area.height as usize, theme);
+    let lines = crate::text::lines(view, area.height as usize, area.width as usize, theme);
     frame.render_widget(Paragraph::new(lines), area);
 }
