@@ -2619,13 +2619,14 @@ impl App {
                 };
                 let pods =
                     r.pods.map_or("-".to_string(), |(ready, want)| format!("{ready}/{want}"));
-                let state = if r.current { "◆ current" } else { "old" };
+                let state = r.role.as_deref().unwrap_or(if r.current { "current" } else { "old" });
+                let state = if r.current { format!("◆ {state}") } else { state.to_string() };
                 let n = r.revision.to_string();
                 let mut row = Row::new(
                     n.clone(),
                     namespace.clone(),
                     n.clone(),
-                    vec![n, String::new(), images, pods, state.into()],
+                    vec![n, String::new(), images, pods, state],
                 );
                 row.created = r.created;
                 row
@@ -3565,7 +3566,8 @@ fn container_names(table: &Table) -> Vec<String> {
 
 fn view_has_history(source: &Source) -> bool {
     matches!(source, Source::Kind { kind, .. }
-        if kind.group == "apps" && matches!(kind.plural.as_str(), "deployments" | "statefulsets" | "daemonsets"))
+        if (kind.group == "apps" && matches!(kind.plural.as_str(), "deployments" | "statefulsets" | "daemonsets"))
+            || (kind.group == "argoproj.io" && kind.plural == "rollouts"))
 }
 
 fn view_is_pvcs(source: &Source) -> bool {
@@ -3705,7 +3707,7 @@ const HELP: [(&str, HelpFirst, &[&str]); 3] = [
             "  t              on a cronjob: run it now (asks first)",
             "  ctrl-l         on a deployment: roll back to the revision before",
             "                 on a Helm release's revision: roll back to it (runs helm)",
-            "  h              on a deployment, statefulset, daemonset: its revisions",
+            "  h              on a deployment, statefulset, daemonset, rollout: its revisions",
             "  x              xray: how the object relates, as a tree (:xray <kind> [ns|all])",
             "  h              on an Argo CD app: what it deployed; c, C copy compare, commit links",
             "  D              on an app's resource: what changed outside git (also :diff)",

@@ -6,6 +6,10 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- `h` on an Argo Rollout shows its revisions, with their images and pods, and
+  which is `stable`, `canary` or `old` (`active` or `preview` for blue-green).
+
 ## [0.8.36] - 2026-12-27
 
 ### Added
