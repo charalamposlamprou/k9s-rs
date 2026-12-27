@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.8.41] - 2026-12-27
+
 ### Changed
 - Read-only (`--readonly`, or a context's `readonly`) holds in the connection to
   the cluster too: whatever the app asks for, only reads, port-forwards and access
@@ -740,7 +742,8 @@ All notable changes to this project are documented here. The format follows
   that carry response bodies or headers are capped whatever `K9SRS_LOG`
   says.
 
-[Unreleased]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.40...HEAD
+[Unreleased]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.41...HEAD
+[0.8.41]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.40...v0.8.41
 [0.8.40]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.39...v0.8.40
 [0.8.39]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.38...v0.8.39
 [0.8.38]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.37...v0.8.38
