@@ -13,12 +13,7 @@ use yaml_serde::Value;
 /// The kubeconfig at `path`, else as kubectl finds it (`$KUBECONFIG`, then
 /// `~/.kube/config`), its pairs given a context of their own in memory.
 pub fn read(path: Option<&Path>) -> Result<Kubeconfig> {
-    let mut config = match path {
-        Some(path) => {
-            Kubeconfig::read_from(path).with_context(|| format!("reading {}", path.display()))?
-        }
-        None => Kubeconfig::read().context("reading kubeconfig")?,
-    };
+    let mut config = read_plain(path)?;
     for name in pairs(&config) {
         let context =
             Context { cluster: name.clone(), user: Some(name.clone()), ..Context::default() };
@@ -29,6 +24,16 @@ pub fn read(path: Option<&Path>) -> Result<Kubeconfig> {
         });
     }
     Ok(config)
+}
+
+/// The same with the contexts it has only, as other programs see it.
+pub fn read_plain(path: Option<&Path>) -> Result<Kubeconfig> {
+    match path {
+        Some(path) => {
+            Kubeconfig::read_from(path).with_context(|| format!("reading {}", path.display()))
+        }
+        None => Kubeconfig::read().context("reading kubeconfig"),
+    }
 }
 
 /// Clusters no context uses that have a user of the same name, as `aws eks

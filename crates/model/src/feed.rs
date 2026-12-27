@@ -275,7 +275,7 @@ pub struct XrayNode {
     pub remote: Option<String>,
 }
 
-/// One revision of a workload (`h`): from a Deployment's ReplicaSets or a
+/// One revision of a workload (`h`): from a Deployment's or Rollout's ReplicaSets or a
 /// StatefulSet's or DaemonSet's ControllerRevisions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Revision {
@@ -285,8 +285,11 @@ pub struct Revision {
     pub images: Vec<String>,
     /// Ready and wanted pods, for a ReplicaSet.
     pub pods: Option<(i64, i64)>,
-    /// The revision the workload runs now.
+    /// The revision the workload runs now: an Argo Rollout's stable or
+    /// active one.
     pub current: bool,
+    /// What it is to an Argo Rollout: `stable`, `canary`, `old`, ….
+    pub role: Option<String>,
 }
 
 /// An explain report (`X`): the lines as shown, and how many findings.
@@ -303,6 +306,19 @@ pub struct Rollback {
     pub current: i64,
     pub revision: i64,
     pub images: Vec<String>,
+}
+
+/// What rolling a Helm release back to `revision` would do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HelmRollback {
+    /// The newest revision now, and its status.
+    pub newest: i64,
+    pub status: String,
+    pub revision: i64,
+    /// The chart now and then.
+    pub charts: (String, String),
+    /// How many values and which objects change, never a value.
+    pub changes: Vec<String>,
 }
 
 /// What metrics-server says one pod or node uses now.

@@ -1,0 +1,28 @@
+---
+source: crates/ui/src/tests.rs
+expression: text(&render(&app))
+---
+ Context:  kind-dev  <m>      Manifest       <r> Refresh  <?>      All keys     
+ Cluster:  kind-dev  <n>      Notes                       <:>      Command      
+ User:     kind-dev  <v>      Values                      </>      Filter       
+ k9s-rs:   0.1.0     <D>      Compare                     <ctrl-z> Faults       
+ K8s Rev:  v1.31.0   <ctrl-l> Rollback                    <esc>    Back         
+ CPU:      12%       <c>      Copy revision               <ctrl-c> Quit         
+ MEM:      41%       <space>  Mark                                              
+┌──────────────────────────── History(helm/web)[3] ────────────────────────────┐
+│ REVISION↓  AGE    STATUS      CHART      APP VERSION  DESCRIPTION            │
+│ 3                 ◆ deployed  web-1.3.0  2.0          Upgrade complete       │
+│ 2        ┌─────────────────────── Rollback ───────────────────────┐ete       │
+│ 1        │ Roll back Helm release shop/web to revision 1 (now 3)? │ete       │
+│          │ Chart: web-1.3.0 → web-1.1.0                           │          │
+│          │ 2 values change                                        │          │
+│          │ 1 object changes: Service web                          │          │
+│          │ Helm runs its hooks and makes it revision 4.           │          │
+│          │ Stored data isn't rolled back.                         │          │
+│          │                                                        │          │
+│          │ <y> Rollback  <n> Cancel                               │          │
+│          └────────────────────────────────────────────────────────┘          │
+│                                                                              │
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘
+ <pods> <helm> <history>

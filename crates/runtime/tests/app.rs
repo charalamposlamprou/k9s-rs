@@ -1815,6 +1815,17 @@ async fn h_lists_a_deployments_revisions_newest_first_and_c_copies_images() {
 }
 
 #[tokio::test]
+async fn h_on_a_rollout_says_what_each_revision_is_to_it() {
+    let mut h = Harness::demo().await;
+    h.command("ro").await;
+    h.typed("h").await;
+    assert_eq!(h.app.crumbs(), ["rollouts", "history"]);
+    let table = &h.app.top_table().unwrap().table;
+    let states: Vec<&str> = table.visible().map(|r| r.cells[4].as_str()).collect();
+    assert_eq!(states, ["◆ stable", "old", "old"]);
+}
+
+#[tokio::test]
 async fn x_draws_the_tree_and_l_opens_the_container_logs() {
     let mut h = Harness::demo().await;
     h.command("deploy").await;
@@ -2905,10 +2916,11 @@ fn acting_keys(h: &mut Harness) -> Vec<String> {
 async fn every_other_view_names_the_keys_that_act_on_it_and_no_other() {
     // The way there (`:` a command, `/` a filter, `>` enter, else keys), the
     // view it ends on, and keys that act but are other names for one shown.
-    let views: [(&[&str], &str, &[&str]); 26] = [
+    let views: [(&[&str], &str, &[&str]); 27] = [
         (&[":ctx", "/prod"], "contexts", &[]),
         (&[":helm"], "helm", &["h"]),
         (&[":helm", ">"], "history", &[]),
+        (&[":helm", ">", "j"], "history", &[]),
         (&[":helm", ">", "m"], "manifest", &[]),
         (&[":helm", ">", "v"], "values", &[]),
         (&[":deploy", "h"], "history", &[]),
@@ -3483,6 +3495,441 @@ mod workload_logs {
         let mut marks = shown(&h);
         marks.sort();
         assert_eq!(marks, ["db-0| x", "single| x", "…-0| x", "…-1| x"]);
+    }
+}
+
+/// `ctrl-l` on a Helm release's revision.
+mod helm_rollback {
+    use app::guard::Rule;
+
+    use super::*;
+
+    /// The revisions of `web`, the cursor on `revision`; 3 is the newest.
+    async fn revisions(h: &mut Harness, revision: usize) {
+        h.command("helm").await;
+        h.press(Code::Enter).await;
+        for _ in revision..3 {
+            h.press(Code::Down).await;
+        }
+    }
+
+    fn flash(h: &Harness) -> &str {
+        &h.app.flash.as_ref().expect("a message").text
+    }
+
+    #[tokio::test]
+    async fn it_says_what_changes_then_rolls_back() {
+        let fake = fake::demo();
+        let mut h = on("kind-dev", fake.clone(), false).await;
+        revisions(&mut h, 1).await;
+        assert!(h.app.view_hints().contains(&("ctrl-l", "Rollback")));
+        h.key(Key::ctrl('l')).await;
+        let d = h.app.dialog.clone().expect("asks first");
+        assert_eq!(
+            d.lines,
+            [
+                "Roll back Helm release shop/web to revision 1 (now 3)?",
+                "Chart: web-1.3.0 → web-1.1.0",
+                "2 values change",
+                "1 object changes: Service web",
+                "Helm runs its hooks and makes it revision 4.",
+                "Stored data isn't rolled back.",
+            ]
+        );
+        h.press(Code::Esc).await;
+        assert!(fake.node_calls().is_empty());
+        h.key(Key::ctrl('l')).await;
+        h.typed("y").await;
+        assert_eq!(fake.node_calls(), ["helm rollback shop/web to 1"]);
+        assert_eq!(flash(&h), "Rolled back web to revision 1");
+    }
+
+    #[tokio::test]
+    async fn an_upgrade_that_may_still_run_is_warned_of() {
+        for (status, warns) in [
+            ("pending-upgrade", true),
+            ("pending-rollback", true),
+            ("deployed", false),
+            ("failed", false),
+        ] {
+            let mut h = on("kind-dev", fake::demo(), false).await;
+            revisions(&mut h, 1).await;
+            let effects = h.app.update(Event::Key(Key::ctrl('l')));
+            let [app::Effect::HelmRollbackPlan { id, .. }] = effects.as_slice() else {
+                panic!("{effects:?}")
+            };
+            let chart = "web-1.0.0".to_string();
+            let plan = model::feed::HelmRollback {
+                newest: 3,
+                status: status.into(),
+                revision: 1,
+                charts: (chart.clone(), chart),
+                changes: vec![],
+            };
+            h.feed(Event::HelmRollbackPlan(*id, Ok(plan)));
+            let lines = h.app.dialog.clone().unwrap().lines;
+            let said = [
+                format!("Revision 3 is {status}: helm may still be at it."),
+                "Go on only if it isn't.".into(),
+            ];
+            assert_eq!(said.iter().all(|s| lines.contains(s)), warns, "{status}: {lines:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_newest_revision_and_read_only_are_refused() {
+        let mut h = on("kind-dev", fake::demo(), false).await;
+        revisions(&mut h, 3).await;
+        assert!(!h.app.view_hints().iter().any(|(k, _)| *k == "ctrl-l"));
+        assert_eq!(h.app.update(Event::Key(Key::ctrl('l'))), []);
+        assert_eq!(flash(&h), "revision 3 is the newest: pick an older one to go back to");
+        let mut h = on("kind-dev", fake::demo(), true).await;
+        revisions(&mut h, 1).await;
+        assert!(!h.app.view_hints().iter().any(|(k, _)| *k == "ctrl-l"));
+        assert_eq!(h.app.update(Event::Key(Key::ctrl('l'))), []);
+        assert_eq!(flash(&h), "kind-dev is read-only: nothing is rolled back");
+    }
+
+    #[tokio::test]
+    async fn production_and_guardrails_hold_though_a_release_is_no_kind() {
+        let mut h = on("prod-eu", fake::demo(), false).await;
+        revisions(&mut h, 1).await;
+        h.key(Key::ctrl('l')).await;
+        assert_eq!(h.app.dialog.as_ref().unwrap().expect.as_deref(), Some("web"));
+
+        for resources in [&[][..], &["helm"], &["releases"]] {
+            let rule = Rule {
+                resources: resources.iter().map(|r| r.to_string()).collect(),
+                namespaces: vec!["shop".into()],
+                actions: vec!["rollback".into()],
+                deny: true,
+                reason: Some("ask first".into()),
+                ..Rule::default()
+            };
+            let startup = Startup {
+                context: "kind-dev".into(),
+                namespace: Some("shop".into()),
+                view: "pods".into(),
+                guardrails: vec![rule],
+                ..Startup::default()
+            };
+            let mut h = Harness::new(fake::demo(), startup).await;
+            revisions(&mut h, 1).await;
+            assert_eq!(h.app.update(Event::Key(Key::ctrl('l'))), [], "{resources:?}");
+            assert_eq!(flash(&h), "blocked by guardrail: ask first");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_comes_too_late_or_says_no_asks_nothing() {
+        let mut h = on("kind-dev", fake::demo(), false).await;
+        revisions(&mut h, 1).await;
+        let ask = |h: &mut Harness| {
+            let effects = h.app.update(Event::Key(Key::ctrl('l')));
+            let [app::Effect::HelmRollbackPlan { id, .. }] = effects.as_slice() else {
+                panic!("{effects:?}")
+            };
+            (*id, effects.clone())
+        };
+        let (id, _) = ask(&mut h);
+        h.feed(Event::HelmRollbackPlan(id, Err("helm isn't installed (not on the PATH)".into())));
+        assert!(h.app.dialog.is_none());
+        assert_eq!(flash(&h), "no rollback: helm isn't installed (not on the PATH)");
+        // Another view by then.
+        let (_, effects) = ask(&mut h);
+        h.command("secrets").await;
+        h.run(effects);
+        h.settle().await;
+        assert!(h.app.dialog.is_none());
+    }
+}
+
+/// Kinds that come and go while the app runs.
+mod crds {
+    use model::kinds::KindInfo;
+
+    use super::*;
+
+    const CRDS: &str = "customresourcedefinitions.apiextensions.k8s.io";
+
+    fn kind(group: &str, kind: &str, plural: &str) -> KindInfo {
+        KindInfo {
+            group: group.into(),
+            version: "v1".into(),
+            kind: kind.into(),
+            plural: plural.into(),
+            ..fake::builtin_kinds().remove(0)
+        }
+    }
+
+    fn row(name: &str) -> Row {
+        Row::new(format!("uid-{name}"), None, name, vec![name.into()])
+    }
+
+    fn crds() -> KindInfo {
+        let (group, name) = ("apiextensions.k8s.io", "customresourcedefinitions");
+        KindInfo {
+            namespaced: false,
+            short_names: vec!["crd".into()],
+            ..kind(group, "CustomResourceDefinition", name)
+        }
+    }
+
+    /// The demo cluster with these kinds as well.
+    fn serve(fake: &FakeCluster, more: Vec<KindInfo>) {
+        let mut kinds = fake::builtin_kinds();
+        kinds.extend(more);
+        let _ = fake.clone().with_kinds(kinds);
+    }
+
+    fn knows(h: &mut Harness, name: &str) -> bool {
+        h.app.registry.resolve(name).is_some()
+    }
+
+    #[tokio::test]
+    async fn a_crd_added_while_it_runs_can_be_opened() {
+        let fake = fake::demo().with_table(CRDS, &["NAME"], vec![row("olds.example.com")]);
+        serve(&fake, vec![crds(), kind("example.com", "Old", "olds")]);
+        let mut h = Harness::with(fake.clone()).await;
+        ticks(&mut h, 4).await;
+        assert!(knows(&mut h, "olds") && !knows(&mut h, "widgets"));
+
+        // The CRD is there a moment before its kind is served.
+        let new =
+            WatchEvent::Changes { upserts: vec![row("widgets.example.com")], deletes: vec![] };
+        fake.push(CRDS, new);
+        h.settle().await;
+        ticks(&mut h, 3).await;
+        assert!(!knows(&mut h, "widgets"));
+        let widgets = kind("example.com", "Widget", "widgets");
+        serve(&fake, vec![crds(), kind("example.com", "Old", "olds"), widgets.clone()]);
+        ticks(&mut h, 3).await;
+        assert!(knows(&mut h, "widgets"));
+        assert_eq!(h.app.crumbs(), ["pods"], "what is on screen stays");
+        h.command("widgets").await;
+        assert_eq!(h.app.crumbs(), ["widgets"]);
+
+        serve(&fake, vec![crds(), widgets]);
+        let gone =
+            WatchEvent::Changes { upserts: vec![], deletes: vec!["uid-olds.example.com".into()] };
+        fake.push(CRDS, gone);
+        h.settle().await;
+        ticks(&mut h, 3).await;
+        assert!(!knows(&mut h, "olds"));
+    }
+
+    #[tokio::test]
+    async fn without_the_watch_a_name_nobody_knows_asks_the_cluster_again() {
+        let fake = fake::demo().with_table(CRDS, &["NAME"], vec![]);
+        serve(&fake, vec![crds()]);
+        let mut h = Harness::with(fake.clone()).await;
+        // Watched: a name nobody knows is one the cluster doesn't have.
+        let effects = {
+            h.typed(":nope").await;
+            h.app.update(Event::Key(Key::new(Code::Enter)))
+        };
+        assert_eq!(effects, []);
+        assert_eq!(h.app.flash.as_ref().unwrap().text, "no resource named \"nope\"");
+
+        fake.push(CRDS, WatchEvent::Stale("forbidden".into()));
+        h.settle().await;
+        serve(&fake, vec![crds(), kind("example.com", "Widget", "widgets")]);
+        h.command("widgets shop").await;
+        assert_eq!(h.app.crumbs(), ["widgets"]);
+        h.command("nope").await;
+        assert_eq!(h.app.crumbs(), ["widgets"]);
+        assert_eq!(h.app.flash.as_ref().unwrap().text, "no resource named \"nope\"");
+    }
+
+    #[tokio::test]
+    async fn the_watch_moves_with_the_cluster() {
+        let fake = fake::demo().with_table(CRDS, &["NAME"], vec![]);
+        serve(&fake, vec![crds()]);
+        let mut h = Harness::with(fake.clone()).await;
+        let streams = h.runner.open_streams();
+        let effects = h.app.update(Event::Moved("https://127.0.0.1:7443".into()));
+        let stops = effects.iter().filter(|e| matches!(e, app::Effect::Stop(_))).count();
+        assert_eq!(stops, streams, "the one on CRDs too");
+        h.run(effects);
+        h.settle().await;
+        assert_eq!(h.runner.open_streams(), streams);
+        // Those the new cluster has and k9s-rs doesn't know yet.
+        serve(&fake, vec![crds(), kind("example.com", "Widget", "widgets")]);
+        let upserts = vec![row("widgets.example.com")];
+        fake.push(CRDS, WatchEvent::Changes { upserts, deletes: vec![] });
+        h.settle().await;
+        ticks(&mut h, 3).await;
+        assert!(knows(&mut h, "widgets"));
+    }
+
+    #[tokio::test]
+    async fn a_crd_not_served_yet_at_the_start_is_found_later() {
+        let fake = fake::demo().with_table(CRDS, &["NAME"], vec![row("widgets.example.com")]);
+        serve(&fake, vec![crds()]);
+        let mut h = Harness::with(fake.clone()).await;
+        assert!(!knows(&mut h, "widgets"));
+        serve(&fake, vec![crds(), kind("example.com", "Widget", "widgets")]);
+        ticks(&mut h, 4).await;
+        assert!(knows(&mut h, "widgets"));
+    }
+
+    #[tokio::test]
+    async fn a_discovery_that_fails_is_tried_again() {
+        let fake = fake::demo().with_table(CRDS, &["NAME"], vec![row("olds.example.com")]);
+        serve(&fake, vec![crds(), kind("example.com", "Old", "olds")]);
+        let mut h = Harness::with(fake.clone()).await;
+        // One goes: nothing new is left to ask for.
+        serve(&fake, vec![crds()]);
+        let gone =
+            WatchEvent::Changes { upserts: vec![], deletes: vec!["uid-olds.example.com".into()] };
+        fake.push(CRDS, gone);
+        h.settle().await;
+        let mut failed = 0;
+        for _ in 0..4 {
+            let effects = h.app.update(Event::Tick { now: 0 });
+            if effects.contains(&app::Effect::Discover) {
+                failed += 1;
+                h.app.update(Event::Discovered(Err("timed out".into())));
+                break;
+            }
+        }
+        assert_eq!(failed, 1);
+        ticks(&mut h, 4).await;
+        assert!(!knows(&mut h, "olds"));
+    }
+
+    #[tokio::test]
+    async fn changes_that_never_stop_do_not_put_it_off() {
+        let fake = fake::demo().with_table(CRDS, &["NAME"], vec![]);
+        serve(&fake, vec![crds()]);
+        let mut h = Harness::with(fake.clone()).await;
+        serve(&fake, vec![crds(), kind("example.com", "Widget", "widgets")]);
+        for _ in 0..15 {
+            let upserts = vec![row("widgets.example.com")];
+            fake.push(CRDS, WatchEvent::Changes { upserts, deletes: vec![] });
+            h.settle().await;
+            ticks(&mut h, 1).await;
+        }
+        assert!(knows(&mut h, "widgets"));
+    }
+}
+
+/// The kubeconfig names another server for the context by now.
+mod moved {
+    use model::feed::{LogPod, ObjectRef};
+
+    use super::*;
+
+    const SERVER: &str = "https://127.0.0.1:7443";
+
+    async fn check(h: &mut Harness) {
+        h.run(vec![app::Effect::Ping { context: "kind-dev".into() }]);
+        h.settle().await;
+    }
+
+    #[tokio::test]
+    async fn a_cluster_made_again_is_connected_to_and_the_views_stay() {
+        let fake = fake::demo();
+        let mut h = Harness::with(fake.clone()).await;
+        h.typed("/web").await;
+        h.press(Code::Enter).await;
+        h.typed("E").await;
+        let before = h.runner.cluster();
+        let (watches, streams) = (fake.watch_calls().len(), h.runner.open_streams());
+
+        // It answers: the kubeconfig doesn't matter.
+        check(&mut h).await;
+        assert!(Arc::ptr_eq(&before, &h.runner.cluster()));
+
+        fake.set_moved(Some(SERVER));
+        check(&mut h).await;
+        assert!(!Arc::ptr_eq(&before, &h.runner.cluster()));
+        assert_eq!(h.app.crumbs(), ["pods", "events"]);
+        assert_eq!(fake.watch_calls().len(), watches + 2, "both tables");
+        assert_eq!(h.runner.open_streams(), streams, "and the old watches stopped");
+        h.press(Code::Esc).await;
+        assert_eq!(h.app.top_table().unwrap().table.filter_text(), "web");
+    }
+
+    #[tokio::test]
+    async fn what_else_follows_the_cluster_starts_again_too() {
+        let fake = fake::demo();
+        let web = ObjectRef {
+            kind: "deployments.apps".into(),
+            namespace: Some("shop".into()),
+            name: "web".into(),
+        };
+        let pod = LogPod {
+            name: "web-1-aaaaa".into(),
+            containers: vec!["app".into()],
+            started: vec!["app".into()],
+            ..LogPod::default()
+        };
+        fake.set_log_pods(web, vec![pod]);
+        for steps in
+            [&["no"][..], &["pulses"], &["deploy /web", "l"], &["po /web-5", "l"], &["helm"]]
+        {
+            let mut h = Harness::with(fake.clone()).await;
+            h.command(steps[0]).await;
+            for step in &steps[1..] {
+                h.typed(step).await;
+            }
+            let (crumbs, streams) = (h.app.crumbs(), h.runner.open_streams());
+            let effects = h.app.update(Event::Moved(SERVER.into()));
+            let stops: std::collections::HashSet<_> = effects
+                .iter()
+                .filter_map(|e| match e {
+                    app::Effect::Stop(id) => Some(*id),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(stops.len(), streams, "{steps:?}: every stream is of the old cluster");
+            let flash = &h.app.flash.as_ref().unwrap().text;
+            assert!(flash.contains("reconnected to") && flash.contains(SERVER), "{flash}");
+            h.run(effects);
+            h.settle().await;
+            assert_eq!((h.app.crumbs(), h.runner.open_streams()), (crumbs, streams), "{steps:?}");
+        }
+    }
+    #[tokio::test]
+    async fn what_was_asked_of_the_old_cluster_is_not_done_to_the_new() {
+        let mut h = Harness::demo().await;
+        h.key(Key::ctrl('d')).await;
+        assert!(h.app.dialog.is_some());
+        h.feed(Event::Moved(SERVER.into()));
+        assert!(h.app.dialog.is_none());
+        let flash = h.app.flash.as_ref().unwrap().text.clone();
+        assert!(flash.contains("ask again: another cluster"), "{flash}");
+        let effects = h.app.update(Event::Key(Key::new(Code::Char('y'))));
+        assert!(!effects.iter().any(|e| matches!(e, app::Effect::Delete { .. })), "{effects:?}");
+    }
+
+    #[tokio::test]
+    async fn one_connection_is_tried_at_a_time() {
+        let fake = fake::demo();
+        fake.set_moved(Some(SERVER));
+        let tries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let connect: Connect = {
+            let tries = tries.clone();
+            Arc::new(move |_| {
+                tries.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Box::pin(async {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    Err(anyhow::anyhow!("not up yet"))
+                })
+            })
+        };
+        let (tx, mut events) = mpsc::unbounded_channel();
+        let mut runner = Runner::new(Arc::new(fake), connect, tx);
+        let ping = || app::Effect::Ping { context: "kind-dev".into() };
+        for want in [1, 2] {
+            runner.run(ping());
+            runner.run(ping());
+            for _ in 0..2 {
+                assert!(matches!(events.recv().await, Some(Event::Pong(Err(_)))));
+            }
+            assert_eq!(tries.load(std::sync::atomic::Ordering::SeqCst), want);
+        }
     }
 }
 

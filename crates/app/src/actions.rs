@@ -25,6 +25,12 @@ pub enum Action {
     Trigger(ObjectRef),
     Argo(ObjectRef, model::feed::ArgoOp),
     Rollback(ObjectRef, model::feed::Rollback),
+    /// A Helm release, back to an older revision.
+    HelmRollback {
+        namespace: String,
+        name: String,
+        plan: model::feed::HelmRollback,
+    },
     Browse {
         namespace: String,
         pvc: String,
@@ -486,6 +492,9 @@ impl App {
             Action::Restart(o) => one("restart", o),
             Action::Trigger(o) => one("trigger", o),
             Action::Rollback(o, _) => one("rollback", o),
+            Action::HelmRollback { namespace, name, .. } => {
+                one("rollback", &crate::helm::release_ref(namespace, name))
+            }
             Action::Edit(o) => one("edit", o),
             Action::Argo(o, op) => one(&format!("{op:?}").to_lowercase(), o),
             Action::Cordon { node: n, .. } => node("cordon", n),
@@ -514,7 +523,15 @@ impl App {
     }
 
     fn verdict(&self, action: &str, objects: &[ObjectRef]) -> crate::guard::Verdict {
-        let Some(kind) = objects.first().and_then(|o| self.registry.resolve(&o.kind)) else {
+        let release = crate::helm::release_kind();
+        let kind = objects.first().and_then(|o| {
+            if o.kind == crate::helm::RELEASES {
+                Some(&release)
+            } else {
+                self.registry.resolve(&o.kind)
+            }
+        });
+        let Some(kind) = kind else {
             return crate::guard::Verdict::Allow;
         };
         let mut namespaces: Vec<Option<String>> =
@@ -541,7 +558,8 @@ impl App {
             p.3 == crate::ContainerUse::Shell
         };
         let picking = self.pending_containers.take_if(|p| shell(p)).is_some();
-        let rollback = self.pending_rollback.take().is_some();
+        let helm = self.pending_helm_rollback.take().is_some();
+        let rollback = self.pending_rollback.take().is_some() || helm;
         let ports = self.pending_ports.take().is_some();
         self.pending_managed = None;
         let views = self.stack.len();
@@ -784,6 +802,11 @@ impl App {
             Action::Trigger(object) => vec![Effect::Trigger { id, object }],
             Action::Argo(object, op) => vec![Effect::ArgoOp { id, object, op }],
             Action::Rollback(object, plan) => vec![Effect::Rollback { id, object, plan }],
+            Action::HelmRollback { namespace, name, plan } => {
+                // It can take minutes, with hooks.
+                self.flash_info(format!("Rolling back {name} to revision {}…", plan.revision));
+                vec![Effect::HelmRollback { id, namespace, name, plan }]
+            }
             Action::Browse { namespace, pvc } => vec![Effect::Browse { namespace, pvc }],
             Action::Drain(node) => vec![Effect::Drain { id, node }],
             Action::Edit(object) => vec![Effect::Edit { object }],
@@ -913,7 +936,7 @@ impl App {
     }
 
     /// Rebuilds the port-forwards view, wherever it is on the stack.
-    fn refresh_forwards(&mut self) {
+    pub(crate) fn refresh_forwards(&mut self) {
         let rows: Vec<Row> = self
             .forwards
             .iter()

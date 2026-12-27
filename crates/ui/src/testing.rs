@@ -65,6 +65,11 @@ pub fn run(app: &mut App, fake: &cluster::fake::FakeCluster, effects: Vec<Effect
                     app.update(Event::Watch(id, event));
                 }
             }
+            Effect::Discover => {
+                let kinds = block_on(fake.discover()).map_err(|e| e.to_string());
+                let effects = app.update(Event::Discovered(kinds));
+                run(app, fake, effects);
+            }
             Effect::Describe { id, object, decode } => {
                 let text = block_on(fake.describe(&object, decode)).map_err(|e| e.to_string());
                 app.update(Event::Text(id, text));
@@ -86,6 +91,18 @@ pub fn run(app: &mut App, fake: &cluster::fake::FakeCluster, effects: Vec<Effect
                 let list = block_on(fake.containers(&namespace, &pod)).map_err(|e| e.to_string());
                 let effects = app.update(Event::Containers(id, list));
                 run(app, fake, effects);
+            }
+            Effect::HelmReleases { id, namespace } => {
+                let all = block_on(fake.helm_releases(namespace.as_deref()));
+                app.update(Event::Helm(id, all.map_err(|e| e.to_string())));
+            }
+            Effect::HelmHistory { id, namespace, name } => {
+                let all = block_on(fake.helm_history(&namespace, &name));
+                app.update(Event::Helm(id, all.map_err(|e| e.to_string())));
+            }
+            Effect::HelmRollbackPlan { id, namespace, name, revision } => {
+                let plan = block_on(fake.helm_rollback_plan(&namespace, &name, revision));
+                app.update(Event::HelmRollbackPlan(id, plan.map_err(|e| e.to_string())));
             }
             Effect::LogPods { id, object } => {
                 let pods: Vec<_> = block_on(fake.log_pods(&object).take(1).collect());

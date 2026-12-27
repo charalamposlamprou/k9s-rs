@@ -11,8 +11,8 @@ use async_trait::async_trait;
 use futures::stream::BoxStream;
 use model::feed::{
     Access, AccessCheck, AppResources, ArgoDeploy, ArgoOp, ClusterInfo, Explained, HelmDoc,
-    HelmRelease, ListedContext, LogEvent, LogPod, LogRequest, ManagedBy, Metric, MetricsOf,
-    ObjectRef, Removal, Revision, Rollback, Scope, Usage, WatchEvent, XrayNode,
+    HelmRelease, HelmRollback, ListedContext, LogEvent, LogPod, LogRequest, ManagedBy, Metric,
+    MetricsOf, ObjectRef, Removal, Revision, Rollback, Scope, Usage, WatchEvent, XrayNode,
 };
 use model::kinds::KindInfo;
 
@@ -34,6 +34,12 @@ pub trait Contexts: Send + Sync {
 #[async_trait]
 pub trait Cluster: Send + Sync {
     async fn info(&self) -> Result<ClusterInfo>;
+
+    /// The server the kubeconfig names for this context by now, when that
+    /// isn't the one connected to: a kind cluster made again, say.
+    fn moved(&self) -> Option<String> {
+        None
+    }
 
     /// Every resource kind the server offers, CRDs included.
     async fn discover(&self) -> Result<Vec<KindInfo>>;
@@ -181,6 +187,19 @@ pub trait Cluster: Send + Sync {
     /// Rolls back to `plan`'s revision, refusing if another rollout landed
     /// since it was worked out.
     async fn rollback(&self, deployment: &ObjectRef, plan: &Rollback) -> Result<()>;
+
+    /// What rolling a Helm release back to `revision` would change; an error
+    /// when it can't be done from here.
+    async fn helm_rollback_plan(
+        &self,
+        namespace: &str,
+        name: &str,
+        revision: i64,
+    ) -> Result<HelmRollback>;
+
+    /// Rolls it back with `helm`, unless it has a newer revision than `plan`
+    /// knows.
+    async fn helm_rollback(&self, namespace: &str, name: &str, plan: &HelmRollback) -> Result<()>;
 
     /// Marks a node unschedulable (`on`), or schedulable again.
     async fn cordon(&self, node: &str, on: bool) -> Result<()>;

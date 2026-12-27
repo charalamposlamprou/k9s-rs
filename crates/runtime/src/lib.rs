@@ -22,12 +22,18 @@ const PING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 pub type Connect =
     Arc<dyn Fn(String) -> BoxFuture<'static, anyhow::Result<Arc<dyn Cluster>>> + Send + Sync>;
 
+/// How long connecting to a cluster that moved may take, its credential
+/// plugin included.
+const MOVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
 pub struct Runner {
     cluster: Arc<RwLock<Arc<dyn Cluster>>>,
     connect: Connect,
     /// Where the contexts are listed, and deleted from.
     contexts: Option<Arc<dyn Contexts>>,
     events: UnboundedSender<Event>,
+    /// Held while connecting to a cluster that moved.
+    moving: Arc<tokio::sync::Mutex<()>>,
     /// Running watches and log streams, stopped when their view goes.
     streams: HashMap<Id, AbortHandle>,
 }
@@ -43,6 +49,7 @@ impl Runner {
             connect,
             contexts: None,
             events,
+            moving: Arc::default(),
             streams: HashMap::new(),
         }
     }
@@ -85,13 +92,35 @@ impl Runner {
                     let _ = tx.send(Event::Info(info));
                 });
             }
-            Effect::Ping => {
+            Effect::Ping { context } => {
+                let connect = self.connect.clone();
+                let slot = self.cluster.clone();
+                let moving = self.moving.clone();
                 tokio::spawn(async move {
                     let answer = match tokio::time::timeout(PING_TIMEOUT, cluster.info()).await {
                         Ok(Ok(_)) => Ok(()),
                         Ok(Err(e)) => Err(format!("{e:#}")),
                         Err(_) => Err(format!("no answer in {}s", PING_TIMEOUT.as_secs())),
                     };
+                    if answer.is_err()
+                        && let Ok(_one) = moving.try_lock()
+                        && let Some(server) = cluster.moved()
+                    {
+                        let connected = tokio::time::timeout(MOVE_TIMEOUT, connect(context)).await;
+                        match connected.unwrap_or_else(|e| Err(e.into())) {
+                            Ok(new) => {
+                                let mut slot = slot.write().expect("cluster lock");
+                                // Not over a context switched to meanwhile.
+                                if Arc::ptr_eq(&*slot, &cluster) {
+                                    *slot = new;
+                                    let _ = tx.send(Event::Moved(server));
+                                }
+                                return;
+                            }
+                            // Not up yet: the next check tries again.
+                            Err(e) => tracing::info!("the cluster moved to {server}: {e:#}"),
+                        }
+                    }
                     let _ = tx.send(Event::Pong(answer));
                 });
             }
@@ -180,6 +209,22 @@ impl Runner {
                             Ok(format!("{} {node}", if on { "Cordoned" } else { "Uncordoned" }))
                         }
                         Err(e) => Err(format!("Cordon failed: {e:#}")),
+                    };
+                    let _ = tx.send(Event::Done(id, result));
+                });
+            }
+            Effect::HelmRollbackPlan { id, namespace, name, revision } => {
+                tokio::spawn(async move {
+                    let plan = cluster.helm_rollback_plan(&namespace, &name, revision).await;
+                    let plan = plan.map_err(|e| format!("{e:#}"));
+                    let _ = tx.send(Event::HelmRollbackPlan(id, plan));
+                });
+            }
+            Effect::HelmRollback { id, namespace, name, plan } => {
+                tokio::spawn(async move {
+                    let result = match cluster.helm_rollback(&namespace, &name, &plan).await {
+                        Ok(()) => Ok(format!("Rolled back {name} to revision {}", plan.revision)),
+                        Err(e) => Err(format!("Rollback failed: {e:#}")),
                     };
                     let _ = tx.send(Event::Done(id, result));
                 });
