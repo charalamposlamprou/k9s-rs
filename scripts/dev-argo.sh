@@ -90,7 +90,75 @@ status:
   phase: Paused
   currentStepIndex: 1
   readyReplicas: 2
+  stableRS: aaa111
+  currentPodHash: bbb222
   pauseConditions: [{reason: CanaryPauseStep, startTime: "2026-12-26T10:30:00Z"}]
   message: CanaryPauseStep
+---
+# An app of apps, and one on another cluster whose Deployment this one has too.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata: {name: platform, namespace: argocd}
+spec:
+  project: default
+  source: {repoURL: "https://github.com/example/shop-config.git", path: apps, targetRevision: main}
+  destination: {server: "https://kubernetes.default.svc", namespace: argocd}
+status:
+  sync: {status: Synced, revision: 75e500a1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f7}
+  health: {status: Healthy}
+  resources:
+  - {kind: Application, group: argoproj.io, version: v1alpha1, namespace: argocd, name: shop-web, status: Synced}
+  - {kind: Application, group: argoproj.io, version: v1alpha1, namespace: argocd, name: shop-cart, status: OutOfSync}
+---
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata: {name: shop-eu, namespace: argocd}
+spec:
+  project: default
+  source: {repoURL: "https://github.com/example/shop-config.git", path: apps/web, targetRevision: main}
+  destination: {name: prod-eu, namespace: shop}
+status:
+  sync: {status: Synced, revision: 75e500a1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f7}
+  health: {status: Healthy}
+  resources:
+  - {kind: Deployment, group: apps, version: v1, namespace: shop, name: web, status: Synced, health: {status: Healthy}}
 YAML
+
+# The Rollout's ReplicaSets and Services, as its controller would make them.
+uid=$(k -n shop get rollouts.argoproj.io checkout-canary -o jsonpath='{.metadata.uid}')
+owner="[{apiVersion: argoproj.io/v1alpha1, kind: Rollout, name: checkout-canary, uid: $uid}]"
+set_() { # set_ <hash> <revision>
+  cat <<YAML
+apiVersion: apps/v1
+kind: ReplicaSet
+metadata:
+  name: checkout-canary-$1
+  namespace: shop
+  labels: {app: checkout-canary, rollouts-pod-template-hash: $1}
+  annotations: {rollout.argoproj.io/revision: "$2"}
+  ownerReferences: $owner
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: checkout-canary, rollouts-pod-template-hash: $1}}
+  template:
+    metadata: {labels: {app: checkout-canary, rollouts-pod-template-hash: $1}}
+    spec: {containers: [{name: app, image: "nginx:1.27-alpine"}]}
+---
+YAML
+}
+service() { # service <name> <selector>
+  cat <<YAML
+apiVersion: v1
+kind: Service
+metadata: {name: $1, namespace: shop, ownerReferences: $owner}
+spec: {selector: {$2}, ports: [{port: 80}]}
+---
+YAML
+}
+{
+  set_ aaa111 1
+  set_ bbb222 2
+  service checkout-canary "app: checkout-canary"
+  service checkout-canary-next "app: checkout-canary, rollouts-pod-template-hash: bbb222"
+} | k apply -f - >/dev/null
 echo "Argo objects in argocd (applications) and shop (rollouts)."

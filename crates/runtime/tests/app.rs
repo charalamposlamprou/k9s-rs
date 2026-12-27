@@ -2465,6 +2465,8 @@ async fn enter_in_xray_opens_what_the_objects_own_table_would() {
         info: String::new(),
         health: Health::Ok,
         how: None,
+        group: None,
+        remote: None,
     };
     fake.set_xray(Ok(vec![
         node(0, "Deployment", "web"),
@@ -2504,4 +2506,83 @@ async fn enter_in_xray_opens_what_the_objects_own_table_would() {
     assert_eq!(enter(&h), None);
     h.press(Code::Enter).await;
     assert_eq!(h.app.crumbs(), ["deployments", "xray"], "a note opens nothing");
+}
+
+#[tokio::test]
+async fn xray_covers_rollouts_and_apps_and_opens_nothing_of_another_cluster() {
+    use model::health::Health;
+    let fake = fake::demo();
+    let mut h = on("kind-dev", fake.clone(), false).await;
+    h.command("rollouts all").await;
+    let streams = h.runner.open_streams();
+    h.typed("x").await;
+    assert_eq!(h.app.crumbs(), ["rollouts", "xray"]);
+    assert!(fake.watch_calls().iter().filter(|(k, _)| k == "rollouts.argoproj.io").count() >= 2);
+    h.press(Code::Esc).await;
+    assert_eq!(h.runner.open_streams(), streams);
+
+    let node = |depth, group: &str, kind: &str, name: &str| model::feed::XrayNode {
+        depth,
+        kind: kind.into(),
+        name: name.into(),
+        namespace: Some("shop".into()),
+        info: String::new(),
+        health: Health::Ok,
+        how: None,
+        group: Some(group.into()),
+        remote: None,
+    };
+    let app = |name: &str| node(0, "argoproj.io", "Application", name);
+    fake.set_xray(Ok(vec![
+        app("shop-cart"),
+        node(1, "argoproj.io", "Rollout", "checkout-canary"),
+        model::feed::XrayNode { depth: 1, ..app("child") },
+        node(1, "serving.knative.dev", "Service", "web"),
+    ]));
+    h.command("apps all").await;
+    let before = fake.watch_calls().len();
+    h.typed("x").await;
+    // What it deploys into is watched, and the app itself where it is.
+    let calls = fake.watch_calls().split_off(before);
+    let of = |kind: &str| calls.iter().find(|(k, _)| k == kind).unwrap().1.namespace.clone();
+    assert_eq!(of("pods").as_deref(), Some("shop"));
+    assert_eq!(of("applications.argoproj.io").as_deref(), Some("argocd"));
+
+    let has = |h: &Harness, hint| h.app.view_hints().contains(&hint);
+    assert!(has(&h, ("enter", "Resources")) && !has(&h, ("x", "Xray")), "its own tree");
+    h.press(Code::Enter).await;
+    assert_eq!(h.app.crumbs().len(), 3);
+    h.press(Code::Esc).await;
+    h.press(Code::Down).await;
+    assert!(has(&h, ("enter", "Pods")));
+    h.press(Code::Enter).await;
+    assert_eq!(h.app.crumbs(), ["applications", "xray", "pods"]);
+    h.press(Code::Esc).await;
+    h.press(Code::Down).await;
+    assert!(has(&h, ("x", "Xray")));
+    h.typed("x").await;
+    assert_eq!(h.app.crumbs(), ["applications", "xray", "xray"]);
+    h.press(Code::Esc).await;
+    h.press(Code::Down).await;
+    assert!(has(&h, ("enter", "YAML")), "not the core Service");
+    h.press(Code::Esc).await;
+
+    let there = |kind: &str| model::feed::XrayNode {
+        remote: Some("prod-eu".into()),
+        ..node(1, "", kind, "web")
+    };
+    fake.set_xray(Ok(vec![app("shop-eu"), there("Pod")]));
+    h.typed("x").await;
+    h.press(Code::Down).await;
+    assert_eq!(h.app.view_hints(), [("r", "Refresh")]);
+    for key in ["d", "y", "X", "x", "l", "\n"] {
+        if key == "\n" {
+            h.press(Code::Enter).await
+        } else {
+            h.typed(key).await
+        }
+        assert_eq!(h.app.crumbs(), ["applications", "xray"], "{key:?} opens nothing");
+        let flash = h.app.flash.as_ref().unwrap();
+        assert!(flash.text.contains("Pod shop/web is in cluster prod-eu"), "{}", flash.text);
+    }
 }

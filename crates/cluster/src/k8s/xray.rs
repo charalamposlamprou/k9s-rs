@@ -4,11 +4,14 @@
 //! Down from a workload, pod or Service: ReplicaSets, pods, containers and
 //! what each uses. Up from a Secret, ConfigMap, claim or ServiceAccount:
 //! every workload and pod that uses it. Secrets are never listed: what a pod
-//! references is shown by name.
+//! references is shown by name. An Argo CD Application goes down to what it
+//! manages, by its status; its workloads as from their own rows.
 
-use model::feed::XrayNode;
-use model::health::Health;
+use model::feed::{AppResource, XrayNode};
+use model::health::{Classifier, Health};
 use serde_json::Value;
+
+use super::argo::{self, Custom};
 
 /// The namespace's objects, one list per kind.
 #[derive(Debug, Default)]
@@ -21,6 +24,50 @@ pub struct Lists {
     pub daemon_sets: Vec<Value>,
     pub jobs: Vec<Value>,
     pub cron_jobs: Vec<Value>,
+    pub rollouts: Vec<Value>,
+}
+
+impl Lists {
+    /// Adds another namespace's.
+    pub fn extend(&mut self, other: Lists) {
+        self.pods.extend(other.pods);
+        self.replica_sets.extend(other.replica_sets);
+        self.services.extend(other.services);
+        self.deployments.extend(other.deployments);
+        self.stateful_sets.extend(other.stateful_sets);
+        self.daemon_sets.extend(other.daemon_sets);
+        self.jobs.extend(other.jobs);
+        self.cron_jobs.extend(other.cron_jobs);
+        self.rollouts.extend(other.rollouts);
+    }
+
+    /// The workloads of a kind an app's resource expands as.
+    fn workloads(&self, group: &str, kind: &str) -> Option<&[Value]> {
+        Some(match (group, kind) {
+            ("", "Pod") => &self.pods,
+            ("apps", "ReplicaSet") => &self.replica_sets,
+            ("apps", "Deployment") => &self.deployments,
+            ("apps", "StatefulSet") => &self.stateful_sets,
+            ("apps", "DaemonSet") => &self.daemon_sets,
+            ("batch", "Job") => &self.jobs,
+            ("batch", "CronJob") => &self.cron_jobs,
+            ("argoproj.io", "Rollout") => &self.rollouts,
+            _ => return None,
+        })
+    }
+}
+
+/// The namespaces whose objects an app's tree needs: where its workloads
+/// are. None for an app on another cluster.
+pub fn app_namespaces(app: &Value) -> Vec<String> {
+    let managed = argo::resources(app);
+    if managed.remote.is_some() {
+        return Vec::new();
+    }
+    let lists = Lists::default();
+    let workloads =
+        managed.resources.into_iter().filter(|r| lists.workloads(&r.group, &r.kind).is_some());
+    workloads.filter_map(|r| r.namespace).collect()
 }
 
 pub fn tree(root: &Value, lists: &Lists) -> Vec<XrayNode> {
@@ -29,9 +76,83 @@ pub fn tree(root: &Value, lists: &Lists) -> Vec<XrayNode> {
         "Secret" | "ConfigMap" | "PersistentVolumeClaim" | "ServiceAccount" => {
             up(root, lists, &mut out)
         }
+        "Application" => app(root, lists, &mut out),
         _ => down(root, lists, 0, &mut out),
     }
     out
+}
+
+// ----- an Argo CD Application -----
+
+/// The app and each resource it manages: a workload here with its own tree,
+/// anything else (a child app too) as Argo CD sees it.
+fn app(o: &Value, lists: &Lists, out: &mut Vec<XrayNode>) {
+    let mut root = node(o, 0, None);
+    let managed = argo::resources(o);
+    if let Some(cluster) = &managed.remote {
+        root.info = format!("{} · on cluster {cluster}", root.info);
+    }
+    out.push(root);
+    for r in &managed.resources {
+        let live = lists.workloads(&r.group, &r.kind).into_iter().flatten().find(|w| {
+            str_of(&w["metadata"], "name") == r.name
+                && w["metadata"]["namespace"].as_str() == r.namespace.as_deref()
+        });
+        match live {
+            Some(w) if managed.remote.is_none() => {
+                let line = out.len();
+                down(w, lists, 1, out);
+                if r.sync == "OutOfSync" {
+                    let n = &mut out[line];
+                    n.info = format!("{}, OutOfSync", n.info);
+                    if !n.health.is_fault() {
+                        n.health = Health::Warn;
+                    }
+                }
+            }
+            _ => out.push(managed_node(r, managed.remote.clone())),
+        }
+    }
+    if managed.resources.is_empty() {
+        out.push(note(1, "manages no resources".into(), ""));
+    }
+}
+
+fn managed_node(r: &AppResource, remote: Option<String>) -> XrayNode {
+    let words: Vec<&str> =
+        [r.sync.as_str(), r.health.as_str()].into_iter().filter(|w| *w != "-").collect();
+    XrayNode {
+        depth: 1,
+        kind: r.kind.clone(),
+        name: r.name.clone(),
+        namespace: r.namespace.clone(),
+        info: words.join(" "),
+        health: table_health(&["SYNC", "HEALTH"], &[r.sync.clone(), r.health.clone()]),
+        how: None,
+        group: Some(r.group.clone()),
+        remote,
+    }
+}
+
+/// The health the kind's own table gives these cells.
+fn table_health(columns: &[&str], cells: &[String]) -> Health {
+    let columns: Vec<String> = columns.iter().map(|c| c.to_string()).collect();
+    Classifier::new(&columns).classify(cells)
+}
+
+/// A line that is no object.
+fn note(depth: usize, name: String, info: &str) -> XrayNode {
+    XrayNode {
+        depth,
+        kind: String::new(),
+        name,
+        namespace: None,
+        info: info.into(),
+        health: Health::Done,
+        how: None,
+        group: None,
+        remote: None,
+    }
 }
 
 // ----- down -----
@@ -39,39 +160,32 @@ pub fn tree(root: &Value, lists: &Lists) -> Vec<XrayNode> {
 fn down(o: &Value, lists: &Lists, depth: usize, out: &mut Vec<XrayNode>) {
     out.push(node(o, depth, None));
     match kind(o) {
-        "Deployment" => {
+        "Deployment" | "Rollout" => {
             services_for(o, lists, depth + 1, out);
-            let current = revision(o);
-            let mut sets: Vec<&Value> = owned(o, &lists.replica_sets).collect();
-            sets.sort_by_key(|rs| std::cmp::Reverse(revision(rs)));
+            let mut sets: Vec<(Role, &Value)> =
+                owned(o, &lists.replica_sets).map(|rs| (role(o, rs), rs)).collect();
+            sets.sort_by_key(|(role, rs)| (*role, std::cmp::Reverse(revision(rs))));
             let mut old_empty = 0;
-            for rs in sets {
+            for (role, rs) in sets {
                 let replicas = rs["status"]["replicas"].as_i64().unwrap_or(0);
-                let is_current = revision(rs) == current;
-                if !is_current && replicas == 0 {
+                if role == Role::Old && replicas == 0 {
                     old_empty += 1;
                     continue;
                 }
                 let mut n = node(rs, depth + 1, None);
-                n.info = format!("{} ({})", n.info, if is_current { "current" } else { "old" });
+                n.info = format!("{} ({})", n.info, role.word());
                 out.push(n);
+                services_of_set(rs, lists, depth + 2, out);
                 for pod in owned(rs, &lists.pods) {
                     pod_tree(pod, depth + 2, out);
                 }
             }
             if old_empty > 0 {
-                out.push(XrayNode {
-                    depth: depth + 1,
-                    kind: String::new(),
-                    name: format!(
-                        "{old_empty} old ReplicaSet{}",
-                        if old_empty == 1 { "" } else { "s" }
-                    ),
-                    namespace: None,
-                    info: "scaled to 0".into(),
-                    health: Health::Done,
-                    how: None,
-                });
+                out.push(note(
+                    depth + 1,
+                    format!("{old_empty} old ReplicaSet{}", if old_empty == 1 { "" } else { "s" }),
+                    "scaled to 0",
+                ));
             }
         }
         "StatefulSet" | "DaemonSet" | "ReplicaSet" | "Job" => {
@@ -99,7 +213,9 @@ fn down(o: &Value, lists: &Lists, depth: usize, out: &mut Vec<XrayNode>) {
         "Service" => {
             let selector = o["spec"]["selector"].as_object();
             for pod in lists.pods.iter().filter(|p| {
-                selector.is_some_and(|s| !s.is_empty() && matches(s, &p["metadata"]["labels"]))
+                same_namespace(p, o)
+                    && selector
+                        .is_some_and(|s| !s.is_empty() && matches(s, &p["metadata"]["labels"]))
             }) {
                 pod_tree(pod, depth + 1, out);
             }
@@ -108,10 +224,89 @@ fn down(o: &Value, lists: &Lists, depth: usize, out: &mut Vec<XrayNode>) {
     }
 }
 
+/// What a ReplicaSet is to its Deployment or Rollout, in the order shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Role {
+    Current,
+    Stable,
+    Active,
+    Canary,
+    Preview,
+    Old,
+}
+
+impl Role {
+    fn word(self) -> &'static str {
+        match self {
+            Role::Current => "current",
+            Role::Stable => "stable",
+            Role::Active => "active",
+            Role::Canary => "canary",
+            Role::Preview => "preview",
+            Role::Old => "old",
+        }
+    }
+}
+
+/// The label a Rollout tells its ReplicaSets apart by; its controller adds
+/// it to the selectors of the canary, stable, active and preview Services.
+const ROLLOUT_HASH: &str = "rollouts-pod-template-hash";
+
+fn role(owner: &Value, rs: &Value) -> Role {
+    if kind(owner) == "Deployment" {
+        return if revision(rs) == revision(owner) { Role::Current } else { Role::Old };
+    }
+    let status = &owner["status"];
+    let hash = rs["metadata"]["labels"][ROLLOUT_HASH].as_str();
+    let is = |v: &Value| hash.is_some() && v.as_str() == hash;
+    let blue_green = owner["spec"]["strategy"]["blueGreen"].is_object();
+    if blue_green && is(&status["blueGreen"]["activeSelector"]) {
+        Role::Active
+    } else if !blue_green && is(&status["stableRS"]) {
+        Role::Stable
+    } else if is(&status["currentPodHash"]) {
+        if blue_green { Role::Preview } else { Role::Canary }
+    } else {
+        Role::Old
+    }
+}
+
+/// Services a Rollout points at one of its ReplicaSets.
+fn services_of_set(rs: &Value, lists: &Lists, depth: usize, out: &mut Vec<XrayNode>) {
+    let labels = &rs["spec"]["template"]["metadata"]["labels"];
+    for svc in lists.services.iter().filter(|s| same_namespace(s, rs)) {
+        if let Some(selector) = svc["spec"]["selector"].as_object()
+            && selector.contains_key(ROLLOUT_HASH)
+            && matches(selector, labels)
+        {
+            out.push(node(svc, depth, None));
+        }
+    }
+}
+
+/// A workload's pod template: a CronJob's in its Job's, and that of the
+/// Deployment or ReplicaSet a Rollout refers to instead of having its own.
+fn template<'a>(o: &'a Value, lists: &'a Lists) -> &'a Value {
+    let spec = &o["spec"];
+    match kind(o) {
+        "CronJob" => &spec["jobTemplate"]["spec"]["template"],
+        "Rollout" if !spec["template"].is_object() => {
+            let r = &spec["workloadRef"];
+            lists
+                .workloads("apps", str_of(r, "kind"))
+                .into_iter()
+                .flatten()
+                .find(|w| same_namespace(w, o) && w["metadata"]["name"] == r["name"])
+                .map_or(&Value::Null, |w| &w["spec"]["template"])
+        }
+        _ => &spec["template"],
+    }
+}
+
 /// Services selecting the workload's pods, by its pod template's labels.
 fn services_for(o: &Value, lists: &Lists, depth: usize, out: &mut Vec<XrayNode>) {
-    let labels = &o["spec"]["template"]["metadata"]["labels"];
-    for svc in &lists.services {
+    let labels = &template(o, lists)["metadata"]["labels"];
+    for svc in lists.services.iter().filter(|s| same_namespace(s, o)) {
         if let Some(selector) = svc["spec"]["selector"].as_object()
             && !selector.is_empty()
             && matches(selector, labels)
@@ -144,6 +339,8 @@ fn pod_tree(pod: &Value, depth: usize, out: &mut Vec<XrayNode>) {
                 info: state,
                 health,
                 how: None,
+                group: None,
+                remote: None,
             });
             for (kind, name, how) in container_uses(c) {
                 out.push(uses(depth + 2, kind, name, &ns, how));
@@ -226,6 +423,8 @@ fn uses(depth: usize, kind: &str, name: String, ns: &Option<String>, how: &str) 
         info: String::new(),
         health: Health::Ok,
         how: Some(how.into()),
+        group: None,
+        remote: None,
     }
 }
 
@@ -242,17 +441,14 @@ fn up(o: &Value, lists: &Lists, out: &mut Vec<XrayNode>) {
         .iter()
         .chain(&lists.stateful_sets)
         .chain(&lists.daemon_sets)
+        .chain(&lists.rollouts)
         .chain(lists.jobs.iter().filter(|j| owner_kind(j) != Some("CronJob")))
-        .chain(&lists.cron_jobs);
+        .chain(&lists.cron_jobs)
+        .filter(|w| same_namespace(w, o));
     let mut shown_pods: Vec<&str> = Vec::new();
     let mut any = false;
     for w in workloads {
-        let template = if kind(w) == "CronJob" {
-            &w["spec"]["jobTemplate"]["spec"]["template"]["spec"]
-        } else {
-            &w["spec"]["template"]["spec"]
-        };
-        let Some(how) = how(template) else { continue };
+        let Some(how) = how(&template(w, lists)["spec"]) else { continue };
         any = true;
         let pods = pods_of_workload(w, lists);
         let mut n = node(w, 1, Some(how));
@@ -271,7 +467,7 @@ fn up(o: &Value, lists: &Lists, out: &mut Vec<XrayNode>) {
             out.push(p);
         }
     }
-    for pod in &lists.pods {
+    for pod in lists.pods.iter().filter(|p| same_namespace(p, o)) {
         let pod_name = str_of(&pod["metadata"], "name");
         if shown_pods.contains(&pod_name) {
             continue;
@@ -282,15 +478,11 @@ fn up(o: &Value, lists: &Lists, out: &mut Vec<XrayNode>) {
         }
     }
     if !any {
-        out.push(XrayNode {
-            depth: 1,
-            kind: String::new(),
-            name: format!("not used by any pod in {}", namespace(o).unwrap_or_default()),
-            namespace: None,
-            info: String::new(),
-            health: Health::Done,
-            how: None,
-        });
+        out.push(note(
+            1,
+            format!("not used by any pod in {}", namespace(o).unwrap_or_default()),
+            "",
+        ));
     }
 }
 
@@ -332,7 +524,7 @@ fn uses_how(spec: &Value, kind: &str, name: &str) -> Option<String> {
 /// Jobs for a CronJob.
 fn pods_of_workload<'a>(w: &Value, lists: &'a Lists) -> Vec<&'a Value> {
     match kind(w) {
-        "Deployment" => {
+        "Deployment" | "Rollout" => {
             owned(w, &lists.replica_sets).flat_map(|rs| owned(rs, &lists.pods)).collect()
         }
         "CronJob" => owned(w, &lists.jobs).flat_map(|j| owned(j, &lists.pods)).collect(),
@@ -398,6 +590,12 @@ fn node(o: &Value, depth: usize, how: Option<String>) -> XrayNode {
             )
         }
         "Service" => (str_of(&o["spec"], "type").to_string(), Health::Ok),
+        "Rollout" => rollout_state(o),
+        "Application" => {
+            let cells = Custom::Applications.cells(o);
+            let health = table_health(Custom::Applications.columns(), &cells);
+            (format!("{} {}", cells[1], cells[2]), health)
+        }
         "PersistentVolumeClaim" => {
             let phase = str_of(s, "phase");
             (phase.to_string(), if phase == "Bound" { Health::Ok } else { Health::Error })
@@ -412,7 +610,27 @@ fn node(o: &Value, depth: usize, how: Option<String>) -> XrayNode {
         info,
         health,
         how,
+        group: matches!(kind(o), "Rollout" | "Application").then(|| "argoproj.io".into()),
+        remote: None,
     }
+}
+
+/// `2/2`, then what it is doing unless that is nothing: `2/2 Paused, step
+/// 1/4, 20%`.
+fn rollout_state(o: &Value) -> (String, Health) {
+    let cells = Custom::Rollouts.cells(o);
+    let health = table_health(Custom::Rollouts.columns(), &cells);
+    let [_, _, phase, step, weight, ready, ..] = cells.as_slice() else {
+        return (String::new(), health);
+    };
+    let mut info = ready.clone();
+    if phase != "Healthy" {
+        info.push_str(&format!(" {phase}"));
+        if step != "-" {
+            info.push_str(&format!(", step {step}, {weight}"));
+        }
+    }
+    (info, health)
 }
 
 fn pod_state(pod: &Value) -> (String, Health) {
@@ -480,8 +698,17 @@ fn matches(selector: &serde_json::Map<String, Value>, labels: &Value) -> bool {
     selector.iter().all(|(k, v)| labels[k] == *v)
 }
 
+fn same_namespace(a: &Value, b: &Value) -> bool {
+    a["metadata"]["namespace"] == b["metadata"]["namespace"]
+}
+
 fn revision(o: &Value) -> Option<i64> {
-    o["metadata"]["annotations"]["deployment.kubernetes.io/revision"].as_str()?.parse().ok()
+    let notes = &o["metadata"]["annotations"];
+    ["deployment.kubernetes.io/revision", "rollout.argoproj.io/revision"]
+        .iter()
+        .find_map(|key| notes[*key].as_str())?
+        .parse()
+        .ok()
 }
 
 fn kind(o: &Value) -> &str {
@@ -603,5 +830,144 @@ mod tests {
         let l = lists();
         let out = lines(&tree(&l.services[0], &l));
         assert_eq!(out[..2], ["Service web ClusterIP", "  Pod web-3-a 1/1 Running"]);
+    }
+
+    fn rollout(strategy: Value, status: Value) -> Lists {
+        let set = |hash: &str, n: i64, replicas: i64| {
+            json!({"kind": "ReplicaSet", "metadata": {"name": format!("web-{hash}"), "namespace": "shop",
+                "uid": hash, "ownerReferences": owner("ro"), "labels": {ROLLOUT_HASH: hash},
+                "annotations": {"rollout.argoproj.io/revision": n.to_string()}},
+                "spec": {"replicas": replicas, "template": {"metadata": {"labels": {"app": "web", ROLLOUT_HASH: hash}}}},
+                "status": {"replicas": replicas, "readyReplicas": replicas}})
+        };
+        let svc = |name: &str, selector: Value| {
+            json!({"kind": "Service", "metadata": {"name": name, "namespace": "shop"},
+                "spec": {"type": "ClusterIP", "selector": selector}})
+        };
+        Lists {
+            rollouts: vec![json!({"kind": "Rollout",
+                "metadata": {"name": "web", "namespace": "shop", "uid": "ro"},
+                "spec": {"replicas": 2, "strategy": strategy, "template": {"metadata": {"labels": {"app": "web"}},
+                    "spec": {"containers": [{"name": "app", "envFrom": [{"secretRef": {"name": "db-creds"}}]}]}}},
+                "status": status})],
+            replica_sets: vec![set("ccc", 1, 0), set("bbb", 3, 1), set("aaa", 2, 1)],
+            services: vec![
+                svc("web", json!({"app": "web"})),
+                svc("web-canary", json!({"app": "web", ROLLOUT_HASH: "bbb"})),
+            ],
+            ..Lists::default()
+        }
+    }
+
+    #[test]
+    fn a_rollout_names_its_replica_sets_and_their_services() {
+        let l = rollout(
+            json!({"canary": {"steps": [{"setWeight": 20}, {"pause": {}}]}}),
+            json!({"phase": "Paused", "readyReplicas": 2, "currentStepIndex": 1, "stableRS": "aaa", "currentPodHash": "bbb"}),
+        );
+        let out = tree(&l.rollouts[0], &l);
+        assert_eq!(
+            lines(&out),
+            [
+                "Rollout web 2/2 Paused, step 1/2, 20%",
+                "  Service web ClusterIP",
+                "  ReplicaSet web-aaa 1/1 (stable)",
+                "  ReplicaSet web-bbb 1/1 (canary)",
+                "    Service web-canary ClusterIP",
+                "  1 old ReplicaSet scaled to 0",
+            ]
+        );
+        assert_eq!((out[0].health, out[0].group.as_deref()), (Health::Warn, Some("argoproj.io")));
+
+        let l = rollout(
+            json!({"blueGreen": {}}),
+            json!({"phase": "Healthy", "readyReplicas": 2, "blueGreen": {"activeSelector": "aaa"}, "currentPodHash": "bbb"}),
+        );
+        let out = lines(&tree(&l.rollouts[0], &l));
+        assert_eq!(out[0], "Rollout web 2/2");
+        assert_eq!(
+            out[2..4],
+            ["  ReplicaSet web-aaa 1/1 (active)", "  ReplicaSet web-bbb 1/1 (preview)"]
+        );
+    }
+
+    #[test]
+    fn a_secret_is_used_by_a_rollout_and_by_one_that_refers_to_a_deployment() {
+        let mut l = rollout(json!({"canary": {}}), json!({"phase": "Healthy"}));
+        l.deployments = lists().deployments;
+        l.rollouts.push(json!({"kind": "Rollout",
+            "metadata": {"name": "refers", "namespace": "shop", "uid": "ro2"},
+            "spec": {"replicas": 0, "workloadRef": {"apiVersion": "apps/v1", "kind": "Deployment", "name": "web"}},
+            "status": {"phase": "Healthy"}}));
+        let secret =
+            json!({"kind": "Secret", "metadata": {"name": "db-creds", "namespace": "shop"}});
+        let out = lines(&tree(&secret, &l));
+        assert!(out.contains(&"  Rollout web 0 pods (scaled to 0) [envFrom]".into()), "{out:?}");
+        assert!(out.contains(&"  Rollout refers 0 pods (scaled to 0) [envFrom]".into()), "{out:?}");
+    }
+
+    #[test]
+    fn objects_of_another_namespace_are_not_linked() {
+        let mut l = lists();
+        for o in l.services.iter_mut().chain(&mut l.pods).chain(&mut l.deployments) {
+            let mut other = o.clone();
+            other["metadata"]["namespace"] = "other".into();
+            other["metadata"]["uid"] = "other".into();
+            *o = other;
+        }
+        let here = lists();
+        let deploy = tree(&here.deployments[0], &l);
+        assert!(deploy.iter().all(|n| n.kind != "Service"));
+        assert_eq!(tree(&here.services[0], &l).len(), 1);
+        let secret =
+            json!({"kind": "Secret", "metadata": {"name": "db-creds", "namespace": "shop"}});
+        assert_eq!(lines(&tree(&secret, &l))[1..], ["  not used by any pod in shop"]);
+    }
+
+    fn application(destination: Value) -> Value {
+        json!({"kind": "Application", "metadata": {"name": "shop", "namespace": "argocd"},
+        "spec": {"destination": destination},
+        "status": {"sync": {"status": "OutOfSync"}, "health": {"status": "Healthy"}, "resources": [
+            {"group": "apps", "kind": "Deployment", "namespace": "shop", "name": "web", "status": "OutOfSync", "health": {"status": "Healthy"}},
+            {"kind": "Service", "namespace": "shop", "name": "web", "status": "Synced", "health": {"status": "Healthy"}},
+            {"kind": "ConfigMap", "namespace": "conf", "name": "settings", "status": "OutOfSync", "health": {"status": "Missing"}},
+            {"group": "argoproj.io", "kind": "Application", "namespace": "argocd", "name": "child", "status": "Synced"},
+            {"group": "rbac.authorization.k8s.io", "kind": "ClusterRole", "name": "reader", "status": "Synced"}
+        ]}})
+    }
+
+    #[test]
+    fn an_app_goes_down_to_what_it_manages_and_its_workloads_to_theirs() {
+        let l = lists();
+        let app = application(json!({"server": "https://kubernetes.default.svc"}));
+        assert_eq!(app_namespaces(&app), ["shop"], "only where its workloads are");
+        let out = tree(&app, &l);
+        let text = lines(&out);
+        assert_eq!(text[0], "Application shop OutOfSync Healthy");
+        assert_eq!(text[1], "  Deployment web 1/1, OutOfSync");
+        assert_eq!(out[1].health, Health::Warn);
+        assert_eq!(text[4], "      Pod web-3-a 1/1 Running");
+        assert_eq!(
+            text[10..],
+            [
+                "  Service web Synced Healthy",
+                "  ConfigMap settings OutOfSync Missing",
+                "  Application child Synced",
+                "  ClusterRole reader Synced",
+            ]
+        );
+        assert!(out.iter().all(|n| n.remote.is_none()));
+    }
+
+    #[test]
+    fn an_app_on_another_cluster_never_shows_this_ones_objects() {
+        let app = application(json!({"name": "prod-eu"}));
+        assert!(app_namespaces(&app).is_empty());
+        let out = tree(&app, &lists());
+        assert_eq!(lines(&out)[0], "Application shop OutOfSync Healthy · on cluster prod-eu");
+        assert_eq!(lines(&out)[1], "  Deployment web OutOfSync Healthy");
+        assert_eq!(out.len(), 6);
+        assert!(out[0].remote.is_none(), "the app itself is here");
+        assert!(out[1..].iter().all(|n| n.remote.as_deref() == Some("prod-eu")));
     }
 }

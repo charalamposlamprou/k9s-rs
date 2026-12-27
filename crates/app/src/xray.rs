@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 
 use model::feed::{ObjectRef, Scope, XrayNode};
+use model::kinds::KindInfo;
 
 use crate::keys::{Code, Key};
 use crate::{App, Effect, Id, TextKind, View, layout};
@@ -20,6 +21,8 @@ const LINKED: [&str; 8] = [
     "cronjobs",
 ];
 
+const ARGO: &str = "argoproj.io";
+
 /// What `enter` opens on a line: what it does in the kind's own table, or
 /// the YAML of what has nothing under it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,6 +30,8 @@ pub(crate) enum Opens {
     Logs,
     Containers,
     Pods,
+    /// An Argo CD app's.
+    Resources,
     Yaml,
 }
 
@@ -36,6 +41,7 @@ impl Opens {
             Opens::Logs => "Logs",
             Opens::Containers => "Containers",
             Opens::Pods => "Pods",
+            Opens::Resources => "Resources",
             Opens::Yaml => "YAML",
         }
     }
@@ -103,17 +109,31 @@ impl XrayView {
         self.shown.get(self.selected).map(|(i, _)| &self.nodes[*i])
     }
 
-    /// What `enter` opens on the cursor's line; `None` on a note.
+    /// What `enter` opens on the cursor's line; `None` on a note and on what
+    /// is in another cluster.
     pub(crate) fn opens(&self) -> Option<Opens> {
-        Some(match self.selected_node()?.kind.as_str() {
-            "" => return None,
+        let node = self.selected_node()?;
+        if node.kind.is_empty() || node.remote.is_some() {
+            return None;
+        }
+        // A CRD may share a built-in kind's name (Knative has a Service).
+        if !matches!(node.group.as_deref(), None | Some("" | "apps" | "batch" | ARGO)) {
+            return Some(Opens::Yaml);
+        }
+        Some(match node.kind.as_str() {
             "Container" | "Init container" => Opens::Logs,
             "Pod" => Opens::Containers,
-            "Deployment" | "StatefulSet" | "DaemonSet" | "ReplicaSet" | "Job" | "Service" => {
-                Opens::Pods
-            }
+            "Deployment" | "StatefulSet" | "DaemonSet" | "ReplicaSet" | "Job" | "Service"
+            | "Rollout" => Opens::Pods,
+            "Application" => Opens::Resources,
             _ => Opens::Yaml,
         })
+    }
+
+    /// The cursor is on an app whose own tree this isn't.
+    pub(crate) fn on_other_app(&self) -> bool {
+        let is_root = self.name.is_some() && self.selected_node().is_some_and(|n| n.depth == 0);
+        self.opens() == Some(Opens::Resources) && !is_root
     }
 
     /// The crumb's title: `xray(deployments/web)`.
@@ -161,7 +181,8 @@ impl XrayView {
             let under = above.last().map_or("", |&a| paths[a].as_str());
             let namespace = n.namespace.as_deref().unwrap_or_default();
             let how = n.how.as_deref().unwrap_or_default();
-            paths.push(format!("{under}\n{} {namespace}/{} {how}", n.kind, n.name));
+            let group = n.group.as_deref().unwrap_or_default();
+            paths.push(format!("{under}\n{} {group} {namespace}/{} {how}", n.kind, n.name));
             above.push(i);
         }
         self.shown.iter().map(|(i, _)| std::mem::take(&mut paths[*i])).collect()
@@ -272,7 +293,8 @@ impl App {
             return vec![];
         }
         let (kind, ns, name) = (kind.qualified(), row.namespace.clone(), row.name.clone());
-        self.push_xray(kind, ns, Some(name))
+        let deploys_to = row.deploys_to.clone();
+        self.push_xray(kind, ns, Some(name), deploys_to)
     }
 
     /// `:xray <kind> [<namespace>|all]`.
@@ -294,24 +316,42 @@ impl App {
             Some(ns) => Some(ns.to_string()),
             None => self.namespace.clone(),
         };
-        self.push_xray(info.qualified(), namespace, None)
+        self.push_xray(info.qualified(), namespace, None, None)
     }
 
+    /// `deploys_to`: the namespace an app deploys into, if known.
     fn push_xray(
         &mut self,
         kind: String,
         namespace: Option<String>,
         name: Option<String>,
+        deploys_to: Option<String>,
     ) -> Vec<Effect> {
         let id = self.next_id();
         let find = |name: &str| self.registry.kinds().iter().find(|k| k.group_matches(name));
+        let argo =
+            |name: &str| self.registry.kinds().iter().find(|k| k.group == ARGO && k.plural == name);
         let scope = Scope { namespace: namespace.clone(), ..Scope::default() };
-        let mut watches: Vec<_> =
-            LINKED.iter().filter_map(|k| Some((find(k)?.clone(), scope.clone()))).collect();
-        let mut partial = watches.len() < LINKED.len();
+        let is_app = argo("applications").is_some_and(|k| k.qualified() == kind);
+        // An app's workloads are in the namespaces its status names, which
+        // only the read knows: what it deploys into is watched, the rest
+        // read again every so often.
+        let linked = match (is_app, deploys_to) {
+            (false, _) => Some(scope.clone()),
+            (true, None) => None,
+            (true, to) => Some(Scope { namespace: to, ..Scope::default() }),
+        };
+        let mut watches = Vec::new();
+        let mut partial = is_app;
+        if let Some(linked) = linked {
+            watches.extend(LINKED.iter().filter_map(|k| Some((find(k)?.clone(), linked.clone()))));
+            partial |= watches.len() < LINKED.len();
+            watches.extend(argo("rollouts").map(|k| (k.clone(), linked)));
+        }
         // What the tree starts from, when that isn't one of them.
-        if !LINKED.contains(&kind.split('.').next().unwrap_or_default()) {
-            match find(&kind).filter(|_| kind != "secrets") {
+        if !watches.iter().any(|(k, _)| k.qualified() == kind) {
+            let root = if is_app { argo("applications") } else { find(&kind) };
+            match root.filter(|_| kind != "secrets") {
                 Some(k) => {
                     let fields = name.as_ref().map(|n| format!("metadata.name={n}"));
                     watches.push((k.clone(), Scope { fields, ..scope }));
@@ -355,6 +395,22 @@ impl App {
                 v.scroll = v.selected + 1 - rows;
             }
         };
+        let opens = matches!(
+            (key.code, key.ctrl),
+            (Code::Enter, _) | (Code::Char('d' | 'y' | 'X' | 'x' | 'l'), false)
+        );
+        // An object of that name here would be another one.
+        if let Some(n) = view.selected_node().filter(|_| opens)
+            && let Some(cluster) = &n.remote
+        {
+            let path = match &n.namespace {
+                Some(ns) => format!("{} {ns}/{}", n.kind, n.name),
+                None => format!("{} {}", n.kind, n.name),
+            };
+            let why = format!("{path} is in cluster {cluster}: not opened here");
+            self.flash_warn(why);
+            return vec![];
+        }
         match (key.code, key.ctrl) {
             (Code::Up, _) | (Code::Char('k'), false) => {
                 moved(view, view.selected.saturating_sub(1))
@@ -375,6 +431,11 @@ impl App {
             (Code::Char('d'), false) => return self.xray_text(TextKind::Describe),
             (Code::Char('y'), false) => return self.xray_text(TextKind::Yaml),
             (Code::Char('X'), false) => return self.xray_text(TextKind::Explain),
+            (Code::Char('x'), false) if view.on_other_app() => {
+                let Some(node) = view.selected_node() else { return vec![] };
+                let (ns, name) = (node.namespace.clone(), node.name.clone());
+                return self.push_xray(format!("applications.{ARGO}"), ns, Some(name), None);
+            }
             (Code::Char('l'), false) => return self.xray_logs(),
             (Code::Esc, _) if !view.filter.is_empty() => view.set_filter(""),
             (Code::Esc, _) if view.faults => {
@@ -400,11 +461,25 @@ impl App {
                 name,
                 crate::ContainerUse::List,
             ),
-            Opens::Pods => match self.registry.by_kind(&node.kind).cloned() {
+            Opens::Pods => match self.xray_node_kind(node).cloned() {
                 Some(kind) => self.open_pods_of(&kind, namespace, name),
                 None => vec![],
             },
+            Opens::Resources => {
+                let kind = format!("applications.{ARGO}");
+                self.open_app_resources(ObjectRef { kind, namespace, name })
+            }
             Opens::Yaml => self.xray_text(TextKind::Yaml),
+        }
+    }
+
+    /// The kind of a line, as the cluster serves it.
+    fn xray_node_kind(&self, node: &XrayNode) -> Option<&KindInfo> {
+        match &node.group {
+            Some(group) => {
+                self.registry.kinds().iter().find(|k| k.kind == node.kind && k.group == *group)
+            }
+            None => self.registry.by_kind(&node.kind),
         }
     }
 
@@ -423,7 +498,7 @@ impl App {
     fn xray_text(&mut self, kind: TextKind) -> Vec<Effect> {
         let Some(View::Xray(view)) = self.stack.last() else { return vec![] };
         let Some(node) = view.selected_node() else { return vec![] };
-        let Some(info) = self.registry.by_kind(&node.kind) else { return vec![] };
+        let Some(info) = self.xray_node_kind(node) else { return vec![] };
         let object = ObjectRef {
             kind: info.qualified(),
             namespace: if info.namespaced { node.namespace.clone() } else { None },
@@ -447,6 +522,7 @@ pub(crate) fn xray_kind(plural: &str, group: &str) -> bool {
         ),
         "apps" => matches!(plural, "deployments" | "statefulsets" | "daemonsets" | "replicasets"),
         "batch" => matches!(plural, "jobs" | "cronjobs"),
+        ARGO => matches!(plural, "rollouts" | "applications"),
         _ => false,
     }
 }
@@ -465,6 +541,8 @@ mod tests {
             info: String::new(),
             health,
             how: None,
+            group: None,
+            remote: None,
         }
     }
 
