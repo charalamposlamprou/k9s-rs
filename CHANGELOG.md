@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.8.21] - 2026-12-27
+
 ### Changed
 - Describe of a pod shows what matters first: node, status and IP, then each
   container with its state, last exit, restarts, requests, limits and
@@ -558,7 +560,8 @@ All notable changes to this project are documented here. The format follows
   that carry response bodies or headers are capped whatever `K9SRS_LOG`
   says.
 
-[Unreleased]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.20...HEAD
+[Unreleased]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.21...HEAD
+[0.8.21]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.20...v0.8.21
 [0.8.20]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.19...v0.8.20
 [0.8.19]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.18...v0.8.19
 [0.8.18]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.17...v0.8.18
