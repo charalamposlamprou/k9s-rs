@@ -2,13 +2,13 @@
 source: crates/ui/src/tests.rs
 expression: text(&render(&app))
 ---
- Context:  kind-dev  <0> all          <d>      Describe  <:>      Command       
- Cluster:  kind-dev  <1> shop         <y>      YAML      </>      Filter        
- User:     kind-dev  <2> default      <E>      Events    <?>      Help          
+ Context:  kind-dev  <0> all          <enter>  Pods      <?>      All keys      
+ Cluster:  kind-dev  <1> shop         <d>      Describe  <:>      Command       
+ User:     kind-dev  <2> default      <y>      YAML      </>      Filter        
  k9s-rs:   0.1.0     <3> kube-system  <s>      Scale     <ctrl-z> Faults        
  K8s Rev:  v1.31.0   <4> monitoring   <r>      Restart   <esc>    Back          
- CPU:      12%       <5> jobs         <ctrl-d> Delete    <ctrl-c> Quit          
- MEM:      41%                                                                  
+ CPU:      12%       <5> jobs         <ctrl-l> Rollback  <ctrl-c> Quit          
+ MEM:      41%                        <h>      History                          
 ┌──────────────────────────── Deployments(shop)[3] ────────────────────────────┐
 │ NAME↑  READY  UP-TO-DATE  AVAILABLE  AGE                                     │
 │ api    2/2    2           2          3h                                      │

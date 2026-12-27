@@ -4,21 +4,14 @@ use crate::testing::{demo_app, find, render, text};
 
 #[test]
 fn header_gives_way_logo_first_then_more_actions_then_globals_then_actions() {
-    // Demo widths: context 21, namespaces 17, actions 19 and 18, globals 18,
-    // logo 25.
     let at = |w: u16| text(&render(&demo_app(w, 24)));
-    let all = at(118);
-    assert!(all.contains("| |_/ _") && all.contains("<ctrl-c>") && all.contains("<ctrl-d>"));
-    assert!(all.contains("<ctrl-k>") && all.contains("<space>"));
-    let no_logo = at(117);
-    assert!(!no_logo.contains("| |_/ _") && no_logo.contains("<ctrl-k>"));
-    assert!(at(93).contains("<ctrl-k>"));
-    let one_column = at(92);
-    assert!(!one_column.contains("<ctrl-k>") && one_column.contains("<ctrl-c>"));
-    let no_globals = at(74);
-    assert!(!no_globals.contains("<ctrl-c>") && no_globals.contains("<ctrl-d>"));
-    let no_actions = at(56);
-    assert!(!no_actions.contains("<ctrl-d>") && no_actions.contains("User:"));
+    // The narrowest screen each is still on.
+    let until = |what: &str| (37..=200).find(|&w| at(w).contains(what)).expect("shown at 200");
+    let widths = ["| |_/ _", "<space>", "<ctrl-k>", "<ctrl-c>", "<d>", "User:"].map(until);
+    assert!(widths.is_sorted_by(|a, b| a >= b), "{widths:?}");
+    let [logo, third, second, globals, actions, _] = widths;
+    assert!(logo > third && third > second && second > globals && globals > actions, "{widths:?}");
+    assert!(globals <= 80, "the keys and `?` both fit the smallest terminal: {widths:?}");
     let tiny = at(37);
     assert!(!tiny.contains("User:") && !tiny.contains("CPU:"));
     assert!(tiny.contains("Context:") && tiny.contains("K8s Rev:") && tiny.contains("<0> all"));
@@ -48,6 +41,7 @@ fn header_colours() {
     assert_eq!(b[(x, y)].fg, Color::Indexed(33));
     let (x, y) = find(&b, "Describe").unwrap();
     assert_eq!(b[(x, y)].fg, Color::Reset, "labels use the default fg");
+    let b = render(&demo_app(160, 30));
     let (x, y) = find(&b, "| |_/").unwrap();
     assert_eq!(b[(x, y)].fg, Color::Indexed(214));
     assert_eq!(b[(0, 0)].bg, Color::Reset, "no background fill");
@@ -745,5 +739,141 @@ mod logs_json {
         assert!(t.contains("[json]") && t.contains("WARN slow upstream ms=1200"), "{t}");
         let (x, y) = find(&b, "WARN slow upstream").unwrap();
         assert_eq!(b[(x, y)].fg, Color::Indexed(214));
+    }
+}
+
+/// The keys the header names against what the keys do, for every kind.
+mod keys {
+    use app::keys::{Code, Key};
+    use app::{App, Effect, Event};
+    use cluster::fake;
+    use model::feed::WatchEvent;
+    use model::kinds::KindInfo;
+    use model::table::Row;
+
+    use crate::testing::{chars, demo_with, render, text};
+
+    /// Letters and controls that act on a row, not those that move or sort.
+    const PLAIN: &str = "abcdefhilmnopqrstuvwxyzDEFJRX";
+    const CTRL: &str = "adhklnoprtuwxy";
+
+    fn kinds() -> Vec<KindInfo> {
+        let mut kinds = fake::builtin_kinds();
+        let like = kinds.iter().find(|k| k.plural == "configmaps").unwrap().clone();
+        for (group, kind, plural, namespaced, scale) in [
+            ("apps", "DaemonSet", "daemonsets", true, false),
+            ("apps", "ReplicaSet", "replicasets", true, true),
+            ("", "ServiceAccount", "serviceaccounts", true, false),
+            ("", "PersistentVolume", "persistentvolumes", false, false),
+            ("networking.k8s.io", "Ingress", "ingresses", true, false),
+            ("rbac.authorization.k8s.io", "ClusterRole", "clusterroles", false, false),
+            (
+                "apiextensions.k8s.io",
+                "CustomResourceDefinition",
+                "customresourcedefinitions",
+                false,
+                false,
+            ),
+            ("monitoring.coreos.com", "Prometheus", "prometheuses", true, true),
+            // A CRD that shares a built-in's name has none of its keys.
+            ("example.com", "Node", "nodes", true, false),
+            ("example.com", "Service", "services", true, false),
+        ] {
+            kinds.push(KindInfo {
+                group: group.into(),
+                kind: kind.into(),
+                plural: plural.into(),
+                short_names: vec![],
+                namespaced,
+                subresources: if scale { vec!["scale".into()] } else { vec![] },
+                ..like.clone()
+            });
+        }
+        kinds
+    }
+
+    /// The kind's table with one row, which has an owner.
+    fn open(kind: &KindInfo, readonly: bool, width: u16, height: u16) -> App {
+        let (mut app, _) = demo_with(width, height);
+        app.readonly = readonly;
+        app.update(Event::Discovered(Ok(kinds())));
+        for key in chars(&format!(":{}", kind.qualified())) {
+            app.update(Event::Key(key));
+        }
+        let effects = app.update(Event::Key(Key::new(Code::Enter)));
+        let watch = effects.iter().find_map(|e| match e {
+            Effect::Watch { id, .. } => Some(*id),
+            _ => None,
+        });
+        let id = watch.unwrap_or_else(|| panic!("{} opens no watch", kind.qualified()));
+        app.update(Event::Watch(id, WatchEvent::Columns(vec!["NAME".into()])));
+        let name =
+            if kind.plural == "customresourcedefinitions" { "nodes.example.com" } else { "one" };
+        let namespace = kind.namespaced.then(|| "shop".into());
+        let mut row = Row::new("uid-1", namespace, name, vec![name.into()]);
+        row.owner = Some(("Deployment".into(), "web".into()));
+        app.update(Event::Watch(id, WatchEvent::Replace(vec![row])));
+        app
+    }
+
+    fn acts(kind: &KindInfo, readonly: bool, key: Key) -> bool {
+        let mut app = open(kind, readonly, 120, 30);
+        let depth = app.stack.len();
+        let effects = app.update(Event::Key(key));
+        !effects.is_empty()
+            || app.dialog.is_some()
+            || app.stack.len() != depth
+            || app.top_table().is_some_and(|t| t.table.marked().next().is_some())
+    }
+
+    #[test]
+    fn every_kind_names_the_keys_that_act_on_it_and_no_other() {
+        for (kind, readonly) in kinds().iter().flat_map(|k| [(k, false), (k, true)]) {
+            let what = format!("{}, read-only {readonly}", kind.qualified());
+            let hints = open(kind, readonly, 120, 30).view_hints();
+            let mut named: Vec<String> = hints.iter().map(|(k, _)| k.to_string()).collect();
+            let mut act: Vec<String> = PLAIN
+                .chars()
+                .filter(|&c| c != 'q' && acts(kind, readonly, Key::char(c)))
+                .map(|c| if c == 'F' { "shift-f".into() } else { c.to_string() })
+                .collect();
+            let ctrl = CTRL.chars().filter(|&c| acts(kind, readonly, Key::ctrl(c)));
+            act.extend(ctrl.map(|c| format!("ctrl-{c}")));
+            for (name, key) in [("enter", Key::new(Code::Enter)), ("space", Key::char(' '))] {
+                if acts(kind, readonly, key) {
+                    act.push(name.into());
+                }
+            }
+            named.sort();
+            act.sort();
+            assert_eq!(named, act, "{what}: named, then what acts");
+
+            // All on screen where there is room, and all in `?` where not.
+            let wide = text(&render(&open(kind, readonly, 160, 40)));
+            let mut app = open(kind, readonly, 80, 24);
+            app.update(Event::Key(Key::char('?')));
+            let Some(app::View::Text(help)) = app.top() else { panic!("help") };
+            for (key, label) in &hints {
+                assert!(wide.contains(&format!("<{key}>")), "{what}: {key} at 160\n{wide}");
+                let line = format!("  {key:<14} {label}");
+                assert!(help.lines.contains(&line), "{what}: {key} in ?");
+            }
+        }
+    }
+
+    #[test]
+    fn the_digits_show_only_where_they_do_something() {
+        let kinds = kinds();
+        let digits = |plural: &str| {
+            let kind = kinds.iter().find(|k| k.plural == plural).unwrap();
+            !open(kind, false, 120, 30).digit_hints().is_empty()
+        };
+        assert!(digits("pods") && digits("ingresses"));
+        assert!(!digits("persistentvolumes") && !digits("clusterroles"));
+        let kind = kinds.iter().find(|k| k.plural == "secrets").unwrap();
+        let mut app = open(kind, false, 120, 30);
+        app.update(Event::Key(Key::char('d')));
+        assert!(app.digit_hints().is_empty(), "a describe has no namespaces to switch");
+        assert!(!text(&render(&app)).contains("<ctrl-z>"), "nor faults to filter");
     }
 }

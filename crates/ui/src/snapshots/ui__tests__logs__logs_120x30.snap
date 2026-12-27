@@ -2,13 +2,13 @@
 source: crates/ui/src/tests.rs
 expression: "text(&render(&logs_of_web(120, 30, \"\")))"
 ---
- Context:  kind-dev  <0> all          <f>  Pause       <:>      Command                          _   ___                
- Cluster:  kind-dev  <1> shop         <w>  Wrap        </>      Filter                          | |_/ _ \ ___   _ _ ___ 
- User:     kind-dev  <2> default      <t>  Timestamps  <?>      Help                            | / /\_, (_-<__| '_(_-< 
- k9s-rs:   0.1.0     <3> kube-system  <p>  Previous    <ctrl-z> Faults                          |_\_\ /_//__/__|_| /__/ 
- K8s Rev:  v1.31.0   <4> monitoring   <↑↓> Scroll      <esc>    Back                                                    
- CPU:      12%       <5> jobs                          <ctrl-c> Quit                                                    
- MEM:      41%                                                                                                          
+ Context:  kind-dev  <0> tail      <f>  Pause       <?>      All keys                            _   ___                
+ Cluster:  kind-dev  <1> last 1m   <w>  Wrap        <:>      Command                            | |_/ _ \ ___   _ _ ___ 
+ User:     kind-dev  <2> last 5m   <t>  Timestamps  </>      Filter                             | / /\_, (_-<__| '_(_-< 
+ k9s-rs:   0.1.0     <3> last 15m  <p>  Previous    <esc>    Back                               |_\_\ /_//__/__|_| /__/ 
+ K8s Rev:  v1.31.0   <4> last 1h   <!>  Warnings    <ctrl-c> Quit                                                       
+ CPU:      12%       <5> last 6h   <J>  JSON                                                                            
+ MEM:      41%                     <↑↓> Scroll                                                                          
 ┌────────────────────────────────────── Logs(shop/web-5f6d8c-7tq9b:web)[follow] ───────────────────────────────────────┐
 │ INFO starting nginx                                                                                                  │
 │ INFO listening on :80                                                                                                │

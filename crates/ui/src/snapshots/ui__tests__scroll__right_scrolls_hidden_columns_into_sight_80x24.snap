@@ -2,13 +2,13 @@
 source: crates/ui/src/tests.rs
 expression: t
 ---
- Context:  kind-dev  <0> all          <d>      Describe  <:>      Command       
- Cluster:  kind-dev  <1> shop         <y>      YAML      </>      Filter        
- User:     kind-dev  <2> default      <l>      Logs      <?>      Help          
- k9s-rs:   0.1.0     <3> kube-system  <s>      Shell     <ctrl-z> Faults        
- K8s Rev:  v1.31.0   <4> monitoring   <E>      Events    <esc>    Back          
- CPU:      12%       <5> jobs         <ctrl-d> Delete    <ctrl-c> Quit          
- MEM:      41%                                                                  
+ Context:  kind-dev  <0> all          <enter>  Containers  <?>      All keys    
+ Cluster:  kind-dev  <1> shop         <d>      Describe    <:>      Command     
+ User:     kind-dev  <2> default      <y>      YAML        </>      Filter      
+ k9s-rs:   0.1.0     <3> kube-system  <l>      Logs        <ctrl-z> Faults      
+ K8s Rev:  v1.31.0   <4> monitoring   <s>      Shell       <esc>    Back        
+ CPU:      12%       <5> jobs         <X>      Explain     <ctrl-c> Quit        
+ MEM:      41%                        <ctrl-d> Delete                           
 ┌─────────────────────────────── Pods(shop)[12] ───────────────────────────────┐
 │‹NAME↑                  IP           NODE          AGE                        │
 │ api-7f9c6d-2xk4q       10.244.0.12  kind-worker   3h                         │

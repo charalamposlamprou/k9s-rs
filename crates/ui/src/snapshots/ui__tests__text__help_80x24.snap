@@ -2,27 +2,27 @@
 source: crates/ui/src/tests.rs
 expression: text(&render(&app))
 ---
- Context:  kind-dev  <0> all          <↑↓>   Scroll  <:>      Command           
- Cluster:  kind-dev  <1> shop         <home> Top     </>      Filter            
- User:     kind-dev  <2> default      <end>  Bottom  <?>      Help              
- k9s-rs:   0.1.0     <3> kube-system  <c>    Copy    <ctrl-z> Faults            
- K8s Rev:  v1.31.0   <4> monitoring                  <esc>    Back              
- CPU:      12%       <5> jobs                        <ctrl-c> Quit              
+ Context:  kind-dev  <c>    Copy    <?>      All keys    _   ___                
+ Cluster:  kind-dev  <↑↓>   Scroll  <:>      Command    | |_/ _ \ ___   _ _ ___ 
+ User:     kind-dev  <home> Top     </>      Filter     | / /\_, (_-<__| '_(_-< 
+ k9s-rs:   0.1.0     <end>  Bottom  <esc>    Back       |_\_\ /_//__/__|_| /__/ 
+ K8s Rev:  v1.31.0                  <ctrl-c> Quit                               
+ CPU:      12%                                                                  
  MEM:      41%                                                                  
 ┌──────────────────────────────────── Help ────────────────────────────────────┐
-│ Tables                                                                       │
-│   enter          open: a workload's pods, a pod's containers, a node's pods  │
-│   d  y           describe, YAML                                              │
-│   l  p           logs, previous logs of a pod                                │
-│   s              shell into a pod's container; elsewhere scale               │
-│   E              events about the object                                     │
-│   X              explain: what is wrong with it, worst first (r refreshes)   │
-│   e              edit in $KUBE_EDITOR, $EDITOR or vi (a refusal reopens it)  │
-│   J              jump to the owner (pod to replica set to deployment)        │
-│   shift-f        port-forward a pod or service; :pf lists, ctrl-d stops      │
-│   /<regex>       filter;  /!x  hides matches;  /-f x  fuzzy names            │
-│   /-l app=web    label selector, sent to the server (esc clears it)          │
-│   ctrl-z         faults only                                                 │
-│   N A S P C M    sort by name, age, status, namespace, CPU, memory           │
+│ Here (pods)                                                                  │
+│   enter          Containers                                                  │
+│   d              Describe                                                    │
+│   y              YAML                                                        │
+│   l              Logs                                                        │
+│   s              Shell                                                       │
+│   X              Explain                                                     │
+│   ctrl-d         Delete                                                      │
+│   x              Xray                                                        │
+│   E              Events                                                      │
+│   e              Edit                                                        │
+│   p              Prev logs                                                   │
+│   shift-f        Forward                                                     │
+│   ctrl-k         Kill                                                        │
 └──────────────────────────────────────────────────────────────────────────────┘
  <pods> <help>                                   </> filter <c> copy <esc> back

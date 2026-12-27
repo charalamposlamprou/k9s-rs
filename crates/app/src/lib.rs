@@ -1323,13 +1323,15 @@ impl App {
     pub fn view_hints(&self) -> Vec<(&'static str, &'static str)> {
         match self.stack.last() {
             Some(View::Table(t)) => match &t.source {
-                Source::Contexts => vec![("enter", "Switch")],
-                Source::Forwards => vec![("ctrl-d", "Stop")],
-                Source::History { .. } => vec![("c", "Copy images")],
-                Source::Helm { .. } => vec![("enter", "History")],
-                Source::CanI { .. } => vec![],
+                Source::Contexts => vec![("enter", "Switch"), ("c", "Copy"), ("space", "Mark")],
+                Source::Forwards => vec![("ctrl-d", "Stop"), ("c", "Copy"), ("space", "Mark")],
+                Source::History { .. } => vec![("c", "Copy images"), ("space", "Mark")],
+                Source::Helm { .. } => {
+                    vec![("enter", "History"), ("r", "Refresh"), ("c", "Copy"), ("space", "Mark")]
+                }
+                Source::CanI { .. } => vec![("c", "Copy"), ("space", "Mark")],
                 Source::AppHistory { .. } => {
-                    vec![("c", "Copy compare link"), ("C", "Copy commit link")]
+                    vec![("c", "Copy compare link"), ("C", "Copy commit link"), ("space", "Mark")]
                 }
                 Source::AppResources { .. } => {
                     let mut hints = vec![
@@ -1338,13 +1340,20 @@ impl App {
                         ("d", "Describe"),
                         ("y", "YAML"),
                         ("X", "Explain"),
-                        ("l", "Logs"),
                     ];
+                    let row = t.table.selected();
+                    if row.is_some_and(|r| r.cells.first().is_some_and(|k| k == "Pod")) {
+                        hints.push(("l", "Logs"));
+                    }
                     if !on_rollout(t) {
                         hints.push(("r", "Refresh"));
                     } else if !self.readonly {
-                        hints.push(("r", "Retry"));
+                        hints.extend(ROLLOUT_KEYS);
                     }
+                    if app_history_here(t) {
+                        hints.push(("h", "History"));
+                    }
+                    hints.extend([("c", "Copy"), ("space", "Mark")]);
                     hints
                 }
                 Source::HelmHistory { .. } => {
@@ -1354,94 +1363,24 @@ impl App {
                         ("v", "Values"),
                         ("D", "Compare"),
                         ("c", "Copy revision"),
+                        ("space", "Mark"),
+                        ("r", "Refresh"),
                     ]
                 }
-                Source::Containers { purpose: ContainerUse::Logs, .. } => vec![("enter", "Logs")],
-                Source::Containers { purpose: ContainerUse::PreviousLogs, .. } => {
-                    vec![("enter", "Prev logs")]
-                }
-                Source::Containers { purpose: ContainerUse::Shell, .. } => vec![("enter", "Shell")],
-                Source::Containers { purpose: ContainerUse::List, .. } => {
-                    let mut hints = vec![("enter", "Logs"), ("p", "Prev logs")];
+                Source::Containers { purpose, .. } => {
+                    let enter = match purpose {
+                        ContainerUse::Logs | ContainerUse::List => "Logs",
+                        ContainerUse::PreviousLogs => "Prev logs",
+                        ContainerUse::Shell => "Shell",
+                    };
+                    let mut hints = vec![("enter", enter), ("l", "Logs"), ("p", "Prev logs")];
                     if !self.readonly {
                         hints.push(("s", "Shell"));
                     }
+                    hints.extend([("c", "Copy"), ("space", "Mark")]);
                     hints
                 }
-                Source::Kind { kind, .. }
-                    if kind.plural == "namespaces" && kind.group.is_empty() =>
-                {
-                    vec![("enter", "Use"), ("d", "Describe"), ("y", "YAML")]
-                }
-                Source::Kind { kind, .. } => {
-                    let mut hints = vec![("d", "Describe"), ("y", "YAML")];
-                    if is_pods(kind) {
-                        hints.push(("l", "Logs"));
-                        if !self.readonly {
-                            hints.push(("s", "Shell"));
-                        }
-                    }
-                    if kind.plural != "events" {
-                        hints.push(("E", "Events"));
-                    }
-                    if !self.readonly && kind.scalable() {
-                        hints.push(("s", "Scale"));
-                    }
-                    if !self.readonly && kind.restartable() {
-                        hints.push(("r", "Restart"));
-                    }
-                    if !self.readonly
-                        && kind.plural == "persistentvolumeclaims"
-                        && kind.group.is_empty()
-                    {
-                        hints.push(("b", "Browse"));
-                    }
-                    if !self.readonly && kind.plural == "cronjobs" && kind.group == "batch" {
-                        hints.push(("t", "Trigger"));
-                    }
-                    if !self.readonly && kind.plural == "nodes" && kind.group.is_empty() {
-                        hints.push(("u", "Cordon"));
-                        hints.push(("r", "Drain"));
-                    }
-                    if !self.readonly && kind.can("delete") {
-                        hints.push(("ctrl-d", "Delete"));
-                        if is_pods(kind) {
-                            hints.push(("ctrl-k", "Kill"));
-                        }
-                    }
-                    if kind.plural != "events" {
-                        hints.push(("X", "Explain"));
-                    }
-                    if xray::xray_kind(&kind.plural, &kind.group) {
-                        hints.push(("x", "Xray"));
-                    }
-                    if !self.readonly && is_argo_apps(kind) {
-                        hints.extend([
-                            ("r", "Refresh"),
-                            ("R", "Hard refresh"),
-                            ("s", "Sync"),
-                            ("t", "Terminate"),
-                        ]);
-                    }
-                    if !self.readonly && kind.group == "argoproj.io" && kind.plural == "rollouts" {
-                        hints.extend([
-                            ("p", "Promote"),
-                            ("ctrl-p", "Full promote"),
-                            ("a", "Abort"),
-                            ("r", "Retry"),
-                        ]);
-                    }
-                    if kind.group == "apps"
-                        && matches!(
-                            kind.plural.as_str(),
-                            "deployments" | "statefulsets" | "daemonsets"
-                        )
-                    {
-                        hints.push(("h", "History"));
-                    }
-                    hints.push(("space", "Mark"));
-                    hints
-                }
+                Source::Kind { kind, .. } => self.kind_hints(kind, t),
             },
             Some(View::Text(t)) => {
                 // First, as the header has no room for the last ones.
@@ -1453,19 +1392,19 @@ impl App {
                     hints.push(("x", if helm.reveal { "Mask" } else { "Reveal" }));
                 }
                 hints.extend(self.sibling_hints(t));
-                hints.extend([("↑↓", "Scroll"), ("home", "Top"), ("end", "Bottom"), ("c", "Copy")]);
-                if let Some(helm) = &t.helm {
-                    if matches!(helm.doc, model::feed::HelmDoc::Values { .. }) {
-                        hints.push(("a", "User/computed"));
-                    }
+                if let Some(helm) = &t.helm
+                    && matches!(helm.doc, model::feed::HelmDoc::Values { .. })
+                {
+                    hints.push(("a", "User/computed"));
+                }
+                if matches!(t.kind, TextKind::Helm | TextKind::Explain | TextKind::Drift) {
                     hints.push(("r", "Refresh"));
                 }
-                if t.kind == TextKind::Explain {
-                    hints.push(("r", "Refresh"));
-                }
-                if t.kind == TextKind::Config {
+                if t.kind == TextKind::Config && self.config_info.path.is_some() {
                     hints.push(("e", "Edit"));
                 }
+                hints.push(("c", "Copy"));
+                hints.extend([("↑↓", "Scroll"), ("home", "Top"), ("end", "Bottom")]);
                 hints
             }
             Some(View::Logs(l)) => {
@@ -1478,7 +1417,11 @@ impl App {
                 if l.several {
                     hints.push(("c", "Container"));
                 }
-                hints.push(("↑↓", "Scroll"));
+                hints.extend([
+                    ("!", "Warnings"),
+                    ("J", if l.json { "Raw" } else { "JSON" }),
+                    ("↑↓", "Scroll"),
+                ]);
                 hints
             }
             Some(View::Pulses(_)) => vec![
@@ -1506,6 +1449,116 @@ impl App {
             }
             None => vec![],
         }
+    }
+
+    /// Every key that acts on a row of `kind`, those that fit it best first:
+    /// a narrow header shows only the start.
+    fn kind_hints(&self, kind: &KindInfo, t: &TableView) -> Vec<(&'static str, &'static str)> {
+        let changes = !self.readonly;
+        let core = |plural: &str| kind.group.is_empty() && kind.plural == plural;
+        let opens = match opens(kind) {
+            "containers" => Some("Containers"),
+            "resources" => Some("Resources"),
+            "pods" => Some("Pods"),
+            "use" => Some("Use"),
+            "objects" => Some("Objects"),
+            _ => None,
+        };
+        let mut hints: Vec<_> = opens.map(|label| ("enter", label)).into_iter().collect();
+        hints.extend([("d", "Describe"), ("y", "YAML")]);
+        if is_pods(kind) {
+            hints.push(("l", "Logs"));
+        }
+        if changes {
+            if is_pods(kind) {
+                hints.push(("s", "Shell"));
+            }
+            if core("nodes") {
+                hints.extend([("u", "Cordon"), ("r", "Drain")]);
+            }
+            if core("persistentvolumeclaims") {
+                hints.push(("b", "Browse"));
+            }
+            if view_is_cronjobs(&t.source) {
+                hints.push(("t", "Trigger"));
+            }
+            if is_argo_apps(kind) {
+                hints.extend([
+                    ("s", "Sync"),
+                    ("r", "Refresh"),
+                    ("R", "Hard refresh"),
+                    ("t", "Terminate"),
+                ]);
+            }
+            if on_rollout(t) {
+                hints.extend(ROLLOUT_KEYS);
+            }
+            if kind.scalable() {
+                hints.push(("s", "Scale"));
+            }
+            if kind.restartable() {
+                hints.push(("r", "Restart"));
+            }
+            if view_is_deployments(&t.source) {
+                hints.push(("ctrl-l", "Rollback"));
+            }
+        }
+        if view_has_history(&t.source) || app_history_here(t) {
+            hints.push(("h", "History"));
+        }
+        let events = kind.plural == "events";
+        if !events {
+            hints.push(("X", "Explain"));
+        }
+        if changes && kind.can("delete") {
+            hints.push(("ctrl-d", "Delete"));
+        }
+        if xray::xray_kind(&kind.plural, &kind.group) {
+            hints.push(("x", "Xray"));
+        }
+        if !events {
+            hints.push(("E", "Events"));
+        }
+        if changes && kind.can("update") && !events {
+            hints.push(("e", "Edit"));
+        }
+        if is_pods(kind) {
+            hints.push(("p", "Prev logs"));
+        }
+        if is_pods(kind) || view_is_services(&t.source) {
+            hints.push(("shift-f", "Forward"));
+        }
+        if changes && is_pods(kind) && kind.can("delete") {
+            hints.push(("ctrl-k", "Kill"));
+        }
+        if t.table.selected().is_some_and(|r| r.owner.is_some()) {
+            hints.push(("J", "Owner"));
+        }
+        hints.extend([("c", "Copy"), ("space", "Mark")]);
+        if opens.is_none() {
+            hints.push(("enter", "Describe"));
+        }
+        hints
+    }
+
+    /// What the digits do on this view: the namespaces, or how far back a
+    /// log goes. Empty where they do nothing.
+    pub fn digit_hints(&self) -> Vec<(String, String)> {
+        let namespaced = match self.stack.last() {
+            Some(View::Table(t)) => t.kind().is_some_and(|k| k.namespaced),
+            Some(View::Pulses(_)) => true,
+            Some(View::Logs(_)) => {
+                let windows = LOG_WINDOWS.iter().map(|(_, w)| format!("last {w}"));
+                let all = std::iter::once("tail".to_string()).chain(windows);
+                return all.enumerate().map(|(i, w)| (i.to_string(), w)).collect();
+            }
+            _ => false,
+        };
+        if !namespaced {
+            return vec![];
+        }
+        let names = std::iter::once("all".to_string()).chain(self.favourites.iter().cloned());
+        names.take(10).enumerate().map(|(i, ns)| (i.to_string(), ns)).collect()
     }
 
     /// The keys to know on this view, for the bottom line; the way back last.
@@ -1614,14 +1667,15 @@ impl App {
     }
 
     pub fn global_hints(&self) -> Vec<(&'static str, &'static str)> {
-        vec![
-            (":", "Command"),
-            ("/", "Filter"),
-            ("?", "Help"),
-            ("ctrl-z", "Faults"),
-            ("esc", "Back"),
-            ("ctrl-c", "Quit"),
-        ]
+        let mut hints = vec![("?", "All keys"), (":", "Command")];
+        if !matches!(self.stack.last(), Some(View::Pulses(_)) | None) {
+            hints.push(("/", "Filter"));
+        }
+        if matches!(self.stack.last(), Some(View::Table(_) | View::Xray(_))) {
+            hints.push(("ctrl-z", "Faults"));
+        }
+        hints.extend([("esc", "Back"), ("ctrl-c", "Quit")]);
+        hints
     }
 
     // ----- keys -----
@@ -2978,12 +3032,18 @@ impl App {
         if matches!(self.stack.last(), Some(View::Text(t)) if t.kind == TextKind::Help) {
             return;
         }
+        // What the view offers right now, in full: a header may be too narrow.
+        let here = self.crumbs().pop().unwrap_or_default();
+        let mut lines = vec![format!("Here ({here})")];
+        lines.extend(self.view_hints().iter().map(|(k, l)| format!("  {k:<14} {l}")));
+        lines.push(String::new());
+        lines.extend(help_lines(self.help_first()));
         let id = self.next_id();
         self.stack.push(View::Text(TextView {
             id,
             kind: TextKind::Help,
             object: None,
-            lines: help_lines(self.help_first()),
+            lines,
             scroll: 0,
             loading: false,
             error: None,
@@ -3457,6 +3517,10 @@ fn argo_op_for(view: &TableView, c: char, ctrl: bool) -> Option<model::feed::Arg
         _ => None,
     }
 }
+
+/// What `argo_op_for` does on a Rollout.
+const ROLLOUT_KEYS: [(&str, &str); 4] =
+    [("p", "Promote"), ("ctrl-p", "Full promote"), ("a", "Abort"), ("r", "Retry")];
 
 /// The cursor is on a Rollout: any row of their table, or one among an
 /// app's resources.
