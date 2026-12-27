@@ -185,7 +185,7 @@ findings, `2` an error. Colour is on for a terminal unless `NO_COLOR` is set
 | `:can-i` | what you may do with the kind on top: VERB, RESOURCE, ALLOWED (`yes`, `no`, or `unknown` when the review failed or took over 2 s) and the server's REASON, for get, list, watch, create, update, patch and delete, plus the subresources k9s-rs uses (`exec`, `log`, `portforward`, `eviction` on pods; `scale` on Deployments, StatefulSets and ReplicaSets), in the namespace shown. `:can-i delete pods [ns\|all]` answers one question on the status line (`pods/exec` works too). Access reviews are answered, not stored, so it works read-only |
 | `:config` | the settings in effect for the current context and where each comes from (`--readonly`, a `[contexts."name"]` section, the top level, or the default), the config file's path (or `not created yet`), when it was last reloaded or why it couldn't be, the context sections, aliases and skin; `e` edits the file, which applies when it is saved |
 | `:whatsnew` | what changed in each version, newest first, from the notes compiled in (the running version marked `(current)`); also `:changelog`. After an upgrade a one-time notice says `updated to vX.Y.Z — :whatsnew shows what changed` |
-| `:helm [ns\|-A]` | Helm releases (NAME, NAMESPACE, REVISION, STATUS, CHART, APP VERSION, AGE; uninstalled ones hidden), read from Helm's own records (Secrets labelled `owner=helm`), no `helm` binary. Both lists follow the cluster: a watch that sends the records' names only says when to read again, and `r` does so now. `enter` opens a release's revisions (`◆` on the deployed one; `c` copies the revision); there `m` manifest (Secret data `••••`), `n` notes (values you set that they print `••••`), `v` values you set (what looks like a secret `••••`: by key name such as `password`, `adminPwd`, `DB_PASS`, `apiKey`, env pairs and `--token` flags, or by value: PEM blocks, JWTs, URLs with a password, known token prefixes, password hashes, configs setting such keys, long random tokens); `a` switches to the computed values; `D` compares the revision with the one before (or two marked with `space`): values you set by path (masked as in `v`), then the manifest by object (`added`, `removed`, a line diff, or `values changed (x shows them)` when only masked values did); `x` shows values as they are (asks first), `r` reads again. Records are read per view and never logged |
+| `:helm [ns\|-A]` | Helm releases (NAME, NAMESPACE, REVISION, STATUS, CHART, APP VERSION, AGE; uninstalled ones hidden), read from Helm's own records (Secrets labelled `owner=helm`), no `helm` binary. Both lists follow the cluster: a watch that sends the records' names only says when to read again, and `r` does so now. `enter` opens a release's revisions (`◆` on the deployed one; `c` copies the revision); there `m` manifest (Secret data `••••`), `n` notes (values you set that they print `••••`), `v` values you set (what looks like a secret `••••`: by key name such as `password`, `adminPwd`, `DB_PASS`, `apiKey`, env pairs and `--token` flags, or by value: PEM blocks, JWTs, URLs with a password, known token prefixes, password hashes, configs setting such keys, long random tokens); `a` switches to the computed values; `D` compares the revision with the one before (or two marked with `space`): values you set by path (masked as in `v`), then the manifest by object (`added`, `removed`, a line diff, or `values changed (x shows them)` when only masked values did); `x` shows values as they are (asks first), `r` reads again. Records are read per view and never logged. `ctrl-l` on an older revision rolls the release back to it, see [Helm rollback](#helm-rollback) |
 | `e` | edit in `$KUBE_EDITOR`, `$EDITOR` or `vi`; a refused change reopens the editor with the reason, saving it unchanged gives up |
 | `x` | in a secret's describe or YAML: show the values decoded (asks first), or mask them again |
 | `E` | events about the selected object |
@@ -231,6 +231,16 @@ with a note between the lines. Init containers are left out; `l` on the pod has
 them. At most 20 containers are followed, those of the newest pods that have
 started, each role in turn; the title says when that isn't all (`20 of 34
 pods`). A pod that can't start says why. `p` is for one pod's logs only.
+
+### Helm rollback
+
+`ctrl-l` on an older revision of a release (`:helm`, `enter`) runs `helm rollback`, the only
+thing k9s-rs uses `helm` for. The dialog says first how the chart changes, how many values and
+which objects, never a value; `D` on two marked revisions shows more. It is refused when the
+context is read-only, by a guardrail on `rollback`, when `helm` isn't installed, when the
+kubeconfig's context leads to another server than the one k9s-rs is connected to, and when the
+release has another newest revision by the time you confirm. Once started, `helm` runs to its
+end even if you quit: stopped halfway, a release stays locked.
 
 ## Argo CD and Argo Rollouts
 
@@ -432,7 +442,8 @@ itself (`✓ connected to <context>`). The plugin's output is never logged.
 [[guardrail]]
 contexts = ["*prod*"]         # globs; omitted = any
 namespaces = ["*"]            # a node or other cluster-wide object matches only "*" or omitted
-resources = ["deployments"]   # any name of the kind (deploy, Deployment, deployments.apps)
+resources = ["deployments"]   # any name of the kind (deploy, Deployment, deployments.apps);
+                              # "helm" for Helm releases (rollback)
 actions = ["delete", "kill"]  # delete kill edit shell scale restart cordon drain trigger
                               # rollback refresh sync terminate promote abort retry browse
                               # port-forward

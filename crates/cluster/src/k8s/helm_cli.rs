@@ -1,0 +1,201 @@
+//! `helm rollback`, the only `helm` k9s-rs runs: hooks, history and waiting
+//! are better left to it.
+//!
+//! It is given the kubeconfig and the context's name, so [`HelmCli::ready`]
+//! first checks that they still lead to the server k9s-rs is connected to.
+
+use std::ffi::OsString;
+use std::fs;
+use std::io::Read as _;
+use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::process::CommandExt as _;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::time::Duration;
+
+use anyhow::{Context as _, Result, bail, ensure};
+use kube::config::Kubeconfig;
+
+pub struct HelmCli<'a> {
+    pub kubeconfig: Option<&'a Path>,
+    pub context: &'a str,
+    /// Where `helm` is looked for; `PATH` if `None`.
+    pub search: Option<OsString>,
+}
+
+/// Variables that would lead `helm` elsewhere than the context does.
+const OVERRIDES: [&str; 7] = [
+    "HELM_KUBEAPISERVER",
+    "HELM_KUBETOKEN",
+    "HELM_KUBECAFILE",
+    "HELM_KUBETLS_SERVER_NAME",
+    "HELM_KUBEINSECURE_SKIP_TLS_VERIFY",
+    "HELM_KUBEASUSER",
+    "HELM_KUBEASGROUPS",
+];
+
+/// The server the kubeconfig names for a context.
+pub fn server_of(kubeconfig: &Kubeconfig, context: &str) -> Option<String> {
+    let named = kubeconfig.contexts.iter().find(|c| c.name == context)?;
+    let cluster = &named.context.as_ref()?.cluster;
+    kubeconfig.clusters.iter().find(|c| c.name == *cluster)?.cluster.as_ref()?.server.clone()
+}
+
+impl HelmCli<'_> {
+    /// `helm`, when it is there and the context still leads to `server`.
+    pub fn ready(&self, server: &str) -> Result<PathBuf> {
+        let search = self.search.clone().or_else(|| std::env::var_os("PATH")).unwrap_or_default();
+        let runs = |p: &PathBuf| {
+            fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        };
+        let helm = std::env::split_paths(&search).map(|d| d.join("helm")).find(runs);
+        let helm = helm.context("helm isn't installed (not on the PATH)")?;
+        let context = self.context;
+        let now = server_of(&super::read_kubeconfig(self.kubeconfig)?, context)
+            .with_context(|| format!("the kubeconfig has no context {context} any more"))?;
+        ensure!(
+            now.trim_end_matches('/') == server.trim_end_matches('/'),
+            "the kubeconfig's {context} leads to another server now ({now})"
+        );
+        Ok(helm)
+    }
+
+    /// Runs it to its end; the error is what `helm` said. After `patience`
+    /// it is left to go on: stopped halfway, a release stays locked.
+    pub fn rollback(
+        &self,
+        helm: &Path,
+        namespace: &str,
+        name: &str,
+        revision: i64,
+        patience: Duration,
+    ) -> Result<()> {
+        let mut command = Command::new(helm);
+        command.args(["rollback", "--kube-context", self.context, "--namespace", namespace]);
+        if let Some(path) = self.kubeconfig {
+            command.arg("--kubeconfig").arg(path);
+        }
+        command.args(["--", name, &revision.to_string()]);
+        for name in OVERRIDES {
+            command.env_remove(name);
+        }
+        // Where the records k9s-rs shows are.
+        command.env("HELM_DRIVER", "secret");
+        command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
+        // In a group of its own: closing the terminal doesn't stop it.
+        command.process_group(0);
+        let mut child = command.spawn().context("running helm")?;
+        let mut pipe = child.stderr.take();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut said = Vec::new();
+            if let Some(pipe) = &mut pipe {
+                let _ = pipe.read_to_end(&mut said);
+            }
+            let _ = tx.send((child.wait(), String::from_utf8_lossy(&said).into_owned()));
+        });
+        let Ok((status, said)) = rx.recv_timeout(patience) else {
+            bail!("helm is still at it: the revisions show how it ends");
+        };
+        let status = status.context("running helm")?;
+        if status.success() {
+            return Ok(());
+        }
+        // Past its warnings, on the kubeconfig's permissions say.
+        let error = said.lines().rev().find_map(|l| l.trim().strip_prefix("Error: "));
+        let first = || said.lines().map(str::trim).find(|l| !l.is_empty());
+        bail!("helm: {}", error.or_else(first).map_or_else(|| status.to_string(), String::from))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SERVER: &str = "https://127.0.0.1:6443";
+    const PATIENCE: Duration = Duration::from_secs(20);
+
+    struct Dir(PathBuf);
+
+    impl Dir {
+        /// A kubeconfig with the context `dev`, and a `helm` that runs
+        /// `script`.
+        fn new(name: &str, script: Option<&str>) -> Dir {
+            let dir =
+                std::env::temp_dir().join(format!("k9s-rs-helm-{}-{name}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(dir.join("bin")).unwrap();
+            let config = format!(
+                "clusters: [{{name: c, cluster: {{server: '{SERVER}'}}}}]\n\
+                 contexts: [{{name: dev, context: {{cluster: c, user: u}}}}]\n\
+                 users: [{{name: u, user: {{token: t}}}}]\n"
+            );
+            fs::write(dir.join("config"), config).unwrap();
+            if let Some(script) = script {
+                let helm = dir.join("bin/helm");
+                fs::write(&helm, format!("#!/bin/sh\ncd '{}'\n{script}\n", dir.display())).unwrap();
+                fs::set_permissions(&helm, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            Dir(dir)
+        }
+
+        fn run(&self, context: &str, server: &str, patience: Duration) -> Result<()> {
+            let config = self.0.join("config");
+            let search = [self.0.join("bin"), "/usr/bin".into(), "/bin".into()];
+            let cli = HelmCli {
+                kubeconfig: Some(&config),
+                context,
+                search: Some(std::env::join_paths(search).unwrap()),
+            };
+            cli.rollback(&cli.ready(server)?, "shop", "web", 2, patience)
+        }
+    }
+
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn it_runs_where_we_are_connected_to_only() {
+        let dir = Dir::new("ready", Some("echo \"$HELM_DRIVER $*\" >> calls"));
+        dir.run("dev", &format!("{SERVER}/"), PATIENCE).unwrap();
+        let call = format!(
+            "secret rollback --kube-context dev --namespace shop --kubeconfig {} -- web 2\n",
+            dir.0.join("config").display()
+        );
+        assert_eq!(fs::read_to_string(dir.0.join("calls")).unwrap(), call);
+
+        let e = dir.run("dev", "https://127.0.0.1:7443", PATIENCE).unwrap_err().to_string();
+        assert_eq!(e, format!("the kubeconfig's dev leads to another server now ({SERVER})"));
+        let e = dir.run("other", SERVER, PATIENCE).unwrap_err().to_string();
+        assert_eq!(e, "the kubeconfig has no context other any more");
+        assert_eq!(fs::read_to_string(dir.0.join("calls")).unwrap(), call, "not run again");
+
+        let e = Dir::new("none", None).run("dev", SERVER, PATIENCE).unwrap_err().to_string();
+        assert_eq!(e, "helm isn't installed (not on the PATH)");
+    }
+
+    #[test]
+    fn what_helm_says_is_the_error_past_its_warnings() {
+        let script = "echo 'WARNING: kubeconfig is group-readable' >&2\necho 'Error: release: not found' >&2\nexit 1";
+        let e = Dir::new("fails", Some(script)).run("dev", SERVER, PATIENCE).unwrap_err();
+        assert_eq!(e.to_string(), "helm: release: not found");
+        let e = Dir::new("mute", Some("exit 3")).run("dev", SERVER, PATIENCE).unwrap_err();
+        assert!(e.to_string().contains("exit status: 3"), "{e}");
+    }
+
+    #[test]
+    fn a_slow_one_is_left_to_finish() {
+        let dir = Dir::new("slow", Some("sleep 1\necho done > finished"));
+        let e = dir.run("dev", SERVER, Duration::from_millis(100)).unwrap_err().to_string();
+        assert_eq!(e, "helm is still at it: the revisions show how it ends");
+        let by = std::time::Instant::now() + PATIENCE;
+        while !dir.0.join("finished").exists() && std::time::Instant::now() < by {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(dir.0.join("finished").exists());
+    }
+}

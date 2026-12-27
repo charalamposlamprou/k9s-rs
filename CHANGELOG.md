@@ -6,6 +6,11 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- `ctrl-l` on an older revision of a Helm release rolls the release back to it.
+  The dialog says how the chart, the values and the objects change, never a
+  value. It runs `helm`, which has to be installed.
+
 ## [0.8.35] - 2026-12-27
 
 ### Fixed

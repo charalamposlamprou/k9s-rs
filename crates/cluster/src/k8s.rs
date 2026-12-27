@@ -6,6 +6,7 @@ mod describe;
 mod discovery;
 mod explain;
 mod helm;
+mod helm_cli;
 mod log_pods;
 mod logs;
 mod quantity;
@@ -20,8 +21,8 @@ use kube::Client;
 use kube::config::{Config, KubeConfigOptions, Kubeconfig};
 use model::feed::{
     Access, AccessCheck, AppResources, ArgoDeploy, ArgoOp, ClusterInfo, Explained, HelmDoc,
-    HelmRelease, LogEvent, LogPod, LogRequest, ManagedBy, Metric, MetricsOf, ObjectRef, Revision,
-    Rollback, Scope, Usage, WatchEvent, XrayNode,
+    HelmRelease, HelmRollback, LogEvent, LogPod, LogRequest, ManagedBy, Metric, MetricsOf,
+    ObjectRef, Revision, Rollback, Scope, Usage, WatchEvent, XrayNode,
 };
 use model::kinds::{KindInfo, Registry};
 use std::collections::HashMap;
@@ -71,9 +72,15 @@ fn record_version(record: &serde_json::Value) -> (&str, &str) {
     (of("uid"), of("resourceVersion"))
 }
 
+/// Longer than the five minutes `helm` gives its hooks by itself.
+const HELM_PATIENCE: std::time::Duration = std::time::Duration::from_secs(6 * 60);
+
 pub struct KubeCluster {
     client: Client,
     info: ClusterInfo,
+    /// The kubeconfig it was read from, and the server that named.
+    kubeconfig: Option<std::path::PathBuf>,
+    server: String,
     /// The last discovery, to find an object's API path.
     registry: RwLock<Registry>,
     /// The context's default namespace.
@@ -102,6 +109,7 @@ impl KubeCluster {
             .find(|c| c.name == name)
             .ok_or_else(|| anyhow!("context {name:?} is not in the kubeconfig"))?;
         let ctx = named.context.clone().unwrap_or_default();
+        let server = helm_cli::server_of(&kubeconfig, &name).unwrap_or_default();
         // Credential plugins never get the terminal: as if the kubeconfig
         // said interactiveMode: Never (in memory; the file isn't changed).
         let mut kubeconfig = kubeconfig.clone();
@@ -140,6 +148,8 @@ impl KubeCluster {
             server_version: String::new(),
         };
         Ok(KubeCluster {
+            kubeconfig: path.map(Path::to_path_buf),
+            server,
             client,
             info,
             namespace,
@@ -176,6 +186,38 @@ impl KubeCluster {
             name: service.into(),
         };
         self.get(&object).await
+    }
+
+    /// Runs `ask` with this cluster's `helm` and server, where it may block.
+    async fn with_helm<T: Send + 'static>(
+        &self,
+        ask: impl FnOnce(helm_cli::HelmCli<'_>, &str) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let (kubeconfig, context) = (self.kubeconfig.clone(), self.info.context.clone());
+        let server = self.server.clone();
+        let run = move || {
+            let kubeconfig = kubeconfig.as_deref();
+            ask(helm_cli::HelmCli { kubeconfig, context: &context, search: None }, &server)
+        };
+        tokio::task::spawn_blocking(run).await?
+    }
+
+    /// One revision of a release, decoded.
+    async fn helm_revision(
+        &self,
+        namespace: &str,
+        name: &str,
+        revision: i64,
+    ) -> Result<serde_json::Value> {
+        let uri =
+            format!("/api/v1/namespaces/{namespace}/secrets/sh.helm.release.v1.{name}.v{revision}");
+        let request = http::Request::get(uri).body(Vec::new())?;
+        let wait = std::time::Duration::from_secs(5);
+        let secret: serde_json::Value = tokio::time::timeout(wait, self.client.request(request))
+            .await
+            .context("reading the record timed out")?
+            .with_context(|| format!("reading {name} revision {revision}"))?;
+        helm::decode(&secret)
     }
 
     /// Helm's records (Secrets labelled `owner=helm`), as list rows. Records
@@ -1174,27 +1216,11 @@ impl Cluster for KubeCluster {
         doc: HelmDoc,
         reveal: bool,
     ) -> Result<String> {
-        let uri =
-            format!("/api/v1/namespaces/{namespace}/secrets/sh.helm.release.v1.{name}.v{revision}");
-        let request = http::Request::get(uri).body(Vec::new())?;
-        let wait = std::time::Duration::from_secs(5);
-        let secret: serde_json::Value = tokio::time::timeout(wait, self.client.request(request))
-            .await
-            .context("reading the record timed out")?
-            .with_context(|| format!("reading {name} revision {revision}"))?;
-        let release = helm::decode(&secret)?;
+        let release = self.helm_revision(namespace, name, revision).await?;
         match doc {
             HelmDoc::Compare { from } => {
-                let uri = format!(
-                    "/api/v1/namespaces/{namespace}/secrets/sh.helm.release.v1.{name}.v{from}"
-                );
-                let request = http::Request::get(uri).body(Vec::new())?;
-                let older: serde_json::Value =
-                    tokio::time::timeout(wait, self.client.request(request))
-                        .await
-                        .context("reading the record timed out")?
-                        .with_context(|| format!("reading {name} revision {from}"))?;
-                Ok(helm::compare(&helm::decode(&older)?, &release, reveal))
+                let older = self.helm_revision(namespace, name, from).await?;
+                Ok(helm::compare(&older, &release, reveal))
             }
             HelmDoc::Manifest => Ok(helm::manifest(&release, reveal)),
             HelmDoc::Notes => Ok(helm::notes(&release, reveal)),
@@ -1584,6 +1610,46 @@ impl Cluster for KubeCluster {
         let deploy = self.get(deployment).await?;
         let sets = self.replica_sets(&deploy).await?;
         rollback_plan(&deploy, &sets)
+    }
+
+    async fn helm_rollback_plan(
+        &self,
+        namespace: &str,
+        name: &str,
+        revision: i64,
+    ) -> Result<HelmRollback> {
+        self.with_helm(|helm, server| helm.ready(server).map(|_| ())).await?;
+        let all = self.helm_history(namespace, name).await?;
+        let find = |r: Option<&HelmRelease>| r.cloned().context("the release has no such revision");
+        let newest = find(all.iter().max_by_key(|r| r.revision))?;
+        let target = find(all.iter().find(|r| r.revision == revision))?;
+        let now = self.helm_revision(namespace, name, newest.revision).await?;
+        let then = self.helm_revision(namespace, name, revision).await?;
+        Ok(HelmRollback {
+            newest: newest.revision,
+            status: newest.status,
+            revision,
+            charts: (newest.chart, target.chart),
+            changes: helm::changes(&now, &then),
+        })
+    }
+
+    async fn helm_rollback(&self, namespace: &str, name: &str, plan: &HelmRollback) -> Result<()> {
+        // Listed again: only what was shown is confirmed.
+        let all = self.helm_history(namespace, name).await?;
+        let newest = all.iter().map(|r| r.revision).max();
+        anyhow::ensure!(
+            newest == Some(plan.newest),
+            "{name} has another newest revision by now: nothing changed"
+        );
+        let (namespace, name, revision) = (namespace.to_string(), name.to_string(), plan.revision);
+        self.with_helm(move |helm, server| {
+            let program = helm.ready(server)?;
+            let done = helm.rollback(&program, &namespace, &name, revision, HELM_PATIENCE);
+            tracing::info!("helm rollback {namespace}/{name} {revision}: ok {}", done.is_ok());
+            done
+        })
+        .await
     }
 
     async fn rollback(&self, deployment: &ObjectRef, plan: &Rollback) -> Result<()> {
