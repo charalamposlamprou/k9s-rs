@@ -15,6 +15,7 @@ pub mod layout;
 mod nodes;
 pub mod pod_text;
 pub mod pulses;
+mod trail;
 pub mod xray;
 
 use std::collections::HashMap;
@@ -914,6 +915,8 @@ pub struct App {
     /// The command behind the current view and the one before, for `-`.
     current_view: Option<String>,
     previous_view: Option<String>,
+    /// What `:` commands replaced, for `esc` on the first view.
+    trail: Vec<trail::Place>,
     /// `ctrl-e`: no header in any view.
     pub compact: bool,
     /// `F`: describe, YAML, logs or events alone.
@@ -1007,6 +1010,7 @@ impl App {
             history_pos: 0,
             current_view: None,
             previous_view: None,
+            trail: Vec::new(),
             pending_selector: None,
             forwards: Vec::new(),
             ticks: 0,
@@ -1547,7 +1551,7 @@ impl App {
             Some(View::Xray(_)) => vec![("d", "describe"), ("/", "filter"), (":", "command")],
             None => vec![],
         };
-        hints.push(if self.stack.len() > 1 { ("esc", "back") } else { ("?", "help") });
+        hints.push(if self.can_go_back() { ("esc", "back") } else { ("?", "help") });
         hints
     }
 
@@ -2142,6 +2146,7 @@ impl App {
             return vec![];
         };
         let args = parse_args(&words.collect::<Vec<_>>());
+        self.leave();
         match args.namespace {
             Some(None) => self.namespace = None,
             Some(Some(ns)) => {
@@ -2227,6 +2232,7 @@ impl App {
         table.apply(rows, &[]);
         let current = self.info.context.clone();
         table.select(&current);
+        self.leave();
         let effects = self.clear_stack();
         self.stack.push(View::Table(TableView {
             source: Source::Contexts,
@@ -2991,10 +2997,11 @@ impl App {
         }));
     }
 
-    /// Esc: back to the previous view; the first view stays.
+    /// Esc: back to the previous view; from the first, to what the last `:`
+    /// command replaced.
     fn pop(&mut self) -> Vec<Effect> {
         if self.stack.len() <= 1 {
-            return vec![];
+            return self.go_back();
         }
         self.pop_view()
     }
@@ -3253,6 +3260,8 @@ impl App {
         self.use_context_namespace(&name);
         let next = self.next_id();
         self.counts.clear(next);
+        // Another cluster: nothing here to come back to.
+        self.trail.clear();
         let mut effects = self.clear_stack();
         effects.push(Effect::SwitchContext(name));
         effects

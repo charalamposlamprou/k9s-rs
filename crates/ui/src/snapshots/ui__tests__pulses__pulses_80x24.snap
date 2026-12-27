@@ -25,4 +25,4 @@ expression: "text(&render(&pulses(80, 24)))"
 │                                                                              │
 │                                                                              │
 └──────────────────────────────────────────────────────────────────────────────┘
- <pulses>                                     <enter> open <:> command <?> help
+ <pulses>                                   <enter> open <:> command <esc> back

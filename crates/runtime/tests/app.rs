@@ -316,6 +316,52 @@ async fn the_prompt_counts_the_kinds_it_suggests() {
 }
 
 #[tokio::test]
+async fn esc_goes_back_through_what_commands_replaced() {
+    let mut h = Harness::demo().await;
+    h.press(Code::Esc).await;
+    assert_eq!(h.app.crumbs(), ["pods"], "nowhere to go from the first");
+    assert!(!h.app.can_go_back());
+
+    h.typed("/web").await;
+    h.press(Code::Enter).await;
+    h.typed("d").await;
+    h.command("deploy all").await;
+    assert_eq!(h.app.namespace, None);
+    assert_eq!(h.app.footer_hints().last(), Some(&("esc", "back")));
+    h.command("pulses").await;
+    h.command("ctx").await;
+    assert_eq!(h.app.crumbs(), ["contexts"]);
+    h.press(Code::Esc).await;
+    assert_eq!(h.app.crumbs(), ["pulses"]);
+    h.press(Code::Esc).await;
+    assert_eq!(h.app.crumbs(), ["deployments"]);
+    assert_eq!(h.runner.open_streams(), 1, "the pulses' watches stopped");
+    h.press(Code::Esc).await;
+    assert_eq!(h.app.crumbs(), ["pods"]);
+    assert_eq!(h.app.namespace.as_deref(), Some("shop"));
+    assert_eq!(h.names(), ["web-5f6d8c-7tq9b", "web-5f6d8c-rx4hn"], "filtered as it was");
+    // The filter first, then nowhere: the way back is used up.
+    h.press(Code::Esc).await;
+    assert_eq!(h.names().len(), 12);
+    h.press(Code::Esc).await;
+    assert_eq!(h.app.crumbs(), ["pods"]);
+    assert!(!h.app.can_go_back());
+}
+
+#[tokio::test]
+async fn esc_skips_the_view_on_screen_and_stays_in_the_cluster() {
+    let mut h = Harness::demo().await;
+    h.command("deploy").await;
+    h.command("deploy").await;
+    h.press(Code::Esc).await;
+    assert_eq!(h.app.crumbs(), ["pods"], "one step, though typed twice");
+    h.typed("-").await;
+    assert_eq!(h.app.crumbs(), ["deployments"], "`-` still returns");
+    h.command("ctx prod-eu").await;
+    assert!(!h.app.can_go_back(), "that was another cluster");
+}
+
+#[tokio::test]
 async fn describe_errors_show_in_the_view() {
     let mut h = Harness::demo().await;
     h.typed("d").await; // api-7f9c6d-2xk4q has no describe text in the fake

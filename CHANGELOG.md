@@ -6,6 +6,10 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+- `esc` did nothing after a `:` command. It now goes back to the view the
+  command replaced, with its namespace, filter and selector, one view at a time.
+
 ## [0.8.25] - 2026-12-27
 
 ### Changed
