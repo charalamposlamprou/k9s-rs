@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.8.39] - 2026-12-27
+
 ### Added
 - When a cluster stops answering and the kubeconfig names another address for
   it, as after making a kind cluster again, k9s-rs reconnects by itself and keeps
@@ -717,7 +719,8 @@ All notable changes to this project are documented here. The format follows
   that carry response bodies or headers are capped whatever `K9SRS_LOG`
   says.
 
-[Unreleased]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.38...HEAD
+[Unreleased]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.39...HEAD
+[0.8.39]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.38...v0.8.39
 [0.8.38]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.37...v0.8.38
 [0.8.37]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.36...v0.8.37
 [0.8.36]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.35...v0.8.36
