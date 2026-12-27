@@ -39,6 +39,8 @@ struct State {
     /// By (namespace, pod, container).
     logs: HashMap<(String, String, String), Vec<String>>,
     log_senders: HashMap<(String, String, String), broadcast::Sender<LogEvent>>,
+    /// The server the kubeconfig names by now, when that is another one.
+    moved: Option<String>,
     /// A workload's pods for its logs, and who follows them.
     log_pods: HashMap<ObjectRef, Vec<LogPod>>,
     log_pods_senders: HashMap<ObjectRef, broadcast::Sender<Vec<LogPod>>>,
@@ -77,6 +79,11 @@ impl FakeCluster {
             let _ = tx.send(pods.clone());
         }
         s.log_pods.insert(object, pods);
+    }
+
+    /// The kubeconfig names another server for the context by now.
+    pub fn set_moved(&self, server: Option<&str>) {
+        self.state.lock().unwrap().moved = server.map(String::from);
     }
 
     pub fn with_info(self, info: ClusterInfo) -> Self {
@@ -198,7 +205,15 @@ fn in_namespace(row: &Row, namespace: Option<&str>) -> bool {
 #[async_trait]
 impl Cluster for FakeCluster {
     async fn info(&self) -> Result<ClusterInfo> {
+        // Gone from where it was.
+        if self.moved().is_some() {
+            return Err(anyhow!("connection refused"));
+        }
         Ok(self.state.lock().unwrap().info.clone())
+    }
+
+    fn moved(&self) -> Option<String> {
+        self.state.lock().unwrap().moved.clone()
     }
 
     async fn discover(&self) -> Result<Vec<KindInfo>> {

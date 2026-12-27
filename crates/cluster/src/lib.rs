@@ -23,6 +23,12 @@ pub use session::{Duplex, Session};
 pub trait Cluster: Send + Sync {
     async fn info(&self) -> Result<ClusterInfo>;
 
+    /// The server the kubeconfig names for this context by now, when that
+    /// isn't the one connected to: a kind cluster made again, say.
+    fn moved(&self) -> Option<String> {
+        None
+    }
+
     /// Every resource kind the server offers, CRDs included.
     async fn discover(&self) -> Result<Vec<KindInfo>>;
 

@@ -62,6 +62,9 @@ pub enum Event {
     Info(Result<ClusterInfo, String>),
     /// The answer to a health check: the server answered, or why not.
     Pong(Result<(), String>),
+    /// The kubeconfig named another server for the context, and that one is
+    /// connected now.
+    Moved(String),
     Usage(Option<Usage>),
     Discovered(Result<Vec<KindInfo>, String>),
     Watch(Id, WatchEvent),
@@ -112,7 +115,9 @@ pub enum Effect {
     Discover,
     Info,
     /// Ask the server something small, with a short timeout.
-    Ping,
+    Ping {
+        context: String,
+    },
     Usage,
     Watch {
         id: Id,
@@ -511,6 +516,15 @@ const APP_RESOURCES_TICKS: u64 = 5;
 const METRICS_TICKS: u64 = 15;
 
 impl TableView {
+    /// The table's watch from the start, with a new id.
+    fn watch_again(&mut self, next_id: &mut Id) -> Vec<Effect> {
+        let Source::Kind { kind, scope, watch, .. } = &mut self.source else { return vec![] };
+        let stop = Effect::Stop(*watch);
+        *next_id += 1;
+        *watch = *next_id;
+        vec![stop, Effect::Watch { id: *next_id, kind: kind.clone(), scope: scope.clone() }]
+    }
+
     /// The server refused the watch (a forbidden namespace, say), as opposed
     /// to not answering.
     pub fn forbidden(&self) -> bool {
@@ -1154,7 +1168,7 @@ impl App {
                     effects.push(Effect::Usage);
                 }
                 if self.connected && self.ticks.is_multiple_of(PING_TICKS) {
-                    effects.push(Effect::Ping);
+                    effects.push(Effect::Ping { context: self.info.context.clone() });
                 }
                 if self.ticks.is_multiple_of(METRICS_TICKS) {
                     effects.extend(self.top_table().and_then(metrics_effect));
@@ -1185,6 +1199,7 @@ impl App {
                 vec![]
             }
             Event::Pong(result) => self.pong(result),
+            Event::Moved(server) => self.moved(&server),
             Event::Usage(usage) => {
                 self.usage = usage;
                 self.usage_known = true;
@@ -3184,23 +3199,74 @@ impl App {
                 if !lost {
                     return vec![];
                 }
-                let mut effects = self.follow_again();
-                effects.extend(self.watch_crds_again());
-                for i in 0..self.stack.len() {
-                    let View::Table(t) = &self.stack[i] else { continue };
-                    let Source::Kind { kind, scope, .. } = &t.source else { continue };
-                    let (kind, scope) = (kind.clone(), scope.clone());
-                    let id = self.next_id();
-                    let View::Table(t) = &mut self.stack[i] else { continue };
-                    if let Source::Kind { watch, .. } = &mut t.source {
-                        effects.push(Effect::Stop(*watch));
-                        *watch = id;
-                    }
-                    effects.push(Effect::Watch { id, kind, scope });
-                }
-                effects
+                self.watch_again()
             }
         }
+    }
+
+    /// Every watch behind the views from the start, with new ids.
+    fn watch_again(&mut self) -> Vec<Effect> {
+        let mut effects = self.follow_again();
+        effects.extend(self.watch_crds_again());
+        for view in &mut self.stack {
+            if let View::Table(t) = view {
+                effects.extend(t.watch_again(&mut self.next_id));
+            }
+        }
+        effects
+    }
+
+    /// The same context at another address: the views stay and are filled
+    /// from there.
+    fn moved(&mut self, server: &str) -> Vec<Effect> {
+        // Asked of the cluster that was there.
+        let dropped = self.drop_questions();
+        let mut effects = self.watch_again();
+        for view in &mut self.stack {
+            match view {
+                View::Pulses(p) => {
+                    let tiles = p.tiles.iter_mut().map(|t| &mut t.view);
+                    for t in tiles.chain([&mut p.warnings]) {
+                        effects.extend(t.watch_again(&mut self.next_id));
+                    }
+                }
+                View::Logs(l) if l.workload.is_some() => {
+                    effects.extend(l.restart_workload(&mut self.next_id));
+                    effects
+                        .extend(l.workload.as_ref().map(|w| w.ask_again()).into_iter().flatten());
+                }
+                View::Logs(l) => {
+                    let first = self.next_id + 1;
+                    self.next_id += l.streams_needed() as Id;
+                    effects.extend(l.restart((first..=self.next_id).collect()));
+                }
+                _ => {}
+            }
+        }
+        // The nodes tables' pods are counted by a watch of their own.
+        let nodes: Vec<(Id, Id)> = (self.stack.iter())
+            .filter_map(|v| match v {
+                View::Table(t) => t.watch_id().zip(t.aux_watch),
+                _ => None,
+            })
+            .collect();
+        for (watch, aux) in nodes {
+            self.node_pods.remove(&aux);
+            effects.push(Effect::Stop(aux));
+            effects.extend(self.watch_node_pods(watch));
+        }
+        // They lead to pods of the cluster that was there.
+        effects.extend(self.forwards.drain(..).map(|f| Effect::Stop(f.id)));
+        self.refresh_forwards();
+        let context = self.context_label(&self.info.context);
+        let reconnected = format!("reconnected to {context} ({server})");
+        if dropped {
+            self.flash_warn(format!("ask again: another cluster, {reconnected}"));
+        } else {
+            self.flash_info(format!("✓ kubeconfig changed: {reconnected}"));
+        }
+        effects.extend([Effect::Info, Effect::Discover, Effect::Usage]);
+        effects
     }
 
     /// Every watch on screen has lost the server (not just been refused).

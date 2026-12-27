@@ -72,15 +72,36 @@ fn record_version(record: &serde_json::Value) -> (&str, &str) {
     (of("uid"), of("resourceVersion"))
 }
 
+/// Where a cluster is and how it proves it: made again, it has another
+/// certificate authority, and often another port.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Address {
+    server: String,
+    authority: (Option<String>, Option<String>),
+}
+
+fn address_of(kubeconfig: &Kubeconfig, context: &str) -> Option<Address> {
+    let named = kubeconfig.contexts.iter().find(|c| c.name == context)?;
+    let cluster = &named.context.as_ref()?.cluster;
+    let cluster = kubeconfig.clusters.iter().find(|c| c.name == *cluster)?.cluster.as_ref()?;
+    Some(Address {
+        server: cluster.server.clone()?,
+        authority: (
+            cluster.certificate_authority_data.clone(),
+            cluster.certificate_authority.clone(),
+        ),
+    })
+}
+
 /// Longer than the five minutes `helm` gives its hooks by itself.
 const HELM_PATIENCE: std::time::Duration = std::time::Duration::from_secs(6 * 60);
 
 pub struct KubeCluster {
     client: Client,
     info: ClusterInfo,
-    /// The kubeconfig it was read from, and the server that named.
+    /// The kubeconfig it was read from, and what that said of the cluster.
     kubeconfig: Option<std::path::PathBuf>,
-    server: String,
+    address: Option<Address>,
     /// The last discovery, to find an object's API path.
     registry: RwLock<Registry>,
     /// The context's default namespace.
@@ -109,7 +130,7 @@ impl KubeCluster {
             .find(|c| c.name == name)
             .ok_or_else(|| anyhow!("context {name:?} is not in the kubeconfig"))?;
         let ctx = named.context.clone().unwrap_or_default();
-        let server = helm_cli::server_of(&kubeconfig, &name).unwrap_or_default();
+        let address = address_of(&kubeconfig, &name);
         // Credential plugins never get the terminal: as if the kubeconfig
         // said interactiveMode: Never (in memory; the file isn't changed).
         let mut kubeconfig = kubeconfig.clone();
@@ -149,7 +170,7 @@ impl KubeCluster {
         };
         Ok(KubeCluster {
             kubeconfig: path.map(Path::to_path_buf),
-            server,
+            address,
             client,
             info,
             namespace,
@@ -194,7 +215,7 @@ impl KubeCluster {
         ask: impl FnOnce(helm_cli::HelmCli<'_>, &str) -> Result<T> + Send + 'static,
     ) -> Result<T> {
         let (kubeconfig, context) = (self.kubeconfig.clone(), self.info.context.clone());
-        let server = self.server.clone();
+        let server = self.address.as_ref().map(|a| a.server.clone()).unwrap_or_default();
         let run = move || {
             let kubeconfig = kubeconfig.as_deref();
             ask(helm_cli::HelmCli { kubeconfig, context: &context, search: None }, &server)
@@ -1005,6 +1026,12 @@ impl Cluster for KubeCluster {
             .map_err(|e| self.credentials(e.into()))
             .context("asking the server's version")?;
         Ok(ClusterInfo { server_version: version.git_version, ..self.info.clone() })
+    }
+
+    fn moved(&self) -> Option<String> {
+        let kubeconfig = read_kubeconfig(self.kubeconfig.as_deref()).ok()?;
+        let now = address_of(&kubeconfig, &self.info.context)?;
+        (Some(&now) != self.address.as_ref()).then_some(now.server)
     }
 
     async fn discover(&self) -> Result<Vec<KindInfo>> {
@@ -1838,6 +1865,24 @@ mod tests {
                 .len()
                 <= 63
         );
+    }
+
+    #[test]
+    fn a_cluster_made_again_has_another_address() {
+        let config = |port: u16, authority: &str| -> Kubeconfig {
+            let text = format!(
+                "clusters: [{{name: kind, cluster: {{server: 'https://127.0.0.1:{port}', \
+                 certificate-authority-data: {authority}}}}}]\n\
+                 contexts: [{{name: kind-dev, context: {{cluster: kind, user: kind}}}}]"
+            );
+            Kubeconfig::from_yaml(&text).unwrap()
+        };
+        let at = |port, authority| address_of(&config(port, authority), "kind-dev").unwrap();
+        assert_eq!(at(6443, "QUFB"), at(6443, "QUFB"));
+        assert_ne!(at(6443, "QUFB"), at(6444, "QUFB"));
+        assert_ne!(at(6443, "QUFB"), at(6443, "QkJC"), "the same port by chance");
+        // Its context is gone: nothing to go to.
+        assert_eq!(address_of(&config(6443, "QUFB"), "other"), None);
     }
 
     #[test]

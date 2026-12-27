@@ -6,6 +6,11 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- When a cluster stops answering and the kubeconfig names another address for
+  it, as after making a kind cluster again, k9s-rs reconnects by itself and keeps
+  the views.
+
 ## [0.8.38] - 2026-12-27
 
 ### Added

@@ -3738,6 +3738,28 @@ mod crds {
         assert_eq!(h.app.crumbs(), ["widgets"]);
         assert_eq!(h.app.flash.as_ref().unwrap().text, "no resource named \"nope\"");
     }
+
+    #[tokio::test]
+    async fn the_watch_moves_with_the_cluster() {
+        let fake = fake::demo().with_table(CRDS, &["NAME"], vec![]);
+        serve(&fake, vec![crds()]);
+        let mut h = Harness::with(fake.clone()).await;
+        let streams = h.runner.open_streams();
+        let effects = h.app.update(Event::Moved("https://127.0.0.1:7443".into()));
+        let stops = effects.iter().filter(|e| matches!(e, app::Effect::Stop(_))).count();
+        assert_eq!(stops, streams, "the one on CRDs too");
+        h.run(effects);
+        h.settle().await;
+        assert_eq!(h.runner.open_streams(), streams);
+        // Those the new cluster has and k9s-rs doesn't know yet.
+        serve(&fake, vec![crds(), kind("example.com", "Widget", "widgets")]);
+        let upserts = vec![row("widgets.example.com")];
+        fake.push(CRDS, WatchEvent::Changes { upserts, deletes: vec![] });
+        h.settle().await;
+        ticks(&mut h, 3).await;
+        assert!(knows(&mut h, "widgets"));
+    }
+
     #[tokio::test]
     async fn a_crd_not_served_yet_at_the_start_is_found_later() {
         let fake = fake::demo().with_table(CRDS, &["NAME"], vec![row("widgets.example.com")]);
@@ -3787,5 +3809,124 @@ mod crds {
             ticks(&mut h, 1).await;
         }
         assert!(knows(&mut h, "widgets"));
+    }
+}
+
+/// The kubeconfig names another server for the context by now.
+mod moved {
+    use model::feed::{LogPod, ObjectRef};
+
+    use super::*;
+
+    const SERVER: &str = "https://127.0.0.1:7443";
+
+    async fn check(h: &mut Harness) {
+        h.run(vec![app::Effect::Ping { context: "kind-dev".into() }]);
+        h.settle().await;
+    }
+
+    #[tokio::test]
+    async fn a_cluster_made_again_is_connected_to_and_the_views_stay() {
+        let fake = fake::demo();
+        let mut h = Harness::with(fake.clone()).await;
+        h.typed("/web").await;
+        h.press(Code::Enter).await;
+        h.typed("E").await;
+        let before = h.runner.cluster();
+        let (watches, streams) = (fake.watch_calls().len(), h.runner.open_streams());
+
+        // It answers: the kubeconfig doesn't matter.
+        check(&mut h).await;
+        assert!(Arc::ptr_eq(&before, &h.runner.cluster()));
+
+        fake.set_moved(Some(SERVER));
+        check(&mut h).await;
+        assert!(!Arc::ptr_eq(&before, &h.runner.cluster()));
+        assert_eq!(h.app.crumbs(), ["pods", "events"]);
+        assert_eq!(fake.watch_calls().len(), watches + 2, "both tables");
+        assert_eq!(h.runner.open_streams(), streams, "and the old watches stopped");
+        h.press(Code::Esc).await;
+        assert_eq!(h.app.top_table().unwrap().table.filter_text(), "web");
+    }
+
+    #[tokio::test]
+    async fn what_else_follows_the_cluster_starts_again_too() {
+        let fake = fake::demo();
+        let web = ObjectRef {
+            kind: "deployments.apps".into(),
+            namespace: Some("shop".into()),
+            name: "web".into(),
+        };
+        let pod = LogPod {
+            name: "web-1-aaaaa".into(),
+            containers: vec!["app".into()],
+            started: vec!["app".into()],
+            ..LogPod::default()
+        };
+        fake.set_log_pods(web, vec![pod]);
+        for steps in
+            [&["no"][..], &["pulses"], &["deploy /web", "l"], &["po /web-5", "l"], &["helm"]]
+        {
+            let mut h = Harness::with(fake.clone()).await;
+            h.command(steps[0]).await;
+            for step in &steps[1..] {
+                h.typed(step).await;
+            }
+            let (crumbs, streams) = (h.app.crumbs(), h.runner.open_streams());
+            let effects = h.app.update(Event::Moved(SERVER.into()));
+            let stops: std::collections::HashSet<_> = effects
+                .iter()
+                .filter_map(|e| match e {
+                    app::Effect::Stop(id) => Some(*id),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(stops.len(), streams, "{steps:?}: every stream is of the old cluster");
+            let flash = &h.app.flash.as_ref().unwrap().text;
+            assert!(flash.contains("reconnected to") && flash.contains(SERVER), "{flash}");
+            h.run(effects);
+            h.settle().await;
+            assert_eq!((h.app.crumbs(), h.runner.open_streams()), (crumbs, streams), "{steps:?}");
+        }
+    }
+    #[tokio::test]
+    async fn what_was_asked_of_the_old_cluster_is_not_done_to_the_new() {
+        let mut h = Harness::demo().await;
+        h.key(Key::ctrl('d')).await;
+        assert!(h.app.dialog.is_some());
+        h.feed(Event::Moved(SERVER.into()));
+        assert!(h.app.dialog.is_none());
+        let flash = h.app.flash.as_ref().unwrap().text.clone();
+        assert!(flash.contains("ask again: another cluster"), "{flash}");
+        let effects = h.app.update(Event::Key(Key::new(Code::Char('y'))));
+        assert!(!effects.iter().any(|e| matches!(e, app::Effect::Delete { .. })), "{effects:?}");
+    }
+
+    #[tokio::test]
+    async fn one_connection_is_tried_at_a_time() {
+        let fake = fake::demo();
+        fake.set_moved(Some(SERVER));
+        let tries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let connect: Connect = {
+            let tries = tries.clone();
+            Arc::new(move |_| {
+                tries.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Box::pin(async {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    Err(anyhow::anyhow!("not up yet"))
+                })
+            })
+        };
+        let (tx, mut events) = mpsc::unbounded_channel();
+        let mut runner = Runner::new(Arc::new(fake), connect, tx);
+        let ping = || app::Effect::Ping { context: "kind-dev".into() };
+        for want in [1, 2] {
+            runner.run(ping());
+            runner.run(ping());
+            for _ in 0..2 {
+                assert!(matches!(events.recv().await, Some(Event::Pong(Err(_)))));
+            }
+            assert_eq!(tries.load(std::sync::atomic::Ordering::SeqCst), want);
+        }
     }
 }
