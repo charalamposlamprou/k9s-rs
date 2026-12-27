@@ -49,6 +49,26 @@ pub struct LogRequest {
     pub since_seconds: Option<i64>,
 }
 
+/// A pod of a workload, as its logs need it.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct LogPod {
+    /// A StatefulSet's pod comes back under its name as another one.
+    pub uid: String,
+    pub name: String,
+    /// What its ReplicaSet is to an Argo Rollout: `stable`, `canary`, …;
+    /// `None` as well while the Rollout hasn't told of it yet.
+    pub role: Option<String>,
+    /// Creation time in Unix seconds: the newest pods come first.
+    pub created: i64,
+    /// Its containers and sidecars; init containers are left to its own logs.
+    pub containers: Vec<String>,
+    /// Those of them that have started, so have a log.
+    pub started: Vec<String>,
+    /// Why one hasn't, when it is more than a matter of time:
+    /// `ImagePullBackOff`.
+    pub waiting: Option<String>,
+}
+
 /// One message from a log stream. Lines carry the server's RFC 3339
 /// timestamp in front, so a stream can resume after the last one it saw.
 #[derive(Debug, Clone, PartialEq, Eq)]

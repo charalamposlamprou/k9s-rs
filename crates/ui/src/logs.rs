@@ -16,12 +16,18 @@ pub fn title(view: &LogView, theme: &Theme) -> Line<'static> {
         Span::styled("Logs", Theme::bold(theme.title)),
         Span::styled("(", Theme::fg(theme.title)),
         Span::styled(format!("{}/{}", view.namespace, view.pod), Theme::bold(theme.namespace)),
-        Span::styled(
-            format!(":{}", if view.all { "all" } else { view.container.as_str() }),
-            Theme::bold(theme.title),
-        ),
+        Span::styled(format!(":{}", view.shown()), Theme::bold(theme.title)),
         Span::styled(")", Theme::fg(theme.title)),
     ];
+    if let Some(workload) = &view.workload {
+        // Never fewer than there are without saying so.
+        let pods = match (workload.followed(), workload.total()) {
+            (n, all) if n < all => format!("[{n} of {all} pods]"),
+            (1, _) => "[1 pod]".into(),
+            (n, _) => format!("[{n} pods]"),
+        };
+        spans.push(Span::styled(pods, Theme::fg(theme.label)));
+    }
     let mut flags = Vec::new();
     // A previous run is a finished log: nothing to follow.
     if view.follow && !view.previous {
@@ -117,8 +123,13 @@ fn render(line: &LogLine, view: &LogView, cols: usize, theme: &Theme) -> Vec<Lin
     // In a view of several containers, each line starts with its own,
     // padded and in that container's colour.
     if let Some(source) = &line.source {
-        let width = view.containers.iter().map(|c| width(c)).max().unwrap_or(0);
-        let index = view.containers.iter().position(|c| c == source).unwrap_or(0);
+        let (width, index) = match (&view.workload, &line.pod) {
+            (Some(workload), Some(pod)) => (workload.mark_width, workload.colour(pod)),
+            _ => (
+                view.containers.iter().map(|c| width(c)).max().unwrap_or(0),
+                view.containers.iter().position(|c| c == source).unwrap_or(0),
+            ),
+        };
         let colors = [theme.title, theme.namespace, theme.key, theme.label, theme.ok];
         parts.push((format!("{source:<width$} "), Theme::bold(colors[index % colors.len()])));
     }

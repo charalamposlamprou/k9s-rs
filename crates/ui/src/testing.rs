@@ -87,6 +87,13 @@ pub fn run(app: &mut App, fake: &cluster::fake::FakeCluster, effects: Vec<Effect
                 let effects = app.update(Event::Containers(id, list));
                 run(app, fake, effects);
             }
+            Effect::LogPods { id, object } => {
+                let pods: Vec<_> = block_on(fake.log_pods(&object).take(1).collect());
+                for pods in pods {
+                    let effects = app.update(Event::LogPods(id, pods));
+                    run(app, fake, effects);
+                }
+            }
             Effect::Logs { id, request } => {
                 // The lines already there; a followed stream would wait for more.
                 let events: Vec<_> = block_on(fake.logs(request).take(1).collect());

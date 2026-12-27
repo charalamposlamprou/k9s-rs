@@ -489,6 +489,15 @@ impl App {
     /// Logs of the line's container, or of its pod.
     fn xray_logs(&mut self) -> Vec<Effect> {
         let Some(View::Xray(view)) = self.stack.last() else { return vec![] };
+        // A workload's or a Service's line: all its pods.
+        if view.opens() == Some(Opens::Pods)
+            && let Some(node) = view.selected_node()
+            && let Some(kind) = self.xray_node_kind(node)
+        {
+            let (kind, namespace) = (kind.qualified(), node.namespace.clone());
+            let name = node.name.clone();
+            return self.ask_workload_logs(ObjectRef { kind, namespace, name });
+        }
         let Some((pod, container)) = view.pod_of() else { return vec![] };
         let containers = view.containers_of(pod);
         let (ns, name) = (pod.namespace.clone().unwrap_or_default(), pod.name.clone());

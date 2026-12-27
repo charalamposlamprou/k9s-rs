@@ -6,6 +6,17 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- `l` on a Deployment, StatefulSet, DaemonSet, ReplicaSet, Job, Rollout or
+  Service shows the logs of all its pods in one view, each line marked with its
+  pod, and in a Rollout with `stable` or `canary`. `c` goes through the roles and
+  the pods. Pods join and leave while it is open. Also from an Argo CD app's
+  resources and from Xray.
+
+### Fixed
+- The logs of a pod being deleted no longer say its container is waiting for a
+  restart.
+
 ## [0.8.33] - 2026-12-27
 
 ### Fixed

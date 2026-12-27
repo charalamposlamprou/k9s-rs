@@ -1,0 +1,34 @@
+---
+source: crates/ui/src/tests.rs
+expression: "text(&render(&logs_of_a_canary(120, 30, 33, \"t\")))"
+---
+ Context:  kind-dev  <0> tail      <f>  Pause       <?>      All keys                            _   ___                
+ Cluster:  kind-dev  <1> last 1m   <w>  Wrap        <:>      Command                            | |_/ _ \ ___   _ _ ___ 
+ User:     kind-dev  <2> last 5m   <t>  Timestamps  </>      Filter                             | / /\_, (_-<__| '_(_-< 
+ k9s-rs:   0.1.0     <3> last 15m  <c>  One/all     <esc>    Back                               |_\_\ /_//__/__|_| /__/ 
+ K8s Rev:  v1.31.0   <4> last 1h   <!>  Warnings    <ctrl-c> Quit                                                       
+ CPU:      12%       <5> last 6h   <J>  JSON                                                                            
+ MEM:      41%                     <↑↓> Scroll                                                                          
+┌───────────────────────── Logs(shop/checkout-canary:all)[20 of 34 pods][follow][timestamps] ──────────────────────────┐
+│ stable x7k23 2026-12-27T10:00:26.5Z INFO GET /checkout 200 in 48 ms                                                  │
+│ stable x7k25 2026-12-27T10:00:26.5Z INFO GET /cart 200 in 11 ms                                                      │
+│ stable x7k24 2026-12-27T10:00:27.5Z INFO GET /checkout 200 in 48 ms                                                  │
+│ stable x7k26 2026-12-27T10:00:27.5Z INFO GET /cart 200 in 11 ms                                                      │
+│ stable x7k25 2026-12-27T10:00:28.5Z INFO GET /checkout 200 in 48 ms                                                  │
+│ stable x7k27 2026-12-27T10:00:28.5Z INFO GET /cart 200 in 11 ms                                                      │
+│ stable x7k26 2026-12-27T10:00:29.5Z INFO GET /checkout 200 in 48 ms                                                  │
+│ stable x7k28 2026-12-27T10:00:29.5Z INFO GET /cart 200 in 11 ms                                                      │
+│ stable x7k27 2026-12-27T10:00:30.5Z INFO GET /checkout 200 in 48 ms                                                  │
+│ stable x7k29 2026-12-27T10:00:30.5Z INFO GET /cart 200 in 11 ms                                                      │
+│ stable x7k28 2026-12-27T10:00:31.5Z INFO GET /checkout 200 in 48 ms                                                  │
+│ stable x7k30 2026-12-27T10:00:31.5Z INFO GET /cart 200 in 11 ms                                                      │
+│ stable x7k29 2026-12-27T10:00:32.5Z INFO GET /checkout 200 in 48 ms                                                  │
+│ stable x7k31 2026-12-27T10:00:32.5Z INFO GET /cart 200 in 11 ms                                                      │
+│ stable x7k30 2026-12-27T10:00:33.5Z INFO GET /checkout 200 in 48 ms                                                  │
+│ stable x7k32 2026-12-27T10:00:33.5Z INFO GET /cart 200 in 11 ms                                                      │
+│ stable x7k31 2026-12-27T10:00:34.5Z INFO GET /checkout 200 in 48 ms                                                  │
+│ canary x7k99 2026-12-27T10:00:34.5Z INFO GET /cart 200 in 12 ms                                                      │
+│ stable x7k32 2026-12-27T10:00:35.5Z INFO GET /checkout 200 in 48 ms                                                  │
+│ canary x7k99 2026-12-27T10:00:37.5Z ERROR GET /checkout 500: connect postgres:5432: connection refused               │
+└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+ <rollouts> <logs>                                                  <f> pause <w> wrap <!> warn+ <0-5> since <esc> back

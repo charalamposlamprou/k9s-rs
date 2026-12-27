@@ -1,0 +1,28 @@
+---
+source: crates/ui/src/tests.rs
+expression: "text(&render(&logs_of_a_canary(80, 24, 2, \"\")))"
+---
+ Context:  kind-dev  <0> tail      <f>  Pause       <?>      All keys           
+ Cluster:  kind-dev  <1> last 1m   <w>  Wrap        <:>      Command            
+ User:     kind-dev  <2> last 5m   <t>  Timestamps  </>      Filter             
+ k9s-rs:   0.1.0     <3> last 15m  <c>  One/all     <esc>    Back               
+ K8s Rev:  v1.31.0   <4> last 1h   <!>  Warnings    <ctrl-c> Quit               
+ CPU:      12%       <5> last 6h   <J>  JSON                                    
+ MEM:      41%                     <↑↓> Scroll                                  
+┌─────────────── Logs(shop/checkout-canary:all)[3 pods][follow] ───────────────┐
+│ stable x7k00 INFO GET /cart 200 in 11 ms                                     │
+│ stable x7k01 INFO GET /cart 200 in 11 ms                                     │
+│ stable x7k00 INFO GET /checkout 200 in 48 ms                                 │
+│ canary x7k99 INFO GET /cart 200 in 12 ms                                     │
+│ stable x7k01 INFO GET /checkout 200 in 48 ms                                 │
+│ canary x7k99 ERROR GET /checkout 500: connect postgres:5432: connection refu…│
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘
+ <rollouts> <logs>          <f> pause <w> wrap <!> warn+ <0-5> since <esc> back

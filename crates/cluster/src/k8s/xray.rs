@@ -250,7 +250,12 @@ impl Role {
 
 /// The label a Rollout tells its ReplicaSets apart by; its controller adds
 /// it to the selectors of the canary, stable, active and preview Services.
-const ROLLOUT_HASH: &str = "rollouts-pod-template-hash";
+pub(super) const ROLLOUT_HASH: &str = "rollouts-pod-template-hash";
+
+/// What a Rollout's pod is to it, by the ReplicaSet label the pod carries.
+pub fn pod_role(rollout: &Value, pod_labels: &Value) -> &'static str {
+    role(rollout, &serde_json::json!({"metadata": {"labels": pod_labels}})).word()
+}
 
 fn role(owner: &Value, rs: &Value) -> Role {
     if kind(owner) == "Deployment" {
