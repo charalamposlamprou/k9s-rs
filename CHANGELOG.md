@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.8.34] - 2026-12-27
+
 ### Added
 - `l` on a Deployment, StatefulSet, DaemonSet, ReplicaSet, Job, Rollout or
   Service shows the logs of all its pods in one view, each line marked with its
@@ -684,7 +686,8 @@ All notable changes to this project are documented here. The format follows
   that carry response bodies or headers are capped whatever `K9SRS_LOG`
   says.
 
-[Unreleased]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.33...HEAD
+[Unreleased]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.34...HEAD
+[0.8.34]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.33...v0.8.34
 [0.8.33]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.32...v0.8.33
 [0.8.32]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.31...v0.8.32
 [0.8.31]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.30...v0.8.31
