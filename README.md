@@ -33,7 +33,7 @@ the [changelog](CHANGELOG.md).
 **Commands** (`:`): any kind by name or short name, completed as you type. The list shows each
 kind's group and how many there are in the current namespace.
 
-![The command prompt completing deployments](docs/images/command.png)
+![The command prompt listing kinds with their group and count](docs/images/command.png)
 
 ### Design
 
