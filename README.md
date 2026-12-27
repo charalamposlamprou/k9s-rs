@@ -30,7 +30,8 @@ the [changelog](CHANGELOG.md).
 
 ![Xray: a Rollout with its stable and canary ReplicaSets, Services and pods](docs/images/xray.png)
 
-**Commands** (`:`): any kind by name or short name, completed as you type.
+**Commands** (`:`): any kind by name or short name, completed as you type. The list shows each
+kind's group and how many there are in the current namespace.
 
 ![The command prompt completing deployments](docs/images/command.png)
 

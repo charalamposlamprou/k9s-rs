@@ -3,15 +3,19 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 use app::{Effect, Event, Id};
 use cluster::Cluster;
 use futures::StreamExt;
 use futures::future::BoxFuture;
+use model::kinds::KindInfo;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::task::AbortHandle;
 
 /// How long a health check waits for the server.
+/// How long the `:` prompt waits for how many there are of a kind.
+const COUNT_TIMEOUT: Duration = Duration::from_secs(3);
 const PING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Builds a cluster client for a kubeconfig context.
@@ -217,6 +221,21 @@ impl Runner {
                             None
                         });
                     let _ = tx.send(Event::Metrics(id, metrics));
+                });
+            }
+            Effect::Counts { id, kinds, namespace } => {
+                tokio::spawn(async move {
+                    let count = |kind: KindInfo| {
+                        let (cluster, namespace) = (cluster.clone(), namespace.clone());
+                        async move {
+                            let count = cluster.count(&kind, namespace.as_deref());
+                            // Without an answer, or the right to one: none.
+                            let count = tokio::time::timeout(COUNT_TIMEOUT, count).await;
+                            (kind.qualified(), count.ok().and_then(Result::ok))
+                        }
+                    };
+                    let counts = futures::future::join_all(kinds.into_iter().map(count)).await;
+                    let _ = tx.send(Event::Counts { id, namespace, counts });
                 });
             }
             Effect::Selector { id, object } => {

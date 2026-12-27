@@ -30,6 +30,10 @@ impl Cluster for Disconnected {
         stream::iter([WatchEvent::Stale(WHY.into())]).boxed()
     }
 
+    async fn count(&self, _kind: &KindInfo, _namespace: Option<&str>) -> Result<usize> {
+        bail!(WHY)
+    }
+
     async fn describe(&self, _object: &ObjectRef) -> Result<String> {
         bail!(WHY)
     }

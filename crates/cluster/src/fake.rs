@@ -227,6 +227,16 @@ impl Cluster for FakeCluster {
         first.chain(rest).boxed()
     }
 
+    async fn count(&self, kind: &KindInfo, namespace: Option<&str>) -> Result<usize> {
+        let s = self.state.lock().unwrap();
+        let key = kind.qualified();
+        let (_, rows) = s.tables.get(&key).ok_or_else(|| anyhow!("no {key}"))?;
+        let here = |r: &&Row| {
+            !kind.namespaced || namespace.is_none_or(|ns| r.namespace.as_deref() == Some(ns))
+        };
+        Ok(rows.iter().filter(here).count())
+    }
+
     async fn describe(&self, object: &ObjectRef) -> Result<String> {
         let s = self.state.lock().unwrap();
         s.texts.get(object).cloned().ok_or_else(|| anyhow!("{} not found", object.name))

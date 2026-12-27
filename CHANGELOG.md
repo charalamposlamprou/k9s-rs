@@ -6,6 +6,12 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+- The `:` prompt's list has a header, each kind's group and version, and how
+  many there are in the current namespace. The count comes from an open table,
+  or from the server a moment after typing: one small request per kind that
+  reads no object's content, kept for 30 s. Under the list are its keys.
+
 ## [0.8.24] - 2026-12-27
 
 ### Added
