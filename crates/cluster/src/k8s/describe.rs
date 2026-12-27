@@ -1,16 +1,12 @@
-//! A kubectl-style description of any object, built from its JSON: the
-//! metadata first, then spec and status as indented key/value pairs, then
-//! the object's events. Secret values are never shown, only their sizes. Pods
-//! have a layout of their own.
+//! A description of any object, built from its JSON: what it is and how it
+//! does, then its conditions and events. Secret values are never shown, only
+//! their sizes.
 
+mod kinds;
+mod parts;
 mod pod;
 
 use serde_json::Value;
-
-use model::table::format_age;
-
-/// Column where top-level values start.
-const VALUE_COLUMN: usize = 16;
 
 /// One event about the object, already reduced to what is shown.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -26,93 +22,10 @@ pub struct EventLine {
 }
 
 pub fn describe(object: &Value, events: &[EventLine], now: i64) -> String {
-    let kind = object["kind"].as_str().unwrap_or("");
-    if kind == "Pod" && object["apiVersion"] == "v1" {
+    if object["kind"] == "Pod" && object["apiVersion"] == "v1" {
         return pod::describe(object, events, now);
     }
-    let mut out = Vec::new();
-    let meta = &object["metadata"];
-    field(&mut out, 0, "Name", meta["name"].as_str().unwrap_or(""));
-    if let Some(ns) = meta["namespace"].as_str() {
-        field(&mut out, 0, "Namespace", ns);
-    }
-    map_field(&mut out, "Labels", &meta["labels"]);
-    map_field(&mut out, "Annotations", &annotations(&meta["annotations"]));
-    if let Some(created) = meta["creationTimestamp"].as_str() {
-        field(&mut out, 0, "Created", created);
-    }
-    if let Some(owners) = meta["ownerReferences"].as_array() {
-        let list: Vec<String> = owners
-            .iter()
-            .map(|o| {
-                format!("{}/{}", o["kind"].as_str().unwrap_or(""), o["name"].as_str().unwrap_or(""))
-            })
-            .collect();
-        field(&mut out, 0, "Controlled By", &list.join(", "));
-    }
-
-    if kind == "Secret" {
-        field(&mut out, 0, "Type", object["type"].as_str().unwrap_or(""));
-        out.push(String::new());
-        out.push("Data".to_string());
-        out.push("====".to_string());
-        let data = object["data"].as_object();
-        match data {
-            Some(data) if !data.is_empty() => {
-                for (key, value) in data {
-                    let size = value.as_str().map_or(0, base64_len);
-                    out.push(format!("{key}:  {size} bytes"));
-                }
-            }
-            _ => out.push("<none>".to_string()),
-        }
-    } else {
-        for section in ["spec", "data", "status"] {
-            let value = &object[section];
-            if value.is_null() {
-                continue;
-            }
-            out.push(format!("{}:", title(section)));
-            nested(&mut out, 1, value);
-        }
-    }
-
-    out.push(String::new());
-    if events.is_empty() {
-        field(&mut out, 0, "Events", "<none>");
-    } else {
-        out.push("Events:".to_string());
-        let rows: Vec<[String; 4]> = events
-            .iter()
-            .map(|e| {
-                let age = e.last.map_or_else(|| "<unknown>".into(), |t| format_age(now - t));
-                let age = if e.count > 1 { format!("{age} (x{})", e.count) } else { age };
-                [e.kind.clone(), e.reason.clone(), age, e.message.trim().to_string()]
-            })
-            .collect();
-        let header = ["Type", "Reason", "Age", "Message"].map(String::from);
-        let widths: Vec<usize> = (0..3)
-            .map(|i| rows.iter().chain([&header]).map(|r| r[i].chars().count()).max().unwrap_or(0))
-            .collect();
-        for r in std::iter::once(&header).chain(&rows) {
-            out.push(format!(
-                "  {:w0$}  {:w1$}  {:w2$}  {}",
-                r[0],
-                r[1],
-                r[2],
-                r[3],
-                w0 = widths[0],
-                w1 = widths[1],
-                w2 = widths[2]
-            ));
-        }
-    }
-    out.join("\n")
-}
-
-/// A top-level `key:` with its value at the value column.
-fn field(out: &mut Vec<String>, indent: usize, key: &str, value: &str) {
-    field_at(out, indent, key, value, VALUE_COLUMN);
+    kinds::describe(object, events, now)
 }
 
 /// `key:` padded so its value starts at `column`, at `indent` levels of two
@@ -126,14 +39,6 @@ fn field_at(out: &mut Vec<String>, indent: usize, key: &str, value: &str, column
     for line in lines {
         out.push(format!("{cont}{line}"));
     }
-}
-
-fn map_field(out: &mut Vec<String>, key: &str, map: &Value) {
-    let pairs: Vec<String> = map
-        .as_object()
-        .map(|m| m.iter().map(|(k, v)| format!("{k}={}", scalar(v))).collect())
-        .unwrap_or_default();
-    field(out, 0, key, &if pairs.is_empty() { "<none>".into() } else { pairs.join("\n") });
 }
 
 /// Drops the large last-applied annotation kubectl writes.
@@ -168,7 +73,9 @@ fn nested(out: &mut Vec<String>, indent: usize, value: &Value) {
             }
             Value::Array(items) if items.is_empty() => field(out, "<none>"),
             Value::Array(items) if items.iter().all(|i| !i.is_object()) => {
-                field(out, &items.iter().map(scalar).collect::<Vec<_>>().join(", "))
+                // `""` is a name of its own: the core API group.
+                let item = |v: &Value| if v == "" { "\"\"".to_string() } else { scalar(v) };
+                field(out, &items.iter().map(item).collect::<Vec<_>>().join(", "))
             }
             Value::Array(items) => {
                 out.push(format!("{}{key}:", "  ".repeat(indent)));
@@ -266,42 +173,9 @@ mod tests {
     }
 
     #[test]
-    fn a_pod() {
-        let pod = json!({
-            "kind": "Pod",
-            "metadata": {
-                "name": "web-1", "namespace": "shop",
-                "labels": {"app": "web", "tier": "front"},
-                "annotations": {"kubectl.kubernetes.io/last-applied-configuration": "{...}"},
-                "creationTimestamp": "2026-12-26T10:00:00Z",
-                "ownerReferences": [{"kind": "ReplicaSet", "name": "web-5f6d8c"}]
-            },
-            "spec": {
-                "nodeName": "kind-worker",
-                "containers": [{"name": "web", "image": "nginx:1.27", "ports": [{"containerPort": 80}]}]
-            },
-            "status": {
-                "phase": "Running",
-                "podIP": "10.244.0.15",
-                "containerStatuses": [{"name": "web", "ready": true, "restartCount": 0,
-                    "state": {"running": {"startedAt": "2026-12-26T10:00:05Z"}}}]
-            }
-        });
-        let events = vec![EventLine {
-            kind: "Normal".into(),
-            reason: "Pulled".into(),
-            first: None,
-            last: Some(1_798_279_200),
-            count: 3,
-            message: "Container image already present".into(),
-        }];
-        insta::assert_snapshot!(describe(&pod, &events, 1_798_279_200 + 300));
-    }
-
-    #[test]
     fn secrets_show_sizes_never_values() {
         let secret = json!({
-            "kind": "Secret",
+            "apiVersion": "v1", "kind": "Secret",
             "metadata": {"name": "db-creds", "namespace": "shop"},
             "type": "Opaque",
             "data": {"password": "bm90LWEtcmVhbC1wYXNzd29yZA==", "username": "c2hvcA=="}

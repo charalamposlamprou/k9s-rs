@@ -1,0 +1,30 @@
+---
+source: crates/cluster/src/k8s/describe/kinds.rs
+expression: "describe(&o, &[], 0)"
+---
+Name:               w
+Namespace:          shop
+Labels:             <none>
+Provisioner:        example.com/disk
+
+Status:
+  Phase:  Ready
+
+Rules:
+  -
+    Api Groups:  "", apps
+    Resources:   pods
+    Verbs:       get, list
+
+Spec:
+  Parts:
+    a:
+      Kind:  x
+  Size:  3
+
+Conditions:
+  Type    Status  Reason
+  Synced  True    Done
+
+Events:
+  <none>

@@ -1,0 +1,27 @@
+---
+source: crates/cluster/src/k8s/describe/kinds.rs
+expression: "describe(&o, &[], 0)"
+---
+Name:               worker-1
+Labels:             node-role.kubernetes.io/worker=
+Status:             Ready,SchedulingDisabled
+Roles:              worker
+Taints:             node.kubernetes.io/unschedulable:NoSchedule, gpu=true:NoExecute
+Internal IP:        172.18.0.2
+Kubelet:            v1.33.1
+OS:                 Debian 12
+Pod CIDR:           10.244.0.0/24
+
+Resources:
+  Name    Capacity  Allocatable
+  cpu     8         7
+  memory  11.4Gi    10.5Gi
+
+Conditions:
+  Type            Status  Reason                        Message
+  MemoryPressure  True    KubeletHasInsufficientMemory  kubelet has insufficient memory available
+  DiskPressure    False   KubeletHasNoDiskPressure
+  Ready           True    KubeletReady
+
+Events:
+  <none>
