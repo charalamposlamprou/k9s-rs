@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.8.28] - 2026-12-27
+
 ### Changed
 - A secret's YAML masks its values (`••••`) instead of showing them
   base64-encoded, which anyone can decode.
@@ -623,7 +625,8 @@ All notable changes to this project are documented here. The format follows
   that carry response bodies or headers are capped whatever `K9SRS_LOG`
   says.
 
-[Unreleased]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.27...HEAD
+[Unreleased]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.28...HEAD
+[0.8.28]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.27...v0.8.28
 [0.8.27]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.26...v0.8.27
 [0.8.26]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.25...v0.8.26
 [0.8.25]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.24...v0.8.25
