@@ -175,7 +175,7 @@ findings, `2` an error. Colour is on for a terminal unless `NO_COLOR` is set
 | `u` / `r` (nodes) | cordon or uncordon / drain: cordon, evict every pod but DaemonSet and static ones, delete finished pods (asks first; drains are typed out in prod) |
 | `t` (cronjobs) | run it now: a Job `<cronjob>-manual-<time>` from its template, owned by it (asks first) |
 | `ctrl-l` (deployments) | roll back to the replica set with the highest earlier revision; the dialog names it and its images; refused when paused or if another rollout lands first |
-| `b` (pvcs) | browse the claim: a busybox pod mounts it read-only at `/data` (on the node already using it), a shell opens there, and the pod is deleted when you leave (asks first) |
+| `b` (pvcs) | browse the claim: a busybox pod mounts it read-only at `/data` (on the node already using it), a shell opens there, and the pod is deleted when you leave (asks first). It runs as root, to read every file; where Pod Security or a policy refuses that, as nobody, without privileges |
 | `ctrl-k` | kill pods: delete with no grace period (asks first, like delete) |
 | `ctrl-d` | delete the marked rows, or the selected one (asks first; in a "prod" context, type the name or the count) |
 | `d`, `y` | describe, YAML; in either, or in explain, `d`, `y`, `X` and a pod's `l` open the others about the same object. Describe shows what the object is and how it does (a pod's or workload's containers, a service's ports, a node's resources), then conditions, volumes and events (newest first), side by side from 143 columns on; the YAML has every field |

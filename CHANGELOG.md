@@ -6,6 +6,10 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+- `b` on a PVC works in a namespace that enforces the "restricted" Pod Security
+  standard: refused as root, the helper pod runs as nobody without privileges.
+
 ## [0.8.34] - 2026-12-27
 
 ### Added
