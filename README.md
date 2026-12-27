@@ -191,6 +191,7 @@ findings, `2` an error. Colour is on for a terminal unless `NO_COLOR` is set
 | `E` | events about the selected object |
 | `J` | jump to the owner (pod to replica set to deployment), alone in its view; `esc` comes back |
 | `l` / `p` | logs / previous logs of a pod; with several containers, `l` shows them all in one view (each line marked with its container, earlier lines in time order) and `p` asks which |
+| `l` | on a Deployment, StatefulSet, DaemonSet, ReplicaSet, Job, Rollout or Service (also among an app's resources and in Xray): the logs of all its pods in one view, see [Logs of a workload](#logs-of-a-workload) |
 | `s` | on a pod: a shell in it (bash, else sh; `exit` comes back) |
 | `enter` | open: a workload's or service's pods (by its selector), a node's pods (every namespace), a pod's containers, a container's logs, a CRD's objects, a namespace, a context; anything else is described |
 | `esc` | back |
@@ -209,6 +210,26 @@ a crashed container that will be restarted says `— container exited (…);
 waiting for restart —`;
 `/text` keep matching lines, `!` only warnings and errors (by the level word,
 a logfmt `level=` or a JSON `"level"`); `esc` clears them.
+
+### Logs of a workload
+
+`l` on a workload or a Service follows all its pods at once, earlier lines in
+time order. Each line starts with the end of its pod's name, and the container
+when the pod has several. In an Argo Rollout the pod's role goes in front, with
+a colour of its own, to compare an update with what it replaces:
+
+```
+stable x7k00 INFO GET /checkout 200 in 48 ms
+canary x7k99 ERROR GET /checkout 500: connection refused
+```
+
+`c` goes from all of them to one role (`stable`, `canary`; `active`, `preview`),
+then to one pod at a time; `/` matches the role and the pod's whole name too.
+The view follows the workload: a new pod joins once its container starts, one
+that is deleted leaves, and a canary that is promoted becomes `stable`, each
+with a note between the lines. Init containers are left out; `l` on the pod has
+them. At most 20 containers are followed, those of the newest pods, each role in
+turn; the title says when that isn't all (`20 of 34 pods`). `p` is for one pod's logs only.
 
 ## Argo CD and Argo Rollouts
 

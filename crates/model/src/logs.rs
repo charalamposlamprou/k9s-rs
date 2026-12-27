@@ -25,8 +25,33 @@ pub struct LogLine {
     pub level: Option<(LogLevel, usize, usize)>,
     /// A note of ours (`— reconnected —`), not a line from the container.
     pub note: bool,
-    /// The container it came from, in a view of several.
+    /// What it is marked with in a view of several containers or pods.
     pub source: Option<String>,
+    /// The pod it came from and its role then, in a workload's logs.
+    pub pod: Option<LogPodRef>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogPodRef {
+    pub name: String,
+    pub role: Option<String>,
+}
+
+/// Which of a workload's lines to show.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LogOnly {
+    Role(String),
+    Pod(String),
+}
+
+impl LogOnly {
+    fn keeps(&self, line: &LogLine) -> bool {
+        // A note about the whole view stays.
+        line.pod.as_ref().is_none_or(|p| match self {
+            LogOnly::Role(role) => p.role.as_ref() == Some(role),
+            LogOnly::Pod(name) => p.name == *name,
+        })
+    }
 }
 
 impl LogLine {
@@ -41,7 +66,7 @@ impl LogLine {
         };
         let text = text.replace('\t', "    ");
         let level = find_level(&text);
-        LogLine { timestamp, text, level, note: false, source: None }
+        LogLine { timestamp, text, level, note: false, source: None, pod: None }
     }
 
     /// The same line shown as `text`, its level found again.
@@ -53,6 +78,7 @@ impl LogLine {
             level,
             note: self.note,
             source: self.source.clone(),
+            pod: self.pod.clone(),
         }
     }
 }
@@ -162,6 +188,8 @@ pub struct LogBuffer {
     filter_text: String,
     /// `!`: warnings and errors only.
     errors_only: bool,
+    /// `c` in a workload's logs: one role's or one pod's lines only.
+    only: Option<LogOnly>,
     /// With a filter: the absolute numbers (`dropped` + index) of the lines
     /// it keeps, matched once as each line arrives.
     shown: Option<VecDeque<usize>>,
@@ -181,14 +209,27 @@ impl LogBuffer {
         self.push_line(line);
     }
 
+    /// A line of one of a workload's pods, marked with `source`.
+    pub fn push_pod(&mut self, source: &str, pod: &LogPodRef, raw: &str) {
+        let mut line = LogLine::parse(raw);
+        (line.source, line.pod) = (Some(source.to_string()), Some(pod.clone()));
+        self.push_line(line);
+    }
+
     /// A note of ours between the lines, shown whatever the filters.
     pub fn push_note(&mut self, text: &str) {
+        self.push_note_of(None, text);
+    }
+
+    /// A note about one of a workload's pods.
+    pub fn push_note_of(&mut self, pod: Option<&LogPodRef>, text: &str) {
         let line = LogLine {
             timestamp: None,
             text: format!("— {text} —"),
             level: None,
             note: true,
             source: None,
+            pod: pod.cloned(),
         };
         self.push_line(line);
     }
@@ -287,6 +328,15 @@ impl LogBuffer {
         self.errors_only
     }
 
+    pub fn set_only(&mut self, only: Option<LogOnly>) {
+        self.only = only;
+        self.rematch();
+    }
+
+    pub fn only(&self) -> Option<&LogOnly> {
+        self.only.as_ref()
+    }
+
     /// Lines shown: all, or those the filters keep.
     pub fn visible_len(&self) -> usize {
         self.shown.as_ref().map_or(self.lines.len(), VecDeque::len)
@@ -307,6 +357,9 @@ impl LogBuffer {
     }
 
     fn keeps(&self, line: &LogLine) -> bool {
+        if self.only.as_ref().is_some_and(|o| !o.keeps(line)) {
+            return false;
+        }
         if line.note {
             return true;
         }
@@ -314,22 +367,25 @@ impl LogBuffer {
             || matches!(line.level, Some((LogLevel::Error | LogLevel::Warn, _, _)));
         level_ok
             && self.filter.as_ref().is_none_or(|f| {
-                f.is_match(&line.text) || line.source.as_ref().is_some_and(|s| f.is_match(s))
+                f.is_match(&line.text)
+                    || line.source.as_ref().is_some_and(|s| f.is_match(s))
+                    || line.pod.as_ref().is_some_and(|p| f.is_match(&p.name))
             })
     }
 
     /// Matches every line again after the filters changed.
     fn rematch(&mut self) {
         self.shown_dropped = 0;
-        self.shown = (self.filter.is_some() || self.errors_only).then(|| {
-            let dropped = self.dropped;
-            self.lines
-                .iter()
-                .enumerate()
-                .filter(|(_, l)| self.keeps(l))
-                .map(|(i, _)| dropped + i)
-                .collect()
-        });
+        self.shown =
+            (self.filter.is_some() || self.errors_only || self.only.is_some()).then(|| {
+                let dropped = self.dropped;
+                self.lines
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, l)| self.keeps(l))
+                    .map(|(i, _)| dropped + i)
+                    .collect()
+            });
     }
 }
 

@@ -6,6 +6,7 @@ mod describe;
 mod discovery;
 mod explain;
 mod helm;
+mod log_pods;
 mod logs;
 mod quantity;
 mod watch;
@@ -19,8 +20,8 @@ use kube::Client;
 use kube::config::{Config, KubeConfigOptions, Kubeconfig};
 use model::feed::{
     Access, AccessCheck, AppResources, ArgoDeploy, ArgoOp, ClusterInfo, Explained, HelmDoc,
-    HelmRelease, LogEvent, LogRequest, ManagedBy, Metric, MetricsOf, ObjectRef, Revision, Rollback,
-    Scope, Usage, WatchEvent, XrayNode,
+    HelmRelease, LogEvent, LogPod, LogRequest, ManagedBy, Metric, MetricsOf, ObjectRef, Revision,
+    Rollback, Scope, Usage, WatchEvent, XrayNode,
 };
 use model::kinds::{KindInfo, Registry};
 use std::collections::HashMap;
@@ -1334,6 +1335,14 @@ impl Cluster for KubeCluster {
 
     fn logs(&self, request: LogRequest) -> BoxStream<'static, LogEvent> {
         logs::logs(self.client.clone(), request)
+    }
+
+    fn log_pods(&self, object: &ObjectRef) -> BoxStream<'static, Result<Vec<LogPod>, String>> {
+        use futures::StreamExt as _;
+        match self.kind(&object.kind) {
+            Ok(kind) => log_pods::log_pods(self.client.clone(), kind, object.clone()),
+            Err(e) => futures::stream::iter([Err(format!("{e:#}"))]).boxed(),
+        }
     }
 
     async fn usage(&self) -> Result<Option<Usage>> {

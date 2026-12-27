@@ -431,6 +431,70 @@ mod logs {
         insta::assert_snapshot!(text(&render(&logs_of_web(120, 30, ""))));
     }
 
+    /// A Rollout's logs, its update on one pod of three.
+    fn logs_of_a_canary(width: u16, height: u16, stable: i64, extra: &str) -> app::App {
+        let (mut app, fake) = demo_with(width, height);
+        let pod = |i: i64, role: &str| model::feed::LogPod {
+            uid: format!("uid-{i}"),
+            name: format!("checkout-canary-{role}-x7k{i:02}"),
+            role: Some(role.into()),
+            created: i,
+            containers: vec!["app".into()],
+            started: vec!["app".into()],
+            waiting: None,
+        };
+        let mut pods: Vec<_> = (0..stable).map(|i| pod(i, "stable")).collect();
+        pods.push(pod(99, "canary"));
+        for (i, p) in pods.iter().enumerate() {
+            let line = |s: usize, text: &str| format!("2026-12-27T10:00:{:02}.5Z {text}", s + i);
+            let lines = match p.role.as_deref() {
+                Some("canary") => [
+                    line(1, "INFO GET /cart 200 in 12 ms"),
+                    line(4, "ERROR GET /checkout 500: connect postgres:5432: connection refused"),
+                ],
+                _ => [
+                    line(1, "INFO GET /cart 200 in 11 ms"),
+                    line(3, "INFO GET /checkout 200 in 48 ms"),
+                ],
+            };
+            let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+            let _ = fake.clone().with_logs("shop", &p.name, "app", &lines);
+        }
+        fake.set_log_pods(
+            model::feed::ObjectRef {
+                kind: "rollouts.argoproj.io".into(),
+                namespace: Some("shop".into()),
+                name: "checkout-canary".into(),
+            },
+            pods,
+        );
+        press(&mut app, &fake, &chars(":ro /checkout-canary"));
+        press(&mut app, &fake, &[Key::new(Code::Enter), Key::char('l')]);
+        press(&mut app, &fake, &chars(extra));
+        app
+    }
+
+    #[test]
+    fn a_canary_80x24() {
+        insta::assert_snapshot!(text(&render(&logs_of_a_canary(80, 24, 2, ""))));
+    }
+
+    #[test]
+    fn a_canary_with_pods_left_out_120x30() {
+        insta::assert_snapshot!(text(&render(&logs_of_a_canary(120, 30, 33, "t"))));
+    }
+
+    #[test]
+    fn a_canary_has_a_colour_of_its_own() {
+        let b = render(&logs_of_a_canary(120, 30, 2, ""));
+        let colour = |mark: &str| b[find(&b, mark).unwrap()].fg;
+        assert_eq!(colour("stable x7k00"), colour("stable x7k01"));
+        assert_ne!(colour("stable x7k00"), colour("canary x7k99"));
+        let title = text(&render(&logs_of_a_canary(120, 30, 2, "cc")));
+        assert!(title.contains("Logs(shop/checkout-canary:canary)[3 pods]"), "{title}");
+        assert!(!title.contains("stable x7k00"), "{title}");
+    }
+
     #[test]
     fn logs_with_timestamps_80x24() {
         insta::assert_snapshot!(text(&render(&logs_of_web(80, 24, "t"))));

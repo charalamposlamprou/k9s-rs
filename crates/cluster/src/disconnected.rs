@@ -5,8 +5,8 @@ use async_trait::async_trait;
 use futures::stream::{self, BoxStream, StreamExt};
 use model::feed::{
     Access, AccessCheck, AppResources, ArgoDeploy, ArgoOp, ClusterInfo, Explained, HelmDoc,
-    HelmRelease, LogEvent, LogRequest, ManagedBy, Metric, MetricsOf, ObjectRef, Revision, Rollback,
-    Scope, Usage, WatchEvent, XrayNode,
+    HelmRelease, LogEvent, LogPod, LogRequest, ManagedBy, Metric, MetricsOf, ObjectRef, Revision,
+    Rollback, Scope, Usage, WatchEvent, XrayNode,
 };
 use model::kinds::KindInfo;
 
@@ -116,6 +116,10 @@ impl Cluster for Disconnected {
 
     fn logs(&self, _request: LogRequest) -> BoxStream<'static, LogEvent> {
         stream::iter([LogEvent::Stale(WHY.into()), LogEvent::Ended]).boxed()
+    }
+
+    fn log_pods(&self, _object: &ObjectRef) -> BoxStream<'static, Result<Vec<LogPod>, String>> {
+        stream::iter([Err(WHY.into())]).boxed()
     }
 
     async fn usage(&self) -> Result<Option<Usage>> {

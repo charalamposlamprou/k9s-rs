@@ -16,6 +16,7 @@ mod nodes;
 pub mod pod_text;
 pub mod pulses;
 mod trail;
+pub mod workload_logs;
 pub mod xray;
 
 use std::collections::HashMap;
@@ -65,6 +66,9 @@ pub enum Event {
     Watch(Id, WatchEvent),
     Text(Id, Result<String, String>),
     Containers(Id, Result<Vec<String>, String>),
+    /// The pods of the workload whose logs were asked for, and again each
+    /// time they change.
+    LogPods(Id, Result<Vec<model::feed::LogPod>, String>),
     Log(Id, LogEvent),
     /// An action finished: what to flash.
     Done(Id, Result<String, String>),
@@ -127,6 +131,11 @@ pub enum Effect {
     Logs {
         id: Id,
         request: LogRequest,
+    },
+    /// Follow which pods a workload has, for its logs.
+    LogPods {
+        id: Id,
+        object: ObjectRef,
     },
     Describe {
         id: Id,
@@ -723,9 +732,38 @@ pub struct LogView {
     /// Streams that sent their first lines, and those that ended.
     loaded: Vec<Id>,
     finished: Vec<Id>,
+    /// The logs are of all this workload's pods; `pod` is its name then.
+    pub workload: Option<workload_logs::Workload>,
 }
 
 impl LogView {
+    /// Logs of a pod not asked for yet.
+    fn new(namespace: String, pod: String) -> LogView {
+        LogView {
+            id: 0,
+            namespace,
+            pod,
+            container: String::new(),
+            several: false,
+            buffer: LogBuffer::default(),
+            follow: true,
+            wrap: false,
+            json: false,
+            timestamps: false,
+            previous: false,
+            scroll: 0,
+            since: None,
+            stale: None,
+            ended: false,
+            containers: Vec::new(),
+            all: false,
+            streams: Vec::new(),
+            loaded: Vec::new(),
+            finished: Vec::new(),
+            workload: None,
+        }
+    }
+
     fn request_for(&self, container: &str) -> LogRequest {
         LogRequest {
             namespace: self.namespace.clone(),
@@ -745,6 +783,9 @@ impl LogView {
 
     /// Every stream id, to stop them.
     fn ids(&self) -> Vec<Id> {
+        if let Some(workload) = &self.workload {
+            return workload.stream_ids().chain([workload.watch_id()]).collect();
+        }
         let mut ids: Vec<Id> = self.streams.iter().map(|(id, _)| *id).collect();
         if !ids.contains(&self.id) {
             ids.push(self.id);
@@ -919,6 +960,8 @@ pub struct App {
     next_id: Id,
     /// A containers request for `l`: (id, namespace, pod).
     pending_containers: Option<(Id, String, String, ContainerUse)>,
+    /// The workload whose logs were asked for, until its pods are known.
+    pending_workload: Option<(Id, ObjectRef)>,
     /// A selector request for `enter` on a workload: (id, namespace, about).
     pending_selector: Option<(Id, Option<String>, String)>,
     /// Resource commands typed at `:`, oldest first, and where `[` `]` are.
@@ -1005,6 +1048,7 @@ impl App {
             last_kind: startup.view,
             next_id: 1,
             pending_containers: None,
+            pending_workload: None,
             pending_ports: None,
             pending_rollback: None,
             pending_can_i: None,
@@ -1188,8 +1232,12 @@ impl App {
                 self.text_event(id, result);
                 vec![]
             }
+            Event::LogPods(id, result) => self.log_pods_event(id, result),
             Event::Containers(id, result) => self.containers_event(id, result),
             Event::Log(id, event) => {
+                if let Some(effects) = self.pod_log_event(id, &event) {
+                    return effects;
+                }
                 self.log_event(id, event);
                 vec![]
             }
@@ -1346,7 +1394,7 @@ impl App {
                         ("X", "Explain"),
                     ];
                     let row = t.table.selected();
-                    if row.is_some_and(|r| r.cells.first().is_some_and(|k| k == "Pod")) {
+                    if row.is_some_and(|r| r.cells.first().is_some_and(|k| has_logs(k))) {
                         hints.push(("l", "Logs"));
                     }
                     if !on_rollout(t) {
@@ -1416,8 +1464,12 @@ impl App {
                     ("f", if l.follow { "Pause" } else { "Follow" }),
                     ("w", "Wrap"),
                     ("t", "Timestamps"),
-                    ("p", if l.previous { "Current" } else { "Previous" }),
                 ];
+                match &l.workload {
+                    Some(w) if w.has_choices() => hints.push(("c", "One/all")),
+                    Some(_) => {}
+                    None => hints.push(("p", if l.previous { "Current" } else { "Previous" })),
+                }
                 if l.several {
                     hints.push(("c", "Container"));
                 }
@@ -1442,7 +1494,7 @@ impl App {
                 if opens.is_some_and(|o| o != xray::Opens::Logs) {
                     hints.extend([("d", "Describe"), ("y", "YAML"), ("X", "Explain")]);
                 }
-                if opens == Some(xray::Opens::Containers) {
+                if matches!(opens, Some(xray::Opens::Containers | xray::Opens::Pods)) {
                     hints.push(("l", "Logs"));
                 }
                 if x.on_other_app() {
@@ -1470,7 +1522,7 @@ impl App {
         };
         let mut hints: Vec<_> = opens.map(|label| ("enter", label)).into_iter().collect();
         hints.extend([("d", "Describe"), ("y", "YAML")]);
-        if is_pods(kind) {
+        if is_pods(kind) || selects_pods(kind) {
             hints.push(("l", "Logs"));
         }
         if changes {
@@ -2668,6 +2720,14 @@ impl App {
     fn ask_containers(&mut self, purpose: ContainerUse) -> Vec<Effect> {
         let Some(View::Table(view)) = self.stack.last() else { return vec![] };
         let (Some(kind), Some(row)) = (view.kind(), view.table.selected()) else { return vec![] };
+        if purpose == ContainerUse::Logs && selects_pods(kind) {
+            let object = ObjectRef {
+                kind: kind.qualified(),
+                namespace: row.namespace.clone(),
+                name: row.name.clone(),
+            };
+            return self.ask_workload_logs(object);
+        }
         if !is_pods(kind) {
             return vec![];
         }
@@ -2795,28 +2855,13 @@ impl App {
         containers: Vec<String>,
         previous: bool,
     ) -> Vec<Effect> {
-        let all = container.is_none();
         let mut view = LogView {
-            id: 0,
-            namespace,
-            pod,
+            all: container.is_none(),
             container: container.unwrap_or_default(),
             several: containers.len() > 1,
-            buffer: LogBuffer::default(),
-            follow: true,
-            wrap: false,
-            json: false,
-            timestamps: false,
             previous,
-            scroll: 0,
-            since: None,
-            stale: None,
-            ended: false,
             containers,
-            all,
-            streams: Vec::new(),
-            loaded: Vec::new(),
-            finished: Vec::new(),
+            ..LogView::new(namespace, pod)
         };
         let ids = (0..view.streams_needed()).map(|_| self.next_id()).collect();
         let effects = view.start(ids);
@@ -2826,7 +2871,10 @@ impl App {
 
     /// Restarts the log view on top with fresh stream ids.
     fn restart_logs(&mut self) -> Vec<Effect> {
-        let Some(View::Logs(view)) = self.stack.last() else { return vec![] };
+        let Some(View::Logs(view)) = self.stack.last_mut() else { return vec![] };
+        if view.workload.is_some() {
+            return view.restart_workload(&mut self.next_id);
+        }
         let n = view.streams_needed();
         let ids = (0..n).map(|_| self.next_id()).collect();
         let Some(View::Logs(view)) = self.stack.last_mut() else { return vec![] };
@@ -2868,7 +2916,8 @@ impl App {
             }
             (Code::Esc, _) if view.buffer.errors_only() => view.buffer.set_errors_only(false),
             (Code::Char('t'), false) => view.timestamps = !view.timestamps,
-            (Code::Char('p'), false) => {
+            // The pods of a workload each have a previous run of their own.
+            (Code::Char('p'), false) if view.workload.is_none() => {
                 view.previous = !view.previous;
                 return self.restart_logs();
             }
@@ -2881,6 +2930,7 @@ impl App {
                 view.since = since;
                 return self.restart_logs();
             }
+            (Code::Char('c'), false) if view.workload.is_some() => view.next_only(),
             // All, then each container in turn, then all again.
             (Code::Char('c'), false) if view.containers.len() > 1 => {
                 let next = if view.all {
@@ -3587,6 +3637,21 @@ fn has_siblings(kind: TextKind) -> bool {
     matches!(kind, TextKind::Describe | TextKind::Yaml | TextKind::Explain)
 }
 
+/// The kinds, by name, whose `l` opens logs among an app's resources.
+fn has_logs(kind: &str) -> bool {
+    matches!(
+        kind,
+        "Pod"
+            | "Deployment"
+            | "StatefulSet"
+            | "DaemonSet"
+            | "ReplicaSet"
+            | "Job"
+            | "Service"
+            | "Rollout"
+    )
+}
+
 fn is_pods(kind: &KindInfo) -> bool {
     kind.plural == "pods" && kind.group.is_empty()
 }
@@ -3606,7 +3671,8 @@ const HELP: [(&str, HelpFirst, &[&str]); 3] = [
         &[
             "  enter          open: a workload's pods, a pod's containers, a node's pods",
             "  d  y           describe, YAML",
-            "  l  p           logs, previous logs of a pod",
+            "  l              logs of a pod, or of all the pods of a workload or service",
+            "  p              previous logs of a pod",
             "  s              shell into a pod's container; elsewhere scale",
             "  E              events about the object",
             "  X              explain: what is wrong with it, worst first (r refreshes)",
@@ -3664,7 +3730,8 @@ const HELP: [(&str, HelpFirst, &[&str]); 3] = [
             "  1-5  0         the last 1m, 5m, 15m, 1h, 6h; the tail again",
             "  J              JSON lines as LEVEL message key=value",
             "  p              previous run",
-            "  c              all containers, then each in turn",
+            "  c              all containers, then each in turn; in a workload's logs:",
+            "                 all, each role of a Rollout's pods, then each pod",
         ],
     ),
 ];

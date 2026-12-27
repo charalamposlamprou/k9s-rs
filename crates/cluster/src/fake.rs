@@ -13,7 +13,7 @@ use tokio_stream::wrappers::BroadcastStream;
 
 use model::feed::{
     Access, AccessCheck, AppResources, ArgoDeploy, ArgoOp, ClusterInfo, Explained, HelmDoc,
-    HelmRelease, LogEvent, LogRequest, ManagedBy, Metric, MetricsOf, NodeShare, ObjectRef,
+    HelmRelease, LogEvent, LogPod, LogRequest, ManagedBy, Metric, MetricsOf, NodeShare, ObjectRef,
     Revision, Rollback, Scope, Usage, WatchEvent, XrayNode,
 };
 use model::kinds::KindInfo;
@@ -39,6 +39,9 @@ struct State {
     /// By (namespace, pod, container).
     logs: HashMap<(String, String, String), Vec<String>>,
     log_senders: HashMap<(String, String, String), broadcast::Sender<LogEvent>>,
+    /// A workload's pods for its logs, and who follows them.
+    log_pods: HashMap<ObjectRef, Vec<LogPod>>,
+    log_pods_senders: HashMap<ObjectRef, broadcast::Sender<Vec<LogPod>>>,
     usage: Option<Usage>,
     watch_calls: Vec<(String, Scope)>,
     deleted: Vec<ObjectRef>,
@@ -65,6 +68,15 @@ impl FakeCluster {
     fn with(self, f: impl FnOnce(&mut State)) -> Self {
         f(&mut self.state.lock().unwrap());
         self
+    }
+
+    /// The pods a workload's logs come from, now and for who follows them.
+    pub fn set_log_pods(&self, object: ObjectRef, pods: Vec<LogPod>) {
+        let mut s = self.state.lock().unwrap();
+        if let Some(tx) = s.log_pods_senders.get(&object) {
+            let _ = tx.send(pods.clone());
+        }
+        s.log_pods.insert(object, pods);
     }
 
     pub fn with_info(self, info: ClusterInfo) -> Self {
@@ -502,6 +514,15 @@ impl Cluster for FakeCluster {
         }
         let rx = s.log_senders.entry(key).or_insert_with(|| broadcast::channel(256).0).subscribe();
         first.chain(BroadcastStream::new(rx).filter_map(|e| async move { e.ok() })).boxed()
+    }
+
+    fn log_pods(&self, object: &ObjectRef) -> BoxStream<'static, Result<Vec<LogPod>, String>> {
+        let mut s = self.state.lock().unwrap();
+        let first = s.log_pods.get(object).cloned().unwrap_or_default();
+        let sender = s.log_pods_senders.entry(object.clone());
+        let rx = sender.or_insert_with(|| broadcast::channel(16).0).subscribe();
+        let later = BroadcastStream::new(rx).filter_map(|p| async move { p.ok() });
+        stream::iter([first]).chain(later).map(Ok).boxed()
     }
 
     async fn usage(&self) -> Result<Option<Usage>> {

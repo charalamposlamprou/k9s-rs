@@ -329,6 +329,10 @@ impl App {
             'l' if kind.plural == "pods" && kind.group.is_empty() => {
                 self.ask_containers_of(r.namespace.unwrap_or_default(), r.name, ContainerUse::Logs)
             }
+            'l' if crate::selects_pods(&kind) => {
+                let (kind, namespace, name) = (kind.qualified(), r.namespace, r.name);
+                self.ask_workload_logs(ObjectRef { kind, namespace, name })
+            }
             'l' => {
                 self.flash_warn("logs are a pod's: enter opens this one's table".into());
                 vec![]

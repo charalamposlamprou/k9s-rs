@@ -110,6 +110,17 @@ impl Runner {
                 });
                 self.streams.insert(id, task.abort_handle());
             }
+            Effect::LogPods { id, object } => {
+                let mut stream = cluster.log_pods(&object);
+                let task = tokio::spawn(async move {
+                    while let Some(pods) = stream.next().await {
+                        if tx.send(Event::LogPods(id, pods)).is_err() {
+                            break;
+                        }
+                    }
+                });
+                self.streams.insert(id, task.abort_handle());
+            }
             Effect::Containers { id, namespace, pod } => {
                 tokio::spawn(async move {
                     let list =

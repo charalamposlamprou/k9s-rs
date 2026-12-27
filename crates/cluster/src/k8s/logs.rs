@@ -131,6 +131,12 @@ enum State {
 /// Where the container stands once its log stream ended.
 async fn container_state(pods: &Api<Pod>, request: &LogRequest) -> State {
     let Ok(pod) = pods.get(&request.pod).await else { return State::Done };
+    state_of(pod, request.container.as_deref())
+}
+
+fn state_of(pod: Pod, container: Option<&str>) -> State {
+    // On its way out: what stopped isn't started again.
+    let leaving = pod.metadata.deletion_timestamp.is_some();
     let status = pod.status.unwrap_or_default();
     let statuses = status
         .container_statuses
@@ -138,13 +144,13 @@ async fn container_state(pods: &Api<Pod>, request: &LogRequest) -> State {
         .flatten()
         .chain(status.init_container_statuses.into_iter().flatten());
     for s in statuses {
-        if Some(&s.name) == request.container.as_ref() {
+        if Some(s.name.as_str()) == container {
             if s.state.as_ref().is_some_and(|st| st.running.is_some()) {
                 return State::Running;
             }
             let restarts =
                 pod.spec.as_ref().and_then(|sp| sp.restart_policy.as_deref()) != Some("Never");
-            if !restarts {
+            if !restarts || leaving {
                 return State::Done;
             }
             // How the last run ended: `Error, code 1`.
@@ -177,6 +183,24 @@ pub async fn containers(client: Client, namespace: &str, pod: &str) -> anyhow::R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stopped_container_waits_for_its_restart_unless_the_pod_is_going() {
+        let pod = |deleted: Option<&str>| -> Pod {
+            serde_json::from_value(serde_json::json!({
+                "metadata": {"name": "web-1", "deletionTimestamp": deleted},
+                "spec": {"containers": [{"name": "app"}]},
+                "status": {"containerStatuses": [{"name": "app", "ready": false, "restartCount": 0,
+                    "image": "i", "imageID": "",
+                    "state": {"terminated": {"exitCode": 0, "reason": "Completed"}}}]}
+            }))
+            .unwrap()
+        };
+        assert!(
+            matches!(state_of(pod(None), Some("app")), State::Waiting(why) if why == "Completed, code 0")
+        );
+        assert!(matches!(state_of(pod(Some("2026-12-27T10:00:00Z")), Some("app")), State::Done));
+    }
 
     #[test]
     fn resumed_lines_skip_what_was_seen() {

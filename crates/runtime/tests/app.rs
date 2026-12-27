@@ -568,11 +568,11 @@ async fn log_keys_toggle_and_scroll() {
 }
 
 #[tokio::test]
-async fn l_does_nothing_outside_pods() {
+async fn l_does_nothing_where_there_are_no_pods() {
     let mut h = Harness::demo().await;
-    h.command("deploy").await;
+    h.command("secrets").await;
     h.typed("l").await;
-    assert_eq!(h.app.crumbs(), ["deployments"]);
+    assert_eq!(h.app.crumbs(), ["secrets"]);
 }
 
 #[tokio::test]
@@ -2903,7 +2903,7 @@ fn acting_keys(h: &mut Harness) -> Vec<String> {
 async fn every_other_view_names_the_keys_that_act_on_it_and_no_other() {
     // The way there (`:` a command, `/` a filter, `>` enter, else keys), the
     // view it ends on, and keys that act but are other names for one shown.
-    let views: [(&[&str], &str, &[&str]); 25] = [
+    let views: [(&[&str], &str, &[&str]); 26] = [
         (&[":ctx", "/prod"], "contexts", &[]),
         (&[":helm"], "helm", &["h"]),
         (&[":helm", ">"], "history", &[]),
@@ -2916,6 +2916,7 @@ async fn every_other_view_names_the_keys_that_act_on_it_and_no_other() {
         (&[":po /web-5", ">"], "containers", &[]),
         (&[":po /web-5", "l"], "logs", &[]),
         (&[":po /db-0", "l"], "logs", &[]),
+        (&[":deploy /web", "l"], "logs", &[]),
         (&[":po /web-5", "d"], "describe", &[]),
         (&[":po /web-5", "y"], "yaml", &[]),
         (&[":po /web-5", "X"], "explain", &[]),
@@ -2948,6 +2949,18 @@ async fn every_other_view_names_the_keys_that_act_on_it_and_no_other() {
                 remote: None,
             })
             .collect()));
+        let web = model::feed::ObjectRef {
+            kind: "deployments.apps".into(),
+            namespace: Some("shop".into()),
+            name: "web".into(),
+        };
+        let pod = |name: &str| model::feed::LogPod {
+            name: name.into(),
+            containers: vec!["app".into()],
+            started: vec!["app".into()],
+            ..Default::default()
+        };
+        fake.set_log_pods(web, vec![pod("web-1-aaaaa"), pod("web-1-bbbbb")]);
         let mut h = Harness::with(fake).await;
         for step in steps {
             match step.split_at(1) {
@@ -2994,4 +3007,384 @@ async fn logs_of_an_xray_pod_listed_without_its_containers() {
     h.typed("jl").await;
     let Some(View::Logs(l)) = h.app.top() else { panic!("logs, not {:?}", h.app.crumbs()) };
     assert_eq!((l.pod.as_str(), l.container.as_str()), ("web-5f6d8c-7tq9b", "web"));
+}
+
+/// A workload's logs.
+mod workload_logs {
+    use model::feed::{LogPod, ObjectRef};
+
+    use super::*;
+
+    fn object(kind: &str, name: &str) -> ObjectRef {
+        ObjectRef { kind: kind.into(), namespace: Some("shop".into()), name: name.into() }
+    }
+
+    /// A pod with one started container, `app`.
+    fn pod(name: &str, role: Option<&str>, created: i64) -> LogPod {
+        LogPod {
+            uid: format!("uid-{name}"),
+            name: name.into(),
+            role: role.map(String::from),
+            created,
+            containers: vec!["app".into()],
+            started: vec!["app".into()],
+            waiting: None,
+        }
+    }
+
+    fn view(h: &Harness) -> &app::LogView {
+        let Some(View::Logs(l)) = h.app.top() else { panic!("no logs: {:?}", h.app.crumbs()) };
+        l
+    }
+
+    /// The shown lines, each after its mark.
+    fn shown(h: &Harness) -> Vec<String> {
+        let b = &view(h).buffer;
+        (0..b.visible_len())
+            .map(|i| {
+                let l = b.visible(i).unwrap();
+                match &l.source {
+                    Some(s) => format!("{s}| {}", l.text),
+                    None => l.text.clone(),
+                }
+            })
+            .collect()
+    }
+
+    fn logs(fake: &FakeCluster, pod: &str, lines: &[&str]) {
+        fake.clone().with_logs("shop", pod, "app", lines);
+    }
+
+    /// The logs of the demo's `web` deployment, with these pods.
+    async fn open(fake: &FakeCluster, pods: Vec<LogPod>) -> Harness {
+        fake.set_log_pods(object("deployments.apps", "web"), pods);
+        let mut h = Harness::with(fake.clone()).await;
+        h.command("deploy /web").await;
+        h.typed("l").await;
+        h
+    }
+
+    #[tokio::test]
+    async fn l_on_a_deployment_merges_its_pods_by_time_each_line_marked() {
+        let fake = fake::demo();
+        logs(
+            &fake,
+            "web-5f6d8c-aaaaa",
+            &["2026-12-27T10:00:01Z one", "2026-12-27T10:00:03Z three"],
+        );
+        logs(&fake, "web-5f6d8c-bbbbb", &["2026-12-27T10:00:02Z two"]);
+        let mut h =
+            open(&fake, vec![pod("web-5f6d8c-aaaaa", None, 1), pod("web-5f6d8c-bbbbb", None, 2)])
+                .await;
+        assert_eq!(h.app.crumbs(), ["deployments", "logs"]);
+        assert_eq!(shown(&h), ["aaaaa| one", "bbbbb| two", "aaaaa| three"]);
+        assert_eq!((view(&h).shown().as_str(), view(&h).pod.as_str()), ("all", "web"));
+
+        // The filter takes the whole name; `c` goes through the pods.
+        h.typed("/c-bbbbb").await;
+        h.press(Code::Enter).await;
+        assert_eq!(shown(&h), ["bbbbb| two"]);
+        h.press(Code::Esc).await;
+        h.typed("c").await;
+        assert_eq!((view(&h).shown().as_str(), shown(&h).len()), ("aaaaa", 2));
+        h.typed("cc").await;
+        assert_eq!((view(&h).shown().as_str(), shown(&h).len()), ("all", 3));
+    }
+
+    #[tokio::test]
+    async fn a_canary_is_told_from_the_stable_pods() {
+        let fake = fake::demo();
+        logs(&fake, "web-old-aaaaa", &["2026-12-27T10:00:01Z ok"]);
+        logs(&fake, "web-old-bbbbb", &["2026-12-27T10:00:02Z ok"]);
+        logs(&fake, "web-new-ccccc", &["2026-12-27T10:00:03Z ERROR boom"]);
+        let pods = vec![
+            pod("web-old-aaaaa", Some("stable"), 1),
+            pod("web-old-bbbbb", Some("stable"), 2),
+            pod("web-new-ccccc", Some("canary"), 3),
+        ];
+        fake.set_log_pods(object("rollouts.argoproj.io", "checkout-canary"), pods.clone());
+        let mut h = Harness::with(fake.clone()).await;
+        h.command("ro /checkout-canary").await;
+        h.typed("l").await;
+        assert_eq!(shown(&h), ["stable aaaaa| ok", "stable bbbbb| ok", "canary ccccc| ERROR boom"]);
+
+        let mut seen = Vec::new();
+        for _ in 0..6 {
+            h.typed("c").await;
+            seen.push((view(&h).shown(), shown(&h).len()));
+        }
+        let want = [
+            ("stable", 2),
+            ("canary", 1),
+            ("stable aaaaa", 1),
+            ("stable bbbbb", 1),
+            ("canary ccccc", 1),
+            ("all", 3),
+        ];
+        assert_eq!(seen, want.map(|(s, n)| (s.to_string(), n)));
+        h.typed("/canary").await;
+        h.press(Code::Enter).await;
+        assert_eq!(shown(&h), ["canary ccccc| ERROR boom"]);
+        h.press(Code::Esc).await;
+
+        // Promoted: its lines from now on say so, those before stay as they were.
+        let mut promoted = pods;
+        promoted[0].role = Some("old".into());
+        promoted.remove(1);
+        promoted[1].role = Some("stable".into());
+        fake.set_log_pods(object("rollouts.argoproj.io", "checkout-canary"), promoted);
+        h.settle().await;
+        fake.push_log("shop", "web-old-bbbbb", "app", LogEvent::Ended);
+        fake.push_log(
+            "shop",
+            "web-new-ccccc",
+            "app",
+            LogEvent::Lines(vec!["2026-12-27T10:00:09Z fine".into()]),
+        );
+        h.settle().await;
+        let lines = shown(&h);
+        assert!(lines.contains(&"— canary ccccc is now stable —".into()), "{lines:?}");
+        assert!(lines.contains(&"— stable bbbbb gone —".into()), "{lines:?}");
+        assert!(lines.contains(&"canary ccccc| ERROR boom".into()), "{lines:?}");
+        assert_eq!(lines.last().unwrap(), "stable ccccc| fine");
+    }
+
+    #[tokio::test]
+    async fn pods_join_and_leave_while_it_is_open() {
+        let fake = fake::demo();
+        logs(&fake, "web-1-aaaaa", &["2026-12-27T10:00:01Z a"]);
+        logs(&fake, "web-2-bbbbb", &["2026-12-27T10:00:05Z b"]);
+        let mut h = open(&fake, vec![pod("web-1-aaaaa", None, 1)]).await;
+        let streams = h.runner.open_streams();
+        // Created, but its container hasn't started: nothing to follow yet.
+        let mut coming = pod("web-2-bbbbb", None, 2);
+        coming.started.clear();
+        let web = object("deployments.apps", "web");
+        fake.set_log_pods(web.clone(), vec![pod("web-1-aaaaa", None, 1), coming.clone()]);
+        h.settle().await;
+        assert_eq!(shown(&h), ["aaaaa| a", "— bbbbb joined —"]);
+        assert_eq!(h.runner.open_streams(), streams);
+
+        coming.waiting = Some("ImagePullBackOff".into());
+        fake.set_log_pods(web.clone(), vec![pod("web-1-aaaaa", None, 1), coming.clone()]);
+        h.settle().await;
+        assert_eq!(shown(&h).last().unwrap(), "— bbbbb: ImagePullBackOff —");
+
+        fake.set_log_pods(
+            web.clone(),
+            vec![pod("web-1-aaaaa", None, 1), pod("web-2-bbbbb", None, 2)],
+        );
+        h.settle().await;
+        assert!(shown(&h).contains(&"bbbbb| b".into()), "{:?}", shown(&h));
+        assert_eq!(h.runner.open_streams(), streams + 1);
+
+        // Gone: what it said last still comes, then its stream ends.
+        fake.set_log_pods(web.clone(), vec![pod("web-2-bbbbb", None, 2)]);
+        h.settle().await;
+        assert_eq!(view(&h).workload.as_ref().unwrap().followed(), 1);
+        let bye = LogEvent::Lines(vec!["2026-12-27T10:00:09Z bye".into()]);
+        fake.push_log("shop", "web-1-aaaaa", "app", bye);
+        fake.push_log("shop", "web-1-aaaaa", "app", LogEvent::Ended);
+        h.settle().await;
+        assert_eq!(shown(&h)[shown(&h).len() - 2..], ["aaaaa| bye", "— aaaaa gone —"]);
+        assert_eq!(h.runner.open_streams(), streams);
+        // All gone: the view stays, and shows the next one that comes.
+        fake.set_log_pods(web, vec![]);
+        h.settle().await;
+        assert_eq!(h.app.crumbs(), ["deployments", "logs"]);
+    }
+
+    #[tokio::test]
+    async fn at_most_20_containers_are_followed_the_newest_pods_first() {
+        let fake = fake::demo();
+        let pods: Vec<LogPod> =
+            (0..34).map(|i| pod(&format!("web-1-pod{i:02}"), None, i)).collect();
+        let mut h = open(&fake, pods).await;
+        let w = view(&h).workload.as_ref().unwrap();
+        assert_eq!((w.followed(), w.total()), (20, 34));
+        h.typed("c").await;
+        assert_eq!(view(&h).shown(), "pod14", "the 14 oldest are left out");
+
+        // Two containers each: ten pods.
+        let two = |i: i64| LogPod {
+            containers: vec!["app".into(), "proxy".into()],
+            started: vec!["app".into(), "proxy".into()],
+            ..pod(&format!("web-1-pod{i:02}"), None, i)
+        };
+        let h = open(&fake::demo(), (0..12).map(two).collect()).await;
+        let w = view(&h).workload.as_ref().unwrap();
+        assert_eq!((w.followed(), w.total()), (10, 12));
+    }
+
+    #[tokio::test]
+    async fn many_canaries_do_not_leave_out_the_stable_pods() {
+        let fake = fake::demo();
+        let role = |i: i64| if i < 10 { "stable" } else { "canary" };
+        let pods = (0..40).map(|i| pod(&format!("web-1-pod{i:02}"), Some(role(i)), i)).collect();
+        let mut h = open(&fake, pods).await;
+        let w = view(&h).workload.as_ref().unwrap();
+        assert_eq!((w.followed(), w.total()), (20, 40));
+        let mut names = Vec::new();
+        for _ in 0..22 {
+            h.typed("c").await;
+            names.push(view(&h).shown());
+        }
+        assert_eq!(names.iter().filter(|n| n.starts_with("stable pod")).count(), 10, "{names:?}");
+    }
+
+    #[tokio::test]
+    async fn a_pod_left_out_and_back_does_not_repeat_its_lines() {
+        let fake = fake::demo();
+        logs(&fake, "web-1-pod00", &["2026-12-27T10:00:01Z first"]);
+        let pods: Vec<LogPod> =
+            (0..21).map(|i| pod(&format!("web-1-pod{i:02}"), None, i)).collect();
+        let web = object("deployments.apps", "web");
+        let mut h = open(&fake, pods[..20].to_vec()).await;
+        fake.set_log_pods(web.clone(), pods.clone());
+        h.settle().await;
+        assert!(shown(&h).contains(&"— pod00 left out for newer pods —".into()));
+        let lines = ["2026-12-27T10:00:01Z first", "2026-12-27T10:00:05Z meanwhile"];
+        logs(&fake, "web-1-pod00", &lines);
+        fake.set_log_pods(web, pods[..20].to_vec());
+        h.settle().await;
+        let all = shown(&h);
+        assert_eq!(all.iter().filter(|l| *l == "pod00| first").count(), 1, "{all:?}");
+        assert!(all.contains(&"pod00| meanwhile".into()), "{all:?}");
+    }
+
+    #[tokio::test]
+    async fn a_stateful_sets_pod_that_comes_back_is_followed_again() {
+        let fake = fake::demo();
+        logs(&fake, "db-0", &["2026-12-27T10:00:01Z before"]);
+        let mut h = open(&fake, vec![pod("db-0", None, 1)]).await;
+        fake.push_log("shop", "db-0", "app", LogEvent::Ended);
+        h.settle().await;
+        assert!(view(&h).ended);
+        logs(&fake, "db-0", &["2026-12-27T10:00:09Z after"]);
+        let again = LogPod { uid: "another".into(), ..pod("db-0", None, 2) };
+        fake.set_log_pods(object("deployments.apps", "web"), vec![again]);
+        h.settle().await;
+        assert_eq!(shown(&h).last().unwrap(), "…-0| after", "{:?}", shown(&h));
+        assert!(!view(&h).ended);
+    }
+
+    #[tokio::test]
+    async fn one_pods_trouble_is_told_once_and_the_others_go_on() {
+        let fake = fake::demo();
+        logs(&fake, "web-1-bbbbb", &["2026-12-27T10:00:01Z fine"]);
+        let mut h =
+            open(&fake, vec![pod("web-1-aaaaa", None, 1), pod("web-1-bbbbb", None, 2)]).await;
+        for _ in 0..3 {
+            fake.push_log(
+                "shop",
+                "web-1-aaaaa",
+                "app",
+                LogEvent::Stale("pods/log is forbidden".into()),
+            );
+        }
+        h.settle().await;
+        fake.push_log(
+            "shop",
+            "web-1-bbbbb",
+            "app",
+            LogEvent::Lines(vec!["2026-12-27T10:00:02Z still".into()]),
+        );
+        h.settle().await;
+        assert_eq!(shown(&h), ["bbbbb| fine", "— aaaaa: pods/log is forbidden —", "bbbbb| still"]);
+        assert_eq!(view(&h).stale, None);
+    }
+
+    #[tokio::test]
+    async fn without_pods_nothing_opens_and_nothing_is_left_running() {
+        let fake = fake::demo();
+        let mut h = Harness::with(fake).await;
+        h.command("deploy /web").await;
+        let streams = h.runner.open_streams();
+        h.typed("l").await;
+        assert_eq!(h.app.crumbs(), ["deployments"]);
+        assert_eq!(h.app.flash.as_ref().unwrap().text, "web has no pods");
+        assert_eq!(h.runner.open_streams(), streams);
+
+        let effects = h.app.update(Event::Key(Key::char('l')));
+        let [app::Effect::LogPods { id, .. }] = effects.as_slice() else { panic!("{effects:?}") };
+        h.feed(Event::LogPods(*id, Err("it has no selector".into())));
+        assert_eq!(h.app.flash.as_ref().unwrap().text, "pods of web: it has no selector");
+        assert_eq!(h.app.crumbs(), ["deployments"]);
+    }
+
+    #[tokio::test]
+    async fn a_time_window_starts_the_pods_again_and_esc_stops_everything() {
+        let fake = fake::demo();
+        let pods = vec![pod("web-1-aaaaa", None, 1), pod("web-1-bbbbb", None, 2)];
+        logs(&fake, "web-1-aaaaa", &["2026-12-27T10:00:01Z a"]);
+        fake.set_log_pods(object("deployments.apps", "web"), pods);
+        let mut h = Harness::with(fake.clone()).await;
+        h.command("deploy /web").await;
+        let streams = h.runner.open_streams();
+        h.typed("l").await;
+        // The pods' two and the one that says which there are.
+        assert_eq!(h.runner.open_streams(), streams + 3);
+        let effects = h.app.update(Event::Key(Key::char('2')));
+        let stops = effects.iter().filter(|e| matches!(e, app::Effect::Stop(_))).count();
+        let starts: Vec<_> = effects
+            .iter()
+            .filter_map(|e| match e {
+                app::Effect::Logs { request, .. } => Some(request.since_seconds),
+                _ => None,
+            })
+            .collect();
+        assert_eq!((stops, starts), (2, vec![Some(300), Some(300)]));
+        h.run(effects);
+        h.settle().await;
+        assert_eq!(shown(&h), ["aaaaa| a"]);
+        // `p` is for one pod's logs.
+        h.typed("p").await;
+        assert!(!view(&h).previous);
+        h.press(Code::Esc).await;
+        assert_eq!(h.runner.open_streams(), streams);
+        assert_eq!(h.app.crumbs(), ["deployments"]);
+    }
+
+    #[tokio::test]
+    async fn l_works_from_an_apps_resources_and_from_xray() {
+        let fake = fake::demo();
+        fake.set_log_pods(object("deployments.apps", "web"), vec![pod("web-1-aaaaa", None, 1)]);
+        let mut h = Harness::with(fake.clone()).await;
+        h.command("app argocd").await;
+        h.press(Code::Enter).await;
+        h.typed("/Deploy").await;
+        h.press(Code::Enter).await;
+        h.typed("l").await;
+        assert_eq!(h.app.crumbs(), ["applications", "resources", "logs"]);
+
+        let node = model::feed::XrayNode {
+            depth: 0,
+            kind: "Deployment".into(),
+            name: "web".into(),
+            namespace: Some("shop".into()),
+            info: String::new(),
+            health: model::health::Health::Ok,
+            how: None,
+            group: None,
+            remote: None,
+        };
+        fake.set_xray(Ok(vec![node]));
+        h.command("deploy shop /web").await;
+        h.typed("x").await;
+        h.typed("l").await;
+        assert_eq!(h.app.crumbs(), ["deployments", "xray", "logs"]);
+    }
+
+    #[tokio::test]
+    async fn ordinals_and_names_alike_are_told_apart() {
+        let fake = fake::demo();
+        for name in ["db-0", "web-0", "web-1", "single"] {
+            logs(&fake, name, &["2026-12-27T10:00:01Z x"]);
+        }
+        let pods = ["db-0", "web-0", "web-1", "single"].map(|n| pod(n, None, 1)).to_vec();
+        let h = open(&fake, pods).await;
+        let mut marks = shown(&h);
+        marks.sort();
+        assert_eq!(marks, ["db-0| x", "single| x", "…-0| x", "…-1| x"]);
+    }
 }

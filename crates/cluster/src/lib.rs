@@ -11,8 +11,8 @@ use async_trait::async_trait;
 use futures::stream::BoxStream;
 use model::feed::{
     Access, AccessCheck, AppResources, ArgoDeploy, ArgoOp, ClusterInfo, Explained, HelmDoc,
-    HelmRelease, LogEvent, LogRequest, ManagedBy, Metric, MetricsOf, ObjectRef, Revision, Rollback,
-    Scope, Usage, WatchEvent, XrayNode,
+    HelmRelease, LogEvent, LogPod, LogRequest, ManagedBy, Metric, MetricsOf, ObjectRef, Revision,
+    Rollback, Scope, Usage, WatchEvent, XrayNode,
 };
 use model::kinds::KindInfo;
 
@@ -108,6 +108,10 @@ pub trait Cluster: Send + Sync {
     fn logs(&self, request: LogRequest) -> BoxStream<'static, LogEvent>;
 
     /// `None` when metrics-server is not installed.
+    /// The pods of a workload or Service, all of them each time one of them
+    /// changes what its logs need. The stream retries on its own, saying why.
+    fn log_pods(&self, object: &ObjectRef) -> BoxStream<'static, Result<Vec<LogPod>, String>>;
+
     async fn usage(&self) -> Result<Option<Usage>>;
 
     /// Each pod's (in `namespace`, or all) or node's use now; `None` without
