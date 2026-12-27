@@ -1636,6 +1636,17 @@ async fn x_draws_the_tree_and_l_opens_the_container_logs() {
     h.typed("l").await;
     assert_eq!(h.app.crumbs(), ["deployments", "xray", "logs"]);
     h.press(Code::Esc).await;
+    // `enter` does the same on a container, and describes other lines.
+    h.command("deploy").await;
+    h.typed("x").await;
+    h.press(Code::Down).await;
+    assert!(h.app.view_hints().contains(&("enter", "Describe")));
+    h.press(Code::Down).await;
+    assert!(h.app.view_hints().contains(&("enter", "Logs")));
+    h.press(Code::Enter).await;
+    assert_eq!(h.app.crumbs(), ["deployments", "xray", "logs"]);
+    let Some(app::View::Logs(l)) = h.app.stack.last() else { panic!("logs") };
+    assert_eq!((l.pod.as_str(), l.container.as_str()), ("api-1", "app"));
     h.command("xray deploy all").await;
     let Some(app::View::Xray(x)) = h.app.stack.last() else { panic!("an xray view") };
     assert_eq!((x.name.as_deref(), x.namespace.as_deref()), (None, None));

@@ -1450,6 +1450,9 @@ impl App {
                 ("y", "YAML"),
                 ("r", "Refresh"),
             ],
+            Some(View::Xray(x)) if x.on_container() => {
+                vec![("enter", "Logs"), ("r", "Refresh")]
+            }
             Some(View::Xray(_)) => vec![
                 ("enter", "Describe"),
                 ("y", "YAML"),
