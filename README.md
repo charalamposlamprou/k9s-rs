@@ -363,6 +363,7 @@ namespaces = ["*"]            # a node or other cluster-wide object matches only
 resources = ["deployments"]   # any name of the kind (deploy, Deployment, deployments.apps)
 actions = ["delete", "kill"]  # delete kill edit shell scale restart cordon drain trigger
                               # rollback refresh sync terminate promote abort retry browse
+                              # port-forward
 deny = true                   # or: confirm = "type-name"
 reason = "never delete in prod"
 ```
@@ -373,8 +374,8 @@ rule for `delete` covers `kill` too, `cordon` covers `drain`, `refresh` an Argo
 CD hard refresh and `promote` a Rollout's full promote. Deleting a namespace is
 matched by its own name as well. `confirm = "type-name"` makes the dialog wait
 until the object's name is typed (for marked rows, their count); edit and
-shell, which otherwise don't ask, get that dialog too (the scale and
-port-forward dialogs, which already take input, show the reason instead).
+shell, which otherwise don't ask, get that dialog too. The scale and
+port-forward dialogs take the replicas or the ports first, then the name.
 Rules only add caution; read-only mode still refuses first. `:config` lists
 them.
 

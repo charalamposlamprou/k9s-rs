@@ -1945,7 +1945,7 @@ async fn guardrails_deny_or_want_the_name_typed_before_any_dialog() {
     assert!(h.app.dialog.is_none(), "a denied rollback asks nothing");
     h.typed("s").await;
     let d = h.app.dialog.as_ref().expect("scale still asks");
-    assert!(d.lines.iter().any(|l| l == "Guardrail: slow down."), "{:?}", d.lines);
+    assert_eq!(d.lines.last().unwrap(), "Guardrail: slow down. The name is typed next.");
     h.press(Code::Esc).await;
     h.typed("e").await;
     let d = h.app.dialog.as_ref().expect("edit asks now");
@@ -1953,6 +1953,78 @@ async fn guardrails_deny_or_want_the_name_typed_before_any_dialog() {
     assert_eq!(d.lines.last().unwrap(), "Guardrail: slow down. Type api to confirm.");
     let typed = h.app.update(app::Event::Key(Key::char('y')));
     assert!(typed.is_empty(), "y alone doesn't confirm a typed dialog");
+}
+
+/// The demo cluster with one `type-name` (or `deny`) guardrail.
+async fn guarded(fake: &FakeCluster, view: &str, action: &str, deny: bool) -> Harness {
+    Harness::new(
+        fake.clone(),
+        Startup {
+            contexts: vec!["kind-dev".into()],
+            context: "kind-dev".into(),
+            namespace: Some("shop".into()),
+            view: view.into(),
+            guardrails: vec![app::guard::Rule {
+                actions: vec![action.into()],
+                deny,
+                type_name: !deny,
+                reason: Some("slow down".into()),
+                ..Default::default()
+            }],
+            ..Startup::default()
+        },
+    )
+    .await
+}
+
+#[tokio::test]
+async fn a_guarded_scale_takes_the_count_then_the_name() {
+    let fake = fake::demo();
+    let mut h = guarded(&fake, "deploy", "scale", false).await;
+    h.typed("s5").await;
+    h.press(Code::Enter).await;
+    let d = h.app.dialog.as_ref().expect("the name is still to come");
+    assert_eq!(d.lines[0], "Scale deployment shop/api to 5 replicas?");
+    assert_eq!(d.lines[d.lines.len() - 2..], ["Guardrail: slow down.", "Type api to confirm."]);
+    assert_eq!((d.input.as_str(), d.expect.as_deref()), ("", Some("api")));
+    h.press(Code::Enter).await;
+    h.typed("ap").await;
+    h.press(Code::Enter).await;
+    assert!(h.app.dialog.is_some(), "not without the whole name");
+    assert!(fake.scaled().is_empty());
+    h.typed("i").await;
+    h.press(Code::Enter).await;
+    assert!(h.app.dialog.is_none());
+    assert_eq!(fake.scaled().len(), 1);
+    assert_eq!((fake.scaled()[0].0.name.as_str(), fake.scaled()[0].1), ("api", 5));
+
+    h.typed("s3").await;
+    h.press(Code::Enter).await;
+    h.press(Code::Esc).await;
+    assert!(h.app.dialog.is_none());
+    assert_eq!(fake.scaled().len(), 1, "esc at the name gives up the scale");
+}
+
+#[tokio::test]
+async fn a_guarded_port_forward_takes_the_ports_then_the_name() {
+    let mut h = guarded(&fake::demo(), "pods", "port-forward", false).await;
+    h.typed("/web-5f6d8c-7").await;
+    h.press(Code::Enter).await;
+    let port = free_port();
+    h.typed("F").await;
+    h.typed(&format!("{port}:80")).await;
+    h.press(Code::Enter).await;
+    let d = h.app.dialog.as_ref().expect("the name is still to come");
+    assert_eq!(d.lines[0], format!("Forward a local port to shop/web-5f6d8c-7tq9b ({port}:80)"));
+    assert!(h.app.forwards.is_empty());
+    h.typed("web-5f6d8c-7tq9b").await;
+    h.press(Code::Enter).await;
+    assert_eq!((h.app.forwards[0].local, h.app.forwards[0].remote), (port, 80));
+
+    let mut h = guarded(&fake::demo(), "pods", "port-forward", true).await;
+    let effects = h.app.update(Event::Key(Key::char('F')));
+    assert!(effects.is_empty(), "a denied port-forward asks nothing: {effects:?}");
+    assert_eq!(h.app.flash.as_ref().unwrap().text, "blocked by guardrail: slow down");
 }
 
 #[tokio::test]

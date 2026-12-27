@@ -1197,7 +1197,11 @@ impl App {
                 vec![]
             }
             Event::Ports(id, result) => {
+                let had_dialog = self.dialog.is_some();
                 self.ports_event(id, result);
+                if !had_dialog {
+                    self.guard_dialog();
+                }
                 vec![]
             }
             Event::Forwarding(id, result) => {

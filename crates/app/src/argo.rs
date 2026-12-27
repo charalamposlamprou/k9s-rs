@@ -446,6 +446,7 @@ impl App {
             ports: false,
             input: String::new(),
             prefilled: false,
+            guard: None,
         });
         vec![]
     }

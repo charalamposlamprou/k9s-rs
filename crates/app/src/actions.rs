@@ -59,6 +59,17 @@ pub struct Dialog {
     /// The input is the prefilled value: the first digit typed replaces it
     /// rather than adding to it.
     pub prefilled: bool,
+    /// A guardrail wants the name typed once the number or ports are in.
+    pub guard: Option<TypeNext>,
+}
+
+/// The second step of a number or ports dialog under a `type-name`
+/// guardrail: the name to type, why, and the value given in the first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TypeNext {
+    pub name: String,
+    pub reason: String,
+    pub value: Option<String>,
 }
 
 impl Dialog {
@@ -78,6 +89,33 @@ impl Dialog {
         self.expect.is_some() || self.number || self.ports
     }
 
+    /// After the number or ports, the guardrail's step: the dialog names the
+    /// value and waits for the object's name. False when there is none.
+    fn ask_name(&mut self) -> bool {
+        let Some(guard) = self.guard.as_mut().filter(|g| g.value.is_none()) else { return false };
+        let value = std::mem::take(&mut self.input);
+        self.lines[0] = match &self.action {
+            Action::Scale(_) => {
+                let s = if value == "1" { "" } else { "s" };
+                self.lines[0].replace("how many replicas", &format!("{value} replica{s}"))
+            }
+            _ => format!("{} ({value})", self.lines[0]),
+        };
+        self.lines.retain(|l| !l.starts_with("Guardrail:") && l != PORTS_HINT);
+        self.lines.push(String::new());
+        self.lines.push(format!("Guardrail: {}.", guard.reason));
+        self.lines.push(format!("Type {} to confirm.", guard.name));
+        self.expect = Some(guard.name.clone());
+        guard.value = Some(value);
+        (self.number, self.ports, self.prefilled) = (false, false, false);
+        true
+    }
+
+    /// The number or ports given, in the first step or the only one.
+    fn value(&self) -> &str {
+        self.guard.as_ref().and_then(|g| g.value.as_deref()).unwrap_or(&self.input)
+    }
+
     /// Deletes something: drawn in the error colour.
     pub fn destructive(&self) -> bool {
         matches!(self.action, Action::Delete(_) | Action::Kill(_) | Action::Drain(_))
@@ -88,6 +126,9 @@ impl Dialog {
         &self.title
     }
 }
+
+/// How the ports are typed.
+const PORTS_HINT: &str = "as local:remote";
 
 /// Contexts that ask for the name to be typed.
 pub fn is_production(context: &str) -> bool {
@@ -162,6 +203,7 @@ impl App {
             ports: false,
             input: String::new(),
             prefilled: false,
+            guard: None,
         });
         self.argo_check()
     }
@@ -205,6 +247,7 @@ impl App {
             ports: false,
             input: String::new(),
             prefilled: false,
+            guard: None,
         });
         self.argo_check()
     }
@@ -249,6 +292,7 @@ impl App {
             ports: false,
             input: String::new(),
             prefilled: false,
+            guard: None,
         });
         vec![]
     }
@@ -278,6 +322,7 @@ impl App {
             ports: false,
             input: String::new(),
             prefilled: false,
+            guard: None,
         });
         vec![]
     }
@@ -349,6 +394,7 @@ impl App {
             ports: false,
             input: String::new(),
             prefilled: false,
+            guard: None,
         });
         self.argo_check()
     }
@@ -392,7 +438,9 @@ impl App {
                 };
                 one("shell", &o)
             }
-            Action::Forward { .. } => None,
+            Action::Forward { namespace, pod, service } => {
+                one("port-forward", &forward_target(namespace, pod, *service))
+            }
         }
     }
 
@@ -418,7 +466,8 @@ impl App {
     }
 
     /// The guardrails on a dialog just opened: a deny closes it, saying why;
-    /// a typed confirmation makes it wait for the name (or the count).
+    /// a typed confirmation makes it wait for the name (or the count), after
+    /// the number or ports where it asks for those.
     pub(crate) fn guard_dialog(&mut self) {
         let Some(dialog) = &self.dialog else { return };
         let Some((action, objects, expect)) = self.guarded(&dialog.action) else { return };
@@ -430,7 +479,10 @@ impl App {
             }
             crate::guard::Verdict::TypeName(why) => {
                 let dialog = self.dialog.as_mut().expect("checked");
-                if dialog.expect.is_none() && !dialog.number && !dialog.ports {
+                if dialog.number || dialog.ports {
+                    dialog.lines.push(format!("Guardrail: {why}. The name is typed next."));
+                    dialog.guard = Some(TypeNext { name: expect, reason: why, value: None });
+                } else if dialog.expect.is_none() {
                     dialog.lines.push(String::new());
                     dialog.lines.push(format!("Guardrail: {why}. Type {expect} to confirm."));
                     dialog.expect = Some(expect);
@@ -466,6 +518,7 @@ impl App {
                     ports: false,
                     input: String::new(),
                     prefilled: false,
+                    guard: None,
                 });
                 Some(vec![])
             }
@@ -518,6 +571,7 @@ impl App {
             ports: false,
             input: String::new(),
             prefilled: false,
+            guard: None,
         });
         vec![]
     }
@@ -547,6 +601,7 @@ impl App {
             ports: false,
             input: String::new(),
             prefilled: false,
+            guard: None,
         });
         vec![]
     }
@@ -582,6 +637,7 @@ impl App {
             ports: false,
             input: current.to_string(),
             prefilled: true,
+            guard: None,
         });
         self.argo_check()
     }
@@ -594,6 +650,9 @@ impl App {
             Code::Char('n') if !typed => self.dialog = None,
             Code::Enter | Code::Char('y') if !typed || key.code == Code::Enter => {
                 if !dialog.ready() {
+                    return vec![];
+                }
+                if dialog.ask_name() {
                     return vec![];
                 }
                 let dialog = self.dialog.take().expect("dialog is open");
@@ -619,6 +678,7 @@ impl App {
     fn run_action(&mut self, dialog: Dialog) -> Vec<Effect> {
         let id = self.next_id();
         let now = matches!(dialog.action, Action::Kill(_));
+        let value = dialog.value().to_string();
         match dialog.action {
             Action::Delete(objects) | Action::Kill(objects) => {
                 if let Some(View::Table(view)) = self.stack.last_mut() {
@@ -638,8 +698,7 @@ impl App {
                 self.ask_containers_of(namespace, pod, crate::ContainerUse::Shell)
             }
             Action::Forward { namespace, pod, service } => {
-                let (local, remote) =
-                    parse_ports(&dialog.input).expect("ready() checked the ports");
+                let (local, remote) = parse_ports(&value).expect("ready() checked the ports");
                 if self.forwards.iter().any(|f| f.local == local) {
                     self.flash_error(format!("localhost:{local} is already forwarded"));
                     return vec![];
@@ -656,7 +715,7 @@ impl App {
                 vec![Effect::Forward { id, namespace, pod, service, local, remote }]
             }
             Action::Scale(object) => {
-                let replicas = dialog.input.parse().expect("ready() checked the number");
+                let replicas = value.parse().expect("ready() checked the number");
                 vec![Effect::Scale { id, object, replicas }]
             }
         }
@@ -670,6 +729,13 @@ impl App {
         let Some(row) = view.table.selected() else { return vec![] };
         let namespace = row.namespace.clone().unwrap_or_default();
         let pod = row.name.clone();
+        // A denied port-forward asks the cluster nothing.
+        if let Some(why) =
+            self.guard_denies("port-forward", &forward_target(&namespace, &pod, service))
+        {
+            self.flash_error(format!("blocked by guardrail: {why}"));
+            return vec![];
+        }
         let id = self.next_id();
         self.pending_ports = Some((id, namespace.clone(), pod.clone(), service));
         vec![Effect::Ports { id, namespace, pod, service }]
@@ -693,7 +759,7 @@ impl App {
                 "Forward a local port to {}{namespace}/{pod}",
                 if service { "service " } else { "" }
             ),
-            "as local:remote".to_string(),
+            PORTS_HINT.to_string(),
         ];
         if !ports.is_empty() {
             let list: Vec<String> = ports.iter().map(u16::to_string).collect();
@@ -709,6 +775,7 @@ impl App {
             number: false,
             ports: true,
             prefilled: !input.is_empty(),
+            guard: None,
             input,
         });
     }
@@ -814,6 +881,15 @@ fn desired_replicas(columns: &[String], cells: &[String]) -> Option<u32> {
     cell("REPLICAS").or_else(|| cell("DESIRED")).and_then(|c| c.parse().ok())
 }
 
+/// What a port-forward is to, for the guardrails.
+fn forward_target(namespace: &str, name: &str, service: bool) -> ObjectRef {
+    ObjectRef {
+        kind: if service { "services" } else { "pods" }.into(),
+        namespace: Some(namespace.to_string()),
+        name: name.to_string(),
+    }
+}
+
 fn path(o: &ObjectRef) -> String {
     match &o.namespace {
         Some(ns) => format!("{ns}/{}", o.name),
@@ -844,6 +920,7 @@ mod tests {
             ports: false,
             input: "web-".into(),
             prefilled: false,
+            guard: None,
         };
         assert!(!d.ready());
         d.input.push('1');
