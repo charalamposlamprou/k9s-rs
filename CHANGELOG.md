@@ -6,6 +6,11 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+- The view's own section at the top of `?` left out the number keys. It now names
+  every namespace on `0` to `9`, of which the header has room for `0` to `6`, and
+  a log's time windows.
+
 ## [0.8.30] - 2026-12-27
 
 ### Added

@@ -1496,6 +1496,53 @@ async fn help_opens_on_the_current_views_keys_and_slash_searches_it() {
     assert_eq!(sections(&h)[..2], ["Here (logs)", "Logs"]);
 }
 
+/// The lines of the help's first section, for the view `?` was pressed on,
+/// that name a digit.
+fn digits_here(h: &Harness) -> Vec<String> {
+    let lines = &text(h).lines;
+    assert!(lines[0].starts_with("Here ("), "{lines:?}");
+    let here = lines.iter().take_while(|l| !l.is_empty());
+    here.filter(|l| l.trim_start().starts_with(|c: char| c.is_ascii_digit())).cloned().collect()
+}
+
+#[tokio::test]
+async fn help_names_every_namespace_key_of_a_table() {
+    let mut h = Harness::demo().await;
+    h.app.favourites = (1..=9).map(|i| format!("team-{i}")).collect();
+    h.typed("?").await;
+    let mut want = vec![format!("  {:<14} all", 0)];
+    want.extend((1..=9).map(|i| format!("  {i:<14} team-{i}")));
+    assert_eq!(digits_here(&h), want);
+}
+
+#[tokio::test]
+async fn help_names_the_time_windows_of_a_log() {
+    let mut h = Harness::demo().await;
+    h.typed("/web-5f6d8c-7").await;
+    h.press(Code::Enter).await;
+    h.typed("l").await;
+    h.typed("?").await;
+    let windows = ["tail", "last 1m", "last 5m", "last 15m", "last 1h", "last 6h"];
+    let want: Vec<String> =
+        windows.iter().enumerate().map(|(i, w)| format!("  {i:<14} {w}")).collect();
+    assert_eq!(digits_here(&h), want);
+}
+
+#[tokio::test]
+async fn help_names_no_digits_where_they_do_nothing() {
+    let mut h = Harness::demo().await;
+    h.app.favourites = vec!["shop".into(), "default".into()];
+    h.typed("d").await;
+    h.typed("?").await;
+    assert_eq!(h.app.crumbs(), ["pods", "describe", "help"]);
+    assert_eq!(digits_here(&h), [""; 0]);
+    // A cluster-wide table.
+    h.command("no").await;
+    h.typed("?").await;
+    assert_eq!(h.app.crumbs(), ["nodes", "help"]);
+    assert_eq!(digits_here(&h), [""; 0]);
+}
+
 #[tokio::test]
 async fn slash_searches_describe() {
     let mut h = Harness::demo().await;

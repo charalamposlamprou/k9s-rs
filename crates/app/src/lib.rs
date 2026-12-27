@@ -357,7 +357,7 @@ pub struct Settings {
 }
 
 /// What is remembered per context between runs: the namespace last used
-/// (`None` for all) and the recent ones behind the `1`–`5` keys.
+/// (`None` for all) and the recent ones behind the `1`–`9` keys.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Remembered {
     pub namespace: Option<String>,
@@ -2945,7 +2945,7 @@ impl App {
         }
     }
 
-    /// `0` is all namespaces, `1`–`5` the favourites.
+    /// `0` is all namespaces, `1`–`9` the favourites.
     fn namespace_key(&mut self, c: char) -> Vec<Effect> {
         let Some(View::Table(view)) = self.stack.last() else {
             return vec![];
@@ -3036,6 +3036,7 @@ impl App {
         let here = self.crumbs().pop().unwrap_or_default();
         let mut lines = vec![format!("Here ({here})")];
         lines.extend(self.view_hints().iter().map(|(k, l)| format!("  {k:<14} {l}")));
+        lines.extend(self.digit_hints().iter().map(|(k, l)| format!("  {k:<14} {l}")));
         lines.push(String::new());
         lines.extend(help_lines(self.help_first()));
         let id = self.next_id();

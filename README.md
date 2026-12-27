@@ -320,7 +320,7 @@ Rollout to the dev cluster (no Argo running; `down` removes them).
 ```toml
 namespace = "shop"                 # where to start
 view = "deploy"                    # the first view (any kind, or "pulses")
-favourites = ["default", "kube-system"]   # namespace keys 1-5
+favourites = ["default", "kube-system"]   # namespace keys 1-9
 readonly = false
 skin = "classic"                   # classic | dark | light | high-contrast
 update_check = true                # look for a newer release once a day
@@ -367,7 +367,7 @@ name. `:config` shows which section each setting came from.
 The namespace to start in is `-A`, else `-n`, else the context's
 `namespace`, else the top-level one, else the one you were last in on that
 context, else the kubeconfig's. The last namespace and the recent ones (the
-`1`–`5` keys) are remembered per context in `~/.local/state/k9s-rs/state.toml`. Unknown keys or
+`1`–`9` keys) are remembered per context in `~/.local/state/k9s-rs/state.toml`. Unknown keys or
 bad values are reported when the app starts and otherwise ignored.
 
 ### Update notice
