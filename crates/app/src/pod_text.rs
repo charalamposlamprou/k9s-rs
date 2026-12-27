@@ -1,0 +1,173 @@
+//! Lays a pod's describe out for the screen: in two columns when it is wide
+//! enough, else in one, long lines wrapped under their value.
+
+use crate::{TextKind, TextView};
+
+/// The line the second column starts from.
+const ASIDE: &str = "Conditions:";
+/// The least width for two columns: events need room for their message.
+const TWO_COLUMNS: usize = 140;
+const GAP: usize = 3;
+
+/// One line of a column, or a piece of a wrapped one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Piece {
+    /// The line it is of.
+    pub line: usize,
+    pub text: String,
+    /// Not the start of its line.
+    pub wrapped: bool,
+    /// From the conditions, volumes and events.
+    pub aside: bool,
+}
+
+/// What is on screen: the second column is empty when there is only one.
+#[derive(Debug, Default)]
+pub struct Columns {
+    pub first: Vec<Piece>,
+    pub second: Vec<Piece>,
+    /// Where the second column starts.
+    pub second_at: usize,
+}
+
+impl Columns {
+    pub fn rows(&self) -> usize {
+        self.first.len().max(self.second.len())
+    }
+}
+
+impl TextView {
+    /// A pod's describe in columns for `width` characters; `None` for any
+    /// other text. A search shows the matching lines in one column.
+    pub fn columns(&self, width: usize) -> Option<Columns> {
+        if self.kind != TextKind::Describe {
+            return None;
+        }
+        let aside = self.lines.iter().position(|l| l == ASIDE)?;
+        let wrapped = |lines: &mut dyn Iterator<Item = usize>, width: usize| -> Vec<Piece> {
+            let pieces =
+                |i: usize| {
+                    wrap(&self.lines[i], width).into_iter().enumerate().map(move |(n, text)| {
+                        Piece { line: i, text, wrapped: n > 0, aside: i >= aside }
+                    })
+                };
+            lines.flat_map(pieces).collect()
+        };
+        if let Some(shown) = &self.shown {
+            let first = wrapped(&mut shown.iter().copied(), width);
+            return Some(Columns { first, ..Columns::default() });
+        }
+        if width < TWO_COLUMNS {
+            let first = wrapped(&mut (0..self.lines.len()), width);
+            return Some(Columns { first, ..Columns::default() });
+        }
+        // Without the blank line between the halves.
+        let left = aside.saturating_sub(1);
+        let longest = self.lines[..left].iter().map(|l| l.chars().count()).max().unwrap_or(0);
+        let first_width = longest.min(width * 9 / 20);
+        let second_at = first_width + GAP;
+        Some(Columns {
+            first: wrapped(&mut (0..left), first_width),
+            second: wrapped(&mut (aside..self.lines.len()), width - second_at),
+            second_at,
+        })
+    }
+
+    /// How many rows the text takes on a screen `width` characters wide.
+    pub(crate) fn row_count(&self, width: usize) -> usize {
+        self.columns(width).map_or_else(|| self.shown_len(), |c| c.rows())
+    }
+}
+
+/// `line` in pieces of at most `width`, broken at spaces where there are any,
+/// the later ones under the value.
+fn wrap(line: &str, width: usize) -> Vec<String> {
+    let chars: Vec<char> = line.chars().collect();
+    if chars.len() <= width || width == 0 {
+        return vec![line.to_string()];
+    }
+    let indent = value_column(&chars, width * 2 / 3);
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at < chars.len() {
+        let pad = if at == 0 { 0 } else { indent };
+        let room = (width - pad).max(1);
+        let mut end = (at + room).min(chars.len());
+        if end < chars.len() {
+            // Not in the padding before the value.
+            let from = if at == 0 { indent } else { at };
+            if let Some(space) = (from + 1..=end).rev().find(|&i| chars[i] == ' ') {
+                end = space;
+            }
+        }
+        let piece: String = chars[at..end].iter().collect();
+        out.push(format!("{}{}", " ".repeat(pad), piece.trim_end()));
+        at = end;
+        while chars.get(at) == Some(&' ') {
+            at += 1;
+        }
+    }
+    out
+}
+
+/// Where the last column of `line` starts, looking no further than `most`.
+fn value_column(chars: &[char], most: usize) -> usize {
+    let start = chars.iter().take_while(|c| **c == ' ').count();
+    (start + 2..=most.min(chars.len() - 1))
+        .rev()
+        .find(|&i| chars[i] != ' ' && chars[i - 1] == ' ' && chars[i - 2] == ' ')
+        .unwrap_or(start.min(most))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Id;
+
+    fn view(lines: &[&str]) -> TextView {
+        let mut view = TextView::empty(Id::default(), TextKind::Describe);
+        view.lines = lines.iter().map(|l| l.to_string()).collect();
+        view
+    }
+
+    #[test]
+    fn long_lines_wrap_under_their_value() {
+        assert_eq!(wrap("Key:  one two three", 14), ["Key:  one two", "      three"]);
+        assert_eq!(wrap("Key:  abcdefghijkl", 12), ["Key:  abcdef", "      ghijkl"]);
+        assert_eq!(wrap("  Warning  BackOff  a bc de", 30), ["  Warning  BackOff  a bc de"]);
+        assert_eq!(
+            wrap("  Warning  BackOff  aa bb cc dd ee", 32),
+            ["  Warning  BackOff  aa bb cc dd", "                    ee"]
+        );
+        assert_eq!(wrap("short", 14), ["short"]);
+        assert_eq!(wrap("éééé", 2), ["éé", "éé"]);
+    }
+
+    #[test]
+    fn two_columns_need_a_wide_screen() {
+        let v = view(&["Name:  web", "Status:  Running", "", "Conditions:", "  Ready  True"]);
+        let wide = v.columns(140).unwrap();
+        assert_eq!((wide.first.len(), wide.second.len(), wide.rows()), (2, 2, 2));
+        assert_eq!(wide.second_at, "Status:  Running".len() + GAP);
+        assert!(wide.second.iter().all(|p| p.aside));
+        let narrow = v.columns(139).unwrap();
+        assert_eq!((narrow.rows(), narrow.second.len()), (5, 0));
+        assert_eq!(v.row_count(139), 5);
+    }
+
+    #[test]
+    fn a_search_shows_one_column() {
+        let mut v = view(&["Name:  web", "", "Conditions:", "  Ready  True"]);
+        v.set_filter("ready");
+        let c = v.columns(200).unwrap();
+        assert_eq!(
+            (c.first[0].text.as_str(), c.first[0].aside, c.rows()),
+            ("  Ready  True", true, 1)
+        );
+    }
+
+    #[test]
+    fn other_texts_have_no_columns() {
+        assert!(view(&["Name:  web", "Status:", "  Conditions:"]).columns(200).is_none());
+    }
+}

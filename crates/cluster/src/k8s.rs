@@ -836,15 +836,17 @@ fn restart_patch(now: &str) -> serde_json::Value {
 }
 
 fn event_line(e: &serde_json::Value) -> describe::EventLine {
-    let time = ["lastTimestamp", "eventTime", "firstTimestamp"]
-        .iter()
-        .find_map(|k| e[*k].as_str())
-        .and_then(|t| t.parse::<k8s_openapi::jiff::Timestamp>().ok())
-        .map(|t| t.as_second());
+    let time = |keys: [&str; 3]| {
+        keys.iter()
+            .find_map(|k| e[*k].as_str())
+            .and_then(|t| t.parse::<k8s_openapi::jiff::Timestamp>().ok())
+            .map(|t| t.as_second())
+    };
     describe::EventLine {
         kind: e["type"].as_str().unwrap_or("").to_string(),
         reason: e["reason"].as_str().unwrap_or("").to_string(),
-        last: time,
+        first: time(["firstTimestamp", "eventTime", "lastTimestamp"]),
+        last: time(["lastTimestamp", "eventTime", "firstTimestamp"]),
         count: e["count"].as_i64().unwrap_or(1),
         message: e["message"].as_str().unwrap_or("").to_string(),
     }

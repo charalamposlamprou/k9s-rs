@@ -322,8 +322,54 @@ mod text {
         assert_eq!(b[(x, y)].fg, Color::Indexed(44));
         let (x, y) = find(&b, "Running").unwrap();
         assert_eq!(b[(x, y)].fg, Color::Indexed(117));
-        let (x, y) = find(&b, "Namespace:    shop").unwrap();
-        assert_eq!(b[(x + 14, y)].fg, Color::White, "values white");
+        let (x, y) = find(&b, "Namespace:          shop").unwrap();
+        assert_eq!(b[(x + 20, y)].fg, Color::White, "values white");
+    }
+
+    /// The describe of the pod whose container crashes.
+    fn on_cart(width: u16, height: u16) -> (app::App, cluster::fake::FakeCluster) {
+        let (mut app, fake) = demo_with(width, height);
+        press(&mut app, &fake, &chars("/cart-5d8b7c"));
+        press(&mut app, &fake, &[Key::new(Code::Enter), Key::char('d')]);
+        (app, fake)
+    }
+
+    #[test]
+    fn describe_in_two_columns_150x30() {
+        insta::assert_snapshot!(text(&render(&on_cart(150, 30).0)));
+    }
+
+    #[test]
+    fn describe_of_a_crash_80x24() {
+        let (mut app, fake) = on_cart(80, 24);
+        press(&mut app, &fake, &[Key::new(Code::End)]);
+        insta::assert_snapshot!(text(&render(&app)));
+    }
+
+    #[test]
+    fn describe_colours_what_is_wrong() {
+        let b = render(&on_cart(150, 30).0);
+        let theme = crate::theme::Theme::named("classic").unwrap();
+        let fg = |s: &str, skip: u16| {
+            let (x, y) = find(&b, s).unwrap();
+            b[(x + skip, y)].fg
+        };
+        assert_eq!(fg("Waiting", 0), theme.error);
+        assert_eq!(fg("Exit Code:", 14), theme.error);
+        assert_eq!(fg("Restart Count:", 16), theme.warn);
+        assert_eq!(fg("STRIPE_KEY", 0), theme.dim);
+        assert_eq!(fg("Warning  BackOff", 9), theme.warn);
+        assert_eq!(fg("Normal", 0), theme.value);
+        assert_eq!(fg("2m (x58", 0), theme.dim);
+        assert_eq!(fg("PodScheduled  True", 14), theme.ok);
+    }
+
+    #[test]
+    fn a_describe_scrolled_past_a_wider_screen_still_shows() {
+        let (mut app, fake) = on_cart(80, 24);
+        press(&mut app, &fake, &[Key::new(Code::End)]);
+        app.update(app::Event::Resize { width: 160, height: 45 });
+        assert!(text(&render(&app)).contains("CrashLoopBackOff"));
     }
 
     #[test]

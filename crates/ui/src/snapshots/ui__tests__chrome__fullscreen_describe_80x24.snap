@@ -3,26 +3,26 @@ source: crates/ui/src/tests.rs
 expression: t
 ---
 ┌────────────────────── Describe(shop/web-5f6d8c-7tq9b) ───────────────────────┐
-│ Name:         web-5f6d8c-7tq9b                                               │
-│ Namespace:    shop                                                           │
-│ Node:         kind-worker/172.18.0.3                                         │
-│ Status:       Running                                                        │
-│ IP:           10.244.0.15                                                    │
+│ Name:               web-5f6d8c-7tq9b                                         │
+│ Namespace:          shop                                                     │
+│ Node:               kind-worker/172.18.0.3                                   │
+│ Labels:             app=web, pod-template-hash=5f6d8c                        │
+│ Status:             Running                                                  │
+│ IP:                 10.244.0.15                                              │
+│                                                                              │
 │ Containers:                                                                  │
 │   web:                                                                       │
-│     Image:      nginx:1.27                                                   │
-│     State:      Running                                                      │
-│     Ready:      True                                                         │
-│     Restarts:   0                                                            │
-│ Events:       <none>                                                         │
+│     Image:          nginx:1.27                                               │
+│     State:          Running                                                  │
+│     Ready:          True                                                     │
+│     Restart Count:  0                                                        │
 │                                                                              │
+│ Conditions:                                                                  │
+│   Type   Status                                                              │
+│   Ready  True                                                                │
 │                                                                              │
+│ Volumes:                                                                     │
+│   <none>                                                                     │
 │                                                                              │
-│                                                                              │
-│                                                                              │
-│                                                                              │
-│                                                                              │
-│                                                                              │
-│                                                                              │
-│                                                                              │
+│ Events:                                                                      │
 └──────────────────────────────────────────────────────────────────────────────┘

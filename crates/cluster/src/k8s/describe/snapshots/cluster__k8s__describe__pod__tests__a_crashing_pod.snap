@@ -1,0 +1,54 @@
+---
+source: crates/cluster/src/k8s/describe/pod.rs
+expression: "super::super::describe(&pod, &events, NOW)"
+---
+Name:               checkout-6b8f7c9d4-x7p3k
+Namespace:          shop
+Node:               worker-1/10.0.14.7
+Start Time:         Sat, 26 Dec 2026 08:14:03 +0000
+Labels:             app=checkout, pod-template-hash=6b8f7c9d4
+Status:             Running
+IP:                 10.42.2.40
+Controlled By:      ReplicaSet/checkout-6b8f7c9d4
+QoS Class:          Burstable
+Service Account:    checkout
+
+Containers:
+  checkout:
+    Image:          ghcr.io/acme/checkout:2.14.0
+    State:          Waiting
+      Reason:       CrashLoopBackOff
+    Last State:     Terminated
+      Reason:       Error
+      Exit Code:    1
+    Ready:          False
+    Restart Count:  14
+    Ports:          8080/TCP
+    Requests:       cpu 250m, memory 256Mi
+    Limits:         memory 512Mi
+    Mounts:         /etc/flags from config
+    Env:            DB_HOST=db:5432
+                    MOTD=two Conditions:
+                    STRIPE_KEY=<secret stripe/api-key>
+  envoy:
+    Image:          envoyproxy/envoy:v1.33.2
+    State:          Running
+    Ready:          True
+    Restart Count:  0
+
+Conditions:
+  Type         Status
+  Initialized  True
+  Ready        False
+
+Volumes:
+  config:    ConfigMap checkout-flags
+  kube-api:  Projected (3 sources)
+
+Events:
+  Type     Reason   Age               Message
+  Warning  BackOff  2m (x58 over 6h)  Back-off restarting failed container
+  Normal   Pulled   7m (x15 over 6h)  Container image already present
+
+Annotations:
+  team=payments

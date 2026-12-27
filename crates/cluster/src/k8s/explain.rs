@@ -1178,6 +1178,7 @@ mod tests {
 
     fn warning(reason: &str, message: &str, ago: i64) -> EventLine {
         EventLine {
+            first: None,
             kind: "Warning".into(),
             reason: reason.into(),
             last: Some(NOW - ago),

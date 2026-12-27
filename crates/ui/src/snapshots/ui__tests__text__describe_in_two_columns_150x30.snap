@@ -1,0 +1,34 @@
+---
+source: crates/ui/src/tests.rs
+expression: "text(&render(&on_cart(150, 30).0))"
+---
+ Context:  kind-dev  <0> all          <↑↓>   Scroll  <:>      Command                                                          _   ___                
+ Cluster:  kind-dev  <1> shop         <home> Top     </>      Filter                                                          | |_/ _ \ ___   _ _ ___ 
+ User:     kind-dev  <2> default      <end>  Bottom  <?>      Help                                                            | / /\_, (_-<__| '_(_-< 
+ k9s-rs:   0.1.0     <3> kube-system  <c>    Copy    <ctrl-z> Faults                                                          |_\_\ /_//__/__|_| /__/ 
+ K8s Rev:  v1.31.0   <4> monitoring                  <esc>    Back                                                                                    
+ CPU:      12%       <5> jobs                        <ctrl-c> Quit                                                                                    
+ MEM:      41%                                                                                                                                        
+┌───────────────────────────────────────────────────────── Describe(shop/cart-5d8b7c-hq2lx) ─────────────────────────────────────────────────────────┐
+│ Name:               cart-5d8b7c-hq2lx                    Conditions:                                                                               │
+│ Namespace:          shop                                   Type          Status                                                                    │
+│ Status:             Running                                PodScheduled  True                                                                      │
+│                                                            Ready         False                                                                     │
+│ Containers:                                                                                                                                        │
+│   cart:                                                  Volumes:                                                                                  │
+│     Image:          ghcr.io/acme/cart:2.14.0               config:  ConfigMap cart-flags                                                           │
+│     State:          Waiting                                                                                                                        │
+│       Reason:       CrashLoopBackOff                     Events:                                                                                   │
+│     Last State:     Terminated                             Type     Reason   Age               Message                                             │
+│       Reason:       Error                                  Warning  BackOff  2m (x58 over 6h)  Back-off restarting failed container cart in pod    │
+│       Exit Code:    1                                                                          cart-5d8b7c-hq2lx_shop(f3ddc519-2655-403e-b553)     │
+│     Ready:          False                                  Normal   Pulled   7m (x15 over 6h)  Container image already present                     │
+│     Restart Count:  14                                                                                                                             │
+│     Env:            DB_HOST=db:5432                                                                                                                │
+│                     STRIPE_KEY=<secret stripe/api-key>                                                                                             │
+│                                                                                                                                                    │
+│                                                                                                                                                    │
+│                                                                                                                                                    │
+│                                                                                                                                                    │
+└────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+ <pods> <describe>

@@ -12,6 +12,7 @@ mod helm;
 pub mod keys;
 pub mod layout;
 mod nodes;
+pub mod pod_text;
 pub mod pulses;
 pub mod xray;
 
@@ -1683,10 +1684,11 @@ impl App {
 
     fn text_key(&mut self, key: Key) -> Vec<Effect> {
         let rows = layout::body_inner_rows(self.height, self.chrome(), false) as usize;
+        let width = layout::text_width(self.width);
         let Some(View::Text(view)) = self.stack.last_mut() else {
             return vec![];
         };
-        let max = view.shown_len().saturating_sub(rows);
+        let max = view.row_count(width).saturating_sub(rows);
         let scroll = |v: &mut TextView, delta: isize| {
             v.scroll = (v.scroll as isize + delta).clamp(0, max as isize) as usize;
         };

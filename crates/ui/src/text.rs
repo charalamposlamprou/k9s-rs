@@ -1,17 +1,23 @@
 //! Describe, YAML and help text. Only the lines on screen are styled.
 
+use app::pod_text::{Columns, Piece};
 use app::{TextKind, TextView};
-use model::health::state_word;
+use model::health::{Health, state_word};
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 
 use crate::theme::Theme;
+use unicode_width::UnicodeWidthStr;
 
-pub fn lines<'a>(view: &'a TextView, rows: usize, theme: &Theme) -> Vec<Line<'a>> {
+pub fn lines<'a>(view: &'a TextView, rows: usize, width: usize, theme: &Theme) -> Vec<Line<'a>> {
     if view.loading {
         return vec![Line::styled(" Loading…", Theme::fg(theme.dim))];
     }
     if let Some(e) = &view.error {
         return vec![Line::styled(format!(" {e}"), Theme::fg(theme.error))];
+    }
+    if let Some(columns) = view.columns(width.saturating_sub(1)) {
+        return pod_lines(view, &columns, rows, theme);
     }
     view.shown_lines(view.scroll, rows)
         .into_iter()
@@ -25,6 +31,115 @@ pub fn lines<'a>(view: &'a TextView, rows: usize, theme: &Theme) -> Vec<Line<'a>
             TextKind::Drift => drift_line(line, theme),
         })
         .collect()
+}
+
+/// A pod's describe, its columns side by side.
+fn pod_lines(view: &TextView, columns: &Columns, rows: usize, theme: &Theme) -> Vec<Line<'static>> {
+    // A finished pod isn't ready, and nothing is wrong with that.
+    let done = view.lines.iter().any(|l| l.starts_with("Status:") && l.ends_with(" Succeeded"));
+    // A resize can leave the scroll past the end.
+    let from = view.scroll.min(columns.rows().saturating_sub(rows));
+    (from..columns.rows().min(from + rows))
+        .map(|row| {
+            let mut spans = vec![Span::raw(" ")];
+            if let Some(piece) = columns.first.get(row) {
+                spans.extend(pod_spans(view, piece, done, theme));
+            }
+            if let Some(piece) = columns.second.get(row) {
+                let used = columns.first.get(row).map_or(0, |p| p.text.width());
+                spans.push(Span::raw(" ".repeat(columns.second_at.saturating_sub(used))));
+                spans.extend(pod_spans(view, piece, done, theme));
+            }
+            Line::from(spans)
+        })
+        .collect()
+}
+
+fn pod_spans(view: &TextView, piece: &Piece, done: bool, theme: &Theme) -> Vec<Span<'static>> {
+    let text = piece.text.as_str();
+    let value = Theme::fg(theme.value);
+    if piece.wrapped {
+        return vec![Span::styled(text.to_string(), value)];
+    }
+    let indent = text.len() - text.trim_start().len();
+    if text.ends_with(':') && indent == 0 {
+        return vec![Span::styled(text.to_string(), Theme::bold(theme.title))];
+    }
+    if piece.aside {
+        return aside_spans(text, done, theme);
+    }
+    // A container's name.
+    if text.ends_with(':') && indent == 2 {
+        return vec![Span::styled(text.to_string(), theme.value())];
+    }
+    // The second and later environment variables are under the first.
+    let (key, rest) = match key_split(text) {
+        Some(split) if indent < 8 => split,
+        _ => ("", text),
+    };
+    let word = rest.trim_start();
+    // A state is as bad as its reason, on the next line.
+    let reason = || {
+        let next = view.lines.get(piece.line + 1)?.trim_start().strip_prefix("Reason:")?;
+        state_word(next.trim())
+    };
+    let style = match key.trim() {
+        "Status:" | "Reason:" => state_word(word).map_or(value, |h| state(h, theme)),
+        "State:" if word == "Running" => state(Health::Ok, theme),
+        "State:" => state(reason().unwrap_or(Health::Warn), theme),
+        "Ready:" if word == "True" => state(Health::Ok, theme),
+        "Ready:" if !done => state(Health::Error, theme),
+        "Exit Code:" if word != "0" => state(Health::Error, theme),
+        "Restart Count:" if word != "0" => state(Health::Warn, theme),
+        // Where a variable comes from, not its value.
+        "Env:" | "" if word.contains("=<") && word.ends_with('>') => Theme::fg(theme.dim),
+        _ => value,
+    };
+    vec![
+        Span::styled(key.to_string(), Theme::fg(theme.title)),
+        Span::styled(rest.to_string(), style),
+    ]
+}
+
+/// Conditions, volumes and events: headers and ages dim, a false condition
+/// and a warning coloured.
+fn aside_spans(text: &str, done: bool, theme: &Theme) -> Vec<Span<'static>> {
+    let value = Theme::fg(theme.value);
+    let cells = cells(text);
+    let words: Vec<&str> = cells.iter().map(|c| c.trim()).collect();
+    let styles: [Style; 4] = match words.as_slice() {
+        ["Type", ..] => [Theme::fg(theme.dim); 4],
+        [_, "True"] => [value, state(Health::Ok, theme), value, value],
+        [_, "False" | "Unknown"] if !done => [value, state(Health::Error, theme), value, value],
+        ["Warning", _, _, ..] => {
+            let warn = Theme::fg(theme.warn);
+            [warn, warn, Theme::fg(theme.dim), value]
+        }
+        ["Normal", _, _, ..] => [value, value, Theme::fg(theme.dim), value],
+        _ => [value; 4],
+    };
+    let style = |i: usize| styles[i.min(3)];
+    cells.iter().enumerate().map(|(i, c)| Span::styled(c.to_string(), style(i))).collect()
+}
+
+/// The columns of a table line, each with the spaces before it.
+fn cells(text: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    while start < text.len() {
+        let lead = text[start..].len() - text[start..].trim_start().len();
+        let end = text[start + lead..].find("  ").map_or(text.len(), |i| start + lead + i);
+        out.push(&text[start..end]);
+        start = end;
+    }
+    out
+}
+
+fn state(health: Health, theme: &Theme) -> Style {
+    match health {
+        Health::Error => Theme::bold(theme.error),
+        other => theme.health(other),
+    }
 }
 
 /// `Key:   value`: the key aqua, state words in the value coloured.
