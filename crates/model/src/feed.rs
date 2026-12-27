@@ -258,7 +258,7 @@ pub struct XrayNode {
     pub remote: Option<String>,
 }
 
-/// One revision of a workload (`h`): from a Deployment's ReplicaSets or a
+/// One revision of a workload (`h`): from a Deployment's or Rollout's ReplicaSets or a
 /// StatefulSet's or DaemonSet's ControllerRevisions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Revision {
@@ -268,8 +268,11 @@ pub struct Revision {
     pub images: Vec<String>,
     /// Ready and wanted pods, for a ReplicaSet.
     pub pods: Option<(i64, i64)>,
-    /// The revision the workload runs now.
+    /// The revision the workload runs now: an Argo Rollout's stable or
+    /// active one.
     pub current: bool,
+    /// What it is to an Argo Rollout: `stable`, `canary`, `old`, ….
+    pub role: Option<String>,
 }
 
 /// An explain report (`X`): the lines as shown, and how many findings.

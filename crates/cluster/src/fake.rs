@@ -447,13 +447,15 @@ impl Cluster for FakeCluster {
     }
 
     /// Three revisions; the newest runs.
-    async fn history(&self, _workload: &ObjectRef) -> Result<Vec<Revision>> {
+    async fn history(&self, workload: &ObjectRef) -> Result<Vec<Revision>> {
+        let rollout = workload.kind.starts_with("rollouts");
         let r = |revision: i64, images: &[&str], current: bool| Revision {
             revision,
             created: Some(1_700_000_000 + revision * 3600),
             images: images.iter().map(|s| s.to_string()).collect(),
             pods: Some(if current { (2, 2) } else { (0, 0) }),
             current,
+            role: rollout.then(|| if current { "stable" } else { "old" }.to_string()),
         };
         Ok(vec![
             r(10, &["web:1.2", "sidecar:3"], true),

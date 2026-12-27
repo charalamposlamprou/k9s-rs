@@ -1813,6 +1813,17 @@ async fn h_lists_a_deployments_revisions_newest_first_and_c_copies_images() {
 }
 
 #[tokio::test]
+async fn h_on_a_rollout_says_what_each_revision_is_to_it() {
+    let mut h = Harness::demo().await;
+    h.command("ro").await;
+    h.typed("h").await;
+    assert_eq!(h.app.crumbs(), ["rollouts", "history"]);
+    let table = &h.app.top_table().unwrap().table;
+    let states: Vec<&str> = table.visible().map(|r| r.cells[4].as_str()).collect();
+    assert_eq!(states, ["◆ stable", "old", "old"]);
+}
+
+#[tokio::test]
 async fn x_draws_the_tree_and_l_opens_the_container_logs() {
     let mut h = Harness::demo().await;
     h.command("deploy").await;
