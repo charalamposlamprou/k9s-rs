@@ -82,6 +82,12 @@ impl XrayView {
         self.shown.get(self.selected).map(|(i, _)| &self.nodes[*i])
     }
 
+    /// The cursor is on a container, which has logs but no describe.
+    pub fn on_container(&self) -> bool {
+        self.selected_node()
+            .is_some_and(|n| matches!(n.kind.as_str(), "Container" | "Init container"))
+    }
+
     /// The crumb's title: `xray(deployments/web)`.
     pub fn title(&self) -> String {
         let kind = self.kind.split('.').next().unwrap_or_default();
@@ -337,19 +343,13 @@ impl App {
                 view.refresh();
             }
             (Code::Char('r'), false) => return self.follow_now(),
+            (Code::Enter, _) if view.on_container() => return self.xray_logs(),
             (Code::Enter, _) | (Code::Char('d'), false) => {
                 return self.xray_text(TextKind::Describe);
             }
             (Code::Char('y'), false) => return self.xray_text(TextKind::Yaml),
             (Code::Char('X'), false) => return self.xray_text(TextKind::Explain),
-            (Code::Char('l'), false) => {
-                let Some((pod, container)) = view.pod_of() else { return vec![] };
-                let containers = view.containers_of(pod);
-                let (ns, name) = (pod.namespace.clone().unwrap_or_default(), pod.name.clone());
-                let container =
-                    container.or_else(|| (containers.len() == 1).then(|| containers[0].clone()));
-                return self.open_logs_of(ns, name, container, containers);
-            }
+            (Code::Char('l'), false) => return self.xray_logs(),
             (Code::Esc, _) if !view.filter.is_empty() => view.set_filter(""),
             (Code::Esc, _) if view.faults => {
                 view.faults = false;
@@ -359,6 +359,17 @@ impl App {
             _ => {}
         }
         vec![]
+    }
+
+    /// Logs of the line's container, or of its pod.
+    fn xray_logs(&mut self) -> Vec<Effect> {
+        let Some(View::Xray(view)) = self.stack.last() else { return vec![] };
+        let Some((pod, container)) = view.pod_of() else { return vec![] };
+        let containers = view.containers_of(pod);
+        let (ns, name) = (pod.namespace.clone().unwrap_or_default(), pod.name.clone());
+        let container =
+            container.or_else(|| (containers.len() == 1).then(|| containers[0].clone()));
+        self.open_logs_of(ns, name, container, containers)
     }
 
     /// Describe, YAML or explain of the selected line's object.

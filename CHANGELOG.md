@@ -6,6 +6,9 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+- `enter` on a container in Xray opens its logs; it did nothing.
+
 ## [0.8.17] - 2026-12-27
 
 ### Changed
