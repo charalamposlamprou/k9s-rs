@@ -285,6 +285,37 @@ async fn describe_yaml_explain_and_logs_lead_to_each_other() {
 }
 
 #[tokio::test]
+async fn the_prompt_counts_the_kinds_it_suggests() {
+    let mut h = Harness::demo().await;
+    let counts = |h: &Harness| -> Vec<(String, Option<usize>)> {
+        let prompt = h.app.prompt.as_ref().unwrap();
+        prompt.suggestions.iter().map(|s| (s.suggestion.name.clone(), s.count)).collect()
+    };
+    let of = |h: &Harness, name: &str| counts(h).into_iter().find(|(n, _)| n == name).unwrap().1;
+    h.typed(":p").await;
+    assert_eq!(of(&h, "pods"), Some(12), "the open table's");
+    h.press(Code::Backspace).await;
+    h.typed("d").await;
+    assert_eq!(of(&h, "deployments"), None, "not asked at every letter");
+    ticks(&mut h, 1).await;
+    assert_eq!(of(&h, "deployments"), Some(3));
+    // Known now: there at once the next time.
+    h.typed("e").await;
+    assert_eq!(of(&h, "deployments"), Some(3));
+    h.press(Code::Esc).await;
+
+    // An answer from before a context switch is dropped.
+    h.app.update(Event::ContextSwitched(Ok(())));
+    h.app.update(Event::Counts {
+        id: 1,
+        namespace: Some("shop".into()),
+        counts: vec![("deployments.apps".into(), Some(99))],
+    });
+    h.typed(":dep").await;
+    assert_eq!(of(&h, "deployments"), None);
+}
+
+#[tokio::test]
 async fn describe_errors_show_in_the_view() {
     let mut h = Harness::demo().await;
     h.typed("d").await; // api-7f9c6d-2xk4q has no describe text in the fake

@@ -10,14 +10,14 @@ expression: "text(&render(&typed(80, 24, \":de\")))"
  CPU:      12%       <5> jobs         <ctrl-d> Delete    <ctrl-c> Quit          
  MEM:      41%                                                                  
 ┌──────────────────────────────────────────────────────────────────────────────┐
-│ :deployments                                                                 │
+│ > :deployments                                                               │
 └──────────────────────────────────────────────────────────────────────────────┘
 ┌─────────────────────────────── Pods(shop)[12] ───────────────────────────────┐
-│ ┌───────────────────────────────────┐           RESTARTS  IP           ›     │
-│ │ deployments  deploy  Deployment   │           0         10.244.0.12        │
-│ └───────────────────────────────────┘           0         10.244.0.13        │
-│ cart-5d8b7c-hq2lx      0/1    CrashLoopBackOff  27        10.244.0.21        │
-│ checkout-6c4f9b-lw8rd  0/1    ImagePullBackOff  0         10.244.0.22        │
+│ ┌──────────────────────────────────────────────────────┐  IP           ›     │
+│ │ RESOURCE     ALIAS   KIND        GROUP    COUNT      │  10.244.0.12        │
+│ │ deployments  deploy  Deployment  apps/v1             │  10.244.0.13        │
+│ │ <tab> complete <↑↓> choose <enter> open <esc> cancel │  10.244.0.21        │
+│ └──────────────────────────────────────────────────────┘  10.244.0.22        │
 │ db-0                   2/2    Running           0         10.244.0.30        │
 │ gateway-84d5c7-p7v2n   1/1    Running           1         10.244.0.14        │
 │ migrate-28411-zq9fj    0/1    Completed         0         10.244.0.40        │

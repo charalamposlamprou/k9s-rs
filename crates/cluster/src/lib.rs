@@ -30,6 +30,10 @@ pub trait Cluster: Send + Sync {
     /// and reports `Stale` while it does.
     fn watch(&self, kind: &KindInfo, scope: &Scope) -> BoxStream<'static, WatchEvent>;
 
+    /// How many objects of the kind there are in the namespace (everywhere
+    /// with `None`), without reading them.
+    async fn count(&self, kind: &KindInfo, namespace: Option<&str>) -> Result<usize>;
+
     async fn describe(&self, object: &ObjectRef) -> Result<String>;
 
     /// The object as YAML. Secret data stays base64 unless `decode`.

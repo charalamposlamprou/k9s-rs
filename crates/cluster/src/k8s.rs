@@ -835,6 +835,12 @@ fn restart_patch(now: &str) -> serde_json::Value {
     })
 }
 
+/// What a list cut to its first object says there is in all.
+fn counted(list: &serde_json::Value) -> usize {
+    let remaining = list["metadata"]["remainingItemCount"].as_u64().unwrap_or(0) as usize;
+    list["items"].as_array().map_or(0, Vec::len) + remaining
+}
+
 fn event_line(e: &serde_json::Value) -> describe::EventLine {
     let time = |keys: [&str; 3]| {
         keys.iter()
@@ -901,6 +907,15 @@ impl Cluster for KubeCluster {
 
     fn watch(&self, kind: &KindInfo, scope: &Scope) -> BoxStream<'static, WatchEvent> {
         watch::watch(self.client.clone(), kind.clone(), scope.clone())
+    }
+
+    /// One object's metadata and the server's word on how many remain.
+    async fn count(&self, kind: &KindInfo, namespace: Option<&str>) -> Result<usize> {
+        let uri = format!("{}?limit=1", watch::path(kind, namespace));
+        let request =
+            http::Request::get(uri).header(http::header::ACCEPT, METADATA_LIST).body(Vec::new())?;
+        let list: serde_json::Value = self.client.request(request).await?;
+        Ok(counted(&list))
     }
 
     async fn describe(&self, object: &ObjectRef) -> Result<String> {
@@ -1737,6 +1752,18 @@ mod tests {
         assert_eq!(service_target_port(&svc, &pod, 443), Some(8443));
         assert_eq!(service_target_port(&svc, &pod, 9000), Some(9000));
         assert_eq!(service_target_port(&svc, &pod, 1), None);
+    }
+
+    #[test]
+    fn counts_add_what_the_server_left_out() {
+        let list = |v| super::counted(&v);
+        let one = serde_json::json!([{"metadata": {"name": "a"}}]);
+        assert_eq!(
+            list(serde_json::json!({"metadata": {"remainingItemCount": 41}, "items": one})),
+            42
+        );
+        assert_eq!(list(serde_json::json!({"metadata": {}, "items": one})), 1);
+        assert_eq!(list(serde_json::json!({"metadata": {}, "items": []})), 0);
     }
 
     #[test]

@@ -78,6 +78,8 @@ pub struct Suggestion {
     pub name: String,
     pub alias: Option<String>,
     pub kind: String,
+    /// `apps/v1`; empty for what is not a kind.
+    pub group: String,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -147,6 +149,10 @@ impl Registry {
                 name: if shadowed { k.qualified() } else { k.plural.clone() },
                 alias: k.short_names.first().cloned(),
                 kind: k.kind.clone(),
+                group: match k.group.as_str() {
+                    "" => k.version.clone(),
+                    group => format!("{group}/{}", k.version),
+                },
             });
         }
         out.sort_by(|a, b| a.name.cmp(&b.name));

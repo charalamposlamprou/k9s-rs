@@ -5,6 +5,7 @@
 mod access;
 pub mod actions;
 mod argo;
+mod counts;
 pub mod docs;
 mod follow;
 pub mod guard;
@@ -84,6 +85,13 @@ pub enum Event {
     Helm(Id, Result<Vec<model::feed::HelmRelease>, String>),
     /// A workload's or service's label selector, for its pods.
     Selector(Id, Result<Option<String>, String>),
+    /// How many there are of each kind, by qualified name, for the `:`
+    /// prompt; `None` when the server didn't say.
+    Counts {
+        id: Id,
+        namespace: Option<String>,
+        counts: Vec<(String, Option<usize>)>,
+    },
     /// A port-forward is listening, or could not start.
     Forwarding(Id, Result<(), String>),
     ContextSwitched(Result<(), String>),
@@ -105,6 +113,11 @@ pub enum Effect {
     },
     /// Stops a watch or a log stream.
     Stop(Id),
+    Counts {
+        id: Id,
+        kinds: Vec<KindInfo>,
+        namespace: Option<String>,
+    },
     Containers {
         id: Id,
         namespace: String,
@@ -830,7 +843,7 @@ pub struct Prompt {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PromptSuggestion {
     pub suggestion: Suggestion,
-    /// Rows of that kind on screen, when a view of it is open.
+    /// How many there are in the current namespace, once known.
     pub count: Option<usize>,
 }
 
@@ -916,6 +929,7 @@ pub struct App {
     /// Connecting to this context failed on its credentials; tried again
     /// every `RETRY_TICKS`.
     connect_retry: Option<String>,
+    counts: counts::Counts,
     /// A newer release, once the update check found one.
     pub newer: Option<String>,
     /// The first view named nothing in the cached kinds, so pods opened.
@@ -982,6 +996,7 @@ impl App {
             start_fallback: false,
             retrying: false,
             connect_retry: None,
+            counts: counts::Counts::default(),
             newer: None,
             pending_managed: None,
             node_pods: HashMap::new(),
@@ -1061,6 +1076,7 @@ impl App {
                 if self.ticks.is_multiple_of(METRICS_TICKS) {
                     effects.extend(self.top_table().and_then(metrics_effect));
                 }
+                effects.extend(self.ask_counts());
                 effects.extend(self.pulse_tick());
                 effects.extend(self.follow_tick());
                 if let Some(context) = &self.connect_retry
@@ -1164,6 +1180,8 @@ impl App {
             Event::ContextSwitched(Ok(())) => {
                 self.discovered = false;
                 self.connected = true;
+                let next = self.next_id();
+                self.counts.clear(next);
                 self.readonly =
                     self.always_readonly || self.readonly_contexts.contains(&self.info.context);
                 self.skin = self.configured_skin();
@@ -1204,6 +1222,11 @@ impl App {
             }
             Event::Done(id, result) => {
                 self.done_event(id, result);
+                vec![]
+            }
+            Event::Counts { id, namespace, counts } => {
+                self.counts.answer(id, namespace, counts, self.ticks);
+                self.count_suggestions();
                 vec![]
             }
             Event::Selector(id, result) => self.selector_event(id, result),
@@ -1986,7 +2009,12 @@ impl App {
         // contexts) after a kind.
         let input = prompt.input.clone();
         let other = |name: String, kind: &str| PromptSuggestion {
-            suggestion: Suggestion { name, alias: None, kind: kind.to_string() },
+            suggestion: Suggestion {
+                name,
+                alias: None,
+                kind: kind.to_string(),
+                group: String::new(),
+            },
             count: None,
         };
         let extra: Option<Vec<PromptSuggestion>> = if input.trim().is_empty() {
@@ -2031,6 +2059,7 @@ impl App {
                 name: words[0].to_string(),
                 alias: None,
                 kind: "command".into(),
+                group: String::new(),
             });
         // A command typed in full comes first.
         let (exact, others): (Vec<Suggestion>, Vec<Suggestion>) =
@@ -2039,23 +2068,12 @@ impl App {
             .into_iter()
             .chain(self.registry.suggest(&word))
             .chain(others)
-            .map(|suggestion| {
-                let count = self.stack.iter().find_map(|v| match v {
-                    View::Table(t)
-                        if t.kind().is_some_and(|k| {
-                            k.qualified() == suggestion.name || k.plural == suggestion.name
-                        }) =>
-                    {
-                        Some(t.table.total())
-                    }
-                    _ => None,
-                });
-                PromptSuggestion { suggestion, count }
-            })
+            .map(|suggestion| PromptSuggestion { suggestion, count: None })
             .collect();
         let prompt = self.prompt.as_mut().expect("prompt is open");
         prompt.suggestions = suggestions;
         prompt.selected = 0;
+        self.count_suggestions();
     }
 
     fn set_filter(&mut self, text: &str) {
@@ -3233,6 +3251,8 @@ impl App {
         self.info = ClusterInfo { context: name.clone(), ..ClusterInfo::default() };
         (self.usage, self.usage_known) = (None, false);
         self.use_context_namespace(&name);
+        let next = self.next_id();
+        self.counts.clear(next);
         let mut effects = self.clear_stack();
         effects.push(Effect::SwitchContext(name));
         effects
