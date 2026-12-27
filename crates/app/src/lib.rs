@@ -1450,16 +1450,19 @@ impl App {
                 ("y", "YAML"),
                 ("r", "Refresh"),
             ],
-            Some(View::Xray(x)) if x.on_container() => {
-                vec![("enter", "Logs"), ("r", "Refresh")]
+            Some(View::Xray(x)) => {
+                let opens = x.opens();
+                let mut hints: Vec<_> = opens.map(|o| ("enter", o.label())).into_iter().collect();
+                // A container has none of these, a note neither.
+                if opens.is_some_and(|o| o != xray::Opens::Logs) {
+                    hints.extend([("d", "Describe"), ("y", "YAML"), ("X", "Explain")]);
+                }
+                if opens == Some(xray::Opens::Containers) {
+                    hints.push(("l", "Logs"));
+                }
+                hints.push(("r", "Refresh"));
+                hints
             }
-            Some(View::Xray(_)) => vec![
-                ("enter", "Describe"),
-                ("y", "YAML"),
-                ("X", "Explain"),
-                ("l", "Logs"),
-                ("r", "Refresh"),
-            ],
             None => vec![],
         }
     }
@@ -2263,16 +2266,9 @@ impl App {
                 }
             }
             Source::Kind { kind, .. } if selects_pods(kind) => {
-                let object = ObjectRef {
-                    kind: kind.qualified(),
-                    namespace: row.namespace.clone(),
-                    name: row.name.clone(),
-                };
-                let about = format!("{}/{}", kind.singular(), row.name);
-                let namespace = row.namespace.clone();
-                let id = self.next_id();
-                self.pending_selector = Some((id, namespace, about));
-                vec![Effect::Selector { id, object }]
+                let (kind, namespace, name) =
+                    (kind.clone(), row.namespace.clone(), row.name.clone());
+                self.open_pods_of(&kind, namespace, name)
             }
             Source::Kind { kind, .. } if kind.plural == "nodes" && kind.group.is_empty() => {
                 let Some(pods) = self.registry.resolve("pods").cloned() else { return vec![] };
@@ -2439,6 +2435,21 @@ impl App {
     }
 
     /// The pods a workload or service selects, scoped by its selector.
+    /// `enter` on a workload or Service: finds what it selects, then opens
+    /// those pods.
+    pub(crate) fn open_pods_of(
+        &mut self,
+        kind: &KindInfo,
+        namespace: Option<String>,
+        name: String,
+    ) -> Vec<Effect> {
+        let about = format!("{}/{name}", kind.singular());
+        let object = ObjectRef { kind: kind.qualified(), namespace: namespace.clone(), name };
+        let id = self.next_id();
+        self.pending_selector = Some((id, namespace, about));
+        vec![Effect::Selector { id, object }]
+    }
+
     fn selector_event(&mut self, id: Id, result: Result<Option<String>, String>) -> Vec<Effect> {
         let Some((pending, namespace, about)) = self.pending_selector.take() else { return vec![] };
         if pending != id {
