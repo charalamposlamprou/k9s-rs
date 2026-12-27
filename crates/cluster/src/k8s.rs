@@ -690,7 +690,9 @@ fn job_from_cronjob(cronjob: &serde_json::Value, stamp: &str) -> Result<serde_js
 
 /// The helper pod `b` starts: busybox with the claim read-only at /data,
 /// gone on its own after an hour if k9s-rs never deletes it.
-fn browse_pod_spec(pvc: &str, stamp: &str, node: Option<&str>) -> serde_json::Value {
+/// `strict`: what a namespace that enforces the "restricted" Pod Security
+/// standard asks for.
+fn browse_pod_spec(pvc: &str, stamp: &str, node: Option<&str>, strict: bool) -> serde_json::Value {
     let mut prefix = format!("k9s-rs-browse-{pvc}");
     prefix.truncate(63 - stamp.len() - 1);
     let mut pod = serde_json::json!({
@@ -717,7 +719,35 @@ fn browse_pod_spec(pvc: &str, stamp: &str, node: Option<&str>) -> serde_json::Va
     if let Some(node) = node {
         pod["spec"]["nodeName"] = node.into();
     }
+    // It never talks to the API server.
+    pod["spec"]["automountServiceAccountToken"] = false.into();
+    if strict {
+        pod["spec"]["securityContext"] = serde_json::json!({
+            "runAsNonRoot": true,
+            "runAsUser": NOBODY,
+            "runAsGroup": NOBODY,
+            "seccompProfile": {"type": "RuntimeDefault"}
+        });
+        pod["spec"]["containers"][0]["securityContext"] = serde_json::json!({
+            "allowPrivilegeEscalation": false,
+            "capabilities": {"drop": ["ALL"]},
+            "readOnlyRootFilesystem": true
+        });
+    }
+    // Quotas and policies often ask for these.
+    pod["spec"]["containers"][0]["resources"] = serde_json::json!({
+        "requests": {"cpu": "10m", "memory": "16Mi"},
+        "limits": {"memory": "64Mi"}
+    });
     pod
+}
+
+const NOBODY: i64 = 65534;
+
+/// Pod Security admission or a policy webhook said no, rather than the
+/// user's rights.
+fn refused_by_policy(message: &str) -> bool {
+    message.contains("violates PodSecurity") || message.contains("denied the request")
 }
 
 /// The pod port behind a service port: its `targetPort` as a number, or by
@@ -1411,7 +1441,7 @@ impl Cluster for KubeCluster {
             .collect())
     }
 
-    async fn browse_pod(&self, namespace: &str, pvc: &str) -> Result<String> {
+    async fn browse_pod(&self, namespace: &str, pvc: &str) -> Result<(String, bool)> {
         use k8s_openapi::api::core::v1::Pod;
         let pods: kube::Api<Pod> = kube::Api::namespaced(self.client.clone(), namespace);
         // A ReadWriteOnce claim can only be mounted on the node using it.
@@ -1428,17 +1458,27 @@ impl Cluster for KubeCluster {
             })
             .and_then(|p| p.spec?.node_name);
         let stamp = k8s_openapi::jiff::Timestamp::now().strftime("%H%M%S").to_string();
-        let pod: Pod = serde_json::from_value(browse_pod_spec(pvc, &stamp, node.as_deref()))?;
-        let name = pod.metadata.name.clone().unwrap_or_default();
-        pods.create(&kube::api::PostParams::default(), &pod)
-            .await
-            .with_context(|| format!("creating helper pod {name}"))?;
+        let pod = |strict| -> Result<Pod> {
+            let spec = browse_pod_spec(pvc, &stamp, node.as_deref(), strict);
+            Ok(serde_json::from_value(spec)?)
+        };
+        let params = kube::api::PostParams::default();
+        // As root, to read every file; where that is refused, as nobody.
+        let (created, strict) = match pods.create(&params, &pod(false)?).await {
+            Err(kube::Error::Api(status)) if refused_by_policy(&status.message) => {
+                tracing::info!("the helper pod is refused as root: {}", status.message);
+                (pods.create(&params, &pod(true)?).await, true)
+            }
+            created => (created, false),
+        };
+        let name = pod(strict)?.metadata.name.unwrap_or_default();
+        created.with_context(|| format!("creating helper pod {name}"))?;
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
         let why = loop {
             let pod = pods.get(&name).await?;
             let status = pod.status.unwrap_or_default();
             if status.phase.as_deref() == Some("Running") {
-                return Ok(name);
+                return Ok((name, strict));
             }
             let waiting = status
                 .container_statuses
@@ -1715,6 +1755,30 @@ mod tests {
     }
 
     #[test]
+    fn the_helper_pod_runs_as_nobody_only_where_policy_asks_for_it() {
+        let pod = browse_pod_spec("data", "120000", None, false);
+        assert!(pod["spec"]["securityContext"].is_null(), "root reads every file");
+        let pod = browse_pod_spec("data", "120000", Some("node-1"), true);
+        assert_eq!(pod["spec"]["securityContext"]["runAsNonRoot"], true);
+        assert_eq!(pod["spec"]["securityContext"]["seccompProfile"]["type"], "RuntimeDefault");
+        let container = &pod["spec"]["containers"][0]["securityContext"];
+        assert_eq!(container["allowPrivilegeEscalation"], false);
+        assert_eq!(container["capabilities"]["drop"][0], "ALL");
+        assert_eq!(pod["spec"]["volumes"][0]["persistentVolumeClaim"]["readOnly"], true);
+
+        assert!(refused_by_policy(
+            "pods \"x\" is forbidden: violates PodSecurity \"restricted:latest\": runAsNonRoot != true"
+        ));
+        assert!(refused_by_policy(
+            "admission webhook \"validate.kyverno.svc\" denied the request: root"
+        ));
+        // Not allowed at all: another try would be refused as well.
+        assert!(!refused_by_policy(
+            "pods is forbidden: User \"me\" cannot create resource \"pods\""
+        ));
+    }
+
+    #[test]
     fn rollback_picks_the_highest_earlier_revision() {
         let rs = |rev: &str, image: &str| {
             serde_json::json!({
@@ -1739,12 +1803,12 @@ mod tests {
 
     #[test]
     fn the_browse_pod_mounts_the_claim_read_only() {
-        let pod = browse_pod_spec("data-db-0", "120000", Some("node-1"));
+        let pod = browse_pod_spec("data-db-0", "120000", Some("node-1"), false);
         assert_eq!(pod["metadata"]["name"], "k9s-rs-browse-data-db-0-120000");
         assert_eq!(pod["spec"]["nodeName"], "node-1");
         assert_eq!(pod["spec"]["volumes"][0]["persistentVolumeClaim"]["readOnly"], true);
         assert_eq!(pod["spec"]["containers"][0]["volumeMounts"][0]["readOnly"], true);
-        let long = browse_pod_spec(&"x".repeat(80), "120000", None);
+        let long = browse_pod_spec(&"x".repeat(80), "120000", None, false);
         assert!(long["metadata"]["name"].as_str().unwrap().len() <= 63);
         assert!(long["spec"]["nodeName"].is_null());
     }
