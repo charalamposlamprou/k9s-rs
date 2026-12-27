@@ -11,7 +11,10 @@ use crate::{App, Effect, Id};
 /// Ticks between a CRD and the discovery it asks for: a few often come
 /// together, and the server takes a moment to serve one.
 const SETTLE_TICKS: u64 = 2;
-/// Discoveries tried for a CRD that isn't served yet.
+/// The most ticks one waits while others keep changing.
+const LONGEST_WAIT: u64 = 10;
+/// Discoveries tried again for a CRD that isn't served yet, or after one that
+/// failed.
 const TRIES: u8 = 5;
 
 #[derive(Debug, Default)]
@@ -21,13 +24,34 @@ pub(crate) struct Crds {
     broken: bool,
     /// By uid: a delete names no more.
     names: Option<HashMap<String, String>>,
-    /// Those that came while the app ran and aren't served yet.
+    /// Those that aren't served yet.
     new: HashSet<String>,
     tries: u8,
     /// The tick to discover at.
     due: Option<u64>,
+    /// Since when a change waits for it.
+    since: Option<u64>,
+    /// Asked for a change, and not answered yet.
+    asking: bool,
     /// The command whose kind nobody knew, to run once discovery answers.
     asked: Option<String>,
+}
+
+impl Crds {
+    fn discover_soon(&mut self, now: u64) {
+        let since = *self.since.get_or_insert(now);
+        self.due = Some((now + SETTLE_TICKS).min(since + LONGEST_WAIT));
+    }
+
+    /// Once more, up to `TRIES` times; false when that was it.
+    fn try_again(&mut self, now: u64) -> bool {
+        let again = self.tries < TRIES;
+        if again {
+            self.tries += 1;
+            self.discover_soon(now);
+        }
+        again
+    }
 }
 
 impl App {
@@ -65,12 +89,13 @@ impl App {
                 crds.broken = false;
                 let now: HashMap<_, _> =
                     rows.iter().map(|r| (r.uid.clone(), r.name.clone())).collect();
-                // The first list is what discovery has just seen.
-                if let Some(before) = &crds.names {
-                    changed = *before != now;
-                    let new = now.iter().filter(|(uid, _)| !before.contains_key(*uid));
-                    crds.new.extend(new.map(|(_, name)| name.clone()));
-                }
+                // Discovery has just seen the first list, but for those
+                // not served then.
+                let unknown = now.values().filter(|name| self.registry.resolve(name).is_none());
+                crds.new = unknown.cloned().collect();
+                changed = !crds.new.is_empty()
+                    || crds.asking
+                    || crds.names.as_ref().is_some_and(|before| *before != now);
                 crds.names = Some(now);
             }
             WatchEvent::Changes { upserts, deletes } => {
@@ -93,27 +118,27 @@ impl App {
         }
         if changed {
             crds.tries = 0;
-            crds.due = Some(self.ticks + SETTLE_TICKS);
+            crds.discover_soon(self.ticks);
         }
         true
     }
 
     pub(crate) fn crds_tick(&mut self) -> Option<Effect> {
-        self.crds.due.take_if(|due| *due <= self.ticks).map(|_| Effect::Discover)
+        self.crds.due.take_if(|due| *due <= self.ticks)?;
+        self.crds.since = None;
+        self.crds.asking = true;
+        Some(Effect::Discover)
     }
 
     /// Discovery answered: a new CRD it lacks is asked for again, and the
     /// command that waited for it runs.
     pub(crate) fn crds_discovered(&mut self) -> Vec<Effect> {
         let mut effects = self.watch_crds();
+        self.crds.asking = false;
         self.crds.new.retain(|name| self.registry.resolve(name).is_none());
-        if !self.crds.new.is_empty() && self.crds.due.is_none() {
-            if self.crds.tries < TRIES {
-                self.crds.tries += 1;
-                self.crds.due = Some(self.ticks + SETTLE_TICKS);
-            } else {
-                self.crds.new.clear();
-            }
+        if !self.crds.new.is_empty() && self.crds.due.is_none() && !self.crds.try_again(self.ticks)
+        {
+            self.crds.new.clear();
         }
         if let Some(command) = self.crds.asked.take() {
             let word = command.split_whitespace().next().unwrap_or_default().to_string();
@@ -126,9 +151,13 @@ impl App {
         effects
     }
 
-    /// Discovery failed, which is said: the command that waited is dropped.
+    /// Discovery failed, which is said: the command that waited is dropped,
+    /// and what a change asked for is asked again.
     pub(crate) fn crds_undiscovered(&mut self) {
         self.crds.asked = None;
+        if self.crds.asking && self.crds.due.is_none() {
+            self.crds.try_again(self.ticks);
+        }
     }
 
     /// A kind nobody knows: without the watch the cluster may have it since,

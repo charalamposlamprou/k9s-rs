@@ -3580,4 +3580,54 @@ mod crds {
         assert_eq!(h.app.crumbs(), ["widgets"]);
         assert_eq!(h.app.flash.as_ref().unwrap().text, "no resource named \"nope\"");
     }
+    #[tokio::test]
+    async fn a_crd_not_served_yet_at_the_start_is_found_later() {
+        let fake = fake::demo().with_table(CRDS, &["NAME"], vec![row("widgets.example.com")]);
+        serve(&fake, vec![crds()]);
+        let mut h = Harness::with(fake.clone()).await;
+        assert!(!knows(&mut h, "widgets"));
+        serve(&fake, vec![crds(), kind("example.com", "Widget", "widgets")]);
+        ticks(&mut h, 4).await;
+        assert!(knows(&mut h, "widgets"));
+    }
+
+    #[tokio::test]
+    async fn a_discovery_that_fails_is_tried_again() {
+        let fake = fake::demo().with_table(CRDS, &["NAME"], vec![row("olds.example.com")]);
+        serve(&fake, vec![crds(), kind("example.com", "Old", "olds")]);
+        let mut h = Harness::with(fake.clone()).await;
+        // One goes: nothing new is left to ask for.
+        serve(&fake, vec![crds()]);
+        let gone =
+            WatchEvent::Changes { upserts: vec![], deletes: vec!["uid-olds.example.com".into()] };
+        fake.push(CRDS, gone);
+        h.settle().await;
+        let mut failed = 0;
+        for _ in 0..4 {
+            let effects = h.app.update(Event::Tick { now: 0 });
+            if effects.contains(&app::Effect::Discover) {
+                failed += 1;
+                h.app.update(Event::Discovered(Err("timed out".into())));
+                break;
+            }
+        }
+        assert_eq!(failed, 1);
+        ticks(&mut h, 4).await;
+        assert!(!knows(&mut h, "olds"));
+    }
+
+    #[tokio::test]
+    async fn changes_that_never_stop_do_not_put_it_off() {
+        let fake = fake::demo().with_table(CRDS, &["NAME"], vec![]);
+        serve(&fake, vec![crds()]);
+        let mut h = Harness::with(fake.clone()).await;
+        serve(&fake, vec![crds(), kind("example.com", "Widget", "widgets")]);
+        for _ in 0..15 {
+            let upserts = vec![row("widgets.example.com")];
+            fake.push(CRDS, WatchEvent::Changes { upserts, deletes: vec![] });
+            h.settle().await;
+            ticks(&mut h, 1).await;
+        }
+        assert!(knows(&mut h, "widgets"));
+    }
 }
