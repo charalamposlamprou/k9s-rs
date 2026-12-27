@@ -28,7 +28,9 @@ impl Harness {
                 Box::pin(async move { Ok(Arc::new(fake) as Arc<dyn cluster::Cluster>) })
             })
         };
-        let runner = Runner::new(Arc::new(fake), connect, tx);
+        let contexts: Vec<&str> = startup.contexts.iter().map(String::as_str).collect();
+        let contexts = Arc::new(fake::FakeContexts::new(&contexts, &[]));
+        let runner = Runner::new(Arc::new(fake), connect, tx).with_contexts(contexts);
         let (app, effects) = App::new(startup);
         let mut h = Harness { app, runner, events, quit: false };
         h.feed(Event::Resize { width: 120, height: 30 });
@@ -3928,5 +3930,141 @@ mod moved {
             }
             assert_eq!(tries.load(std::sync::atomic::Ordering::SeqCst), want);
         }
+    }
+}
+
+/// The kubeconfig's contexts, read again when they are shown.
+mod contexts {
+    use app::guard::Rule;
+    use cluster::fake::FakeContexts;
+    use model::feed::ListedContext;
+
+    use super::*;
+
+    const EKS: &str = "arn:aws:eks:eu-west-1:1:cluster/shop";
+
+    /// The contexts table, `kubeconfig` having these by now.
+    async fn open(names: &[&str], pairs: &[&str]) -> (Harness, FakeContexts) {
+        let mut h = Harness::demo().await;
+        let kubeconfig = FakeContexts::new(names, pairs);
+        h.runner = h.runner.with_contexts(Arc::new(kubeconfig.clone()));
+        h.command("ctx").await;
+        (h, kubeconfig)
+    }
+
+    fn cells(h: &Harness, name: &str) -> Vec<String> {
+        let table = &h.app.top_table().unwrap().table;
+        table.rows().find(|r| r.name == name).unwrap().cells.clone()
+    }
+
+    #[tokio::test]
+    async fn those_added_since_show_and_so_does_a_cluster_with_a_user_of_its_name() {
+        let (mut h, kubeconfig) = open(&["kind-dev", "new"], &[EKS]).await;
+        assert_eq!(h.names().len(), 3);
+        assert!(cells(&h, EKS).contains(&"cluster + user".into()), "{:?}", cells(&h, EKS));
+        assert!(cells(&h, "kind-dev").contains(&"*".into()));
+        assert!(!h.names().contains(&"prod-eu".into()), "gone from the file");
+
+        // `:ctx NAME` reads the file for a name it doesn't know.
+        kubeconfig.0.lock().unwrap().push(ListedContext { name: "later".into(), pair: false });
+        h.typed(":ctx later").await;
+        let effects = h.app.update(Event::Key(Key::new(Code::Enter)));
+        assert_eq!(effects, [app::Effect::Contexts]);
+        let effects = h.app.update(Event::Contexts(Ok(kubeconfig.0.lock().unwrap().clone())));
+        assert!(effects.contains(&app::Effect::SwitchContext("later".into())), "{effects:?}");
+        h.run(effects);
+        h.settle().await;
+        h.command("ctx nope").await;
+        assert_eq!(h.app.flash.as_ref().unwrap().text, "no context named \"nope\"");
+    }
+
+    #[tokio::test]
+    async fn ctrl_d_deletes_one_after_saying_what_goes() {
+        let (mut h, _) = open(&["kind-dev", "old"], &[EKS]).await;
+        h.typed("/old").await;
+        h.press(Code::Enter).await;
+        h.key(Key::ctrl('d')).await;
+        let lines = h.app.dialog.clone().expect("asks first").lines;
+        assert_eq!(lines[0], "Delete context old from the kubeconfig?");
+        assert_eq!(lines[1], "  and its cluster old");
+        assert_eq!(lines[2], "  its user stays (used elsewhere, or not there)");
+        h.press(Code::Esc).await;
+        assert!(h.names().contains(&"old".into()));
+
+        h.key(Key::ctrl('d')).await;
+        h.typed("y").await;
+        assert!(h.app.flash.as_ref().unwrap().text.starts_with("Deleted old (copy: "));
+        h.press(Code::Esc).await;
+        assert_eq!(h.names().len(), 2);
+
+        h.typed("/arn").await;
+        h.press(Code::Enter).await;
+        h.key(Key::ctrl('d')).await;
+        let lines = h.app.dialog.clone().unwrap().lines;
+        assert!(lines[0].starts_with("Delete cluster and user arn:"), "{lines:?}");
+    }
+
+    #[tokio::test]
+    async fn marked_ones_are_not_taken_for_the_one_under_the_cursor() {
+        let (mut h, _) = open(&["kind-dev", "old", "older"], &[]).await;
+        h.typed(" ").await;
+        h.key(Key::ctrl('d')).await;
+        assert!(h.app.dialog.is_none());
+        let flash = h.app.flash.as_ref().unwrap().text.clone();
+        assert!(flash.contains("one at a time"), "{flash}");
+        h.key(Key::ctrl('\\')).await;
+        h.key(Key::ctrl('d')).await;
+        assert!(h.app.dialog.is_some());
+    }
+
+    #[tokio::test]
+    async fn production_read_only_and_guardrails_hold_there_too() {
+        let (mut h, kubeconfig) = open(&["prod-eu"], &[]).await;
+        h.key(Key::ctrl('d')).await;
+        assert_eq!(h.app.dialog.as_ref().unwrap().expect.as_deref(), Some("prod-eu"));
+        h.typed("y").await;
+        h.press(Code::Enter).await;
+        assert!(h.app.dialog.is_some(), "the name has to be typed");
+        h.press(Code::Esc).await;
+
+        let rule = Rule {
+            contexts: vec!["*prod*".into()],
+            resources: vec!["contexts".into()],
+            actions: vec!["delete".into()],
+            deny: true,
+            reason: Some("keep it".into()),
+            ..Rule::default()
+        };
+        let startup = Startup {
+            contexts: vec!["prod-eu".into()],
+            context: "kind-dev".into(),
+            view: "pods".into(),
+            guardrails: vec![rule],
+            ..Startup::default()
+        };
+        let mut h = Harness::new(fake::demo(), startup).await;
+        h.command("ctx").await;
+        h.key(Key::ctrl('d')).await;
+        assert!(h.app.dialog.is_none());
+        assert_eq!(h.app.flash.as_ref().unwrap().text, "blocked by guardrail: keep it");
+        assert_eq!(kubeconfig.0.lock().unwrap().len(), 1);
+        assert_eq!(h.names(), ["prod-eu"]);
+
+        let fake = fake::demo();
+        let mut h = on("kind-dev", fake, true).await;
+        h.command("ctx").await;
+        assert!(!h.app.view_hints().iter().any(|(k, _)| *k == "ctrl-d"));
+        let effects = h.app.update(Event::Key(Key::ctrl('d')));
+        assert_eq!(effects, []);
+    }
+
+    #[tokio::test]
+    async fn an_answer_for_a_row_left_since_asks_nothing() {
+        let (mut h, _) = open(&["kind-dev", "old"], &[]).await;
+        let effects = h.app.update(Event::Key(Key::ctrl('d')));
+        h.app.update(Event::Key(Key::new(Code::Down)));
+        h.run(effects);
+        h.settle().await;
+        assert!(h.app.dialog.is_none());
     }
 }

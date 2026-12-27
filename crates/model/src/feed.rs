@@ -83,6 +83,23 @@ pub enum LogEvent {
     Note(String),
 }
 
+/// A context that can be connected to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListedContext {
+    pub name: String,
+    /// Not a context in the kubeconfig, but a cluster with a user of the
+    /// same name.
+    pub pair: bool,
+}
+
+/// What goes from the kubeconfig with a context.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Removal {
+    pub context: Option<String>,
+    pub cluster: Option<String>,
+    pub user: Option<String>,
+}
+
 /// What the header's context block shows.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ClusterInfo {

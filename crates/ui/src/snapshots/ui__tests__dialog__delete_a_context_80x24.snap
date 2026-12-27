@@ -1,0 +1,28 @@
+---
+source: crates/ui/src/tests.rs
+expression: text(&render(&app))
+---
+ Context:  kind-dev  <enter>  Switch  <?>      All keys                         
+ Cluster:  kind-dev  <ctrl-d> Delete  <:>      Command                          
+ User:     kind-dev  <c>      Copy    </>      Filter                           
+ k9s-rs:   0.1.0     <space>  Mark    <ctrl-z> Faults                           
+ K8s Rev:  v1.31.0                    <esc>    Back                             
+ CPU:      12%                        <ctrl-c> Quit                             
+ MEM:      41%                                                                  
+┌──────────────────────────────── Contexts[3] ─────────────────────────────────┐
+│ NAME↑                                            ENTRY           CURRENT     │
+│ arn:aws:eks:eu-west-1:123456789012:cluster/shop  cluster + user              │
+│ kind-dev                                         context         *           │
+│ old-c┌─────────────────────────── Delete ────────────────────────────┐       │
+│      │ Delete context old-cluster from the kubeconfig?               │       │
+│      │   and its cluster old-cluster                                 │       │
+│      │   its user stays (used elsewhere, or not there)               │       │
+│      │ The cluster itself isn't touched. A copy of the file is kept. │       │
+│      │                                                               │       │
+│      │ <y> Delete  <n> Cancel                                        │       │
+│      └───────────────────────────────────────────────────────────────┘       │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘
+ <contexts>

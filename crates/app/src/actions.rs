@@ -48,6 +48,11 @@ pub enum Action {
         pod: String,
         service: bool,
     },
+    /// Takes a context out of the kubeconfig.
+    DeleteContext {
+        name: String,
+        removal: model::feed::Removal,
+    },
     /// Show the values a text view masks. Changes nothing in the cluster, so
     /// read-only allows it.
     Reveal(Id),
@@ -127,7 +132,10 @@ impl Dialog {
 
     /// Deletes something: drawn in the error colour.
     pub fn destructive(&self) -> bool {
-        matches!(self.action, Action::Delete(_) | Action::Kill(_) | Action::Drain(_))
+        matches!(
+            self.action,
+            Action::Delete(_) | Action::Kill(_) | Action::Drain(_) | Action::DeleteContext { .. }
+        )
     }
 
     /// The label of the go-ahead key.
@@ -154,6 +162,9 @@ impl App {
         let Some(View::Table(view)) = self.stack.last() else { return vec![] };
         if matches!(view.source, Source::Forwards) {
             return self.stop_forward();
+        }
+        if matches!(view.source, Source::Contexts) {
+            return self.ask_delete_context();
         }
         let Source::Kind { kind, .. } = &view.source else { return vec![] };
         if self.readonly {
@@ -507,7 +518,7 @@ impl App {
             Action::Forward { namespace, pod, service } => {
                 one("port-forward", &forward_target(namespace, pod, *service))
             }
-            Action::Reveal(_) => None,
+            Action::Reveal(_) | Action::DeleteContext { .. } => None,
         }
     }
 
@@ -800,6 +811,9 @@ impl App {
             Action::Drain(node) => vec![Effect::Drain { id, node }],
             Action::Edit(object) => vec![Effect::Edit { object }],
             Action::Reveal(view) => self.reveal(view, true),
+            Action::DeleteContext { name, removal } => {
+                vec![Effect::DeleteContext { name, removal }]
+            }
             Action::Shell { namespace, pod } => {
                 self.ask_containers_of(namespace, pod, crate::ContainerUse::Shell)
             }

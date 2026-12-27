@@ -73,8 +73,10 @@ impl HelmCli<'_> {
         let helm = std::env::split_paths(&search).map(|d| d.join("helm")).find(runs);
         let helm = helm.context("helm isn't installed (not on the PATH)")?;
         let context = self.context;
-        let now = server_of(&super::read_kubeconfig(self.kubeconfig)?, context)
-            .with_context(|| format!("the kubeconfig has no context {context} any more"))?;
+        let now = server_of(&super::kubeconfig::read_plain(self.kubeconfig)?, context)
+            .with_context(|| {
+                format!("helm needs a context, and the kubeconfig has none named {context}")
+            })?;
         ensure!(
             now.trim_end_matches('/') == server.trim_end_matches('/'),
             "the kubeconfig's {context} leads to another server now ({now})"
@@ -196,7 +198,15 @@ mod tests {
         let e = dir.run("dev", "https://127.0.0.1:7443", PATIENCE).unwrap_err().to_string();
         assert_eq!(e, format!("the kubeconfig's dev leads to another server now ({SERVER})"));
         let e = dir.run("other", SERVER, PATIENCE).unwrap_err().to_string();
-        assert_eq!(e, "the kubeconfig has no context other any more");
+        assert_eq!(e, "helm needs a context, and the kubeconfig has none named other");
+        // k9s-rs connects to a cluster and a user of one name; helm can't.
+        let pair = "clusters: [{name: eks, cluster: {server: 'https://127.0.0.1:6443'}}]\n\
+                    users: [{name: eks, user: {token: t}}]\n";
+        let eks = Dir::new("pair", Some("touch ran"));
+        fs::write(eks.0.join("config"), pair).unwrap();
+        let e = eks.run("eks", SERVER, PATIENCE).unwrap_err().to_string();
+        assert_eq!(e, "helm needs a context, and the kubeconfig has none named eks");
+        assert!(!eks.0.join("ran").exists());
         assert_eq!(fs::read_to_string(dir.0.join("calls")).unwrap(), call, "not run again");
 
         let e = Dir::new("none", None).run("dev", SERVER, PATIENCE).unwrap_err().to_string();
