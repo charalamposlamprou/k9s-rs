@@ -492,6 +492,10 @@ impl App {
         let Some((pod, container)) = view.pod_of() else { return vec![] };
         let containers = view.containers_of(pod);
         let (ns, name) = (pod.namespace.clone().unwrap_or_default(), pod.name.clone());
+        // A tree that goes up from what a pod uses stops at the pod.
+        if containers.is_empty() {
+            return self.ask_containers_of(ns, name, crate::ContainerUse::Logs);
+        }
         let container =
             container.or_else(|| (containers.len() == 1).then(|| containers[0].clone()));
         self.open_logs_of(ns, name, container, containers)

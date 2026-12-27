@@ -196,7 +196,7 @@ findings, `2` an error. Colour is on for a terminal unless `NO_COLOR` is set
 | `esc` | back |
 | `F` | in describe, YAML, logs and events: the view alone, no header or crumbs; `esc` or `F` again |
 | `ctrl-e` | compact: no header in any view; again to bring it back |
-| `?` | help, opened on the current view's keys; `/` searches it |
+| `?` | help: every key of the view you are on, then the rest; `/` searches it. The header names the same keys, as many as fit |
 | `/text` | in describe, YAML and help: keep the lines with it; `esc` clears |
 | `q`, `ctrl-c` | quit |
 

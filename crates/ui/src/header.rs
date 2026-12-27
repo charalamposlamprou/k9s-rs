@@ -1,8 +1,8 @@
 //! The 7-row header: the context block, the namespaces, the view's actions
-//! (in two columns when there are many), the global keys and the logo. When
-//! the width runs short they give way in order: the logo, the second column
-//! of actions, the global keys, the actions, then the context block shrinks to Context,
-//! Cluster and K8s Rev.
+//! (in as many columns as they need), the global keys and the logo. When the
+//! width runs short they give way in order: the logo, the later columns of
+//! actions, the global keys, the actions, then the context block shrinks to
+//! Context, Cluster and K8s Rev. `?` lists the actions in full.
 
 use app::App;
 use model::columns::{cut, width};
@@ -18,7 +18,7 @@ const MAX_VALUE_WIDTH: usize = 24;
 const GAP: usize = 2;
 /// Blank column on the left edge.
 const MARGIN: usize = 1;
-const MAX_HINTS: usize = 6;
+const MAX_HINTS: usize = 7;
 /// After the context when every watch has lost the server.
 const UNREACHABLE: &str = " ✗ unreachable";
 
@@ -67,25 +67,25 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
         context.iter().map(|(_, v)| width(v)).max().unwrap_or(0).min(MAX_VALUE_WIDTH + marker);
     let mut context_width = MARGIN + LABEL_WIDTH + value_width + GAP;
 
-    let namespaces = Hints { entries: namespace_hints(app), key_color: theme.namespace };
-    let mut first = owned(app.view_hints());
-    let mut second = first.split_off(first.len().min(MAX_HINTS));
-    second.truncate(MAX_HINTS);
-    let actions = Hints { entries: first, key_color: theme.key };
-    let more = Hints { entries: second, key_color: theme.key };
+    let namespaces = Hints { entries: digit_hints(app), key_color: theme.namespace };
+    let actions = owned(app.view_hints());
+    let actions =
+        actions.chunks(MAX_HINTS).map(|c| Hints { entries: c.to_vec(), key_color: theme.key });
     let globals = Hints { entries: owned(app.global_hints()), key_color: theme.key };
     let logo_width = LOGO.iter().map(|l| width(l)).max().unwrap_or(0) + 1;
 
     let mut show_logo = true;
-    let mut columns = vec![namespaces, actions, more, globals];
+    let mut columns = vec![namespaces];
+    columns.extend(actions);
+    columns.push(globals);
     let used = |ctx: usize, cols: &[Hints], logo: bool| {
         ctx + cols.iter().map(Hints::width).sum::<usize>() + if logo { logo_width } else { 0 }
     };
     while used(context_width, &columns, show_logo) > available {
         if show_logo {
             show_logo = false;
-        } else if columns.len() == 4 {
-            columns.remove(2);
+        } else if columns.len() > 3 {
+            columns.remove(columns.len() - 2);
         } else if columns.len() > 1 {
             columns.pop();
         } else {
@@ -176,11 +176,10 @@ fn context_rows(app: &App) -> Vec<(&'static str, String)> {
     ]
 }
 
-fn namespace_hints(app: &App) -> Vec<(String, String)> {
-    let mut hints = vec![("0".to_string(), "all".to_string())];
-    for (i, ns) in app.favourites.iter().enumerate().take(MAX_HINTS - 1) {
-        hints.push(((i + 1).to_string(), ns.clone()));
-    }
+/// The digits' column: the namespaces, or a log's windows.
+fn digit_hints(app: &App) -> Vec<(String, String)> {
+    let mut hints = app.digit_hints();
+    hints.truncate(MAX_HINTS);
     hints
 }
 

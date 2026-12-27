@@ -2,13 +2,13 @@
 source: crates/ui/src/tests.rs
 expression: "text(&render(&demo_app(120, 30)))"
 ---
- Context:  kind-dev  <0> all          <d>      Describe  <ctrl-k> Kill     <:>      Command      _   ___                
- Cluster:  kind-dev  <1> shop         <y>      YAML      <X>      Explain  </>      Filter      | |_/ _ \ ___   _ _ ___ 
- User:     kind-dev  <2> default      <l>      Logs      <x>      Xray     <?>      Help        | / /\_, (_-<__| '_(_-< 
- k9s-rs:   0.1.0     <3> kube-system  <s>      Shell     <space>  Mark     <ctrl-z> Faults      |_\_\ /_//__/__|_| /__/ 
- K8s Rev:  v1.31.0   <4> monitoring   <E>      Events                      <esc>    Back                                
- CPU:      12%       <5> jobs         <ctrl-d> Delete                      <ctrl-c> Quit                                
- MEM:      41%                                                                                                          
+ Context:  kind-dev  <0> all          <enter>  Containers  <x>       Xray       <space> Mark  <?>      All keys         
+ Cluster:  kind-dev  <1> shop         <d>      Describe    <E>       Events                   <:>      Command          
+ User:     kind-dev  <2> default      <y>      YAML        <e>       Edit                     </>      Filter           
+ k9s-rs:   0.1.0     <3> kube-system  <l>      Logs        <p>       Prev logs                <ctrl-z> Faults           
+ K8s Rev:  v1.31.0   <4> monitoring   <s>      Shell       <shift-f> Forward                  <esc>    Back             
+ CPU:      12%       <5> jobs         <X>      Explain     <ctrl-k>  Kill                     <ctrl-c> Quit             
+ MEM:      41%                        <ctrl-d> Delete      <c>       Copy                                               
 ┌─────────────────────────────────────────────────── Pods(shop)[12] ───────────────────────────────────────────────────┐
 │ NAME↑                  READY  STATUS            RESTARTS  IP           NODE          AGE                             │
 │ api-7f9c6d-2xk4q       1/1    Running           0         10.244.0.12  kind-worker   3h                              │

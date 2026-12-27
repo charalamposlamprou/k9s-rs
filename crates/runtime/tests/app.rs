@@ -38,8 +38,12 @@ impl Harness {
     }
 
     async fn demo() -> Harness {
+        Harness::with(fake::demo()).await
+    }
+
+    async fn with(fake: FakeCluster) -> Harness {
         Harness::new(
-            fake::demo(),
+            fake,
             Startup {
                 contexts: vec!["kind-dev".into(), "prod-eu".into()],
                 context: "kind-dev".into(),
@@ -1470,7 +1474,14 @@ fn text(h: &Harness) -> &app::TextView {
 async fn help_opens_on_the_current_views_keys_and_slash_searches_it() {
     let mut h = Harness::demo().await;
     h.typed("?").await;
-    assert_eq!(text(&h).lines[0], "Tables");
+    assert_eq!(
+        text(&h).lines[..3],
+        ["Here (pods)", "  enter          Containers", "  d              Describe"]
+    );
+    let sections = |h: &Harness| -> Vec<String> {
+        text(h).lines.iter().filter(|l| l.starts_with(char::is_uppercase)).cloned().collect()
+    };
+    assert_eq!(sections(&h)[1], "Tables");
     h.typed("/marks").await;
     h.press(Code::Enter).await;
     assert_eq!(text(&h).shown_lines(0, 10), ["  ctrl-\\         clear the marks"]);
@@ -1482,7 +1493,7 @@ async fn help_opens_on_the_current_views_keys_and_slash_searches_it() {
     h.press(Code::Enter).await;
     h.typed("l").await;
     h.typed("?").await;
-    assert_eq!(text(&h).lines[0], "Logs");
+    assert_eq!(sections(&h)[..2], ["Here (logs)", "Logs"]);
 }
 
 #[tokio::test]
@@ -2814,4 +2825,126 @@ async fn x_in_a_secrets_describe_shows_the_values_after_asking() {
     h.command("po").await;
     h.typed("dx").await;
     assert!(h.app.dialog.is_none() && !h.app.view_hints().iter().any(|(k, _)| *k == "x"));
+}
+
+/// The keys that do something on the view on top: effects, a dialog, or a
+/// change on screen. Nothing they ask for is carried out.
+fn acting_keys(h: &mut Harness) -> Vec<String> {
+    let stack = h.app.stack.clone();
+    let before = format!("{stack:?}");
+    let mut keys: Vec<(String, Key)> = "abcdefhilmnoprstuvwxyzDEFJRX! "
+        .chars()
+        .map(|c| (if c == ' ' { "space".into() } else { c.to_string() }, Key::char(c)))
+        .collect();
+    keys.extend("adhklnoprtuwxy".chars().map(|c| (format!("ctrl-{c}"), Key::ctrl(c))));
+    keys.push(("enter".into(), Key::new(Code::Enter)));
+    let mut act = Vec::new();
+    for (name, key) in keys {
+        let effects = h.app.update(Event::Key(key));
+        let does =
+            !effects.is_empty() || h.app.dialog.is_some() || format!("{:?}", h.app.stack) != before;
+        // `F` alone is under Global in the help.
+        if does && !h.app.fullscreen {
+            act.push(name);
+        }
+        (h.app.stack, h.app.dialog, h.app.fullscreen) = (stack.clone(), None, false);
+    }
+    act
+}
+
+#[tokio::test]
+async fn every_other_view_names_the_keys_that_act_on_it_and_no_other() {
+    // The way there (`:` a command, `/` a filter, `>` enter, else keys), the
+    // view it ends on, and keys that act but are other names for one shown.
+    let views: [(&[&str], &str, &[&str]); 25] = [
+        (&[":ctx", "/prod"], "contexts", &[]),
+        (&[":helm"], "helm", &["h"]),
+        (&[":helm", ">"], "history", &[]),
+        (&[":helm", ">", "m"], "manifest", &[]),
+        (&[":helm", ">", "v"], "values", &[]),
+        (&[":deploy", "h"], "history", &[]),
+        (&[":deploy", "x"], "xray", &[]),
+        (&[":deploy", "x", "j"], "xray", &[]),
+        (&[":deploy", "x", "jj"], "xray", &["l"]),
+        (&[":po /web-5", ">"], "containers", &[]),
+        (&[":po /web-5", "l"], "logs", &[]),
+        (&[":po /db-0", "l"], "logs", &[]),
+        (&[":po /web-5", "d"], "describe", &[]),
+        (&[":po /web-5", "y"], "yaml", &[]),
+        (&[":po /web-5", "X"], "explain", &[]),
+        (&[":secrets", "d"], "describe", &[]),
+        (&[":secrets", "y"], "yaml", &[]),
+        (&[":app argocd", ">", "/Deploy"], "resources", &[]),
+        (&[":app argocd", ">", "/Rollout"], "resources", &[]),
+        (&[":app argocd", "h"], "history", &[]),
+        (&[":app argocd", ">", "/Deploy", "D"], "drift", &[]),
+        (&[":can-i"], "can-i", &[]),
+        (&[":config"], "config", &[]),
+        (&[":whatsnew"], "whatsnew", &[]),
+        // The tiles move with `h` and `l` too.
+        (&[":pulses"], "pulses", &["h", "l"]),
+    ];
+    for (steps, view, aliases) in views {
+        let fake = fake::demo();
+        fake.set_xray(Ok(["Deployment", "Pod", "Container"]
+            .iter()
+            .enumerate()
+            .map(|(depth, kind)| model::feed::XrayNode {
+                depth,
+                kind: kind.to_string(),
+                name: "web".into(),
+                namespace: Some("shop".into()),
+                info: String::new(),
+                how: None,
+                health: model::health::Health::Ok,
+                group: None,
+                remote: None,
+            })
+            .collect()));
+        let mut h = Harness::with(fake).await;
+        for step in steps {
+            match step.split_at(1) {
+                (":", command) => h.command(command).await,
+                (">", _) => h.press(Code::Enter).await,
+                ("/", _) => {
+                    h.typed(step).await;
+                    h.press(Code::Enter).await;
+                }
+                _ => h.typed(step).await,
+            }
+        }
+        assert_eq!(h.app.crumbs().last().map(String::as_str), Some(view), "{steps:?}");
+        let mut act = acting_keys(&mut h);
+        act.retain(|k| !aliases.contains(&k.as_str()));
+        let moves = ["↑↓", "←→↑↓", "home", "end", "C"];
+        let hints = h.app.view_hints();
+        let mut named: Vec<String> =
+            hints.iter().map(|(k, _)| k.to_string()).filter(|k| !moves.contains(&&**k)).collect();
+        act.sort();
+        named.sort();
+        assert_eq!(named, act, "{steps:?}: named, then what acts");
+    }
+}
+
+#[tokio::test]
+async fn logs_of_an_xray_pod_listed_without_its_containers() {
+    let fake = fake::demo();
+    let node = |depth, kind: &str, name: &str| model::feed::XrayNode {
+        depth,
+        kind: kind.into(),
+        name: name.into(),
+        namespace: Some("shop".into()),
+        info: String::new(),
+        health: model::health::Health::Ok,
+        how: None,
+        group: None,
+        remote: None,
+    };
+    fake.set_xray(Ok(vec![node(0, "Secret", "db-creds"), node(1, "Pod", "web-5f6d8c-7tq9b")]));
+    let mut h = Harness::with(fake).await;
+    h.command("secrets").await;
+    h.typed("x").await;
+    h.typed("jl").await;
+    let Some(View::Logs(l)) = h.app.top() else { panic!("logs, not {:?}", h.app.crumbs()) };
+    assert_eq!((l.pod.as_str(), l.container.as_str()), ("web-5f6d8c-7tq9b", "web"));
 }

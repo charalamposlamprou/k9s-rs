@@ -2,13 +2,13 @@
 source: crates/ui/src/tests.rs
 expression: text(&render(&app))
 ---
- Context:  kind-dev  <0> all          <l>    Logs     <:>      Command          
- Cluster:  kind-dev  <1> shop         <y>    YAML     </>      Filter           
- User:     kind-dev  <2> default      <X>    Explain  <?>      Help             
- k9s-rs:   0.1.0     <3> kube-system  <↑↓>   Scroll   <ctrl-z> Faults           
- K8s Rev:  v1.31.0   <4> monitoring   <home> Top      <esc>    Back             
- CPU:      12%       <5> jobs         <end>  Bottom   <ctrl-c> Quit             
- MEM:      41%                                                                  
+ Context:  kind-dev  <l>    Logs     <?>      All keys                          
+ Cluster:  kind-dev  <y>    YAML     <:>      Command                           
+ User:     kind-dev  <X>    Explain  </>      Filter                            
+ k9s-rs:   0.1.0     <c>    Copy     <esc>    Back                              
+ K8s Rev:  v1.31.0   <↑↓>   Scroll   <ctrl-c> Quit                              
+ CPU:      12%       <home> Top                                                 
+ MEM:      41%       <end>  Bottom                                              
 ┌────────────────────── Describe(shop/cart-5d8b7c-hq2lx) ──────────────────────┐
 │   Type          Status                                                       │
 │   PodScheduled  True                                                         │

@@ -6,6 +6,21 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- `?` starts with every key of the view it was opened on.
+
+### Changed
+- The header names every key that acts on a view, in as many columns as fit, the
+  ones for its kind first. `enter`, `e`, `c`, `J`, a pod's `p` and `shift-f`, a
+  Deployment's `ctrl-l` and most log keys were missing.
+- In logs the header shows what `0` to `5` do: the tail, or the last 1m to 6h.
+
+### Fixed
+- The header no longer names keys that do nothing on a view, such as the
+  namespaces and `ctrl-z` in a describe.
+- A crash on `l` in Xray, on a pod listed without its containers (a secret's or
+  config map's tree).
+
 ## [0.8.29] - 2026-12-27
 
 ### Added
