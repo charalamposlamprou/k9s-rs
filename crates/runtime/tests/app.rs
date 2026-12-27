@@ -3561,4 +3561,44 @@ mod moved {
             assert_eq!((h.app.crumbs(), h.runner.open_streams()), (crumbs, streams), "{steps:?}");
         }
     }
+    #[tokio::test]
+    async fn what_was_asked_of_the_old_cluster_is_not_done_to_the_new() {
+        let mut h = Harness::demo().await;
+        h.key(Key::ctrl('d')).await;
+        assert!(h.app.dialog.is_some());
+        h.feed(Event::Moved(SERVER.into()));
+        assert!(h.app.dialog.is_none());
+        let flash = h.app.flash.as_ref().unwrap().text.clone();
+        assert!(flash.contains("ask again: another cluster"), "{flash}");
+        let effects = h.app.update(Event::Key(Key::new(Code::Char('y'))));
+        assert!(!effects.iter().any(|e| matches!(e, app::Effect::Delete { .. })), "{effects:?}");
+    }
+
+    #[tokio::test]
+    async fn one_connection_is_tried_at_a_time() {
+        let fake = fake::demo();
+        fake.set_moved(Some(SERVER));
+        let tries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let connect: Connect = {
+            let tries = tries.clone();
+            Arc::new(move |_| {
+                tries.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Box::pin(async {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    Err(anyhow::anyhow!("not up yet"))
+                })
+            })
+        };
+        let (tx, mut events) = mpsc::unbounded_channel();
+        let mut runner = Runner::new(Arc::new(fake), connect, tx);
+        let ping = || app::Effect::Ping { context: "kind-dev".into() };
+        for want in [1, 2] {
+            runner.run(ping());
+            runner.run(ping());
+            for _ in 0..2 {
+                assert!(matches!(events.recv().await, Some(Event::Pong(Err(_)))));
+            }
+            assert_eq!(tries.load(std::sync::atomic::Ordering::SeqCst), want);
+        }
+    }
 }

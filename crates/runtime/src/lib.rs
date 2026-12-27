@@ -22,10 +22,16 @@ const PING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 pub type Connect =
     Arc<dyn Fn(String) -> BoxFuture<'static, anyhow::Result<Arc<dyn Cluster>>> + Send + Sync>;
 
+/// How long connecting to a cluster that moved may take, its credential
+/// plugin included.
+const MOVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
 pub struct Runner {
     cluster: Arc<RwLock<Arc<dyn Cluster>>>,
     connect: Connect,
     events: UnboundedSender<Event>,
+    /// Held while connecting to a cluster that moved.
+    moving: Arc<tokio::sync::Mutex<()>>,
     /// Running watches and log streams, stopped when their view goes.
     streams: HashMap<Id, AbortHandle>,
 }
@@ -36,7 +42,13 @@ impl Runner {
         connect: Connect,
         events: UnboundedSender<Event>,
     ) -> Self {
-        Runner { cluster: Arc::new(RwLock::new(cluster)), connect, events, streams: HashMap::new() }
+        Runner {
+            cluster: Arc::new(RwLock::new(cluster)),
+            connect,
+            events,
+            moving: Arc::default(),
+            streams: HashMap::new(),
+        }
     }
 
     /// The cluster in use now; it changes with the context.
@@ -66,6 +78,7 @@ impl Runner {
             Effect::Ping { context } => {
                 let connect = self.connect.clone();
                 let slot = self.cluster.clone();
+                let moving = self.moving.clone();
                 tokio::spawn(async move {
                     let answer = match tokio::time::timeout(PING_TIMEOUT, cluster.info()).await {
                         Ok(Ok(_)) => Ok(()),
@@ -73,9 +86,11 @@ impl Runner {
                         Err(_) => Err(format!("no answer in {}s", PING_TIMEOUT.as_secs())),
                     };
                     if answer.is_err()
+                        && let Ok(_one) = moving.try_lock()
                         && let Some(server) = cluster.moved()
                     {
-                        match connect(context).await {
+                        let connected = tokio::time::timeout(MOVE_TIMEOUT, connect(context)).await;
+                        match connected.unwrap_or_else(|e| Err(e.into())) {
                             Ok(new) => {
                                 let mut slot = slot.write().expect("cluster lock");
                                 // Not over a context switched to meanwhile.

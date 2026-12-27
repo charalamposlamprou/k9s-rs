@@ -3181,6 +3181,8 @@ impl App {
     /// The same context at another address: the views stay and are filled
     /// from there.
     fn moved(&mut self, server: &str) -> Vec<Effect> {
+        // Asked of the cluster that was there.
+        let dropped = self.drop_questions();
         let mut effects = self.watch_again();
         for view in &mut self.stack {
             match view {
@@ -3219,7 +3221,12 @@ impl App {
         effects.extend(self.forwards.drain(..).map(|f| Effect::Stop(f.id)));
         self.refresh_forwards();
         let context = self.context_label(&self.info.context);
-        self.flash_info(format!("✓ kubeconfig changed: reconnected to {context} ({server})"));
+        let reconnected = format!("reconnected to {context} ({server})");
+        if dropped {
+            self.flash_warn(format!("ask again: another cluster, {reconnected}"));
+        } else {
+            self.flash_info(format!("✓ kubeconfig changed: {reconnected}"));
+        }
         effects.extend([Effect::Info, Effect::Discover, Effect::Usage]);
         effects
     }
