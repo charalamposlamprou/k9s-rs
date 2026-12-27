@@ -23,6 +23,6 @@ expression: text(&render(&app))
 │                                                                              │
 │                                                                              │
 │                                                                              │
-│                                                                              │
+│ <ctrl-z> all rows, faults: 5 of 12  </> filter <space> mark                  │
 └──────────────────────────────────────────────────────────────────────────────┘
- <pods>
+ <pods>                        <enter> containers <l> logs <:> command <?> help

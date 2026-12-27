@@ -23,6 +23,6 @@ expression: text(&render(&app))
 │                                                                              │
 │                                                                              │
 │                                                                              │
-│                                                                              │
+│ <ctrl-z> faults: 1 of 3  </> filter <space> mark                             │
 └──────────────────────────────────────────────────────────────────────────────┘
  <deployments>

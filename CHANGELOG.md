@@ -6,6 +6,12 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- The keys to know on each view, at the right of the bottom line; the fault
+  count and the filter and mark keys under a table that leaves room.
+- `d`, `y`, `X` and, on a pod, `l` work in describe, YAML and explain: they open
+  the same object's other views.
+
 ## [0.8.23] - 2026-12-27
 
 ### Changed

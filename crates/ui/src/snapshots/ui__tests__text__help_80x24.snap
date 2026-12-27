@@ -25,4 +25,4 @@ expression: text(&render(&app))
 │   ctrl-z         faults only                                                 │
 │   N A S P C M    sort by name, age, status, namespace, CPU, memory           │
 └──────────────────────────────────────────────────────────────────────────────┘
- <pods> <help>
+ <pods> <help>                                   </> filter <c> copy <esc> back

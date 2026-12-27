@@ -1411,8 +1411,8 @@ impl App {
             Some(View::Text(t)) => {
                 let secret = t.kind == TextKind::Yaml
                     && t.object.as_ref().is_some_and(|o| o.kind == "secrets");
-                let mut hints =
-                    vec![("↑↓", "Scroll"), ("home", "Top"), ("end", "Bottom"), ("c", "Copy")];
+                let mut hints = self.sibling_hints(t);
+                hints.extend([("↑↓", "Scroll"), ("home", "Top"), ("end", "Bottom"), ("c", "Copy")]);
                 if secret {
                     hints.push(("x", if t.decoded { "Encode" } else { "Decode" }));
                 }
@@ -1469,6 +1469,111 @@ impl App {
             }
             None => vec![],
         }
+    }
+
+    /// The keys to know on this view, for the bottom line; the way back last.
+    pub fn footer_hints(&self) -> Vec<(&'static str, &'static str)> {
+        let mut hints = match self.stack.last() {
+            Some(View::Table(t)) => {
+                let mut hints = match &t.source {
+                    Source::Kind { kind, .. } => {
+                        let mut hints = vec![("enter", opens(kind))];
+                        if is_pods(kind) {
+                            hints.push(("l", "logs"));
+                        }
+                        hints
+                    }
+                    Source::Contexts => vec![("enter", "switch")],
+                    Source::Forwards => vec![("ctrl-d", "stop")],
+                    Source::Helm { .. } => vec![("enter", "history")],
+                    Source::HelmHistory { .. } => vec![("m", "manifest"), ("v", "values")],
+                    Source::AppResources { .. } => vec![("enter", "open"), ("D", "drift")],
+                    Source::Containers { purpose, .. } => match purpose {
+                        ContainerUse::Shell => vec![("enter", "shell")],
+                        _ => vec![("enter", "logs")],
+                    },
+                    Source::History { .. } | Source::CanI { .. } | Source::AppHistory { .. } => {
+                        vec![]
+                    }
+                };
+                hints.push((":", "command"));
+                hints
+            }
+            Some(View::Text(t)) => {
+                let mut hints = self.sibling_hints(t);
+                for hint in &mut hints {
+                    hint.1 = match hint.1 {
+                        "Logs" => "logs",
+                        "Describe" => "describe",
+                        "YAML" => "yaml",
+                        _ => "explain",
+                    };
+                }
+                if hints.is_empty() {
+                    hints.extend([("/", "filter"), ("c", "copy")]);
+                }
+                hints
+            }
+            Some(View::Logs(l)) => vec![
+                ("f", if l.follow { "pause" } else { "follow" }),
+                ("w", "wrap"),
+                ("!", "warn+"),
+                ("0-5", "since"),
+            ],
+            Some(View::Pulses(_)) => vec![("enter", "open"), (":", "command")],
+            Some(View::Xray(_)) => vec![("d", "describe"), ("/", "filter"), (":", "command")],
+            None => vec![],
+        };
+        hints.push(if self.stack.len() > 1 { ("esc", "back") } else { ("?", "help") });
+        hints
+    }
+
+    /// The other views of the object a describe, YAML or explain is about.
+    fn sibling_hints(&self, t: &TextView) -> Vec<(&'static str, &'static str)> {
+        let Some(object) = t.object.as_ref().filter(|_| has_siblings(t.kind)) else {
+            return vec![];
+        };
+        let mut hints = Vec::new();
+        if object.kind == "pods" {
+            hints.push(("l", "Logs"));
+        }
+        for (kind, hint) in [
+            (TextKind::Describe, ("d", "Describe")),
+            (TextKind::Yaml, ("y", "YAML")),
+            (TextKind::Explain, ("X", "Explain")),
+        ] {
+            // An event has nothing to explain.
+            let explains = kind != TextKind::Explain || !object.kind.starts_with("events");
+            if kind != t.kind && explains {
+                hints.push(hint);
+            }
+        }
+        hints
+    }
+
+    /// `d`, `y`, `X` and `l` in a describe, YAML or explain: the same
+    /// object's other view, or back to it when that is where this came from.
+    fn open_sibling(&mut self, key: char) -> Vec<Effect> {
+        let Some(View::Text(t)) = self.stack.last() else { return vec![] };
+        if !self.sibling_hints(t).iter().any(|(k, _)| k.starts_with(key)) {
+            return vec![];
+        }
+        let Some(object) = t.object.clone() else { return vec![] };
+        let kind = match key {
+            'd' => TextKind::Describe,
+            'y' => TextKind::Yaml,
+            'X' => TextKind::Explain,
+            _ => {
+                let namespace = object.namespace.unwrap_or_default();
+                return self.ask_containers_of(namespace, object.name, ContainerUse::Logs);
+            }
+        };
+        let below = self.stack.len().checked_sub(2).map(|i| &self.stack[i]);
+        if matches!(below, Some(View::Text(b)) if b.kind == kind && b.object.as_ref() == Some(&object))
+        {
+            return self.pop();
+        }
+        self.push_text(kind, object)
     }
 
     pub fn global_hints(&self) -> Vec<(&'static str, &'static str)> {
@@ -1754,6 +1859,7 @@ impl App {
                 }
                 return vec![Effect::Yaml { id, object, decode }];
             }
+            (Code::Char(c @ ('d' | 'y' | 'X' | 'l')), false) => return self.open_sibling(c),
             (Code::Char('F'), false) => self.toggle_fullscreen(),
             (Code::Esc, _) if !view.filter.is_empty() => view.set_filter(""),
             (Code::Esc, _) if self.fullscreen => self.toggle_fullscreen(),
@@ -3363,6 +3469,24 @@ pub struct Forward {
     pub service: bool,
     pub local: u16,
     pub remote: u16,
+}
+
+/// What `enter` opens on a row of the kind.
+fn opens(kind: &KindInfo) -> &'static str {
+    match kind.plural.as_str() {
+        _ if is_pods(kind) => "containers",
+        _ if is_argo_apps(kind) => "resources",
+        _ if selects_pods(kind) => "pods",
+        "nodes" if kind.group.is_empty() => "pods",
+        "namespaces" if kind.group.is_empty() => "use",
+        "customresourcedefinitions" => "objects",
+        _ => "describe",
+    }
+}
+
+/// The texts that are views of one object, with keys between them.
+fn has_siblings(kind: TextKind) -> bool {
+    matches!(kind, TextKind::Describe | TextKind::Yaml | TextKind::Explain)
 }
 
 fn is_pods(kind: &KindInfo) -> bool {

@@ -38,7 +38,8 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
                 .filter(|f| f.service == service)
                 .map(|f| (f.namespace.clone(), f.pod.clone()))
                 .collect();
-            draw_table(frame, inner, t, app.now, &forwarded, theme)
+            draw_table(frame, inner, t, app.now, &forwarded, theme);
+            draw_faults(frame, inner, t, theme)
         }
         Some(View::Text(t)) => draw_text(frame, inner, t, theme),
         Some(View::Logs(l)) => {
@@ -256,6 +257,26 @@ pub(crate) fn draw_table(
         lines.push(line);
     }
     frame.render_widget(Paragraph::new(lines), area);
+}
+
+/// With a row to spare under the table, how many rows are faults and the
+/// keys to pick some: `<ctrl-z> faults: 2 of 12  </> filter <space> mark`.
+fn draw_faults(frame: &mut Frame, area: Rect, view: &TableView, theme: &Theme) {
+    let table = &view.table;
+    let used = 1 + table.visible().count().max(1);
+    if view.kind().is_none() || table.total() == 0 || area.height as usize <= used + 1 {
+        return;
+    }
+    let (faults, total) = (table.faults(), table.total());
+    let color = if faults > 0 { theme.warn } else { theme.dim };
+    let key = if table.faults_only() { ("ctrl-z", "all rows, ") } else { ("ctrl-z", "") };
+    let mut spans = vec![Span::raw(" ")];
+    spans.extend(crate::crumbs::hint_spans(&[key], theme));
+    spans.push(Span::styled(format!("faults: {faults} of {total}"), Theme::fg(color)));
+    spans.push(Span::raw("  "));
+    spans.extend(crate::crumbs::hint_spans(&[("/", "filter"), ("space", "mark")], theme));
+    let area = Rect { y: area.bottom() - 1, height: 1, ..area };
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
 /// `text` broken into lines of at most `width` characters, at spaces where

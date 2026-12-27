@@ -25,4 +25,4 @@ expression: t
 │ web-5f6d8c-rx4hn       10.244.0.16  kind-worker2  3h                         │
 │                                                                              │
 └──────────────────────────────────────────────────────────────────────────────┘
- <pods>
+ <pods>                        <enter> containers <l> logs <:> command <?> help

@@ -257,6 +257,34 @@ async fn describe_and_yaml_push_views_and_esc_returns() {
 }
 
 #[tokio::test]
+async fn describe_yaml_explain_and_logs_lead_to_each_other() {
+    let mut h = Harness::demo().await;
+    h.typed("/web-5f6d8c-7").await;
+    h.press(Code::Enter).await;
+    h.typed("d").await;
+    assert_eq!(h.app.footer_hints()[..2], [("l", "logs"), ("y", "yaml")]);
+    h.typed("d").await;
+    assert_eq!(h.app.crumbs(), ["pods", "describe"], "already here");
+    h.typed("y").await;
+    assert_eq!(h.app.crumbs(), ["pods", "describe", "yaml"]);
+    h.typed("d").await;
+    assert_eq!(h.app.crumbs(), ["pods", "describe"], "back, not one more");
+    h.typed("X").await;
+    assert_eq!(h.app.crumbs().len(), 3);
+    h.press(Code::Esc).await;
+    h.typed("l").await;
+    assert_eq!(h.app.crumbs(), ["pods", "describe", "logs"]);
+    h.press(Code::Esc).await;
+    h.press(Code::Esc).await;
+    // A deployment has no logs of its own.
+    h.command("deploy").await;
+    h.typed("y").await;
+    assert_eq!(h.app.footer_hints(), [("d", "describe"), ("X", "explain"), ("esc", "back")]);
+    h.typed("l").await;
+    assert_eq!(h.app.crumbs(), ["deployments", "yaml"]);
+}
+
+#[tokio::test]
 async fn describe_errors_show_in_the_view() {
     let mut h = Harness::demo().await;
     h.typed("d").await; // api-7f9c6d-2xk4q has no describe text in the fake

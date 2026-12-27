@@ -25,4 +25,4 @@ expression: t
 │                                                                              │
 │                                                                              │
 └──────────────────────────────────────────────────────────────────────────────┘
- <pods>
+ <pods>                        <enter> containers <l> logs <:> command <?> help

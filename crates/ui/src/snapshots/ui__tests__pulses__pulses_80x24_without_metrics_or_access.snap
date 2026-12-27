@@ -25,4 +25,4 @@ expression: text(&render(&app))
 │                                                                              │
 │                                                                              │
 └──────────────────────────────────────────────────────────────────────────────┘
- <pulses>
+ <pulses>                                     <enter> open <:> command <?> help
