@@ -6,6 +6,11 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+- Resources that exist only in an older or newer version of their API group than
+  the one the cluster prefers can be opened, such as Prometheus's
+  `scrapeconfigs`, `alertmanagerconfigs` and `prometheusagents` (`v1alpha1`).
+
 ## [0.8.31] - 2026-12-27
 
 ### Fixed
