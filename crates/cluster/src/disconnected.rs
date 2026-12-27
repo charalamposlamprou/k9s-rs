@@ -5,8 +5,8 @@ use async_trait::async_trait;
 use futures::stream::{self, BoxStream, StreamExt};
 use model::feed::{
     Access, AccessCheck, AppResources, ArgoDeploy, ArgoOp, ClusterInfo, Explained, HelmDoc,
-    HelmRelease, LogEvent, LogPod, LogRequest, ManagedBy, Metric, MetricsOf, ObjectRef, Revision,
-    Rollback, Scope, Usage, WatchEvent, XrayNode,
+    HelmRelease, HelmRollback, LogEvent, LogPod, LogRequest, ManagedBy, Metric, MetricsOf,
+    ObjectRef, Revision, Rollback, Scope, Usage, WatchEvent, XrayNode,
 };
 use model::kinds::KindInfo;
 
@@ -184,6 +184,14 @@ impl Cluster for Disconnected {
     }
 
     async fn rollback(&self, _deployment: &ObjectRef, _plan: &Rollback) -> Result<()> {
+        bail!(WHY)
+    }
+
+    async fn helm_rollback_plan(&self, _: &str, _: &str, _: i64) -> Result<HelmRollback> {
+        bail!(WHY)
+    }
+
+    async fn helm_rollback(&self, _: &str, _: &str, _: &HelmRollback) -> Result<()> {
         bail!(WHY)
     }
 

@@ -87,6 +87,18 @@ pub fn run(app: &mut App, fake: &cluster::fake::FakeCluster, effects: Vec<Effect
                 let effects = app.update(Event::Containers(id, list));
                 run(app, fake, effects);
             }
+            Effect::HelmReleases { id, namespace } => {
+                let all = block_on(fake.helm_releases(namespace.as_deref()));
+                app.update(Event::Helm(id, all.map_err(|e| e.to_string())));
+            }
+            Effect::HelmHistory { id, namespace, name } => {
+                let all = block_on(fake.helm_history(&namespace, &name));
+                app.update(Event::Helm(id, all.map_err(|e| e.to_string())));
+            }
+            Effect::HelmRollbackPlan { id, namespace, name, revision } => {
+                let plan = block_on(fake.helm_rollback_plan(&namespace, &name, revision));
+                app.update(Event::HelmRollbackPlan(id, plan.map_err(|e| e.to_string())));
+            }
             Effect::LogPods { id, object } => {
                 let pods: Vec<_> = block_on(fake.log_pods(&object).take(1).collect());
                 for pods in pods {

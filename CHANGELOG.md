@@ -10,6 +10,13 @@ All notable changes to this project are documented here. The format follows
 - `h` on an Argo Rollout shows its revisions, with their images and pods, and
   which is `stable`, `canary` or `old` (`active` or `preview` for blue-green).
 
+## [0.8.36] - 2026-12-27
+
+### Added
+- `ctrl-l` on an older revision of a Helm release rolls the release back to it.
+  The dialog says how the chart, the values and the objects change, never a
+  value. It runs `helm`, which has to be installed.
+
 ## [0.8.35] - 2026-12-27
 
 ### Fixed
@@ -696,7 +703,8 @@ All notable changes to this project are documented here. The format follows
   that carry response bodies or headers are capped whatever `K9SRS_LOG`
   says.
 
-[Unreleased]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.35...HEAD
+[Unreleased]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.36...HEAD
+[0.8.36]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.35...v0.8.36
 [0.8.35]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.34...v0.8.35
 [0.8.34]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.33...v0.8.34
 [0.8.33]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.32...v0.8.33
