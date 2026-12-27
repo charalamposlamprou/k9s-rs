@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.8.20] - 2026-12-27
+
 ### Added
 - Xray covers Argo Rollouts and Argo CD apps (`x` on a row, `:xray rollouts`,
   `:xray apps`). A Rollout shows its stable and canary (or active and preview)
@@ -548,7 +550,8 @@ All notable changes to this project are documented here. The format follows
   that carry response bodies or headers are capped whatever `K9SRS_LOG`
   says.
 
-[Unreleased]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.19...HEAD
+[Unreleased]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.20...HEAD
+[0.8.20]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.19...v0.8.20
 [0.8.19]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.18...v0.8.19
 [0.8.18]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.17...v0.8.18
 [0.8.17]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.16...v0.8.17
