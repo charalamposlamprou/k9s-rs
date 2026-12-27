@@ -162,6 +162,11 @@ fn stand_in(i: usize) -> String {
     format!("k9s-rs-quoted-{i}-")
 }
 
+/// What kubectl reads as a boolean: a bare `yes` there isn't a string, and is
+/// an error to it once quoted.
+const BOOLEANS: [&str; 4] =
+    ["insecure-skip-tls-verify", "disable-compression", "provideClusterInfo", "colors"];
+
 /// `value` with a stand-in for each string to quote.
 fn with_stand_ins(value: &Value, quoted: &mut Vec<String>) -> Value {
     match value {
@@ -173,8 +178,12 @@ fn with_stand_ins(value: &Value, quoted: &mut Vec<String>) -> Value {
             Value::Sequence(all.iter().map(|v| with_stand_ins(v, quoted)).collect())
         }
         Value::Mapping(all) => {
-            let entry = |(k, v)| (with_stand_ins(k, quoted), with_stand_ins(v, quoted));
-            Value::Mapping(all.iter().map(entry).collect())
+            let mut entry = |(k, v): (&Value, &Value)| {
+                let bare = k.as_str().is_some_and(|k| BOOLEANS.contains(&k));
+                let v = if bare { v.clone() } else { with_stand_ins(v, quoted) };
+                (with_stand_ins(k, quoted), v)
+            };
+            Value::Mapping(all.iter().map(&mut entry).collect())
         }
         other => other.clone(),
     }
@@ -493,6 +502,19 @@ extensions:
         let values: Vec<_> =
             odd["exec"]["env"].as_array().unwrap().iter().map(|e| e["value"].clone()).collect();
         assert_eq!(values, words);
+    }
+
+    /// Where kubectl wants a boolean, a quoted one is an error to it.
+    #[test]
+    fn a_bare_yes_where_a_boolean_goes_stays_bare() {
+        let dir = Dir::new("bare");
+        let odd = "clusters:\n- name: odd\n  cluster:\n    server: https://odd\n    insecure-skip-tls-verify: yes\n    disable-compression: On\n";
+        let path = dir.file("config", &CONFIG.replace("clusters:\n", odd));
+        let shown = removal(Some(&path), "single").unwrap();
+        remove(Some(&path), "single", &shown).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("insecure-skip-tls-verify: yes\n"), "{text}");
+        assert!(text.contains("disable-compression: On\n"), "{text}");
     }
 
     #[test]
