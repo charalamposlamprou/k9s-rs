@@ -30,6 +30,25 @@ the [changelog](CHANGELOG.md).
 
 ![The command prompt completing deployments](docs/images/command.png)
 
+### Design
+
+The Figma mockups the look is based on, with made-up data. The app differs in
+details, such as the keys in the header.
+
+<table>
+<tr>
+<td width="50%"><a href="docs/images/design/pulses.png"><img src="docs/images/design/pulses.png" alt="Design mockup: Pulses"></a><br><sub>Pulses</sub></td>
+<td width="50%"><a href="docs/images/design/pods.png"><img src="docs/images/design/pods.png" alt="Design mockup: Pods"></a><br><sub>Pods</sub></td>
+</tr>
+<tr>
+<td width="50%"><a href="docs/images/design/describe.png"><img src="docs/images/design/describe.png" alt="Design mockup: Describe"></a><br><sub>Describe</sub></td>
+<td width="50%"><a href="docs/images/design/command.png"><img src="docs/images/design/command.png" alt="Design mockup: Command prompt"></a><br><sub>Command prompt</sub></td>
+</tr>
+<tr>
+<td width="50%"><a href="docs/images/design/logs.png"><img src="docs/images/design/logs.png" alt="Design mockup: Logs"></a><br><sub>Logs</sub></td>
+</tr>
+</table>
+
 ## Install
 
 With Homebrew, on macOS or Linux:
