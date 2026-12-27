@@ -1813,6 +1813,17 @@ async fn h_lists_a_deployments_revisions_newest_first_and_c_copies_images() {
 }
 
 #[tokio::test]
+async fn h_on_a_rollout_says_what_each_revision_is_to_it() {
+    let mut h = Harness::demo().await;
+    h.command("ro").await;
+    h.typed("h").await;
+    assert_eq!(h.app.crumbs(), ["rollouts", "history"]);
+    let table = &h.app.top_table().unwrap().table;
+    let states: Vec<&str> = table.visible().map(|r| r.cells[4].as_str()).collect();
+    assert_eq!(states, ["◆ stable", "old", "old"]);
+}
+
+#[tokio::test]
 async fn x_draws_the_tree_and_l_opens_the_container_logs() {
     let mut h = Harness::demo().await;
     h.command("deploy").await;
@@ -2903,10 +2914,11 @@ fn acting_keys(h: &mut Harness) -> Vec<String> {
 async fn every_other_view_names_the_keys_that_act_on_it_and_no_other() {
     // The way there (`:` a command, `/` a filter, `>` enter, else keys), the
     // view it ends on, and keys that act but are other names for one shown.
-    let views: [(&[&str], &str, &[&str]); 26] = [
+    let views: [(&[&str], &str, &[&str]); 27] = [
         (&[":ctx", "/prod"], "contexts", &[]),
         (&[":helm"], "helm", &["h"]),
         (&[":helm", ">"], "history", &[]),
+        (&[":helm", ">", "j"], "history", &[]),
         (&[":helm", ">", "m"], "manifest", &[]),
         (&[":helm", ">", "v"], "values", &[]),
         (&[":deploy", "h"], "history", &[]),
@@ -3481,6 +3493,152 @@ mod workload_logs {
         let mut marks = shown(&h);
         marks.sort();
         assert_eq!(marks, ["db-0| x", "single| x", "…-0| x", "…-1| x"]);
+    }
+}
+
+/// `ctrl-l` on a Helm release's revision.
+mod helm_rollback {
+    use app::guard::Rule;
+
+    use super::*;
+
+    /// The revisions of `web`, the cursor on `revision`; 3 is the newest.
+    async fn revisions(h: &mut Harness, revision: usize) {
+        h.command("helm").await;
+        h.press(Code::Enter).await;
+        for _ in revision..3 {
+            h.press(Code::Down).await;
+        }
+    }
+
+    fn flash(h: &Harness) -> &str {
+        &h.app.flash.as_ref().expect("a message").text
+    }
+
+    #[tokio::test]
+    async fn it_says_what_changes_then_rolls_back() {
+        let fake = fake::demo();
+        let mut h = on("kind-dev", fake.clone(), false).await;
+        revisions(&mut h, 1).await;
+        assert!(h.app.view_hints().contains(&("ctrl-l", "Rollback")));
+        h.key(Key::ctrl('l')).await;
+        let d = h.app.dialog.clone().expect("asks first");
+        assert_eq!(
+            d.lines,
+            [
+                "Roll back Helm release shop/web to revision 1 (now 3)?",
+                "Chart: web-1.3.0 → web-1.1.0",
+                "2 values change",
+                "1 object changes: Service web",
+                "Helm runs its hooks and makes it revision 4.",
+                "Stored data isn't rolled back.",
+            ]
+        );
+        h.press(Code::Esc).await;
+        assert!(fake.node_calls().is_empty());
+        h.key(Key::ctrl('l')).await;
+        h.typed("y").await;
+        assert_eq!(fake.node_calls(), ["helm rollback shop/web to 1"]);
+        assert_eq!(flash(&h), "Rolled back web to revision 1");
+    }
+
+    #[tokio::test]
+    async fn an_upgrade_that_may_still_run_is_warned_of() {
+        for (status, warns) in [
+            ("pending-upgrade", true),
+            ("pending-rollback", true),
+            ("deployed", false),
+            ("failed", false),
+        ] {
+            let mut h = on("kind-dev", fake::demo(), false).await;
+            revisions(&mut h, 1).await;
+            let effects = h.app.update(Event::Key(Key::ctrl('l')));
+            let [app::Effect::HelmRollbackPlan { id, .. }] = effects.as_slice() else {
+                panic!("{effects:?}")
+            };
+            let chart = "web-1.0.0".to_string();
+            let plan = model::feed::HelmRollback {
+                newest: 3,
+                status: status.into(),
+                revision: 1,
+                charts: (chart.clone(), chart),
+                changes: vec![],
+            };
+            h.feed(Event::HelmRollbackPlan(*id, Ok(plan)));
+            let lines = h.app.dialog.clone().unwrap().lines;
+            let said = [
+                format!("Revision 3 is {status}: helm may still be at it."),
+                "Go on only if it isn't.".into(),
+            ];
+            assert_eq!(said.iter().all(|s| lines.contains(s)), warns, "{status}: {lines:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_newest_revision_and_read_only_are_refused() {
+        let mut h = on("kind-dev", fake::demo(), false).await;
+        revisions(&mut h, 3).await;
+        assert!(!h.app.view_hints().iter().any(|(k, _)| *k == "ctrl-l"));
+        assert_eq!(h.app.update(Event::Key(Key::ctrl('l'))), []);
+        assert_eq!(flash(&h), "revision 3 is the newest: pick an older one to go back to");
+        let mut h = on("kind-dev", fake::demo(), true).await;
+        revisions(&mut h, 1).await;
+        assert!(!h.app.view_hints().iter().any(|(k, _)| *k == "ctrl-l"));
+        assert_eq!(h.app.update(Event::Key(Key::ctrl('l'))), []);
+        assert_eq!(flash(&h), "kind-dev is read-only: nothing is rolled back");
+    }
+
+    #[tokio::test]
+    async fn production_and_guardrails_hold_though_a_release_is_no_kind() {
+        let mut h = on("prod-eu", fake::demo(), false).await;
+        revisions(&mut h, 1).await;
+        h.key(Key::ctrl('l')).await;
+        assert_eq!(h.app.dialog.as_ref().unwrap().expect.as_deref(), Some("web"));
+
+        for resources in [&[][..], &["helm"], &["releases"]] {
+            let rule = Rule {
+                resources: resources.iter().map(|r| r.to_string()).collect(),
+                namespaces: vec!["shop".into()],
+                actions: vec!["rollback".into()],
+                deny: true,
+                reason: Some("ask first".into()),
+                ..Rule::default()
+            };
+            let startup = Startup {
+                context: "kind-dev".into(),
+                namespace: Some("shop".into()),
+                view: "pods".into(),
+                guardrails: vec![rule],
+                ..Startup::default()
+            };
+            let mut h = Harness::new(fake::demo(), startup).await;
+            revisions(&mut h, 1).await;
+            assert_eq!(h.app.update(Event::Key(Key::ctrl('l'))), [], "{resources:?}");
+            assert_eq!(flash(&h), "blocked by guardrail: ask first");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_comes_too_late_or_says_no_asks_nothing() {
+        let mut h = on("kind-dev", fake::demo(), false).await;
+        revisions(&mut h, 1).await;
+        let ask = |h: &mut Harness| {
+            let effects = h.app.update(Event::Key(Key::ctrl('l')));
+            let [app::Effect::HelmRollbackPlan { id, .. }] = effects.as_slice() else {
+                panic!("{effects:?}")
+            };
+            (*id, effects.clone())
+        };
+        let (id, _) = ask(&mut h);
+        h.feed(Event::HelmRollbackPlan(id, Err("helm isn't installed (not on the PATH)".into())));
+        assert!(h.app.dialog.is_none());
+        assert_eq!(flash(&h), "no rollback: helm isn't installed (not on the PATH)");
+        // Another view by then.
+        let (_, effects) = ask(&mut h);
+        h.command("secrets").await;
+        h.run(effects);
+        h.settle().await;
+        assert!(h.app.dialog.is_none());
     }
 }
 

@@ -79,6 +79,8 @@ pub enum Event {
     Metrics(Id, Option<Vec<Metric>>),
     /// What `ctrl-l` would roll back to, or why it can't.
     RollbackPlan(Id, Result<Rollback, String>),
+    /// What rolling a Helm release back would change, or why it can't be.
+    HelmRollbackPlan(Id, Result<model::feed::HelmRollback, String>),
     History(Id, Result<Vec<model::feed::Revision>, String>),
     /// The Argo CD app managing the object a dialog is about.
     ManagedBy(Id, Option<model::feed::ManagedBy>),
@@ -284,6 +286,19 @@ pub enum Effect {
     Trigger {
         id: Id,
         object: ObjectRef,
+    },
+    /// Work out a Helm release's rollback, for the dialog.
+    HelmRollbackPlan {
+        id: Id,
+        namespace: String,
+        name: String,
+        revision: i64,
+    },
+    HelmRollback {
+        id: Id,
+        namespace: String,
+        name: String,
+        plan: model::feed::HelmRollback,
     },
     /// Work out a Deployment's rollback, for the dialog.
     RollbackPlan {
@@ -999,6 +1014,8 @@ pub struct App {
     pending_can_i: Option<(Id, String, String)>,
     /// A rollback plan request for `ctrl-l`: (id, the deployment).
     pending_rollback: Option<(Id, ObjectRef)>,
+    /// The same for a Helm release.
+    pending_helm_rollback: Option<Id>,
     /// A ports request for `shift-f`: (id, namespace, pod).
     pending_ports: Option<(Id, String, String, bool)>,
     ticks: u64,
@@ -1054,6 +1071,7 @@ impl App {
             pending_workload: None,
             pending_ports: None,
             pending_rollback: None,
+            pending_helm_rollback: None,
             pending_can_i: None,
             start_fallback: false,
             retrying: false,
@@ -1332,6 +1350,11 @@ impl App {
                 self.guard_dialog();
                 effects
             }
+            Event::HelmRollbackPlan(id, result) => {
+                self.helm_rollback_plan_event(id, result);
+                self.guard_dialog();
+                vec![]
+            }
             Event::ManagedBy(id, managed) => {
                 self.managed_event(id, managed);
                 vec![]
@@ -1418,15 +1441,13 @@ impl App {
                     hints
                 }
                 Source::HelmHistory { .. } => {
-                    vec![
-                        ("m", "Manifest"),
-                        ("n", "Notes"),
-                        ("v", "Values"),
-                        ("D", "Compare"),
-                        ("c", "Copy revision"),
-                        ("space", "Mark"),
-                        ("r", "Refresh"),
-                    ]
+                    let mut hints =
+                        vec![("m", "Manifest"), ("n", "Notes"), ("v", "Values"), ("D", "Compare")];
+                    if !self.readonly && App::helm_older_revision(t).is_some() {
+                        hints.push(("ctrl-l", "Rollback"));
+                    }
+                    hints.extend([("c", "Copy revision"), ("space", "Mark"), ("r", "Refresh")]);
+                    hints
                 }
                 Source::Containers { purpose, .. } => {
                     let enter = match purpose {
@@ -1890,6 +1911,9 @@ impl App {
             }
             (Code::Char('l'), true) if view_is_deployments(&view.source) => {
                 return self.ask_rollback();
+            }
+            (Code::Char('l'), true) if matches!(view.source, Source::HelmHistory { .. }) => {
+                return self.ask_helm_rollback();
             }
             (Code::Char('r'), false)
                 if matches!(view.source, Source::Helm { .. } | Source::HelmHistory { .. }) =>
@@ -2607,13 +2631,14 @@ impl App {
                 };
                 let pods =
                     r.pods.map_or("-".to_string(), |(ready, want)| format!("{ready}/{want}"));
-                let state = if r.current { "◆ current" } else { "old" };
+                let state = r.role.as_deref().unwrap_or(if r.current { "current" } else { "old" });
+                let state = if r.current { format!("◆ {state}") } else { state.to_string() };
                 let n = r.revision.to_string();
                 let mut row = Row::new(
                     n.clone(),
                     namespace.clone(),
                     n.clone(),
-                    vec![n, String::new(), images, pods, state.into()],
+                    vec![n, String::new(), images, pods, state],
                 );
                 row.created = r.created;
                 row
@@ -3558,7 +3583,8 @@ fn container_names(table: &Table) -> Vec<String> {
 
 fn view_has_history(source: &Source) -> bool {
     matches!(source, Source::Kind { kind, .. }
-        if kind.group == "apps" && matches!(kind.plural.as_str(), "deployments" | "statefulsets" | "daemonsets"))
+        if (kind.group == "apps" && matches!(kind.plural.as_str(), "deployments" | "statefulsets" | "daemonsets"))
+            || (kind.group == "argoproj.io" && kind.plural == "rollouts"))
 }
 
 fn view_is_pvcs(source: &Source) -> bool {
@@ -3697,7 +3723,8 @@ const HELP: [(&str, HelpFirst, &[&str]); 3] = [
             "  u  r           on a node: cordon or uncordon; drain",
             "  t              on a cronjob: run it now (asks first)",
             "  ctrl-l         on a deployment: roll back to the revision before",
-            "  h              on a deployment, statefulset, daemonset: its revisions",
+            "                 on a Helm release's revision: roll back to it (runs helm)",
+            "  h              on a deployment, statefulset, daemonset, rollout: its revisions",
             "  x              xray: how the object relates, as a tree (:xray <kind> [ns|all])",
             "  h              on an Argo CD app: what it deployed; c, C copy compare, commit links",
             "  D              on an app's resource: what changed outside git (also :diff)",
