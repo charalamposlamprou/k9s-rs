@@ -6,7 +6,7 @@ use k8s_openapi::api::core::v1::Node;
 use kube::Client;
 use kube::api::{Api, DynamicObject, ListParams};
 use kube::core::{ApiResource, GroupVersionKind};
-use model::feed::{Metric, MetricsOf, Usage};
+use model::feed::{Metric, MetricsOf, NodeShare, Usage};
 
 const METRICS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
@@ -66,21 +66,55 @@ pub async fn usage(client: &Client) -> Result<Option<Usage>> {
     let nodes: Api<Node> = Api::all(client.clone());
     let nodes = nodes.list(&ListParams::default()).await.context("listing nodes")?;
 
-    let (mut cpu_used, mut mem_used) = (0.0, 0.0);
-    for m in &metrics.items {
-        let usage = &m.data["usage"];
-        cpu_used += usage["cpu"].as_str().and_then(cpu).unwrap_or(0.0);
-        mem_used += usage["memory"].as_str().and_then(bytes).unwrap_or(0.0);
+    let used: Vec<(String, Amounts)> = metrics
+        .items
+        .iter()
+        .map(|m| {
+            let usage = &m.data["usage"];
+            let cpu = usage["cpu"].as_str().and_then(cpu).unwrap_or(0.0);
+            let mem = usage["memory"].as_str().and_then(bytes).unwrap_or(0.0);
+            (m.metadata.name.clone().unwrap_or_default(), (cpu, mem))
+        })
+        .collect();
+    let total: Vec<(String, Amounts)> = nodes
+        .items
+        .iter()
+        .filter_map(|n| {
+            let alloc = n.status.as_ref()?.allocatable.as_ref()?;
+            let cpu = alloc.get("cpu").and_then(|q| cpu(&q.0)).unwrap_or(0.0);
+            let mem = alloc.get("memory").and_then(|q| bytes(&q.0)).unwrap_or(0.0);
+            Some((n.metadata.name.clone().unwrap_or_default(), (cpu, mem)))
+        })
+        .collect();
+    Ok(Some(shares(&used, &total)))
+}
+
+/// CPU in cores and memory in bytes.
+type Amounts = (f64, f64);
+
+/// The cluster's use out of what its nodes can allocate, and the node using
+/// the largest share of each (among those with both numbers).
+fn shares(used: &[(String, Amounts)], total: &[(String, Amounts)]) -> Usage {
+    let sum = |all: &[(String, Amounts)]| {
+        all.iter().fold((0.0, 0.0), |(c, m), (_, (cpu, mem))| (c + cpu, m + mem))
+    };
+    let (cpu_used, mem_used) = sum(used);
+    let (cpu_total, mem_total) = sum(total);
+    let busiest = |of: fn(&Amounts) -> f64| {
+        used.iter()
+            .filter_map(|(node, amounts)| {
+                let (_, all) = total.iter().find(|(n, _)| n == node)?;
+                (of(all) > 0.0).then(|| (node, of(amounts) / of(all)))
+            })
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(node, share)| NodeShare { node: node.clone(), percent: percent(share, 1.0) })
+    };
+    Usage {
+        cpu: percent(cpu_used, cpu_total),
+        mem: percent(mem_used, mem_total),
+        busiest_cpu: busiest(|a| a.0),
+        busiest_mem: busiest(|a| a.1),
     }
-    let (mut cpu_total, mut mem_total) = (0.0, 0.0);
-    for n in &nodes.items {
-        let Some(alloc) = n.status.as_ref().and_then(|s| s.allocatable.as_ref()) else {
-            continue;
-        };
-        cpu_total += alloc.get("cpu").and_then(|q| cpu(&q.0)).unwrap_or(0.0);
-        mem_total += alloc.get("memory").and_then(|q| bytes(&q.0)).unwrap_or(0.0);
-    }
-    Ok(Some(Usage { cpu: percent(cpu_used, cpu_total), mem: percent(mem_used, mem_total) }))
 }
 
 fn percent(used: f64, total: f64) -> u8 {
@@ -143,6 +177,17 @@ mod tests {
         assert_eq!(cpu("500000000n"), Some(0.5));
         assert_eq!(cpu("1500u"), Some(0.0015));
         assert_eq!(cpu("x"), None);
+    }
+
+    #[test]
+    fn the_busiest_node_is_by_share_not_by_amount() {
+        let n = |name: &str, cpu: f64, mem: f64| (name.to_string(), (cpu, mem));
+        let used = [n("small", 1.5, 10.0), n("big", 4.0, 90.0), n("gone", 9.0, 9.0)];
+        let total = [n("small", 2.0, 100.0), n("big", 16.0, 100.0), n("unmeasured", 2.0, 100.0)];
+        let u = shares(&used, &total);
+        let share = |node: &str, percent| Some(NodeShare { node: node.into(), percent });
+        assert_eq!((u.busiest_cpu, u.busiest_mem), (share("small", 75), share("big", 90)));
+        assert_eq!(shares(&[], &total).busiest_cpu, None);
     }
 
     #[test]

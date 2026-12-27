@@ -84,6 +84,8 @@ pub struct Columns {
     status_at: Option<usize>,
     /// Rows formatted here from the object, not from the server's cells.
     custom: Option<super::argo::Custom>,
+    /// An event's last-seen age and its count, among the server's columns.
+    event: Option<(usize, Option<usize>)>,
 }
 
 impl Columns {
@@ -101,6 +103,7 @@ impl Columns {
                 namespace: all_namespaces,
                 status_at: None,
                 custom: Some(custom),
+                event: None,
             };
         }
         let keep: Vec<usize> = table
@@ -124,7 +127,11 @@ impl Columns {
         } else {
             None
         };
-        Columns { keep, names, namespace: all_namespaces, status_at, custom: None }
+        let find = |name: &str| table.column_definitions.iter().position(|c| c.name == name);
+        let event = (kind.plural == "events")
+            .then(|| find("Last Seen").map(|seen| (seen, find("Count"))))
+            .flatten();
+        Columns { keep, names, namespace: all_namespaces, status_at, custom: None, event }
     }
 
     pub fn names(&self) -> &[String] {
@@ -147,12 +154,14 @@ impl Columns {
         if self.namespace {
             cells.push(meta.namespace.clone().unwrap_or_default());
         }
+        let mut deploys_to = None;
         match self.custom {
             Some(custom) => {
                 let object = row.object.as_ref()?;
                 let mut whole = serde_json::Value::Object(object.rest.clone());
                 whole["metadata"] = serde_json::to_value(meta).unwrap_or_default();
                 cells.extend(custom.cells(&whole));
+                deploys_to = custom.deploys_to(&whole);
             }
             None => cells
                 .extend(self.keep.iter().map(|&i| row.cells.get(i).map(cell).unwrap_or_default())),
@@ -163,7 +172,14 @@ impl Columns {
             let status = model::health::workload_status(&names, &cells).unwrap_or_default();
             cells.insert(at.min(cells.len()), status.to_string());
         }
-        let created = meta.creation_timestamp.as_ref().map(|t| t.0.as_second());
+        let mut created = meta.creation_timestamp.as_ref().map(|t| t.0.as_second());
+        let mut count = None;
+        if let Some((seen, count_at)) = self.event {
+            // The age as of now, kept as a time so that it goes on ageing.
+            let age = row.cells.get(seen).map(cell).and_then(|c| model::table::age_seconds(&c));
+            created = age.map(|a| k8s_openapi::jiff::Timestamp::now().as_second() - a as i64);
+            count = count_at.and_then(|i| row.cells.get(i)?.as_u64());
+        }
         // The controller first, else any owner.
         let owners = meta.owner_references.as_deref().unwrap_or_default();
         let owner = owners
@@ -174,7 +190,9 @@ impl Columns {
         Some(
             Row::new(uid, meta.namespace.clone(), name, cells)
                 .with_created(created)
-                .with_owner(owner),
+                .with_owner(owner)
+                .with_count(count)
+                .with_deploys_to(deploys_to),
         )
     }
 }

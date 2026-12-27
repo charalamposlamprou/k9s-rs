@@ -818,7 +818,9 @@ pub struct Flash {
 pub struct App {
     pub registry: Registry,
     pub info: ClusterInfo,
+    /// `None` without metrics-server, once `usage_known`.
     pub usage: Option<Usage>,
+    pub usage_known: bool,
     pub contexts: Vec<String>,
     /// `None` for all namespaces.
     pub namespace: Option<String>,
@@ -901,6 +903,7 @@ impl App {
             registry,
             info: ClusterInfo { context: startup.context.clone(), ..ClusterInfo::default() },
             usage: None,
+            usage_known: false,
             contexts: startup.contexts,
             namespace: startup.namespace.clone(),
             favourites: Vec::new(),
@@ -1016,6 +1019,7 @@ impl App {
                 if self.ticks.is_multiple_of(METRICS_TICKS) {
                     effects.extend(self.top_table().and_then(metrics_effect));
                 }
+                effects.extend(self.pulse_tick());
                 if let Some(context) = &self.connect_retry
                     && self.ticks.is_multiple_of(RETRY_TICKS)
                 {
@@ -1040,6 +1044,7 @@ impl App {
             Event::Pong(result) => self.pong(result),
             Event::Usage(usage) => {
                 self.usage = usage;
+                self.usage_known = true;
                 vec![]
             }
             Event::Discovered(Ok(kinds)) => {
@@ -2902,6 +2907,10 @@ impl App {
         if self.node_pods_event(id, &event) {
             return vec![];
         }
+        let event = match self.pulse_event(id, event) {
+            Ok(event) => event,
+            Err(effects) => return effects,
+        };
         let now = self.now;
         if !matches!(event, WatchEvent::Stale(_)) {
             // Rows again: the watch is back.
@@ -2912,13 +2921,9 @@ impl App {
                 view.stale_since = None;
             }
         }
-        let mut warnings = false;
         let Some(view) = self.stack.iter_mut().find_map(|v| match v {
             View::Table(t) if t.watch_id() == Some(id) => Some(t),
-            View::Pulses(p) => {
-                warnings = p.warnings.watch_id() == Some(id);
-                p.tables_mut().find(|t| t.watch_id() == Some(id))
-            }
+            View::Pulses(p) => p.tables_mut().find(|t| t.watch_id() == Some(id)),
             _ => None,
         }) else {
             return vec![];
@@ -2927,9 +2932,6 @@ impl App {
             WatchEvent::Columns(mut columns) => {
                 columns.extend(view.extras.iter().map(|e| e.column.to_string()));
                 view.table.set_columns(columns);
-                if warnings {
-                    App::pulse_columns_known(view);
-                }
             }
             WatchEvent::Replace(rows) => {
                 let first = view.loading;
@@ -3040,6 +3042,7 @@ impl App {
             return vec![];
         }
         self.info = ClusterInfo { context: name.clone(), ..ClusterInfo::default() };
+        (self.usage, self.usage_known) = (None, false);
         self.use_context_namespace(&name);
         let mut effects = self.clear_stack();
         effects.push(Effect::SwitchContext(name));

@@ -36,31 +36,47 @@ pub fn table_rows(height: u16, chrome: Chrome, prompt_open: bool) -> usize {
 
 /// A pulse tile: `Pods            48 ▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇ ✓43 ◐1 ✗2 ●2`.
 pub const TILE_WIDTH: u16 = 54;
-pub const TILE_GAP: u16 = 4;
+const TILE_GAP: u16 = 4;
+/// A dense one, without the bar and the zeros: `Pods          48 ✓43 ◐1 ✗2 ●2`.
+const DENSE_WIDTH: u16 = 36;
+const DENSE_GAP: u16 = 2;
+/// Fewer warnings than this in sight, and the tiles go dense.
+const MIN_WARNINGS: u16 = 3;
+/// Body lines besides tiles and warnings: the headline, the nodes' use, a
+/// blank line, the heading and the table header.
+const PULSE_LINES: u16 = 5;
 
-/// Tiles side by side in the body box.
-pub fn pulse_columns(width: u16) -> usize {
-    let inner = width.saturating_sub(4);
-    ((inner + TILE_GAP) / (TILE_WIDTH + TILE_GAP)).max(1) as usize
+/// How Pulses fits the screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PulseLayout {
+    /// Tiles side by side, sharing the body's width.
+    pub columns: usize,
+    pub tile_width: u16,
+    pub gap: u16,
+    pub dense: bool,
+    pub warning_rows: usize,
 }
 
-/// How wide each tile is drawn: the tiles share the body's width.
-pub fn tile_width(width: u16) -> u16 {
-    let inner = width.saturating_sub(4);
-    let columns = pulse_columns(width) as u16;
-    ((inner.saturating_sub(TILE_GAP * (columns - 1))) / columns).max(TILE_WIDTH)
-}
-
-/// Lines the tiles take.
-pub fn pulse_tile_lines(width: u16, tiles: usize) -> u16 {
-    tiles.div_ceil(pulse_columns(width)) as u16
-}
-
-/// Warning rows on screen: the body less the headline, the tiles, a blank
-/// line, the heading and the table header.
-pub fn pulse_warning_rows(width: u16, height: u16, chrome: Chrome, tiles: usize) -> usize {
-    body_inner_rows(height, chrome, false).saturating_sub(pulse_tile_lines(width, tiles) + 4)
-        as usize
+pub fn pulse_layout(width: u16, height: u16, chrome: Chrome, tiles: usize) -> PulseLayout {
+    let body = body_inner_rows(height, chrome, false);
+    let fit = |tile: u16, gap: u16, dense: bool| {
+        let inner = width.saturating_sub(4);
+        let columns = ((inner + gap) / (tile + gap)).max(1);
+        let lines = tiles.div_ceil(columns as usize) as u16;
+        PulseLayout {
+            columns: columns as usize,
+            tile_width: (inner.saturating_sub(gap * (columns - 1)) / columns).max(tile),
+            gap,
+            dense,
+            warning_rows: body.saturating_sub(lines + PULSE_LINES) as usize,
+        }
+    };
+    let roomy = fit(TILE_WIDTH, TILE_GAP, false);
+    if roomy.warning_rows < MIN_WARNINGS as usize {
+        fit(DENSE_WIDTH, DENSE_GAP, true)
+    } else {
+        roomy
+    }
 }
 
 #[cfg(test)]
@@ -69,11 +85,12 @@ mod tests {
 
     #[test]
     fn pulses_at_the_supported_sizes() {
-        assert_eq!((pulse_columns(120), pulse_tile_lines(120, 8)), (2, 4));
-        assert_eq!((pulse_columns(80), pulse_tile_lines(80, 8)), (1, 8));
-        assert_eq!((tile_width(120), tile_width(80), tile_width(200)), (56, 76, 62));
-        assert_eq!(pulse_warning_rows(120, 30, Chrome::FULL, 8), 12);
-        assert_eq!(pulse_warning_rows(80, 24, Chrome::FULL, 8), 2);
+        let l = pulse_layout(120, 30, Chrome::FULL, 10);
+        assert_eq!((l.columns, l.tile_width, l.dense, l.warning_rows), (2, 56, false, 10));
+        let l = pulse_layout(80, 24, Chrome::FULL, 10);
+        assert_eq!((l.columns, l.tile_width, l.dense, l.warning_rows), (2, 37, true, 4));
+        let l = pulse_layout(80, 24, Chrome::COMPACT, 10);
+        assert_eq!((l.columns, l.tile_width, l.dense, l.warning_rows), (1, 76, false, 6));
     }
 
     #[test]

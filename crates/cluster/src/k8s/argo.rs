@@ -37,6 +37,14 @@ impl Custom {
             Custom::Rollouts => rollout_cells(object),
         }
     }
+
+    /// The namespace an app deploys into, when that is on this cluster.
+    pub fn deploys_to(self, object: &Value) -> Option<String> {
+        if self != Custom::Applications || remote(object).is_some() {
+            return None;
+        }
+        Some(s(object, &["spec", "destination", "namespace"]).to_string()).filter(|n| !n.is_empty())
+    }
 }
 
 fn s<'a>(v: &'a Value, path: &[&str]) -> &'a str {
@@ -153,16 +161,19 @@ fn rollout_cells(o: &Value) -> Vec<String> {
     ]
 }
 
-/// An app's resources from its status, and where they are when the
-/// destination isn't this cluster.
-pub fn resources(app: &Value) -> model::feed::AppResources {
+/// The cluster an app deploys to, when it isn't this one.
+fn remote(app: &Value) -> Option<String> {
     let dest = &app["spec"]["destination"];
     let server = s(dest, &["server"]);
     let name = s(dest, &["name"]);
     let here = matches!(server, "" | "https://kubernetes.default.svc")
         && matches!(name, "" | "in-cluster");
-    let remote =
-        (!here).then(|| if name.is_empty() { server.to_string() } else { name.to_string() });
+    (!here).then(|| if name.is_empty() { server.to_string() } else { name.to_string() })
+}
+
+/// An app's resources from its status, and where they are when the
+/// destination isn't this cluster.
+pub fn resources(app: &Value) -> model::feed::AppResources {
     let resources = app["status"]["resources"]
         .as_array()
         .into_iter()
@@ -177,7 +188,7 @@ pub fn resources(app: &Value) -> model::feed::AppResources {
             message: s(r, &["health", "message"]).to_string(),
         })
         .collect();
-    model::feed::AppResources { resources, remote }
+    model::feed::AppResources { resources, remote: remote(app) }
 }
 
 /// What the app deployed, newest first, from `status.history`.

@@ -6,6 +6,20 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- Pulses names the busiest node by CPU and by memory (`no metrics-server`
+  without metrics), and has tiles for Argo CD apps and Rollouts on clusters
+  that have them. In a namespace, the apps are those that deploy into it.
+
+### Changed
+- Pulses folds repeated warnings into one line per reason and object, with the
+  count and the newest message, and drops them once they are an hour old.
+- Pulses at 80×24 puts the tiles side by side, leaving room for more warnings.
+
+### Fixed
+- `enter` on a Pulses warning opened an empty table: a filter such as `^web$`
+  now matches a whole name in every table.
+
 ## [0.8.13] - 2026-12-27
 
 ### Added

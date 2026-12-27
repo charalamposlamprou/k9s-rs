@@ -109,7 +109,7 @@ async fn starts_on_the_default_view_with_cluster_info() {
     let h = Harness::demo().await;
     assert_eq!(h.app.crumbs(), ["pods"]);
     assert_eq!(h.app.info.server_version, "v1.31.0");
-    assert_eq!(h.app.usage.unwrap().cpu, 12);
+    assert_eq!(h.app.usage.as_ref().unwrap().cpu, 12);
     assert_eq!(h.names().len(), 12, "only the shop namespace");
     assert_eq!(h.names()[0], "api-7f9c6d-2xk4q");
     assert!(!h.app.top_table().unwrap().loading);
@@ -840,21 +840,122 @@ async fn pulses_count_each_kind_by_health_and_list_warnings() {
     let labels: Vec<_> = p.tiles.iter().map(|t| t.label).collect();
     assert_eq!(
         labels,
-        ["Nodes", "Pods", "Deployments", "StatefulSets", "Jobs", "CronJobs", "PVCs"],
+        [
+            "Nodes",
+            "Pods",
+            "Deployments",
+            "StatefulSets",
+            "Jobs",
+            "CronJobs",
+            "PVCs",
+            "Argo CD apps",
+            "Rollouts"
+        ],
         "the kinds the cluster has"
     );
     assert_eq!(p.tiles[0].view.table.total(), 3, "nodes are cluster-wide");
     assert_eq!(p.tiles[1].view.table.health_counts(), [6, 1, 4, 1], "pods in shop");
     assert_eq!(p.tiles[4].view.table.health_counts(), [0, 0, 1, 1], "jobs");
     let headline = p.headline();
-    assert_eq!((headline.failing, headline.progressing, headline.nodes_not_ready), (5, 2, 0));
+    assert_eq!((headline.failing, headline.progressing, headline.nodes_not_ready), (6, 3, 0));
     let pvcs: Vec<&str> = p.tiles[6].breakdown.iter().map(|(t, _)| t.as_str()).collect();
     assert_eq!(pvcs, ["bound 1"]);
     let warnings: Vec<_> = p.warnings.table.visible().map(|r| r.name.clone()).collect();
     assert_eq!(warnings, ["ev-2", "ev-1"], "warnings only, newest first");
-    assert_eq!(h.runner.open_streams(), 8);
+    assert_eq!(h.runner.open_streams(), 10);
     h.command("po").await;
     assert_eq!(h.runner.open_streams(), 1, "leaving pulses stops its watches");
+}
+
+#[tokio::test]
+async fn pulses_count_the_argo_apps_that_deploy_here_wherever_they_live() {
+    let mut h = Harness::demo().await;
+    h.command("pulses").await;
+    let tile = |h: &Harness, label: &str| {
+        pulses(h).tiles.iter().position(|t| t.label == label).expect("a tile")
+    };
+    let apps = tile(&h, "Argo CD apps");
+    let parts = |h: &Harness, i: usize| -> Vec<String> {
+        pulses(h).tiles[i].breakdown.iter().map(|(t, _)| t.clone()).collect()
+    };
+    assert_eq!(pulses(&h).tiles[apps].view.table.total(), 2, "both live in argocd");
+    assert_eq!(parts(&h, apps), ["sync failed 1", "out of sync 1", "synced 1"]);
+    assert_eq!(parts(&h, tile(&h, "Rollouts")), ["paused 1"]);
+    while pulses(&h).focus != Some(apps) {
+        h.press(Code::Right).await;
+    }
+    h.press(Code::Enter).await;
+    assert_eq!(h.app.crumbs(), ["applications"]);
+    let t = &h.app.top_table().unwrap().table;
+    assert_eq!(t.filter_text(), "^(shop-cart|shop-web)$");
+    assert!(t.faults_only());
+    assert_eq!(h.names(), ["shop-cart"]);
+
+    h.command("po default").await;
+    h.command("pulses").await;
+    assert_eq!(pulses(&h).tiles[apps].view.table.total(), 0, "none deploys into default");
+    while pulses(&h).focus != Some(apps) {
+        h.press(Code::Right).await;
+    }
+    h.press(Code::Enter).await;
+    assert_eq!(h.app.crumbs(), ["pulses"]);
+    assert_eq!(h.app.flash.as_ref().unwrap().text, "no Argo CD app deploys into default");
+}
+
+#[tokio::test]
+async fn a_refused_list_of_every_app_falls_back_to_the_namespaces_own() {
+    let mut h = Harness::demo().await;
+    h.command("pulses").await;
+    let apps = |h: &Harness| {
+        let p = pulses(h);
+        let tile = p.tiles.iter().find(|t| t.label == "Argo CD apps").unwrap().clone();
+        let Source::Kind { watch, scope, .. } = tile.view.source.clone() else { panic!() };
+        (watch, scope, tile)
+    };
+    let (watch, scope, _) = apps(&h);
+    assert_eq!(scope.namespace, None);
+    let streams = h.runner.open_streams();
+    h.feed(Event::Watch(watch, WatchEvent::Stale("applications is forbidden".into())));
+    h.settle().await;
+    let (again, scope, tile) = apps(&h);
+    assert_ne!(again, watch);
+    assert_eq!((scope.namespace.as_deref(), tile.deploys_to), (Some("shop"), None));
+    assert_eq!(h.runner.open_streams(), streams, "the old watch stopped");
+    h.feed(Event::Watch(again, WatchEvent::Stale("applications is forbidden".into())));
+    assert_eq!(apps(&h).0, again, "refused there too: no access, and no more tries");
+}
+
+#[tokio::test]
+async fn repeated_warnings_are_one_line_that_ages_out() {
+    let fake = fake::demo();
+    let mut h = on("kind-dev", fake.clone(), false).await;
+    h.feed(Event::Tick { now: 10_000 });
+    h.command("pulses").await;
+    let ev = |uid: &str, at: i64, count: u64, message: &str| {
+        let cells = ["1s", "Warning", "BackOff", "pod/web-5f6d8c-7tq9b", message];
+        Row::new(uid, Some("shop".into()), uid, cells.map(String::from).to_vec())
+            .with_created(Some(at))
+            .with_count(Some(count))
+    };
+    fake.push(
+        "events",
+        WatchEvent::Changes {
+            upserts: vec![ev("ev-8", 9_000, 3, "old"), ev("ev-9", 9_990, 12, "new")],
+            deletes: vec!["ev-1".into(), "ev-2".into()],
+        },
+    );
+    h.settle().await;
+    let shown = |h: &Harness| -> Vec<Vec<String>> {
+        pulses(h).warnings.table.visible().map(|r| r.cells[1..].to_vec()).collect()
+    };
+    assert_eq!(shown(&h), [["BackOff ×12", "pod/web-5f6d8c-7tq9b", "new"]]);
+    fake.push("events", WatchEvent::Changes { upserts: vec![], deletes: vec!["ev-9".into()] });
+    h.settle().await;
+    assert_eq!(shown(&h), [["BackOff ×3", "pod/web-5f6d8c-7tq9b", "old"]]);
+    for now in 0..10 {
+        h.feed(Event::Tick { now: 12_601 + now });
+    }
+    assert!(shown(&h).is_empty(), "older than an hour");
 }
 
 #[tokio::test]
@@ -1663,6 +1764,7 @@ async fn pulses_tiles_take_the_cursor_and_open_their_kind_with_faults() {
     h.press(Code::Enter).await;
     assert_eq!(h.app.crumbs(), ["pods"]);
     assert_eq!(h.app.top_table().unwrap().table.filter_text(), "^checkout-6c4f9b-lw8rd$");
+    assert_eq!(h.names(), ["checkout-6c4f9b-lw8rd"]);
 }
 
 #[tokio::test]
@@ -1702,6 +1804,7 @@ async fn enter_on_an_app_lists_its_resources_and_opens_them() {
     h.press(Code::Enter).await;
     assert_eq!(h.app.crumbs(), ["deployments"]);
     assert_eq!(h.app.top_table().unwrap().table.filter_text(), "^web$");
+    assert_eq!(h.names(), ["web"]);
 }
 
 #[tokio::test]

@@ -45,7 +45,7 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
             let lines = crate::logs::lines(l, inner.height as usize, inner.width as usize, theme);
             frame.render_widget(Paragraph::new(lines), inner);
         }
-        Some(View::Pulses(p)) => crate::pulses::draw(frame, inner, p, app.now, app.usage, theme),
+        Some(View::Pulses(p)) => crate::pulses::draw(frame, inner, p, app, theme),
         Some(View::Xray(x)) => crate::xray::draw(frame, inner, x, theme),
         None => {}
     }

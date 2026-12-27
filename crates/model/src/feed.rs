@@ -282,9 +282,18 @@ pub enum MetricsOf {
 }
 
 /// Cluster-wide CPU and memory use from metrics-server, in percent of
-/// allocatable.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// allocatable, and the node using the most of each.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Usage {
     pub cpu: u8,
     pub mem: u8,
+    pub busiest_cpu: Option<NodeShare>,
+    pub busiest_mem: Option<NodeShare>,
+}
+
+/// A node, and the percent of its allocatable in use.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeShare {
+    pub node: String,
+    pub percent: u8,
 }

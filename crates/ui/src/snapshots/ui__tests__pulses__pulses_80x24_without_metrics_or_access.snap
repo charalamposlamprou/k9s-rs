@@ -1,0 +1,28 @@
+---
+source: crates/ui/src/tests.rs
+expression: text(&render(&app))
+---
+ Context:  kind-dev  <0> all          <←→↑↓>  Move      <:>      Command        
+ Cluster:  kind-dev  <1> shop         <enter> Open      </>      Filter         
+ User:     kind-dev  <2> default      <d>     Describe  <?>      Help           
+ k9s-rs:   0.1.0     <3> kube-system  <y>     YAML      <ctrl-z> Faults         
+ K8s Rev:  v1.31.0   <4> monitoring   <r>     Refresh   <esc>    Back           
+ CPU:      n/a       <5> jobs                           <ctrl-c> Quit           
+ MEM:      n/a                                                                  
+┌──────────────────────────────── Pulses(shop) ────────────────────────────────┐
+│ 5 failing · 3 progressing  (CronJobs loading…)                               │
+│ no metrics-server                                                            │
+│ Nodes           3 ✓3                   Pods           12 ✓6 ◐1 ✗4 ●1         │
+│ Deployments     3 ✓2 ◐1                StatefulSets    0                     │
+│ Jobs        no access                  CronJobs        …                     │
+│ PVCs            1 ✓1 bound 1           Argo CD apps    2 ✓1 ✗1 sync failed 1 │
+│ Rollouts        1 ◐1 paused 1                                                │
+│                                                                              │
+│ Warnings(last hour)[2]                                                       │
+│ SEEN↑  REASON   OBJECT                     MESSAGE                           │
+│ 30s    Failed   pod/checkout-6c4f9b-lw8rd  Failed to pull image              │
+│ 2m     BackOff  pod/cart-5d8b7c-hq2lx      Back-off restarting failed contai…│
+│                                                                              │
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘
+ <pulses>

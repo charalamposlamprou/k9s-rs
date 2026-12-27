@@ -10,18 +10,18 @@ expression: "text(&render(&pulses(120, 30)))"
  CPU:      12%       <5> jobs                           <ctrl-c> Quit                                                   
  MEM:      41%                                                                                                          
 ┌──────────────────────────────────────────────────── Pulses(shop) ────────────────────────────────────────────────────┐
-│ 5 failing · 2 progressing   CPU 12% MEM 41%                                                                          │
+│ 6 failing · 3 progressing                                                                                            │
+│ CPU 12% MEM 41% · busiest CPU kind-worker 31% · MEM kind-worker2 58%                                                 │
 │ Nodes            3 ▇▇▇▇▇▇ ✓3 ◐0 ✗0 ●0                       Pods            12 ▇▇▇▇▇▇ ✓6 ◐1 ✗4 ●1  pending 1         │
 │ Deployments      3 ▇▇▇▇▇▇ ✓2 ◐1 ✗0 ●0                       StatefulSets     0 ░░░░░░ ✓0 ◐0 ✗0 ●0                    │
 │ Jobs             2 ▇▇▇▇▇▇ ✓0 ◐0 ✗1 ●1                       CronJobs         1 ▇▇▇▇▇▇ ✓1 ◐0 ✗0 ●0                    │
-│ PVCs             1 ▇▇▇▇▇▇ ✓1 ◐0 ✗0 ●0  bound 1                                                                       │
+│ PVCs             1 ▇▇▇▇▇▇ ✓1 ◐0 ✗0 ●0  bound 1              Argo CD apps     2 ▇▇▇▇▇▇ ✓1 ◐0 ✗1 ●0  sync failed 1     │
+│ Rollouts         1 ▇▇▇▇▇▇ ✓0 ◐1 ✗0 ●0  paused 1                                                                      │
 │                                                                                                                      │
 │ Warnings(last hour)[2]                                                                                               │
-│ LAST SEEN↑  TYPE     REASON   OBJECT                     MESSAGE                                                     │
-│ 30s         Warning  Failed   pod/checkout-6c4f9b-lw8rd  Failed to pull image                                        │
-│ 2m          Warning  BackOff  pod/cart-5d8b7c-hq2lx      Back-off restarting failed container                        │
-│                                                                                                                      │
-│                                                                                                                      │
+│ SEEN↑  REASON   OBJECT                     MESSAGE                                                                   │
+│ 30s    Failed   pod/checkout-6c4f9b-lw8rd  Failed to pull image                                                      │
+│ 2m     BackOff  pod/cart-5d8b7c-hq2lx      Back-off restarting failed container                                      │
 │                                                                                                                      │
 │                                                                                                                      │
 │                                                                                                                      │
