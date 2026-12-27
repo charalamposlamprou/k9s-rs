@@ -791,16 +791,24 @@ fn timestamp(v: &serde_json::Value) -> Option<i64> {
     v.as_str()?.parse::<k8s_openapi::jiff::Timestamp>().ok().map(|t| t.as_second())
 }
 
+/// A Deployment's revision number, or its ReplicaSet's.
 fn revision(object: &serde_json::Value) -> Option<i64> {
-    let notes = &object["metadata"]["annotations"];
-    let of = |key: &str| notes[key].as_str()?.parse().ok();
-    of("deployment.kubernetes.io/revision").or_else(|| of("rollout.argoproj.io/revision"))
+    annotated(object, "deployment.kubernetes.io/revision")
+}
+
+fn annotated(object: &serde_json::Value, name: &str) -> Option<i64> {
+    object["metadata"]["annotations"][name].as_str()?.parse().ok()
 }
 
 /// A Deployment's or a Rollout's revisions, one for each of its ReplicaSets.
 fn set_revisions(owner: &serde_json::Value, sets: &[serde_json::Value]) -> Vec<Revision> {
-    let latest = revision(owner);
     let rollout = owner["kind"] == "Rollout";
+    // Each by its own: a Rollout made from a Deployment has the other's too.
+    let revision = |object: &serde_json::Value| match rollout {
+        true => annotated(object, "rollout.argoproj.io/revision"),
+        false => revision(object),
+    };
+    let latest = revision(owner);
     let of = |set: &serde_json::Value| {
         let revision = revision(set)?;
         let role = rollout.then(|| xray::pod_role(owner, &set["metadata"]["labels"]));
@@ -1789,6 +1797,14 @@ mod tests {
         let blue_green = json!({"kind": "Rollout", "spec": {"strategy": {"blueGreen": {}}},
             "status": {"blueGreen": {"activeSelector": "bbb"}, "currentPodHash": "ccc"}});
         assert_eq!(states(blue_green), want("old", "active", "preview"));
+        // Made from a Deployment's YAML, it has that one's annotation too,
+        // and so has each of its ReplicaSets.
+        let mut copied = sets.clone();
+        for set in &mut copied[..3] {
+            set["metadata"]["annotations"]["deployment.kubernetes.io/revision"] = json!("7");
+        }
+        let all = set_revisions(&json!({"kind": "Rollout"}), &copied);
+        assert_eq!(all.iter().map(|r| r.revision).collect::<Vec<_>>(), [1, 2, 3]);
         let first = &set_revisions(&json!({"kind": "Rollout"}), &sets)[1];
         assert_eq!((first.images.clone(), first.pods), (vec!["web:2".to_string()], Some((2, 2))));
     }
