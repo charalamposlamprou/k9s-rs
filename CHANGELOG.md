@@ -10,9 +10,17 @@ All notable changes to this project are documented here. The format follows
 - When a cluster stops answering and the kubeconfig names another address for
   it, as after making a kind cluster again, k9s-rs reconnects by itself and keeps
   the views.
+
+## [0.8.38] - 2026-12-27
+
+### Added
 - A CRD added while k9s-rs runs can be opened within a few seconds, without a
   restart. Without the right to watch CRDs, a name k9s-rs doesn't know makes it
   ask the cluster again.
+
+## [0.8.37] - 2026-12-27
+
+### Added
 - `h` on an Argo Rollout shows its revisions, with their images and pods, and
   which is `stable`, `canary` or `old` (`active` or `preview` for blue-green).
 
@@ -709,7 +717,9 @@ All notable changes to this project are documented here. The format follows
   that carry response bodies or headers are capped whatever `K9SRS_LOG`
   says.
 
-[Unreleased]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.36...HEAD
+[Unreleased]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.38...HEAD
+[0.8.38]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.37...v0.8.38
+[0.8.37]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.36...v0.8.37
 [0.8.36]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.35...v0.8.36
 [0.8.35]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.34...v0.8.35
 [0.8.34]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.33...v0.8.34
