@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.8.23] - 2026-12-27
+
 ### Changed
 - `:xray apps` shows the Argo CD apps of every namespace: they live in Argo
   CD's own, so it was empty from anywhere else. `:xray apps <ns>` still picks
@@ -581,7 +583,8 @@ All notable changes to this project are documented here. The format follows
   that carry response bodies or headers are capped whatever `K9SRS_LOG`
   says.
 
-[Unreleased]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.22...HEAD
+[Unreleased]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.23...HEAD
+[0.8.23]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.22...v0.8.23
 [0.8.22]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.21...v0.8.22
 [0.8.21]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.20...v0.8.21
 [0.8.20]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.19...v0.8.20
