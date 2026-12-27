@@ -1062,13 +1062,13 @@ pub struct App {
 }
 
 impl App {
-    /// The context that may be changed now, if the one in use may be. While
-    /// switching to another it is that one's rules that count.
-    pub fn changes_allowed_in(&self) -> Option<&str> {
+    /// Whether the context in use may be changed: while switching, by the
+    /// rules of both.
+    pub fn changes_allowed(&self) -> bool {
         let context = &self.info.context;
         let readonly =
             self.readonly || self.always_readonly || self.readonly_contexts.contains(context);
-        (!readonly).then_some(context.as_str())
+        !readonly
     }
 
     pub fn new(startup: Startup) -> (App, Vec<Effect>) {
@@ -1363,6 +1363,7 @@ impl App {
                     || e.contains("AWS credentials")
                     || e.contains("credentials:") =>
             {
+                self.connected = false;
                 self.connect_retry = Some(self.info.context.clone());
                 let why = e.rsplit(": AWS").next().map_or(e.clone(), |rest| {
                     if e.contains(": AWS") { format!("AWS{rest}") } else { e.clone() }
@@ -1371,6 +1372,7 @@ impl App {
                 vec![]
             }
             Event::ContextSwitched(Err(e)) => {
+                self.connected = false;
                 // Stay on the picker to try another.
                 let effects = self.open_contexts();
                 self.flash_error(format!("cannot connect to {}: {e}", self.info.context));

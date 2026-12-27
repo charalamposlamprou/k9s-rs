@@ -1043,13 +1043,16 @@ fn now() -> i64 {
 
 #[async_trait]
 impl Cluster for KubeCluster {
-    fn allow_changes(&self, context: Option<&str>) {
-        let on = context == Some(self.info.context.as_str());
-        if self.changes.swap(on, Ordering::SeqCst) != on {
+    fn allow_changes(&self, context: &str, allowed: bool) {
+        // Left for another, it still finishes what was confirmed.
+        if context != self.info.context {
+            return;
+        }
+        if self.changes.swap(allowed, Ordering::SeqCst) != allowed {
             tracing::info!(
                 "{}: changes {}",
                 self.info.context,
-                if on { "allowed" } else { "refused" }
+                if allowed { "allowed" } else { "refused" }
             );
         }
     }
@@ -1806,7 +1809,7 @@ impl Cluster for KubeCluster {
             if let Err(e) = result {
                 let why = match e {
                     kube::Error::Api(status) => status.message.clone(),
-                    other => other.to_string(),
+                    other => crate::said(&other.into()),
                 };
                 failed.push(format!("{ns}/{name}: {why}"));
             }
@@ -2115,8 +2118,9 @@ mod tests {
             got.into_iter().filter(|r| !r.starts_with("GET ")).collect::<Vec<_>>()
         };
         let refused = |what: &str, e: Option<anyhow::Error>| {
-            let e = format!("{:#}", e.unwrap_or_else(|| panic!("{what} went through")));
+            let e = crate::said(&e.unwrap_or_else(|| panic!("{what} went through")));
             assert!(e.contains(changes::READ_ONLY), "{what}: {e}");
+            assert!(!e.contains("ServiceError"), "{what}: {e}");
         };
         let yaml = "apiVersion: v1\nkind: Pod\nmetadata: {name: web, namespace: shop}\n";
         let plan = Rollback { current: 2, revision: 1, images: vec![] };
@@ -2131,7 +2135,7 @@ mod tests {
         // From the start, and while another context is the one allowed.
         for other in [false, true] {
             if other {
-                c.allow_changes(Some("prod"));
+                c.allow_changes("prod", true);
             }
             refused("delete", c.delete(&pod, false).await.err());
             refused("kill", c.delete(&pod, true).await.err());
@@ -2150,10 +2154,14 @@ mod tests {
             c.get(&pod).await.expect("reads work");
         }
 
-        c.allow_changes(Some("dev"));
+        c.allow_changes("dev", true);
         c.delete(&pod, false).await.unwrap();
         assert_eq!(changes(), ["DELETE /api/v1/namespaces/shop/pods/web"]);
-        c.allow_changes(None);
+        // Switched to another: what was confirmed here goes on.
+        c.allow_changes("prod", false);
+        c.delete(&pod, false).await.unwrap();
+        assert_eq!(changes().len(), 1);
+        c.allow_changes("dev", false);
         refused("delete", c.delete(&pod, false).await.err());
         assert_eq!(changes(), Vec::<String>::new());
     }

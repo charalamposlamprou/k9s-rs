@@ -11,6 +11,10 @@ All notable changes to this project are documented here. The format follows
   the cluster too: whatever the app asks for, only reads, port-forwards and access
   reviews go through. Shells are refused there as well.
 
+### Fixed
+- When switching to a context fails, k9s-rs no longer shows or changes the
+  cluster it left under the other one's name.
+
 ## [0.8.40] - 2026-12-27
 
 ### Added

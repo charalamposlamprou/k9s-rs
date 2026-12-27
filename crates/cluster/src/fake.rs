@@ -211,8 +211,11 @@ fn in_namespace(row: &Row, namespace: Option<&str>) -> bool {
 
 #[async_trait]
 impl Cluster for FakeCluster {
-    fn allow_changes(&self, context: Option<&str>) {
-        self.state.lock().unwrap().changes = context.map(String::from);
+    fn allow_changes(&self, context: &str, allowed: bool) {
+        let mut s = self.state.lock().unwrap();
+        if context == s.info.context {
+            s.changes = allowed.then(|| context.to_string());
+        }
     }
 
     async fn info(&self) -> Result<ClusterInfo> {

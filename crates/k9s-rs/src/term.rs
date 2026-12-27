@@ -209,7 +209,7 @@ impl Term<'_> {
         let _ = out.flush();
         let result = match self.runner.cluster().shell(namespace, pod, container).await {
             Ok(session) => self.pump(session).await,
-            Err(e) => Err(format!("shell failed: {e:#}")),
+            Err(e) => Err(format!("shell failed: {}", cluster::said(&e))),
         };
         let _ = crossterm::execute!(
             out,
@@ -238,7 +238,7 @@ impl Term<'_> {
             Ok(pod) => pod,
             Err(e) => {
                 self.enter_terminal(false);
-                return Err(format!("browse failed: {e:#}"));
+                return Err(format!("browse failed: {}", cluster::said(&e)));
             }
         };
         if nobody {
@@ -331,7 +331,7 @@ impl Term<'_> {
             match cluster.replace(object, &saved).await {
                 Ok(()) => break Ok(format!("Edited {}", object.name)),
                 Err(e) => {
-                    error = Some(format!("{e:#}"));
+                    error = Some(cluster::said(&e));
                     text = saved;
                 }
             }
