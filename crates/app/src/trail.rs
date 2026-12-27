@@ -10,16 +10,33 @@ use crate::{App, Effect, MAX_HISTORY, Source, View};
 #[derive(Debug, Clone)]
 pub(crate) struct Place {
     view: PlaceView,
+    /// The current namespace then: a cluster-wide table has none of its own.
+    namespace: Option<String>,
     filter: String,
     /// The command it was opened with, for `-`, `[` and `]`.
     command: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 enum PlaceView {
     Kind(Box<(KindInfo, Scope)>),
     Pulses(Option<String>),
     Contexts,
+}
+
+impl PlaceView {
+    /// The same view, by the kind's name: what the cluster says a kind can do
+    /// may have changed since.
+    fn same(&self, other: &PlaceView) -> bool {
+        match (self, other) {
+            (PlaceView::Kind(a), PlaceView::Kind(b)) => {
+                a.0.qualified() == b.0.qualified() && a.1 == b.1
+            }
+            (PlaceView::Pulses(a), PlaceView::Pulses(b)) => a == b,
+            (PlaceView::Contexts, PlaceView::Contexts) => true,
+            _ => false,
+        }
+    }
 }
 
 impl App {
@@ -40,7 +57,7 @@ impl App {
             _ => return None,
         };
         let command = self.current_view.clone().filter(|_| matches!(view, PlaceView::Kind(..)));
-        Some(Place { view, filter, command })
+        Some(Place { view, namespace: self.namespace.clone(), filter, command })
     }
 
     /// Remembers the first view before a command replaces it.
@@ -55,7 +72,7 @@ impl App {
     /// The last place left that isn't the one on screen.
     fn way_back(&self) -> Option<usize> {
         let here = self.place().map(|p| p.view);
-        self.trail.iter().rposition(|p| Some(&p.view) != here.as_ref())
+        self.trail.iter().rposition(|p| here.as_ref().is_none_or(|h| !h.same(&p.view)))
     }
 
     /// `esc` has somewhere to go.
@@ -69,6 +86,7 @@ impl App {
         let mut trail = std::mem::take(&mut self.trail);
         trail.truncate(i + 1);
         let Some(place) = trail.pop() else { return vec![] };
+        self.namespace = place.namespace;
         let effects = match place.view {
             PlaceView::Contexts => self.open_contexts(),
             PlaceView::Pulses(namespace) => {
@@ -77,6 +95,10 @@ impl App {
             }
             PlaceView::Kind(kind) => {
                 let (kind, scope) = *kind;
+                // As the cluster describes it now; by itself, not through an alias.
+                let name = kind.qualified();
+                let now = self.registry.kinds().iter().find(|k| k.qualified() == name);
+                let kind = now.cloned().unwrap_or(kind);
                 if kind.namespaced {
                     self.namespace = scope.namespace.clone();
                     self.last_kind = kind.qualified();

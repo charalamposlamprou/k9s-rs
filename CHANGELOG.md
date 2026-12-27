@@ -6,6 +6,12 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+- `esc` after a command for the view already open no longer reopens that view,
+  even when the cluster's kinds changed since it was opened.
+- `esc` back to a cluster-wide table such as nodes brings back the namespace you
+  were in, so the next `:po` opens there.
+
 ## [0.8.26] - 2026-12-27
 
 ### Fixed
