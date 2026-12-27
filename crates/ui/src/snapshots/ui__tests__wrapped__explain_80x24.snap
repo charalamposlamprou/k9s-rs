@@ -1,0 +1,28 @@
+---
+source: crates/ui/src/tests.rs
+expression: text(&render(&app))
+---
+ Context:  kind-dev  <l>    Logs      <end> Bottom  <?>      All keys           
+ Cluster:  kind-dev  <d>    Describe                <:>      Command            
+ User:     kind-dev  <y>    YAML                    </>      Filter             
+ k9s-rs:   0.1.0     <r>    Refresh                 <esc>    Back               
+ K8s Rev:  v1.31.0   <c>    Copy                    <ctrl-c> Quit               
+ CPU:      12%       <↑↓>   Scroll                                              
+ MEM:      41%       <home> Top                                                 
+┌─────────────────────── Explain(shop/api-7f9c6d-2xk4q) ───────────────────────┐
+│ explain pod/web-1 · 1 finding                                                │
+│ Pod/web-1 is Running on node kind-worker, 1/1 ready                          │
+│                                                                              │
+│ Containers (1)                                                               │
+│   ✗ container web is crash-looping: the last run was killed by its liveness  │
+│     probe after 30 s                                                         │
+│       last output: a line of output long enough to need a second row of the  │
+│       screen                                                                 │
+│                                                                              │
+│ Recent evidence (warning events, last hour, UTC)                             │
+│   11:29:11  FailedMount  pod/web-1  MountVolume.SetUp failed for volume      │
+│                                     "kube-api-access-jxdj7" : failed to sync │
+│                                     configmap cache: timed out waiting for   │
+│                                     the condition                            │
+└──────────────────────────────────────────────────────────────────────────────┘
+ <pods> <explain>                     <l> logs <d> describe <y> yaml <esc> back

@@ -1,5 +1,7 @@
-//! Lays a describe out for the screen: in two columns when it is wide
-//! enough, else in one, long lines wrapped under their value.
+//! Lays a text out for the screen, long lines wrapped under their value: a
+//! describe in two columns when it is wide enough, anything else in one.
+
+use std::cell::RefCell;
 
 use crate::{TextKind, TextView};
 
@@ -33,6 +35,17 @@ pub struct Columns {
 impl Columns {
     pub fn rows(&self) -> usize {
         self.first.len().max(self.second.len())
+    }
+}
+
+/// The rows each line of a text takes at a width: measured once, as every
+/// key and frame needs them.
+#[derive(Clone, Default)]
+pub struct Rows(RefCell<Option<(usize, Vec<usize>)>>);
+
+impl std::fmt::Debug for Rows {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Rows")
     }
 }
 
@@ -77,7 +90,55 @@ impl TextView {
 
     /// How many rows the text takes on a screen `width` characters wide.
     pub(crate) fn row_count(&self, width: usize) -> usize {
-        self.columns(width).map_or_else(|| self.shown_len(), |c| c.rows())
+        if let Some(columns) = self.columns(width) {
+            return columns.rows();
+        }
+        self.with_rows(width, |rows| self.shown_indices().map(|i| rows[i]).sum())
+    }
+
+    /// What is on screen of a text without `columns`: at most `take` rows,
+    /// scrolled down `scroll` but not past the end. Only these are laid out.
+    pub fn window(&self, scroll: usize, take: usize, width: usize) -> Vec<Piece> {
+        self.with_rows(width, |rows| {
+            let all: usize = self.shown_indices().map(|i| rows[i]).sum();
+            let mut skip = scroll.min(all.saturating_sub(take));
+            let mut out = Vec::new();
+            for i in self.shown_indices() {
+                if out.len() >= take {
+                    break;
+                }
+                if skip >= rows[i] {
+                    skip -= rows[i];
+                    continue;
+                }
+                let pieces = wrap(&self.lines[i], width).into_iter().enumerate().skip(skip);
+                out.extend(pieces.map(|(n, text)| Piece {
+                    line: i,
+                    text,
+                    wrapped: n > 0,
+                    aside: false,
+                }));
+                skip = 0;
+            }
+            out.truncate(take);
+            out
+        })
+    }
+
+    fn with_rows<T>(&self, width: usize, f: impl FnOnce(&[usize]) -> T) -> T {
+        let mut cache = self.rows.0.borrow_mut();
+        if !matches!(&*cache, Some((w, rows)) if *w == width && rows.len() == self.lines.len()) {
+            let rows = self.lines.iter().map(|l| wrap(l, width).len()).collect();
+            *cache = Some((width, rows));
+        }
+        f(&cache.as_ref().expect("just measured").1)
+    }
+
+    fn shown_indices(&self) -> Box<dyn Iterator<Item = usize> + '_> {
+        match &self.shown {
+            Some(shown) => Box::new(shown.iter().copied()),
+            None => Box::new(0..self.lines.len()),
+        }
     }
 }
 
@@ -114,7 +175,11 @@ fn wrap(line: &str, width: usize) -> Vec<String> {
 
 /// Where the last column of `line` starts, looking no further than `most`.
 fn value_column(chars: &[char], most: usize) -> usize {
-    let start = chars.iter().take_while(|c| **c == ' ').count();
+    let mut start = chars.iter().take_while(|c| **c == ' ').count();
+    // After a mark: `✗ `, `- `.
+    if chars.get(start + 1) == Some(&' ') {
+        start += 2;
+    }
     (start + 2..=most.min(chars.len() - 1))
         .rev()
         .find(|&i| chars[i] != ' ' && chars[i - 1] == ' ' && chars[i - 2] == ' ')
@@ -142,6 +207,8 @@ mod tests {
             ["  Warning  BackOff  aa bb cc dd", "                    ee"]
         );
         assert_eq!(wrap("short", 14), ["short"]);
+        assert_eq!(wrap("  ✗ one two three", 12), ["  ✗ one two", "    three"]);
+        assert_eq!(wrap("  - one two three", 12), ["  - one two", "    three"]);
         assert_eq!(wrap("éééé", 2), ["éé", "éé"]);
     }
 
@@ -173,6 +240,26 @@ mod tests {
             (c.first[0].text.as_str(), c.first[0].aside, c.rows()),
             ("  Ready  True", true, 1)
         );
+    }
+
+    #[test]
+    fn a_window_starts_inside_a_wrapped_line_and_stops_at_the_end() {
+        let mut v = view(&["one two three", "four"]);
+        v.kind = TextKind::Yaml;
+        let at = |v: &TextView, scroll, take| -> Vec<String> {
+            v.window(scroll, take, 5).into_iter().map(|p| p.text).collect()
+        };
+        assert_eq!(v.row_count(5), 4);
+        assert_eq!(at(&v, 1, 2), ["two", "three"]);
+        assert_eq!(at(&v, 9, 2), ["three", "four"], "not past the end");
+        assert_eq!(v.row_count(20), 2, "measured again at another width");
+        // As many lines, but other ones.
+        v.replace_lines(vec!["a".into(), "b".into()]);
+        assert_eq!(v.row_count(5), 2);
+        v.replace_lines(vec!["one two".into(), "b".into()]);
+        assert_eq!(v.row_count(5), 3);
+        v.set_filter("one");
+        assert_eq!((v.row_count(5), at(&v, 0, 9)), (2, vec!["one".into(), "two".into()]));
     }
 
     #[test]
