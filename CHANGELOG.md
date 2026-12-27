@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.8.25] - 2026-12-27
+
 ### Changed
 - The `:` prompt's list has a header, each kind's group and version, and how
   many there are in the current namespace. The count comes from an open table,
@@ -597,7 +599,8 @@ All notable changes to this project are documented here. The format follows
   that carry response bodies or headers are capped whatever `K9SRS_LOG`
   says.
 
-[Unreleased]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.24...HEAD
+[Unreleased]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.25...HEAD
+[0.8.25]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.24...v0.8.25
 [0.8.24]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.23...v0.8.24
 [0.8.23]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.22...v0.8.23
 [0.8.22]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.21...v0.8.22
