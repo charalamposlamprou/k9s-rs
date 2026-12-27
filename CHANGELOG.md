@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.8.24] - 2026-12-27
+
 ### Added
 - The keys to know on each view, at the right of the bottom line; the fault
   count and the filter and mark keys under a table that leaves room.
@@ -589,7 +591,8 @@ All notable changes to this project are documented here. The format follows
   that carry response bodies or headers are capped whatever `K9SRS_LOG`
   says.
 
-[Unreleased]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.23...HEAD
+[Unreleased]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.24...HEAD
+[0.8.24]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.23...v0.8.24
 [0.8.23]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.22...v0.8.23
 [0.8.22]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.21...v0.8.22
 [0.8.21]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.20...v0.8.21
