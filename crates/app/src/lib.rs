@@ -6,6 +6,7 @@ mod access;
 pub mod actions;
 mod argo;
 mod counts;
+mod crds;
 pub mod docs;
 mod follow;
 pub mod guard;
@@ -980,6 +981,8 @@ pub struct App {
     node_pods: HashMap<Id, nodes::NodePods>,
     /// Helm and Xray views on the stack, and the watches that keep them live.
     follows: Vec<follow::Follow>,
+    /// The watch that says which kinds the cluster has.
+    crds: crds::Crds,
     /// A managed-by lookup for the open dialog: (id, whether it deletes).
     pending_managed: Option<(Id, bool)>,
     /// The first discovery failed; it is tried again every `RETRY_TICKS`.
@@ -1060,6 +1063,7 @@ impl App {
             pending_managed: None,
             node_pods: HashMap::new(),
             follows: Vec::new(),
+            crds: crds::Crds::default(),
             compact: false,
             fullscreen: false,
             history: Vec::new(),
@@ -1140,6 +1144,7 @@ impl App {
                 effects.extend(self.ask_counts());
                 effects.extend(self.pulse_tick());
                 effects.extend(self.follow_tick());
+                effects.extend(self.crds_tick());
                 if let Some(context) = &self.connect_retry
                     && self.ticks.is_multiple_of(RETRY_TICKS)
                 {
@@ -1187,14 +1192,16 @@ impl App {
                         .split_whitespace()
                         .next()
                         .is_some_and(|w| self.registry.resolve(w).is_some());
+                    let mut effects = self.crds_discovered();
                     if self.start_fallback && known && self.crumbs() == ["pods"] {
                         self.start_fallback = false;
-                        return self.command(&view);
+                        effects.extend(self.command(&view));
                     }
-                    return vec![];
+                    return effects;
                 }
                 self.discovered = true;
-                let mut effects = self.command(&view);
+                let mut effects = self.crds_discovered();
+                effects.extend(self.command(&view));
                 // A first view that names nothing still opens something.
                 if self.stack.is_empty() {
                     self.start_fallback = true;
@@ -1203,6 +1210,7 @@ impl App {
                 effects
             }
             Event::Discovered(Err(e)) => {
+                self.crds_undiscovered();
                 // Not connected yet (credentials, say): try again every few
                 // seconds, the reason kept on screen until it works.
                 if !self.discovered
@@ -2251,6 +2259,10 @@ impl App {
             _ => {}
         }
         let Some(kind) = self.registry.resolve(word).cloned() else {
+            if let Some(discover) = self.discover_for(input) {
+                self.flash_info(format!("Asking the cluster for {word}…"));
+                return vec![discover];
+            }
             self.flash_error(format!("no resource named {word:?}"));
             return vec![];
         };
@@ -3148,6 +3160,7 @@ impl App {
                     return vec![];
                 }
                 let mut effects = self.follow_again();
+                effects.extend(self.watch_crds_again());
                 for i in 0..self.stack.len() {
                     let View::Table(t) = &self.stack[i] else { continue };
                     let Source::Kind { kind, scope, .. } = &t.source else { continue };
@@ -3228,7 +3241,10 @@ impl App {
     // ----- cluster events -----
 
     fn watch_event(&mut self, id: Id, event: WatchEvent) -> Vec<Effect> {
-        if self.node_pods_event(id, &event) || self.follow_event(id, &event) {
+        if self.node_pods_event(id, &event)
+            || self.follow_event(id, &event)
+            || self.crds_event(id, &event)
+        {
             return vec![];
         }
         let event = match self.pulse_event(id, event) {
@@ -3378,6 +3394,7 @@ impl App {
         self.counts.clear(next);
         // Another cluster: nothing here to come back to.
         self.trail.clear();
+        self.crds = Default::default();
         let mut effects = self.clear_stack();
         effects.push(Effect::SwitchContext(name));
         effects

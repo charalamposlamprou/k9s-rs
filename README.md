@@ -123,7 +123,10 @@ last rows, dimmed, the title says `⟳ reconnecting <age>`, and the header
 
 Discovery is cached in `~/.cache/k9s-rs/<context>/` (or under
 `$XDG_CACHE_HOME`), so the first view, a CRD included, opens before discovery
-answers; a fresh discovery replaces it as soon as it does.
+answers; a fresh discovery replaces it as soon as it does. A CRD added to the
+cluster (or deleted, or serving another version) while k9s-rs runs shows within
+a few seconds. Without the right to watch CRDs, the cluster is asked again when
+you type a name k9s-rs doesn't know.
 
 The log goes to `~/.local/state/k9s-rs/k9s-rs.log` (or under
 `$XDG_STATE_HOME`), never to the terminal; set `K9SRS_LOG=debug` for more.

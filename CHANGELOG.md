@@ -6,6 +6,11 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- A CRD added while k9s-rs runs can be opened within a few seconds, without a
+  restart. Without the right to watch CRDs, a name k9s-rs doesn't know makes it
+  ask the cluster again.
+
 ## [0.8.34] - 2026-12-27
 
 ### Added

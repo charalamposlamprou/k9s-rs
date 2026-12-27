@@ -3483,3 +3483,101 @@ mod workload_logs {
         assert_eq!(marks, ["db-0| x", "single| x", "…-0| x", "…-1| x"]);
     }
 }
+
+/// Kinds that come and go while the app runs.
+mod crds {
+    use model::kinds::KindInfo;
+
+    use super::*;
+
+    const CRDS: &str = "customresourcedefinitions.apiextensions.k8s.io";
+
+    fn kind(group: &str, kind: &str, plural: &str) -> KindInfo {
+        KindInfo {
+            group: group.into(),
+            version: "v1".into(),
+            kind: kind.into(),
+            plural: plural.into(),
+            ..fake::builtin_kinds().remove(0)
+        }
+    }
+
+    fn row(name: &str) -> Row {
+        Row::new(format!("uid-{name}"), None, name, vec![name.into()])
+    }
+
+    fn crds() -> KindInfo {
+        let (group, name) = ("apiextensions.k8s.io", "customresourcedefinitions");
+        KindInfo {
+            namespaced: false,
+            short_names: vec!["crd".into()],
+            ..kind(group, "CustomResourceDefinition", name)
+        }
+    }
+
+    /// The demo cluster with these kinds as well.
+    fn serve(fake: &FakeCluster, more: Vec<KindInfo>) {
+        let mut kinds = fake::builtin_kinds();
+        kinds.extend(more);
+        let _ = fake.clone().with_kinds(kinds);
+    }
+
+    fn knows(h: &mut Harness, name: &str) -> bool {
+        h.app.registry.resolve(name).is_some()
+    }
+
+    #[tokio::test]
+    async fn a_crd_added_while_it_runs_can_be_opened() {
+        let fake = fake::demo().with_table(CRDS, &["NAME"], vec![row("olds.example.com")]);
+        serve(&fake, vec![crds(), kind("example.com", "Old", "olds")]);
+        let mut h = Harness::with(fake.clone()).await;
+        ticks(&mut h, 4).await;
+        assert!(knows(&mut h, "olds") && !knows(&mut h, "widgets"));
+
+        // The CRD is there a moment before its kind is served.
+        let new =
+            WatchEvent::Changes { upserts: vec![row("widgets.example.com")], deletes: vec![] };
+        fake.push(CRDS, new);
+        h.settle().await;
+        ticks(&mut h, 3).await;
+        assert!(!knows(&mut h, "widgets"));
+        let widgets = kind("example.com", "Widget", "widgets");
+        serve(&fake, vec![crds(), kind("example.com", "Old", "olds"), widgets.clone()]);
+        ticks(&mut h, 3).await;
+        assert!(knows(&mut h, "widgets"));
+        assert_eq!(h.app.crumbs(), ["pods"], "what is on screen stays");
+        h.command("widgets").await;
+        assert_eq!(h.app.crumbs(), ["widgets"]);
+
+        serve(&fake, vec![crds(), widgets]);
+        let gone =
+            WatchEvent::Changes { upserts: vec![], deletes: vec!["uid-olds.example.com".into()] };
+        fake.push(CRDS, gone);
+        h.settle().await;
+        ticks(&mut h, 3).await;
+        assert!(!knows(&mut h, "olds"));
+    }
+
+    #[tokio::test]
+    async fn without_the_watch_a_name_nobody_knows_asks_the_cluster_again() {
+        let fake = fake::demo().with_table(CRDS, &["NAME"], vec![]);
+        serve(&fake, vec![crds()]);
+        let mut h = Harness::with(fake.clone()).await;
+        // Watched: a name nobody knows is one the cluster doesn't have.
+        let effects = {
+            h.typed(":nope").await;
+            h.app.update(Event::Key(Key::new(Code::Enter)))
+        };
+        assert_eq!(effects, []);
+        assert_eq!(h.app.flash.as_ref().unwrap().text, "no resource named \"nope\"");
+
+        fake.push(CRDS, WatchEvent::Stale("forbidden".into()));
+        h.settle().await;
+        serve(&fake, vec![crds(), kind("example.com", "Widget", "widgets")]);
+        h.command("widgets shop").await;
+        assert_eq!(h.app.crumbs(), ["widgets"]);
+        h.command("nope").await;
+        assert_eq!(h.app.crumbs(), ["widgets"]);
+        assert_eq!(h.app.flash.as_ref().unwrap().text, "no resource named \"nope\"");
+    }
+}
