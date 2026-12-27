@@ -19,9 +19,14 @@ pub struct Row {
     pub health: Health,
     /// Creation time in Unix seconds; the AGE column is worked out from it
     /// when drawn, so ages stay current without touching every row.
+    /// For an event, when it was last seen.
     pub created: Option<i64>,
     /// The controller that owns it, as (kind, name): `ReplicaSet`, `web-5f6d8c`.
     pub owner: Option<(String, String)>,
+    /// An event's count, which its table doesn't show.
+    pub count: Option<u64>,
+    /// The namespace of this cluster an Argo CD app deploys into.
+    pub deploys_to: Option<String>,
     /// Cells joined by tabs, matched by the `/` filter.
     haystack: String,
 }
@@ -42,12 +47,33 @@ impl Row {
             health: Health::Ok,
             created: None,
             owner: None,
+            count: None,
+            deploys_to: None,
         }
     }
 
     pub fn with_created(mut self, created: Option<i64>) -> Self {
         self.created = created;
         self
+    }
+
+    pub fn with_count(mut self, count: Option<u64>) -> Self {
+        self.count = count;
+        self
+    }
+
+    pub fn with_deploys_to(mut self, namespace: Option<String>) -> Self {
+        self.deploys_to = namespace;
+        self
+    }
+
+    /// Seconds since `created` as of `now`; without either, what the cell
+    /// in `column` said when it was sent.
+    pub fn age(&self, now: i64, column: usize) -> Option<f64> {
+        match self.created {
+            Some(created) if now > 0 => Some((now - created).max(0) as f64),
+            _ => self.cells.get(column).and_then(|c| age_seconds(c)),
+        }
     }
 
     pub fn with_owner(mut self, owner: Option<(String, String)>) -> Self {
@@ -58,6 +84,9 @@ impl Row {
 
 /// The widest age `format_age` gives below eight years (`5m30s`).
 const AGE_WIDTH: usize = 5;
+
+/// Columns drawn from a row's time rather than from its cell.
+const AGE_COLUMNS: [&str; 4] = ["AGE", "DEPLOYED", "LAST SEEN", "SEEN"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Sort {
@@ -83,9 +112,6 @@ pub struct Table {
     marks: HashSet<String>,
     /// Rows per health, over all rows: [ok, warn, error, done].
     health_counts: [usize; 4],
-    /// Keep only rows whose age-like cell in this column is at most this
-    /// many seconds: (column, seconds).
-    recent: Option<(usize, f64)>,
     /// Widest cell per column among the filtered rows.
     widths: Vec<usize>,
     /// Unpinned columns scrolled out of sight on the left.
@@ -100,7 +126,7 @@ impl Table {
             classifier: Classifier::new(&columns),
             age_column: columns
                 .iter()
-                .position(|c| c.eq_ignore_ascii_case("AGE") || c.eq_ignore_ascii_case("DEPLOYED")),
+                .position(|c| AGE_COLUMNS.iter().any(|a| c.eq_ignore_ascii_case(a))),
             columns,
             ..Table::default()
         };
@@ -167,7 +193,10 @@ impl Table {
             self.marks.remove(uid);
         }
         for mut row in upserts {
-            row.health = self.classifier.classify(&row.cells);
+            // A fault set by whoever made the row stands.
+            if !row.health.is_fault() {
+                row.health = self.classifier.classify(&row.cells);
+            }
             self.rows.insert(row.uid.clone(), row);
         }
         self.refresh();
@@ -194,7 +223,7 @@ impl Table {
     }
 
     /// `/` filter: a case-insensitive regex over all cells; an invalid regex
-    /// is matched literally. Empty clears it.
+    /// is matched literally; `^web$` matches a whole name. Empty clears it.
     /// `/!x` hides the rows that match; `/-f text` matches names fuzzily (the
     /// letters in order).
     pub fn set_filter(&mut self, text: &str) {
@@ -223,14 +252,6 @@ impl Table {
     /// [ok, warn, error, done].
     pub fn health_counts(&self) -> [usize; 4] {
         self.health_counts
-    }
-
-    /// Keeps only rows whose age-like cell in `column` (named) is at most
-    /// `seconds`, e.g. events last seen within the hour.
-    pub fn set_recent(&mut self, column: &str, seconds: f64) {
-        self.recent =
-            self.columns.iter().position(|c| c.eq_ignore_ascii_case(column)).map(|i| (i, seconds));
-        self.refresh();
     }
 
     pub fn set_faults_only(&mut self, on: bool) {
@@ -365,15 +386,9 @@ impl Table {
             counts[health_index(row.health)] += 1;
         }
         self.health_counts = counts;
-        let recent = self.recent;
         let mut order: Vec<&Row> = self
             .rows
             .values()
-            .filter(|r| {
-                recent.is_none_or(|(col, max)| {
-                    r.cells.get(col).and_then(|c| age_seconds(c)).is_some_and(|age| age <= max)
-                })
-            })
             .filter(|r| !self.faults_only || r.health.is_fault())
             .filter(|r| self.filter.as_ref().is_none_or(|f| f.keeps(r)))
             .collect();
@@ -445,8 +460,8 @@ impl Filter {
 
     fn keeps(&self, row: &Row) -> bool {
         match self {
-            Filter::Regex(r) => r.is_match(&row.haystack),
-            Filter::Not(r) => !r.is_match(&row.haystack),
+            Filter::Regex(r) => r.is_match(&row.haystack) || r.is_match(&row.name),
+            Filter::Not(r) => !r.is_match(&row.haystack) && !r.is_match(&row.name),
             Filter::Fuzzy(letters) => {
                 let mut name = row.name.chars().flat_map(char::to_lowercase);
                 letters.iter().all(|l| name.any(|c| c == *l))
@@ -784,17 +799,22 @@ mod tests {
     }
 
     #[test]
-    fn recent_keeps_rows_within_the_age() {
-        let cols = ["LAST SEEN", "TYPE", "REASON", "OBJECT", "MESSAGE"].map(String::from).to_vec();
-        let mut t = Table::new(cols);
-        t.set_viewport(5);
-        let ev = |uid: &str, seen: &str| {
-            let cells = [seen, "Warning", "BackOff", "pod/a", "m"].map(String::from).to_vec();
-            Row::new(uid, None, uid, cells)
-        };
-        t.apply(vec![ev("a", "2h"), ev("b", "30s"), ev("c", "59m")], &[]);
-        t.set_recent("LAST SEEN", 3600.0);
-        assert_eq!(names(&t), ["b", "c"]);
+    fn an_anchored_filter_matches_the_whole_name() {
+        let mut t = table();
+        t.set_filter("^web$");
+        assert_eq!(names(&t), ["web"]);
+        t.set_filter("^(web|db)$");
+        assert_eq!(names(&t), ["db", "web"]);
+        t.set_filter("^we$");
+        assert!(t.is_empty());
+    }
+
+    #[test]
+    fn an_event_goes_on_ageing_after_it_was_sent() {
+        let row = Row::new("e", None, "e", vec!["30s".into()]);
+        assert_eq!(row.age(1000, 0), Some(30.0), "no time: what the cell says");
+        let row = row.with_created(Some(400));
+        assert_eq!((row.age(1000, 0), row.age(0, 0)), (Some(600.0), Some(30.0)));
     }
 
     #[test]

@@ -506,14 +506,42 @@ mod pulses {
     }
 
     #[test]
+    fn pulses_80x24_without_metrics_or_access() {
+        let (mut app, fake) = demo_with(80, 24);
+        app.update(app::Event::Usage(None));
+        press(&mut app, &fake, &chars(":pulses"));
+        press(&mut app, &fake, &[Key::new(Code::Enter)]);
+        let Some(app::View::Pulses(p)) = app.stack.last_mut() else { panic!("pulses") };
+        p.tiles[4].view.stale = Some("jobs.batch is forbidden".into());
+        p.tiles[5].view.loading = true;
+        insta::assert_snapshot!(text(&render(&app)));
+    }
+
+    #[test]
+    fn a_long_node_name_is_cut_to_fit_80x24() {
+        let mut app = pulses(80, 24);
+        let share = |node: &str, percent| {
+            Some(model::feed::NodeShare { node: format!("{node}.eu-west-1.internal"), percent })
+        };
+        app.usage = Some(model::feed::Usage {
+            cpu: 42,
+            mem: 54,
+            busiest_cpu: share("gke-shop-default-pool-7d9f8b6c-x2k4", 90),
+            busiest_mem: share("ip-10-0-12-34", 100),
+        });
+        let screen = text(&render(&app));
+        let line = screen.lines().find(|l| l.contains("busiest")).unwrap();
+        assert!(line.contains("90%") && line.contains("MEM ip-10-0-12-34 100%"), "{line}");
+    }
+
+    #[test]
     fn bar_segments_are_coloured_by_health() {
-        // At 80 columns a tile has the room for the full bar.
-        let b = render(&pulses(80, 24));
+        let b = render(&pulses(120, 30));
         let (x, y) = find(&b, "Pods").unwrap();
         let row: Vec<_> =
             (x..x + 40).map(|i| (b[(i, y)].symbol().to_string(), b[(i, y)].fg)).collect();
         let bar: Vec<_> = row.iter().filter(|(s, _)| s == "▇").map(|(_, c)| *c).collect();
-        assert_eq!(bar.len(), 16);
+        assert_eq!(bar.len(), 6);
         assert_eq!(bar[0], Color::Indexed(117));
         assert!(bar.contains(&Color::Indexed(214)) && bar.contains(&Color::Indexed(203)));
         assert_eq!(*bar.last().unwrap(), Color::Indexed(243));

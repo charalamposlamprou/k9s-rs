@@ -13,8 +13,8 @@ use tokio_stream::wrappers::BroadcastStream;
 
 use model::feed::{
     Access, AccessCheck, AppResources, ArgoDeploy, ArgoOp, ClusterInfo, Explained, HelmDoc,
-    HelmRelease, LogEvent, LogRequest, ManagedBy, Metric, MetricsOf, ObjectRef, Revision, Rollback,
-    Scope, Usage, WatchEvent, XrayNode,
+    HelmRelease, LogEvent, LogRequest, ManagedBy, Metric, MetricsOf, NodeShare, ObjectRef,
+    Revision, Rollback, Scope, Usage, WatchEvent, XrayNode,
 };
 use model::kinds::KindInfo;
 use model::table::Row;
@@ -457,7 +457,7 @@ impl Cluster for FakeCluster {
     }
 
     async fn usage(&self) -> Result<Option<Usage>> {
-        Ok(self.state.lock().unwrap().usage)
+        Ok(self.state.lock().unwrap().usage.clone())
     }
 
     /// With usage set, every pod and node uses 100m and 64Mi, the web pods
@@ -774,7 +774,12 @@ pub fn demo() -> FakeCluster {
             user: "kind-dev".into(),
             server_version: "v1.31.0".into(),
         })
-        .with_usage(Usage { cpu: 12, mem: 41 })
+        .with_usage(Usage {
+            cpu: 12,
+            mem: 41,
+            busiest_cpu: Some(NodeShare { node: "kind-worker".into(), percent: 31 }),
+            busiest_mem: Some(NodeShare { node: "kind-worker2".into(), percent: 58 }),
+        })
         .with_kinds(builtin_kinds())
         .with_table("pods", &["NAME", "READY", "STATUS", "RESTARTS", "IP", "NODE", "AGE"], all_pods)
         .with_table("namespaces", &["NAME", "STATUS", "AGE"], vec![ns("default"), ns("kube-system"), ns("shop")])
@@ -857,7 +862,8 @@ pub fn demo() -> FakeCluster {
                     ["shop-web", "Synced", "Healthy", "75e500a", "on+prune+heal", "Succeeded", "successfully synced", ""]
                         .map(String::from)
                         .to_vec(),
-                ),
+                )
+                .with_deploys_to(Some("shop".into())),
                 Row::new(
                     "uid-app-cart",
                     Some("argocd".into()),
@@ -865,7 +871,8 @@ pub fn demo() -> FakeCluster {
                     ["shop-cart", "OutOfSync", "Healthy", "9f8e7d6", "off", "Failed", "one or more objects failed to apply", ""]
                         .map(String::from)
                         .to_vec(),
-                ),
+                )
+                .with_deploys_to(Some("shop".into())),
             ],
         )
         .with_table(
