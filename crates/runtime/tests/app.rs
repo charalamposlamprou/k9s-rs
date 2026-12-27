@@ -362,6 +362,33 @@ async fn esc_skips_the_view_on_screen_and_stays_in_the_cluster() {
 }
 
 #[tokio::test]
+async fn esc_skips_the_view_on_screen_when_discovery_describes_its_kind_otherwise() {
+    let mut h = Harness::demo().await;
+    let mut kinds = fake::builtin_kinds();
+    let pods = kinds.iter_mut().find(|k| k.qualified() == "pods").unwrap();
+    pods.verbs.push("proxy".into());
+    h.feed(Event::Discovered(Ok(kinds)));
+    h.settle().await;
+    h.command("pods").await;
+    assert!(!h.app.can_go_back(), "the same table, whatever its kind can do");
+    h.command("deploy").await;
+    h.press(Code::Esc).await;
+    let kind = h.app.top_table().unwrap().kind().unwrap();
+    assert_eq!(kind.plural, "pods");
+    assert!(kind.can("proxy"), "reopened as the cluster describes it now");
+}
+
+#[tokio::test]
+async fn esc_to_a_cluster_wide_table_restores_the_namespace() {
+    let mut h = Harness::demo().await;
+    h.command("nodes").await;
+    h.command("deploy all").await;
+    h.press(Code::Esc).await;
+    assert_eq!(h.app.crumbs(), ["nodes"]);
+    assert_eq!(h.app.namespace.as_deref(), Some("shop"));
+}
+
+#[tokio::test]
 async fn describe_errors_show_in_the_view() {
     let mut h = Harness::demo().await;
     h.typed("d").await; // api-7f9c6d-2xk4q has no describe text in the fake
