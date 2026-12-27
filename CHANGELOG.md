@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.8.19] - 2026-12-27
+
 ### Changed
 - `enter` in Xray opens what it does in the object's own table: a workload's or
   Service's pods, a pod's containers, and the YAML of anything else. `d` still
@@ -535,7 +537,8 @@ All notable changes to this project are documented here. The format follows
   that carry response bodies or headers are capped whatever `K9SRS_LOG`
   says.
 
-[Unreleased]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.18...HEAD
+[Unreleased]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.19...HEAD
+[0.8.19]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.18...v0.8.19
 [0.8.18]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.17...v0.8.18
 [0.8.17]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.16...v0.8.17
 [0.8.16]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.15...v0.8.16
