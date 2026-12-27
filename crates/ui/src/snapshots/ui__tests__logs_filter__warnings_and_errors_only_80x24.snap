@@ -25,4 +25,4 @@ expression: t
 │                                                                              │
 │                                                                              │
 └──────────────────────────────────────────────────────────────────────────────┘
- <pods> <logs>
+ <pods> <logs>              <f> pause <w> wrap <!> warn+ <0-5> since <esc> back

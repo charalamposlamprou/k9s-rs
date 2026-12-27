@@ -25,4 +25,4 @@ expression: "text(&render(&logs_of_web(80, 24, \"t\")))"
 │                                                                              │
 │                                                                              │
 └──────────────────────────────────────────────────────────────────────────────┘
- <pods> <logs>
+ <pods> <logs>              <f> pause <w> wrap <!> warn+ <0-5> since <esc> back

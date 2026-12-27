@@ -29,6 +29,6 @@ expression: "text(&render(&demo_app(120, 30)))"
 │                                                                                                                      │
 │                                                                                                                      │
 │                                                                                                                      │
-│                                                                                                                      │
+│ <ctrl-z> faults: 5 of 12  </> filter <space> mark                                                                    │
 └──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
- <pods>
+ <pods>                                                                <enter> containers <l> logs <:> command <?> help

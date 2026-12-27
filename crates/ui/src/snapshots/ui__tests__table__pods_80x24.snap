@@ -25,4 +25,4 @@ expression: "text(&render(&demo_app(80, 24)))"
 │ web-5f6d8c-rx4hn       1/1    Running           0         10.244.0.16        │
 │                                                                              │
 └──────────────────────────────────────────────────────────────────────────────┘
- <pods>
+ <pods>                        <enter> containers <l> logs <:> command <?> help

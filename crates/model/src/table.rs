@@ -254,6 +254,11 @@ impl Table {
         self.health_counts
     }
 
+    /// How many of all rows are faults.
+    pub fn faults(&self) -> usize {
+        self.health_counts[1] + self.health_counts[2]
+    }
+
     pub fn set_faults_only(&mut self, on: bool) {
         self.faults_only = on;
         self.refresh();
