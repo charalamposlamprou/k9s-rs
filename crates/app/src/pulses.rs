@@ -253,6 +253,7 @@ impl App {
     /// `:pulses`: watches the tile kinds and the warnings, and asks for the
     /// nodes' use.
     pub(crate) fn open_pulses(&mut self) -> Vec<Effect> {
+        self.leave();
         let mut effects = self.clear_stack();
         let namespace = self.namespace.clone();
         let mut tiles = Vec::new();

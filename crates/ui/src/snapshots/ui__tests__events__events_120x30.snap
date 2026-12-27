@@ -31,4 +31,4 @@ expression: text(&render(&app))
 │                                                                                                                      │
 │ <ctrl-z> faults: 2 of 3  </> filter <space> mark                                                                     │
 └──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
- <events>                                                                         <enter> describe <:> command <?> help
+ <events>                                                                       <enter> describe <:> command <esc> back
