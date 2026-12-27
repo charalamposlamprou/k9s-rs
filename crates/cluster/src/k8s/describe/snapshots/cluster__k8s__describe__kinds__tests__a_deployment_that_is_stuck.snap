@@ -1,0 +1,31 @@
+---
+source: crates/cluster/src/k8s/describe/kinds.rs
+expression: "describe(&o, &[], 0)"
+---
+Name:               web
+Namespace:          shop
+Created:            Sun, 27 Dec 2026 06:02:04 +0000
+Labels:             app=web
+Replicas:           1/2 ready, 1 updated, 1 available
+Revision:           3
+Strategy:           RollingUpdate, 25% max surge, 1 max unavailable
+Selector:           app=web
+
+Containers:
+  web:
+    Image:          nginx:1.27
+    Requests:       cpu 100m
+
+Conditions:
+  Type         Status  Reason                    Message
+  Available    True    MinimumReplicasAvailable
+  Progressing  False   ProgressDeadlineExceeded  ReplicaSet "web-1" has timed out progressing.
+
+Volumes:
+  tls:  Secret web-tls
+
+Events:
+  <none>
+
+Annotations:
+  deployment.kubernetes.io/revision=3

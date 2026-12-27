@@ -1,0 +1,47 @@
+---
+source: crates/cluster/src/k8s/describe/kinds.rs
+expression: both
+---
+Name:               migrate
+Labels:             <none>
+Status:             Failed
+Completions:        0/1
+Pods:               0 active, 0 succeeded, 7 failed
+Parallelism:        1
+Backoff Limit:      6
+Started:            Sun, 27 Dec 2026 06:02:05 +0000
+
+Containers:
+  web:
+    Image:          nginx:1.27
+    Requests:       cpu 100m
+
+Conditions:
+  Type    Status  Reason                Message
+  Failed  True    BackoffLimitExceeded  Job has reached the specified backoff limit
+
+Volumes:
+  tls:  Secret web-tls
+
+Events:
+  <none>
+
+Name:               nightly
+Labels:             <none>
+Schedule:           0 3 * * *
+Suspended:          Yes
+Concurrency:        Forbid
+Last Run:           <never>
+Last Success:       <never>
+Active Jobs:        <none>
+
+Containers:
+  web:
+    Image:          nginx:1.27
+    Requests:       cpu 100m
+
+Volumes:
+  tls:  Secret web-tls
+
+Events:
+  <none>

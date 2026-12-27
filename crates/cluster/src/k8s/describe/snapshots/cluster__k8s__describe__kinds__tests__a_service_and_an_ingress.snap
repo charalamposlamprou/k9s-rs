@@ -1,0 +1,32 @@
+---
+source: crates/cluster/src/k8s/describe/kinds.rs
+expression: both
+---
+Name:               web
+Namespace:          shop
+Labels:             <none>
+Type:               LoadBalancer
+Selector:           app=web
+Cluster IP:         10.96.1.2
+Load Balancer:      lb.example.com
+
+Ports:
+  http:             80/TCP to web, on nodes 30080
+  port:             53/UDP to 53
+
+Events:
+  <none>
+
+Name:               web
+Namespace:          shop
+Labels:             <none>
+Class:              nginx
+TLS:                web-tls for shop.example.com
+
+Rules:
+  shop.example.com:
+    /:              web:80
+    /api:           api:http
+
+Events:
+  <none>

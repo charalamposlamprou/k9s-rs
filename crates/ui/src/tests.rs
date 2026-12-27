@@ -365,6 +365,36 @@ mod text {
     }
 
     #[test]
+    fn describe_knows_which_conditions_are_good_when_false() {
+        let (mut app, _) = on_cart(150, 30);
+        if let Some(app::View::Text(t)) = app.stack.last_mut() {
+            t.lines = [
+                "Status:             Ready,SchedulingDisabled",
+                "Replicas:           1/2 ready, 2 updated",
+                "",
+                "Conditions:",
+                "  Type            Status  Reason",
+                "  MemoryPressure  True    Low",
+                "  DiskPressure    False   Fine",
+                "  Available       False   TooFew",
+            ]
+            .map(String::from)
+            .to_vec();
+        }
+        let b = render(&app);
+        let theme = crate::theme::Theme::named("classic").unwrap();
+        let fg = |s: &str, skip: u16| {
+            let (x, y) = find(&b, s).unwrap();
+            b[(x + skip, y)].fg
+        };
+        assert_eq!(fg("MemoryPressure", 16), theme.error);
+        assert_eq!(fg("DiskPressure", 16), theme.ok);
+        assert_eq!(fg("Available  ", 16), theme.error);
+        assert_eq!(fg("Ready,Sched", 0), theme.warn);
+        assert_eq!(fg("1/2 ready", 0), theme.warn);
+    }
+
+    #[test]
     fn a_describe_scrolled_past_a_wider_screen_still_shows() {
         let (mut app, fake) = on_cart(80, 24);
         press(&mut app, &fake, &[Key::new(Code::End)]);

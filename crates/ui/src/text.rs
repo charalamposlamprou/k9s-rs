@@ -2,7 +2,7 @@
 
 use app::pod_text::{Columns, Piece};
 use app::{TextKind, TextView};
-use model::health::{Health, state_word};
+use model::health::{Health, condition_health, state_word};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 
@@ -17,7 +17,7 @@ pub fn lines<'a>(view: &'a TextView, rows: usize, width: usize, theme: &Theme) -
         return vec![Line::styled(format!(" {e}"), Theme::fg(theme.error))];
     }
     if let Some(columns) = view.columns(width.saturating_sub(1)) {
-        return pod_lines(view, &columns, rows, theme);
+        return column_lines(view, &columns, rows, theme);
     }
     view.shown_lines(view.scroll, rows)
         .into_iter()
@@ -33,8 +33,13 @@ pub fn lines<'a>(view: &'a TextView, rows: usize, width: usize, theme: &Theme) -
         .collect()
 }
 
-/// A pod's describe, its columns side by side.
-fn pod_lines(view: &TextView, columns: &Columns, rows: usize, theme: &Theme) -> Vec<Line<'static>> {
+/// A describe, its columns side by side.
+fn column_lines(
+    view: &TextView,
+    columns: &Columns,
+    rows: usize,
+    theme: &Theme,
+) -> Vec<Line<'static>> {
     // A finished pod isn't ready, and nothing is wrong with that.
     let done = view.lines.iter().any(|l| l.starts_with("Status:") && l.ends_with(" Succeeded"));
     // A resize can leave the scroll past the end.
@@ -43,19 +48,19 @@ fn pod_lines(view: &TextView, columns: &Columns, rows: usize, theme: &Theme) -> 
         .map(|row| {
             let mut spans = vec![Span::raw(" ")];
             if let Some(piece) = columns.first.get(row) {
-                spans.extend(pod_spans(view, piece, done, theme));
+                spans.extend(column_spans(view, piece, done, theme));
             }
             if let Some(piece) = columns.second.get(row) {
                 let used = columns.first.get(row).map_or(0, |p| p.text.width());
                 spans.push(Span::raw(" ".repeat(columns.second_at.saturating_sub(used))));
-                spans.extend(pod_spans(view, piece, done, theme));
+                spans.extend(column_spans(view, piece, done, theme));
             }
             Line::from(spans)
         })
         .collect()
 }
 
-fn pod_spans(view: &TextView, piece: &Piece, done: bool, theme: &Theme) -> Vec<Span<'static>> {
+fn column_spans(view: &TextView, piece: &Piece, done: bool, theme: &Theme) -> Vec<Span<'static>> {
     let text = piece.text.as_str();
     let value = Theme::fg(theme.value);
     if piece.wrapped {
@@ -69,12 +74,20 @@ fn pod_spans(view: &TextView, piece: &Piece, done: bool, theme: &Theme) -> Vec<S
         return aside_spans(text, done, theme);
     }
     // A container's name.
-    if text.ends_with(':') && indent == 2 {
+    let of_containers = || {
+        let above = view.lines[..piece.line].iter().rev();
+        above.into_iter().find(|l| !l.starts_with(' ')).is_some_and(|l| l.ends_with("Containers:"))
+    };
+    if text.ends_with(':') && indent == 2 && of_containers() {
         return vec![Span::styled(text.to_string(), theme.value())];
+    }
+    // A node's resources.
+    if text.starts_with("  Name ") && text.ends_with("  Allocatable") {
+        return vec![Span::styled(text.to_string(), Theme::fg(theme.dim))];
     }
     // The second and later environment variables are under the first.
     let (key, rest) = match key_split(text) {
-        Some(split) if indent < 8 => split,
+        Some((key, rest)) if !key.contains('=') => (key, rest),
         _ => ("", text),
     };
     let word = rest.trim_start();
@@ -84,21 +97,38 @@ fn pod_spans(view: &TextView, piece: &Piece, done: bool, theme: &Theme) -> Vec<S
         state_word(next.trim())
     };
     let style = match key.trim() {
-        "Status:" | "Reason:" => state_word(word).map_or(value, |h| state(h, theme)),
+        "Name:" => value,
+        // `Ready,SchedulingDisabled`: the last says more.
+        "Status:" => {
+            let last = word.rsplit(',').next().unwrap_or(word);
+            state_word(last).map_or(value, |h| state(h, theme))
+        }
+        "Replicas:" => ready_style(word, value, theme),
         "State:" if word == "Running" => state(Health::Ok, theme),
         "State:" => state(reason().unwrap_or(Health::Warn), theme),
         "Ready:" if word == "True" => state(Health::Ok, theme),
-        "Ready:" if !done => state(Health::Error, theme),
+        "Ready:" if word == "False" && !done => state(Health::Error, theme),
         "Exit Code:" if word != "0" => state(Health::Error, theme),
         "Restart Count:" if word != "0" => state(Health::Warn, theme),
         // Where a variable comes from, not its value.
         "Env:" | "" if word.contains("=<") && word.ends_with('>') => Theme::fg(theme.dim),
-        _ => value,
+        _ => state_word(word).filter(|_| !done).map_or(value, |h| state(h, theme)),
     };
     vec![
         Span::styled(key.to_string(), Theme::fg(theme.title)),
         Span::styled(rest.to_string(), style),
     ]
+}
+
+/// `1/2 ready, …`: orange when some are missing, red when all are.
+fn ready_style(text: &str, value: Style, theme: &Theme) -> Style {
+    let counts = text.split_once(' ').and_then(|(first, _)| first.split_once('/'));
+    match counts.and_then(|(a, b)| Some((a.parse::<u64>().ok()?, b.parse::<u64>().ok()?))) {
+        Some((ready, want)) if ready >= want => value,
+        Some((0, _)) => state(Health::Error, theme),
+        Some(_) => state(Health::Warn, theme),
+        None => value,
+    }
 }
 
 /// Conditions, volumes and events: headers and ages dim, a false condition
@@ -109,8 +139,10 @@ fn aside_spans(text: &str, done: bool, theme: &Theme) -> Vec<Span<'static>> {
     let words: Vec<&str> = cells.iter().map(|c| c.trim()).collect();
     let styles: [Style; 4] = match words.as_slice() {
         ["Type", ..] => [Theme::fg(theme.dim); 4],
-        [_, "True"] => [value, state(Health::Ok, theme), value, value],
-        [_, "False" | "Unknown"] if !done => [value, state(Health::Error, theme), value, value],
+        [_, "False" | "Unknown", ..] if done => [value; 4],
+        [kind, status @ ("True" | "False" | "Unknown"), ..] => {
+            [value, state(condition_health(kind, status), theme), value, value]
+        }
         ["Warning", _, _, ..] => {
             let warn = Theme::fg(theme.warn);
             [warn, warn, Theme::fg(theme.dim), value]

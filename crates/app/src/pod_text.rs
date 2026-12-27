@@ -1,10 +1,10 @@
-//! Lays a pod's describe out for the screen: in two columns when it is wide
+//! Lays a describe out for the screen: in two columns when it is wide
 //! enough, else in one, long lines wrapped under their value.
 
 use crate::{TextKind, TextView};
 
-/// The line the second column starts from.
-const ASIDE: &str = "Conditions:";
+/// The second column starts from the first of these lines.
+const ASIDE: [&str; 2] = ["Conditions:", "Events:"];
 /// The least width for two columns: events need room for their message.
 const TWO_COLUMNS: usize = 140;
 const GAP: usize = 3;
@@ -17,7 +17,7 @@ pub struct Piece {
     pub text: String,
     /// Not the start of its line.
     pub wrapped: bool,
-    /// From the conditions, volumes and events.
+    /// From the conditions, volumes, events and annotations.
     pub aside: bool,
 }
 
@@ -37,13 +37,13 @@ impl Columns {
 }
 
 impl TextView {
-    /// A pod's describe in columns for `width` characters; `None` for any
+    /// A describe in columns for `width` characters; `None` for any
     /// other text. A search shows the matching lines in one column.
     pub fn columns(&self, width: usize) -> Option<Columns> {
         if self.kind != TextKind::Describe {
             return None;
         }
-        let aside = self.lines.iter().position(|l| l == ASIDE)?;
+        let aside = self.lines.iter().position(|l| ASIDE.contains(&l.as_str()))?;
         let wrapped = |lines: &mut dyn Iterator<Item = usize>, width: usize| -> Vec<Piece> {
             let pieces =
                 |i: usize| {
@@ -63,8 +63,10 @@ impl TextView {
         }
         // Without the blank line between the halves.
         let left = aside.saturating_sub(1);
-        let longest = self.lines[..left].iter().map(|l| l.chars().count()).max().unwrap_or(0);
-        let first_width = longest.min(width * 9 / 20);
+        let longest = |lines: &[String]| lines.iter().map(|l| l.chars().count()).max().unwrap_or(0);
+        // What the second column doesn't need, the first can have.
+        let spare = width.saturating_sub(GAP + longest(&self.lines[aside..]));
+        let first_width = longest(&self.lines[..left]).min(spare.max(width * 9 / 20));
         let second_at = first_width + GAP;
         Some(Columns {
             first: wrapped(&mut (0..left), first_width),
@@ -153,6 +155,13 @@ mod tests {
         let narrow = v.columns(139).unwrap();
         assert_eq!((narrow.rows(), narrow.second.len()), (5, 0));
         assert_eq!(v.row_count(139), 5);
+    }
+
+    #[test]
+    fn a_short_second_column_leaves_the_first_its_width() {
+        let long = "x".repeat(110);
+        let v = view(&["Data:", &long, "", "Events:", "  <none>"]);
+        assert_eq!(v.columns(140).unwrap().first.len(), 2, "not wrapped at half the width");
     }
 
     #[test]

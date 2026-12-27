@@ -6,6 +6,19 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+- Describe of every other kind has the pods' layout: what the object is and how
+  it does, its conditions and events beside it on a wide screen. Workloads show
+  their replicas, strategy, selector and containers; Jobs and CronJobs their
+  progress and schedule; Services and Ingresses their addresses, ports and
+  rules; nodes their versions, resources and taints; a claim its storage. Any
+  other object, CRDs included, shows its status first, then every other field.
+- A condition is coloured by what it means: `DiskPressure False` is good.
+
+### Fixed
+- Describe left out fields outside `spec`, `data` and `status`, such as a
+  Role's rules or a StorageClass's provisioner.
+
 ## [0.8.21] - 2026-12-27
 
 ### Changed

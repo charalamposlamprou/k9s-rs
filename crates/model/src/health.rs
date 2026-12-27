@@ -188,6 +188,26 @@ pub fn state_word(word: &str) -> Option<Health> {
     }
 }
 
+/// How a status condition is: most are good when `True`, `DiskPressure` and
+/// the like when `False`.
+pub fn condition_health(kind: &str, status: &str) -> Health {
+    // Said while it is so; its absence is the normal state.
+    let notice = matches!(kind, "Paused" | "Suspended" | "ScalingLimited" | "DisruptionTarget");
+    let trouble =
+        ["Pressure", "Unavailable", "Failure", "Failed", "Degraded", "Stalled", "Error", "Warning"]
+            .iter()
+            .any(|end| kind.ends_with(end));
+    match status {
+        "True" if notice => Health::Warn,
+        "True" if trouble => Health::Error,
+        "True" => Health::Ok,
+        "False" if notice || trouble => Health::Ok,
+        // A rollout under way.
+        "False" if matches!(kind, "Completed" | "Healthy") => Health::Warn,
+        _ => Health::Error,
+    }
+}
+
 fn ready_health(ready: &str) -> Health {
     if let Some((have, want)) = ready.split_once('/') {
         return match (have.trim().parse::<u64>(), want.trim().parse::<u64>()) {
@@ -347,6 +367,18 @@ mod tests {
         assert_eq!(state_word("Warning"), Some(Health::Warn));
         assert_eq!(state_word("Completed"), Some(Health::Done));
         assert_eq!(state_word("nginx"), None);
+    }
+
+    #[test]
+    fn conditions_that_are_good_when_false() {
+        assert_eq!(condition_health("Ready", "True"), Health::Ok);
+        assert_eq!(condition_health("Ready", "False"), Health::Error);
+        assert_eq!(condition_health("Ready", "Unknown"), Health::Error);
+        assert_eq!(condition_health("DiskPressure", "False"), Health::Ok);
+        assert_eq!(condition_health("DiskPressure", "True"), Health::Error);
+        assert_eq!(condition_health("ReplicaFailure", "True"), Health::Error);
+        assert_eq!(condition_health("ScalingLimited", "True"), Health::Warn);
+        assert_eq!(condition_health("Paused", "False"), Health::Ok);
     }
 
     #[test]
