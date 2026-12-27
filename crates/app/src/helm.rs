@@ -2,7 +2,8 @@
 //! and a revision's manifest, notes and values. Nothing here changes
 //! anything.
 
-use model::feed::{HelmDoc, HelmRelease};
+use model::feed::{HelmDoc, HelmRelease, Scope};
+use model::kinds::KindInfo;
 use model::table::{Row, Table};
 
 use crate::{App, Effect, HelmRef, Id, Source, TableView, TextKind, TextView, View};
@@ -18,7 +19,17 @@ impl App {
         let id = self.next_id();
         let columns = ["NAME", "NAMESPACE", "REVISION", "STATUS", "CHART", "APP VERSION", "AGE"];
         self.push_local(Source::Helm { namespace: namespace.clone(), id }, &columns);
-        vec![Effect::HelmReleases { id, namespace }]
+        self.follow_records(namespace, "owner=helm".into())
+    }
+
+    /// Reads the view just pushed, again whenever Helm's records change. The
+    /// watch sends their names only, never what is in them.
+    fn follow_records(&mut self, namespace: Option<String>, labels: String) -> Vec<Effect> {
+        let secrets = |k: &&KindInfo| k.group_matches("secrets");
+        let kind = self.registry.kinds().iter().find(secrets).cloned();
+        let scope = Scope { namespace, labels: Some(labels), fields: None };
+        let partial = kind.is_none();
+        self.follow(kind.map(|k| (k, scope)).into_iter().collect(), partial)
     }
 
     /// `enter` on a release: its revisions, newest first.
@@ -32,7 +43,7 @@ impl App {
             Source::HelmHistory { namespace: namespace.clone(), name: name.clone(), id },
             &columns,
         );
-        vec![Effect::HelmHistory { id, namespace, name }]
+        self.follow_records(Some(namespace), format!("owner=helm,name={name}"))
     }
 
     fn push_local(&mut self, source: Source, columns: &[&str]) {
@@ -48,7 +59,11 @@ impl App {
         self.resize_viewports();
     }
 
+    /// Releases or revisions, read the first time or again: the cursor,
+    /// scroll, sort, filter and marks stay.
     pub(crate) fn helm_event(&mut self, id: Id, result: Result<Vec<HelmRelease>, String>) {
+        self.follow_answered(id, result.is_ok());
+        let now = self.now;
         let Some(view) = self.stack.iter_mut().find_map(|v| match v {
             View::Table(t) => match &t.source {
                 Source::Helm { id: i, .. } | Source::HelmHistory { id: i, .. } if *i == id => {
@@ -60,14 +75,20 @@ impl App {
         }) else {
             return;
         };
-        view.loading = false;
+        let first = std::mem::take(&mut view.loading);
         let releases = match result {
             Ok(releases) => releases,
             Err(e) => {
-                self.flash_error(format!("helm: {e}"));
+                // What was read before stays, marked as not current.
+                view.stale_since.get_or_insert(now);
+                view.stale = Some(e.clone());
+                if first {
+                    self.flash_error(format!("helm: {e}"));
+                }
                 return;
             }
         };
+        (view.stale, view.stale_since) = (None, None);
         let history = matches!(view.source, Source::HelmHistory { .. });
         let newest_deployed =
             releases.iter().filter(|r| r.status == "deployed").map(|r| r.revision).max();
@@ -107,9 +128,15 @@ impl App {
                 row
             })
             .collect();
-        view.table.clear();
-        view.table.apply(rows, &[]);
-        if history {
+        let gone: Vec<String> = view
+            .table
+            .rows()
+            .filter(|old| !rows.iter().any(|r| r.uid == old.uid))
+            .map(|r| r.uid.clone())
+            .collect();
+        let sorted = view.table.total() > 0;
+        view.table.apply(rows, &gone);
+        if history && !sorted {
             view.table.sort_by(0);
             view.table.sort_by(0);
             view.table.top();

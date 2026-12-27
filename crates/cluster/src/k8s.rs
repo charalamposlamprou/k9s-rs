@@ -23,8 +23,9 @@ use model::feed::{
     Scope, Usage, WatchEvent, XrayNode,
 };
 use model::kinds::{KindInfo, Registry};
+use std::collections::HashMap;
 use std::path::Path;
-use std::sync::RwLock;
+use std::sync::{Mutex, RwLock};
 
 use crate::Cluster;
 
@@ -53,6 +54,22 @@ pub fn context_namespace(path: Option<&Path>, context: &str) -> Option<String> {
     named.context.as_ref()?.namespace.clone().filter(|ns| !ns.is_empty())
 }
 
+/// Lists objects with their metadata only.
+const METADATA_LIST: &str = "application/json;as=PartialObjectMetadataList;v=v1;g=meta.k8s.io";
+/// More new Helm records than this are read with one list.
+const HELM_NEW: usize = 10;
+
+fn not_found(e: &anyhow::Error) -> bool {
+    e.chain().any(
+        |c| matches!(c.downcast_ref::<kube::Error>(), Some(kube::Error::Api(s)) if s.code == 404),
+    )
+}
+
+fn record_version(record: &serde_json::Value) -> (&str, &str) {
+    let of = |key: &str| record["metadata"][key].as_str().unwrap_or_default();
+    (of("uid"), of("resourceVersion"))
+}
+
 pub struct KubeCluster {
     client: Client,
     info: ClusterInfo,
@@ -62,6 +79,9 @@ pub struct KubeCluster {
     namespace: String,
     /// The credential plugin the context's user runs, for error hints.
     plugin: Option<auth::Plugin>,
+    /// The list rows of Helm records read so far, by uid with the version
+    /// read: what is in a record is not kept.
+    helm: Mutex<HashMap<String, (String, HelmRelease)>>,
 }
 
 impl KubeCluster {
@@ -118,7 +138,14 @@ impl KubeCluster {
             user: ctx.user.unwrap_or_default(),
             server_version: String::new(),
         };
-        Ok(KubeCluster { client, info, namespace, registry: RwLock::default(), plugin })
+        Ok(KubeCluster {
+            client,
+            info,
+            namespace,
+            registry: RwLock::default(),
+            plugin,
+            helm: Mutex::default(),
+        })
     }
 
     /// The context's name, known without asking the server.
@@ -150,7 +177,9 @@ impl KubeCluster {
         self.get(&object).await
     }
 
-    /// Helm's records (Secrets labelled `owner=helm`), as list rows.
+    /// Helm's records (Secrets labelled `owner=helm`), as list rows. Records
+    /// are large and hardly change, so after the first time only their
+    /// metadata is listed, and the few that are new are read.
     async fn helm_records(
         &self,
         namespace: Option<&str>,
@@ -165,11 +194,70 @@ impl KubeCluster {
             selector.push_str(&format!(",name={name}"));
         }
         let uri = format!("{base}?labelSelector={}", watch::encode(&selector));
-        let records = self
-            .list_json(&uri)
-            .await
-            .map_err(|e| anyhow!("can't read Helm's records (secrets): {}", short_error(&e)))?;
-        Ok(records.iter().map(helm::summary).collect())
+        let cant =
+            |e: anyhow::Error| anyhow!("can't read Helm's records (secrets): {}", short_error(&e));
+        if self.helm.lock().is_ok_and(|seen| !seen.is_empty()) {
+            let request = http::Request::get(&uri)
+                .header(http::header::ACCEPT, METADATA_LIST)
+                .body(Vec::new())?;
+            let list: serde_json::Value =
+                self.client.request(request).await.map_err(|e| cant(e.into()))?;
+            let items = list["items"].as_array().cloned().unwrap_or_default();
+            let new: Vec<_> = items.iter().filter(|r| self.helm_seen(r).is_none()).collect();
+            if new.len() <= HELM_NEW {
+                let read = new.iter().map(|record| {
+                    let meta = &record["metadata"];
+                    let object = ObjectRef {
+                        kind: "secrets".into(),
+                        namespace: meta["namespace"].as_str().map(String::from),
+                        name: meta["name"].as_str().unwrap_or_default().into(),
+                    };
+                    async move { self.get(&object).await }
+                });
+                let mut records = Vec::new();
+                for read in futures::future::join_all(read).await {
+                    match read {
+                        Ok(record) => records.push(record),
+                        // Deleted since it was listed.
+                        Err(e) if not_found(&e) => {}
+                        Err(e) => return Err(cant(e)),
+                    }
+                }
+                let mut rows = self.helm_rows(records.iter());
+                let known: Vec<HelmRelease> = items
+                    .iter()
+                    .filter(|r| !new.contains(r))
+                    .filter_map(|r| self.helm_seen(r))
+                    .collect();
+                rows.extend(known);
+                return Ok(rows);
+            }
+        }
+        let records = self.list_json(&uri).await.map_err(cant)?;
+        Ok(self.helm_rows(records.iter()))
+    }
+
+    /// The row of a record read before at the same version.
+    fn helm_seen(&self, record: &serde_json::Value) -> Option<HelmRelease> {
+        let (uid, version) = record_version(record);
+        let seen = self.helm.lock().ok()?;
+        seen.get(uid).filter(|(v, _)| v == version).map(|(_, row)| row.clone())
+    }
+
+    /// Records just read, as rows, remembered.
+    fn helm_rows<'a>(
+        &self,
+        records: impl Iterator<Item = &'a serde_json::Value>,
+    ) -> Vec<HelmRelease> {
+        let rows = records.map(|record| {
+            let (uid, version) = record_version(record);
+            let row = helm::summary(record);
+            if let Ok(mut seen) = self.helm.lock() {
+                seen.insert(uid.into(), (version.into(), row.clone()));
+            }
+            row
+        });
+        rows.collect()
     }
 
     /// The namespace's (or every namespace's) objects Xray links, each list

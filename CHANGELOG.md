@@ -6,6 +6,14 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+- `:helm`, a release's revisions and Xray update by themselves when something
+  changes, keeping the cursor, scroll, sort, filter and marks. When the server
+  can't be read, what was shown stays, marked as not current.
+- Helm records already read aren't read again: only new ones are, so a refresh
+  costs little on clusters with many releases.
+- `r` in Xray reads again without blanking the tree, and works in `:helm`.
+
 ## [0.8.15] - 2026-12-27
 
 ### Added
