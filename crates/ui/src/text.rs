@@ -9,28 +9,52 @@ use ratatui::text::{Line, Span};
 use crate::theme::Theme;
 use unicode_width::UnicodeWidthStr;
 
-pub fn lines<'a>(view: &'a TextView, rows: usize, width: usize, theme: &Theme) -> Vec<Line<'a>> {
+pub fn lines(view: &TextView, rows: usize, width: usize, theme: &Theme) -> Vec<Line<'static>> {
     if view.loading {
         return vec![Line::styled(" Loading…", Theme::fg(theme.dim))];
     }
     if let Some(e) = &view.error {
         return vec![Line::styled(format!(" {e}"), Theme::fg(theme.error))];
     }
-    if let Some(columns) = view.columns(width.saturating_sub(1)) {
+    let width = width.saturating_sub(1);
+    if let Some(columns) = view.columns(width) {
         return column_lines(view, &columns, rows, theme);
     }
-    view.shown_lines(view.scroll, rows)
-        .into_iter()
-        .map(|line| match view.kind {
+    let pieces = view.window(view.scroll, rows, width);
+    pieces.iter().map(|p| piece_line(view, p, theme)).collect()
+}
+
+/// A line, or a piece of a wrapped one, in the colours of its kind of text.
+fn piece_line(view: &TextView, piece: &Piece, theme: &Theme) -> Line<'static> {
+    let styled = |line: &str| {
+        let line = match view.kind {
             TextKind::Describe => describe_line(line, theme),
-            TextKind::Yaml => yaml_line(line, theme),
-            TextKind::Help => help_line(line, theme),
+            TextKind::Yaml | TextKind::Helm => yaml_line(line, theme),
+            TextKind::Help | TextKind::Config | TextKind::WhatsNew => help_line(line, theme),
             TextKind::Explain => explain_line(line, theme),
-            TextKind::Helm => yaml_line(line, theme),
-            TextKind::Config | TextKind::WhatsNew => help_line(line, theme),
             TextKind::Drift => drift_line(line, theme),
-        })
-        .collect()
+        };
+        let spans = line.spans.into_iter();
+        let spans: Vec<_> = spans.map(|s| Span::styled(s.content.into_owned(), s.style)).collect();
+        Line::from(spans).style(line.style)
+    };
+    if !piece.wrapped {
+        return styled(&piece.text);
+    }
+    // The rest of a line looks as its end does.
+    let whole = styled(&view.lines[piece.line]);
+    let text = Line::from(format!(" {}", piece.text)).style(whole.style);
+    match (view.kind, whole.spans.last()) {
+        // But for state words, coloured one by one.
+        (TextKind::Explain | TextKind::Describe, _) if whole.style == Style::default() => {
+            let mut spans = vec![Span::raw(" ")];
+            spans.extend(words(&piece.text, theme));
+            let own = |s: Span<'_>| Span::styled(s.content.into_owned(), s.style);
+            Line::from(spans.into_iter().map(own).collect::<Vec<_>>())
+        }
+        (_, Some(end)) => text.patch_style(end.style),
+        _ => text,
+    }
 }
 
 /// A describe, its columns side by side.

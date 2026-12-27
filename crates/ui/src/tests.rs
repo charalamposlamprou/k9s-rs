@@ -877,3 +877,63 @@ mod keys {
         assert!(!text(&render(&app)).contains("<ctrl-z>"), "nor faults to filter");
     }
 }
+
+/// Every text shows its long lines in full, wrapped, and scrolls to the end.
+mod wrapped {
+    use app::keys::{Code, Key};
+    use app::{App, Effect, Event};
+
+    use crate::testing::{chars, demo_with, press, render, text};
+
+    const MESSAGE: &str = "MountVolume.SetUp failed for volume \"kube-api-access-jxdj7\" : failed \
+                           to sync configmap cache: timed out waiting for the condition";
+
+    /// The explain of a pod, with these lines.
+    fn explain(width: u16, height: u16, lines: &str) -> App {
+        let (mut app, _) = demo_with(width, height);
+        let effects = app.update(Event::Key(Key::char('X')));
+        let [Effect::Explain { id, .. }] = effects.as_slice() else { panic!("{effects:?}") };
+        app.update(Event::Text(*id, Ok(lines.into())));
+        app
+    }
+
+    #[test]
+    fn explain_80x24() {
+        let app = explain(
+            80,
+            24,
+            &format!(
+                "explain pod/web-1 · 1 finding\nPod/web-1 is Running on node kind-worker, 1/1 ready\n\n\
+                 Containers (1)\n  ✗ container web is crash-looping: the last run was killed by its \
+                 liveness probe after 30 s\n      last output: a line of output long enough to need \
+                 a second row of the screen\n\nRecent evidence (warning events, last hour, UTC)\n  \
+                 11:29:11  FailedMount  pod/web-1  {MESSAGE}"
+            ),
+        );
+        insta::assert_snapshot!(text(&render(&app)));
+    }
+
+    #[test]
+    fn the_last_words_of_the_last_line_can_be_reached() {
+        let lines: Vec<String> = (0..30).map(|i| format!("  {i:02}  {MESSAGE}")).collect();
+        let mut app = explain(80, 24, &format!("{}\n  the very end", lines.join("\n")));
+        assert!(!text(&render(&app)).contains("the very end"));
+        app.update(Event::Key(Key::new(Code::End)));
+        let screen = text(&render(&app));
+        assert!(screen.contains("the very end") && screen.contains("condition"), "{screen}");
+        app.update(Event::Key(Key::new(Code::Up)));
+        assert!(!text(&render(&app)).contains("the very end"), "one row up, not lost past the end");
+    }
+
+    #[test]
+    fn yaml_wraps_and_a_search_does_too() {
+        let (mut app, fake) = demo_with(80, 24);
+        let effects = app.update(Event::Key(Key::char('y')));
+        let [Effect::Yaml { id, .. }] = effects.as_slice() else { panic!("{effects:?}") };
+        app.update(Event::Text(*id, Ok(format!("kind: Event\nmessage: {MESSAGE}\nreason: x"))));
+        assert!(text(&render(&app)).contains("condition"));
+        press(&mut app, &fake, &chars("/message"));
+        let screen = text(&render(&app));
+        assert!(screen.contains("condition") && !screen.contains("reason: x"), "{screen}");
+    }
+}

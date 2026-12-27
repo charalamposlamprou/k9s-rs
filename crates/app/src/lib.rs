@@ -611,6 +611,7 @@ pub struct TextView {
     pub helm: Option<HelmRef>,
     /// The Argo CD app a drift document is about.
     pub app: Option<ObjectRef>,
+    rows: pod_text::Rows,
 }
 
 /// A Helm revision's document: which, and whether values are shown as
@@ -640,6 +641,7 @@ impl TextView {
             shown: None,
             helm: None,
             app: None,
+            rows: Default::default(),
         }
     }
 
@@ -667,9 +669,11 @@ impl TextView {
     /// New lines for the same document: the search and the scroll stay.
     pub(crate) fn replace_lines(&mut self, lines: Vec<String>) {
         self.lines = lines;
+        self.rows = Default::default();
         let (filter, scroll) = (std::mem::take(&mut self.filter), self.scroll);
         self.set_filter(&filter);
-        self.scroll = scroll.min(self.shown_len().saturating_sub(1));
+        // Past the end of a shorter text, drawing stops at its last rows.
+        self.scroll = scroll;
     }
 
     fn set_filter(&mut self, text: &str) {
@@ -3005,6 +3009,7 @@ impl App {
             shown: None,
             helm: None,
             app: None,
+            rows: Default::default(),
         }));
         match kind {
             TextKind::Describe => vec![Effect::Describe { id, object, decode: false }],
@@ -3053,6 +3058,7 @@ impl App {
             shown: None,
             helm: None,
             app: None,
+            rows: Default::default(),
         }));
     }
 

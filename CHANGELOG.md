@@ -6,6 +6,11 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+- Long lines wrap in explain, YAML, Helm documents, diffs, the config and the
+  release notes, as they did in describe. They were cut at the window's edge,
+  with no way to see the rest.
+
 ## [0.8.32] - 2026-12-27
 
 ### Fixed
