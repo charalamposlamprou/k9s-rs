@@ -6,6 +6,7 @@ mod access;
 pub mod actions;
 mod argo;
 mod counts;
+mod crds;
 pub mod docs;
 mod follow;
 pub mod guard;
@@ -81,6 +82,8 @@ pub enum Event {
     Metrics(Id, Option<Vec<Metric>>),
     /// What `ctrl-l` would roll back to, or why it can't.
     RollbackPlan(Id, Result<Rollback, String>),
+    /// What rolling a Helm release back would change, or why it can't be.
+    HelmRollbackPlan(Id, Result<model::feed::HelmRollback, String>),
     History(Id, Result<Vec<model::feed::Revision>, String>),
     /// The Argo CD app managing the object a dialog is about.
     ManagedBy(Id, Option<model::feed::ManagedBy>),
@@ -288,6 +291,19 @@ pub enum Effect {
     Trigger {
         id: Id,
         object: ObjectRef,
+    },
+    /// Work out a Helm release's rollback, for the dialog.
+    HelmRollbackPlan {
+        id: Id,
+        namespace: String,
+        name: String,
+        revision: i64,
+    },
+    HelmRollback {
+        id: Id,
+        namespace: String,
+        name: String,
+        plan: model::feed::HelmRollback,
     },
     /// Work out a Deployment's rollback, for the dialog.
     RollbackPlan {
@@ -994,6 +1010,8 @@ pub struct App {
     node_pods: HashMap<Id, nodes::NodePods>,
     /// Helm and Xray views on the stack, and the watches that keep them live.
     follows: Vec<follow::Follow>,
+    /// The watch that says which kinds the cluster has.
+    crds: crds::Crds,
     /// A managed-by lookup for the open dialog: (id, whether it deletes).
     pending_managed: Option<(Id, bool)>,
     /// The first discovery failed; it is tried again every `RETRY_TICKS`.
@@ -1010,6 +1028,8 @@ pub struct App {
     pending_can_i: Option<(Id, String, String)>,
     /// A rollback plan request for `ctrl-l`: (id, the deployment).
     pending_rollback: Option<(Id, ObjectRef)>,
+    /// The same for a Helm release.
+    pending_helm_rollback: Option<Id>,
     /// A ports request for `shift-f`: (id, namespace, pod).
     pending_ports: Option<(Id, String, String, bool)>,
     ticks: u64,
@@ -1065,6 +1085,7 @@ impl App {
             pending_workload: None,
             pending_ports: None,
             pending_rollback: None,
+            pending_helm_rollback: None,
             pending_can_i: None,
             start_fallback: false,
             retrying: false,
@@ -1074,6 +1095,7 @@ impl App {
             pending_managed: None,
             node_pods: HashMap::new(),
             follows: Vec::new(),
+            crds: crds::Crds::default(),
             compact: false,
             fullscreen: false,
             history: Vec::new(),
@@ -1154,6 +1176,7 @@ impl App {
                 effects.extend(self.ask_counts());
                 effects.extend(self.pulse_tick());
                 effects.extend(self.follow_tick());
+                effects.extend(self.crds_tick());
                 if let Some(context) = &self.connect_retry
                     && self.ticks.is_multiple_of(RETRY_TICKS)
                 {
@@ -1202,14 +1225,16 @@ impl App {
                         .split_whitespace()
                         .next()
                         .is_some_and(|w| self.registry.resolve(w).is_some());
+                    let mut effects = self.crds_discovered();
                     if self.start_fallback && known && self.crumbs() == ["pods"] {
                         self.start_fallback = false;
-                        return self.command(&view);
+                        effects.extend(self.command(&view));
                     }
-                    return vec![];
+                    return effects;
                 }
                 self.discovered = true;
-                let mut effects = self.command(&view);
+                let mut effects = self.crds_discovered();
+                effects.extend(self.command(&view));
                 // A first view that names nothing still opens something.
                 if self.stack.is_empty() {
                     self.start_fallback = true;
@@ -1218,6 +1243,7 @@ impl App {
                 effects
             }
             Event::Discovered(Err(e)) => {
+                self.crds_undiscovered();
                 // Not connected yet (credentials, say): try again every few
                 // seconds, the reason kept on screen until it works.
                 if !self.discovered
@@ -1339,6 +1365,11 @@ impl App {
                 self.guard_dialog();
                 effects
             }
+            Event::HelmRollbackPlan(id, result) => {
+                self.helm_rollback_plan_event(id, result);
+                self.guard_dialog();
+                vec![]
+            }
             Event::ManagedBy(id, managed) => {
                 self.managed_event(id, managed);
                 vec![]
@@ -1425,15 +1456,13 @@ impl App {
                     hints
                 }
                 Source::HelmHistory { .. } => {
-                    vec![
-                        ("m", "Manifest"),
-                        ("n", "Notes"),
-                        ("v", "Values"),
-                        ("D", "Compare"),
-                        ("c", "Copy revision"),
-                        ("space", "Mark"),
-                        ("r", "Refresh"),
-                    ]
+                    let mut hints =
+                        vec![("m", "Manifest"), ("n", "Notes"), ("v", "Values"), ("D", "Compare")];
+                    if !self.readonly && App::helm_older_revision(t).is_some() {
+                        hints.push(("ctrl-l", "Rollback"));
+                    }
+                    hints.extend([("c", "Copy revision"), ("space", "Mark"), ("r", "Refresh")]);
+                    hints
                 }
                 Source::Containers { purpose, .. } => {
                     let enter = match purpose {
@@ -1898,6 +1927,9 @@ impl App {
             (Code::Char('l'), true) if view_is_deployments(&view.source) => {
                 return self.ask_rollback();
             }
+            (Code::Char('l'), true) if matches!(view.source, Source::HelmHistory { .. }) => {
+                return self.ask_helm_rollback();
+            }
             (Code::Char('r'), false)
                 if matches!(view.source, Source::Helm { .. } | Source::HelmHistory { .. }) =>
             {
@@ -2266,6 +2298,10 @@ impl App {
             _ => {}
         }
         let Some(kind) = self.registry.resolve(word).cloned() else {
+            if let Some(discover) = self.discover_for(input) {
+                self.flash_info(format!("Asking the cluster for {word}…"));
+                return vec![discover];
+            }
             self.flash_error(format!("no resource named {word:?}"));
             return vec![];
         };
@@ -2610,13 +2646,14 @@ impl App {
                 };
                 let pods =
                     r.pods.map_or("-".to_string(), |(ready, want)| format!("{ready}/{want}"));
-                let state = if r.current { "◆ current" } else { "old" };
+                let state = r.role.as_deref().unwrap_or(if r.current { "current" } else { "old" });
+                let state = if r.current { format!("◆ {state}") } else { state.to_string() };
                 let n = r.revision.to_string();
                 let mut row = Row::new(
                     n.clone(),
                     namespace.clone(),
                     n.clone(),
-                    vec![n, String::new(), images, pods, state.into()],
+                    vec![n, String::new(), images, pods, state],
                 );
                 row.created = r.created;
                 row
@@ -3170,6 +3207,7 @@ impl App {
     /// Every watch behind the views from the start, with new ids.
     fn watch_again(&mut self) -> Vec<Effect> {
         let mut effects = self.follow_again();
+        effects.extend(self.watch_crds_again());
         for view in &mut self.stack {
             if let View::Table(t) = view {
                 effects.extend(t.watch_again(&mut self.next_id));
@@ -3294,7 +3332,10 @@ impl App {
     // ----- cluster events -----
 
     fn watch_event(&mut self, id: Id, event: WatchEvent) -> Vec<Effect> {
-        if self.node_pods_event(id, &event) || self.follow_event(id, &event) {
+        if self.node_pods_event(id, &event)
+            || self.follow_event(id, &event)
+            || self.crds_event(id, &event)
+        {
             return vec![];
         }
         let event = match self.pulse_event(id, event) {
@@ -3444,6 +3485,7 @@ impl App {
         self.counts.clear(next);
         // Another cluster: nothing here to come back to.
         self.trail.clear();
+        self.crds = Default::default();
         let mut effects = self.clear_stack();
         effects.push(Effect::SwitchContext(name));
         effects
@@ -3607,7 +3649,8 @@ fn container_names(table: &Table) -> Vec<String> {
 
 fn view_has_history(source: &Source) -> bool {
     matches!(source, Source::Kind { kind, .. }
-        if kind.group == "apps" && matches!(kind.plural.as_str(), "deployments" | "statefulsets" | "daemonsets"))
+        if (kind.group == "apps" && matches!(kind.plural.as_str(), "deployments" | "statefulsets" | "daemonsets"))
+            || (kind.group == "argoproj.io" && kind.plural == "rollouts"))
 }
 
 fn view_is_pvcs(source: &Source) -> bool {
@@ -3746,7 +3789,8 @@ const HELP: [(&str, HelpFirst, &[&str]); 3] = [
             "  u  r           on a node: cordon or uncordon; drain",
             "  t              on a cronjob: run it now (asks first)",
             "  ctrl-l         on a deployment: roll back to the revision before",
-            "  h              on a deployment, statefulset, daemonset: its revisions",
+            "                 on a Helm release's revision: roll back to it (runs helm)",
+            "  h              on a deployment, statefulset, daemonset, rollout: its revisions",
             "  x              xray: how the object relates, as a tree (:xray <kind> [ns|all])",
             "  h              on an Argo CD app: what it deployed; c, C copy compare, commit links",
             "  D              on an app's resource: what changed outside git (also :diff)",

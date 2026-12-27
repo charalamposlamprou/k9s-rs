@@ -135,9 +135,9 @@ mod table {
         assert_eq!(b[(x, y)].bg, Color::Indexed(214), "current crumb orange");
         assert_eq!(b[(x, y)].fg, Color::Black);
 
-        let mut app = demo_app(80, 24);
-        keys(&mut app, ":nope");
-        app.update(Event::Key(Key::new(Code::Enter)));
+        let (mut app, fake) = crate::testing::demo_with(80, 24);
+        crate::testing::press(&mut app, &fake, &crate::testing::chars(":nope"));
+        crate::testing::press(&mut app, &fake, &[Key::new(Code::Enter)]);
         let t = text(&render(&app));
         assert!(
             t.lines().last().unwrap().trim_end().ends_with("no resource named \"nope\""),
@@ -593,6 +593,18 @@ mod dialog {
         let (mut app, fake) = demo_with(80, 24);
         press(&mut app, &fake, &chars(":deploy"));
         press(&mut app, &fake, &[Key::new(app::keys::Code::Enter), Key::char('s')]);
+        insta::assert_snapshot!(text(&render(&app)));
+    }
+
+    #[test]
+    fn helm_rollback_80x24() {
+        let (mut app, fake) = demo_with(80, 24);
+        press(&mut app, &fake, &chars(":helm"));
+        let enter = Key::new(app::keys::Code::Enter);
+        press(&mut app, &fake, &[enter]);
+        press(&mut app, &fake, &[enter]);
+        press(&mut app, &fake, &chars("G"));
+        press(&mut app, &fake, &[Key::ctrl('l')]);
         insta::assert_snapshot!(text(&render(&app)));
     }
 

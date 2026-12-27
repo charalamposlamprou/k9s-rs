@@ -6,6 +6,7 @@ mod describe;
 mod discovery;
 mod explain;
 mod helm;
+mod helm_cli;
 mod log_pods;
 mod logs;
 mod quantity;
@@ -20,8 +21,8 @@ use kube::Client;
 use kube::config::{Config, KubeConfigOptions, Kubeconfig};
 use model::feed::{
     Access, AccessCheck, AppResources, ArgoDeploy, ArgoOp, ClusterInfo, Explained, HelmDoc,
-    HelmRelease, LogEvent, LogPod, LogRequest, ManagedBy, Metric, MetricsOf, ObjectRef, Revision,
-    Rollback, Scope, Usage, WatchEvent, XrayNode,
+    HelmRelease, HelmRollback, LogEvent, LogPod, LogRequest, ManagedBy, Metric, MetricsOf,
+    ObjectRef, Revision, Rollback, Scope, Usage, WatchEvent, XrayNode,
 };
 use model::kinds::{KindInfo, Registry};
 use std::collections::HashMap;
@@ -91,6 +92,9 @@ fn address_of(kubeconfig: &Kubeconfig, context: &str) -> Option<Address> {
         ),
     })
 }
+
+/// Longer than the five minutes `helm` gives its hooks by itself.
+const HELM_PATIENCE: std::time::Duration = std::time::Duration::from_secs(6 * 60);
 
 pub struct KubeCluster {
     client: Client,
@@ -203,6 +207,38 @@ impl KubeCluster {
             name: service.into(),
         };
         self.get(&object).await
+    }
+
+    /// Runs `ask` with this cluster's `helm` and server, where it may block.
+    async fn with_helm<T: Send + 'static>(
+        &self,
+        ask: impl FnOnce(helm_cli::HelmCli<'_>, &str) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let (kubeconfig, context) = (self.kubeconfig.clone(), self.info.context.clone());
+        let server = self.address.as_ref().map(|a| a.server.clone()).unwrap_or_default();
+        let run = move || {
+            let kubeconfig = kubeconfig.as_deref();
+            ask(helm_cli::HelmCli { kubeconfig, context: &context, search: None }, &server)
+        };
+        tokio::task::spawn_blocking(run).await?
+    }
+
+    /// One revision of a release, decoded.
+    async fn helm_revision(
+        &self,
+        namespace: &str,
+        name: &str,
+        revision: i64,
+    ) -> Result<serde_json::Value> {
+        let uri =
+            format!("/api/v1/namespaces/{namespace}/secrets/sh.helm.release.v1.{name}.v{revision}");
+        let request = http::Request::get(uri).body(Vec::new())?;
+        let wait = std::time::Duration::from_secs(5);
+        let secret: serde_json::Value = tokio::time::timeout(wait, self.client.request(request))
+            .await
+            .context("reading the record timed out")?
+            .with_context(|| format!("reading {name} revision {revision}"))?;
+        helm::decode(&secret)
     }
 
     /// Helm's records (Secrets labelled `owner=helm`), as list rows. Records
@@ -818,8 +854,43 @@ fn timestamp(v: &serde_json::Value) -> Option<i64> {
     v.as_str()?.parse::<k8s_openapi::jiff::Timestamp>().ok().map(|t| t.as_second())
 }
 
+/// A Deployment's revision number, or its ReplicaSet's.
 fn revision(object: &serde_json::Value) -> Option<i64> {
-    object["metadata"]["annotations"]["deployment.kubernetes.io/revision"].as_str()?.parse().ok()
+    annotated(object, "deployment.kubernetes.io/revision")
+}
+
+fn annotated(object: &serde_json::Value, name: &str) -> Option<i64> {
+    object["metadata"]["annotations"][name].as_str()?.parse().ok()
+}
+
+/// A Deployment's or a Rollout's revisions, one for each of its ReplicaSets.
+fn set_revisions(owner: &serde_json::Value, sets: &[serde_json::Value]) -> Vec<Revision> {
+    let rollout = owner["kind"] == "Rollout";
+    // Each by its own: a Rollout made from a Deployment has the other's too.
+    let revision = |object: &serde_json::Value| match rollout {
+        true => annotated(object, "rollout.argoproj.io/revision"),
+        false => revision(object),
+    };
+    let latest = revision(owner);
+    let of = |set: &serde_json::Value| {
+        let revision = revision(set)?;
+        let role = rollout.then(|| xray::pod_role(owner, &set["metadata"]["labels"]));
+        Some(Revision {
+            revision,
+            created: timestamp(&set["metadata"]["creationTimestamp"]),
+            images: images(&set["spec"]["template"]),
+            pods: Some((
+                set["status"]["readyReplicas"].as_i64().unwrap_or(0),
+                set["spec"]["replicas"].as_i64().unwrap_or(0),
+            )),
+            current: match role {
+                Some(role) => matches!(role, "stable" | "active"),
+                None => Some(revision) == latest,
+            },
+            role: role.map(String::from),
+        })
+    };
+    sets.iter().filter_map(of).collect()
 }
 
 /// The ReplicaSet with the highest revision below the Deployment's.
@@ -1207,27 +1278,11 @@ impl Cluster for KubeCluster {
         doc: HelmDoc,
         reveal: bool,
     ) -> Result<String> {
-        let uri =
-            format!("/api/v1/namespaces/{namespace}/secrets/sh.helm.release.v1.{name}.v{revision}");
-        let request = http::Request::get(uri).body(Vec::new())?;
-        let wait = std::time::Duration::from_secs(5);
-        let secret: serde_json::Value = tokio::time::timeout(wait, self.client.request(request))
-            .await
-            .context("reading the record timed out")?
-            .with_context(|| format!("reading {name} revision {revision}"))?;
-        let release = helm::decode(&secret)?;
+        let release = self.helm_revision(namespace, name, revision).await?;
         match doc {
             HelmDoc::Compare { from } => {
-                let uri = format!(
-                    "/api/v1/namespaces/{namespace}/secrets/sh.helm.release.v1.{name}.v{from}"
-                );
-                let request = http::Request::get(uri).body(Vec::new())?;
-                let older: serde_json::Value =
-                    tokio::time::timeout(wait, self.client.request(request))
-                        .await
-                        .context("reading the record timed out")?
-                        .with_context(|| format!("reading {name} revision {from}"))?;
-                Ok(helm::compare(&helm::decode(&older)?, &release, reveal))
+                let older = self.helm_revision(namespace, name, from).await?;
+                Ok(helm::compare(&older, &release, reveal))
             }
             HelmDoc::Manifest => Ok(helm::manifest(&release, reveal)),
             HelmDoc::Notes => Ok(helm::notes(&release, reveal)),
@@ -1291,26 +1346,8 @@ impl Cluster for KubeCluster {
         let object = self.get(workload).await?;
         let ns = object["metadata"]["namespace"].as_str().unwrap_or_default().to_string();
         let mut revisions = match object["kind"].as_str() {
-            Some("Deployment") => {
-                let current = revision(&object);
-                self.replica_sets(&object)
-                    .await?
-                    .iter()
-                    .filter_map(|rs| {
-                        let n = revision(rs)?;
-                        let s = &rs["status"];
-                        Some(Revision {
-                            revision: n,
-                            created: timestamp(&rs["metadata"]["creationTimestamp"]),
-                            images: images(&rs["spec"]["template"]),
-                            pods: Some((
-                                s["readyReplicas"].as_i64().unwrap_or(0),
-                                rs["spec"]["replicas"].as_i64().unwrap_or(0),
-                            )),
-                            current: Some(n) == current,
-                        })
-                    })
-                    .collect::<Vec<_>>()
+            Some("Deployment" | "Rollout") => {
+                set_revisions(&object, &self.replica_sets(&object).await?)
             }
             Some(kind @ ("StatefulSet" | "DaemonSet")) => {
                 let uid = object["metadata"]["uid"].clone();
@@ -1345,11 +1382,14 @@ impl Cluster for KubeCluster {
                             images: images(&r["data"]["spec"]["template"]),
                             pods: None,
                             current,
+                            role: None,
                         })
                     })
                     .collect()
             }
-            _ => anyhow::bail!("only deployments, statefulsets and daemonsets have revisions"),
+            _ => anyhow::bail!(
+                "only deployments, statefulsets, daemonsets and rollouts have revisions"
+            ),
         };
         revisions.sort_by_key(|r| std::cmp::Reverse(r.revision));
         Ok(revisions)
@@ -1619,6 +1659,46 @@ impl Cluster for KubeCluster {
         rollback_plan(&deploy, &sets)
     }
 
+    async fn helm_rollback_plan(
+        &self,
+        namespace: &str,
+        name: &str,
+        revision: i64,
+    ) -> Result<HelmRollback> {
+        self.with_helm(|helm, server| helm.ready(server).map(|_| ())).await?;
+        let all = self.helm_history(namespace, name).await?;
+        let find = |r: Option<&HelmRelease>| r.cloned().context("the release has no such revision");
+        let newest = find(all.iter().max_by_key(|r| r.revision))?;
+        let target = find(all.iter().find(|r| r.revision == revision))?;
+        let now = self.helm_revision(namespace, name, newest.revision).await?;
+        let then = self.helm_revision(namespace, name, revision).await?;
+        Ok(HelmRollback {
+            newest: newest.revision,
+            status: newest.status,
+            revision,
+            charts: (newest.chart, target.chart),
+            changes: helm::changes(&now, &then),
+        })
+    }
+
+    async fn helm_rollback(&self, namespace: &str, name: &str, plan: &HelmRollback) -> Result<()> {
+        // Listed again: only what was shown is confirmed.
+        let all = self.helm_history(namespace, name).await?;
+        let newest = all.iter().map(|r| r.revision).max();
+        anyhow::ensure!(
+            newest == Some(plan.newest),
+            "{name} has another newest revision by now: nothing changed"
+        );
+        let (namespace, name, revision) = (namespace.to_string(), name.to_string(), plan.revision);
+        self.with_helm(move |helm, server| {
+            let program = helm.ready(server)?;
+            let done = helm.rollback(&program, &namespace, &name, revision, HELM_PATIENCE);
+            tracing::info!("helm rollback {namespace}/{name} {revision}: ok {}", done.is_ok());
+            done
+        })
+        .await
+    }
+
     async fn rollback(&self, deployment: &ObjectRef, plan: &Rollback) -> Result<()> {
         let mut deploy = self.get(deployment).await?;
         let sets = self.replica_sets(&deploy).await?;
@@ -1803,6 +1883,41 @@ mod tests {
         assert_ne!(at(6443, "QUFB"), at(6443, "QkJC"), "the same port by chance");
         // Its context is gone: nothing to go to.
         assert_eq!(address_of(&config(6443, "QUFB"), "other"), None);
+    }
+
+    #[test]
+    fn a_rollouts_revisions_say_what_each_is_to_it() {
+        use serde_json::json;
+        let set = |n: i64, hash: &str, pods: i64| {
+            json!({"metadata": {"labels": {"rollouts-pod-template-hash": hash},
+                                "annotations": {"rollout.argoproj.io/revision": n.to_string()}},
+                   "spec": {"replicas": pods, "template": {"spec": {"containers": [{"image": format!("web:{n}")}]}}},
+                   "status": {"readyReplicas": pods}})
+        };
+        let sets = [set(1, "aaa", 0), set(2, "bbb", 2), set(3, "ccc", 1), json!({"metadata": {}})];
+        let states = |rollout: serde_json::Value| -> Vec<_> {
+            let all = set_revisions(&rollout, &sets);
+            all.into_iter().map(|r| (r.revision, r.role.unwrap(), r.current)).collect()
+        };
+        let canary = json!({"kind": "Rollout", "metadata": {"annotations": {"rollout.argoproj.io/revision": "3"}},
+            "spec": {"strategy": {"canary": {}}}, "status": {"stableRS": "bbb", "currentPodHash": "ccc"}});
+        let want = |a: &str, b: &str, c: &str| {
+            vec![(1, a.to_string(), false), (2, b.to_string(), true), (3, c.to_string(), false)]
+        };
+        assert_eq!(states(canary), want("old", "stable", "canary"));
+        let blue_green = json!({"kind": "Rollout", "spec": {"strategy": {"blueGreen": {}}},
+            "status": {"blueGreen": {"activeSelector": "bbb"}, "currentPodHash": "ccc"}});
+        assert_eq!(states(blue_green), want("old", "active", "preview"));
+        // Made from a Deployment's YAML, it has that one's annotation too,
+        // and so has each of its ReplicaSets.
+        let mut copied = sets.clone();
+        for set in &mut copied[..3] {
+            set["metadata"]["annotations"]["deployment.kubernetes.io/revision"] = json!("7");
+        }
+        let all = set_revisions(&json!({"kind": "Rollout"}), &copied);
+        assert_eq!(all.iter().map(|r| r.revision).collect::<Vec<_>>(), [1, 2, 3]);
+        let first = &set_revisions(&json!({"kind": "Rollout"}), &sets)[1];
+        assert_eq!((first.images.clone(), first.pods), (vec!["web:2".to_string()], Some((2, 2))));
     }
 
     #[test]

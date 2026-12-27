@@ -5,6 +5,8 @@
 //! description and time; manifests, notes and values are decoded for the
 //! view that asks and are masked unless revealed. Nothing here is logged.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use std::io::Read as _;
 use std::sync::LazyLock;
 
@@ -216,22 +218,6 @@ pub fn compare(a: &Value, b: &Value, reveal: bool) -> String {
     }
 
     // The manifest, by object.
-    let objects = |release: &Value, reveal: bool| -> Vec<(String, String)> {
-        let text = manifest(release, reveal);
-        split_docs(&text)
-            .into_iter()
-            .filter_map(|doc| {
-                let v: Value = yaml_serde::from_str(doc).ok()?;
-                let kind = v["kind"].as_str()?;
-                let name = v["metadata"]["name"].as_str()?;
-                let ns = v["metadata"]["namespace"]
-                    .as_str()
-                    .map(|n| format!("{n}/"))
-                    .unwrap_or_default();
-                Some((format!("{kind} {ns}{name}"), doc.trim_matches('\n').to_string()))
-            })
-            .collect()
-    };
     let (raw_a, raw_b) = (objects(a, true), objects(b, true));
     let (shown_a, shown_b) = (objects(a, reveal), objects(b, reveal));
     let mut keys: Vec<&String> = raw_a.iter().chain(&raw_b).map(|(k, _)| k).collect();
@@ -268,6 +254,68 @@ pub fn compare(a: &Value, b: &Value, reveal: bool) -> String {
         out.push("No differences.".into());
     }
     out.join("\n")
+}
+
+/// The manifest's objects, each as `Kind namespace/name` and its YAML.
+fn objects(release: &Value, reveal: bool) -> Vec<(String, String)> {
+    let text = manifest(release, reveal);
+    split_docs(&text)
+        .into_iter()
+        .filter_map(|doc| {
+            let v: Value = yaml_serde::from_str(doc).ok()?;
+            let kind = v["kind"].as_str()?;
+            let name = v["metadata"]["name"].as_str()?;
+            let ns =
+                v["metadata"]["namespace"].as_str().map(|n| format!("{n}/")).unwrap_or_default();
+            Some((format!("{kind} {ns}{name}"), doc.trim_matches('\n').to_string()))
+        })
+        .collect()
+}
+
+/// How many values and which objects differ between two releases, in a line
+/// each, for a question. Never a value.
+pub fn changes(a: &Value, b: &Value) -> Vec<String> {
+    /// The most objects named.
+    const NAMED: usize = 3;
+    let flat = |v: &Value| {
+        let mut flat = Vec::new();
+        flatten("", v, &mut flat);
+        BTreeMap::from_iter(flat)
+    };
+    let differ = |a: &BTreeMap<String, String>, b: &BTreeMap<String, String>| -> Vec<String> {
+        let keys: BTreeSet<&String> = a.keys().chain(b.keys()).collect();
+        keys.into_iter().filter(|k| a.get(*k) != b.get(*k)).cloned().collect()
+    };
+    let values = differ(&flat(&a["config"]), &flat(&b["config"])).len();
+    let (old, new) = (BTreeMap::from_iter(objects(a, true)), BTreeMap::from_iter(objects(b, true)));
+    let changed = differ(&old, &new);
+    let mut out = Vec::new();
+    match values {
+        0 => {}
+        1 => out.push("1 value changes".into()),
+        n => out.push(format!("{n} values change")),
+    }
+    if !changed.is_empty() {
+        let named = changed.iter().take(NAMED).map(|k| match (old.get(k), new.get(k)) {
+            (None, _) => format!("{k} (added)"),
+            (_, None) => format!("{k} (removed)"),
+            _ => k.clone(),
+        });
+        let named = named.collect::<Vec<_>>().join(", ");
+        let count = match changed.len() {
+            1 => "1 object changes".into(),
+            n => format!("{n} objects change"),
+        };
+        let more = match changed.len().saturating_sub(NAMED) {
+            0 => String::new(),
+            n => format!(" and {n} more"),
+        };
+        out.push(format!("{count}: {named}{more}"));
+    }
+    if out.is_empty() {
+        out.push("nothing differs between the two".into());
+    }
+    out
 }
 
 /// Leaves by dotted path (`db.password`), lists by index (`args[1]`).
@@ -757,5 +805,22 @@ mod tests {
         assert_eq!(v["env"][0]["value"], MASK);
         assert_eq!(v["env"][1]["value"], "debug");
         assert_eq!(v["args"], json!(["--token", MASK, "--verbose"]));
+    }
+
+    #[test]
+    fn changes_count_values_and_name_objects_but_show_no_value() {
+        let (a, mut b) = (release(), release());
+        assert_eq!(changes(&a, &b), ["nothing differs between the two"]);
+        b["config"]["db"]["password"] = "other-secret".into();
+        b["config"]["extra"] = json!({"a": 1, "b": 2});
+        b["manifest"] = b["manifest"].as_str().unwrap().replace("aHVudGVy", "b3RoZXI=").into();
+        let lines = changes(&a, &b);
+        assert_eq!(lines, ["3 values change", "1 object changes: Secret web"]);
+        let one = |i| format!("---\nkind: ConfigMap\nmetadata:\n  name: c{i}\n  namespace: shop\n");
+        b = release();
+        b["manifest"] = (0..5).map(one).collect::<String>().into();
+        let want = "7 objects change: ConfigMap shop/c0 (added), ConfigMap shop/c1 (added), \
+                    ConfigMap shop/c2 (added) and 4 more";
+        assert_eq!(changes(&a, &b), [want]);
     }
 }

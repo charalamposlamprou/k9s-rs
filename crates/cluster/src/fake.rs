@@ -13,8 +13,8 @@ use tokio_stream::wrappers::BroadcastStream;
 
 use model::feed::{
     Access, AccessCheck, AppResources, ArgoDeploy, ArgoOp, ClusterInfo, Explained, HelmDoc,
-    HelmRelease, LogEvent, LogPod, LogRequest, ManagedBy, Metric, MetricsOf, NodeShare, ObjectRef,
-    Revision, Rollback, Scope, Usage, WatchEvent, XrayNode,
+    HelmRelease, HelmRollback, LogEvent, LogPod, LogRequest, ManagedBy, Metric, MetricsOf,
+    NodeShare, ObjectRef, Revision, Rollback, Scope, Usage, WatchEvent, XrayNode,
 };
 use model::kinds::KindInfo;
 use model::table::Row;
@@ -462,13 +462,15 @@ impl Cluster for FakeCluster {
     }
 
     /// Three revisions; the newest runs.
-    async fn history(&self, _workload: &ObjectRef) -> Result<Vec<Revision>> {
+    async fn history(&self, workload: &ObjectRef) -> Result<Vec<Revision>> {
+        let rollout = workload.kind.starts_with("rollouts");
         let r = |revision: i64, images: &[&str], current: bool| Revision {
             revision,
             created: Some(1_700_000_000 + revision * 3600),
             images: images.iter().map(|s| s.to_string()).collect(),
             pods: Some(if current { (2, 2) } else { (0, 0) }),
             current,
+            role: rollout.then(|| if current { "stable" } else { "old" }.to_string()),
         };
         Ok(vec![
             r(10, &["web:1.2", "sidecar:3"], true),
@@ -581,6 +583,27 @@ impl Cluster for FakeCluster {
     /// Every deployment is at revision 3 and rolls back to 2, `web:1.0`.
     async fn rollback_plan(&self, _deployment: &ObjectRef) -> Result<Rollback> {
         Ok(Rollback { current: 3, revision: 2, images: vec!["web:1.0".into()] })
+    }
+
+    async fn helm_rollback_plan(
+        &self,
+        _namespace: &str,
+        _name: &str,
+        revision: i64,
+    ) -> Result<HelmRollback> {
+        Ok(HelmRollback {
+            newest: 3,
+            status: "deployed".into(),
+            revision,
+            charts: ("web-1.3.0".into(), format!("web-1.{revision}.0")),
+            changes: vec!["2 values change".into(), "1 object changes: Service web".into()],
+        })
+    }
+
+    async fn helm_rollback(&self, namespace: &str, name: &str, plan: &HelmRollback) -> Result<()> {
+        let call = format!("helm rollback {namespace}/{name} to {}", plan.revision);
+        self.state.lock().unwrap().node_calls.push(call);
+        Ok(())
     }
 
     async fn rollback(&self, deployment: &ObjectRef, plan: &Rollback) -> Result<()> {
