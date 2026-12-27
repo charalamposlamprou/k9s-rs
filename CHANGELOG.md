@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.8.15] - 2026-12-27
+
 ### Added
 - The config file applies while k9s-rs runs: guardrails, read-only contexts,
   aliases, skins and context sections, within a second or so of saving. A file
@@ -506,7 +508,8 @@ All notable changes to this project are documented here. The format follows
   that carry response bodies or headers are capped whatever `K9SRS_LOG`
   says.
 
-[Unreleased]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.14...HEAD
+[Unreleased]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.15...HEAD
+[0.8.15]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.14...v0.8.15
 [0.8.14]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.13...v0.8.14
 [0.8.13]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.12...v0.8.13
 [0.8.12]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.11...v0.8.12
