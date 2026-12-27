@@ -15,7 +15,8 @@ pub struct Rule {
     /// empty is any.
     pub resources: Vec<String>,
     /// The actions: delete kill edit shell scale restart cordon drain
-    /// trigger rollback refresh sync terminate promote abort retry browse.
+    /// trigger rollback refresh sync terminate promote abort retry browse
+    /// port-forward.
     pub actions: Vec<String>,
     pub deny: bool,
     /// `confirm = "type-name"`: the object's name must be typed.
@@ -24,7 +25,7 @@ pub struct Rule {
 }
 
 /// The actions a rule may name.
-pub const ACTIONS: [&str; 19] = [
+pub const ACTIONS: [&str; 20] = [
     "delete",
     "kill",
     "edit",
@@ -44,6 +45,7 @@ pub const ACTIONS: [&str; 19] = [
     "abort",
     "retry",
     "browse",
+    "port-forward",
 ];
 
 /// What the rules say about an action.

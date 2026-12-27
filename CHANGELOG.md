@@ -6,6 +6,14 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- Guardrail action `port-forward`, to refuse port-forwards or want the pod's
+  or service's name typed.
+
+### Changed
+- A `confirm = "type-name"` guardrail on `scale` now wants the object's name
+  typed after the count, where it only showed its reason.
+
 ## [0.8.12] - 2026-12-27
 
 ### Changed
