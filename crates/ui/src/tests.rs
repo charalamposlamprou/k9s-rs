@@ -597,6 +597,25 @@ mod dialog {
     }
 
     #[test]
+    fn delete_a_context_80x24() {
+        let (mut app, fake) = demo_with(80, 24);
+        press(&mut app, &fake, &chars(":ctx"));
+        press(&mut app, &fake, &[Key::new(app::keys::Code::Enter)]);
+        let eks = "arn:aws:eks:eu-west-1:123456789012:cluster/shop";
+        let listed = |name: &str, pair| model::feed::ListedContext { name: name.into(), pair };
+        let all = vec![listed("kind-dev", false), listed("old-cluster", false), listed(eks, true)];
+        app.update(app::Event::Contexts(Ok(all)));
+        press(&mut app, &fake, &chars("G"));
+        let removal = model::feed::Removal {
+            context: Some("old-cluster".into()),
+            cluster: Some("old-cluster".into()),
+            user: None,
+        };
+        app.update(app::Event::ContextRemoval("old-cluster".into(), Ok(removal)));
+        insta::assert_snapshot!(text(&render(&app)));
+    }
+
+    #[test]
     fn reveal_secret_80x24() {
         let (mut app, fake) = demo_with(80, 24);
         press(&mut app, &fake, &chars(":secrets"));

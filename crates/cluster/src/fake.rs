@@ -749,6 +749,40 @@ fn matches_fields(row: &Row, scope: &Scope) -> bool {
     })
 }
 
+/// A kubeconfig in memory: every context with a cluster of its own.
+#[derive(Clone, Default)]
+pub struct FakeContexts(pub Arc<Mutex<Vec<model::feed::ListedContext>>>);
+
+impl FakeContexts {
+    pub fn new(names: &[&str], pairs: &[&str]) -> Self {
+        let of = |name: &&str, pair| model::feed::ListedContext { name: name.to_string(), pair };
+        let all = names.iter().map(|n| of(n, false)).chain(pairs.iter().map(|n| of(n, true)));
+        FakeContexts(Arc::new(Mutex::new(all.collect())))
+    }
+}
+
+impl crate::Contexts for FakeContexts {
+    fn list(&self) -> Result<Vec<model::feed::ListedContext>> {
+        Ok(self.0.lock().unwrap().clone())
+    }
+
+    fn removal(&self, name: &str) -> Result<model::feed::Removal> {
+        let all = self.0.lock().unwrap();
+        let one = all.iter().find(|c| c.name == name).ok_or_else(|| anyhow!("{name} is gone"))?;
+        let name = Some(name.to_string());
+        Ok(model::feed::Removal {
+            context: name.clone().filter(|_| !one.pair),
+            cluster: name.clone(),
+            user: name.filter(|_| one.pair),
+        })
+    }
+
+    fn remove(&self, name: &str, _: &model::feed::Removal) -> Result<Vec<std::path::PathBuf>> {
+        self.0.lock().unwrap().retain(|c| c.name != name);
+        Ok(vec!["/home/me/.kube/config.bak".into()])
+    }
+}
+
 /// A small shop cluster with healthy and broken pods, used by app tests and
 /// view snapshots.
 pub fn demo() -> FakeCluster {

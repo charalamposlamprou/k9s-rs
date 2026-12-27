@@ -102,14 +102,14 @@ pub async fn run(
         }
         tokio::select! {
             Some(event) = events.recv() => {
-                term.apply(event).await;
+                term.apply_with_rules(event, &mut reload).await;
                 // Take everything already waiting before the next frame.
                 while let Ok(event) = events.try_recv() {
-                    term.apply(event).await;
+                    term.apply_with_rules(event, &mut reload).await;
                 }
             }
             Some(text) = async { reload.as_mut()?.changes.recv().await }, if reload.is_some() => {
-                let Some(reload) = &reload else { continue };
+                let Some(reload) = &mut reload else { continue };
                 let settings = reload.settings(text).map(|(settings, new)| {
                     themes = new;
                     Box::new(settings)
@@ -131,6 +131,18 @@ pub async fn run(
 }
 
 impl Term<'_> {
+    /// Contexts the config hasn't seen come with what it says of them, first:
+    /// one that is read-only must never be taken as writable.
+    async fn apply_with_rules(&mut self, event: Event, reload: &mut Option<Reload>) {
+        if let (Event::Contexts(Ok(all)), Some(reload)) = (&event, reload) {
+            let names = all.iter().map(|c| c.name.clone()).collect();
+            if let Some(rules) = reload.with_contexts(names) {
+                self.apply(Event::ContextRules(Box::new(rules))).await;
+            }
+        }
+        self.apply(event).await;
+    }
+
     /// Runs one event through the app and carries out what it asks.
     async fn apply(&mut self, event: Event) {
         if let Event::Discovered(Ok(kinds)) = &event

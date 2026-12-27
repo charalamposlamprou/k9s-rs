@@ -6,6 +6,7 @@ mod describe;
 mod discovery;
 mod explain;
 mod helm;
+pub mod kubeconfig;
 mod log_pods;
 mod logs;
 mod quantity;
@@ -17,7 +18,7 @@ use anyhow::{Context as _, Result, anyhow};
 use async_trait::async_trait;
 use futures::stream::BoxStream;
 use kube::Client;
-use kube::config::{Config, KubeConfigOptions, Kubeconfig};
+use kube::config::{Config, KubeConfigOptions};
 use model::feed::{
     Access, AccessCheck, AppResources, ArgoDeploy, ArgoOp, ClusterInfo, Explained, HelmDoc,
     HelmRelease, LogEvent, LogPod, LogRequest, ManagedBy, Metric, MetricsOf, ObjectRef, Revision,
@@ -30,27 +31,16 @@ use std::sync::{Mutex, RwLock};
 
 use crate::Cluster;
 
-/// The kubeconfig at `path`, else as kubectl finds it (`$KUBECONFIG`, then
-/// `~/.kube/config`).
-fn read_kubeconfig(path: Option<&Path>) -> Result<Kubeconfig> {
-    match path {
-        Some(path) => {
-            Kubeconfig::read_from(path).with_context(|| format!("reading {}", path.display()))
-        }
-        None => Kubeconfig::read().context("reading kubeconfig"),
-    }
-}
-
 /// The contexts in the kubeconfig and the current one.
 pub fn contexts(path: Option<&Path>) -> Result<(Vec<String>, Option<String>)> {
-    let config = read_kubeconfig(path)?;
+    let config = kubeconfig::read(path)?;
     let names = config.contexts.iter().map(|c| c.name.clone()).collect();
     Ok((names, config.current_context))
 }
 
 /// A context's namespace in the kubeconfig, without connecting.
 pub fn context_namespace(path: Option<&Path>, context: &str) -> Option<String> {
-    let config = read_kubeconfig(path).ok()?;
+    let config = kubeconfig::read(path).ok()?;
     let named = config.contexts.iter().find(|c| c.name == context)?;
     named.context.as_ref()?.namespace.clone().filter(|ns| !ns.is_empty())
 }
@@ -71,6 +61,23 @@ fn record_version(record: &serde_json::Value) -> (&str, &str) {
     (of("uid"), of("resourceVersion"))
 }
 
+/// The kubeconfig at a path, or the usual one.
+pub struct KubeFile(pub Option<std::path::PathBuf>);
+
+impl crate::Contexts for KubeFile {
+    fn list(&self) -> Result<Vec<model::feed::ListedContext>> {
+        kubeconfig::list(self.0.as_deref())
+    }
+
+    fn removal(&self, name: &str) -> Result<model::feed::Removal> {
+        kubeconfig::removal(self.0.as_deref(), name)
+    }
+
+    fn remove(&self, name: &str, shown: &model::feed::Removal) -> Result<Vec<std::path::PathBuf>> {
+        kubeconfig::remove(self.0.as_deref(), name, shown)
+    }
+}
+
 pub struct KubeCluster {
     client: Client,
     info: ClusterInfo,
@@ -89,7 +96,7 @@ impl KubeCluster {
     /// Connects with `context`, or the kubeconfig's current one, from the
     /// kubeconfig at `path` or the usual one.
     pub async fn connect(context: Option<&str>, path: Option<&Path>) -> Result<KubeCluster> {
-        let kubeconfig = read_kubeconfig(path)?;
+        let kubeconfig = kubeconfig::read(path)?;
         let name = context
             .map(String::from)
             .or_else(|| kubeconfig.current_context.clone())

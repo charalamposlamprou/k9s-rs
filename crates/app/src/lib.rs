@@ -5,6 +5,7 @@
 mod access;
 pub mod actions;
 mod argo;
+mod contexts;
 mod counts;
 pub mod docs;
 mod follow;
@@ -59,6 +60,14 @@ pub enum Event {
         now: i64,
     },
     Info(Result<ClusterInfo, String>),
+    /// The contexts in the kubeconfig now.
+    Contexts(Result<Vec<model::feed::ListedContext>, String>),
+    /// What the config says of the contexts there are now: comes before
+    /// contexts it hadn't seen.
+    ContextRules(Box<Settings>),
+    /// What would go with a context, to ask before it does.
+    ContextRemoval(String, Result<model::feed::Removal, String>),
+    ContextDeleted(Result<String, String>),
     /// The answer to a health check: the server answered, or why not.
     Pong(Result<(), String>),
     Usage(Option<Usage>),
@@ -127,6 +136,16 @@ pub enum Effect {
         id: Id,
         namespace: String,
         pod: String,
+    },
+    /// Read the kubeconfig's contexts.
+    Contexts,
+    /// Find what goes with a context.
+    ContextRemoval {
+        name: String,
+    },
+    DeleteContext {
+        name: String,
+        removal: model::feed::Removal,
     },
     Logs {
         id: Id,
@@ -923,6 +942,10 @@ pub struct App {
     pub usage: Option<Usage>,
     pub usage_known: bool,
     pub contexts: Vec<String>,
+    /// Those of them that are a cluster with a user of the same name.
+    pairs: Vec<String>,
+    /// Asked for by a name nobody knew: read the kubeconfig first.
+    wanted_context: Option<String>,
     /// `None` for all namespaces.
     pub namespace: Option<String>,
     /// Namespace keys 1 to 5, most recent first.
@@ -1014,6 +1037,8 @@ impl App {
             usage: None,
             usage_known: false,
             contexts: startup.contexts,
+            pairs: Vec::new(),
+            wanted_context: None,
             namespace: startup.namespace.clone(),
             favourites: Vec::new(),
             stack: Vec::new(),
@@ -1162,6 +1187,22 @@ impl App {
                 vec![]
             }
             Event::Pong(result) => self.pong(result),
+            Event::Contexts(result) => self.contexts_event(result),
+            Event::ContextRules(rules) => {
+                self.context_rules(*rules);
+                vec![]
+            }
+            Event::ContextRemoval(name, result) => {
+                self.removal_event(name, result);
+                vec![]
+            }
+            Event::ContextDeleted(result) => {
+                match result {
+                    Ok(done) => self.flash_info(done),
+                    Err(e) => self.flash_error(e),
+                }
+                vec![Effect::Contexts]
+            }
             Event::Usage(usage) => {
                 self.usage = usage;
                 self.usage_known = true;
@@ -1376,7 +1417,14 @@ impl App {
     pub fn view_hints(&self) -> Vec<(&'static str, &'static str)> {
         match self.stack.last() {
             Some(View::Table(t)) => match &t.source {
-                Source::Contexts => vec![("enter", "Switch"), ("c", "Copy"), ("space", "Mark")],
+                Source::Contexts => {
+                    let mut hints = vec![("enter", "Switch")];
+                    if !self.always_readonly {
+                        hints.push(("ctrl-d", "Delete"));
+                    }
+                    hints.extend([("c", "Copy"), ("space", "Mark")]);
+                    hints
+                }
                 Source::Forwards => vec![("ctrl-d", "Stop"), ("c", "Copy"), ("space", "Mark")],
                 Source::History { .. } => vec![("c", "Copy images"), ("space", "Mark")],
                 Source::Helm { .. } => {
@@ -2218,9 +2266,10 @@ impl App {
                     Some(name) if self.contexts.iter().any(|c| c == name) => {
                         self.switch_context(name.to_string())
                     }
+                    // It may have come since.
                     Some(name) => {
-                        self.flash_error(format!("no context named {name:?}"));
-                        vec![]
+                        self.wanted_context = Some(name.to_string());
+                        vec![Effect::Contexts]
                     }
                     None => self.open_contexts(),
                 };
@@ -2314,46 +2363,6 @@ impl App {
             Some(input) => self.command(&input),
             None => vec![],
         }
-    }
-
-    fn open_contexts(&mut self) -> Vec<Effect> {
-        // An ALIAS column when any context is shown by another name.
-        let aliased = self.contexts.iter().any(|c| self.context_label(c) != *c);
-        let columns = if aliased {
-            vec!["NAME".to_string(), "ALIAS".to_string(), "CURRENT".to_string()]
-        } else {
-            vec!["NAME".to_string(), "CURRENT".to_string()]
-        };
-        let mut table = Table::new(columns);
-        let rows = self
-            .contexts
-            .iter()
-            .map(|c| {
-                let current = if *c == self.info.context && self.connected { "*" } else { "" };
-                let mut cells = vec![c.clone()];
-                if aliased {
-                    cells.push(self.context_label(c));
-                }
-                cells.push(current.into());
-                Row::new(c.clone(), None, c.clone(), cells)
-            })
-            .collect();
-        table.apply(rows, &[]);
-        let current = self.info.context.clone();
-        table.select(&current);
-        self.leave();
-        let effects = self.clear_stack();
-        self.stack.push(View::Table(TableView {
-            source: Source::Contexts,
-            table,
-            stale: None,
-            stale_since: None,
-            extras: Vec::new(),
-            aux_watch: None,
-            loading: false,
-        }));
-        self.resize_viewports();
-        effects
     }
 
     fn push_kind(&mut self, kind: KindInfo) -> Vec<Effect> {
@@ -3728,7 +3737,7 @@ const HELP_GLOBAL: &[&str] = &[
     "  pgup pgdn      page",
     "  esc            back, clear filter",
     "  :<kind> [ns]   browse a kind: pods, deploy, svc, CRDs; add /filter, labels",
-    "  :ctx [name]    contexts, or switch to one",
+    "  :ctx [name]    contexts, or switch to one; ctrl-d there deletes one",
     "  :ns  :pulses   namespaces; the cluster at a glance",
     "  :pf            port-forwards",
     "  [ ]            back, forward through the commands typed",

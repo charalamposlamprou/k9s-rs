@@ -129,6 +129,22 @@ The log goes to `~/.local/state/k9s-rs/k9s-rs.log` (or under
 `$XDG_STATE_HOME`), never to the terminal; set `K9SRS_LOG=debug` for more.
 Object contents, secrets included, are never written to it.
 
+### Contexts
+
+`:ctx` reads the kubeconfig each time it opens, so a context added while k9s-rs
+runs is there. After the contexts come the clusters that have a user of exactly
+the same name and no context, as `aws eks update-kubeconfig` names both. They are
+marked `cluster + user` and connect like a context; nothing is written for them.
+
+`ctrl-d` takes a context out of the kubeconfig. The dialog says what goes: the
+context, and its cluster and user unless something else uses them. Each file it
+changes is first copied beside itself as `<file>.k9s-rs-<time>.bak` (readable by
+you only), and nothing is changed when the file isn't what the dialog showed any
+more, when another program has it locked, or when an entry is in two files of
+`KUBECONFIG`. As with `kubectl config`, comments in the file are lost.
+`--readonly` refuses it, and a guardrail with `actions = ["delete"]` and
+`resources = ["contexts"]` can. This is all k9s-rs ever writes there.
+
 ## Explain from the command line
 
 `k9s-rs explain` prints the `X` report and exits, for scripts, CI and issues:
@@ -153,7 +169,7 @@ findings, `2` an error. Colour is on for a terminal unless `NO_COLOR` is set
 | `:pods kube-system`, `:pods -A` | … in a namespace, or all (`all` too) |
 | `:po shop /web app=web` | … with a namespace, a `/filter` and a label selector, in any order |
 | `:ns` | namespaces; `enter` switches to one |
-| `:ctx`, `:ctx NAME` | contexts, `enter` switches to one; or switch straight to NAME |
+| `:ctx`, `:ctx NAME` | contexts, `enter` switches to one, `ctrl-d` deletes it from the kubeconfig (asks first, see [Contexts](#contexts)); or switch straight to NAME |
 | `esc` | clears the filter, selector or marks, then goes back: out of a view, and from the first one to what the last `:` command replaced |
 | `[` / `]` / `-` | back / forward through the commands you typed at `:` (up to 50); `-` returns to the view before your last move, and again to come back |
 | `:pulses` | the cluster at a glance: a headline (`All healthy`, or failing, progressing and nodes not ready, worst first; kinds still loading), the cluster's CPU and memory in use with the busiest node for each (or `no metrics-server`), a tile per kind (Nodes, Pods, Deployments, StatefulSets, DaemonSets, Jobs, CronJobs, PVCs, and Argo CD apps and Rollouts where the cluster has them) counted by health with its own breakdown, problems first (nodes not ready and cordoned; pods pending, restarted in the last hour `↻N/1h` and running; cron jobs suspended and active; claims pending, lost and bound; apps degraded, missing, with a failed sync, out of sync and synced; rollouts degraded and paused), then the last hour's warnings, a reason repeated on an object as one line with its count (`BackOff ×12`) and newest message. In a namespace, the apps counted are those that deploy into it, wherever they live. On a small screen the tiles drop their bars and zeros. Arrows or `h j k l` move across the tiles and down into the warnings; `enter` on a tile opens its kind in the same scope, faults only when it has problems; `enter` on a warning opens its object's table filtered to it; `0`–`9` switch the namespace; `r` reads everything again |

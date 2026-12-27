@@ -6,6 +6,16 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- `:ctx` lists clusters that have a user of the same name but no context, and
+  they connect like one.
+- `ctrl-d` in `:ctx` deletes a context from the kubeconfig, with its cluster and
+  user when nothing else uses them. It asks first and keeps a copy of the file.
+
+### Changed
+- `:ctx` reads the kubeconfig each time it opens, so a context added since shows
+  without a restart, with the config's rules for it.
+
 ## [0.8.34] - 2026-12-27
 
 ### Added

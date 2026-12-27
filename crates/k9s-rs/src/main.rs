@@ -213,7 +213,10 @@ async fn run(cli: Cli) -> Result<()> {
     if let (true, Some(path)) = (check, update::path()) {
         update::spawn(env!("CARGO_PKG_VERSION"), path, events_tx.clone());
     }
-    let runner = Runner::new(cluster, connect, events_tx.clone());
+    let mut runner = Runner::new(cluster, connect, events_tx.clone());
+    if !cli.demo {
+        runner = runner.with_contexts(Arc::new(k8s::KubeFile(cli.kubeconfig.clone())));
+    }
     let (app, first) = App::new(startup);
 
     let mut terminal = ratatui::try_init()?;

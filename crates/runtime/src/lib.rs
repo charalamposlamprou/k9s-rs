@@ -6,7 +6,7 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use app::{Effect, Event, Id};
-use cluster::Cluster;
+use cluster::{Cluster, Contexts};
 use futures::StreamExt;
 use futures::future::BoxFuture;
 use model::kinds::KindInfo;
@@ -25,6 +25,8 @@ pub type Connect =
 pub struct Runner {
     cluster: Arc<RwLock<Arc<dyn Cluster>>>,
     connect: Connect,
+    /// Where the contexts are listed, and deleted from.
+    contexts: Option<Arc<dyn Contexts>>,
     events: UnboundedSender<Event>,
     /// Running watches and log streams, stopped when their view goes.
     streams: HashMap<Id, AbortHandle>,
@@ -36,7 +38,27 @@ impl Runner {
         connect: Connect,
         events: UnboundedSender<Event>,
     ) -> Self {
-        Runner { cluster: Arc::new(RwLock::new(cluster)), connect, events, streams: HashMap::new() }
+        Runner {
+            cluster: Arc::new(RwLock::new(cluster)),
+            connect,
+            contexts: None,
+            events,
+            streams: HashMap::new(),
+        }
+    }
+
+    pub fn with_contexts(mut self, contexts: Arc<dyn Contexts>) -> Self {
+        self.contexts = Some(contexts);
+        self
+    }
+
+    /// Runs `ask` on the kubeconfig off the event loop: it reads files.
+    fn ask_contexts(&self, ask: impl FnOnce(&dyn Contexts) -> Event + Send + 'static) {
+        let Some(contexts) = self.contexts.clone() else { return };
+        let tx = self.events.clone();
+        tokio::task::spawn_blocking(move || {
+            let _ = tx.send(ask(&*contexts));
+        });
     }
 
     /// The cluster in use now; it changes with the context.
@@ -351,6 +373,20 @@ impl Runner {
                     let _ = tx.send(Event::Text(id, text));
                 });
             }
+            Effect::Contexts => {
+                self.ask_contexts(|c| Event::Contexts(c.list().map_err(|e| format!("{e:#}"))))
+            }
+            Effect::ContextRemoval { name } => self.ask_contexts(move |c| {
+                let removal = c.removal(&name).map_err(|e| format!("{e:#}"));
+                Event::ContextRemoval(name, removal)
+            }),
+            Effect::DeleteContext { name, removal } => self.ask_contexts(move |c| {
+                let copies = c.remove(&name, &removal).map(|copies| {
+                    let copies: Vec<_> = copies.iter().map(|p| p.display().to_string()).collect();
+                    format!("Deleted {name} (copy: {})", copies.join(", "))
+                });
+                Event::ContextDeleted(copies.map_err(|e| format!("{e:#}")))
+            }),
             Effect::SwitchContext(context) => {
                 for (_, task) in self.streams.drain() {
                     task.abort();

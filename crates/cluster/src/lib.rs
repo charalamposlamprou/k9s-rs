@@ -11,13 +11,25 @@ use async_trait::async_trait;
 use futures::stream::BoxStream;
 use model::feed::{
     Access, AccessCheck, AppResources, ArgoDeploy, ArgoOp, ClusterInfo, Explained, HelmDoc,
-    HelmRelease, LogEvent, LogPod, LogRequest, ManagedBy, Metric, MetricsOf, ObjectRef, Revision,
-    Rollback, Scope, Usage, WatchEvent, XrayNode,
+    HelmRelease, ListedContext, LogEvent, LogPod, LogRequest, ManagedBy, Metric, MetricsOf,
+    ObjectRef, Removal, Revision, Rollback, Scope, Usage, WatchEvent, XrayNode,
 };
 use model::kinds::KindInfo;
 
 pub use disconnected::Disconnected;
 pub use session::{Duplex, Session};
+
+/// The contexts there are to connect to.
+pub trait Contexts: Send + Sync {
+    fn list(&self) -> Result<Vec<ListedContext>>;
+
+    /// What goes with a context when it is deleted.
+    fn removal(&self, name: &str) -> Result<Removal>;
+
+    /// Deletes it, if `shown` is still what goes with it. Returns the copies
+    /// made of what was there.
+    fn remove(&self, name: &str, shown: &Removal) -> Result<Vec<std::path::PathBuf>>;
+}
 
 #[async_trait]
 pub trait Cluster: Send + Sync {
