@@ -134,6 +134,7 @@ impl App {
     /// command that waited for it runs.
     pub(crate) fn crds_discovered(&mut self) -> Vec<Effect> {
         let mut effects = self.watch_crds();
+        effects.extend(self.watch_namespaces());
         self.crds.asking = false;
         self.crds.new.retain(|name| self.registry.resolve(name).is_none());
         if !self.crds.new.is_empty() && self.crds.due.is_none() && !self.crds.try_again(self.ticks)

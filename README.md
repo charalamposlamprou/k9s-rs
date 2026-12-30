@@ -423,7 +423,9 @@ name. `:config` shows which section each setting came from.
 The namespace to start in is `-A`, else `-n`, else the context's
 `namespace`, else the top-level one, else the one you were last in on that
 context, else the kubeconfig's. The last namespace and the recent ones (the
-`1`–`9` keys) are remembered per context in `~/.local/state/k9s-rs/state.toml`. Unknown keys or
+`1`–`9` keys) are remembered per context in `~/.local/state/k9s-rs/state.toml`. One the cluster
+doesn't have (a typo, or deleted since) gets no key and isn't remembered; without the
+right to list namespaces, whatever you open is. Unknown keys or
 bad values are reported when the app starts and otherwise ignored.
 
 ### Update notice

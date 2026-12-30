@@ -18,6 +18,9 @@ struct Harness {
     quit: bool,
 }
 
+/// The watch on namespaces, open whatever is on screen.
+const BEHIND: usize = 1;
+
 impl Harness {
     async fn new(fake: FakeCluster, startup: Startup) -> Harness {
         let (tx, events) = mpsc::unbounded_channel();
@@ -128,7 +131,7 @@ async fn commands_switch_kind_by_short_name_alias_or_plural() {
     h.command("deploy").await;
     assert_eq!(h.app.crumbs(), ["deployments"]);
     assert_eq!(h.names(), ["api", "cart", "web"]);
-    assert_eq!(h.runner.open_streams(), 1, "the pods watch stopped");
+    assert_eq!(h.runner.open_streams(), BEHIND + 1, "the pods watch stopped");
     h.command("po").await;
     assert_eq!(h.app.crumbs(), ["pods"]);
 }
@@ -342,7 +345,7 @@ async fn esc_goes_back_through_what_commands_replaced() {
     assert_eq!(h.app.crumbs(), ["pulses"]);
     h.press(Code::Esc).await;
     assert_eq!(h.app.crumbs(), ["deployments"]);
-    assert_eq!(h.runner.open_streams(), 1, "the pulses' watches stopped");
+    assert_eq!(h.runner.open_streams(), BEHIND + 1, "the pulses' watches stopped");
     h.press(Code::Esc).await;
     assert_eq!(h.app.crumbs(), ["pods"]);
     assert_eq!(h.app.namespace.as_deref(), Some("shop"));
@@ -424,7 +427,7 @@ async fn number_keys_switch_namespace() {
     assert_eq!(h.app.top_table().unwrap().namespace(), Some("all"));
     h.typed("1").await;
     assert_eq!(h.names().len(), 12);
-    assert_eq!(h.runner.open_streams(), 1);
+    assert_eq!(h.runner.open_streams(), BEHIND + 1);
 }
 
 #[tokio::test]
@@ -956,7 +959,7 @@ async fn label_filters_go_to_the_server_and_esc_clears_them() {
     let (_, scope) = fake.watch_calls().last().cloned().unwrap();
     assert_eq!(scope.labels.as_deref(), Some("app=web"));
     assert_eq!(scope.namespace.as_deref(), Some("shop"));
-    assert_eq!(h.runner.open_streams(), 1, "the old watch stopped");
+    assert_eq!(h.runner.open_streams(), BEHIND + 1, "the old watch stopped");
     h.press(Code::Esc).await;
     let (_, scope) = fake.watch_calls().last().cloned().unwrap();
     assert_eq!(scope.labels, None);
@@ -1001,9 +1004,9 @@ async fn pulses_count_each_kind_by_health_and_list_warnings() {
     assert_eq!(pvcs, ["bound 1"]);
     let warnings: Vec<_> = p.warnings.table.visible().map(|r| r.name.clone()).collect();
     assert_eq!(warnings, ["ev-2", "ev-1"], "warnings only, newest first");
-    assert_eq!(h.runner.open_streams(), 10);
+    assert_eq!(h.runner.open_streams(), BEHIND + 10);
     h.command("po").await;
-    assert_eq!(h.runner.open_streams(), 1, "leaving pulses stops its watches");
+    assert_eq!(h.runner.open_streams(), BEHIND + 1, "leaving pulses stops its watches");
 }
 
 #[tokio::test]
@@ -1458,12 +1461,16 @@ async fn nodes_count_their_pods_while_open() {
     assert_eq!(count(t, "kind-worker"), "6");
     assert_eq!(count(t, "kind-worker2"), "5");
     assert_eq!(count(t, "kind-control-plane"), "1");
-    assert_eq!(h.runner.open_streams(), 2, "the nodes and the pods behind PODS");
+    assert_eq!(h.runner.open_streams(), BEHIND + 2, "the nodes and the pods behind PODS");
     fake.push("pods", WatchEvent::Changes { upserts: vec![], deletes: vec!["uid-coredns".into()] });
     h.settle().await;
     assert_eq!(count(&h.app.top_table().unwrap().table, "kind-control-plane"), "0");
     h.command("po").await;
-    assert_eq!(h.runner.open_streams(), 1, "the pod count's watch stopped with the nodes table");
+    assert_eq!(
+        h.runner.open_streams(),
+        BEHIND + 1,
+        "the pod count's watch stopped with the nodes table"
+    );
 }
 
 fn text(h: &Harness) -> &app::TextView {
@@ -1570,7 +1577,7 @@ async fn a_failed_health_check_marks_tables_and_recovery_restarts_watches() {
     let t = h.app.top_table().unwrap();
     assert!(t.stale.is_none() && t.stale_since.is_none(), "the watch was started again");
     assert_eq!(h.names().len(), 12);
-    assert_eq!(h.runner.open_streams(), 1);
+    assert_eq!(h.runner.open_streams(), BEHIND + 1);
 }
 
 #[tokio::test]
@@ -1664,7 +1671,7 @@ async fn l_on_a_pod_with_several_containers_shows_them_all_and_c_cycles() {
         })
         .collect();
     assert_eq!(lines, ["postgres INFO pg one", "metrics INFO scraped", "postgres INFO pg three"]);
-    assert_eq!(h.runner.open_streams(), 3, "the pods watch and a stream per container");
+    assert_eq!(h.runner.open_streams(), BEHIND + 3, "the pods watch and a stream per container");
     h.typed("c").await;
     assert_eq!((logs(&h).all, logs(&h).container.as_str()), (false, "postgres"));
     h.typed("c").await;
@@ -1672,7 +1679,7 @@ async fn l_on_a_pod_with_several_containers_shows_them_all_and_c_cycles() {
     h.typed("c").await;
     assert!(logs(&h).all, "back to all after the last");
     h.press(Code::Esc).await;
-    assert_eq!(h.runner.open_streams(), 1, "every stream stopped");
+    assert_eq!(h.runner.open_streams(), BEHIND + 1, "every stream stopped");
 }
 
 #[tokio::test]
@@ -3846,7 +3853,7 @@ mod moved {
         check(&mut h).await;
         assert!(!Arc::ptr_eq(&before, &h.runner.cluster()));
         assert_eq!(h.app.crumbs(), ["pods", "events"]);
-        assert_eq!(fake.watch_calls().len(), watches + 2, "both tables");
+        assert_eq!(fake.watch_calls().len(), watches + BEHIND + 2, "both tables");
         assert_eq!(h.runner.open_streams(), streams, "and the old watches stopped");
         h.press(Code::Esc).await;
         assert_eq!(h.app.top_table().unwrap().table.filter_text(), "web");
@@ -4195,5 +4202,88 @@ mod changes_allowed {
         h.settle().await;
         assert_eq!((old.deleted().len(), new.deleted().len()), (all, 0));
         assert_eq!(old.changes().as_deref(), Some("kind-dev"), "not closed behind it");
+    }
+}
+
+/// The namespaces on the keys are the cluster's.
+mod known_namespaces {
+    use super::*;
+
+    fn ns(name: &str) -> Row {
+        Row::new(format!("uid-{name}"), None, name, vec![name.into(), "Active".into(), "1d".into()])
+    }
+
+    /// Started with these remembered; the cluster has default, kube-system
+    /// and shop.
+    async fn start(fake: &FakeCluster, last: &str, favourites: &[&str]) -> Harness {
+        let state = remembered(Some(last), favourites);
+        let startup = Startup {
+            contexts: vec!["kind-dev".into()],
+            context: "kind-dev".into(),
+            namespace: Some(last.into()),
+            favourites: favourites.iter().map(|f| f.to_string()).collect(),
+            view: "pods".into(),
+            remembered: [("kind-dev".to_string(), state)].into(),
+            ..Startup::default()
+        };
+        Harness::new(fake.clone(), startup).await
+    }
+
+    /// What the next start would find.
+    fn saved(h: &Harness) -> app::Remembered {
+        h.app.remembered("kind-dev").cloned().unwrap()
+    }
+
+    fn flash(h: &Harness) -> &str {
+        h.app.flash.as_ref().map_or("", |f| &f.text)
+    }
+
+    #[tokio::test]
+    async fn one_the_cluster_lacks_gets_no_key_and_isnt_saved() {
+        let mut h = start(&fake::demo(), "shop", &["shop"]).await;
+        h.command("pods xxasx").await;
+        assert_eq!(flash(&h), "no namespace named \"xxasx\"");
+        assert_eq!(h.app.favourites, ["shop"]);
+        assert_eq!(saved(&h), remembered(Some("shop"), &["shop"]));
+        assert_eq!(h.app.namespace.as_deref(), Some("xxasx"), "it still opens");
+        h.command("pods kube-system").await;
+        assert_eq!(saved(&h), remembered(Some("kube-system"), &["kube-system", "shop"]));
+    }
+
+    #[tokio::test]
+    async fn remembered_ones_that_are_gone_lose_their_keys() {
+        let mut h = start(&fake::demo(), "xxasx", &["xxasx", "app", "shop", "default"]).await;
+        assert_eq!(h.app.favourites, ["shop", "default"]);
+        assert_eq!(saved(&h), remembered(Some("shop"), &["shop", "default"]));
+        assert_eq!(flash(&h), "no namespace named \"xxasx\"");
+        assert!(h.names().is_empty(), "what is on screen stays");
+        h.typed("1").await;
+        assert!(!h.names().is_empty());
+    }
+
+    #[tokio::test]
+    async fn one_made_or_deleted_meanwhile_counts_at_once() {
+        let fake = fake::demo();
+        let mut h = start(&fake, "shop", &["shop"]).await;
+        h.command("pods new").await;
+        assert_eq!(h.app.favourites, ["shop"]);
+        let made = WatchEvent::Changes { upserts: vec![ns("new")], deletes: vec![] };
+        fake.push("namespaces", made);
+        h.settle().await;
+        assert_eq!(saved(&h), remembered(Some("new"), &["new", "shop"]));
+        let gone = WatchEvent::Changes { upserts: vec![], deletes: vec!["uid-new".into()] };
+        fake.push("namespaces", gone);
+        h.settle().await;
+        assert_eq!(saved(&h), remembered(Some("shop"), &["shop"]));
+    }
+
+    #[tokio::test]
+    async fn without_the_right_to_list_them_all_are_kept() {
+        let fake = fake::demo().with_table("namespaces", &["NAME"], vec![]);
+        let mut h = start(&fake, "app", &["app", "shop"]).await;
+        fake.push("namespaces", WatchEvent::Stale("forbidden".into()));
+        h.settle().await;
+        h.command("pods other").await;
+        assert_eq!(saved(&h), remembered(Some("other"), &["other", "app", "shop"]));
     }
 }
