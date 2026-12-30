@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.8.42] - 2026-12-30
+
 ### Fixed
 - The namespaces on the keys `1`-`9` are ones the cluster has: a name typed
   wrong gets no key and isn't remembered, and those saved earlier or deleted
@@ -748,7 +750,8 @@ All notable changes to this project are documented here. The format follows
   that carry response bodies or headers are capped whatever `K9SRS_LOG`
   says.
 
-[Unreleased]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.41...HEAD
+[Unreleased]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.42...HEAD
+[0.8.42]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.41...v0.8.42
 [0.8.41]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.40...v0.8.41
 [0.8.40]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.39...v0.8.40
 [0.8.39]: https://github.com/charalamposlamprou/k9s-rs/compare/v0.8.38...v0.8.39
