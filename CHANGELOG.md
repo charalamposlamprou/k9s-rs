@@ -6,6 +6,12 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+- The namespaces on the keys `1`-`9` are ones the cluster has: a name typed
+  wrong gets no key and isn't remembered, and those saved earlier or deleted
+  since go away. Opening one that doesn't exist says so, and the next start is in
+  the last one used that does.
+
 ## [0.8.41] - 2026-12-27
 
 ### Changed

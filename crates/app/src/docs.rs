@@ -215,7 +215,10 @@ impl App {
             self.default_view = view;
         }
         for ns in settings.favourites {
-            if !self.favourites.contains(&ns) && self.favourites.len() < crate::MAX_FAVOURITES {
+            if !self.lacks_namespace(&ns)
+                && !self.favourites.contains(&ns)
+                && self.favourites.len() < crate::MAX_FAVOURITES
+            {
                 self.favourites.push(ns);
             }
         }

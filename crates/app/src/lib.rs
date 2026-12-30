@@ -14,6 +14,7 @@ pub mod guard;
 mod helm;
 pub mod keys;
 pub mod layout;
+mod namespaces;
 mod nodes;
 pub mod pod_text;
 pub mod pulses;
@@ -1035,6 +1036,7 @@ pub struct App {
     follows: Vec<follow::Follow>,
     /// The watch that says which kinds the cluster has.
     crds: crds::Crds,
+    namespaces: namespaces::Namespaces,
     /// A managed-by lookup for the open dialog: (id, whether it deletes).
     pending_managed: Option<(Id, bool)>,
     /// The first discovery failed; it is tried again every `RETRY_TICKS`.
@@ -1130,6 +1132,7 @@ impl App {
             node_pods: HashMap::new(),
             follows: Vec::new(),
             crds: crds::Crds::default(),
+            namespaces: Default::default(),
             compact: false,
             fullscreen: false,
             history: Vec::new(),
@@ -1164,12 +1167,17 @@ impl App {
         (app, vec![Effect::Info, Effect::Discover, Effect::Usage])
     }
 
+    /// What the next start finds for a context.
+    pub fn remembered(&self, context: &str) -> Option<&Remembered> {
+        self.remembered.get(context)
+    }
+
     pub fn update(&mut self, event: Event) -> Vec<Effect> {
         let mut effects = self.handle(event);
         // Whatever changed the namespace or the recent ones, remember it.
         if self.connected && !self.info.context.is_empty() {
             let now = Remembered {
-                namespace: self.namespace.clone(),
+                namespace: self.namespace_to_remember(),
                 favourites: self.favourites.clone(),
             };
             if self.remembered.get(&self.info.context) != Some(&now) {
@@ -2371,6 +2379,9 @@ impl App {
             Some(None) => self.namespace = None,
             Some(Some(ns)) => {
                 self.remember(&ns);
+                if kind.namespaced && self.lacks_namespace(&ns) {
+                    self.warn_no_namespace(&ns);
+                }
                 self.namespace = Some(ns);
             }
             None => {}
@@ -3228,6 +3239,7 @@ impl App {
     fn watch_again(&mut self) -> Vec<Effect> {
         let mut effects = self.follow_again();
         effects.extend(self.watch_crds_again());
+        effects.extend(self.watch_namespaces_again());
         for view in &mut self.stack {
             if let View::Table(t) = view {
                 effects.extend(t.watch_again(&mut self.next_id));
@@ -3355,6 +3367,7 @@ impl App {
         if self.node_pods_event(id, &event)
             || self.follow_event(id, &event)
             || self.crds_event(id, &event)
+            || self.namespaces_event(id, &event)
         {
             return vec![];
         }
@@ -3506,6 +3519,7 @@ impl App {
         // Another cluster: nothing here to come back to.
         self.trail.clear();
         self.crds = Default::default();
+        self.namespaces = Default::default();
         let mut effects = self.clear_stack();
         effects.push(Effect::SwitchContext(name));
         effects
@@ -3526,7 +3540,11 @@ impl App {
         }
     }
 
+    /// Gives `ns` the first number key, if the cluster has it.
     fn remember(&mut self, ns: &str) {
+        if self.lacks_namespace(ns) {
+            return;
+        }
         self.favourites.retain(|f| f != ns);
         self.favourites.insert(0, ns.to_string());
         self.favourites.truncate(MAX_FAVOURITES);

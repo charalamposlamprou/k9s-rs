@@ -18,7 +18,13 @@ pub fn demo_app(width: u16, height: u16) -> App {
 
 /// The demo app and its fake, for tests that go on to press keys.
 pub fn demo_with(width: u16, height: u16) -> (App, cluster::fake::FakeCluster) {
-    let fake = cluster::fake::demo();
+    let ns = |name: &&str| model::table::Row::new(format!("ns-{name}"), None, *name, vec![]);
+    let names = ["default", "kube-system", "shop", "monitoring", "jobs"];
+    let fake = cluster::fake::demo().with_table(
+        "namespaces",
+        &["NAME", "STATUS", "AGE"],
+        names.iter().map(ns).collect(),
+    );
     let (mut app, _) = App::new(Startup {
         contexts: vec!["kind-dev".into(), "prod-eu".into()],
         context: "kind-dev".into(),
